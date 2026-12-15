@@ -3114,20 +3114,44 @@ mod tests {
         let mut attrs2 = attrs1.clone();
         attrs2.reverse();
 
-        assert_step(
-            &mut proc,
-            t0,
-            metrics_batch(
-                attrs1,
-                vec![sum_metric(
-                    "typed_counter",
-                    CUM,
-                    vec![num_dp(0, 10_000_000, attrs2.clone(), 50)],
+        let res_b = vec![kv_str("service.name", "res-b")];
+        let tag = |v: &str| vec![kv_str("s", v), kv_str("env", "prod")];
+        let seed_batch = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build().attributes(attrs1).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        sum_metric(
+                            "typed_counter",
+                            CUM,
+                            vec![num_dp(0, 10_000_000, attrs2.clone(), 50)],
+                        ),
+                        sum_metric(
+                            "other_counter",
+                            CUM,
+                            vec![num_dp(0, 10_000_000, attrs2.clone(), 25)],
+                        ),
+                    ],
                 )],
             ),
-            (1, 0, 0),
-            None,
-        );
+            ResourceMetrics::new(
+                Resource::build().attributes(res_b.clone()).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![sum_metric(
+                        "typed_counter",
+                        CUM,
+                        vec![
+                            num_dp(0, 10_000_000, tag("1"), 10),
+                            num_dp(0, 10_000_000, tag("2"), 20),
+                            num_dp(0, 10_000_000, tag("3"), 30),
+                        ],
+                    )],
+                )],
+            ),
+        ]);
+        assert_step(&mut proc, t0, seed_batch, (5, 0, 0), None);
 
         let mut attrs_diff_bytes = attrs2.clone();
         for kv in &mut attrs_diff_bytes {
@@ -3135,31 +3159,102 @@ mod tests {
                 kv.value = Some(AnyValue::new_bytes(b"xyz".to_vec()));
             }
         }
-        let batch2 = metrics_batch(
-            attrs2.clone(),
-            vec![sum_metric(
-                "typed_counter",
-                CUM,
-                vec![
-                    num_dp(0, 20_000_000, attrs2, 80),
-                    num_dp(
-                        0,
-                        20_000_000,
+        let batch2 = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build().attributes(attrs2.clone()).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        sum_metric(
+                            "typed_counter",
+                            CUM,
+                            vec![
+                                num_dp(0, 20_000_000, attrs2.clone(), 80),
+                                num_dp(
+                                    0,
+                                    20_000_000,
+                                    vec![
+                                        KeyValue::new("k_int_nonzero", AnyValue::new_int(42)),
+                                        KeyValue::new(
+                                            "k_double_nonzero",
+                                            AnyValue::new_double(3.5),
+                                        ),
+                                    ],
+                                    10,
+                                ),
+                                num_dp(0, 20_000_000, attrs_diff_bytes, 10),
+                            ],
+                        ),
+                        sum_metric(
+                            "other_counter",
+                            CUM,
+                            vec![num_dp(0, 20_000_000, attrs2.clone(), 40)],
+                        ),
+                    ],
+                )],
+            ),
+            ResourceMetrics::new(
+                Resource::build().attributes(res_b.clone()).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![sum_metric(
+                        "typed_counter",
+                        CUM,
                         vec![
-                            KeyValue::new("k_int_nonzero", AnyValue::new_int(42)),
-                            KeyValue::new("k_double_nonzero", AnyValue::new_double(3.5)),
+                            num_dp(0, 20_000_000, tag("1"), 15),
+                            num_dp(0, 20_000_000, tag("2"), 26),
+                            num_dp(0, 20_000_000, tag("3"), 37),
                         ],
-                        10,
-                    ),
-                    num_dp(0, 20_000_000, attrs_diff_bytes, 10),
-                ],
-            )],
-        );
+                    )],
+                )],
+            ),
+        ]);
+        let expected = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build().attributes(attrs2.clone()).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![
+                        sum_metric(
+                            "typed_counter",
+                            CUM,
+                            vec![num_dp(10_000_000, 20_000_000, attrs2.clone(), 30)],
+                        ),
+                        sum_metric(
+                            "other_counter",
+                            CUM,
+                            vec![num_dp(10_000_000, 20_000_000, attrs2, 15)],
+                        ),
+                    ],
+                )],
+            ),
+            ResourceMetrics::new(
+                Resource::build().attributes(res_b).finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::default(),
+                    vec![sum_metric(
+                        "typed_counter",
+                        CUM,
+                        vec![
+                            num_dp(10_000_000, 20_000_000, tag("1"), 5),
+                            num_dp(10_000_000, 20_000_000, tag("2"), 6),
+                            num_dp(10_000_000, 20_000_000, tag("3"), 7),
+                        ],
+                    )],
+                )],
+            ),
+        ]);
+
         let mut wire = otlp_to_otap(&OtlpProtoMessage::Metrics(batch2));
         wire.encode_transport_optimized().unwrap();
         assert!(!all_ids_already_plain(&wire));
         let s2 = proc.engine.process_metrics_batch(&mut wire, t0).unwrap();
-        assert_eq!((s2.adjusted_points, s2.dropped_initial), (1, 2));
+        assert_eq!((s2.adjusted_points, s2.dropped_initial), (5, 2));
+        assert!(all_ids_already_plain(&wire));
+        let OtlpProtoMessage::Metrics(actual) = otap_to_otlp(&wire) else {
+            panic!("expected metrics");
+        };
+        assert_metrics_eq(Some(actual), expected);
     }
 
     /// Scenario: Resource and data-point attributes contain nested KeyValueList maps and arrays of maps whose keys arrive in different orders across batches, plus an array with reordered elements.
