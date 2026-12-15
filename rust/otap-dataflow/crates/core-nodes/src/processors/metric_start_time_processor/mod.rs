@@ -1628,6 +1628,28 @@ impl DpAdjuster for SummaryAdjuster {
     #[inline]
     fn adjust_occupied(t: &mut Self::Table<'_>, row: usize, s: &mut Self::State) -> bool {
         let (cur_c, cur_s) = t.read_summary(row);
+        let cur_sum = cur_s.unwrap_or(0.0);
+        // `SummaryDataPoint.sum` is a non-optional proto3 `double`, so emitting Arrow NULL
+        // would decode as `0.0` on the wire. Preserve `NaN` while `sum` stays `NaN`, and
+        // reset to a zero baseline on the first finite `sum` (matching `NumberAdjuster`).
+        if !s.has_known_ref_sum() {
+            if cur_sum.is_nan() {
+                let reset = s.decreased(cur_c, None, false);
+                if reset {
+                    s.reset(cur_c, None);
+                    s.ref_sum = f64::NAN;
+                    t.push_raw(cur_c, cur_s);
+                } else {
+                    s.advance(cur_c, None);
+                    t.counts.push(cur_c.saturating_sub(s.ref_count));
+                    t.sums.push(cur_sum);
+                }
+                return reset;
+            }
+            s.reset(cur_c, cur_s);
+            t.push_raw(cur_c, cur_s);
+            return true;
+        }
         let reset = s.decreased(cur_c, cur_s, true);
         if reset {
             s.reset(cur_c, cur_s);
@@ -3783,6 +3805,124 @@ mod tests {
                 Some(one_batch(vec![h(39_000_000, ts, c, s, &bnd3, bkt)])),
             );
         }
+    }
+
+    /// Scenario: Summary series starting with NaN sum (followed by NaN, count reset, and finite recovery) alongside a finite-baseline Summary encountering a mid-series NaN sum.
+    /// Guarantees: Non-optional Summary sum never encodes Arrow NULL as 0.0; NaN sums remain NaN on the wire, finite recovery after initial NaN resets cleanly, and mid-series NaN preserves the prior finite baseline.
+    #[test]
+    fn test_summary_initial_and_mid_series_nan_sum() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
+
+        let mut proc = test_processor(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let tag = |v: &str| vec![kv_str("s", v)];
+        let mk = |pts| one_batch(vec![summary_metric("nan_summary", pts)]);
+        let extract = |md: MetricsData| -> Vec<(u64, u64, f64)> {
+            let Data::Summary(sum) = md.resource_metrics[0].scope_metrics[0].metrics[0]
+                .data
+                .as_ref()
+                .unwrap()
+            else {
+                panic!("expected Summary");
+            };
+            sum.data_points
+                .iter()
+                .map(|dp| (dp.start_time_unix_nano, dp.count, dp.sum))
+                .collect()
+        };
+
+        // 1. Seed init_nan (count=10, sum=NaN) and mid_nan (count=10, sum=50.0).
+        assert_step(
+            &mut proc,
+            t0,
+            mk(vec![
+                summary_dp(0, 10_000_000, tag("init_nan"), 10, f64::NAN, vec![]),
+                summary_dp(0, 10_000_000, tag("mid_nan"), 10, 50.0, vec![]),
+            ]),
+            (2, 0, 0),
+            None,
+        );
+
+        // 2. Subsequent NaN on both series: no reset, count subtracted, sum stays NaN (not 0.0).
+        let (out2, s2) = run_batch(
+            &mut proc,
+            mk(vec![
+                summary_dp(0, 20_000_000, tag("init_nan"), 12, f64::NAN, vec![]),
+                summary_dp(0, 20_000_000, tag("mid_nan"), 12, f64::NAN, vec![]),
+            ]),
+            t0,
+        );
+        assert_eq!(
+            (s2.dropped_initial, s2.adjusted_points, s2.resets_detected),
+            (0, 2, 0)
+        );
+        let pts2 = extract(out2.unwrap());
+        assert_eq!((pts2[0].0, pts2[0].1), (10_000_000, 2));
+        assert!(pts2[0].2.is_nan());
+        assert_eq!((pts2[1].0, pts2[1].1), (10_000_000, 2));
+        assert!(pts2[1].2.is_nan());
+
+        // 3. Count reset while still NaN keeps sum as NaN, while mid_nan resumes finite subtraction.
+        let (out3, s3) = run_batch(
+            &mut proc,
+            mk(vec![
+                summary_dp(0, 30_000_000, tag("init_nan"), 5, f64::NAN, vec![]),
+                summary_dp(0, 30_000_000, tag("mid_nan"), 15, 65.0, vec![]),
+            ]),
+            t0,
+        );
+        assert_eq!(
+            (s3.dropped_initial, s3.adjusted_points, s3.resets_detected),
+            (0, 2, 1)
+        );
+        let pts3 = extract(out3.unwrap());
+        assert_eq!((pts3[0].0, pts3[0].1), (29_000_000, 5));
+        assert!(pts3[0].2.is_nan());
+        assert_eq!(pts3[1], (10_000_000, 5, 15.0));
+
+        // 4. First finite sum on init_nan triggers a clean reset to zero baseline; next scrape adjusts steadily.
+        assert_step(
+            &mut proc,
+            t0,
+            mk(vec![summary_dp(
+                0,
+                40_000_000,
+                tag("init_nan"),
+                15,
+                42.0,
+                vec![],
+            )]),
+            (0, 1, 1),
+            Some(mk(vec![summary_dp(
+                39_000_000,
+                40_000_000,
+                tag("init_nan"),
+                15,
+                42.0,
+                vec![],
+            )])),
+        );
+        assert_step(
+            &mut proc,
+            t0,
+            mk(vec![summary_dp(
+                0,
+                50_000_000,
+                tag("init_nan"),
+                20,
+                55.0,
+                vec![],
+            )]),
+            (0, 1, 0),
+            Some(mk(vec![summary_dp(
+                39_000_000,
+                50_000_000,
+                tag("init_nan"),
+                20,
+                55.0,
+                vec![],
+            )])),
+        );
     }
 
     /// Scenario: Histogram and ExponentialHistogram series start with an absent or NaN sum (with non-zero count), alongside zero-count initial, known-sum, passthrough, and zero-sum Summary series, followed by adjustments and a reset.
