@@ -561,6 +561,8 @@ pub(super) struct ControllerRuntimeState {
     pub(super) latest_context_bindings: Arc<CompiledContextBindings>,
     /// Committed logical pipelines keyed by group/pipeline id.
     pub(super) logical_pipelines: HashMap<PipelineKey, LogicalPipelineDeployment>,
+    /// System observability participates in host supervision, outside live configuration.
+    pub(super) observability_deployment: Option<LogicalPipelineDeployment>,
     /// Deployed runtime instances keyed by group/pipeline/core/generation.
     pub(super) runtime_instances: HashMap<DeployedPipelineKey, RuntimeInstanceRecord>,
     /// Per-core restart streak and active recovery-worker state.
@@ -626,6 +628,19 @@ pub(super) struct ControllerRuntimeState {
 }
 
 impl ControllerRuntimeState {
+    pub(super) fn coordinator_deployment(
+        &self,
+        key: &PipelineKey,
+    ) -> Option<&LogicalPipelineDeployment> {
+        if key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID
+            && key.pipeline_id().as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID
+        {
+            self.observability_deployment.as_ref()
+        } else {
+            self.logical_pipelines.get(key)
+        }
+    }
+
     /// Returns whether an explicit operation currently owns this pipeline.
     pub(super) fn recovery_preempted(&self, pipeline_key: &PipelineKey) -> bool {
         self.global_shutdown_requested

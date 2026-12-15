@@ -111,14 +111,17 @@ impl PipelineCoordinators {
                     .prepare(key, sessions.clone(), Arc::clone(&on_failure))
                     .map_err(|e| e.to_string())?;
                 bindings
-                    .insert(node, role, binding.clone())
+                    .insert(
+                        node.clone(),
+                        role,
+                        config.nodes()[&node].kind(),
+                        binding.clone(),
+                    )
                     .map_err(|e| e.to_string())?;
                 let (ready, run) = task.into_parts();
                 // Shutdown uses bindings.stop(), then joins the provider cleanup.
                 // Ignoring the generic cancellation token avoids dropping that cleanup.
-                host.start(binding, tracing.clone(), move || async move {
-                    run().await.map_err(failure)
-                })?;
+                host.start(binding, tracing.clone(), run)?;
                 readiness.push(ready);
             }
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -145,6 +148,19 @@ impl PipelineCoordinators {
 
     pub(crate) fn shutdown(&self) -> Result<(), Error> {
         self.shutdown_until(Instant::now() + SHUTDOWN_TIMEOUT)
+    }
+
+    /// A stopped deployment can be removed once every native join and cleanup
+    /// succeeded. Historical discovery failures remain visible to shutdown callers.
+    pub(crate) fn shutdown_for_delete(&self) -> Result<(), Error> {
+        self.shutdown().or_else(|error| {
+            let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if hosts.threads.iter().all(|host| host.cleanup_succeeded()) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
     }
 
     pub(crate) fn shutdown_until(&self, deadline: Instant) -> Result<(), Error> {

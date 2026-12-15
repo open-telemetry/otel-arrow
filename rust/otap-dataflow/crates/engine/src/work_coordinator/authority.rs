@@ -179,17 +179,23 @@ pub(super) struct AdmissionState(AtomicU8);
 impl AdmissionState {
     const DRAINING: u8 = 1;
     const INVALID: u8 = 2;
+    // Downstream participants may finish queued input during graceful drain.
+    const DRAINING_DOWNSTREAM: u8 = 4;
+
+    pub(super) fn drain_downstream(&self) {
+        let _ = self.0.fetch_or(Self::DRAINING_DOWNSTREAM, Ordering::AcqRel);
+    }
 
     pub(super) fn begin_shutdown(&self) {
         let _ = self.0.fetch_or(Self::DRAINING, Ordering::AcqRel);
     }
     pub(super) fn is_stopping(&self) -> bool {
-        self.0.load(Ordering::Acquire) & Self::DRAINING != 0
+        self.0.load(Ordering::Acquire) & (Self::DRAINING | Self::DRAINING_DOWNSTREAM) != 0
     }
-    fn check_admission(&self) -> Result<(), CoordinatorError> {
+    pub(super) fn check_admission(&self) -> Result<(), CoordinatorError> {
         match self.0.load(Ordering::Acquire) {
-            0 => Ok(()),
-            Self::DRAINING => Err(CoordinatorError::Stale),
+            0 | Self::DRAINING_DOWNSTREAM => Ok(()),
+            flags if flags & Self::INVALID == 0 => Err(CoordinatorError::Stale),
             _ => Err(CoordinatorError::Unavailable),
         }
     }
@@ -202,9 +208,17 @@ impl AdmissionState {
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(super) enum LeaseState {
+    #[default]
+    Pending,
+    Accepting,
+    Closed,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Lease {
-    pub accepting: bool,
+    pub state: LeaseState,
     pub tickets: usize,
 }
 
@@ -228,7 +242,7 @@ impl AssignmentGrant {
     pub fn try_admit(&self) -> Result<AdmissionTicket, CoordinatorError> {
         let mut lease = self.lease.lock();
         self.admission.check_admission()?;
-        if !lease.accepting {
+        if lease.state != LeaseState::Accepting {
             return Err(CoordinatorError::Stale);
         }
         lease.tickets = lease

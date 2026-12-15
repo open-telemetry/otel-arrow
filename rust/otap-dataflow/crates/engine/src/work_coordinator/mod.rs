@@ -18,7 +18,8 @@ pub use authority::{
 };
 pub use runtime::{
     AssignmentPhase, AssignmentSnapshot, CoordinatorBinding, CoordinatorBindings,
-    CoordinatorRuntime, CoordinatorTask, ParticipantEvent, WorkAssignment, WorkParticipant,
+    CoordinatorRuntime, CoordinatorTask, CoordinatorTaskError, ParticipantEvent, WorkAssignment,
+    WorkParticipant,
 };
 
 use async_trait::async_trait;

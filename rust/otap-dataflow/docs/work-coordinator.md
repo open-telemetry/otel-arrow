@@ -124,15 +124,18 @@ control queue is full, the controller retries until its shutdown deadline.
 On expiry it reports the delivery failure and keeps the active instance
 available for an explicit shutdown. Other pipelines continue serving.
 
-Normal drain stops admission first, keeps admitted completion paths alive, and
-joins hosts after pipeline shutdown. Providers must stop and join their workers
-when they receive the shutdown signal.
+Normal drain closes receiver admission first. Processors and exporters can still
+admit work for queued input until their participant exits. Keep tickets through
+downstream completion and join workers before dropping the participant.
+System observability drains after regular pipelines and the controller's final
+telemetry handoff. The controller joins its hosts under the same engine deadline.
 
 Timed-out or abandoned startup cleanup keeps the coordinator identity, binding,
 and host permit reserved. Reusing that identity is rejected until the native join
-finishes. Failure remains observable on repeated shutdown calls. Deployment Drop
-signals shutdown without waiting; the engine supervisor and cleanup worker retain
-unfinished ownership. If cleanup never finishes, or OS resource exhaustion
+finishes. A discovery failure remains visible on shutdown. Once cleanup and all
+native joins succeed, the stopped pipeline can be deleted and recreated.
+Dropping a deployment signals shutdown. The engine supervisor and cleanup worker
+retain unfinished ownership. If cleanup never finishes, or OS resource exhaustion
 prevents creating a cleanup worker, process restart may be required.
 
 Initial creation, unchanged no-op reconciliation, catalog updates, shutdown, and

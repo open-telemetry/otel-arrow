@@ -86,12 +86,15 @@ impl<
     fn quiesce_work_coordinators(&self, key: Option<&PipelineKey>) {
         let deployments: Vec<_> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .logical_pipelines
-                .iter()
-                .filter(|(candidate, _)| key.is_none_or(|key| key == *candidate))
-                .map(|(_, deployment)| deployment.clone())
-                .collect()
+            match key {
+                Some(key) => state
+                    .coordinator_deployment(key)
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+                // Observability keeps serving until the global shutdown's second phase.
+                None => state.logical_pipelines.values().cloned().collect(),
+            }
         };
         for deployment in deployments {
             if let Some(Ok(hosts)) = deployment.work_coordinators.hosts.get() {
@@ -103,7 +106,12 @@ impl<
     pub(crate) fn shutdown_work_coordinators(&self) -> Result<(), Error> {
         let deployments: Vec<_> = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.logical_pipelines.values().cloned().collect()
+            state
+                .logical_pipelines
+                .values()
+                .chain(&state.observability_deployment)
+                .cloned()
+                .collect()
         };
         let mut first = None;
         let deadline = Instant::now() + work_coordinator::SHUTDOWN_TIMEOUT;
@@ -151,6 +159,12 @@ impl<
             core_id,
             deployment_generation,
         };
+        if deployment.resolved.role == ResolvedPipelineRole::ObservabilityInternal {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observability_deployment = Some(deployment.clone());
+        }
         let coordinators = deployment
             .work_coordinators
             .hosts
@@ -360,8 +374,7 @@ impl<
                 launched.pipeline_key.pipeline_id.clone(),
             );
             let scoped_failure = state
-                .logical_pipelines
-                .get(&key)
+                .coordinator_deployment(&key)
                 .filter(|deployment| {
                     deployment.baseline_generation == launched.pipeline_key.deployment_generation
                         && launched.coordinator_owner.as_ref().is_some_and(|owner| {
@@ -1479,8 +1492,7 @@ impl<
                 return;
             }
             if state
-                .logical_pipelines
-                .get(key)
+                .coordinator_deployment(key)
                 .is_some_and(|deployment| Arc::ptr_eq(&deployment.work_coordinators, owner))
             {
                 let failed_owner = Arc::downgrade(owner);
@@ -2240,6 +2252,10 @@ impl<
         // Observability is a distinct shutdown phase. Give it the same budget
         // selected by the caller instead of collapsing that phase to one second
         // after producers have consumed their own drain budget.
+        self.quiesce_work_coordinators(Some(&PipelineKey::new(
+            SYSTEM_PIPELINE_GROUP_ID.into(),
+            SYSTEM_OBSERVABILITY_PIPELINE_ID.into(),
+        )));
         let observability_deadline = Instant::now() + shutdown_timeout;
         let mut observability_keys = Vec::new();
         for (deployed_key, sender) in observability_senders {

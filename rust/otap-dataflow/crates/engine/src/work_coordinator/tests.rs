@@ -69,7 +69,7 @@ struct Harness {
     binding: CoordinatorBinding,
     commands: mpsc::Sender<Command>,
     errors: mpsc::UnboundedReceiver<String>,
-    host: tokio::task::JoinHandle<Result<(), CoordinatorError>>,
+    host: tokio::task::JoinHandle<Result<(), CoordinatorTaskError>>,
 }
 
 impl Harness {
@@ -196,6 +196,95 @@ async fn activate(participant: &mut WorkParticipant<Targets>) -> AssignmentGrant
     let grant = accept_offer(participant).await;
     participant.activated(&grant).await.expect("install grant");
     grant
+}
+
+/// Scenario: queued input reaches an installed downstream grant after ingress closes, and one core drains before its peer.
+/// Guarantees: ingress rejects new work, downstream tickets settle, and a departed session cannot admit work while its peer drains.
+#[tokio::test]
+async fn downstream_grants_remain_available_until_their_session_finishes() {
+    use otel_arrow_dfe_config::node::NodeKind;
+    bounded(async {
+        for kind in [NodeKind::Receiver, NodeKind::Processor, NodeKind::Exporter] {
+            let h = Harness::start(2, CoordinatorLimits::default()).await;
+            let mut first = h.participant(0);
+            let mut peer = h.participant(1);
+            h.catalog(&["a", "b"]).await.expect("two targets");
+            first.ready_for_assignments().await.expect("first ready");
+            peer.ready_for_assignments().await.expect("peer ready");
+            let grant = activate(&mut first).await;
+            let peer_grant = activate(&mut peer).await;
+            let mut bindings = CoordinatorBindings::default();
+            bindings
+                .insert(key().node_id, key().role, kind, h.binding.clone())
+                .expect("register node role");
+            let inflight = grant.try_admit().expect("work already admitted");
+            bindings.begin_shutdown();
+            if kind == NodeKind::Receiver {
+                assert!(matches!(grant.try_admit(), Err(CoordinatorError::Stale)));
+            } else {
+                let queued_batch = grant.try_admit().expect("admit queued upstream batch");
+                assert!(queued_batch.is_valid());
+                drop(queued_batch);
+            }
+            assert!(inflight.is_valid());
+            drop(inflight);
+            drop(first);
+            assert!(matches!(grant.try_admit(), Err(CoordinatorError::Stale)));
+            if kind != NodeKind::Receiver {
+                assert!(peer_grant.try_admit().is_ok(), "peer can still drain");
+            }
+            drop(peer);
+            assert!(matches!(
+                peer_grant.try_admit(),
+                Err(CoordinatorError::Unavailable)
+            ));
+            h.finish().await;
+        }
+    })
+    .await;
+}
+
+/// Scenario: a batch is queued in an exporter inbox when the controller starts ingress drain.
+/// Guarantees: the exporter can admit that batch, return its Ack upstream, and settle its ticket before terminal shutdown.
+#[tokio::test]
+async fn exporter_can_ack_buffered_pdata_after_ingress_closes() {
+    use crate::{
+        Interests,
+        control::{AckMsg, NodeControlMsg, PipelineCompletionMsg, pipeline_completion_msg_channel},
+        local::message::LocalReceiver,
+        message::{ExporterInbox, Message, Receiver},
+        testing::create_not_send_channel,
+    };
+    use otel_arrow_dfe_config::node::NodeKind;
+    bounded(async {
+        let h = Harness::start(1, CoordinatorLimits::default()).await;
+        let mut exporter = h.participant(0);
+        h.catalog(&["output"]).await.expect("catalog");
+        exporter.ready_for_assignments().await.expect("ready");
+        let grant = activate(&mut exporter).await;
+        let mut bindings = CoordinatorBindings::default();
+        bindings.insert(key().node_id, key().role, NodeKind::Exporter, h.binding.clone()).expect("bind exporter");
+
+        let (input, queued) = create_not_send_channel::<String>(1);
+        let (control, signals) = create_not_send_channel(1);
+        let (acks, mut upstream) = pipeline_completion_msg_channel(1);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(signals)), Receiver::Local(LocalReceiver::mpsc(queued)), 0, Interests::empty());
+        input.send_async("queued batch".to_owned()).await.expect("enqueue while ingress is open");
+        bindings.begin_shutdown();
+        control.send_async(NodeControlMsg::Shutdown { deadline: std::time::Instant::now() + Duration::from_secs(30), reason: "drain".into() }).await.expect("start drain");
+        drop(input);
+
+        let Message::PData(batch) = inbox.recv().await.expect("drain buffered input") else { panic!("shutdown overtook buffered input") };
+        let ticket = grant.try_admit().expect("export queued batch");
+        acks.send(PipelineCompletionMsg::DeliverAck { ack: AckMsg::new(batch) }).await.expect("return completion upstream");
+        assert!(matches!(upstream.recv().await, Ok(PipelineCompletionMsg::DeliverAck { ack }) if *ack.accepted == "queued batch"));
+        assert!(ticket.is_valid());
+        drop(ticket);
+        assert!(matches!(inbox.recv().await, Ok(Message::Control(NodeControlMsg::Shutdown { .. }))));
+        drop(exporter);
+        h.finish().await;
+    }).await;
 }
 
 /// Scenario: discovery supplies four targets to a fixed two-instance fleet.
@@ -775,7 +864,10 @@ async fn shutdown_during_provider_poll_is_classified_from_current_state() {
         if stop {
             result.expect("shutdown observed during provider poll");
         } else {
-            assert!(matches!(result, Err(CoordinatorError::Failed(_))));
+            assert!(matches!(
+                result,
+                Err(CoordinatorTaskError::Operation(CoordinatorError::Failed(_)))
+            ));
         }
     }
 }

@@ -20,8 +20,20 @@ impl WorkProtocol for Scrapes {
 // factory and typed metadata cross runtime threads.
 struct Discovery {
     sink: String,
+    fail_cleanup: bool,
     _local: Rc<()>,
 }
+impl Discovery {
+    fn targets(&self, count: usize) -> Vec<WorkSpec<Scrapes>> {
+        (0..count)
+            .map(|index| WorkSpec {
+                id: WorkId(format!("target-{index}")),
+                work: self.sink.clone(),
+            })
+            .collect()
+    }
+}
+
 #[async_trait(?Send)]
 impl WorkCoordinator<Scrapes> for Discovery {
     async fn run(
@@ -35,19 +47,24 @@ impl WorkCoordinator<Scrapes> for Discovery {
             .send_to(b"discovery", &self.sink)
             .await
             .map_err(|e| CoordinatorError::Failed(e.to_string()))?;
-        runtime
-            .replace_catalog(
-                (0..4)
-                    .map(|index| WorkSpec {
-                        id: WorkId(format!("target-{index}")),
-                        work: self.sink.clone(),
-                    })
-                    .collect(),
-            )
-            .await?;
+        runtime.replace_catalog(self.targets(4)).await?;
         runtime.ready()?;
-        runtime.shutdown_requested().await;
-        Ok(())
+        let mut command = [0; 4];
+        loop {
+            tokio::select! {
+                _ = runtime.shutdown_requested() => return if self.fail_cleanup {
+                    Err(CoordinatorError::Failed("fixture cleanup failed".into()))
+                } else { Ok(()) },
+                result = socket.recv(&mut command) => {
+                    assert_eq!(result.expect("fixture command"), 4);
+                    match &command {
+                        b"more" => runtime.replace_catalog(self.targets(5)).await?,
+                        b"fail" => return Err(CoordinatorError::Failed("fixture discovery failed".into())),
+                        _ => panic!("unexpected discovery command"),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -58,11 +75,13 @@ fn declarations(
         .as_str()
         .expect("fixture sink")
         .to_owned();
+    let fail_cleanup = config.config["fail_cleanup"].as_bool().unwrap_or(false);
     Ok(vec![CoordinatorDeclaration::new::<Scrapes, _>(
         "targets",
         move || {
             Box::new(Discovery {
                 sink,
+                fail_cleanup,
                 _local: Rc::new(()),
             })
         },
@@ -162,7 +181,9 @@ static RECEIVERS: &[ReceiverFactory<()>] = &[
         name: "urn:test:receiver:coordinated",
         create: scraper_create,
         work_coordinators: Some(declarations),
-        context_declarations: None,
+        context_declarations: Some(ContextDeclarationProvider {
+            declarations: |_| Ok(std::iter::once(ContextDeclaration::Arrival).collect()),
+        }),
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
     },
@@ -205,13 +226,44 @@ fn coordinated_config(sink: &str, cores: usize) -> OtelDataflowSpec {
     ))
 }
 
+// Each sender reports to the bound socket. Compare target IDs independently of
+// sender/core, including during the restart and observability fixtures.
+fn observe_initial_scrapes(sink: &UdpSocket, cores: usize) -> std::net::SocketAddr {
+    sink.set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("fixture deadline");
+    let mut seen = BTreeSet::new();
+    let mut executing_cores = BTreeSet::new();
+    let mut discovery = None;
+    for _ in 0..5 {
+        let mut buf = [0; 64];
+        let (len, sender) = sink
+            .recv_from(&mut buf)
+            .expect("discovery and four executions");
+        match std::str::from_utf8(&buf[..len]).expect("fixture event") {
+            "discovery" => assert!(discovery.replace(sender).is_none(), "one discovery host"),
+            event => {
+                let (target, core) = event.split_once(':').expect("target:core");
+                assert!(
+                    seen.insert(target.to_owned()),
+                    "duplicate execution of {target}"
+                );
+                let _ = executing_cores.insert(core.parse::<usize>().expect("core ID"));
+            }
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        ["target-0", "target-1", "target-2", "target-3"]
+    );
+    assert_eq!(executing_cores.len(), cores);
+    discovery.expect("provider address")
+}
+
 /// Scenario: a real two-core pipeline declares one !Send discovery coordinator from its receiver factory.
 /// Guarantees: the controller hosts discovery once, binds both !Send nodes, executes every target on one core, and joins shutdown.
 #[test]
 fn basic_receiver_executes_targets_across_pipeline_instances() {
     let sink = UdpSocket::bind("127.0.0.1:0").expect("isolated fixture socket");
-    sink.set_read_timeout(Some(Duration::from_secs(15)))
-        .expect("fixture deadline");
     let config = coordinated_config(&sink.local_addr().expect("address").to_string(), 2);
     let runtime = test_runtime_with_factory(&config, &FACTORY);
     let _observed = ObservedStateRunner::start(&runtime);
@@ -230,24 +282,8 @@ fn basic_receiver_executes_targets_across_pipeline_instances() {
             .launch_regular_pipeline_instance(&deployment, core.core_id.id, 0)
             .expect("launch real pipeline");
     }
-    let mut received = BTreeSet::new();
-    let mut buffer = [0; 1024];
-    for _ in 0..5 {
-        let length = sink
-            .recv(&mut buffer)
-            .expect("discovery and four target executions before deadline");
-        assert!(
-            received.insert(String::from_utf8(buffer[..length].to_vec()).expect("fixture UTF8")),
-            "no duplicate executions"
-        );
-    }
-    assert!(received.remove("discovery"));
-    assert_eq!(received.len(), 4);
-    let cores: BTreeSet<_> = received
-        .iter()
-        .map(|event| event.split_once(':').expect("target:core").1)
-        .collect();
-    assert_eq!(cores.len(), 2, "targets execute on both pipeline instances");
+    let _ = observe_initial_scrapes(&sink, 2);
+    let mut buffer = [0; 64];
     runtime.request_shutdown_all(5).expect("drain fleet");
     for _ in 0..2 {
         let length = sink
@@ -327,6 +363,244 @@ fn basic_reconciliation_rejects_changes_before_mutation() {
     assert_eq!(
         (state.next_rollout_id, state.generation_counters.clone()),
         before
+    );
+}
+
+/// Scenario: discovery fails on command after a committed receiver signals readiness.
+/// Guarantees: delete joins the failed host and a fresh create can serve the same logical ID.
+#[test]
+fn provider_failure_allows_delete_and_recreate() {
+    let sink = UdpSocket::bind("127.0.0.1:0").expect("fixture socket");
+    let config = coordinated_config(&sink.local_addr().unwrap().to_string(), 1);
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    let _observed = ObservedStateRunner::start(&runtime);
+    register_existing_pipeline(&runtime, &config);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let deployment = runtime.state.lock().unwrap().logical_pipelines[&key].clone();
+    let id = runtime
+        .launch_regular_pipeline_instance(&deployment, deployment.placement.cores[0].core_id.id, 0)
+        .expect("launch");
+    runtime
+        .wait_for_pipeline_ready(&id, Instant::now() + Duration::from_secs(15))
+        .expect("receiver ready");
+    let discovery = observe_initial_scrapes(&sink, 1);
+    assert_eq!(sink.send_to(b"fail", discovery).expect("fail discovery"), 4);
+    assert!(runtime.wait_until_all_instances_exit_for(Duration::from_secs(15)));
+    assert!(
+        deployment
+            .work_coordinators
+            .failure
+            .get()
+            .expect("recorded cause")
+            .contains("fixture discovery failed")
+    );
+    assert_eq!(
+        runtime
+            .request_delete_pipeline("g1", "p1", 10)
+            .expect("delete after join")
+            .state,
+        "succeeded"
+    );
+
+    let fresh_sink = UdpSocket::bind("127.0.0.1:0").expect("fresh fixture socket");
+    let fresh_config = coordinated_config(&fresh_sink.local_addr().unwrap().to_string(), 1);
+    let request = ReconfigureRequest {
+        pipeline: fresh_config.groups[&PipelineGroupId::from("g1")].pipelines
+            [&PipelineId::from("p1")]
+            .clone(),
+        step_timeout_secs: 10,
+        drain_timeout_secs: 10,
+    };
+    let plan = runtime
+        .prepare_rollout_plan("g1", "p1", &request)
+        .expect("recreate");
+    assert_eq!(plan.action, RolloutAction::Create);
+    runtime
+        .run_create_rollout(&plan)
+        .expect("same identity serves again");
+    let _ = observe_initial_scrapes(&fresh_sink, 1);
+    assert_eq!(
+        runtime
+            .request_delete_pipeline("g1", "p1", 10)
+            .expect("clean up fresh deployment")
+            .state,
+        "succeeded"
+    );
+}
+
+/// Scenario: only an inherited composite context selected by a coordinated pipeline changes.
+/// Guarantees: Basic rejects the replacement before allocating a generation or rollout ID.
+#[test]
+fn basic_rejects_selected_context_change_before_rollout() {
+    let config = |environment: &str| {
+        OtelDataflowSpec::from_yaml(&format!(
+            r#"
+version: otel_dataflow/v1
+policies:
+  context:
+    entries:
+      tenant:
+        - type: transport_header
+          name: workspace
+          store_as: workspace_id
+        - type: transport_header_match
+          name: environment
+          value: {environment}
+groups:
+  g1:
+    pipelines:
+      p1:
+        policies:
+          resources:
+            core_allocation: {{type: core_count, count: 1}}
+        nodes:
+          input:
+            type: urn:test:receiver:coordinated
+            config: {{sink: "127.0.0.1:1"}}
+          output:
+            type: urn:test:exporter:example
+            header_propagation:
+              default:
+                selector: {{type: named, named: ["tenant:workspace_id"]}}
+                name: stored_name
+            config: null
+        connections:
+          - from: input
+            to: output
+"#
+        ))
+        .expect("valid config")
+    };
+    let live = config("production");
+    let target = config("staging");
+    let runtime = test_runtime_with_factory(&live, &FACTORY);
+    register_existing_pipeline(&runtime, &live);
+    let _control =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    let key = PipelineKey::new("g1".into(), "p1".into());
+    let counters = || {
+        let state = runtime.state.lock().unwrap();
+        (state.next_rollout_id, state.generation_counters.clone())
+    };
+    let before = counters();
+    let request = ReconfigureRequest {
+        pipeline: runtime.state.lock().unwrap().logical_pipelines[&key]
+            .resolved
+            .pipeline
+            .clone(),
+        step_timeout_secs: 10,
+        drain_timeout_secs: 10,
+    };
+    let error = runtime
+        .prepare_rollout_plan_for_engine_operation(
+            "g1",
+            "p1",
+            &request,
+            Some(&target),
+            None,
+            None,
+            None,
+        )
+        .expect_err("context replacement rejected");
+    assert!(
+        matches!(error, ControlPlaneError::InvalidRequest {message} if message.contains("Basic work coordination"))
+    );
+    assert_eq!(counters(), before);
+}
+
+/// Scenario: a coordinator in system/observability returns an error during final cleanup.
+/// Guarantees: observability drains as an expected shutdown and the engine joins its host and reports the cleanup failure.
+#[test]
+fn observability_coordinator_is_drained_and_joined() {
+    static OBS_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+        &[ReceiverFactory {
+            name: "urn:otel:receiver:internal_telemetry",
+            create: scraper_create,
+            work_coordinators: Some(declarations),
+            context_declarations: None,
+            wiring_contract: WiringContract::UNRESTRICTED,
+            validate_config: test_validate_config,
+        }],
+        &[],
+        RECOVERY_TEST_EXPORTER_FACTORIES,
+        &[],
+    );
+    let sink = UdpSocket::bind("127.0.0.1:0").expect("fixture socket");
+    let config = OtelDataflowSpec::from_yaml(&format!(
+        r#"
+version: otel_dataflow/v1
+engine:
+  observability:
+    pipeline:
+      nodes:
+        receiver:
+          type: urn:otel:receiver:internal_telemetry
+          config: {{sink: "{}", fail_cleanup: true}}
+        output:
+          type: urn:test:exporter:example
+          config: null
+      connections:
+        - from: receiver
+          to: output
+groups: {{}}
+"#,
+        sink.local_addr().unwrap()
+    ))
+    .expect("valid observability pipeline");
+    let runtime = test_runtime_with_factory(&config, &OBS_FACTORY);
+    let _observed = ObservedStateRunner::start(&runtime);
+    let resolved = config.resolve().into_parts().2.expect("system pipeline");
+    let core = available_core_ids()[0];
+    let placement = PipelinePlacement {
+        pipeline_group_id: resolved.pipeline_group_id.clone(),
+        pipeline_id: resolved.pipeline_id.clone(),
+        cores: vec![CorePlacement::from_core_id(core, &NumaTopology::unknown())],
+    };
+    let deployment = LogicalPipelineDeployment::new(
+        resolved,
+        runtime
+            .state
+            .lock()
+            .unwrap()
+            .latest_context_bindings
+            .clone(),
+        0,
+        placement,
+        Arc::new(ListenerGroupSnapshot::empty()),
+    );
+    let id = runtime
+        .launch_regular_pipeline_instance(&deployment, core.id, 0)
+        .expect("launch system pipeline");
+    runtime
+        .wait_for_pipeline_ready(&id, Instant::now() + Duration::from_secs(15))
+        .expect("observability ready");
+    let discovery = observe_initial_scrapes(&sink, 1);
+    let telemetry = runtime.hold_controller_telemetry();
+    runtime
+        .request_shutdown_all(10)
+        .expect("start phased shutdown");
+    assert_eq!(
+        sink.send_to(b"more", discovery)
+            .expect("discover during telemetry handoff"),
+        4
+    );
+    let mut buffer = [0; 64];
+    let len = sink
+        .recv(&mut buffer)
+        .expect("observability still executes new work during handoff");
+    assert_eq!(&buffer[..len], format!("target-4:{}", core.id).as_bytes());
+    drop(telemetry);
+    assert!(runtime.wait_until_all_instances_exit_for(Duration::from_secs(15)));
+    let error = runtime
+        .shutdown_work_coordinators()
+        .expect_err("system host cleanup error reaches engine shutdown");
+    assert!(
+        error.to_string().contains("fixture cleanup failed"),
+        "{error}"
+    );
+    assert!(
+        deployment.work_coordinators.failure.get().is_none(),
+        "participant exit was expected during observability drain"
     );
 }
 
@@ -779,7 +1053,12 @@ connections:
             )
             .expect("prepare");
         bindings
-            .insert(node, "targets".into(), binding)
+            .insert(
+                node.clone(),
+                "targets".into(),
+                config.nodes()[&node].kind(),
+                binding,
+            )
             .expect("unique node role");
         tasks.push(task);
     }

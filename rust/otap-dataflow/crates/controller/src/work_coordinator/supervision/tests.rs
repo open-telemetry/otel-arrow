@@ -169,7 +169,12 @@ impl Fixture {
         let (ready, run) = task.into_parts();
         let mut bindings = CoordinatorBindings::default();
         bindings
-            .insert("node".into(), "targets".into(), binding.clone())
+            .insert(
+                "node".into(),
+                "targets".into(),
+                otel_arrow_dfe_config::node::NodeKind::Receiver,
+                binding.clone(),
+            )
             .expect("binding");
         let owner = PipelineCoordinators {
             bindings: Arc::new(bindings),
@@ -193,7 +198,7 @@ impl Fixture {
             .start(
                 fixture.binding.clone(),
                 TracingSetup::new(ProviderSetup::Noop, LogLevel::default(), engine_context),
-                move || async move { run().await.map_err(failure) },
+                run,
             )
             .expect("start");
         if matches!(mode, Mode::BeforeReady) {
@@ -310,6 +315,9 @@ fn timeout_retains_ownership_and_error_until_late_join() {
         fixture.supervisor.reserve(vec![key("node")]).is_ok(),
         "identity is reusable only after actual join"
     );
+    owner
+        .shutdown_for_delete()
+        .expect("late clean join permits deletion");
 }
 
 // Windows forbids blocking in TLS destruction under the loader lock; ordinary
@@ -385,6 +393,10 @@ fn cleanup_errors_and_panics_remain_observable() {
                 .expect_err("same retained failure")
                 .to_string(),
             error
+        );
+        assert!(
+            owner.shutdown_for_delete().is_err(),
+            "failed cleanup blocks deletion"
         );
         assert_eq!(fixture.supervisor.budget.available_permits(), 1);
     }

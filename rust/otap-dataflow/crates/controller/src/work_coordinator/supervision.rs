@@ -9,7 +9,9 @@
 
 use super::{Error, failure};
 use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
-use otel_arrow_dfe_engine::work_coordinator::{CoordinatorBinding, CoordinatorKey};
+use otel_arrow_dfe_engine::work_coordinator::{
+    CoordinatorBinding, CoordinatorKey, CoordinatorTaskError,
+};
 use otel_arrow_dfe_telemetry::TracingSetup;
 use std::{
     collections::{HashMap, HashSet},
@@ -105,7 +107,7 @@ impl Drop for HostSupervisor {
 #[derive(Default)]
 struct State {
     binding: Option<CoordinatorBinding>,
-    task: Option<ThreadLocalTaskHandle<(), Error>>,
+    task: Option<ThreadLocalTaskHandle<Result<(), CoordinatorTaskError>, Error>>,
     joiner: Option<JoinHandle<()>>,
     failure: Option<String>,
     cleanup_error: Option<String>,
@@ -127,14 +129,16 @@ impl Host {
         run: F,
     ) -> Result<(), String>
     where
-        Fut: 'static + Future<Output = Result<(), Error>>,
+        Fut: 'static + Future<Output = Result<(), CoordinatorTaskError>>,
         F: Send + 'static + FnOnce() -> Fut,
     {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.binding = Some(binding);
         state.task = Some(
-            spawn_thread_local_task("work-coordinator", tracing, move |_cancel| run())
-                .map_err(|e| e.to_string())?,
+            spawn_thread_local_task("work-coordinator", tracing, move |_cancel| async move {
+                Ok(run().await)
+            })
+            .map_err(|e| e.to_string())?,
         );
         Ok(())
     }
@@ -170,16 +174,23 @@ impl Host {
                     .task
                     .take()
                     .expect("one cleanup worker owns the provider");
-                let result = task.shutdown_and_join().map_err(|error| {
-                    format!(
-                        "work coordinator {}/{}/{}/{}: {error}",
-                        host.key.group_id, host.key.pipeline_id, host.key.node_id, host.key.role,
-                    )
-                });
+                let (error, cleanup_failed) = match task.shutdown_and_join() {
+                    Ok(Ok(())) => {
+                        host.changed.notify_all();
+                        return;
+                    }
+                    Ok(Err(CoordinatorTaskError::Operation(error))) => (error.to_string(), false),
+                    Ok(Err(CoordinatorTaskError::Cleanup(error))) => (error.to_string(), true),
+                    Err(error) => (error.to_string(), true),
+                };
+                let error = format!(
+                    "work coordinator {}/{}/{}/{}: {error}",
+                    host.key.group_id, host.key.pipeline_id, host.key.node_id, host.key.role,
+                );
                 let mut state = host.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(error) = &result {
-                    let _ = state.failure.get_or_insert_with(|| error.clone());
-                    state.cleanup_error = Some(error.clone());
+                let _ = state.failure.get_or_insert_with(|| error.clone());
+                if cleanup_failed {
+                    state.cleanup_error = Some(error);
                 }
                 host.changed.notify_all();
             }) {
@@ -214,6 +225,11 @@ impl Host {
             let _ = state.permit.take();
         }
         state.finished
+    }
+
+    pub(super) fn cleanup_succeeded(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.finished && state.cleanup_error.is_none()
     }
 
     pub(super) fn wait_until(&self, deadline: Instant) -> Result<(), Error> {

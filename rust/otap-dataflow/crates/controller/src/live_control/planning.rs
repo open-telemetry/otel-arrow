@@ -1010,38 +1010,25 @@ impl<
             .collect::<Vec<_>>();
         let current_core_set: HashSet<_> = current_assigned_cores.iter().copied().collect();
         let target_core_set: HashSet<_> = target_assigned_cores.iter().copied().collect();
-        // Basic has no recovery workers to cancel. Reject unsupported changes
-        // first; preserve cancellation-before-classification for ordinary pipelines.
-        if let Some(current) = &current_deployment {
-            let coordinated = !self
-                .pipeline_factory
-                .work_coordinator_declarations(&current.resolved.pipeline)
+        let has_coordinators = |pipeline: &PipelineConfig| {
+            self.pipeline_factory
+                .work_coordinator_declarations(pipeline)
+                .map(|roles| !roles.is_empty())
                 .map_err(|e| ControlPlaneError::InvalidRequest {
                     message: e.to_string(),
-                })?
-                .is_empty()
-                || !self
-                    .pipeline_factory
-                    .work_coordinator_declarations(&resolved_pipeline.pipeline)
-                    .map_err(|e| ControlPlaneError::InvalidRequest {
-                        message: e.to_string(),
-                    })?
-                    .is_empty();
-            if coordinated {
-                let active =
-                    self.active_runtime_core_state(&pipeline_key, current.baseline_generation);
-                let active_cores: HashSet<_> =
-                    active.current_generation_cores.into_iter().collect();
-                if current_core_set != target_core_set
-                    || active_cores != target_core_set
-                    || active.has_foreign_active_generations
-                    || !current.resolved.runtime_matches(&resolved_pipeline)
-                {
-                    return Err(ControlPlaneError::InvalidRequest { message: "Basic work coordination requires stop/delete and create for configuration or fleet changes".into() });
-                }
-            }
+                })
+        };
+        let coordinated_update = if let Some(current) = &current_deployment {
+            has_coordinators(&current.resolved.pipeline)?
+                || has_coordinators(&resolved_pipeline.pipeline)?
+        } else {
+            false
+        };
+        // Ordinary pipelines cancel recovery before classifying the serving fleet.
+        // A Basic fleet cannot recover individual cores or mutate during planning.
+        if !coordinated_update {
+            self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
         }
-        self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
         let active_runtime_state = current_deployment
             .as_ref()
             .map(|record| self.active_runtime_core_state(&pipeline_key, record.baseline_generation))
@@ -1112,6 +1099,11 @@ impl<
         } else {
             RolloutAction::Create
         };
+        if coordinated_update && action != RolloutAction::NoOp {
+            return Err(ControlPlaneError::InvalidRequest {
+                message: "Basic work coordination requires stop/delete and create for configuration or fleet changes".into(),
+            });
+        }
         let (resize_start_cores, resize_stop_cores) = match action {
             RolloutAction::Resize => (resize_start_cores, resize_stop_cores),
             RolloutAction::Create | RolloutAction::NoOp | RolloutAction::Replace => {
@@ -2085,7 +2077,7 @@ impl<
         };
         if let Some(hosts) = hosts {
             hosts
-                .shutdown()
+                .shutdown_for_delete()
                 .map_err(|error| ControlPlaneError::Internal {
                     message: error.to_string(),
                 })?;

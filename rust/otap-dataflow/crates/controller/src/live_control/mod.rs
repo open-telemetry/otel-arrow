@@ -221,6 +221,7 @@ impl<
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
+                observability_deployment: None,
                 runtime_instances: HashMap::new(),
                 runtime_recoveries: HashMap::new(),
                 deferred_runtime_recoveries: HashMap::new(),

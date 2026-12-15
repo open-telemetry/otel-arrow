@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    authority::{AdmissionState, Lease},
+    authority::{AdmissionState, Lease, LeaseState},
     *,
 };
 use futures::{Future, future::LocalBoxFuture};
+use otel_arrow_dfe_config::node::NodeKind;
 use parking_lot::Mutex;
 use std::{
     any::Any,
@@ -30,9 +31,20 @@ pub(super) type PrepareFn = Box<
         + Send,
 >;
 
+/// Whether a joined host failed during operation or while cleaning up.
+#[derive(Debug, thiserror::Error)]
+pub enum CoordinatorTaskError {
+    /// Discovery or assignment failed before shutdown. The provider has returned.
+    #[error(transparent)]
+    Operation(CoordinatorError),
+    /// The host could not confirm successful provider shutdown.
+    #[error(transparent)]
+    Cleanup(#[from] CoordinatorError),
+}
+
 /// A host task constructed by a declaration and run by the controller.
 pub struct CoordinatorTask {
-    run: Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<(), CoordinatorError>> + Send>,
+    run: Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<(), CoordinatorTaskError>> + Send>,
     /// Startup acknowledgement sent only after the provider calls `ready`.
     pub ready: std_mpsc::Receiver<Result<(), String>>,
 }
@@ -43,7 +55,7 @@ impl CoordinatorTask {
         self,
     ) -> (
         std_mpsc::Receiver<Result<(), String>>,
-        impl FnOnce() -> LocalBoxFuture<'static, Result<(), CoordinatorError>> + Send,
+        impl FnOnce() -> LocalBoxFuture<'static, Result<(), CoordinatorTaskError>> + Send,
     ) {
         (self.ready, self.run)
     }
@@ -225,7 +237,7 @@ impl CoordinatorBinding {
 /// Logical-pipeline bindings, injected by the controller and looked up only at setup.
 #[derive(Clone, Debug, Default)]
 pub struct CoordinatorBindings {
-    entries: HashMap<(NodeId, String), CoordinatorBinding>,
+    entries: HashMap<(NodeId, String), (NodeKind, CoordinatorBinding)>,
 }
 impl CoordinatorBindings {
     /// Insert a prepared host binding; duplicate node/role pairs fail preparation.
@@ -233,6 +245,7 @@ impl CoordinatorBindings {
         &mut self,
         node: NodeId,
         role: String,
+        kind: NodeKind,
         binding: CoordinatorBinding,
     ) -> Result<(), CoordinatorError> {
         if binding.key.node_id != node || binding.key.role != role {
@@ -243,7 +256,7 @@ impl CoordinatorBindings {
         if self.entries.contains_key(&(node.clone(), role.clone())) {
             return Err(CoordinatorError::Invalid("duplicate coordinator role"));
         }
-        let _ = self.entries.insert((node, role), binding);
+        let _ = self.entries.insert((node, role), (kind, binding));
         Ok(())
     }
     /// Resolve this node's exact logical-pipeline binding and consume its session.
@@ -256,7 +269,7 @@ impl CoordinatorBindings {
         core: usize,
         generation: u64,
     ) -> Result<WorkParticipant<P>, CoordinatorError> {
-        let binding = self
+        let (_, binding) = self
             .entries
             .get(&(node.clone(), role.into()))
             .ok_or(CoordinatorError::Invalid("undeclared coordinator role"))?;
@@ -267,15 +280,20 @@ impl CoordinatorBindings {
         }
         binding.take::<P>(core, generation)
     }
-    /// Stop admission before draining dependent pipelines.
+    /// Stop ingress admission and let downstream sessions finish their queued input.
     pub fn begin_shutdown(&self) {
-        for binding in self.entries.values() {
-            binding.begin_shutdown();
+        for (kind, binding) in self.entries.values() {
+            match kind {
+                NodeKind::Receiver => binding.begin_shutdown(),
+                NodeKind::Processor | NodeKind::Exporter => {
+                    binding.inner.domain().admission.drain_downstream()
+                }
+            }
         }
     }
     /// Invalidate all hosts, for failed startup or final teardown.
     pub fn stop(&self) {
-        for binding in self.entries.values() {
+        for (_, binding) in self.entries.values() {
             binding.stop();
         }
     }
@@ -464,6 +482,14 @@ impl<P: WorkProtocol> Drop for WorkParticipant<P> {
         if !self.domain.admission.is_stopping() {
             self.domain
                 .fail("work participant exited unexpectedly".into());
+        } else {
+            // A peer may still be draining. Close this session's installed grants
+            // before its endpoint disappears, including any retained grant clones.
+            for assignment in &self.assignments.borrow().assignments {
+                if let AssignmentPhase::Active(grant) = &assignment.phase {
+                    grant.lease.lock().state = LeaseState::Closed;
+                }
+            }
         }
         if self.domain.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.domain.stop();
@@ -778,7 +804,7 @@ impl<P: WorkProtocol> Fleet<P> {
                 match entry.phase.take() {
                     Some(AssignmentPhase::Offered(_)) => {}
                     Some(AssignmentPhase::Active(grant)) => {
-                        grant.lease.lock().accepting = false;
+                        grant.lease.lock().state = LeaseState::Closed;
                         entry.release_deadline = Some(revoke_at);
                         let _ = self
                             .release_deadlines
@@ -836,9 +862,10 @@ impl<P: WorkProtocol> Fleet<P> {
             .ok_or(CoordinatorError::Stale)?;
         match (control.kind, phase) {
             (AckKind::Accept, AssignmentPhase::Offered(offer)) if offer == *identity => {
-                if self.domain.admission.is_stopping() {
-                    return Err(CoordinatorError::Unavailable);
-                }
+                self.domain
+                    .admission
+                    .check_admission()
+                    .map_err(|_| CoordinatorError::Unavailable)?;
                 let operation = self.next_operation()?;
                 if self.backend.activate(operation, identity).await? != BackendOutcome::Confirmed {
                     return Err(CoordinatorError::Failed(
@@ -876,10 +903,15 @@ impl<P: WorkProtocol> Fleet<P> {
             (AckKind::Activated, AssignmentPhase::Active(grant))
                 if grant.identity() == identity =>
             {
-                if self.domain.admission.is_stopping() {
-                    return Err(CoordinatorError::Unavailable);
+                self.domain
+                    .admission
+                    .check_admission()
+                    .map_err(|_| CoordinatorError::Unavailable)?;
+                let mut lease = grant.lease.lock();
+                if lease.state == LeaseState::Closed {
+                    return Err(CoordinatorError::Stale);
                 }
-                grant.lease.lock().accepting = true;
+                lease.state = LeaseState::Accepting;
                 return Ok(());
             }
             (AckKind::Released, AssignmentPhase::Revoking(grant))
@@ -915,13 +947,14 @@ async fn stop_failed_host(
     domain: &Domain,
     error: CoordinatorError,
     provider: impl Future<Output = Result<(), CoordinatorError>>,
-) -> Result<(), CoordinatorError> {
+) -> Result<(), CoordinatorTaskError> {
     domain.fail(error.to_string());
     match provider.await {
-        Ok(()) | Err(CoordinatorError::Unavailable) => Err(error),
+        Ok(()) | Err(CoordinatorError::Unavailable) => Err(CoordinatorTaskError::Operation(error)),
         Err(cleanup) => Err(CoordinatorError::Failed(format!(
             "{error}; provider cleanup failed: {cleanup}"
-        ))),
+        ))
+        .into()),
     }
 }
 
@@ -1052,7 +1085,7 @@ where
                         biased;
                         _ = stop_rx.changed() => return match provider.await {
                             Err(CoordinatorError::Unavailable) if domain.admission.is_stopping() => Ok(()),
-                            result => result,
+                            result => result.map_err(CoordinatorTaskError::Cleanup),
                         },
                         _ = async {
                             if let Some(&(deadline, _)) = fleet.release_deadlines.first() {
@@ -1067,10 +1100,11 @@ where
                         result = &mut provider => return match result {
                             Ok(()) | Err(CoordinatorError::Unavailable)
                                 if domain.admission.is_stopping() && *stop_rx.borrow() => Ok(()),
+                            Err(error) if *stop_rx.borrow() => Err(CoordinatorTaskError::Cleanup(error)),
                             result => {
                                 let error = result.err().unwrap_or_else(|| CoordinatorError::Failed("provider returned before shutdown".into()));
                                 domain.fail(error.to_string());
-                                Err(error)
+                                Err(CoordinatorTaskError::Operation(error))
                             }
                         },
                         control = controls.recv() => {
