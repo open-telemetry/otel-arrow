@@ -37,8 +37,12 @@ impl RetainedBatch for Builder {
         self.failed.then_some(BuilderError)
     }
 
-    fn retained(&self) -> Option<BatchView<'_>> {
-        (!self.released).then_some(BatchView {
+    fn retained_len(&self) -> usize {
+        usize::from(!self.released)
+    }
+
+    fn retained_at(&self, index: usize) -> Option<BatchView<'_>> {
+        (!self.released && index == 0).then_some(BatchView {
             records: &self.records,
             progress: &self.progress,
         })
@@ -141,7 +145,7 @@ fn nack_and_pause_keep_exact_batch() {
     let third = accepted(&mut d, paused_at);
     assert_eq!(third.attempt, 3);
     assert!(d.complete(&third.calldata(), true, paused_at).unwrap());
-    assert_eq!(d.phase, Phase::Authorized);
+    assert_eq!(d.slots[0].phase, SlotPhase::Authorized);
     assert!(!d.builder.released);
 }
 
@@ -167,11 +171,11 @@ fn invalid_completions_cannot_authorize() {
         .calldata(),
     ] {
         assert!(!d.complete(&data, true, now).unwrap());
-        assert_eq!(d.phase, Phase::Awaiting);
+        assert_eq!(d.slots[0].phase, SlotPhase::Awaiting);
     }
     assert!(d.complete(&a.correlation.calldata(), true, now).unwrap());
     assert!(!d.complete(&a.correlation.calldata(), false, now).unwrap());
-    assert_eq!(d.phase, Phase::Authorized);
+    assert_eq!(d.slots[0].phase, SlotPhase::Authorized);
     assert_eq!(d.stale_completions, 4);
 }
 
@@ -209,10 +213,12 @@ fn cancellation_retains_until_teardown() {
 fn attempt_exhaustion_fails_closed() {
     let mut d = delivery();
     let now = Instant::now();
-    d.phase = Phase::Backoff(now);
-    d.correlation.attempt = u64::MAX;
+    let id = accepted(&mut d, now);
+    assert!(d.complete(&id.calldata(), false, now).unwrap());
+    d.slots[0].phase = SlotPhase::Backoff(now);
+    d.slots[0].correlation.attempt = u64::MAX;
     assert!(matches!(d.next_attempt(now), Err(DeliveryError::Exhausted)));
-    assert_eq!(d.phase, Phase::Stopped);
+    assert!(d.is_stopped());
 }
 
 pub(crate) fn handler(
@@ -295,7 +301,7 @@ fn fail_policy_never_authorizes_loss() {
         d.complete(&id.calldata(), false, now),
         Err(DeliveryError::RetryExhausted)
     ));
-    assert_eq!(d.phase, Phase::Stopped);
+    assert!(d.is_stopped());
     assert!(!d.builder.released);
     assert!(d.builder.promoted.is_none());
 }
@@ -383,21 +389,21 @@ fn late_send_results_after_cancellation_are_noops() {
 #[test]
 fn invalid_send_results_while_live_remain_terminal() {
     for phase in [
-        Phase::Sending,
-        Phase::Awaiting,
-        Phase::Backoff(Instant::now()),
-        Phase::Authorized,
+        SlotPhase::Sending,
+        SlotPhase::Awaiting,
+        SlotPhase::Backoff(Instant::now()),
+        SlotPhase::Authorized,
     ] {
         let mut d = delivery();
         let now = Instant::now();
         let mut id = d.next_attempt(now).unwrap().unwrap().correlation;
         match phase {
-            Phase::Sending => id.batch += 1,
-            Phase::Awaiting | Phase::Backoff(_) | Phase::Authorized => {
+            SlotPhase::Sending => id.batch += 1,
+            SlotPhase::Awaiting | SlotPhase::Backoff(_) | SlotPhase::Authorized => {
                 d.sent(id, SendOutcome::Accepted, now).unwrap();
-                if phase != Phase::Awaiting {
+                if phase != SlotPhase::Awaiting {
                     assert!(
-                        d.complete(&id.calldata(), phase == Phase::Authorized, now)
+                        d.complete(&id.calldata(), phase == SlotPhase::Authorized, now)
                             .unwrap()
                     );
                 }
