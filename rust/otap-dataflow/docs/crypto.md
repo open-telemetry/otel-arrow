@@ -55,7 +55,7 @@ order for collector builds; select a single provider explicitly.
 
 ## Forward features
 
-Crates can feature forward the feature for requested crypto provider:
+Crates can forward the feature request for a crypto provider as follows:
 
 ```toml
 # In Cargo.toml
