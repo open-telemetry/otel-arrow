@@ -130,6 +130,7 @@ pub(super) struct Probe {
     rescan: flume::Sender<()>,
     retry: tokio::sync::watch::Sender<Option<Instant>>,
     drain: tokio::sync::watch::Sender<DrainEvent>,
+    truncated_reset: flume::Sender<u32>,
 }
 impl Probe {
     pub(super) fn configure_store(&self, store: &mut CheckpointStore) {
@@ -254,6 +255,9 @@ impl Probe {
     pub(super) fn completed(&self, data: &otel_arrow_dfe_engine::control::CallData, ack: bool) {
         let route = data.iter().copied().map(u64::from).collect();
         let _ = self.completed.try_send((route, ack));
+    }
+    pub(super) fn truncated_reset(&self, new_epoch: u32) {
+        let _ = self.truncated_reset.try_send(new_epoch);
     }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
@@ -567,6 +571,7 @@ struct Pipeline {
     applied: flume::Receiver<u64>,
     publication_drain: flume::Receiver<()>,
     completed: flume::Receiver<(Vec<u64>, bool)>,
+    truncated_reset: flume::Receiver<u32>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -596,6 +601,7 @@ impl Pipeline {
         let (applied, offset_rx) = flume::bounded(64);
         let (publication_drain, publication_drain_rx) = flume::bounded(1);
         let (completed, completed_rx) = flume::bounded(64);
+        let (truncated_reset, truncated_reset_rx) = flume::bounded(16);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -618,6 +624,7 @@ impl Pipeline {
             drain,
             downstream,
             paused: pause_tx,
+            truncated_reset,
         };
         let policy = ChannelCapacityPolicy::default();
         let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(policy.control.pipeline);
@@ -724,6 +731,7 @@ impl Pipeline {
             applied: offset_rx,
             publication_drain: publication_drain_rx,
             completed: completed_rx,
+            truncated_reset: truncated_reset_rx,
         }
     }
     fn expect_completed(&self, expected_route: &[u64], expected_ack: bool) {
@@ -4182,4 +4190,362 @@ fn multi_file_multi_in_flight_out_of_order_ack_nack_and_restart_recovery() {
     restarted.shutdown();
     restarted.join();
     assert_eq!(fixture.saved_offsets(), final_offsets);
+}
+
+/// Scenario: a file is truncated in place (copytruncate) to shorter content and to zero bytes under `rotation.on_truncate: read_new`, then restarted.
+/// Guarantees: pre-truncate and post-truncate records are delivered, the epoch increments on each reset, and restart resumes from the post-truncate offset without replay.
+#[test]
+fn truncate_in_place_read_new_delivers_before_and_after() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    // Truncate in place (copytruncate style) to shorter content, then append more.
+    std::fs::write(&fixture.path, b"after-1\n").unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("first truncate reset"),
+        2
+    );
+    pipeline.next("after-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    fixture.append(b"after-2\n");
+    pipeline.next("after-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 16);
+
+    // Truncate in place to 0 bytes (empty replacement fingerprint), then write new content.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&fixture.path)
+        .unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("empty truncate reset"),
+        3
+    );
+    fixture.append(b"after-empty\n");
+    pipeline.next("after-empty").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 1);
+    let record = state.records().next().unwrap();
+    assert_eq!(record.file_epoch, 3);
+    assert_eq!(record.committed_offset, 12);
+    drop(store);
+
+    // Restart after truncate must resume at epoch 3 offset 12 without replaying post-truncate lines.
+    fixture.append(b"after-restart\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("after-restart").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 26);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 26);
+}
+
+/// Scenario: a file is truncated in place under the default `rotation.on_truncate: fail`.
+/// Guarantees: the receiver stops fail-closed on `Transition(Shrunk)` and preserves the last Acked offset.
+#[test]
+fn truncate_in_place_fail_stops_receiver() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    std::fs::write(&fixture.path, b"short\n").unwrap();
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop receiver");
+    assert!(error.contains("Transition(Shrunk)"), "{error}");
+    assert_eq!(fixture.saved_offset(), 18);
+}
+
+/// Scenario: a file is overwritten in place without shrinking (`Transition::Changed`) under both `read_new` and `fail`.
+/// Guarantees: `read_new` resets the epoch and delivers the overwritten content, while `fail` stops fail-closed with `Transition(Changed)`.
+#[test]
+fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
+    use std::io::{Seek, SeekFrom};
+
+    // Case 1: on_truncate=read_new resets epoch and reads the overwritten content from offset 0.
+    let mut fixture_read_new = Fixture::new(b"alpha-1\n");
+    fixture_read_new.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_read_new.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture_read_new, None);
+    pipeline.next("alpha-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before overwrite");
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+    assert_eq!(pipeline.snapshot().0, 8);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_read_new.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"omega-2\n").unwrap();
+    drop(file);
+
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("changed overwrite triggers reset"),
+        2
+    );
+    pipeline.next("omega-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture_read_new.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 8);
+
+    // Case 2: on_truncate=fail stops fail-closed on Transition(Changed).
+    let mut fixture_fail = Fixture::new(b"alpha-1\n");
+    fixture_fail.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture_fail, None);
+    pipeline.next("alpha-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before overwrite");
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+    assert_eq!(pipeline.snapshot().0, 8);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_fail.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"omega-2\n").unwrap();
+    drop(file);
+
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop on Changed");
+    assert!(error.contains("Transition(Changed)"), "{error}");
+    assert_eq!(fixture_fail.saved_offset(), 8);
+}
+
+/// Scenario: in-place truncation happens while an open batch holds a split fragment (`Continuation`) and speculative partial bytes remain buffered.
+/// Guarantees: `Truncating` seals and drains the open batch first, discards speculative continuation state, resets to epoch 2 with `FramingResume::Clean`, and delivers post-truncate lines.
+#[test]
+fn truncate_read_new_drains_open_batch_discards_partial_and_resets_continuation() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+
+    let mut fixture = Fixture::new(b"0123456789abcdefTAIL");
+    fixture.config["batch"] = serde_json::json!({
+        "max_records": 2,
+        "max_flush_period": "1h"
+    });
+    fixture.config["framing"] = serde_json::json!({
+        "max_line_bytes": "16B",
+        "max_record_bytes": "16B",
+        "max_log_size_behavior": "split"
+    });
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF with open batch and speculative tail");
+    assert!(pipeline.received.is_empty());
+
+    std::fs::write(&fixture.path, b"fresh\n").unwrap();
+    let split = pipeline
+        .received
+        .recv_timeout(LIMIT)
+        .expect("receive split fragment");
+    assert_eq!(split.body, "0123456789abcdef");
+    assert_eq!(split.rows.len(), 1);
+    split.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 16);
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("reset after open batch drain"),
+        2
+    );
+
+    // Wait until the worker reads `"fresh\n"` into its open batch (cumulative frame count 2), then drain cleanly.
+    let deadline = Instant::now() + LIMIT;
+    while pipeline.snapshot() != (0, 2) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fresh frame"
+        );
+        std::thread::yield_now();
+    }
+    pipeline.shutdown();
+    pipeline.next("fresh").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let record = state.records().next().unwrap();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 6);
+    assert_eq!(record.framing_resume, cp::FramingResume::Clean);
+}
+
+/// Scenario: shutdown drain arrives during `Truncating` while an open pre-truncate batch is in flight, and a partial WAL write interrupts `ResetAfterTruncate`.
+/// Guarantees: drain during `Truncating` finishes pre-truncate delivery without resetting the epoch, and `append_durable` resolves `PendingWrite` before resuming at epoch 2.
+#[test]
+fn truncate_read_new_handles_drain_and_pending_wal_write() {
+    // Case 1: drain during Truncating finishes pre-truncate delivery and exits cleanly.
+    let mut fixture_drain = Fixture::new(b"before-1\n");
+    fixture_drain.config["batch"] = serde_json::json!({
+        "max_records": 2,
+        "max_flush_period": "1h"
+    });
+    fixture_drain.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_drain.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture_drain, None);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+    std::fs::write(&fixture_drain.path, b"short\n").unwrap();
+    let held = pipeline.next("before-1");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Queued);
+    held.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.join();
+    let store = fixture_drain.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 1);
+    assert_eq!(record.committed_offset, 9);
+
+    // Case 2: partial WAL write during ResetAfterTruncate settles via retry backoff.
+    let mut fixture_wal = Fixture::new(b"before-1\n");
+    fixture_wal.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_wal.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture_wal.config["retry"] = serde_json::json!({
+        "initial_backoff": "20ms",
+        "max_backoff": "20ms"
+    });
+    let pipeline = Pipeline::start(&fixture_wal, None);
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    pipeline.send_worker_command(super::runtime_worker::Command::InjectPartialWrite(12));
+    assert_eq!(pipeline.snapshot().0, 9);
+
+    std::fs::write(&fixture_wal.path, b"after-1\n").unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset after pending write resolution"),
+        2
+    );
+    pipeline.next("after-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture_wal.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 8);
+}
+
+/// Scenario: in a multi-file receiver with `on_truncate: read_new`, one file truncates in place while a sibling file continues receiving appends.
+/// Guarantees: only the truncated file increments its epoch and resets to offset zero, while the sibling keeps its epoch and delivers continuously.
+#[test]
+fn multi_file_truncate_read_new_isolates_reset_to_truncated_file() {
+    let mut fixture = Fixture::new(b"alpha-old-line\n");
+    fixture.multifile();
+    let peer = fixture.temp.path().join("peer.log");
+    std::fs::write(&peer, b"peer-1\n").unwrap();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).expect("initial row");
+        seen.push(batch.body.clone());
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["alpha-old-line", "peer-1"]);
+    pipeline.wait_for_file_eofs(2);
+
+    std::fs::write(&fixture.path, b"alpha-new\n").unwrap();
+    append_file(&peer, b"peer-2\n");
+    let mut post = Vec::new();
+    while post.len() < 2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).expect("post row");
+        post.push(batch.body.clone());
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    post.sort();
+    assert_eq!(post, vec!["alpha-new", "peer-2"]);
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("alpha truncate reset"),
+        2
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 2);
+    let alpha_path = fixture.path.to_str().unwrap();
+    let peer_path = peer.to_str().unwrap();
+    let mut by_path = std::collections::BTreeMap::new();
+    for rec in state.records() {
+        let p = String::from_utf8(rec.advisory_path.stored_path_bytes().to_vec()).unwrap();
+        let _ = by_path.insert(p, (rec.file_epoch, rec.committed_offset));
+    }
+    assert_eq!(by_path[alpha_path], (2, 10));
+    assert_eq!(by_path[peer_path], (1, 14));
 }

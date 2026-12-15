@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::{PathPolicy, ValidatedInputs},
+    config::{PathPolicy, TruncatePolicy, ValidatedInputs},
     delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, RetainedBatch, SendOutcome},
     discovery::{
         Observation, ProbeBudget, ScanCompletion, ScanLimits, ScanReason, Scanner,
@@ -14,12 +14,12 @@ use super::{
     },
     identity::{
         Admission, AssociationScan, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
-        PreparedAdmission,
+        PreparedAdmission, ReaderSeed,
         decision::{Anchor, Context, Decision},
-        lease::{LeaseError, LeaseRegistry},
+        lease::{LeaseError, LeaseGuard, LeaseRegistry},
     },
     scheduler::{
-        Permission, ReaderKey, Reason, Scheduler,
+        BatchSink, Permission, ReaderKey, Reason, Scheduler, Transition,
         batch::Batcher,
         io::{LinuxIo, ReaderIo},
     },
@@ -29,13 +29,14 @@ use super::{
 };
 use futures::FutureExt;
 use otel_arrow_dfe_engine::control::CallData;
-use otel_arrow_dfe_filelog_checkpoint::FileId;
+use otel_arrow_dfe_filelog_checkpoint::{self as cp, FileId, store::Durability};
 use smallvec::SmallVec;
 use std::{
     cell::RefCell,
     collections::HashMap,
     ffi::CString,
     fs::File,
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::Arc,
@@ -76,6 +77,8 @@ pub(super) enum Command {
     CheckReopen(flume::Sender<Result<(), FileAccessError>>),
     #[cfg(test)]
     Evict,
+    #[cfg(test)]
+    InjectPartialWrite(usize),
     Sent(Correlation, SendOutcome),
     Completion(CallData, bool),
 }
@@ -97,19 +100,12 @@ impl Source {
         scanner.open_reserved(&self.path, || self.pin(cancel), || cancel.is_cancelled())
     }
 
-    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+    fn open_verified_parent(&self) -> Result<File, FileAccessError> {
         let parent = self.path.parent().ok_or(FileAccessError::InvalidName)?;
-        let name = CString::new(
-            self.path
-                .file_name()
-                .ok_or(FileAccessError::InvalidName)?
-                .as_bytes(),
-        )
-        .map_err(|_| FileAccessError::InvalidName)?;
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
         // The lexical root may be an alias. Check that it still names the
         // discovered directory, then pin the verified physical parent without
-        // following any replacement symlink. Open the leaf relative to that fd.
+        // following any replacement symlink.
         if parent != self.resolved_parent {
             let current_parent = FileLocator::from_metadata(&std::fs::metadata(parent)?);
             if current_parent != self.parent_locator {
@@ -133,6 +129,23 @@ impl Source {
                 actual: opened_parent,
             });
         }
+        Ok(directory)
+    }
+
+    /// Returns whether the verified parent directory still has the locator observed at discovery.
+    fn parent_unchanged(&self) -> bool {
+        self.open_verified_parent().is_ok()
+    }
+
+    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+        let name = CString::new(
+            self.path
+                .file_name()
+                .ok_or(FileAccessError::InvalidName)?
+                .as_bytes(),
+        )
+        .map_err(|_| FileAccessError::InvalidName)?;
+        let directory = self.open_verified_parent()?;
         PinnedSource::open_at(
             &directory,
             &name,
@@ -335,7 +348,7 @@ impl Pending {
         backoff: Duration,
         on_drain: impl FnMut(),
         #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
-    ) -> Result<Vec<CommittedAdmission>, Failure> {
+    ) -> Result<Vec<(TrackedId, CommittedAdmission)>, Failure> {
         let selected = owner.select_batch(std::mem::take(&mut self.plans))?;
         // A multi-member group consists only of net-new registrations.
         // Hence capacity can reject only a suffix, never a hole in the group.
@@ -346,6 +359,7 @@ impl Pending {
             self.commit = false;
             return Ok(Vec::new());
         }
+        let mut tracked_ids = Vec::with_capacity(selected.ready.len());
         let mut changes = Vec::with_capacity(selected.ready.len());
         for (member, plan) in self.offer.members.iter().zip(&selected.ready) {
             let quarantine = matches!(
@@ -355,10 +369,12 @@ impl Pending {
                     ..
                 }
             );
+            let tracked_id = TrackedId(*next_tracked);
+            tracked_ids.push(tracked_id);
             changes.push(AdmissionChange {
                 token: member.token,
                 file: TrackedFile {
-                    id: TrackedId(*next_tracked),
+                    id: tracked_id,
                     locator: member.source.locator,
                     binding: Some(member.source.path.clone()),
                     role: if quarantine {
@@ -402,7 +418,7 @@ impl Pending {
                 AdmissionError::Preflight(error) => Failure::from(error),
                 AdmissionError::Commit(error) => error,
             })?;
-        Ok(outcomes)
+        Ok(tracked_ids.into_iter().zip(outcomes).collect())
     }
 }
 
@@ -852,6 +868,62 @@ fn startup_send(
     }
 }
 
+struct ReaderEntry {
+    file_id: FileId,
+    tracked_id: TrackedId,
+    epoch: u32,
+    locator: FileLocator,
+    lifecycle: ReaderLifecycle,
+}
+
+enum ReaderLifecycle {
+    Normal,
+    Truncating,
+    Failing(String),
+}
+
+struct PendingTruncateProbe {
+    file_id: FileId,
+    tracked_id: TrackedId,
+    locator: FileLocator,
+    source: Source,
+    lease: LeaseGuard,
+    old_epoch: u32,
+    next_epoch: u32,
+    advisory_path: cp::AdvisoryPath,
+    retry_at: Instant,
+    attempts: u32,
+}
+
+fn is_not_found_error(error: &FileAccessError) -> bool {
+    error
+        .os_error()
+        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn is_transient_probe_error(error: &FileAccessError) -> bool {
+    if matches!(error, FileAccessError::PolicyUnavailable(_)) {
+        return true;
+    }
+    error.os_error().is_some_and(|e| {
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+            || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    })
+}
+
+fn truncate_probe_backoff(attempts: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = attempts.min(10);
+    initial.saturating_mul(1u32 << shift).min(max)
+}
+
+fn now_unix_nano() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX.into()) as u64
+}
+
 pub(super) fn run(
     startup: WorkerInputs,
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
@@ -886,13 +958,7 @@ pub(super) fn run(
         }
         Instant::now()
     };
-    let batcher = Batcher::new(&settings, worker_now, || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(u64::MAX.into()) as u64
-    });
+    let batcher = Batcher::new(&settings, worker_now, now_unix_nano);
     let mut delivery = Delivery::new(batcher, &settings)?;
     let sources = RefCell::new(HashMap::<ReaderKey, Source>::new());
     // Path matchers own mutable regex scratch, so each worker needs its own policy.
@@ -916,6 +982,11 @@ pub(super) fn run(
         worker_now(),
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
+    let probe_initial_backoff = settings.settings().retry.initial_backoff;
+    let store_backoff = settings.settings().retry.max_backoff;
+    let on_truncate = settings.settings().rotation.on_truncate;
+    let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
+    let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     let tracked_limit = usize::try_from(settings.settings().limits.max_tracked_files)?;
     let (discovery_pause, delivery_paused) = tokio::sync::watch::channel(false);
     let setup = ScannerSetup::new(
@@ -947,6 +1018,8 @@ pub(super) fn run(
             .map(|clock| clock.now.clone());
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
+    let mut reader_entries = HashMap::<ReaderKey, ReaderEntry>::new();
+    let mut pending_truncates = Vec::<PendingTruncateProbe>::new();
     let mut next_tracked = 0u64;
     let mut pending: Option<Pending> = None;
     let mut warnings = AdmissionWarnings::default();
@@ -1093,14 +1166,16 @@ pub(super) fn run(
                             group.stale_admissions = 0;
                             group.commit = false;
                         }
-                        for (mut member, outcome) in
+                        for (mut member, (tracked_id, outcome)) in
                             group.offer.members.drain(..outcomes.len()).zip(outcomes)
                         {
                             match outcome {
                                 CommittedAdmission::Reader(seed) => {
                                     let id = seed.file_id;
+                                    let locator = seed.lease.locator();
                                     let record =
                                         owner.state()?.get(&id).ok_or("missing registered file")?;
+                                    let epoch = record.file_epoch;
                                     let key = scheduler
                                         .admit(seed)
                                         .map_err(|_| "reader admission failed")?;
@@ -1110,12 +1185,22 @@ pub(super) fn run(
                                         .register(
                                             key,
                                             id,
-                                            record.file_epoch,
+                                            epoch,
                                             record.committed_offset,
                                             record.framing_resume,
                                             &record.advisory_path,
                                         )?;
                                     let _ = readers.insert(id, key);
+                                    let _ = reader_entries.insert(
+                                        key,
+                                        ReaderEntry {
+                                            file_id: id,
+                                            tracked_id,
+                                            epoch,
+                                            locator,
+                                            lifecycle: ReaderLifecycle::Normal,
+                                        },
+                                    );
                                     member.source.fingerprint = Vec::new();
                                     let _ = sources.borrow_mut().insert(key, member.source);
                                 }
@@ -1144,8 +1229,281 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
-        let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
+        if draining {
+            for pending_probe in pending_truncates.drain(..) {
+                pending_probe.lease.release()?;
+            }
+        }
+        let mut failing_pending = false;
         if let Some(sink) = delivery.builder_mut(now) {
+            let failing_key = reader_entries.iter().find_map(|(&key, entry)| {
+                matches!(entry.lifecycle, ReaderLifecycle::Failing(_)).then_some((key, entry.epoch))
+            });
+            if let Some((key, epoch)) = failing_key {
+                failing_pending = true;
+                sink.builder.seal()?;
+                if sink.builder.retained().is_none() && !sink.unresolved(key, epoch) {
+                    let reason = match &reader_entries[&key].lifecycle {
+                        ReaderLifecycle::Failing(reason) => reason.clone(),
+                        _ => unreachable!("checked failing reader"),
+                    };
+                    for pending_probe in pending_truncates.drain(..) {
+                        let _ = pending_probe.lease.release();
+                    }
+                    let _ = owner.sync_checkpoint()?;
+                    return Err(reason.into());
+                }
+            }
+        }
+        let mut truncate_cancelled = false;
+        if !failing_pending && !draining {
+            let mut ready_probes: Vec<(PendingTruncateProbe, Option<SourceFile>)> = Vec::new();
+            let truncating_keys: Vec<ReaderKey> = reader_entries
+                .iter()
+                .filter_map(|(&key, entry)| {
+                    matches!(entry.lifecycle, ReaderLifecycle::Truncating).then_some(key)
+                })
+                .collect();
+            if !truncating_keys.is_empty()
+                && let Some(sink) = delivery.builder_mut(now)
+            {
+                let any_unresolved = truncating_keys
+                    .iter()
+                    .any(|key| sink.unresolved(*key, reader_entries[key].epoch));
+                if any_unresolved {
+                    sink.builder.seal()?;
+                }
+                if sink.builder.retained().is_none() {
+                    for key in truncating_keys {
+                        let epoch = reader_entries[&key].epoch;
+                        if sink.unresolved(key, epoch) {
+                            continue;
+                        }
+                        let entry = reader_entries
+                            .remove(&key)
+                            .expect("checked truncating entry");
+                        let _ = readers.remove(&entry.file_id);
+                        let source = sources
+                            .borrow_mut()
+                            .remove(&key)
+                            .ok_or("missing truncating source")?;
+                        let record = owner
+                            .state()?
+                            .get(&entry.file_id)
+                            .ok_or("missing checkpoint")?;
+                        let old_epoch = record.file_epoch;
+                        let applied_resume = record.framing_resume;
+                        let advisory_path = record.advisory_path.clone();
+                        let next_epoch = old_epoch
+                            .checked_add(1)
+                            .ok_or("file epoch exhausted during truncate reset")?;
+                        let _ = scheduler.unpin(key);
+                        let (lease, handle) = scheduler
+                            .discard_for_reset(key, sink, applied_resume)
+                            .map_err(|e| format!("truncate reset retire: {e:?}"))?;
+                        ready_probes.push((
+                            PendingTruncateProbe {
+                                file_id: entry.file_id,
+                                tracked_id: entry.tracked_id,
+                                locator: entry.locator,
+                                source,
+                                lease,
+                                old_epoch,
+                                next_epoch,
+                                advisory_path,
+                                retry_at: now,
+                                attempts: 0,
+                            },
+                            handle,
+                        ));
+                    }
+                }
+            }
+            if delivery.builder().builder.retained().is_none()
+                && delivery.builder_mut(now).is_some()
+            {
+                let mut idx = 0;
+                while idx < pending_truncates.len() {
+                    if pending_truncates[idx].retry_at <= now {
+                        ready_probes.push((pending_truncates.swap_remove(idx), None));
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            for (mut pending_probe, handle) in ready_probes {
+                if delivery.is_draining() {
+                    pending_probe.lease.release()?;
+                    continue;
+                }
+                let probed = match handle {
+                    Some(file) => Some(probe_truncated_stream(
+                        &file,
+                        pending_probe.locator,
+                        ignored_header_bytes,
+                        fingerprint_bytes,
+                        &cancel,
+                    )),
+                    None => intake.budget.try_reserve().map(|_reservation| {
+                        pending_probe
+                            .source
+                            .open(&mut validator.borrow_mut(), &cancel)
+                            .and_then(|file| {
+                                probe_truncated_stream(
+                                    &file,
+                                    pending_probe.locator,
+                                    ignored_header_bytes,
+                                    fingerprint_bytes,
+                                    &cancel,
+                                )
+                            })
+                    }),
+                };
+                match probed {
+                    None => {
+                        let delay = truncate_probe_backoff(
+                            pending_probe.attempts,
+                            probe_initial_backoff,
+                            store_backoff,
+                        );
+                        pending_probe.attempts = pending_probe.attempts.saturating_add(1);
+                        pending_probe.retry_at = now
+                            .checked_add(delay)
+                            .ok_or("truncate probe retry deadline overflow")?;
+                        pending_truncates.push(pending_probe);
+                    }
+                    Some(Ok((observed_size, new_fingerprint))) => {
+                        let op = cp::Operation::ResetAfterTruncate(cp::ResetAfterTruncate {
+                            file_id: pending_probe.file_id,
+                            expected_active_epoch: pending_probe.old_epoch,
+                            observed_truncated_size: observed_size,
+                            resulting_epoch: pending_probe.next_epoch,
+                            new_committed_offset: 0,
+                            new_framing_resume: cp::FramingResume::Clean,
+                            new_fingerprint: new_fingerprint.clone(),
+                            reset_time_unix_nano: now_unix_nano(),
+                            reason_code: 1,
+                        });
+                        if let Err(error) = append_durable(
+                            &mut owner,
+                            vec![op],
+                            &mut endpoint,
+                            store_backoff,
+                            || {
+                                begin_drain(
+                                    &mut scheduler,
+                                    &mut delivery,
+                                    &mut pending,
+                                    &mut set_discovery_blocked,
+                                    #[cfg(test)]
+                                    probe.as_ref(),
+                                );
+                            },
+                        ) {
+                            let _ = pending_probe.lease.release();
+                            for leftover in pending_truncates.drain(..) {
+                                let _ = leftover.lease.release();
+                            }
+                            return Err(error);
+                        }
+                        otel_warn!(
+                            "filelog_receiver.truncated_reset",
+                            old_epoch = pending_probe.old_epoch,
+                            new_epoch = pending_probe.next_epoch,
+                            observed_size = observed_size,
+                            message = "Filelog detected truncation under on_truncate=read_new and reset to offset 0"
+                        );
+                        #[cfg(test)]
+                        if let Some(probe) = &probe {
+                            probe.truncated_reset(pending_probe.next_epoch);
+                        }
+                        if delivery.is_draining() {
+                            pending_probe.lease.release()?;
+                            continue;
+                        }
+                        let seed = ReaderSeed {
+                            decision: Decision::Resume(pending_probe.file_id),
+                            file_id: pending_probe.file_id,
+                            epoch: pending_probe.next_epoch,
+                            offset: 0,
+                            resume: cp::FramingResume::Clean,
+                            frontier: cp::CommittedFrontierWindow::empty(),
+                            fingerprint: new_fingerprint,
+                            lease: pending_probe.lease,
+                        };
+                        let new_key = scheduler
+                            .admit(seed)
+                            .map_err(|_| "reader re-admission after truncate failed")?;
+                        delivery
+                            .builder_mut(now)
+                            .ok_or("batcher unavailable")?
+                            .register(
+                                new_key,
+                                pending_probe.file_id,
+                                pending_probe.next_epoch,
+                                0,
+                                cp::FramingResume::Clean,
+                                &pending_probe.advisory_path,
+                            )?;
+                        let _ = readers.insert(pending_probe.file_id, new_key);
+                        let _ = reader_entries.insert(
+                            new_key,
+                            ReaderEntry {
+                                file_id: pending_probe.file_id,
+                                tracked_id: pending_probe.tracked_id,
+                                epoch: pending_probe.next_epoch,
+                                locator: pending_probe.locator,
+                                lifecycle: ReaderLifecycle::Normal,
+                            },
+                        );
+                        let _ = sources.borrow_mut().insert(new_key, pending_probe.source);
+                        scheduler.resume_sink();
+                    }
+                    Some(Err(error))
+                        if (matches!(error, FileAccessError::LocatorChanged { .. })
+                            || is_not_found_error(&error))
+                            && pending_probe.source.parent_unchanged() =>
+                    {
+                        // The truncated file was concurrently replaced or unlinked.
+                        pending_probe.lease.release()?;
+                        let _ = owner.sync_checkpoint()?;
+                    }
+                    Some(Err(error)) if is_transient_probe_error(&error) => {
+                        let delay = truncate_probe_backoff(
+                            pending_probe.attempts,
+                            probe_initial_backoff,
+                            store_backoff,
+                        );
+                        pending_probe.attempts = pending_probe.attempts.saturating_add(1);
+                        pending_probe.retry_at = now
+                            .checked_add(delay)
+                            .ok_or("truncate probe retry deadline overflow")?;
+                        pending_truncates.push(pending_probe);
+                    }
+                    Some(Err(FileAccessError::Cancelled)) => {
+                        pending_probe.lease.release()?;
+                        truncate_cancelled = true;
+                        break;
+                    }
+                    Some(Err(error)) => {
+                        let _ = pending_probe.lease.release();
+                        for leftover in pending_truncates.drain(..) {
+                            let _ = leftover.lease.release();
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        if truncate_cancelled {
+            break;
+        }
+        let draining = delivery.is_draining();
+        let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
+        if !failing_pending
+            && let Some(sink) = delivery.builder_mut(now)
+            && sink.builder.retained().is_none()
+        {
             let scheduling = Permission {
                 read: permission.read && !admission_priority,
                 process: permission.process && !admission_priority,
@@ -1179,6 +1537,9 @@ pub(super) fn run(
                     && matches!(turn.reason, Reason::Idle)
                     && sink.builder.retained().is_none()
                 {
+                    for pending_probe in pending_truncates.drain(..) {
+                        pending_probe.lease.release()?;
+                    }
                     let _ = owner.sync_checkpoint()?;
                     return Ok(WorkerExit::Drained);
                 }
@@ -1194,6 +1555,20 @@ pub(super) fn run(
                 Reason::Idle if turn.key.is_some() => Some(now),
                 Reason::Idle | Reason::Paused => scheduler.next_deadline(scheduling, sink),
                 Reason::Cancelled => break,
+                Reason::Transition(change @ (Transition::Shrunk | Transition::Changed)) => {
+                    let key = turn.key.ok_or("missing transition reader")?;
+                    let entry = reader_entries
+                        .get_mut(&key)
+                        .ok_or("missing transition reader entry")?;
+                    if on_truncate == TruncatePolicy::ReadNew {
+                        entry.lifecycle = ReaderLifecycle::Truncating;
+                    } else {
+                        entry.lifecycle = ReaderLifecycle::Failing(format!(
+                            "stable file reader stopped: Transition({change:?})"
+                        ));
+                    }
+                    Some(now)
+                }
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
@@ -1227,7 +1602,7 @@ pub(super) fn run(
                             #[cfg(test)]
                             true,
                             #[cfg(test)]
-                            &owner,
+                            &mut owner,
                             #[cfg(test)]
                             &readers,
                             #[cfg(test)]
@@ -1273,6 +1648,9 @@ pub(super) fn run(
                     && !admission_waiting_on_window
             })
             .map(|group| group.at);
+        let truncate_deadline = (intake_allowed && delivery.builder_mut(now).is_some())
+            .then(|| pending_truncates.iter().map(|p| p.retry_at).min())
+            .flatten();
         #[cfg(test)]
         if let Some(probe) = &probe {
             probe.retry_deadline(delivery.retry_deadline());
@@ -1291,6 +1669,7 @@ pub(super) fn run(
             .into_iter()
             .chain(delivery.next_deadline())
             .chain(admission_deadline)
+            .chain(truncate_deadline)
             .min();
         let next_input = match intake.wait(
             &mut endpoint,
@@ -1316,7 +1695,7 @@ pub(super) fn run(
                 #[cfg(test)]
                 false,
                 #[cfg(test)]
-                &owner,
+                &mut owner,
                 #[cfg(test)]
                 &readers,
                 #[cfg(test)]
@@ -1336,6 +1715,9 @@ pub(super) fn run(
             Err(e) => return Err(e.into()),
         }
     }
+    for pending_probe in pending_truncates.drain(..) {
+        pending_probe.lease.release()?;
+    }
     let _ = owner.sync_checkpoint()?;
     Ok(WorkerExit::Stopped)
 }
@@ -1349,7 +1731,7 @@ fn apply_command<I, C>(
     pause_discovery: &mut impl FnMut(bool),
     now: Instant,
     #[cfg(test)] during_publication: bool,
-    #[cfg(test)] owner: &IdentityOwner,
+    #[cfg(test)] owner: &mut IdentityOwner,
     #[cfg(test)] readers: &HashMap<FileId, ReaderKey>,
     #[cfg(test)] sources: &RefCell<HashMap<ReaderKey, Source>>,
     #[cfg(test)] intake: &Intake,
@@ -1375,6 +1757,10 @@ where
             scheduler
                 .evict_for_test(key, delivery.builder())
                 .map_err(|e| format!("eviction failed: {e:?}"))?;
+        }
+        #[cfg(test)]
+        Command::InjectPartialWrite(bytes) => {
+            owner.inject_write_failure_after(bytes);
         }
         #[cfg(test)]
         Command::CheckReopen(reply) => {
@@ -1444,6 +1830,75 @@ where
             );
         }
     }
+    Ok(())
+}
+
+/// Probe current truncated stream size and bounded prefix without entering decoding or framing.
+fn probe_truncated_stream(
+    source: &SourceFile,
+    expected: FileLocator,
+    ignored_header_bytes: u64,
+    fingerprint_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<(u64, Vec<u8>), FileAccessError> {
+    let meta = source.metadata(|| cancel.is_cancelled())?;
+    let actual = FileLocator::from_metadata(&meta);
+    if actual != expected {
+        return Err(FileAccessError::LocatorChanged { actual });
+    }
+    let observed_size = meta.len();
+    let mut buf = vec![0u8; fingerprint_bytes];
+    let mut count = 0usize;
+    let mut interrupted = 0u8;
+    while count < buf.len() {
+        let position = ignored_header_bytes
+            .checked_add(count as u64)
+            .ok_or(FileAccessError::InvalidRange)?;
+        match source.read_at(position, &mut buf[count..], || cancel.is_cancelled()) {
+            Ok(0) => break,
+            Ok(n) => count += n,
+            Err(error)
+                if error
+                    .os_error()
+                    .is_some_and(|e| e.kind() == ErrorKind::Interrupted)
+                    && interrupted < 8 =>
+            {
+                interrupted += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    buf.truncate(count);
+    Ok((observed_size, buf))
+}
+
+/// Append a required durability-synced lifecycle operation, settling any pending WAL write.
+fn append_durable(
+    owner: &mut IdentityOwner,
+    operations: Vec<cp::Operation>,
+    endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+    backoff: Duration,
+    mut on_drain: impl FnMut(),
+) -> Result<(), Failure> {
+    let mut result = owner.append_checkpoint(operations, Durability::Sync);
+    while matches!(result, Err(IdentityError::PendingWrite(_))) {
+        let retry_at = Instant::now()
+            .checked_add(backoff)
+            .ok_or("checkpoint retry deadline overflow")?;
+        match endpoint.next_until(false, Some(retry_at))? {
+            Input::Command(Command::Drain) => on_drain(),
+            Input::Deadline => {}
+            _ => return Err("unexpected input while settling lifecycle checkpoint".into()),
+        }
+        result = owner.resolve_pending().and_then(|resolved| {
+            if resolved.admissions.is_empty() {
+                Ok(resolved.receipt)
+            } else {
+                Err(IdentityError::StalePlan)
+            }
+        });
+    }
+    let _ = result?;
     Ok(())
 }
 
@@ -1978,4 +2433,93 @@ fn literal_lookup_classifies_invalid_names() {
         lookup_literal(&mut scanner, &budget, || cancel.is_cancelled(), &overlong),
         Err((ScanReason::Limit, None))
     ));
+}
+
+/// Scenario: `probe_truncated_stream` reads a truncated file with an ignored header offset, an empty file, and a mismatched locator.
+/// Guarantees: bounded prefixes respect `ignored_header_bytes`, empty files return size zero with an empty fingerprint, and locator mismatches return `LocatorChanged`.
+#[cfg(test)]
+#[test]
+fn probe_truncated_stream_handles_header_offset_empty_and_locator_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.log");
+    std::fs::write(&file, b"HDR:payload-bytes").unwrap();
+    let mut scanner = test_scanner(&file, 1);
+    let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
+    let cancel = workers.cancellation();
+    let source = lookup_literal(
+        &mut scanner,
+        &ProbeBudget::default(),
+        || cancel.is_cancelled(),
+        &file,
+    )
+    .unwrap();
+    let opened = source.open(&mut scanner, &cancel).unwrap();
+
+    let (size, fp) = probe_truncated_stream(&opened, source.locator, 4, 7, &cancel).unwrap();
+    assert_eq!(size, 17);
+    assert_eq!(fp, b"payload");
+
+    let wrong = FileLocator {
+        device: source.locator.device,
+        inode: source.locator.inode.wrapping_add(1),
+    };
+    assert!(matches!(
+        probe_truncated_stream(&opened, wrong, 0, 16, &cancel),
+        Err(FileAccessError::LocatorChanged { actual }) if actual == source.locator
+    ));
+
+    std::fs::write(&file, b"").unwrap();
+    let (empty_size, empty_fp) =
+        probe_truncated_stream(&opened, source.locator, 4, 16, &cancel).unwrap();
+    assert_eq!(empty_size, 0);
+    assert!(empty_fp.is_empty());
+}
+
+/// Scenario: truncate probe error helpers classify `NotFound`, transient OS/policy errors, terminal errors, and backoff growth.
+/// Guarantees: `NotFound` and transient conditions are distinguished from terminal errors and retry backoff is bounded by `max`.
+#[cfg(test)]
+#[test]
+fn probe_error_classifiers_distinguish_not_found_transient_and_terminal() {
+    let not_found = FileAccessError::Io(std::io::Error::from(ErrorKind::NotFound));
+    assert!(is_not_found_error(&not_found));
+    assert!(!is_transient_probe_error(&not_found));
+
+    let would_block = FileAccessError::Io(std::io::Error::from(ErrorKind::WouldBlock));
+    let interrupted = FileAccessError::Io(std::io::Error::from(ErrorKind::Interrupted));
+    let emfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+    let enfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::ENFILE));
+    let policy_unavailable =
+        FileAccessError::PolicyUnavailable(std::io::Error::from(ErrorKind::Other));
+    for err in [would_block, interrupted, emfile, enfile, policy_unavailable] {
+        assert!(!is_not_found_error(&err));
+        assert!(is_transient_probe_error(&err));
+    }
+
+    let denied = FileAccessError::Io(std::io::Error::from(ErrorKind::PermissionDenied));
+    assert!(!is_not_found_error(&denied));
+    assert!(!is_transient_probe_error(&denied));
+    assert!(!is_transient_probe_error(&FileAccessError::NotRegular));
+
+    let initial = Duration::from_millis(50);
+    let max = Duration::from_millis(300);
+    assert_eq!(
+        truncate_probe_backoff(0, initial, max),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        truncate_probe_backoff(1, initial, max),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        truncate_probe_backoff(2, initial, max),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        truncate_probe_backoff(3, initial, max),
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        truncate_probe_backoff(99, initial, max),
+        Duration::from_millis(300)
+    );
 }
