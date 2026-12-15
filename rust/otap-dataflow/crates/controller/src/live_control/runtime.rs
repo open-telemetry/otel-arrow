@@ -103,8 +103,7 @@ impl<
             deployment_generation,
         };
         let thread_id = if matches!(launch, PipelineLaunch::Observability(..)) {
-            // Logical thread ID 0 is reserved for observability; CPU affinity uses core_id.
-            0
+            OBSERVABILITY_THREAD_ID
         } else {
             self.next_thread_id()
         };
@@ -392,7 +391,10 @@ impl<
             self.state_changed.notify_all();
 
             let shutdown_sender = if should_shutdown {
-                Some(launched.control_sender)
+                state
+                    .runtime_instances
+                    .get_mut(&launched.pipeline_key)
+                    .and_then(|instance| instance.control_sender.take())
             } else {
                 None
             };
@@ -410,9 +412,12 @@ impl<
             // Send shutdown after releasing the state lock to avoid lock contention or deadlocks.
             let deadline =
                 shutdown_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-            if let Err(err) =
-                sender.try_send_shutdown(deadline, "global shutdown (late registration)".to_owned())
-            {
+            if let Err(err) = self.send_global_shutdown(
+                &launched.pipeline_key,
+                sender,
+                deadline,
+                "global shutdown (late registration)",
+            ) {
                 otel_warn!(
                     "otelcol.pipeline.shutdown.dispatch_failed",
                     pipeline_group_id = %launched.pipeline_key.pipeline_group_id,
@@ -421,8 +426,6 @@ impl<
                     error = ?err,
                     message = "Failed to dispatch global shutdown to pipeline instance.",
                 );
-            } else {
-                self.release_instance_control_sender(&launched.pipeline_key);
             }
         }
 
@@ -1320,29 +1323,29 @@ impl<
 
     /// Waits for fenced recovery workers without delaying shutdown dispatch to healthy producers.
     fn wait_for_cancelled_recoveries(&self, deadline: Instant) {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (mut state, wait) = self
-            .state_changed
-            .wait_timeout_while(
-                state,
-                deadline.saturating_duration_since(Instant::now()),
-                |state| {
-                    state
-                        .runtime_recoveries
-                        .values()
-                        .any(|r| r.worker_id.is_some())
-                },
-            )
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if wait.timed_out() {
-            let _ = state.first_error.get_or_insert_with(|| {
-                "timed out waiting for cancelled runtime recovery".to_owned()
-            });
-            state.instance_wait_released = true;
-            self.state_changed.notify_all();
+        let mut next_retry = Instant::now();
+        while state
+            .runtime_recoveries
+            .values()
+            .any(|r| r.worker_id.is_some())
+        {
+            if Instant::now() >= deadline {
+                let _ = state.first_error.get_or_insert_with(|| {
+                    "timed out waiting for cancelled runtime recovery".to_owned()
+                });
+                state.instance_wait_released = true;
+                self.state_changed.notify_all();
+                break;
+            }
+            #[cfg(test)]
+            if let Some(started) = state.recovery_shutdown_wait_started.take() {
+                let _ = started.send(deadline);
+            }
+            state = self.wait_for_shutdown_progress(state, deadline, &mut next_retry);
         }
     }
 
@@ -1668,6 +1671,12 @@ impl<
             }
 
             let Some(sender) = instance.control_sender.clone() else {
+                if state.launching_instances.contains_key(deployed_key) {
+                    return Err(format!(
+                        "pipeline instance {} is not registered",
+                        deployed_instance_label(deployed_key)
+                    ));
+                }
                 // Shutdown is already pending. Callers still wait for exit
                 // under their completion deadline; do not send a second stop.
                 return Ok(());
@@ -1742,6 +1751,7 @@ impl<
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next_retry = Instant::now();
         loop {
             if !state.pending_instance_failures.contains(deployed_key) {
                 match state.runtime_instance(deployed_key) {
@@ -1762,21 +1772,17 @@ impl<
                 }
             }
 
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if Instant::now() >= deadline {
                 return Err(format!(
                     "timed out waiting for pipeline {} to shut down before system observability shutdown",
                     deployed_instance_label(deployed_key)
                 ));
-            };
+            }
             #[cfg(test)]
             if let Some(started) = state.shutdown_exit_wait_started.take() {
                 let _ = started.send(deployed_key.clone());
             }
-            let (next_state, _) = self
-                .state_changed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next_state;
+            state = self.wait_for_shutdown_progress(state, deadline, &mut next_retry);
         }
     }
 
@@ -1788,6 +1794,12 @@ impl<
         reason: &str,
     ) -> Result<(), String> {
         let drain_deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let drain_deadline = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .global_shutdown_deadline
+            .map_or(drain_deadline, |global| global.min(drain_deadline));
         self.request_instance_shutdown_until(deployed_key, drain_deadline, reason)?;
         self.wait_for_instance_exit(
             deployed_key,
@@ -1809,6 +1821,72 @@ impl<
         if let Some(instance) = state.runtime_instances.get_mut(deployed_key) {
             instance.control_sender = None;
         }
+    }
+
+    /// Dispatch outside the state lock with exclusive ownership of the sender.
+    /// Only backpressure is retried automatically; a closed queue cannot recover.
+    fn send_global_shutdown(
+        &self,
+        key: &DeployedPipelineKey,
+        sender: Arc<dyn PipelineAdminSender>,
+        deadline: Instant,
+        reason: &str,
+    ) -> Result<(), String> {
+        let Err(error) = sender.try_send_shutdown(deadline, reason.to_owned()) else {
+            return Ok(());
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(instance) = state.runtime_instances.get_mut(key) {
+            match &instance.lifecycle {
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => return Ok(()),
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(exit)) => {
+                    return Err(exit.message.clone());
+                }
+                RuntimeInstanceLifecycle::Active => {}
+            }
+            let observability = key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
+                && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
+            if !observability
+                && matches!(error, EngineError::ChannelSendError { closed: false, .. })
+            {
+                _ = state.producer_shutdown_retries.insert(key.clone(), sender);
+                self.state_changed.notify_all();
+            } else {
+                instance.control_sender = Some(sender);
+            }
+        }
+        Err(error.to_string())
+    }
+
+    /// Capacity changes do not wake the controller condvar. While any queue is full,
+    /// retry all such producers, not just the producer or recovery worker being awaited.
+    fn wait_for_shutdown_progress<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, ControllerRuntimeState>,
+        completion_deadline: Instant,
+        next_retry: &mut Instant,
+    ) -> MutexGuard<'a, ControllerRuntimeState> {
+        let now = Instant::now();
+        let mut wake = completion_deadline;
+        if !state.producer_shutdown_retries.is_empty()
+            && let Some(drain) = state.global_shutdown_deadline
+            && now < drain
+        {
+            if now >= *next_retry {
+                let retries = std::mem::take(&mut state.producer_shutdown_retries);
+                drop(state);
+                for (key, sender) in retries {
+                    let _ = self.send_global_shutdown(&key, sender, drain, "global shutdown");
+                }
+                *next_retry = Instant::now() + Duration::from_millis(10);
+                return self.state.lock().unwrap_or_else(|p| p.into_inner());
+            }
+            wake = wake.min(*next_retry);
+        }
+        self.state_changed
+            .wait_timeout(state, wake.saturating_duration_since(now))
+            .unwrap_or_else(|p| p.into_inner())
+            .0
     }
 
     /// Requests shutdown for every currently active runtime instance.
@@ -1844,7 +1922,7 @@ impl<
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let coordinator_active = state.global_shutdown_coordinators > 0;
-            let mut producer_senders = Vec::new();
+            let mut producer_senders: Vec<_> = state.producer_shutdown_retries.drain().collect();
             let mut observability_senders = Vec::new();
 
             for (deployed_key, instance) in &mut state.runtime_instances {
@@ -1861,8 +1939,8 @@ impl<
                         // asynchronous observability-shutdown coordinator.
                         observability_senders.push((deployed_key.clone(), sender));
                     }
-                } else if let Some(sender) = &instance.control_sender {
-                    producer_senders.push((deployed_key.clone(), sender.clone()));
+                } else if let Some(sender) = instance.control_sender.take() {
+                    producer_senders.push((deployed_key.clone(), sender));
                 }
             }
             let producer_keys: Vec<_> = state.active_producer_keys().cloned().collect();
@@ -1907,38 +1985,13 @@ impl<
         observability_senders.sort_by_key(|(deployed_key, _)| sort_key(deployed_key));
 
         let mut failures: HashMap<DeployedPipelineKey, String> = HashMap::new();
-        let dispatch =
-            |senders: Vec<(DeployedPipelineKey, Arc<dyn PipelineAdminSender>)>,
-             failures: &mut HashMap<DeployedPipelineKey, String>| {
-                for (deployed_key, sender) in senders {
-                    if let Err(err) =
-                        sender.try_send_shutdown(deadline, "global shutdown".to_owned())
-                    {
-                        // A failed send can race with the runtime thread exiting after
-                        // the snapshot was taken. Treat clean exit as success, report a
-                        // terminal runtime error if one was recorded, and otherwise keep
-                        // the retained sender so a later shutdown-all can retry it.
-                        match self.instance_exit(&deployed_key) {
-                            Some(RuntimeInstanceExit::Success) => {
-                                self.release_instance_control_sender(&deployed_key);
-                            }
-                            Some(RuntimeInstanceExit::Error(error)) => {
-                                _ = failures.insert(deployed_key, error.message);
-                            }
-                            None => {
-                                _ = failures.insert(deployed_key, err.to_string());
-                            }
-                        }
-                    } else {
-                        // After a successful send, the controller should not send
-                        // another shutdown message to this same active instance.
-                        self.release_instance_control_sender(&deployed_key);
-                    }
-                }
-            };
-
-        dispatch(producer_senders, &mut failures);
-        self.wait_for_cancelled_recoveries(deadline);
+        for (key, sender) in producer_senders {
+            if let Err(error) = self.send_global_shutdown(&key, sender, deadline, "global shutdown")
+            {
+                _ = failures.insert(key, error);
+            }
+        }
+        self.wait_for_cancelled_recoveries(pipeline_shutdown_completion_deadline(deadline));
 
         if coordinator_reserved {
             let restore_senders = observability_senders.clone();
@@ -2377,8 +2430,12 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while !state.instance_wait_released
-            && (!state.global_shutdown_requested || state.active_producer_keys().next().is_some())
+            && (!state.global_shutdown_requested || state.has_pending_producer_work())
         {
+            #[cfg(test)]
+            if let Some(started) = state.producer_drain_wait_started.take() {
+                let _ = started.send(());
+            }
             state = self
                 .state_changed
                 .wait(state)

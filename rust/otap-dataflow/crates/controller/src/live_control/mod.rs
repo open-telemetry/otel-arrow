@@ -36,7 +36,7 @@ use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod execution;
@@ -57,6 +57,9 @@ use self::state::{
 pub(crate) use self::state::{
     LogicalPipelineDeployment, PanicReport, RuntimeInstanceError, RuntimeInstanceExit,
 };
+
+/// Logical diagnostic thread ID; CPU affinity is selected independently by core ID.
+const OBSERVABILITY_THREAD_ID: usize = 0;
 
 /// Bounded time for a runtime thread to finish after its graceful drain deadline.
 ///
@@ -262,7 +265,7 @@ impl<
                 next_rollout_id: 0,
                 next_shutdown_id: 0,
                 next_placement_generation: 1,
-                next_thread_id: 1,
+                next_thread_id: OBSERVABILITY_THREAD_ID + 1,
                 next_recovery_id: 0,
                 next_pipeline_operation_reservation_id: 0,
                 first_error: None,
@@ -272,9 +275,12 @@ impl<
                 #[cfg(test)]
                 producer_drain_wait_started: None,
                 #[cfg(test)]
+                recovery_shutdown_wait_started: None,
+                #[cfg(test)]
                 shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
                 global_shutdown_deadline: None,
+                producer_shutdown_retries: HashMap::new(),
                 global_shutdown_coordinators: 0,
                 controller_telemetry_pending: false,
             }),
@@ -374,6 +380,7 @@ impl<
             return false;
         }
         instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
+        _ = state.producer_shutdown_retries.remove(pipeline_key);
         state.active_instances = state.active_instances.saturating_sub(1);
         let logical_pipeline_key = PipelineKey::new(
             pipeline_key.pipeline_group_id.clone(),

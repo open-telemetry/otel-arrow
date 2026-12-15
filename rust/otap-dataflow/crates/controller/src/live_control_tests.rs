@@ -6663,6 +6663,7 @@ fn delete_pipeline_rejects_unfinished_launch_and_exit() {
         key,
         RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
     );
+    assert!(runtime.wait_for_global_shutdown_completion());
     assert!(
         matches!(during_launch, Err(ControlPlaneError::RolloutConflict)),
         "delete during launch: {during_launch:?}"
@@ -11987,6 +11988,260 @@ fn rollout_reservation_preserves_cancelled_recovery_work() {
     );
 }
 
+fn held_recovery(runtime: &ControllerRuntime<()>) -> (PipelineKey, usize) {
+    let key = (PipelineKey::new("g1".into(), "p1".into()), 0);
+    let mut state = runtime.state.lock().expect("state");
+    let bindings = Arc::clone(&state.latest_context_bindings);
+    _ = state.runtime_recoveries.insert(
+        key.clone(),
+        RuntimeRecoveryState {
+            serving_generation: 0,
+            context_bindings: bindings,
+            restart_count: 0,
+            ready_since: None,
+            worker_id: Some(0),
+            candidate_generation: None,
+            cancel_requested: false,
+        },
+    );
+    key
+}
+
+fn release_held_recovery(runtime: &ControllerRuntime<()>, key: &(PipelineKey, usize)) {
+    let mut state = runtime.state.lock().expect("state");
+    state
+        .runtime_recoveries
+        .get_mut(key)
+        .expect("held worker")
+        .worker_id = None;
+    runtime.state_changed.notify_all();
+}
+
+/// Scenario: recovery owns the only remaining lifecycle work, first as a worker and then as a deferred failure.
+/// Guarantees: the control plane reports pending work in both states, but not for an idle recovery record.
+#[test]
+fn global_shutdown_admin_liveness_includes_recovery_ownership() {
+    let runtime = test_runtime(&empty_engine_config());
+    let control = runtime.control_plane();
+    let key = held_recovery(&runtime);
+    assert!(control.has_active_instances(), "worker in backoff");
+    release_held_recovery(&runtime, &key);
+    assert!(!control.has_active_instances(), "idle recovery record");
+    {
+        let mut state = runtime.state.lock().expect("state");
+        let bindings = Arc::clone(&state.latest_context_bindings);
+        _ = state.deferred_runtime_recoveries.insert(
+            deployed_key("g1", "p1", 0, 0),
+            (
+                bindings,
+                RuntimeInstanceError::runtime("deferred failure".into()),
+            ),
+        );
+    }
+    assert!(control.has_active_instances(), "deferred recovery");
+}
+
+/// Scenario: explicit shutdown is underway and only a cancelled producer recovery worker remains.
+/// Guarantees: the main thread stays parked until recovery releases its worker token.
+#[test]
+fn global_shutdown_park_waits_for_recovery_release() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = held_recovery(&runtime);
+    let (tx, rx) = std_mpsc::channel();
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.global_shutdown_requested = true;
+        state
+            .runtime_recoveries
+            .get_mut(&key)
+            .expect("held worker")
+            .cancel_requested = true;
+        state.producer_drain_wait_started = Some(tx);
+    }
+    let waited = thread::scope(|scope| {
+        let parked = scope.spawn(|| {
+            runtime.wait_until_global_shutdown_drains_or_released();
+            drop(
+                runtime
+                    .state
+                    .lock()
+                    .expect("state")
+                    .producer_drain_wait_started
+                    .take(),
+            );
+        });
+        let waited = rx.recv_timeout(Duration::from_secs(30));
+        release_held_recovery(&runtime, &key);
+        parked.join().expect("parked controller");
+        waited
+    });
+    waited.expect("controller returned before the cancelled worker released its token");
+}
+
+/// Scenario: global shutdown cancels a worker that still owns its replacement.
+/// Guarantees: the worker is awaited through the pipeline completion deadline, not just its drain deadline.
+#[test]
+fn global_shutdown_grants_cancelled_recovery_completion_grace() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = held_recovery(&runtime);
+    let (tx, rx) = std_mpsc::channel();
+    let drain = Instant::now() + Duration::from_secs(60);
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.global_shutdown_deadline = Some(drain);
+        state.recovery_shutdown_wait_started = Some(tx);
+    }
+    let observed = thread::scope(|scope| {
+        let request = scope.spawn(|| runtime.request_shutdown_all(120));
+        let observed = rx.recv_timeout(Duration::from_secs(30));
+        release_held_recovery(&runtime, &key);
+        request
+            .join()
+            .expect("shutdown thread")
+            .expect("shutdown dispatch");
+        observed.expect("worker wait started")
+    });
+    assert_eq!(observed, pipeline_shutdown_completion_deadline(drain));
+    let state = runtime.state.lock().expect("state");
+    assert!(!state.instance_wait_released);
+    assert!(state.first_error.is_none());
+}
+
+/// Scenario: a fenced recovery is still active after the global completion deadline.
+/// Guarantees: timeout releases teardown without overwriting the initiating error.
+#[test]
+fn global_shutdown_recovery_timeout_preserves_first_error() {
+    let runtime = test_runtime(&empty_engine_config());
+    let _worker = held_recovery(&runtime);
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.global_shutdown_deadline = Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+        state.first_error = Some("original failure".into());
+    }
+    runtime.request_shutdown_all(60).expect("shutdown dispatch");
+    let state = runtime.state.lock().expect("state");
+    assert!(state.instance_wait_released);
+    assert_eq!(state.first_error.as_deref(), Some("original failure"));
+}
+
+/// Scenario: a recovery candidate is stopped with a long startup budget after global shutdown set a shorter deadline.
+/// Guarantees: the shutdown message sent to the candidate uses the earlier global drain deadline.
+#[test]
+fn global_shutdown_recovery_candidate_inherits_global_deadline() {
+    let runtime = test_runtime(&empty_engine_config());
+    let _worker = held_recovery(&runtime);
+    let drain = Instant::now() + Duration::from_secs(60);
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.global_shutdown_requested = true;
+        state.global_shutdown_deadline = Some(drain);
+    }
+    let key = deployed_key("g1", "p1", 0, 1);
+    let (sender, received) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let observed = thread::scope(|scope| {
+        let shutdown =
+            scope.spawn(|| runtime.shutdown_instance(&key, 120, "runtime recovery cancelled"));
+        let message = received.recv_timeout(Duration::from_secs(30));
+        runtime.note_instance_exit(key.clone(), RuntimeInstanceExit::Success);
+        shutdown
+            .join()
+            .expect("shutdown thread")
+            .expect("candidate exited");
+        message.expect("candidate received shutdown").1
+    });
+    assert_eq!(observed, drain);
+}
+
+/// Scenario: a per-instance shutdown encounters an active launch which does not yet have a control sender.
+/// Guarantees: it cannot report a successful shutdown dispatch before registration.
+#[test]
+fn per_instance_shutdown_rejects_an_unregistered_launch() {
+    let runtime = test_runtime(&empty_engine_config());
+    let launch = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+    let key = &launch.pipeline_key;
+    runtime
+        .reserve_instance_launch(
+            key,
+            Arc::clone(&launch.context_bindings),
+            Arc::clone(&launch.startup_ready),
+        )
+        .expect("reserve");
+    let result = runtime.request_instance_shutdown(key, 1, "stop");
+    runtime.abort_instance_launch(key);
+    assert!(
+        result.is_err(),
+        "unregistered launch reported shutdown already dispatched"
+    );
+}
+
+/// Scenario: a producer's full control queue gains capacity only after rejecting the first shutdown retry.
+/// Guarantees: without another caller or a fatal waiter, the producer receives shutdown with the original deadline.
+#[tokio::test]
+async fn global_shutdown_retries_until_producer_queue_has_capacity() {
+    struct ReportingSender {
+        sender: RuntimeCtrlMsgSender<()>,
+        attempts: std_mpsc::Sender<()>,
+    }
+    impl PipelineAdminSender for ReportingSender {
+        fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), EngineError> {
+            let result = self.sender.try_send_shutdown(deadline, reason);
+            if result.is_err() {
+                let _ = self.attempts.send(());
+            }
+            result
+        }
+    }
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill queue");
+    let (attempts, failures) = std_mpsc::channel();
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        Arc::new(ReportingSender { sender, attempts }),
+        RuntimeInstanceLifecycle::Active,
+    );
+    assert!(
+        runtime.request_shutdown_all(60).is_err(),
+        "initial send encountered the full queue"
+    );
+    let deadline = runtime
+        .state
+        .lock()
+        .expect("state")
+        .global_shutdown_deadline
+        .expect("global deadline");
+    failures.try_recv().expect("initial shutdown failed");
+    let retry = failures.recv_timeout(Duration::from_secs(30));
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+    let received = tokio::time::timeout(Duration::from_secs(30), queue.recv()).await;
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    retry.expect("the first retry must encounter the still-full queue");
+    let message = received
+        .expect("shutdown retry")
+        .expect("queue remained open");
+    let RuntimeControlMsg::Shutdown {
+        deadline: actual, ..
+    } = message
+    else {
+        panic!("expected shutdown, got {message:?}");
+    };
+    assert_eq!(actual, deadline);
+}
+
 /// Scenario: a second core fails while shutdown is cancelling a worker that still owns core 0.
 /// Guarantees: cancellation fences further recoveries and the healthy producer receives the
 /// deadline established before cancellation, not a fresh timeout after the worker leaves.
@@ -11999,23 +12254,7 @@ fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
     let runtime = test_runtime(&config);
     register_existing_pipeline(&runtime, &config);
     let pipeline = PipelineKey::new("g1".into(), "p1".into());
-    let worker_key = (pipeline.clone(), 0);
-    {
-        let mut state = runtime.state.lock().expect("state");
-        let context_bindings = Arc::clone(&state.latest_context_bindings);
-        _ = state.runtime_recoveries.insert(
-            worker_key.clone(),
-            RuntimeRecoveryState {
-                serving_generation: 0,
-                context_bindings,
-                restart_count: 0,
-                ready_since: None,
-                worker_id: Some(0),
-                candidate_generation: None,
-                cancel_requested: false,
-            },
-        );
-    }
+    let worker_key = held_recovery(&runtime);
     let _failing =
         register_runtime_instance(&runtime, "g1", "p1", 1, 0, RuntimeInstanceLifecycle::Active);
     let (healthy, received) = deadline_notifying_admin_sender();
@@ -12027,8 +12266,8 @@ fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
         RuntimeInstanceLifecycle::Active,
     );
 
-    let (admission_closed, deadline, new_workers) = thread::scope(|scope| {
-        let shutdown = scope.spawn(|| runtime.request_shutdown_all(30));
+    let (admission_closed, deadline, dispatched, new_workers) = thread::scope(|scope| {
+        let shutdown = scope.spawn(|| runtime.request_shutdown_all(120));
         let (state, _) = runtime
             .state_changed
             .wait_timeout_while(
@@ -12040,6 +12279,7 @@ fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
         let admission_closed = state.global_shutdown_requested;
         let deadline = state.global_shutdown_deadline;
         drop(state);
+        let dispatched = received.recv_timeout(Duration::from_secs(30));
         runtime.note_instance_exit(
             deployed_key("g1", "p1", 1, 0),
             RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("second core failed".into())),
@@ -12066,13 +12306,12 @@ fn global_shutdown_fences_recovery_before_waiting_for_worker_release() {
             .join()
             .expect("shutdown thread")
             .expect("healthy producer accepts shutdown");
-        (admission_closed, deadline, new_workers)
+        (admission_closed, deadline, dispatched, new_workers)
     });
-    let (_, dispatched_deadline) = received
-        .try_recv()
-        .expect("healthy producer received shutdown");
     runtime.note_instance_exit(healthy_key, RuntimeInstanceExit::Success);
     assert!(runtime.wait_for_global_shutdown_completion());
+    let (_, dispatched_deadline) =
+        dispatched.expect("healthy producer signaled before worker release");
     assert_eq!(
         new_workers, 0,
         "core 1 started a new recovery after core 0 was marked for cancellation"
@@ -12105,6 +12344,12 @@ fn fatal_shutdown_does_not_wait_forever_for_a_stalled_producer() {
         Arc::new(sender),
         RuntimeInstanceLifecycle::Active,
     );
+    let deadline = Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE;
+    runtime
+        .state
+        .lock()
+        .expect("state")
+        .global_shutdown_deadline = Some(deadline);
     runtime.note_instance_exit(
         deployed_key("g1", "p1", 0, 0),
         RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("peer build failure".into())),
@@ -12129,8 +12374,8 @@ fn fatal_shutdown_does_not_wait_forever_for_a_stalled_producer() {
     });
     assert!(runtime.wait_for_global_shutdown_completion());
     assert!(
-        matches!(queue.try_recv(), Ok(RuntimeControlMsg::Shutdown { .. })),
-        "the retained sender must receive the shutdown retry"
+        matches!(queue.try_recv(), Ok(RuntimeControlMsg::Shutdown { deadline: actual, .. }) if actual == deadline),
+        "the retained sender must receive the retry with the established deadline"
     );
     assert!(
         runtime
@@ -12651,6 +12896,14 @@ fn runtime_recovery_blocks_producer_drain_until_recovery_finishes() {
                     done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                 if completed.is_err() {
                     // Release stranded waiters for cleanup without masking the timeout.
+                    let mut state = runtime.state.lock().expect("runtime state");
+                    state.instance_wait_released = true;
+                    state.global_shutdown_deadline =
+                        Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+                    for worker in state.runtime_recoveries.values_mut() {
+                        worker.cancel_requested = true;
+                        worker.worker_id = None;
+                    }
                     runtime.state_changed.notify_all();
                 }
                 shutdown

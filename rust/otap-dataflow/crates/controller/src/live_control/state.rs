@@ -586,6 +586,9 @@ pub(super) struct ControllerRuntimeState {
     pub(super) global_shutdown_requested: bool,
     /// The deadline for the global shutdown, if requested.
     pub(super) global_shutdown_deadline: Option<Instant>,
+    /// Full producer queues awaiting another shutdown send, at most one per instance.
+    pub(super) producer_shutdown_retries:
+        HashMap<DeployedPipelineKey, Arc<dyn PipelineAdminSender>>,
     /// Number of phased global-shutdown coordinators still running.
     pub(super) global_shutdown_coordinators: usize,
     /// Holds observability open while the controller hands off terminal telemetry.
@@ -619,6 +622,8 @@ pub(super) struct ControllerRuntimeState {
     pub(super) backoff_wait_started: Option<std_mpsc::Sender<()>>,
     #[cfg(test)]
     pub(super) producer_drain_wait_started: Option<std_mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) recovery_shutdown_wait_started: Option<std_mpsc::Sender<Instant>>,
     #[cfg(test)]
     pub(super) shutdown_exit_wait_started: Option<std_mpsc::Sender<DeployedPipelineKey>>,
 }
@@ -691,6 +696,11 @@ impl ControllerRuntimeState {
     /// Returns true if there is pending lifecycle work that prevents immediate shutdown completion.
     pub(super) fn has_pending_lifecycle_work(&self) -> bool {
         self.has_unfinished_instances()
+            || !self.deferred_runtime_recoveries.is_empty()
+            || self
+                .runtime_recoveries
+                .values()
+                .any(|r| r.worker_id.is_some())
             || self
                 .runtime_instances
                 .values()
