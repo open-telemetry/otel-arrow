@@ -300,6 +300,7 @@ impl<'a> Dictionary<'a> {
     /// Unconvertible sources and replacements become null; failed selectors leave rows unchanged.
     /// Only referenced entries produce conversion warnings.
     /// Materialized indexes that do not fit the key type become null and warn per affected row.
+    /// Canonical scalar inputs with scalar replacements and constant paths retain implicit keys.
     pub fn with_values_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &TDiagnostics,
@@ -556,13 +557,64 @@ where
     assert!(!path.is_empty());
 
     let key_length = source_keys.len();
-    if key_length == 0 {
-        return Dictionary::new_null(source_keys.data_type(), 0);
+    if key_length == 0
+        || matches!(
+            &source_keys,
+            DictionaryKeyArray::SingleValue {
+                value_index: None,
+                ..
+            }
+        )
+    {
+        return Dictionary::new_null(source_keys.data_type(), key_length);
     }
 
     let mut path_updater = ValuePathUpdater::new(diagnostic_receiver, path);
     let expression = path_updater.expression(0);
     let bound_receiver = diagnostic_receiver.bind(expression);
+    let track_failures =
+        bound_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+    let mut replacement_failures = AHashMap::new();
+    if key_filter.is_none()
+        && matches!(
+            &source_keys,
+            DictionaryKeyArray::SingleValue {
+                value_index: Some(0),
+                ..
+            }
+        )
+        && source_values.len() == 1
+        && value.len() >= key_length
+        && matches!(value.keys(), DictionaryKeyArray::SingleValue { .. })
+        && !path
+            .iter()
+            .any(|path| matches!(path, ColumnarEngineSelectionPath::Dictionary { .. }))
+    {
+        let source = Dictionary {
+            keys: source_keys,
+            values: source_values,
+        };
+        let mut source_failures = AHashMap::new();
+        let source_value = read_update_value(&source, 0, track_failures, &mut source_failures)
+            .unwrap_or(ValueOrRef::Null);
+        report_comparison_failures(&bound_receiver, source_failures.into_values());
+        let updated = if matches!(source_value, ValueOrRef::Null) {
+            source_value
+        } else {
+            let path_value = path_updater
+                .resolve(0, Some(0))
+                .expect("constant accessors always resolve");
+            let replacement =
+                read_update_value(value, 0, track_failures, &mut replacement_failures)
+                    .unwrap_or(ValueOrRef::Null);
+            path_updater
+                .update_resolved(Some(0), 0, source_value, path_value, replacement)
+                .0
+        };
+        path_updater.report_failures();
+        report_comparison_failures(&bound_receiver, replacement_failures.into_values());
+        return updated.into_dictionary(source.keys.data_type(), key_length);
+    }
 
     let (mut source_values, source_value_lookup) =
         collect_update_source_values(&bound_receiver, &source_keys, source_values);
@@ -571,9 +623,7 @@ where
     let cache_updates = !path[1..]
         .iter()
         .any(|path| matches!(path, ColumnarEngineSelectionPath::Dictionary { .. }));
-    let track_failures =
-        bound_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
-    let mut replacement_failures = AHashMap::new();
+    let dynamic_root = matches!(&path[0], ColumnarEngineSelectionPath::Dictionary { .. });
     let mut key_overflows = 0;
 
     let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
@@ -596,7 +646,12 @@ where
                     let cache_key = cache_updates.then(|| {
                         (
                             value_index,
-                            path_value.clone(),
+                            // Literal selectors are fixed for this call and need no distinct token.
+                            if dynamic_root {
+                                path_value.clone()
+                            } else {
+                                ValueOrRef::Null
+                            },
                             value.get_value_index(key_index),
                         )
                     });
@@ -613,14 +668,18 @@ where
                                 &mut replacement_failures,
                             )
                             .unwrap_or(ValueOrRef::Null);
-                            let updated = path_updater.update_resolved(
+                            let (updated, changed) = path_updater.update_resolved(
                                 Some(key_index),
                                 0,
                                 source_values[value_index].clone(),
                                 path_value,
                                 replacement,
                             );
-                            let (index, _) = source_values.insert_full(updated);
+                            let index = if changed {
+                                source_values.insert_full(updated).0
+                            } else {
+                                value_index
+                            };
                             if let Some(cache_key) = cache_key {
                                 visited_values.insert(cache_key, index);
                             }
@@ -1047,6 +1106,220 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Scenario: A scalar map is updated through a constant nested array path with scalar or unconvertible replacements.
+    /// Guarantees: Broadcasts keep implicit keys, preserve source sharing, and report a failed replacement only once when warnings are enabled.
+    #[test]
+    fn path_updates_broadcast_canonical_scalars() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let rows = 512;
+        let original = map_value(array_value(vec![
+            ValueOrRef::Integer(1),
+            ValueOrRef::Integer(2),
+        ]));
+        let path = [
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("x"),
+            },
+            ColumnarEngineSelectionPath::Index {
+                expression: &expression,
+                value: -1,
+            },
+        ];
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for invalid in [false, true] {
+                let diagnostics = RefCell::new(vec![]);
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let source =
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, rows, original.clone());
+                let replacement = Dictionary::new(
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int16,
+                        length: rows + 1,
+                        value_index: Some(0),
+                    },
+                    UInt64Array::from(vec![if invalid { u64::MAX } else { 7 }]).into(),
+                )
+                .unwrap();
+                let output =
+                    source
+                        .clone()
+                        .with_values_and_path(&receiver, None, &path, &replacement);
+                assert!(matches!(
+                    output.keys(),
+                    DictionaryKeyArray::SingleValue { .. }
+                ));
+                assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                assert_eq!(output.len(), rows);
+                let expected = map_value(array_value(vec![
+                    ValueOrRef::Integer(1),
+                    if invalid {
+                        ValueOrRef::Null
+                    } else {
+                        ValueOrRef::Integer(7)
+                    },
+                ]));
+                for row in 0..rows {
+                    assert_eq!(output.get_value(row), Ok(expected.clone()));
+                    assert_eq!(source.get_value(row), Ok(original.clone()));
+                }
+                let diagnostics = diagnostics.borrow();
+                assert_eq!(
+                    diagnostics.len(),
+                    usize::from(invalid && level == ColumnarEngineDiagnosticLevel::Warn),
+                );
+                if !diagnostics.is_empty() {
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                    );
+                    assert!(std::ptr::addr_eq(
+                        diagnostics[0].get_expression(),
+                        &expression as &dyn Expression,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Scenario: A canonical scalar source is null or unconvertible and its scalar replacement also fails conversion.
+    /// Guarantees: Source failures warn once, null outputs remain implicit, and unreachable replacement failures stay silent.
+    #[test]
+    fn path_updates_broadcast_null_sources_without_reading_replacements() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        for invalid in [false, true] {
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let scalar = |value| {
+                Dictionary::new(
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int8,
+                        length: 512,
+                        value_index: Some(0),
+                    },
+                    UInt64Array::from(vec![value]).into(),
+                )
+                .unwrap()
+            };
+            let output = scalar(invalid.then_some(u64::MAX)).with_values_and_path(
+                &receiver,
+                None,
+                &[ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("x"),
+                }],
+                &scalar(Some(u64::MAX)),
+            );
+            assert_eq!(output.len(), 512);
+            assert!(output.is_null());
+            assert_eq!(output.get_value(511), Ok(ValueOrRef::Null));
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), usize::from(invalid));
+            if invalid {
+                assert_eq!(
+                    diagnostics[0].get_message(),
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                );
+            }
+        }
+    }
+
+    /// Scenario: Scalar replacements have fewer rows than the source or apply only to a filtered subset.
+    /// Guarantees: Short replacements delete missing map values, while filters preserve every unselected row instead of broadcasting.
+    #[test]
+    fn path_updates_bound_scalar_broadcasts_to_selected_rows() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let filter = RoaringBitmap::from_iter([1, 3]);
+        let original = map_value(ValueOrRef::Integer(0));
+        for (replacement_rows, filter) in [(2, None), (4, Some(&filter))] {
+            let output = Dictionary::new_scalar(DictionaryKeyType::Int8, 4, original.clone())
+                .with_values_and_path(
+                    &receiver,
+                    filter,
+                    &[ColumnarEngineSelectionPath::Key {
+                        expression: &expression,
+                        value: StringValueOrRef::new_ref("x"),
+                    }],
+                    &Dictionary::new_scalar(
+                        DictionaryKeyType::Int8,
+                        replacement_rows,
+                        ValueOrRef::Integer(7),
+                    ),
+                );
+            assert_eq!(output.len(), 4);
+            for row in 0..4 {
+                let expected = if filter.is_some_and(|filter| !filter.contains(row as u32)) {
+                    original.clone()
+                } else if row >= replacement_rows {
+                    ValueOrRef::Map([].into())
+                } else {
+                    map_value(ValueOrRef::Integer(7))
+                };
+                assert_eq!(output.get_value(row), Ok(expected));
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Synthetic null sources retain unreferenced invalid values and use invalid selectors and replacements.
+    /// Guarantees: Null rows remain implicit and produce no warnings because no update input is reachable.
+    #[test]
+    fn path_updates_skip_inputs_for_synthetic_nulls() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        for rows in [0, 512] {
+            let invalid = Dictionary::new(
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int8,
+                    length: rows,
+                    value_index: Some(0),
+                },
+                UInt64Array::from(vec![u64::MAX]).into(),
+            )
+            .unwrap();
+            let output = Dictionary::new(
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int8,
+                    length: rows,
+                    value_index: None,
+                },
+                UInt64Array::from(vec![u64::MAX]).into(),
+            )
+            .unwrap()
+            .with_values_and_path(
+                &receiver,
+                None,
+                &[ColumnarEngineSelectionPath::Dictionary {
+                    expression: &expression,
+                    value: invalid.clone(),
+                }],
+                &invalid,
+            );
+            assert_eq!(output.len(), rows);
+            assert!(output.is_null());
+            assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+            for row in 0..rows {
+                assert_eq!(output.get_value(row), Ok(ValueOrRef::Null));
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
     }
 
     /// Scenario: Repeated map values use primitive, scalar, implicit, and Boolean keys with distinct replacements and a row filter.

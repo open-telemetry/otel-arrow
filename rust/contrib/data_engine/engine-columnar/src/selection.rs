@@ -505,6 +505,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
         }
     }
 
+    /// Returns the value and whether a write occurred, so callers can skip re-interning no-ops.
     pub(crate) fn update_resolved(
         &mut self,
         key_index: Option<usize>,
@@ -512,27 +513,45 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
         source: ValueOrRef<'a>,
         current_path: ValueOrRef<'a>,
         value: ValueOrRef<'a>,
-    ) -> ValueOrRef<'a> {
+    ) -> (ValueOrRef<'a>, bool) {
         let expression = self.expression(depth);
         match current_path {
             ValueOrRef::String(key) => {
                 if let ValueOrRef::Map(map) = source {
+                    let leaf = depth + 1 == self.path.len();
+                    let value = if leaf {
+                        if matches!(value, ValueOrRef::Null)
+                            && !map.as_map_value().contains_key(key.get_value())
+                        {
+                            return (ValueOrRef::Map(map), false);
+                        }
+                        value
+                    } else {
+                        let current = match &map {
+                            MapValueOrRef::Ref(map) => map
+                                .get(key.get_value())
+                                .map(|value| value.to_value().into()),
+                            MapValueOrRef::Owned(map) => {
+                                map.get_values().get(key.get_value()).cloned()
+                            }
+                        };
+                        let Some(current) = current else {
+                            return (ValueOrRef::Map(map), false);
+                        };
+                        let (updated, changed) = self.update_next(key_index, depth, current, value);
+                        if !changed {
+                            return (ValueOrRef::Map(map), false);
+                        }
+                        updated
+                    };
                     let mut map: OwnedMapValue = map.into();
                     let values = map.get_values_mut();
-                    if depth + 1 == self.path.len() {
-                        match value {
-                            ValueOrRef::Null => {
-                                values.remove(key.get_value());
-                            }
-                            value => {
-                                values.insert(key.get_value().into(), value);
-                            }
-                        }
-                    } else if let Some(current) = values.get_mut(key.get_value()) {
-                        let source = std::mem::replace(current, ValueOrRef::Null);
-                        *current = self.update_next(key_index, depth, source, value);
+                    if leaf && matches!(value, ValueOrRef::Null) {
+                        values.remove(key.get_value());
+                    } else {
+                        values.insert(key.get_value().into(), value);
                     }
-                    ValueOrRef::Map(MapValueOrRef::Owned(map.into()))
+                    (ValueOrRef::Map(MapValueOrRef::Owned(map.into())), true)
                 } else {
                     self.diagnostic_receiver.add_diagnostic_if_enabled(
                         ColumnarEngineDiagnosticLevel::Warn,
@@ -545,7 +564,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                             .to_string()
                         },
                     );
-                    source
+                    (source, false)
                 }
             }
             ValueOrRef::Integer(mut index) => {
@@ -560,13 +579,19 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                             expression,
                             || SelectionError::InvalidIndex(index).to_string(),
                         );
-                        return ValueOrRef::Array(array);
+                        return (ValueOrRef::Array(array), false);
+                    }
+                    let (updated, changed) =
+                        self.update_next(key_index, depth, array.get(index as usize), value);
+                    if !changed {
+                        return (ValueOrRef::Array(array), false);
                     }
                     let mut array: OwnedArrayValue = array.into();
-                    let current = &mut array.get_values_mut()[index as usize];
-                    let source = std::mem::replace(current, ValueOrRef::Null);
-                    *current = self.update_next(key_index, depth, source, value);
-                    ValueOrRef::Array(ArrayValueOrRef::Owned(array.into()))
+                    array.get_values_mut()[index as usize] = updated;
+                    (
+                        ValueOrRef::Array(ArrayValueOrRef::Owned(array.into())),
+                        true,
+                    )
                 } else {
                     self.diagnostic_receiver.add_diagnostic_if_enabled(
                         ColumnarEngineDiagnosticLevel::Warn,
@@ -579,7 +604,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                             .to_string()
                         },
                     );
-                    source
+                    (source, false)
                 }
             }
             path => {
@@ -588,7 +613,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                     expression,
                     || format!("Unexpected scalar expression with '{}' value type encountered in accessor expression", path.get_value_type()),
                 );
-                source
+                (source, false)
             }
         }
     }
@@ -599,14 +624,14 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
         depth: usize,
         source: ValueOrRef<'a>,
         value: ValueOrRef<'a>,
-    ) -> ValueOrRef<'a> {
+    ) -> (ValueOrRef<'a>, bool) {
         let depth = depth + 1;
         if depth == self.path.len() {
-            return value;
+            return (value, true);
         }
         match self.resolve(depth, key_index) {
             Some(path) => self.update_resolved(key_index, depth, source, path, value),
-            None => source,
+            None => (source, false),
         }
     }
 

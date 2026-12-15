@@ -41,7 +41,7 @@ impl<'a> ValueOrRef<'a> {
         }
     }
 
-    /// Updates a non-empty scalar path, preserving the source when an accessor is invalid.
+    /// Updates a non-empty scalar path, preserving source sharing when no write is reached.
     /// Dictionary accessors require row context and warn instead of updating single values.
     pub fn with_value_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         &mut self,
@@ -52,7 +52,9 @@ impl<'a> ValueOrRef<'a> {
         let mut updater = ValuePathUpdater::new(diagnostic_receiver, path);
         if let Some(path_value) = updater.resolve(0, None) {
             let source = std::mem::replace(self, ValueOrRef::Null);
-            *self = updater.update_resolved(None, 0, source, path_value, value);
+            *self = updater
+                .update_resolved(None, 0, source, path_value, value)
+                .0;
         }
         updater.report_failures();
     }
@@ -273,6 +275,72 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    /// Scenario: Missing parents or absent deletions are reached through shared maps and arrays.
+    /// Guarantees: No-op writes preserve the original map allocation and do not evaluate unreachable selectors.
+    #[test]
+    fn scalar_path_updates_preserve_sharing_for_no_ops() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let original = ValueOrRef::Map(
+            [(
+                "parent".into(),
+                ValueOrRef::Array([ValueOrRef::Map([].into())].into()),
+            )]
+            .into(),
+        );
+        let key = |value| ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref(value),
+        };
+        for (path, replacement) in [
+            (vec![key("missing"), key("leaf")], ValueOrRef::Integer(7)),
+            (vec![key("missing")], ValueOrRef::Null),
+            (
+                vec![
+                    key("parent"),
+                    ColumnarEngineSelectionPath::Index {
+                        expression: &expression,
+                        value: -1,
+                    },
+                    key("missing"),
+                ],
+                ValueOrRef::Null,
+            ),
+            (
+                vec![
+                    key("parent"),
+                    ColumnarEngineSelectionPath::Index {
+                        expression: &expression,
+                        value: -1,
+                    },
+                    key("missing"),
+                    ColumnarEngineSelectionPath::Dictionary {
+                        expression: &expression,
+                        value: Dictionary::new_null(DictionaryKeyType::Int8, 1),
+                    },
+                ],
+                ValueOrRef::Integer(7),
+            ),
+        ] {
+            let mut output = original.clone();
+            output.with_value_and_path(&receiver, &path, replacement);
+            assert_eq!(output, original);
+            let (
+                ValueOrRef::Map(MapValueOrRef::Owned(original)),
+                ValueOrRef::Map(MapValueOrRef::Owned(output)),
+            ) = (&original, &output)
+            else {
+                panic!("expected shared maps");
+            };
+            assert!(Rc::ptr_eq(original, output));
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
 
     /// Scenario: Scalar updates use map and array accessors on values of the wrong type.
     /// Guarantees: The source remains unchanged and warnings describe the source type, not the replacement type.
