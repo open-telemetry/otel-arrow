@@ -30,7 +30,7 @@ present about entities in the following documents:
 The DFE observability model centers around two key ideas - Entities and
 multivariate metric sets. All telemetry signals are associated with an entity
 which is a projection of some runtime component of the DFE, collectively
-referred to as the DFE Entity Model. Some entities have status information is
+referred to as the DFE Entity Model. Some entities have status information
 available through the `/api/v1/status` admin endpoint. Metrics are multivariate
 and grouped into sets with common attributes. Today, these metrics sets are
 mapped to opentelemetry instrumentation scopes.
@@ -43,8 +43,8 @@ shortcomings:
   `NodeWithProtocolAttributeSet`.
 - There is a missed opportunity to assign Entities rather than Metric Sets to
   scopes. When taken together with a few modeling refactors, collapsing all
-  signals for a scope into each entity yields ~45% savings in overall internal
-  telemetry volume without any loss in fidelity
+  signals for a scope into each entity yields 24-42% savings in raw OTLP
+  internal telemetry volume (10-32% after gzip) without any loss in fidelity
 - The full list of DFE Entities are not explicitly communicated by existing APIs
   and can only be rebuilt from telemetry signals combined with a priori
   knowledge of the DFE's Entity Model. This also extends to identifying the
@@ -85,7 +85,7 @@ The DFE distinguishes between two kinds of entities:
   (`OTEL_ENTITIES`), or configured explicitly under `engine.telemetry.resource`.
 - Internal - Entities that are created, owned, and deleted by the DFE: the
   engine, pipeline groups, pipelines, pipeline instances, nodes, ports,
-  channels, and extensions.
+  channels, flows, and extensions.
 
 ### DFE entity model
 
@@ -101,7 +101,7 @@ explained in future sections.
 
 | Type                   | Uid on scope | `part_of`           | Other relationships                                    | Description                                                                                    |
 | ---------------------- | ------------ | ------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `engine`               | resource     | Ambient entities    |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
+| `engine`               | resource     |                     |                                                        | The DFE instance running inside a process. Root of all internal entities.                      |
 | `controller_extension` | no           | `engine`            |                                                        | An extension run by the engine's controller.                                                   |
 | `pipeline_group`       | no           | `engine`            |                                                        | A named group of pipelines.                                                                    |
 | `pipeline`             | yes          | `pipeline_group`    |                                                        | A logical pipeline as defined in configuration. Survives rollouts, resizes, and replacements.  |
@@ -110,25 +110,32 @@ explained in future sections.
 | `node`                 | no           | `pipeline_instance` |                                                        | A receiver, processor, or exporter running inside a pipeline instance.                         |
 | `port`                 | no           | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
 | `channel`              | no           | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
+| `flow`                 | no           | `pipeline_instance` |                                                        | A configured range of nodes whose input, output, and drops are measured as one unit.           |
 | `numa_node` (ambient)  | no           | `host`              |                                                        | A NUMA node of the host.                                                                       |
 | `core` (ambient)       | no           | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
 
 #### Containment chain
 
 DFE Entities form a hierarchy of containment where one entity is `part_of`
-another. This containment tree is rooted at the engine and each internal entity
-has exactly one containing entity.
+another. This containment tree is rooted at the engine and every other internal
+entity has exactly one containing entity.
 
 ```text
 engine
+  +-- controller_extension
   +-- pipeline_group
         +-- pipeline
               +-- pipeline_instance
                     +-- node
                     |     +-- port
                     +-- channel
-                    +-- extension
+                    +-- flow
+                    +-- pipeline_extension
 ```
+
+The engine has no `part_of` relationship of its own. The ambient entities it
+runs in (host, process, service instance, and so on) are described by the
+[resource](#resource) instead.
 
 The **containment chain** of an entity is the path from the engine to that
 entity. For example the containment chain for a node is
@@ -151,8 +158,12 @@ order entities by creation time.
 #### Attributes
 
 Attributes are properties about entities defined per entity type. For example,
-most entities have a navigational `id` attribute. How attributes are presented
-in OpenTelemetry signals is described in [Signal modeling](#signal-modeling).
+most entities have a navigational `id` attribute.
+
+Within the entity model, and in `/api/v1/entities`, attribute keys are not
+prefixed. When projected onto a signal, a key is prefixed with the entity type:
+the `id` of a `port` becomes `port.id`, and the `uid` of a `pipeline` becomes
+`pipeline.uid`. See [Signal modeling](#signal-modeling).
 
 #### Relationships
 
@@ -165,7 +176,21 @@ Relationships describe how one entity relates to another. Example relationships:
 | `member_of`    | Exactly one | Scope attributes | The source is a member of the target group.  |
 | `connected_to` | Any number  | Not projected    | Data flows from the source to the target.    |
 
-Relationships also influence telemetry signal modeling, see below.
+Relationships never change during the lifetime of an entity. When a relationship
+would change, the entity is replaced by a new one. For example, moving a
+pipeline to a different core creates a new pipeline instance.
+
+Projection is recursive. The source receives the target's attributes and
+everything projected onto the target. For example, a pipeline instance that
+`runs_on` a core carries `core.id` and, because the core is `part_of` a NUMA
+node, `numa_node.id`. The following rules apply:
+
+- Projection stops at entities on the [resource](#resource). Their attributes
+  already apply to every signal, so `host.id` is not projected onto scopes even
+  though a NUMA node is `part_of` a host.
+- A target reached through more than one path is projected once.
+- Reaching two different targets of the same type is an error, because their
+  keys would collide. It is rejected when the entity is registered.
 
 ### Signal modeling
 
@@ -202,15 +227,21 @@ Resource:
 #### Scope
 
 Every signal belongs to exactly one internal entity modeled on instrumentation
-scope. The scope name is the type of the entity the signal belongs to, and all
-metric sets registered to an entity are merged under one scope when reported.
+scope. For metrics, the scope name is the type of the entity the signal belongs
+to, and all metric sets registered to an entity are merged under one scope when
+reported.
 
 The scope's attributes are derived from three places:
 
-1. its `attributes`
-2. its `uid`, if it's an ephemeral entity that opts-in
-3. the `attributes` of its `part_of`, `runs_on` and `member_of` targets, as
-   described in [Relationships](#relationships).
+1. all of its `attributes`
+2. its `uid`, if its type declares `scope_uid`
+3. everything projected from its `part_of`, `runs_on` and `member_of` targets,
+   as described in [Relationships](#relationships).
+
+A type declares `scope_uid` when its other scope attributes cannot distinguish
+an entity from an earlier, unrelated one. Only `pipeline` does so initially,
+since a pipeline that is deleted and recreated under the same name may be
+completely different. Entities contained in a pipeline inherit `pipeline.uid`.
 
 For example, a metric from any of a node's metric sets carries:
 
@@ -225,25 +256,47 @@ InstrumentationScope:
     pipeline.uid: 0193a1c3-...
     pipeline.id: otlp_to_kafka
 
-    # pipeline_instance (no name)
+    # pipeline_instance
     pipeline_instance.deployment_generation: 2
     numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
     core.id: 3            # pipeline_instance runs_on core
 
     # node
     node.id: batch
+    node.urn: urn:otel:processor:batch
+    node.kind: processor
 ```
+
+The engine's own metrics and all entity events use a scope named `engine`. This
+scope has no attributes because the engine is described by the resource.
+
+User-configured node attributes are reported as they are today, in a single
+`custom` map attribute on the node's scope. They apply only to the node's own
+signals. Contained entities do not inherit them, and channels do not carry the
+custom attributes of the nodes they connect.
+
+Logs are an exception to the scope name rule. A log's scope attributes are those
+of the entity it was emitted from, but its scope name remains the log target
+(the emitting module) as it is today. See [Unresolved
+questions](#unresolved-questions).
 
 #### Data point attributes
 
 Data point attributes are derived exclusively from Metric Sets including:
 
 - Registration attributes - Fixed when a metric set is registered. These are
-  used when a metric measures one end of a connection, to identify the peer.
+  typically used when a metric measures one end of a connection, to identify the
+  peer.
 - Measurement attributes - Chosen per recording, e.g. `signal` or `outcome`.
 
 An attribute key may only come from one source, and may not repeat a scope
 attribute. Conflicts are rejected when the metric set is registered.
+
+A metric set can be registered more than once on the same entity, as long as
+each registration has different registration attribute values. All registrations
+contribute data points to the same metrics. Registering the same metric set on
+an entity twice with identical registration attributes is rejected, since the
+resulting data points would be indistinguishable.
 
 Part of this RFC is to propose changes to metric sets by moving scope attributes
 to data points which enables the merging of scopes per entity.
@@ -275,14 +328,38 @@ Note: The existing implementation registers each end of a channel as a separate
 entity, and every receiving end reports the shared queue depth. A channel with
 three destinations reports the same queue depth three times.
 
-Topics follow the same pattern. The metrics of a topic exporter or receiver
-belong to its node, and the topic is a registration attribute.
+The same pattern applies to the other metrics that involve more than one entity:
+
+- **Ports:** A node's input and output metrics (`node.input.*`, `node.output.*`,
+  and `node.completion.duration`) belong to the node, not to its ports or
+  channels. Metrics that are measured per output port have `port.id` as a
+  registration attribute. Ports own no metrics; they exist to describe the
+  topology.
+- **Control channels:** A control channel delivers to exactly one node or
+  extension, which it is `connected_to`. Its `id` contains the `id` of that
+  destination, so its metrics need no registration attributes.
+- **Flows:** A flow's metrics belong to the `flow`. Dropped items have the
+  `node.id` of the node that dropped them as a registration attribute.
+
+Some metric sets today are registered on an entity that combines a node with one
+of its configuration properties, such as `NodeWithTopicAttributeSet` and
+`NodeWithProtocolAttributeSet`. These metrics belong to the node. Each such node
+has exactly one topic or protocol, so the property does not distinguish data
+points within the node and is not added to metric sets shared by all receivers
+or exporters, such as `receiver.received` and `exporter.attempted`:
+
+- **Topics:** `topic` is a registration attribute of the topic-specific metric
+  sets (`receiver.topic*` and `exporter.topic*`). Other metrics of the node can
+  be joined with it through the node's scope attributes.
+- **Protocols:** `protocol` stays a measurement attribute where a receiver's own
+  metric sets already record it, such as `receiver.syslog_cef.rejections`.
 
 ### Entity Events
 
 Signals give each internal entity's scope attributes, but they do not handle:
 
-- Metadata attributes and status
+- Entities that have no signals of their own, such as ports
+- Status
 - Explicit relationships, including other than containment
 - Lifecycle events such as an explicit create or delete
 
@@ -370,8 +447,8 @@ the entity with the [shorter lifespan or higher
 churn][otel-relationship-placement], so that creating or deleting short-lived
 entities does not force state events for long-lived ones.
 
-The relationships in [Entity types](#entity-types) generally follow this rule: a
-contained entity never outlives its container, a pipeline instance never
+The relationships in [DFE entity model](#dfe-entity-model) generally follow this
+rule: a contained entity never outlives its container, a pipeline instance never
 outlives its core, and ports and channels share the lifetime of their pipeline
 instance.
 
@@ -470,7 +547,8 @@ For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
   "uid": "0193a1c6-...",
   "attributes": {
     "id": "recv",
-    "urn": "urn:otel:receiver:otlp"
+    "urn": "urn:otel:receiver:otlp",
+    "kind": "receiver"
   },
   "relationships": [
     { "type": "part_of", "uid": "0193a1c5-..." }
@@ -492,7 +570,8 @@ For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
   "uid": "0193a1c8-...",
   "attributes": {
     "id": "exp",
-    "urn": "urn:otel:exporter:otlp_grpc"
+    "urn": "urn:otel:exporter:otlp_grpc",
+    "kind": "exporter"
   },
   "relationships": [
     { "type": "part_of", "uid": "0193a1c5-..." }
@@ -512,7 +591,11 @@ For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
   "type": "channel",
   "uid": "0193a1ca-...",
   "attributes": {
-    "id": "c1"
+    "id": "c1",
+    "kind": "pdata",
+    "mode": "local",
+    "type": "mpsc",
+    "impl": "internal"
   },
   "relationships": [
     { "type": "part_of", "uid": "0193a1c5-..." },
@@ -529,13 +612,11 @@ relationships.
 ### Entity declarations
 
 Entity types are declared with an `#[entity]` attribute macro. Fields are either
-attributes or relationships, marked with their relationship type and holding the
-target's `Uid`. Attributes are tagged `#[scope]` or `#[metadata]`; the tags only
-determine how an attribute maps onto OTel signals and are not part of the entity
-itself. The `uid` itself is not declared; it is assigned by the registry. The
-`scope_uid` flag places the `uid` on scopes (see
-[Signal identity](#signal-identity)), and the `resource` flag places an entity
-on the signal resource instead of scopes.
+attributes or relationships. Relationships are marked with their relationship
+type and hold the target's `Uid`. Every other field is an attribute. The `uid`
+itself is not declared; it is assigned by the registry. The `scope_uid` flag
+places the `uid` on scopes (see [Scope](#scope)), and the `resource` flag places
+an entity on the signal resource instead of scopes.
 
 ```rust
 #[entity(type = "engine", resource)]
@@ -543,13 +624,11 @@ struct Engine {}
 
 #[entity(type = "numa_node")]
 struct NumaNode {
-    #[scope]
     id: u32,
 }
 
 #[entity(type = "core")]
 struct Core {
-    #[scope]
     id: u32,
     #[part_of(NumaNode)]
     numa_node: Uid,
@@ -557,7 +636,6 @@ struct Core {
 
 #[entity(type = "pipeline_group")]
 struct PipelineGroup {
-    #[scope]
     id: String,
     #[part_of(Engine)]
     engine: Uid,
@@ -565,7 +643,6 @@ struct PipelineGroup {
 
 #[entity(type = "pipeline", scope_uid)]
 struct Pipeline {
-    #[scope]
     id: String,
     #[part_of(PipelineGroup)]
     pipeline_group: Uid,
@@ -573,7 +650,6 @@ struct Pipeline {
 
 #[entity(type = "pipeline_instance")]
 struct PipelineInstance {
-    #[scope]
     deployment_generation: u64,
     #[part_of(Pipeline)]
     pipeline: Uid,
@@ -583,17 +659,16 @@ struct PipelineInstance {
 
 #[entity(type = "node")]
 struct Node {
-    #[scope]
     id: String,
-    #[metadata]
     urn: String,
+    /// `receiver`, `processor`, or `exporter`.
+    kind: NodeKind,
     #[part_of(PipelineInstance)]
     pipeline_instance: Uid,
 }
 
 #[entity(type = "port")]
 struct Port {
-    #[scope]
     id: String,
     #[part_of(Node)]
     node: Uid,
@@ -604,18 +679,55 @@ struct Port {
 
 #[entity(type = "channel")]
 struct Channel {
-    #[scope]
     id: String,
+    /// `pdata` or `control`.
+    kind: ChannelKind,
+    /// `local` or `shared`.
+    mode: ChannelMode,
+    /// `mpsc` or `mpmc`.
+    r#type: ChannelType,
+    /// `internal`, `tokio`, or `flume`.
+    r#impl: ChannelImplementation,
     #[part_of(PipelineInstance)]
     pipeline_instance: Uid,
-    #[connected_to(Port)]
+    /// Input ports for pdata channels. Control channels have a single
+    /// destination, which is a node or a pipeline extension.
+    #[connected_to(Port, Node, PipelineExtension)]
     destinations: Vec<Uid>,
+}
+
+#[entity(type = "flow")]
+struct Flow {
+    id: String,
+    start_node: String,
+    end_node: String,
+    purpose: String,
+    #[part_of(PipelineInstance)]
+    pipeline_instance: Uid,
+}
+
+#[entity(type = "pipeline_extension")]
+struct PipelineExtension {
+    id: String,
+    /// `local` or `shared`. An extension that provides both variants is
+    /// registered as two entities.
+    variant: ExtensionVariant,
+    #[part_of(PipelineInstance)]
+    pipeline_instance: Uid,
+}
+
+#[entity(type = "controller_extension")]
+struct ControllerExtension {
+    id: String,
+    #[part_of(Engine)]
+    engine: Uid,
 }
 ```
 
 The macro enforces the cardinality rules in [Relationships](#relationships):
 `part_of`, `runs_on`, and `member_of` fields must be a single `Uid`, and only
-`connected_to` fields may hold an `Option` or a `Vec`.
+`connected_to` fields may hold an `Option` or a `Vec`, or list more than one
+target type.
 
 ### Entity registry
 
@@ -635,11 +747,17 @@ impl EntityRegistry {
 - Relationship targets must be registered before the entities that reference
   them. A registered entity holds a reference on its `part_of` parent so the
   parent cannot be unregistered first.
-- The scope attributes (from the containment chain and the `runs_on` and
-  `member_of` targets along it, including the targets' own containment chains)
-  are computed once at registration and cached.
-- `extra_scope` carries additional scope attributes, such as user-configured
-  node attributes, which are kept in their existing form.
+- A pipeline instance is therefore registered in this order: the instance,
+  nodes, extensions, and flows; input ports; channels, with their destinations;
+  and finally output ports, each with its channel.
+- Since relationships never change, the projected scope attributes are computed
+  once at registration and cached.
+- `extra_scope` carries additional scope attributes for this entity only, such
+  as the `custom` map of user-configured node attributes. They are not projected
+  onto other entities. A key that collides with another scope attribute of the
+  entity is rejected.
+- Channel ids must be unique within a pipeline instance. The `id` of an
+  extension's control channel includes the extension's `id` and variant.
 
 ### Metric sets
 
@@ -691,7 +809,33 @@ struct ChannelQueueMetrics {
 
 ## Drawbacks
 
-- Many breaking changes to metrics
+- This is a breaking change for dashboards, alerts, and View selectors that use
+  internal metrics:
+  - Metric scope names change from the metric set name to the entity type.
+  - Scope attributes are renamed:
+
+    | Current                             | New                                       |
+    | ----------------------------------- | ----------------------------------------- |
+    | `pipeline.group.id`                 | `pipeline_group.id`                       |
+    | `deployment.generation`             | `pipeline_instance.deployment_generation` |
+    | `numa.node.id`                      | `numa_node.id`                            |
+    | `node.type`                         | `node.kind`                               |
+    | `flow.node.start`, `flow.node.end`  | `flow.start_node`, `flow.end_node`        |
+    | `extension.id`, `extension.variant` | `<type>.id`, `pipeline_extension.variant` |
+
+  - Some scope attributes become data point attributes: `node.port` becomes
+    `port.id`, `flow.node.decision` becomes `node.id`, and `topic` and the
+    `node.id` of a channel's metrics keep their names.
+  - `scope.kind` on extensions is replaced by the entity type.
+  - Channel metrics no longer carry the other attributes of the nodes they
+    connect, node metrics no longer carry the attributes of their channels, and
+    metric sets shared by all receivers or exporters no longer carry `topic` or
+    `protocol`.
+  - Queue depth and capacity are reported once per channel instead of once per
+    receiving node.
+- Periodic `entity.state` events add log volume proportional to the number of
+  entities. Nodes, ports, and channels exist once per pipeline instance, so
+  their count grows with the number of cores.
 - The reporting methods of ambient and internal entities are different and
   consumers have to interpret events to get internal DFE entities.
 - Scopes still contain some amount of redundant information that could be
@@ -708,6 +852,8 @@ struct ChannelQueueMetrics {
   signals, which include a `uid` only for entities that declare `scope_uid`.
 - Where should an entity's name (`<type>.id`) appear in entity events and
   `/api/v1/entities` output?
+- Should logs also use the entity type as their scope name? The log target would
+  then move to a log attribute, such as `code.namespace`.
 - Do contained entities (nodes, channels) get their own delete events when their
   pipeline instance is deleted, or do consumers infer their deletion through the
   containment relationship?
