@@ -1627,7 +1627,7 @@ impl DpAdjuster for SummaryAdjuster {
     #[inline]
     fn adjust_occupied(t: &mut Self::Table<'_>, row: usize, s: &mut Self::State) -> bool {
         let (cur_c, cur_s) = t.read_summary(row);
-        let reset = s.decreased(cur_c, cur_s);
+        let reset = s.decreased(cur_c, cur_s, true);
         if reset {
             s.reset(cur_c, cur_s);
             t.push_raw(cur_c, cur_s);
@@ -1725,7 +1725,7 @@ impl DpAdjuster for HistogramAdjuster {
         let cur_b = cur_b_opt.unwrap_or(&[]);
         let half = s.buckets.len() / 2;
         let cur_bounds_hash = hash_bounds(t.bounds_at(row));
-        let reset = s.cs.decreased(cur_c, cur_s)
+        let reset = s.cs.decreased(cur_c, cur_s, true)
             || cur_bounds_hash != s.bounds_hash
             || cur_b.len() != half
             || cur_b
@@ -1861,7 +1861,10 @@ impl DpAdjuster for ExpHistogramAdjuster {
 
         let (prev_po, prev_pc) = s.prev_pos();
         let (prev_no, prev_nc) = s.prev_neg();
-        let reset = s.cs.decreased(cur_c, cur_s)
+        // Negative observations decrease cumulative sum while buckets grow monotonically, so
+        // skip the `sum < prev_sum` reset heuristic whenever negative buckets are populated.
+        let check_sum = nc.iter().all(|&c| c == 0) && prev_nc.iter().all(|&c| c == 0);
+        let reset = s.cs.decreased(cur_c, cur_s, check_sum)
             || cur_z < s.prev_zero_count
             || cur_scale != s.scale
             || exp_buckets_decreased(po, pc, prev_po, prev_pc)
@@ -4241,6 +4244,71 @@ mod tests {
         ] {
             assert_step(&mut proc, t0, mk(0, ts, d), (0, 1, 1), Some(mk(est, ts, d)));
         }
+    }
+
+    /// Scenario: Cumulative ExponentialHistogram series recording negative observations whose sum decreases monotonically (both initially negative and turning lower from a positive baseline), alongside a positive-only series whose sum decreases.
+    /// Guarantees: Decreasing sum with populated negative buckets does not trigger a false reset and subtracts baselines accurately, while positive-only decreasing sum still triggers a reset.
+    #[test]
+    fn test_exp_histogram_negative_observations_decreasing_sum_no_false_reset() {
+        let mut proc = test_processor(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let tag = |v: &str| vec![kv_str("s", v)];
+        let dp = |st, ts, k, c, s, pos: &[u64], neg: &[u64]| {
+            exp_hist_dp(
+                st,
+                ts,
+                tag(k),
+                1,
+                c,
+                s,
+                0,
+                Buckets::new(0, pos.to_vec()),
+                Buckets::new(0, neg.to_vec()),
+            )
+        };
+
+        // 1. Seed three series: all-negative, positive-then-negative, and positive-only.
+        assert_step(
+            &mut proc,
+            t0,
+            one_batch(vec![exp_hist_metric(
+                "eh_neg_sum",
+                CUM,
+                vec![
+                    dp(0, 10_000_000, "neg", 1, -5.0, &[], &[1]),
+                    dp(0, 10_000_000, "mixed", 1, 10.0, &[1], &[]),
+                    dp(0, 10_000_000, "pos_only", 2, 20.0, &[2], &[]),
+                ],
+            )]),
+            (3, 0, 0),
+            None,
+        );
+
+        // 2. Scrape 2: neg and mixed sums drop because of negative observations (no reset);
+        //    pos_only sum drops with empty negative buckets (true reset).
+        assert_step(
+            &mut proc,
+            t0,
+            one_batch(vec![exp_hist_metric(
+                "eh_neg_sum",
+                CUM,
+                vec![
+                    dp(0, 20_000_000, "neg", 2, -10.0, &[], &[2]),
+                    dp(0, 20_000_000, "mixed", 2, 4.0, &[1], &[1]),
+                    dp(0, 20_000_000, "pos_only", 2, 15.0, &[2], &[]),
+                ],
+            )]),
+            (0, 3, 1),
+            Some(one_batch(vec![exp_hist_metric(
+                "eh_neg_sum",
+                CUM,
+                vec![
+                    dp(10_000_000, 20_000_000, "neg", 1, -5.0, &[], &[1]),
+                    dp(10_000_000, 20_000_000, "mixed", 1, -6.0, &[0], &[1]),
+                    dp(19_000_000, 20_000_000, "pos_only", 2, 15.0, &[2], &[]),
+                ],
+            )])),
+        );
     }
 
     /// Scenario: OutputSchemaCache processes schemas without START_TIME_UNIX_NANO, non-nullable START_TIME_UNIX_NANO, already-nullable UTC START_TIME_UNIX_NANO, repeated hits, and schema transitions; plus early-return batches and stale-gap cache clearing.

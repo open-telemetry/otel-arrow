@@ -738,8 +738,9 @@ impl CountSumState {
 
     #[inline]
     #[must_use]
-    pub(super) fn decreased(&self, count: u64, sum: Option<f64>) -> bool {
-        count < self.prev_count || sum.is_some_and(|v| !v.is_nan() && v < self.prev_sum)
+    pub(super) fn decreased(&self, count: u64, sum: Option<f64>, check_sum: bool) -> bool {
+        count < self.prev_count
+            || (check_sum && sum.is_some_and(|v| !v.is_nan() && v < self.prev_sum))
     }
 
     #[inline]
