@@ -1,7 +1,7 @@
 ---
 Proposal Name: otel-recording-rules
 Start Date: 2026-12-15
-RFC PR: Pending
+RFC PR: https://github.com/open-telemetry/otel-arrow/pull/5150
 Tracking Issue: Pending
 ---
 
