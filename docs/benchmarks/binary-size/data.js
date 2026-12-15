@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797363941806,
+  "lastUpdate": 1797365461425,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -111927,6 +111927,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/c8d1eacdd1ecc15c17170dc5b0ac68b6711a4a29"
         },
         "date": 1797363922264,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.18,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "5668844+bendu@users.noreply.github.com",
+            "name": "Ben Du",
+            "username": "bendu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d88eeb7caee242be7123d413cacd700d6137f3b5",
+          "message": "chore(mysql): reuse shared query validation and add value conversion (#5013)\n\n# Chore Summary\n\n<!-- Briefly describe the maintenance work in this PR. -->\n\nAdd lossless MySQL value conversion and reuse the same `SourceQuery`\nvalidation as Oracle, PostgreSQL, and SQL Server. Keep only MySQL\ndialect handling and typed positional binding in a thin receiver\nwrapper.\n\nMySQL adopts the shared incremental query shapes, cursor-bind rules, and\nsnapshot LIMIT/OFFSET behavior. Existing database behavior is unchanged.\nThis layer remains registry-only with no runtime factory; the driver pin\nstays in the transport PR.\n\nValidation: 62 MySQL tests, 234 scraper tests, 382 four-database\nreceiver tests (14 ignored), 25 offline fixture tests, strict\nfour-database Clippy, feature-off check, formatting, and canonical LF\nsanity passed. Multi-round review hardening by Astra 6.2 + Gemini 4\nCarbon (adjudicated by MAI Code 2) converged clean. CI for the latest\nrevision is pending; local full-workspace checks remain blocked by\nmissing upstream proto files.\n\n## Related issue\n\n<!-- Link the related issue if one exists. -->\n\nRelates to #4452.\n\n---------\n\nCo-authored-by: Tina Tan <43687093+athomas9195@users.noreply.github.com>\nCopilot-Session: 645a5cb5-dc42-47eb-9c36-7cf8e1e451c6\nCopilot-Session: c50ea2ef-190e-4618-ac8b-4746b1713f4c",
+          "timestamp": "2026-12-15T19:24:37Z",
+          "tree_id": "88d920e4a955088a6ded59deb4e3423d4e5366ab",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d88eeb7caee242be7123d413cacd700d6137f3b5"
+        },
+        "date": 1797365431502,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
