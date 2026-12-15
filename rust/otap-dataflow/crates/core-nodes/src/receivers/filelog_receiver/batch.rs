@@ -400,7 +400,8 @@ impl BatchBuilder {
             max_records: inputs.settings().batch.max_records as usize,
             max_bytes: inputs.settings().batch.max_bytes,
             max_record_bytes: inputs.resources().record_bytes,
-            max_body_bytes: if inputs.grouping().is_some() {
+            max_body_bytes: if inputs.grouping().is_some() || inputs.settings().framing.cri.enabled
+            {
                 inputs.line().max_record_bytes
             } else {
                 inputs
