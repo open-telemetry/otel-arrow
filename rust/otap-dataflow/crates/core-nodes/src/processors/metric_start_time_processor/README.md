@@ -94,6 +94,10 @@ All metrics in this set carry registration attribute `signal = "metrics"`.
   mark-and-sweep (clearing cached state before processing after idle gaps longer
   than `2 * gc_interval`); there is currently no hard per-series cardinality cap
   or timer-driven idle sweep.
+- `ExponentialHistogram` currently treats any `scale` change (including valid
+  cumulative downscaling where `cur_scale < prev_scale`) as a reset and does not
+  yet track `zero_threshold` widening or narrowing; scale downscaling and
+  `zero_threshold` tracking are left for a follow-up PR.
 
 ## Related Docs
 

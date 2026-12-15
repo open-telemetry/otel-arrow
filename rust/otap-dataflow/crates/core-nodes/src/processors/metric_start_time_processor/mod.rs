@@ -1887,6 +1887,9 @@ impl DpAdjuster for ExpHistogramAdjuster {
         // Negative observations decrease cumulative sum while buckets grow monotonically, so
         // skip the `sum < prev_sum` reset heuristic whenever negative buckets are populated.
         let check_sum = nc.iter().all(|&c| c == 0) && prev_nc.iter().all(|&c| c == 0);
+        // TODO(bwplotka): Support cumulative ExponentialHistogram scale downscaling
+        // (`cur_scale < s.scale`) and `zero_threshold` widening/narrowing in a follow-up PR
+        // instead of treating any scale change as a reset.
         let reset = s.cs.decreased(cur_c, cur_s, check_sum)
             || cur_z < s.prev_zero_count
             || cur_scale != s.scale
