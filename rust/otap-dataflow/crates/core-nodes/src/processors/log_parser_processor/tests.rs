@@ -701,14 +701,26 @@ fn test_documented_parsing_yaml() {
     for block in documentation.split("```yaml").skip(1) {
         let yaml = block.split("```").next().unwrap();
         let node: Value = serde_yaml::from_str(yaml).unwrap();
-        if let Some(nodes) = node.get("nodes") {
-            (LOG_PARSER_PROCESSOR_FACTORY.validate_config)(&nodes["parse"]["config"]).unwrap();
-            #[cfg(feature = "transform")]
-            {
-                use crate::processors::transform_processor::TRANSFORM_PROCESSOR_FACTORY;
-                (TRANSFORM_PROCESSOR_FACTORY.validate_config)(&nodes["filter"]["config"]).unwrap();
+        if let Some(nodes) = node.get("nodes").and_then(Value::as_object) {
+            for (name, def) in nodes {
+                match def["type"].as_str() {
+                    Some("processor:log_parser") => {
+                        (LOG_PARSER_PROCESSOR_FACTORY.validate_config)(&def["config"]).unwrap();
+                        assert!(
+                            try_create_with_config(def["config"].clone(), &runtime).is_ok(),
+                            "node {name}"
+                        );
+                    }
+                    Some("processor:transform") => {
+                        #[cfg(feature = "transform")]
+                        {
+                            use crate::processors::transform_processor::TRANSFORM_PROCESSOR_FACTORY;
+                            (TRANSFORM_PROCESSOR_FACTORY.validate_config)(&def["config"]).unwrap();
+                        }
+                    }
+                    other => panic!("unexpected documented node {name} type {other:?}"),
+                }
             }
-            assert!(try_create_with_config(nodes["parse"]["config"].clone(), &runtime).is_ok());
             composition_examples += 1;
         }
         if node["config"].get("format").is_some() {
@@ -717,8 +729,8 @@ fn test_documented_parsing_yaml() {
             examples += 1;
         }
     }
-    assert_eq!(examples, 5);
-    assert_eq!(composition_examples, 1);
+    assert_eq!(examples, 4);
+    assert_eq!(composition_examples, 2);
 }
 
 /// Scenario: Framed JSON records exercise missing-time fallback and errors in later mappings.
@@ -1744,8 +1756,8 @@ fn test_regex_glog_named_captures_to_attributes() {
     config["severity"] = json!({"source": "sev", "mapping": {"I": 9, "W": 13, "E": 17, "F": 21}});
     config["attributes"] = json!({
         "mapping": {
-            "source_file": "code.filepath",
-            "source_line": "code.lineno",
+            "source_file": "code.file.path",
+            "source_line": "code.line.number",
             "pid": "process.pid",
             "component": "k8s.component"
         }
@@ -1779,8 +1791,8 @@ fn test_regex_glog_named_captures_to_attributes() {
                 "log.file.path".into(),
                 AnyValue::new_string("/var/log/kubelet.log")
             ),
-            ("code.filepath".into(), AnyValue::new_string("kubelet.go")),
-            ("code.lineno".into(), AnyValue::new_string("2345")),
+            ("code.file.path".into(), AnyValue::new_string("kubelet.go")),
+            ("code.line.number".into(), AnyValue::new_string("2345")),
             ("process.pid".into(), AnyValue::new_string("1234")),
             ("k8s.component".into(), AnyValue::new_string("sync")),
         ])
@@ -1800,10 +1812,10 @@ fn test_regex_glog_named_captures_to_attributes() {
         attrs_map(&records[1]),
         BTreeMap::from([
             (
-                "code.filepath".into(),
+                "code.file.path".into(),
                 AnyValue::new_string("pod_workers.go")
             ),
-            ("code.lineno".into(), AnyValue::new_string("1298")),
+            ("code.line.number".into(), AnyValue::new_string("1298")),
             ("process.pid".into(), AnyValue::new_string("42")),
         ])
     );
@@ -2336,6 +2348,112 @@ fn test_json_nested_map_slice_accessible_in_opl() {
             assert_eq!(
                 map.get("log.file.path"),
                 Some(&AnyValue::new_string("/var/log/app.log"))
+            );
+        })
+        .validate(|_ctx| async {});
+}
+
+/// Scenario: The documented glog regex `log_parser` + OPL `transform` pipeline processes a valid glog line alongside a malformed line.
+/// Guarantees: `code.file.path` stays a string, `code.line.number` and `process.pid` convert to integer attributes, and the malformed record stays unchanged with no empty attributes injected.
+#[cfg(feature = "transform")]
+#[test]
+fn test_documented_glog_regex_to_opl_int_cast_pipeline() {
+    use crate::processors::transform_processor::TRANSFORM_PROCESSOR_FACTORY;
+    use std::{cell::RefCell, rc::Rc};
+
+    let nodes = include_str!("README.md")
+        .split("```yaml")
+        .skip(1)
+        .map(|block| serde_yaml::from_str::<Value>(block.split("```").next().unwrap()).unwrap())
+        .find(|doc| doc["nodes"].get("cast_ints").is_some())
+        .expect("documented glog pipeline block");
+
+    let parsed = Rc::new(RefCell::new(None));
+    let result = parsed.clone();
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let processor = try_create_with_config(nodes["nodes"]["parse"]["config"].clone(), &runtime)
+        .expect("documented glog parser config");
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            let batch = to_otap_logs(vec![
+                log_rec(
+                    "E0415 12:34:56.789012    1234 kubelet.go:2345] failed to sync pod",
+                    vec![kv_str("log.file.path", "/var/log/kubelet.log")],
+                ),
+                log_rec(
+                    "not a glog line",
+                    vec![kv_str("log.file.path", "/var/log/other.log")],
+                ),
+            ]);
+            ctx.process(Message::PData(OtapPdata::new_default(batch.into())))
+                .await
+                .unwrap();
+            let mut outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 1);
+            *result.borrow_mut() = outputs.pop();
+        })
+        .validate(|_ctx| async {});
+
+    let input = parsed.borrow_mut().take().unwrap();
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let controller = ControllerContext::new(runtime.metrics_registry());
+    let pipeline = controller.pipeline_context_with("group".into(), "pipeline".into(), 0, 1, 0);
+    let mut node = NodeUserConfig::new_processor_config(TRANSFORM_PROCESSOR_FACTORY.name);
+    node.config = nodes["nodes"]["cast_ints"]["config"].clone();
+    node.default_output = Some(TEST_OUT_PORT_NAME.into());
+    let processor = (TRANSFORM_PROCESSOR_FACTORY.create)(
+        pipeline,
+        test_node("cast_ints"),
+        Arc::new(node),
+        runtime.config(),
+        &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+    )
+    .unwrap();
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            ctx.process(Message::PData(input)).await.unwrap();
+            let mut outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 1);
+            let batch = outputs
+                .pop()
+                .unwrap()
+                .payload()
+                .try_into_otap(&CodecService::new().unwrap())
+                .unwrap();
+            let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&batch) else {
+                panic!("expected logs");
+            };
+            let records = &logs.resource_logs[0].scope_logs[0].log_records;
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].severity_number, 17);
+            assert_eq!(
+                records[0].body,
+                Some(AnyValue::new_string("failed to sync pod"))
+            );
+            assert_eq!(
+                attrs_map(&records[0]),
+                BTreeMap::from([
+                    (
+                        "log.file.path".into(),
+                        AnyValue::new_string("/var/log/kubelet.log")
+                    ),
+                    ("code.file.path".into(), AnyValue::new_string("kubelet.go")),
+                    ("code.line.number".into(), AnyValue::new_int(2345)),
+                    ("process.pid".into(), AnyValue::new_int(1234)),
+                ])
+            );
+            assert_eq!(
+                records[1].body,
+                Some(AnyValue::new_string("not a glog line"))
+            );
+            assert_eq!(
+                attrs_map(&records[1]),
+                BTreeMap::from([(
+                    "log.file.path".into(),
+                    AnyValue::new_string("/var/log/other.log")
+                )])
             );
         })
         .validate(|_ctx| async {});

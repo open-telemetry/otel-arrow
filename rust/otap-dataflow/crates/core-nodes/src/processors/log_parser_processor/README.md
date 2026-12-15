@@ -68,38 +68,56 @@ does not reassemble fragments or remove provenance attributes.
 #### Extracting Regex Captures to Log Attributes (glog example)
 
 Use the optional `attributes` section to map named captures to specific OTAP log
-attribute keys (`mapping`) or emit all non-consumed named captures (`unpack_all: true`):
+attribute keys (`mapping`) or emit all non-consumed named captures (`unpack_all: true`).
+Because regex captures are always strings, OpenTelemetry semantic-convention
+attributes that require integer values (such as `code.line.number` and
+`process.pid`) should be cast downstream in a `processor:transform` stage:
 
 ```yaml
-type: processor:log_parser
-config:
-  format: regex
-  pattern: '(?s)(?P<sev>[IWEF])(?P<glog_ts>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<source_file>[^:\s]+):(?P<source_line>\d+)\]\s+(?P<message>.*)'
-  body: {source: message}
-  severity: {source: sev, mapping: {I: 9, W: 13, E: 17, F: 21}}
-  attributes:
-    mapping:
-      source_file: code.filepath
-      source_line: code.lineno
-      pid: process.pid
-  on_error: preserve
-  limits:
-    max_input_bytes: 1048576
-    max_scratch_bytes: 8388608
-    max_pattern_bytes: 4096
-    max_compiled_regex_bytes: 1048576
-    max_json_depth: 32
-    max_entries: 4096
+nodes:
+  parse:
+    type: processor:log_parser
+    config:
+      format: regex
+      pattern: '(?s)(?P<sev>[IWEF])(?P<glog_ts>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<source_file>[^:\s]+):(?P<source_line>\d+)\]\s+(?P<message>.*)'
+      body: {source: message}
+      severity: {source: sev, mapping: {I: 9, W: 13, E: 17, F: 21}}
+      attributes:
+        mapping:
+          source_file: code.file.path
+          source_line: code.line.number
+          pid: process.pid
+      on_error: preserve
+      limits:
+        max_input_bytes: 1048576
+        max_scratch_bytes: 8388608
+        max_pattern_bytes: 4096
+        max_compiled_regex_bytes: 1048576
+        max_json_depth: 32
+        max_entries: 4096
+  cast_ints:
+    type: processor:transform
+    config:
+      opl_query: |
+        logs
+        | if (attributes["code.line.number"] != null) {
+            set attributes["code.line.number"] = attributes["code.line.number"] as Integer
+          }
+        | if (attributes["process.pid"] != null) {
+            set attributes["process.pid"] = attributes["process.pid"] as Integer
+          }
 ```
 
 Regex-extracted attributes are always strings, and unmatched optional captures
-are omitted. With `unpack_all: true`, `exclude` accepts named capture names to
-omit, `skip_consumed` (default `true`) omits captures used by `body`,
-`timestamp`, or `severity`, and `mapping` source and target names take
-precedence over `unpack_all`. `exclude` and explicit `skip_consumed` require
-`unpack_all: true`. Existing log attributes (such as `log.file.path`) are
-preserved on key collisions under `unpack_all`, while explicit `mapping`
-entries overwrite existing attributes.
+are omitted. Guarding the downstream `as Integer` casts with `!= null` keeps
+preserved malformed records unchanged without inserting empty attributes. With
+`unpack_all: true`, `exclude` accepts named capture names to omit,
+`skip_consumed` (default `true`) omits captures used by `body`, `timestamp`, or
+`severity`, and `mapping` source and target names take precedence over
+`unpack_all`. `exclude` and explicit `skip_consumed` require `unpack_all: true`.
+Existing log attributes (such as `log.file.path`) are preserved on key
+collisions under `unpack_all`, while explicit `mapping` entries overwrite
+existing attributes.
 
 ### JSON
 
