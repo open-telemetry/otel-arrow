@@ -66,7 +66,7 @@ convention.
 | Quarantine | Durable per-identity failure state that prevents reading until an explicit administrative action. |
 | Resident-unlink path | Independent finalization path based on fresh zero-link evidence from a validated resident handle on a qualified backend; framing, delivery, and checkpoint conditions still apply. |
 | Resolved target | The canonical target opened after alias and symlink policy is applied. |
-| Retained batch | The one sealed receiver-wide batch held for Ack, Nack, or resend. |
+| Retained batch | A sealed receiver-wide batch held in the bounded ordered in-flight window (up to `batch.max_in_flight`, default `1`) for Ack, Nack, resend, or ordered checkpointing. |
 | Runtime lease | Process-local ownership of one exact locator. It survives descriptor closure. |
 | Runtime locator | POSIX device/inode or Windows volume/file-ID evidence obtained from an opened handle. |
 | Source turn | One bounded read opportunity for one scheduled file. |
@@ -85,8 +85,8 @@ pipeline configured with more than one core for this receiver. The instance uses
 - one read/checkpoint OS thread;
 - one async engine task on the pipeline core;
 - one bounded discovery-to-worker channel;
-- one worker-to-async batch handoff slot;
-- one bounded async-to-worker command channel;
+- one bounded worker-to-async batch handoff channel (scaled to `batch.max_in_flight`);
+- one bounded async-to-worker command channel (scaled to `batch.max_in_flight`);
 - one checkpoint namespace lock; and
 - process-local runtime leases for live locators.
 
@@ -97,21 +97,28 @@ Phase 1 provides:
 - durable logical identity;
 - bounded source reading, decoding, and framing;
 - deterministic newline and multiline behavior;
-- one receiver-wide open or retained batch plus at most one bounded carry-over
-  record;
+- one receiver-wide open batch, a bounded ordered window of up to
+  `batch.max_in_flight` retained in-flight batches (default `1`, at most `64`;
+  with open plus retained batches bounded by `batch.max_in_flight`), plus at
+  most one bounded carry-over record;
 - one engine-aggregated completion per batch attempt, matching-Ack-gated
-  applied progress, and a filesystem-synced durable frontier;
+  ordered applied progress, and a filesystem-synced durable frontier;
 - bounded Nack retry;
 - restart recovery when checkpoint state and required source bytes survive;
 - durable quarantine and audited administrative recovery;
 - ordinary move/create rotation; and
 - best-effort detection and handling of copytruncate.
 
-Phase 1 preserves ordering within each file. It defines no ordering across files.
-In-process retries preserve the retained batch until matching completion or
-terminal policy and can duplicate delivery. Across a crash, recovery reprocesses
-source bytes and may produce different records; it does not guarantee
-at-least-once replay of previously emitted records. See
+Phase 1 preserves source ordering within each file for initial dispatch and
+checkpointing. It defines no ordering across files. In-process retries preserve
+each retained batch until matching completion or terminal policy and can
+duplicate delivery. With `batch.max_in_flight > 1`, downstream can observe
+batches from the same file out of order even when they succeed on the first
+attempt, as well as when an earlier Nacked batch retries. A crash or drain
+timeout while an earlier batch is unacknowledged resumes from the last
+contiguous committed offset and can replay already-Acked later batches. Across
+a crash, recovery reprocesses source bytes and may produce different records;
+it does not guarantee at-least-once replay of previously emitted records. See
 [Crash recovery and record reproduction](#crash-recovery-and-record-reproduction).
 
 Initial Phase 1 release qualification is Linux-first. Portable macOS and
@@ -208,6 +215,7 @@ groups:
                 max_records: 1024
                 max_bytes: 8MiB
                 max_flush_period: 1s
+                max_in_flight: 1
               rotation:
                 rotate_wait: 5s
                 on_truncate: fail
@@ -264,6 +272,7 @@ groups:
 | `batch.max_records` | `1024` | `1..=65535` |
 | `batch.max_bytes` | `8MiB` | Nonzero logical batch-size bound |
 | `batch.max_flush_period` | `1s` | Nonzero first-record batch deadline |
+| `batch.max_in_flight` | `1` | Bounded ordered window of concurrent in-flight batches in `1..=64`; default `1` preserves single-slot behavior |
 | `rotation.rotate_wait` | `5s` | Nonzero post-EOF inactivity interval |
 | `rotation.on_truncate` | `fail` | `fail` durably quarantines; `read_new` accepts an explicit reported gap and continues at epoch-reset offset zero |
 | `checkpoint.id` | Derived logical receiver key | Optional stable namespace name of 1 to 127 ASCII bytes; set explicitly to preserve continuity across logical-key renames |
@@ -510,8 +519,12 @@ The following relationships are enforced:
     files, and read bytes per turn are nonzero.
 34. `limits.max_open_files <= limits.max_tracked_files`.
 35. Candidate-population and aggregate reader-count sums fit `usize`.
-36. `batch.max_records` is in `1..=65535`.
-37. `batch.max_bytes` fits `usize`.
+36. `batch.max_records` is in `1..=65535` and `batch.max_in_flight` is in
+    `1..=64`.
+37. `batch.max_bytes` and the simultaneous batch-and-carry-over logical bound
+    `batch.max_bytes * batch.max_in_flight + maximum_record_bytes` fit `usize`
+    without overflow, where `maximum_record_bytes` is the maximum logical
+    record size derived by rule 48.
 38. The hard distinct-file progress-delta limit is 4,096 and the maximum
     Ack/drop transaction size derived from it is representable.
 39. `batch.max_flush_period`, `rotation.rotate_wait`, `retry.initial_backoff`,
@@ -1541,9 +1554,10 @@ Eviction is a handshake:
 
 1. Stop scheduling the victim.
 2. Ensure it owns no outstanding read turn.
-3. Require that the victim owns no unresolved delta in the open batch,
-   retained batch, or carry-over record. If every potential victim owns such a
-   delta, seal and resolve the open batch before reclaiming a slot.
+3. Require that the victim owns no unresolved delta in the open batch, any
+   retained batch in the in-flight window, or the carry-over record. If every
+   potential victim owns such a delta, seal the open batch and pause further
+   reads until retained batches resolve enough to clear an eligible victim.
 4. Preserve the reader's bounded unfinished state and provisional source frontier
    under its existing partial-state reservation.
 5. Close the descriptor without resetting decoding, framing, idle-flush evidence,
@@ -1848,7 +1862,8 @@ The scheduler preflights every bound it can know before reading:
 - a full record-count or expired first-record deadline seals the open batch
   before another source turn;
 - a file not yet represented in an open batch with 4,096 distinct deltas does
-  not read or resume buffered framing until that batch seals and resolves; and
+  not read or resume buffered framing until that batch seals, window capacity
+  permits a new open batch, and unresolved constraints clear; and
 - a known minimum projected record that cannot fit the remaining byte budget
   causes sealing before the read.
 
@@ -1873,24 +1888,31 @@ metadata obey the ordinary record bounds, so it always fits an empty next
 batch. A second carry-over cannot be created: source reading stops when the
 first is retained.
 
-The current open batch seals and becomes the retained batch. Unfinished state after its
-last included delta remains charged and owned by its logical reader, including
-provisional positions and rolling guard bytes; it is not discarded on sealing
-or Ack release. The carry-over and its post-frame state remain separately
-owned. Applying progress updates the applied frontier without rewinding a
-validated provisional frontier or processing owned bytes twice. After the retained batch reaches its
-terminal Ack/Nack or explicit-loss outcome and applicable checkpoint progress
-is applied, the carry-over seeds the next open batch before any source read.
-This works even if the source was renamed, truncated, or otherwise changed
-while the prior batch waited.
+The current open batch seals and joins the tail of the retained in-flight
+window. Unfinished state after its last included delta remains charged and
+owned by its logical reader, including provisional positions and rolling guard
+bytes; it is not discarded on sealing or Ack release. The carry-over and its
+post-frame state remain separately owned. Applying progress updates the applied
+frontier without rewinding a validated provisional frontier or processing owned
+bytes twice. When window capacity remains (`retained_len < batch.max_in_flight`)
+after sealing, the carry-over immediately seeds the next open batch so
+pipelining does not stall. When sealing fills the in-flight window
+(`retained_len == batch.max_in_flight`), the carry-over stays owned and reading
+stops until the head retained batch reaches its terminal Ack/Nack or
+explicit-loss outcome and applicable checkpoint progress is applied; the
+carry-over then seeds the next open batch before any source read. This works
+even if the source was renamed, truncated, or otherwise changed while the prior
+batch waited.
 
 On direct shutdown or receiver-terminal failure, an unsent carry-over is
 released only as uncommitted in-memory state, with no progress advancement and
-an explicit pending-capture report. Normal drain emits it after the prior
-retained batch resolves when the drain deadline permits; otherwise restart
+an explicit pending-capture report. Normal drain emits it after the in-flight
+window has capacity and resolves within the drain deadline; otherwise restart
 depends on surviving source bytes.
 
-No source read occurs while a batch is in flight.
+No source read occurs when the in-flight window is full, while any retained
+batch is retrying or delivery-paused, while a carry-over waits on a full
+window, or while a checkpoint store block or overdue sync requires attention.
 
 ## Source decoding and framing
 
@@ -2631,10 +2653,14 @@ The first record arms the batch deadline. Later records do not extend it. A spar
 nonempty batch flushes when the deadline expires.
 
 Progress deltas for multiple records from one file coalesce only when contiguous,
-monotonic, and in the same file epoch. A gap, overlap, regression, or epoch change is
+monotonic, and in the same file epoch. With `batch.max_in_flight > 1`, the
+builder validates that same contiguity, epoch, and framing-resume continuity
+across the retained window before accepting subsequent records for a file that
+already has retained progress. A gap, overlap, regression, or epoch change is
 terminal rather than silently merged. When `batch.max_records > 4096`, before
 selecting a source turn for a 4,097th distinct `file_id`, the current open batch
-seals. No source byte for that file is read until the retained batch resolves.
+seals. No source byte for that file is read until window capacity permits a new
+open batch and unresolved constraints clear.
 
 An Ack or `drop_and_continue` transaction contains exactly one
 `update_progress` operation per distinct-file delta and no unrelated operation.
@@ -2656,31 +2682,53 @@ Ack preflight repeats both operation-count and encoded-size checks. One valid
 retained batch can always be applied in one atomic transaction and is never
 split into partially successful progress.
 
-There is one receiver-wide open batch while reading. Once sealed, it becomes the one
-retained in-flight batch and may coexist only with the one bounded carry-over
-record already framed at seal time. No new open batch is populated until that
-retained batch reaches a terminal completion and the corresponding progress
-policy completes; the carry-over then seeds the next batch before reading.
+There is at most one receiver-wide open batch while reading, a bounded ordered
+window of up to `batch.max_in_flight` retained in-flight batches (default `1`,
+range `1..=64`), and at most one bounded carry-over record already framed at
+seal time. Simultaneous open plus retained batches never exceed
+`batch.max_in_flight`: when sealing fills the window, no new open batch is
+populated until the head retained batch commits and releases a slot (at which
+point any waiting carry-over seeds the next open batch before reading).
 
-This is a correctness-first Phase 1 decision, not a throughput guarantee. For a
-steady stream of full batches, one useful illustrative relationship is:
+For the default `batch.max_in_flight = 1`, this matches single-slot behavior
+and adds no cross-batch retained-file tracking overhead. For a steady stream of
+full batches, one useful illustrative relationship is:
 
 ```text
-ideal full-batch ceiling ~= batch record count / downstream Ack round-trip time
+ideal full-batch ceiling ~= batch.max_in_flight * batch record count / downstream Ack round-trip time
 ```
 
 Actual throughput can be lower because of `batch.max_bytes`,
 `batch.max_flush_period`, record sizes, processor time, exporter latency,
 retries, filesystem and checkpoint work, and source distribution. The formula
-is neither a benchmark nor a production limit. Multiple in-flight batches are
-Phase 2 work and require explicit contiguous-progress, ordering,
-Nack-in-the-middle, retry, memory, and drain contracts.
+is neither a benchmark nor a production limit.
+
+With `batch.max_in_flight > 1`, the following Phase 1 rules govern the window:
+
+- Progress checkpoints advance strictly from the contiguous authorized prefix
+  at the head of the window, one atomic WAL transaction per batch, checking
+  cancellation between consecutive applies.
+- Matching Ack immediately releases the batch's Arrow payload buffers and
+  per-row provenance while retaining its progress delta set for ordered
+  checkpointing and unresolved-delta vetoes so out-of-order Acked tail batches
+  do not pin payload memory.
+- Any aggregate Nack or retryable pre-publication failure pauses new source
+  reads and new-slot dispatch until the retried batch commits; due retries run
+  in window order (oldest Nacked slot first).
+- Filelog dispatches initial attempts and commits checkpoints in source order
+  within each file, but downstream can observe concurrent in-flight batches
+  from the same file out of order even when they succeed on the first attempt,
+  as well as when an earlier batch retries.
+- A crash or drain timeout while an earlier batch is unacknowledged resumes
+  from the last contiguous committed offset and replays any already-Acked later
+  batches even under `checkpoint.sync_interval: 0s`.
 
 ## Universal unresolved-delta ordering
 
 No operation may change a file's lifecycle, epoch, committed stream
 interpretation, or durable identity while that file owns an unresolved progress
-delta in the open batch, retained batch, or carry-over record.
+delta in the open batch, any retained batch in the in-flight window, or the
+carry-over record.
 
 This invariant applies to decode-failure quarantine, D17 terminal emission,
 truncation reset, rotation finalization, exclusion revocation, administrative
@@ -2689,9 +2737,10 @@ sequence is:
 
 1. Stop further reads for the affected file.
 2. Seal the open batch when it contains that file's delta or when its carry-over
-   must follow the retained batch.
-3. Resolve every existing delta for that file through matching aggregate
-   Ack/Nack handling or the configured explicit-loss policy.
+   must follow the retained window.
+3. Resolve every existing delta for that file across the retained window
+   through matching aggregate Ack/Nack handling or the configured explicit-loss
+   policy.
 4. Atomically append and apply the old-state progress authorized by that
    terminal outcome.
 5. Only then apply quarantine, truncate reset, finalization, revocation,
@@ -2740,11 +2789,14 @@ output. Even with unchanged configuration and all old bytes surviving:
   ready. Body equality does not imply equality of record metadata.
 
 The same limitation applies to previously Acked output when its progress did
-not survive under delayed checkpoint sync. Recovery can also recover a later
-complete valid WAL prefix that survived; it never deliberately rewinds valid
-recovered progress to reproduce earlier output. With the default synchronous
-checkpoint policy, durably applied progress is not reread solely to replay its
-records, but uncommitted emissions still have the limitation above.
+not survive under delayed checkpoint sync, and with `batch.max_in_flight > 1`
+when an already-Acked tail batch was still waiting behind an unresolved earlier
+batch at crash or drain timeout (even under `checkpoint.sync_interval: 0s`).
+Recovery can also replay a later complete valid WAL prefix that survived; it
+never deliberately rewinds valid recovered progress to reproduce earlier output.
+With the default `batch.max_in_flight: 1` and synchronous checkpoint policy,
+durably applied progress is not reread solely to replay its records, but
+uncommitted emissions still have the limitation above.
 
 Consequently, Phase 1 promises neither identical emitted-record replay across
 restart nor unconditional source-byte delivery. Source survival and validated
@@ -2818,9 +2870,9 @@ Ack-gated delivery through it.
 
 A completion can mutate receiver state only when:
 
-- its batch ID equals the current retained batch;
-- its attempt equals the currently subscribed attempt;
-- the retained batch is still awaiting completion; and
+- its batch ID matches an active retained batch in the in-flight window;
+- its attempt equals that slot's currently subscribed attempt;
+- that retained batch is still awaiting completion; and
 - every progress delta still passes its file-epoch precondition.
 
 Duplicate, late, superseded-attempt, and post-reset completions are stale. They are
@@ -2828,11 +2880,16 @@ ignored and counted. They never mutate a replacement stream.
 
 ### Ack
 
-Matching Ack authorizes the retained batch's delta set for checkpoint application. It
-does not itself append a WAL transaction, apply logical progress, advance the durable
-frontier, release the batch, or resume source reading.
+Matching Ack marks the matching window slot authorized for checkpoint
+application and immediately releases its Arrow payload buffers and per-row
+provenance so an out-of-order Acked batch behind an unacked earlier batch does
+not pin payload memory. Matching Ack does not itself append a WAL transaction,
+apply logical progress, advance the durable frontier, release the batch's
+progress delta or unresolved-delta vetoes, or resume source reading.
 
-The worker:
+Checkpointing advances strictly in window order from the contiguous authorized
+prefix at the head of the window, checking cooperative cancellation between
+consecutive head applications. For the head authorized batch, the worker:
 
 1. Validates every delta against current `file_id`, expected offset, and file epoch.
 2. Validates the entire transaction operation count and encoded-size bound.
@@ -2842,14 +2899,18 @@ The worker:
 5. Appends one atomic logical progress transaction for all deltas.
 6. Applies that transaction all-or-nothing to live checkpoint state.
 7. Syncs according to the checkpoint policy.
-8. Releases the retained batch at the release point defined below.
-9. Resumes readers from their retained volatile state only after release,
+8. Releases the head retained batch from the window at the release point defined
+   below, recycling its progress and provenance buffers and seeding any waiting
+   carry-over before allowing further source reads.
+9. Resumes readers from their retained volatile state when window capacity is
+   available and no slot is retrying or blocked on store I/O or overdue sync,
    performing reopen validation for nonresident readers before continuation and
    respecting any enforced process-pressure pause.
 
-No retained batch is released and no source scheduling resumes if preflight, WAL
-append, or logical application fails. With a zero sync interval, sync failure also
-blocks release. Store failure never permits partial release.
+No retained batch is released and no source scheduling resumes past a full or
+retrying window if preflight, WAL append, or logical application fails. With a
+zero sync interval, sync failure also blocks release. Store failure never
+permits partial release.
 
 ### Sync interval
 
@@ -2923,15 +2984,22 @@ under a persistent outage and can duplicate or reframe surviving source bytes.
 
 After the delay:
 
-1. The async task requests `Resend`.
-2. The worker returns the same retained logical batch.
-3. The async task increments the attempt.
-4. It subscribes before sending.
-5. It sends the retained batch without rereading any source.
+1. The worker selects the earliest due retrying slot in window order so an
+   earlier Nacked batch unblocks ordered checkpointing first.
+2. It increments that slot's attempt and returns the same retained logical
+   batch.
+3. The async task subscribes before sending.
+4. It sends the retained batch without rereading any source.
 
-Retry state is bounded by one retained batch, one timer, and fixed-size counters.
-The initial-budget counter saturates at `retry.max_attempts`; the attempt identity
-used for completion matching remains distinct for every resend, including paused
+Retry state is bounded by at most `batch.max_in_flight` retained window slots,
+the earliest active retry deadline, and fixed-size per-slot counters. When any
+slot enters retry backoff, the receiver pauses new source intake and new-slot
+dispatch until every retrying slot commits and leaves the window. With
+`batch.max_in_flight > 1`, retrying an earlier batch while a later batch has
+already been sent or Acked can reorder downstream delivery across in-flight
+batches without weakening ordered checkpointing. Each slot's initial-budget
+counter saturates at `retry.max_attempts`; its attempt identity used for
+completion matching remains distinct for every resend, including paused
 attempts. It is never reset or reused for the retained batch. Identity arithmetic
 is checked; exhaustion is an invariant failure, not permission to accept a stale
 completion. No per-attempt history accumulates.
@@ -2945,9 +3013,9 @@ Retry exhaustion applies `on_retry_exhaustion`:
 
 | Policy | Result |
 | --- | --- |
-| `pause` (default) | Retain the same batch, stop source intake, and retry periodically until Ack or lifecycle termination |
-| `fail` | Receiver terminates without advancing the retained batch |
-| `drop_and_continue` | Receiver records explicit loss, applies the same atomic delta set, and releases according to the configured sync policy |
+| `pause` (default) | Retain the batch(es), stop source intake and new-slot dispatch, and retry periodically until Ack or lifecycle termination |
+| `fail` | Receiver terminates without advancing uncommitted progress |
+| `drop_and_continue` | Receiver records explicit loss, marks the exhausted slot authorized under the loss policy, applies its atomic delta set in window order, and releases according to the configured sync policy |
 
 An aggregate Nack or pre-publication failure never directly authorizes progress.
 The default `pause` policy and explicit `fail` both preserve Ack-only advancement. An operator
@@ -2955,34 +3023,43 @@ who explicitly selects `drop_and_continue` authorizes intentional loss only
 after the complete retry budget reaches terminal exhaustion; that policy, not
 the preceding Nack or `NoRoute`, authorizes the atomic progress transition.
 
-Under `pause`, enter `DeliveryPaused` once the initial attempt budget is
-exhausted. Schedule the next attempt after `retry.max_backoff`; after each
-subsequent retryable terminal non-success, wait that same interval before
-another attempt. Waits are measured from the previous terminal outcome, not from
-send start. There is at most one accepted attempt awaiting completion and one
-retry timer, with no overlapping sends or zero-delay loops. An unresolved send
-or accepted attempt follows the existing bounded-send/completion and lifecycle
-contract; a timer never fabricates its outcome.
+Under `pause`, enter `DeliveryPaused` as soon as any retained batch exhausts
+its initial attempt budget. For each exhausted slot, schedule its next attempt
+after `retry.max_backoff`; after each subsequent retryable terminal non-success
+for that slot, wait that same interval before another attempt. Waits are
+measured from the previous terminal outcome, not from send start. Each slot has
+at most one accepted attempt awaiting completion at a time, with no overlapping
+resends of the same batch or zero-delay loops, and due retries across multiple
+retrying slots are dispatched in window order. An unresolved send or accepted
+attempt follows the existing bounded-send/completion and lifecycle contract; a
+timer never fabricates its outcome.
 
 Every paused attempt resubscribes before sending the same retained batch under
-the ordinary completion-matching rules. A matching Ack exits the delivery pause
-and enters ordinary checkpoint application; new source reads resume only after
-that application and the existing release/sync conditions succeed. Checkpoint
-failure must not cause an already-Acked batch to be resent as a delivery retry.
-A retryable Nack or `NoRoute` leaves the receiver paused without resetting the
-initial retry sequence. Carry-over and unrelated partial state remain bounded
-and owned; no new source content is admitted while delivery is paused.
+the ordinary completion-matching rules. A matching Ack authorizes that slot for
+ordered checkpoint application (and releases its payload buffers immediately).
+The receiver exits `DeliveryPaused` once no retained batch remains in paused
+exhaustion, and new source reads resume only after every retrying slot has
+committed and the existing release, sync, and backpressure conditions succeed.
+Checkpoint failure must not cause an already-Acked batch to be resent as a
+delivery retry. A retryable Nack or `NoRoute` leaves the receiver paused
+without resetting that slot's initial retry sequence. Carry-over and unrelated
+partial state remain bounded and owned; no new source content or new window
+slot is admitted while any slot is retrying or delivery is paused.
 
 Paused delivery remains responsive to drain, shutdown, and process-pressure
 control. Delivery retries are completion work, not permission to resume source
 intake under Hard pressure. Drain uses its existing deadline and does not wait
 indefinitely for recovery. Shutdown cancels retry timers. Pausing neither advances
 progress nor converts retained data into an explicit drop. Expose one bounded
-pause reason, current pause duration, and coalesced entry/recovery health events;
-do not emit an exhaustion event on every periodic failure. A persistent outage
-can pause all files indefinitely. Source rotation or removal while paused can
-still affect unread source bytes; this is not a durable spool or a guarantee
-against source-side loss.
+pause reason, current pause duration, and coalesced entry/recovery health events:
+increment `retry_exhausted` once per retained batch when that batch first
+exhausts its initial budget, do not emit another exhaustion or pause-entry
+event on periodic retries or when a second in-flight slot also reaches
+exhaustion while `DeliveryPaused` is already active, and emit recovery once the
+receiver leaves `DeliveryPaused`. A persistent outage can pause all files
+indefinitely. Source rotation or removal while paused can still affect unread
+source bytes; this is not a durable spool or a guarantee against source-side
+loss.
 
 `drop_and_continue` is an intentional data-loss policy and an explicit exception
 to Ack-only progress authorization. It does not provide record-level replay
@@ -2998,8 +3075,10 @@ unchanged.
 
 The default `drain_timeout: 10s` is shorter than the maximum default retry
 horizon. Drain interruption does not wait out the remaining retry schedule; if
-the retained batch cannot reach its terminal policy within the drain budget,
-drain times out with progress unchanged.
+the retained window cannot reach its terminal policy within the drain budget,
+any contiguous authorized prefix at the head still commits while drain times out
+with remaining uncommitted progress unchanged (including any already-authorized
+tail batches behind an unresolved earlier batch).
 
 Typed local outcomes that occur before an accepted publication, including
 `NoRoute`, do not fabricate a downstream Nack or Ack. The failed send consumes
@@ -3040,16 +3119,20 @@ Invalid startup topology remains fail-fast independently of this limitation.
 
 ### Receiver-wide coupling
 
-One receiver-wide batch intentionally creates:
+A single receiver-wide ordered in-flight window intentionally creates:
 
-- Ack-latency coupling across files;
-- no source reads while completion is pending;
-- receiver-wide backoff on aggregate Nack;
+- head-of-line checkpoint-ordering coupling across files;
+- source-read pause when the window is full (`batch.max_in_flight` sealed
+  batches, default `1`) or while any slot is retrying;
+- receiver-wide backoff gating on aggregate Nack;
 - receiver-wide observable delivery pause on default retry exhaustion;
 - checkpoint transaction coupling across unrelated files; and
 - receiver-wide drain delay.
 
-Round-robin source turns do not provide post-emission failure isolation.
+Setting `batch.max_in_flight > 1` overlaps downstream Ack RTT latency across up
+to `batch.max_in_flight` batches without providing post-emission per-file
+failure isolation. Round-robin source turns do not provide post-emission
+failure isolation.
 
 ## Checkpoint semantic contract
 
@@ -3251,7 +3334,7 @@ it has been absent for the retention interval from:
 - runtime leases;
 - pending candidates;
 - current open-batch deltas;
-- the retained in-flight batch;
+- any retained batch in the in-flight window;
 - the carry-over record; and
 - rotation-finalization state.
 
@@ -3738,7 +3821,8 @@ When downstream send blocks:
 
 - the async task races the send against incoming control;
 - control has biased priority;
-- the worker eventually fills the single handoff and stops source reads;
+- the worker eventually fills the bounded handoff channel and in-flight window
+  and stops source reads;
 - unread bytes remain in source files; and
 - no hidden unbounded queue absorbs overload.
 
@@ -3768,7 +3852,7 @@ defines accounting, threshold events, and qualification requirements.
 | Recovering | Load and validate durable state; fail closed |
 | Reconciling | Produce initial complete or incomplete inventory |
 | Running | Admit, read, frame, batch, emit, and checkpoint |
-| DeliveryPaused | Retain the batch, stop source intake, retry at `retry.max_backoff`, and service lifecycle control |
+| DeliveryPaused | Retain the in-flight batch(es), stop source intake and new-slot dispatch, retry exhausted slots at `retry.max_backoff`, and service lifecycle control |
 | Draining | Stop new discovery/admission/reads; finish bounded delivery and sync |
 | Forced shutdown | Cancel workers and stop without advancing uncommitted progress |
 | Terminal | Release local resources possible without unbounded wait; report outcome |
@@ -3887,10 +3971,20 @@ On `DrainIngress` while downstream remains live:
    validate reopened handles as needed without admitting later source bytes.
 5. Apply a partial-record flush only when the existing EOF-gated idle-flush condition
    is already satisfied.
-6. Seal and flush a nonempty open batch.
-7. Await terminal completion and apply Ack/Nack policy for the retained batch.
+6. Seal and flush a nonempty open batch when window capacity permits.
+7. Await terminal completion and apply Ack/Nack policy for all retained batches
+   in window order, committing any contiguous authorized head prefix (Acked or
+   explicitly loss-authorized under `drop_and_continue`). During drain, a Nack
+   suppresses scheduling retry backoff. If that Nack exhausts
+   `retry.max_attempts` on an already-in-flight attempt, including when
+   `retry.max_attempts` is `1`, `on_retry_exhaustion` still applies: `fail`
+   terminates without advancing uncommitted progress, `drop_and_continue`
+   authorizes that slot for ordered commit, and `pause` retains the slot
+   without scheduling periodic retries. Any slot that stays unauthorized leaves
+   itself and all later batches uncommitted.
 8. If a carry-over exists, seed the next batch from its retained representation
-   without rereading, emit it, and await its terminal Ack/Nack policy.
+   without rereading once a window slot frees, emit it, and await its terminal
+   Ack/Nack policy.
 9. Sync all outstanding applied progress to the durable frontier.
 10. Measure and report every recoverable uncommitted byte as pending, including an
     incomplete source unit or unresolved BOM probe.

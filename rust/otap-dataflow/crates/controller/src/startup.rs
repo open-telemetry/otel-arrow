@@ -116,9 +116,8 @@ pub fn apply_cli_overrides(
 /// that all referenced components are actually compiled into the binary, and
 /// validates their node/extension-specific config statically.
 ///
-/// This per-pipeline helper does not validate node rate-limiter bindings because
-/// it does not receive the effective policy catalog. Use
-/// [`validate_engine_components`] when validating a complete engine config.
+/// Use [`validate_engine_components`] to also check node rate-limiter bindings
+/// and CPU pool selection against the effective policies.
 ///
 /// **Scope:** This is *static* validation only -- it checks that config values
 /// can be deserialized into the expected types.  It does **not** detect runtime
@@ -127,6 +126,22 @@ pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
     pipeline_group_id: &PipelineGroupId,
     pipeline_id: &PipelineId,
     pipeline_cfg: &PipelineConfig,
+    factory: &PipelineFactory<PData>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_pipeline_components_with_pool(
+        pipeline_group_id,
+        pipeline_id,
+        pipeline_cfg,
+        None,
+        factory,
+    )
+}
+
+fn validate_pipeline_components_with_pool<PData: 'static + Clone + Debug>(
+    pipeline_group_id: &PipelineGroupId,
+    pipeline_id: &PipelineId,
+    pipeline_cfg: &PipelineConfig,
+    cpu_pool: Option<&str>,
     factory: &PipelineFactory<PData>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for (node_id, node_cfg) in pipeline_cfg.node_iter() {
@@ -178,6 +193,17 @@ pub fn validate_pipeline_components<PData: 'static + Clone + Debug>(
                 })?;
             }
         }
+    }
+
+    let declarations = factory.work_coordinator_declarations(pipeline_cfg)?;
+    if let Some(pool) = cpu_pool
+        && declarations.iter().any(|(_, declaration)| {
+            declaration.profile == otel_arrow_dfe_engine::work_coordinator::CapabilityProfile::Basic
+        })
+    {
+        return Err(std::io::Error::other(format!(
+            "pipeline {pipeline_group_id}:{pipeline_id} cannot use CPU pool `{pool}` with a Basic work coordinator: recovery requires deleting and recreating the pipeline, but changing pool membership requires a restart. Use an explicit core_set instead."
+        )).into());
     }
 
     // Mirror the per-node validation pass for extensions. Extensions are no
@@ -316,10 +342,11 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
     let mut configuration = engine_cfg.resolve();
     configuration.validate_cpu_pool_allocations()?;
     for resolved in &mut configuration.pipelines {
-        validate_pipeline_components(
+        validate_pipeline_components_with_pool(
             &resolved.pipeline_group_id,
             &resolved.pipeline_id,
             &resolved.pipeline,
+            resolved.policies.resources.core_allocation.pool.as_deref(),
             factory,
         )?;
         validate_rate_limiter_bindings(
@@ -585,6 +612,7 @@ mod tests {
             ReceiverFactory {
                 name: "urn:test:receiver:example",
                 create: test_receiver_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -592,6 +620,7 @@ mod tests {
             ReceiverFactory {
                 name: "urn:otel:receiver:internal_telemetry",
                 create: test_receiver_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -600,6 +629,7 @@ mod tests {
         let processor_factories = Box::leak(Box::new([ProcessorFactory {
             name: "urn:otel:processor:type_router",
             create: test_processor_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -608,6 +638,7 @@ mod tests {
             ExporterFactory {
                 name: "urn:test:exporter:example",
                 create: test_exporter_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -615,6 +646,7 @@ mod tests {
             ExporterFactory {
                 name: "urn:otel:exporter:console",
                 create: test_exporter_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -622,6 +654,7 @@ mod tests {
             ExporterFactory {
                 name: "urn:otel:exporter:noop",
                 create: test_exporter_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: otel_arrow_dfe_config::validation::no_config,

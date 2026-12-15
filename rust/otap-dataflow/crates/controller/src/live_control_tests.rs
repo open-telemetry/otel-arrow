@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+#[path = "work_coordinator_tests.rs"]
+mod work_coordinator_tests;
 use async_trait::async_trait;
 use otel_arrow_dfe_config::ContextEntryName;
 use otel_arrow_dfe_config::engine::ResolvedPipelineRole;
@@ -462,6 +464,7 @@ static TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -469,6 +472,7 @@ static TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:topic",
         create: test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -476,6 +480,7 @@ static TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:otlp",
         create: test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -483,6 +488,7 @@ static TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -492,6 +498,7 @@ static TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
 static TEST_PROCESSOR_FACTORIES: &[ProcessorFactory<()>] = &[ProcessorFactory {
     name: "urn:otel:processor:type_router",
     create: test_processor_create,
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: WiringContract::UNRESTRICTED,
     validate_config: test_validate_config,
@@ -501,6 +508,7 @@ static TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:test:exporter:example",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -508,6 +516,7 @@ static TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:topic",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -515,6 +524,7 @@ static TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:console",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -522,6 +532,7 @@ static TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:noop",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -539,6 +550,7 @@ static CONTEXT_BINDINGS_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: CONTEXT_BINDINGS_TEST_RECEIVER_URN,
         create: context_bindings_test_receiver_create,
+        work_coordinators: None,
         context_declarations: Some(ContextDeclarationProvider {
             declarations: context_bindings_test_declarations,
         }),
@@ -550,6 +562,7 @@ static CONTEXT_BINDINGS_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -560,6 +573,7 @@ static CONTEXT_BINDINGS_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:test:exporter:example",
         create: recovery_test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -567,6 +581,7 @@ static CONTEXT_BINDINGS_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:test:exporter:context-reads",
         create: recovery_test_exporter_create,
+        work_coordinators: None,
         context_declarations: Some(ContextDeclarationProvider::from_typed_config::<
             ContextReadTestConfig,
         >()),
@@ -578,6 +593,7 @@ static CONTEXT_BINDINGS_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:console",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -585,6 +601,7 @@ static CONTEXT_BINDINGS_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:noop",
         create: test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -602,6 +619,7 @@ static RECOVERY_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -609,6 +627,7 @@ static RECOVERY_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -619,6 +638,7 @@ static RECOVERY_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:test:exporter:example",
         create: recovery_test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -626,6 +646,7 @@ static RECOVERY_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:console",
         create: recovery_test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -633,6 +654,7 @@ static RECOVERY_TEST_EXPORTER_FACTORIES: &[ExporterFactory<()>] = &[
     ExporterFactory {
         name: "urn:otel:exporter:noop",
         create: recovery_test_exporter_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -650,6 +672,7 @@ static STARTUP_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: startup_failing_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -657,6 +680,7 @@ static STARTUP_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -674,6 +698,7 @@ static READY_THEN_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: ready_then_failing_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -681,6 +706,7 @@ static READY_THEN_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -698,6 +724,7 @@ static DELAYED_READY_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: delayed_ready_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -705,6 +732,7 @@ static DELAYED_READY_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -2866,6 +2894,7 @@ fn grow_pool_while_receiver_is_in_backoff(
                         recovery_test_receiver_create(pipeline, node, config, settings, caps)
                     }
                 },
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: test_validate_config,
@@ -2873,6 +2902,7 @@ fn grow_pool_while_receiver_is_in_backoff(
             ReceiverFactory {
                 name: "urn:otel:receiver:internal_telemetry",
                 create: recovery_test_receiver_create,
+                work_coordinators: None,
                 context_declarations: None,
                 wiring_contract: WiringContract::UNRESTRICTED,
                 validate_config: test_validate_config,
@@ -4164,6 +4194,7 @@ fn register_runtime_instance(
         },
         RuntimeInstanceRecord {
             core_allocation_strategy: CoreAllocationStrategy::AllCores,
+            coordinator_owner: None,
             control_sender: Some(control_sender),
             context_bindings,
             startup_ready: Arc::new(AtomicBool::new(false)),
@@ -4192,6 +4223,7 @@ fn register_runtime_instance_with_sender(
         pipeline_key,
         RuntimeInstanceRecord {
             core_allocation_strategy: CoreAllocationStrategy::AllCores,
+            coordinator_owner: None,
             control_sender: Some(control_sender),
             context_bindings,
             startup_ready: Arc::new(AtomicBool::new(false)),
@@ -4338,6 +4370,7 @@ fn launched_runtime_instance(
     };
     LaunchedPipelineThread {
         core_allocation_strategy: CoreAllocationStrategy::AllCores,
+        coordinator_owner: None,
         pipeline_key: DeployedPipelineKey {
             pipeline_group_id: pipeline_group_id.to_owned().into(),
             pipeline_id: pipeline_id.to_owned().into(),
@@ -5531,7 +5564,9 @@ connections:
             },
         )
         .expect("resize to four should be planned");
-    runtime.commit_pipeline_deployment(&committed_plan);
+    runtime
+        .commit_pipeline_deployment(&committed_plan)
+        .expect("commit");
 
     assert!(matches!(
         runtime.insert_rollout_plan(&stale_plan),
@@ -7062,7 +7097,7 @@ connections:
     runtime
         .insert_rollout(&plan.pipeline_key, plan.rollout.clone())
         .expect("rollout should register");
-    runtime.commit_pipeline_deployment(&plan);
+    runtime.commit_pipeline_deployment(&plan).expect("commit");
 
     let mut candidate_rx = register_runtime_instance(
         &runtime,
@@ -7894,6 +7929,7 @@ static RESTORE_TEST_FACTORY: PipelineFactory<()> = PipelineFactory::new(
                         .with_startup_readiness(),
                 )
             },
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -7901,6 +7937,7 @@ static RESTORE_TEST_FACTORY: PipelineFactory<()> = PipelineFactory::new(
         ReceiverFactory {
             name: "urn:otel:receiver:internal_telemetry",
             create: recovery_test_receiver_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -10538,6 +10575,7 @@ fn reconcile_restores_committed_codecs_after_partial_failure() {
         ReceiverFactory {
             name: "urn:test:receiver:example",
             create: create_receiver,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -10545,6 +10583,7 @@ fn reconcile_restores_committed_codecs_after_partial_failure() {
         ReceiverFactory {
             name: "urn:otel:receiver:internal_telemetry",
             create: recovery_test_receiver_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -11184,6 +11223,7 @@ static POOL_ROLLBACK_CONSTRUCTION_GATE: Mutex<Option<std::sync::mpsc::Receiver<(
 static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:fail_on_cpu_5",
+        work_coordinators: None,
         create: |pipeline, node, config, settings, caps| {
             if pipeline.core_id() == 5 {
                 startup_failing_receiver_create(pipeline, node, config, settings, caps)
@@ -11197,6 +11237,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     },
     ReceiverFactory {
         name: "urn:test:receiver:hold_pool_rollback",
+        work_coordinators: None,
         create: |pipeline, node, config, settings, caps| {
             let gate = POOL_ROLLBACK_CONSTRUCTION_GATE
                 .lock()
@@ -11212,6 +11253,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     },
     ReceiverFactory {
         name: "urn:test:receiver:fail_on_grown_drain",
+        work_coordinators: None,
         create: |pipeline, node, config, settings, caps| {
             if pipeline.num_cores() == 2 && pipeline.core_id() == 1 {
                 Ok(ReceiverWrapper::local(
@@ -11230,6 +11272,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     },
     ReceiverFactory {
         name: "urn:test:receiver:first_generation_only",
+        work_coordinators: None,
         create: |pipeline, node, config, settings, caps| {
             if pipeline.deployment_generation() == 0 {
                 recovery_test_receiver_create(pipeline, node, config, settings, caps)
@@ -11252,6 +11295,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
                 settings,
             ))
         },
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11275,6 +11319,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
             )
             .with_startup_readiness())
         },
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11282,6 +11327,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:example",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11289,6 +11335,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:failing",
         create: startup_failing_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11296,6 +11343,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:test:receiver:delayed_ready",
         create: delayed_ready_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11303,6 +11351,7 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
     ReceiverFactory {
         name: "urn:otel:receiver:internal_telemetry",
         create: recovery_test_receiver_create,
+        work_coordinators: None,
         context_declarations: None,
         wiring_contract: WiringContract::UNRESTRICTED,
         validate_config: test_validate_config,
@@ -11316,6 +11365,7 @@ static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFac
         ExporterFactory {
             name: "urn:otel:exporter:console",
             create: recovery_test_exporter_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -11323,6 +11373,7 @@ static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFac
         ExporterFactory {
             name: "urn:test:exporter:example",
             create: recovery_test_exporter_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -11338,6 +11389,7 @@ static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFac
                     settings,
                 ))
             },
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -11357,6 +11409,7 @@ static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFac
                     settings,
                 ))
             },
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -11364,6 +11417,7 @@ static RECONCILE_CREATE_TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFac
         ExporterFactory {
             name: "urn:otel:exporter:noop",
             create: recovery_test_exporter_create,
+            work_coordinators: None,
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -12405,9 +12459,11 @@ fn closed_shutdown_receiver_is_neither_delivery_nor_exit() {
     ));
     let stop = runtime.request_shutdown_pipeline("g1", "p1", 1).unwrap();
     let failed = wait_for_shutdown_state(&runtime, &stop.shutdown_id, "failed");
-    assert_eq!(
-        failed.failure_reason,
-        Some(EngineError::ShutdownChannelClosed.to_string())
+    assert!(
+        failed
+            .failure_reason
+            .as_deref()
+            .is_some_and(|e| e.contains("Channel is closed"))
     );
     let pipeline = PipelineKey::new("g1".into(), "p1".into());
     assert!(!runtime.state.lock().unwrap().logical_pipelines[&pipeline].operator_stopped);
@@ -12823,6 +12879,7 @@ fn register_launched_instance_retries_failed_sends() {
 
     let launched = LaunchedPipelineThread {
         core_allocation_strategy: CoreAllocationStrategy::AllCores,
+        coordinator_owner: None,
         pipeline_key: key0.clone(),
         control_sender: sender0,
         context_bindings,
@@ -12899,6 +12956,7 @@ fn register_launched_instance_respects_global_shutdown_timeout() {
 
     let launched = LaunchedPipelineThread {
         core_allocation_strategy: CoreAllocationStrategy::AllCores,
+        coordinator_owner: None,
         pipeline_key: key0,
         control_sender: sender0,
         context_bindings,
@@ -13949,6 +14007,7 @@ async fn has_active_instances_checks_multiple_state_fields() {
             create: blocking_create,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
+            work_coordinators: None,
             context_declarations: None,
         },
         ReceiverFactory {
@@ -13956,6 +14015,7 @@ async fn has_active_instances_checks_multiple_state_fields() {
             create: test_receiver_create,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
+            work_coordinators: None,
             context_declarations: None,
         },
     ]));

@@ -418,6 +418,8 @@ impl ShutdownRecord {
 pub(super) struct RuntimeInstanceRecord {
     /// Placement claim at launch, updated when a resize commits a retained worker.
     pub(super) core_allocation_strategy: CoreAllocationStrategy,
+    /// Exact Basic deployment, including a candidate which has not committed yet.
+    pub(super) coordinator_owner: Option<std::sync::Weak<DeploymentCoordinators>>,
     // The controller drops this sender once shutdown is requested so the
     // pipeline control loop can observe channel closure after node tasks exit.
     pub(super) control_sender: Option<Arc<dyn PipelineAdminSender>>,
@@ -503,6 +505,14 @@ impl RuntimeRecoveryState {
     }
 }
 
+/// Shared across all instances and no-op updates of one logical deployment.
+#[derive(Debug, Default)]
+pub(super) struct DeploymentCoordinators {
+    pub(super) hosts:
+        std::sync::OnceLock<Result<Arc<work_coordinator::PipelineCoordinators>, String>>,
+    pub(super) failure: std::sync::OnceLock<String>,
+}
+
 #[derive(Debug, Clone)]
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
@@ -519,6 +529,7 @@ pub(crate) struct LogicalPipelineDeployment {
     pub(super) placement: PipelinePlacement,
     pub(super) placement_generation: u64,
     pub(super) listener_group_snapshot: Arc<ListenerGroupSnapshot>,
+    pub(super) work_coordinators: Arc<DeploymentCoordinators>,
 }
 
 impl LogicalPipelineDeployment {
@@ -538,6 +549,7 @@ impl LogicalPipelineDeployment {
             placement,
             placement_generation: listener_group_snapshot.generation,
             listener_group_snapshot,
+            work_coordinators: Arc::default(),
         }
     }
 
@@ -576,6 +588,8 @@ pub(super) struct ControllerRuntimeState {
     pub(super) latest_context_bindings: Arc<CompiledContextBindings>,
     /// Committed logical pipelines keyed by group/pipeline id.
     pub(super) logical_pipelines: HashMap<PipelineKey, LogicalPipelineDeployment>,
+    /// System observability participates in host supervision, outside live configuration.
+    pub(super) observability_deployment: Option<LogicalPipelineDeployment>,
     /// Deployed runtime instances keyed by group/pipeline/core/generation.
     pub(super) runtime_instances: HashMap<DeployedPipelineKey, RuntimeInstanceRecord>,
     /// Per-core restart streak and active recovery-worker state.
@@ -665,6 +679,19 @@ impl ControllerRuntimeState {
                     .map_or(deployment.baseline_generation, |r| r.serving_generation);
                 (exit.deployment_generation == serving).then_some(exit.core_id)
             })
+    }
+
+    pub(super) fn coordinator_deployment(
+        &self,
+        key: &PipelineKey,
+    ) -> Option<&LogicalPipelineDeployment> {
+        if key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID
+            && key.pipeline_id().as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID
+        {
+            self.observability_deployment.as_ref()
+        } else {
+            self.logical_pipelines.get(key)
+        }
     }
 
     /// Returns whether an explicit operation currently owns this pipeline.

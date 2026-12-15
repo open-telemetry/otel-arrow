@@ -8,6 +8,7 @@
 pub mod batch;
 pub mod config;
 pub mod decoder;
+mod discovery_memory;
 pub mod framer;
 pub mod metadata;
 pub mod multiline;

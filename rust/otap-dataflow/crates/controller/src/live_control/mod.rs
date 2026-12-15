@@ -116,6 +116,9 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    work_coordinator_budget: Arc<work_coordinator::HostSupervisor>,
+    /// Some while the single redelivery worker is running. One request per claimed instance sender.
+    coordinator_shutdown_retries: Mutex<Option<Vec<runtime::CoordinatorShutdown>>>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -154,6 +157,7 @@ struct ControllerControlPlane<PData: 'static + Clone + Send + Sync + std::fmt::D
 /// drops it after shutdown is requested so the pipeline can observe control
 /// channel closure once node tasks finish.
 pub(super) struct LaunchedPipelineThread<PData> {
+    coordinator_owner: Option<std::sync::Weak<state::DeploymentCoordinators>>,
     /// Concrete deployed instance key for the launched runtime thread.
     pub(super) pipeline_key: DeployedPipelineKey,
     /// Core allocation used by this launch, independent of the last committed placement.
@@ -221,6 +225,7 @@ impl<
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
+                observability_deployment: None,
                 runtime_instances: HashMap::new(),
                 runtime_recoveries: HashMap::new(),
                 deferred_runtime_recoveries: HashMap::new(),
@@ -251,6 +256,8 @@ impl<
                 controller_telemetry_pending: false,
             }),
             state_changed: Condvar::new(),
+            work_coordinator_budget: Arc::new(work_coordinator::HostSupervisor::new(128)),
+            coordinator_shutdown_retries: Mutex::new(None),
         }
     }
 
@@ -335,7 +342,9 @@ impl<
         );
         if let Some(instance) = state.runtime_instances.get_mut(pipeline_key) {
             instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
-            if let RuntimeInstanceExit::Error(error) = exit {
+            if instance.coordinator_owner.is_none()
+                && let RuntimeInstanceExit::Error(error) = exit
+            {
                 let bindings = Arc::clone(&instance.context_bindings);
                 if state.recovery_in_shutdown_context(&logical_pipeline_key) {
                     _ = state

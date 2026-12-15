@@ -778,6 +778,11 @@ members, or redistributing `auto` requires a restart. Stopping a member does
 not free its reservation. On restart, pools select from the CPUs visible then.
 `all_cores` and the system observability worker can still overlap reserved CPUs.
 
+Pipelines with a [Basic work coordinator](work-coordinator.md) cannot use named
+pools or `pool: auto`. Recovery can require deleting and recreating the
+pipeline, which would change pool membership. Use an explicit `core_set` to
+keep those workers on specific CPUs.
+
 Pipeline details report `effectiveCoreAllocation` separately from the editable
 pipeline configuration. The TUI uses it to explain how to scale a pool even
 when a pipeline inherits its allocation from the group or engine.

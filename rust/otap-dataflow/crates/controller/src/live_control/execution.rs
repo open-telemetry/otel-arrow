@@ -435,8 +435,10 @@ impl<
             );
         }
 
-        self.commit_pipeline_deployment(plan);
-        Ok(())
+        match self.commit_pipeline_deployment(plan) {
+            Ok(()) => Ok(()),
+            Err(reason) => self.rollback_create_rollout(plan, &launched, reason),
+        }
     }
 
     /// Removes every launched candidate after a create rollout fails.
@@ -450,6 +452,16 @@ impl<
             rollout.state = RolloutLifecycleState::RollingBack;
             rollout.failure_reason = Some(failure_reason.clone());
         });
+        let hosts = plan
+            .target_deployment
+            .work_coordinators
+            .hosts
+            .get()
+            .and_then(|hosts| hosts.as_ref().ok())
+            .filter(|hosts| hosts.has_hosts());
+        if let Some(hosts) = hosts {
+            hosts.bindings.begin_shutdown();
+        }
         let mut rollback_errors = Vec::new();
         for key in launched {
             self.update_rollout_core_state(
@@ -486,6 +498,11 @@ impl<
                 "rolled_back",
                 None,
             );
+        }
+        if let Some(hosts) = hosts
+            && let Err(error) = hosts.shutdown()
+        {
+            rollback_errors.push(error.to_string());
         }
         Self::rollback_outcome(failure_reason, rollback_errors)
     }
@@ -621,7 +638,8 @@ impl<
             );
         }
 
-        self.commit_pipeline_deployment(plan);
+        self.commit_pipeline_deployment(plan)
+            .map_err(RolloutExecutionError::Failed)?;
         self.clear_pipeline_serving_generations(
             &plan.pipeline_key,
             plan.current_assigned_cores
@@ -869,7 +887,8 @@ impl<
             );
         }
 
-        self.commit_pipeline_deployment(plan);
+        self.commit_pipeline_deployment(plan)
+            .map_err(RolloutExecutionError::Failed)?;
         self.clear_pipeline_serving_generations(
             &plan.pipeline_key,
             plan.current_assigned_cores
