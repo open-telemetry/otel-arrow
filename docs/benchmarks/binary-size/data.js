@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797296651583,
+  "lastUpdate": 1797327755893,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -111327,6 +111327,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.4,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "l.querel@f5.com",
+            "name": "Laurent Quérel",
+            "username": "lquerel"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "201410d78d4c3416006c7b291a078e02febd03f0",
+          "message": "feat(engine): add Basic WorkCoordinator support (#4664)\n\n# Change summary\n\nNodes currently repeat discovery in each pipeline instance and have no\nshared assignment authority. This adds node-declared Basic\nWorkCoordinators: one controller-owned host, typed participant binding,\nand sticky target assignment across a fixed fleet. The public API and\nrunnable example are usable for initial Prometheus receiver integration.\n\nGrants use exact sessions, acknowledged activation, admission tickets,\nand cooperative catalog removal. Communication and retained work are\nbounded; custom queues cannot block authority-loss signaling. No-op\nreconciliation retains hosts, unsupported replacement/resize fails\nduring planning, and participant/provider failure invalidates authority\ninstead of recovering one core. Receiver, processor, and exporter\nfactories share the declaration API; existing factories opt out\nexplicitly.\n\nThis enables initial Prometheus adoption. Filelog progress adapters,\ncooperative live handoff, and durable authority remain later layers. See\nthe [integration\nguide](https://github.com/open-telemetry/otel-arrow/blob/lquerel/work-coordinator/01-basic/rust/otap-dataflow/docs/work-coordinator.md).\nThe draft targets the RFC branch while RFC review remains separate.\n\nValidation also exposed a checkpoint test-isolation problem: its\nsubprocess lock test could temporarily retain sibling unit tests' file\nlocks across process creation. That test now runs in a separate binary\nwith a bounded, joined child lifecycle; checkpoint runtime behavior is\nunchanged.\n\n## Related issue\n\nPart of #4001. First implementation layer, based on\n`lquerel/work-coordinator/00-rfc`; RFC acceptance remains separate.\n\n## Validation\n\n- `cargo xtask check`\n\n## User-facing changes\n\nNode implementations can opt into shared discovery and target\ndistribution without a YAML extension. Coordinated pipelines currently\nrequire a fixed fleet; changing their configuration or core allocation\nrequires stop/delete and create. A changelog entry records these limits.",
+          "timestamp": "2026-12-15T08:54:28Z",
+          "tree_id": "e5fdec08a83c1289ba39bb0656d8cf1b9f3384c7",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/201410d78d4c3416006c7b291a078e02febd03f0"
+        },
+        "date": 1797327730777,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 91.99,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.55,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.65,
             "unit": "MB"
           }
         ]
