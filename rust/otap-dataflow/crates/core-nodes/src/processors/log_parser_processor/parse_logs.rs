@@ -213,7 +213,7 @@ impl Parser {
         event: u64,
         observed: u64,
     ) -> Result<Candidate<'parser, 'input>, DataError> {
-        let template = self.parse_with(input, Some((event, observed)), |extracted| {
+        let template = self.parse_with(input, Some((event, observed)), |extracted, _| {
             Ok(match extracted {
                 ExtractedStr::Input { start, len } => Cow::Borrowed(&input[start..start + len]),
                 ExtractedStr::Borrowed(value) => Cow::Owned(value.to_owned()),
@@ -232,7 +232,7 @@ impl Parser {
         &'parser self,
         input: &str,
         row_times: Option<(u64, u64)>,
-        store_body: impl FnOnce(ExtractedStr<'_>) -> Result<B, DataError>,
+        store_body: impl FnOnce(ExtractedStr<'_>, ParsedTimestamp) -> Result<B, DataError>,
     ) -> Result<ParsedTemplate<'parser, B>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
@@ -367,7 +367,7 @@ impl Parser {
         input: &str,
         row_times: Option<(u64, u64)>,
         mut lookup: impl FnMut(usize) -> Result<Option<ExtractedStr<'tmp>>, ()>,
-        store_body: impl FnOnce(ExtractedStr<'tmp>) -> Result<B, DataError>,
+        store_body: impl FnOnce(ExtractedStr<'tmp>, ParsedTimestamp) -> Result<B, DataError>,
     ) -> Result<ParsedTemplate<'parser, B>, DataError> {
         let mut index = 0;
         let raw_body = if self.config.body.is_some() {
@@ -419,7 +419,9 @@ impl Parser {
         };
         if row_times.is_some() {
             let severity = severity?;
-            let body = raw_body.map(store_body).transpose()?;
+            let body = raw_body
+                .map(|raw_body| store_body(raw_body, timestamp))
+                .transpose()?;
             return Ok(ParsedTemplate {
                 body,
                 timestamp,
@@ -428,7 +430,9 @@ impl Parser {
         }
         // Only stage body bytes when severity succeeded; otherwise every row fails atomically.
         let body = if severity.is_ok() {
-            raw_body.map(store_body).transpose()?
+            raw_body
+                .map(|raw_body| store_body(raw_body, timestamp))
+                .transpose()?
         } else {
             None
         };

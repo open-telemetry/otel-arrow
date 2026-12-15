@@ -3,7 +3,7 @@
 
 //! Staged native OTAP field updates.
 
-use super::{DataError, ExtractedStr, ParsedTemplate, Parser};
+use super::{DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser};
 use arrow::{
     array::{
         Array, ArrayRef, DictionaryArray, Int32Array, Int32Builder, RecordBatch, StringArray,
@@ -19,7 +19,10 @@ use otel_arrow_dfe_pdata::arrays::{
 };
 use otel_arrow_dfe_pdata::{OtapArrowRecords, error::Result, schema::consts};
 use std::{
-    collections::{HashMap, hash_map::RandomState},
+    collections::{
+        HashMap,
+        hash_map::{Entry, RandomState},
+    },
     hash::BuildHasher,
     sync::Arc,
 };
@@ -54,7 +57,35 @@ fn dict_len(strings: &StringArrayAccessor<'_>) -> Option<usize> {
     }
 }
 
-type DictCacheEntry<'parser> = std::result::Result<ParsedTemplate<'parser, StagedBody>, DataError>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedBody {
+    /// Byte span into the row's input string (zero-copy).
+    Input { start: u32, len: u32 },
+    /// Byte span into the batch's contiguous staging arena.
+    Arena { start: u32, len: u32 },
+    /// Non-empty decoded body skipped because the first cached row failed `ObservedFallback`.
+    /// Staged on demand if a later row for the same key has a valid event or observed timestamp.
+    Deferred,
+}
+
+impl CachedBody {
+    fn from_staged(body: StagedBody) -> Self {
+        match body {
+            StagedBody::Input { start, len } => Self::Input { start, len },
+            StagedBody::Arena { start, len } => Self::Arena { start, len },
+        }
+    }
+
+    fn into_staged(self) -> StagedBody {
+        match self {
+            Self::Input { start, len } => StagedBody::Input { start, len },
+            Self::Arena { start, len } => StagedBody::Arena { start, len },
+            Self::Deferred => unreachable!("deferred body only occurs on failed fallback"),
+        }
+    }
+}
+
+type DictCacheEntry<'parser> = std::result::Result<ParsedTemplate<'parser, CachedBody>, DataError>;
 
 enum DictCache<'parser> {
     Disabled,
@@ -86,15 +117,37 @@ impl<'parser> DictCache<'parser> {
         matches!(self, Self::Disabled)
     }
 
-    fn get_or_insert_with(
+    fn get_or_stage(
         &mut self,
         key: usize,
+        can_fallback: bool,
         parse: impl FnOnce() -> DictCacheEntry<'parser>,
     ) -> DictCacheEntry<'parser> {
+        let needs_stage = |entry: &DictCacheEntry<'parser>| {
+            can_fallback
+                && matches!(
+                    entry,
+                    Ok(ParsedTemplate {
+                        body: Some(CachedBody::Deferred),
+                        ..
+                    })
+                )
+        };
         match self {
             Self::Disabled => parse(),
-            Self::Dense(slots) => *slots[key].get_or_insert_with(parse),
-            Self::Sparse(map) => *map.entry(key).or_insert_with(parse),
+            Self::Dense(slots) => match &mut slots[key] {
+                Some(entry) if !needs_stage(entry) => *entry,
+                slot => *slot.insert(parse()),
+            },
+            Self::Sparse(map) => match map.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    if needs_stage(occupied.get()) {
+                        let _ = occupied.insert(parse());
+                    }
+                    *occupied.get()
+                }
+                Entry::Vacant(vacant) => *vacant.insert(parse()),
+            },
         }
     }
 }
@@ -394,13 +447,31 @@ impl Parser {
             let outcome = match input {
                 None => Err(DataError::UnsupportedBody),
                 Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
-                    let template = dict_cache.get_or_insert_with(dict_key, || {
-                        self.parse_with(text, None, |extracted| arena.stage(extracted))
+                    let can_fallback = event_ts != 0 || observed_ts != 0;
+                    let template = dict_cache.get_or_stage(dict_key, can_fallback, || {
+                        self.parse_with(text, None, |extracted, timestamp| {
+                            if !can_fallback
+                                && matches!(timestamp, ParsedTimestamp::ObservedFallback)
+                                && matches!(extracted, ExtractedStr::Borrowed(value) if !value.is_empty())
+                            {
+                                return Ok(CachedBody::Deferred);
+                            }
+                            arena.stage(extracted).map(CachedBody::from_staged)
+                        })
                     });
-                    template.and_then(|template| template.resolve(event_ts, observed_ts))
+                    template.and_then(|template| {
+                        let (body, timestamp, severity, fallback) =
+                            template.resolve(event_ts, observed_ts)?;
+                        Ok((
+                            body.map(CachedBody::into_staged),
+                            timestamp,
+                            severity,
+                            fallback,
+                        ))
+                    })
                 }
                 Some((_, text)) => self
-                    .parse_with(text, Some((event_ts, observed_ts)), |extracted| {
+                    .parse_with(text, Some((event_ts, observed_ts)), |extracted, _| {
                         arena.stage(extracted)
                     })
                     .and_then(|template| template.resolve(event_ts, observed_ts)),
@@ -1738,6 +1809,206 @@ mod tests {
                 .unwrap();
             assert_eq!(out_values.len(), 1, "{format}");
             assert_eq!(out_values.value(0), expected_body, "{format}");
+        }
+    }
+
+    /// Scenario: Escaped JSON records missing timestamps (absent or `null`, `on_missing: observed`)
+    /// hit failed timestamp fallback (`event = 0`, `observed = 0`) across dense dictionary, sparse
+    /// dictionary, and native encodings, both when all rows fail and when a later row succeeds.
+    /// Guarantees: Failed timestamp fallback writes zero bytes into `BodyArena`, while keys with
+    /// a later valid event or observed timestamp stage once on demand and share that arena slice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_timestamp_fallback_does_not_retain_decoded_bodies_in_arena() {
+        let config = serde_json::json!({
+            "format": "json",
+            "body": {"source": "/body"},
+            "timestamp": {"source": "/ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 65536,
+                "max_scratch_bytes": 1048576,
+                "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024,
+                "max_json_depth": 4,
+                "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let large_a = format!("failed-only\n\"quoted\"\n{}", "a".repeat(8 * 1024));
+        let large_b = format!("recovered\n\"quoted\"\n{}", "b".repeat(8 * 1024));
+        let rec_a = serde_json::json!({"body": large_a, "sev": "INFO"}).to_string();
+        let rec_b = serde_json::json!({"body": large_b, "ts": null, "sev": "INFO"}).to_string();
+
+        let make_body = |strings: ArrayRef| {
+            let rows = strings.len();
+            StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(
+                        consts::ATTRIBUTE_STR,
+                        strings.data_type().clone(),
+                        true,
+                    )),
+                    strings,
+                ),
+            ])
+        };
+
+        // 1. All-failing batches across dense dict, sparse dict, and native encodings leave the
+        // arena completely unallocated.
+        let dense_all_fail: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 1, 1]),
+                Arc::new(StringArray::from(vec![rec_a.as_str(), rec_b.as_str()])),
+            )
+            .unwrap(),
+        );
+        let sparse_all_fail: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 1, 1]),
+                Arc::new(StringArray::from(vec![
+                    rec_a.as_str(),
+                    rec_b.as_str(),
+                    "unused2",
+                    "unused3",
+                    "unused4",
+                    "unused5",
+                ])),
+            )
+            .unwrap(),
+        );
+        let native_all_fail: ArrayRef = Arc::new(StringArray::from(vec![
+            rec_a.as_str(),
+            rec_a.as_str(),
+            rec_b.as_str(),
+            rec_b.as_str(),
+        ]));
+        let event_zero = TimestampNanosecondArray::from(vec![Some(0), None, Some(0), None]);
+        let observed_zero = TimestampNanosecondArray::from(vec![None, Some(0), Some(0), None]);
+
+        for (mode, strings) in [
+            ("dense_all_fail", dense_all_fail),
+            ("sparse_all_fail", sparse_all_fail),
+            ("native_all_fail", native_all_fail),
+        ] {
+            let body = make_body(strings);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &event_zero,
+                    &observed_zero,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 4, 0, 0, 0], "{mode}");
+            assert!(
+                !updated.body && !updated.timestamp && !updated.severity,
+                "{mode}"
+            );
+            assert_eq!(
+                staged.arena.capacity(),
+                0,
+                "{mode}: failed timestamp fallback must not allocate or retain arena bytes"
+            );
+        }
+
+        // 2. Mixed batch: key 0 fails every row (never enters arena); key 1 fails twice, then
+        // recovers on observed fallback and event timestamp, then fails again.
+        let mixed_keys = vec![0u16, 0, 1, 1, 1, 1, 1];
+        let mixed_event = TimestampNanosecondArray::from(vec![
+            Some(0),
+            None,
+            Some(0),
+            None,
+            None,
+            Some(50),
+            Some(0),
+        ]);
+        let mixed_observed = TimestampNanosecondArray::from(vec![
+            None,
+            Some(0),
+            None,
+            Some(0),
+            Some(100),
+            Some(0),
+            None,
+        ]);
+        let dense_mixed: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(mixed_keys.clone()),
+                Arc::new(StringArray::from(vec![rec_a.as_str(), rec_b.as_str()])),
+            )
+            .unwrap(),
+        );
+        let sparse_mixed: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(mixed_keys),
+                Arc::new(StringArray::from(vec![
+                    rec_a.as_str(),
+                    rec_b.as_str(),
+                    "u2",
+                    "u3",
+                    "u4",
+                    "u5",
+                    "u6",
+                    "u7",
+                    "u8",
+                    "u9",
+                ])),
+            )
+            .unwrap(),
+        );
+
+        for (mode, strings) in [("dense_mixed", dense_mixed), ("sparse_mixed", sparse_mixed)] {
+            let body = make_body(strings);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &mixed_event,
+                    &mixed_observed,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 5, 0, 0, 1], "{mode}");
+            assert!(
+                updated.body && updated.timestamp && updated.severity,
+                "{mode}"
+            );
+            assert_eq!(
+                staged.arena.len(),
+                large_b.len(),
+                "{mode}: only the recovered key's decoded body may live in the arena"
+            );
+            for failed_row in [0, 1, 2, 3, 6] {
+                assert!(
+                    staged.body_str(failed_row).is_none(),
+                    "{mode} row {failed_row}"
+                );
+                assert!(
+                    staged.candidates[failed_row].timestamp.is_none(),
+                    "{mode} row {failed_row}"
+                );
+                assert!(
+                    staged.candidates[failed_row].severity.is_none(),
+                    "{mode} row {failed_row}"
+                );
+            }
+            let row4 = staged.body_str(4).unwrap();
+            let row5 = staged.body_str(5).unwrap();
+            assert_eq!(row4, large_b.as_str(), "{mode}");
+            assert!(std::ptr::eq(row4, row5), "{mode}");
+            assert_eq!(staged.candidates[4].timestamp, Some(100), "{mode}");
+            assert_eq!(staged.candidates[5].timestamp, None, "{mode}");
+            assert_eq!(staged.candidates[4].severity, Some(("INFO", 9)), "{mode}");
+            assert_eq!(staged.candidates[5].severity, Some(("INFO", 9)), "{mode}");
         }
     }
 }
