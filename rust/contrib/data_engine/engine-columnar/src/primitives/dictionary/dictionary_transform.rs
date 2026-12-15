@@ -544,6 +544,15 @@ pub(crate) fn report_referenced_comparison_failures<
     {
         return;
     }
+    if let [failure] = failures.as_slice() {
+        if keys.flatten().any(|index| index == failure.source_index) {
+            report_comparison_failures(
+                diagnostic_receiver,
+                failures.into_iter().map(|failure| failure.error),
+            );
+        }
+        return;
+    }
     let mut referenced = BooleanBufferBuilder::new(value_count);
     referenced.append_n(value_count, false);
     for index in keys.flatten() {
@@ -1564,6 +1573,47 @@ mod tests {
                     },
                 );
             }
+        }
+    }
+
+    /// Scenario: One stored failure is referenced early, late, or never among repeated and null row keys.
+    /// Guarantees: Reporting stops at the first matching reference and never warns for an unused failing entry.
+    #[test]
+    fn referenced_failure_reporting_short_circuits_single_failures() {
+        for (source_index, expected_visits, expected_warning) in
+            [(0, 2, true), (1, 4, true), (2, 4, false)]
+        {
+            let visited = std::cell::Cell::new(0);
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Warn,
+                |receiver| {
+                    let keys = [None, Some(0), Some(0), Some(1)].into_iter().inspect(|_| {
+                        visited.set(visited.get() + 1);
+                    });
+                    report_referenced_comparison_failures(
+                        receiver,
+                        keys,
+                        3,
+                        vec![IndexedFailure {
+                            source_index,
+                            error: DictionaryComparisonFailure::Comparison(
+                                ExpressionError::ValidationFailure(
+                                    QueryLocation::new_fake(),
+                                    "referenced failure".into(),
+                                ),
+                            ),
+                        }],
+                    );
+                    assert_eq!(visited.get(), expected_visits);
+                },
+                |diagnostics| {
+                    if expected_warning {
+                        assert_warning(diagnostics, "referenced failure");
+                    } else {
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    }
+                },
+            );
         }
     }
 

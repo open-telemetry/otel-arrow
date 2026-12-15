@@ -412,7 +412,7 @@ fn bench_high_cardinality_maps(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_shared_set_empty_filters(c: &mut Criterion) {
+fn bench_shared_set_filters(c: &mut Criterion) {
     let rows = 4_096;
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
     let diagnostics = RefCell::new(Vec::new());
@@ -432,33 +432,47 @@ fn bench_shared_set_empty_filters(c: &mut Criterion) {
         ),
     ];
     let empty = RoaringBitmap::new();
-    let replacement = Dictionary::new_null(DictionaryKeyType::Int32, rows);
+    let one = RoaringBitmap::from_iter([0]);
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
     let path = [ColumnarEngineSelectionPath::Key {
         expression: &expression,
         value: StringValueOrRef::new_ref(LONG_KEY),
     }];
-    let mut group = c.benchmark_group("mutate/shared_set_empty");
+    let mut group = c.benchmark_group("mutate/shared_set");
     group.throughput(Throughput::Elements(rows as u64));
     for (name, source) in sources {
-        for nested in [false, true] {
+        for (operation, nested, filter) in [
+            ("replace", false, &empty),
+            ("path", true, &empty),
+            ("replace_one", false, &one),
+            ("path_one", true, &one),
+        ] {
             let apply = |input: Dictionary<'static>| {
                 if nested {
-                    input.with_values_and_path(&receiver, Some(&empty), &path, &replacement)
+                    input.with_values_and_path(&receiver, Some(filter), &path, &replacement)
                 } else {
-                    input.with_values(&receiver.bind(&expression), Some(&empty), &replacement)
+                    input.with_values(&receiver.bind(&expression), Some(filter), &replacement)
                 }
             };
-            assert_output(apply(source.clone()), &source, |row| map_value(row, 0, 0));
+            assert_output(apply(source.clone()), &source, |row| {
+                if filter.contains(u32::try_from(row).expect("fixture row fits u32")) {
+                    if nested {
+                        map_value(row, 7, 0)
+                    } else {
+                        ValueOrRef::Integer(7)
+                    }
+                } else {
+                    map_value(row, 0, 0)
+                }
+            });
             common::assert_diagnostics(&diagnostics, &[]);
-            group.bench_function(
-                BenchmarkId::new(name, if nested { "path" } else { "replace" }),
-                |b| {
-                    b.iter(|| {
-                        black_box(apply(black_box(source.clone())));
-                        diagnostics.borrow_mut().clear();
-                    });
-                },
-            );
+            group.bench_function(BenchmarkId::new(name, operation), |b| {
+                b.iter(|| {
+                    black_box(apply(black_box(source.clone())));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
         }
     }
     group.finish();
@@ -584,6 +598,167 @@ fn bench_sparse_paths(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_scalar_map_keys(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let setup = || {
+        ValueOrRef::Map(
+            [
+                (LONG_KEY.into(), ValueOrRef::Integer(0)),
+                ("kept".into(), ValueOrRef::Integer(1)),
+            ]
+            .into(),
+        )
+    };
+    let mut group = c.benchmark_group("mutate/map_keys");
+    for (name, key) in [
+        ("overwrite", LONG_KEY),
+        ("insert", "new_attribute_with_a_long_name"),
+    ] {
+        let path = [ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref(key),
+        }];
+        let mut actual = setup();
+        actual.with_value_and_path(&receiver, &path, ValueOrRef::Integer(7));
+        let ValueOrRef::Map(MapValueOrRef::Owned(map)) = actual else {
+            panic!("expected owned map");
+        };
+        assert_eq!(map.get_values()[key], ValueOrRef::Integer(7));
+        assert_eq!(map.get_values()["kept"], ValueOrRef::Integer(1));
+        assert_eq!(map.get_values().len(), if key == LONG_KEY { 2 } else { 3 });
+        if key != LONG_KEY {
+            assert_eq!(map.get_values()[LONG_KEY], ValueOrRef::Integer(0));
+        }
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(name, |b| {
+            // Match ownership benchmarks: exclude setup and destruction with bounded batches.
+            b.iter_batched(
+                setup,
+                |input| {
+                    let mut input = black_box(input);
+                    input.with_value_and_path(
+                        &receiver,
+                        black_box(&path),
+                        black_box(ValueOrRef::Integer(7)),
+                    );
+                    diagnostics.borrow_mut().clear();
+                    black_box(input)
+                },
+                BatchSize::NumIterations(32),
+            );
+        });
+    }
+    group.finish();
+}
+
+fn bench_conversion_caches(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let nested =
+        |value| ValueOrRef::Map([("child".into(), ValueOrRef::Array([value].into()))].into());
+    let source = Dictionary::new_scalar(
+        DictionaryKeyType::Int32,
+        rows,
+        nested(ValueOrRef::Integer(0)),
+    );
+    let scalar = |values| {
+        Dictionary::new(
+            DictionaryKeyArray::SingleValue {
+                data_type: DictionaryKeyType::Int32,
+                length: rows,
+                value_index: Some(0),
+            },
+            values,
+        )
+        .expect("valid scalar fixture")
+    };
+    let timestamp = chrono::DateTime::from_timestamp(0, 0)
+        .unwrap()
+        .fixed_offset();
+    let mut group = c.benchmark_group("mutate/conversion_cache");
+    group.throughput(Throughput::Elements(rows as u64));
+    for name in [
+        "selector_valid",
+        "selector_invalid",
+        "replacement_timestamp",
+        "replacement_invalid",
+    ] {
+        let selector_invalid = name == "selector_invalid";
+        let selector =
+            scalar(UInt64Array::from(vec![if selector_invalid { u64::MAX } else { 0 }]).into());
+        let (replacement, expected) = match name {
+            "replacement_timestamp" => (
+                scalar(TimestampSecondArray::from(vec![0]).into()),
+                ValueOrRef::DateTime(timestamp),
+            ),
+            "replacement_invalid" => (
+                scalar(TimestampSecondArray::from(vec![i64::MAX]).into()),
+                ValueOrRef::Null,
+            ),
+            _ => (
+                scalar(vec![ValueOrRef::Integer(7)].into()),
+                ValueOrRef::Integer(if selector_invalid { 0 } else { 7 }),
+            ),
+        };
+        let path = [
+            ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("child"),
+            },
+            ColumnarEngineSelectionPath::Dictionary {
+                expression: &expression,
+                value: selector,
+            },
+        ];
+        for (level_name, level) in [
+            ("warn", ColumnarEngineDiagnosticLevel::Warn),
+            ("error", ColumnarEngineDiagnosticLevel::Error),
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, None, &path, &replacement),
+                &source,
+                |_| nested(expected.clone()),
+            );
+            let warning = if selector_invalid {
+                Some("Encountered 1 UInt64 value(s) which could not be converted into 'Integer'")
+            } else if name == "replacement_invalid" {
+                Some(
+                    "Encountered 1 Timestamp value(s) which could not be converted into 'DateTime'",
+                )
+            } else {
+                None
+            };
+            let warnings = warning
+                .filter(|_| level == ColumnarEngineDiagnosticLevel::Warn)
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<Vec<_>>();
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(BenchmarkId::new(name, level_name), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values_and_path(
+                        &receiver,
+                        None,
+                        black_box(&path),
+                        black_box(&replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_replacements,
@@ -591,8 +766,10 @@ criterion_group!(
     bench_source_failures,
     bench_scalar_ownership,
     bench_high_cardinality_maps,
-    bench_shared_set_empty_filters,
+    bench_shared_set_filters,
     bench_noncanonical_null_paths,
-    bench_sparse_paths
+    bench_sparse_paths,
+    bench_scalar_map_keys,
+    bench_conversion_caches
 );
 criterion_main!(benches);

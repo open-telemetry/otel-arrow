@@ -436,11 +436,22 @@ where
     }
 }
 
+enum CachedAccessorValue<'a> {
+    Value(ValueOrRef<'a>),
+    Failed,
+}
+
+#[derive(Default)]
+struct PathAccessorState<'a> {
+    failures: AHashMap<usize, AHashMap<usize, DictionaryComparisonFailure>>,
+    scalar_accessors: Vec<Option<CachedAccessorValue<'a>>>,
+}
+
 pub(crate) struct ValuePathUpdater<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>> {
     diagnostic_receiver: &'b TDiagnostics,
     path: &'b [ColumnarEngineSelectionPath<'a>],
     track_failures: bool,
-    failures: AHashMap<usize, AHashMap<usize, DictionaryComparisonFailure>>,
+    accessors: Option<Box<PathAccessorState<'a>>>,
 }
 
 impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
@@ -456,7 +467,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
             path,
             track_failures: diagnostic_receiver
                 .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
-            failures: AHashMap::new(),
+            accessors: None,
         }
     }
 
@@ -487,14 +498,28 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                     );
                     return None;
                 };
-                match value.get_value(key_index) {
+                let Some(source_index) = value.get_value_index(key_index) else {
+                    return Some(ValueOrRef::Null);
+                };
+                let scalar = matches!(value.keys(), DictionaryKeyArray::SingleValue { .. });
+                if scalar
+                    && let Some(Some(cached)) = self
+                        .accessors
+                        .as_ref()
+                        .and_then(|state| state.scalar_accessors.get(depth))
+                {
+                    return match cached {
+                        CachedAccessorValue::Value(value) => Some(value.clone()),
+                        CachedAccessorValue::Failed => None,
+                    };
+                }
+                let resolved = match value.values().get_value_at(source_index) {
                     Ok(value) => Some(value),
                     Err(error) => {
                         if self.track_failures {
-                            let source_index = value
-                                .get_value_index(key_index)
-                                .expect("conversion failures refer to stored values");
-                            self.failures
+                            self.accessors
+                                .get_or_insert_default()
+                                .failures
                                 .entry(depth)
                                 .or_default()
                                 .entry(source_index)
@@ -502,7 +527,18 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                         }
                         None
                     }
+                };
+                if scalar {
+                    let accessors = &mut self.accessors.get_or_insert_default().scalar_accessors;
+                    if accessors.len() <= depth {
+                        accessors.resize_with(depth + 1, || None);
+                    }
+                    accessors[depth] = Some(match &resolved {
+                        Some(value) => CachedAccessorValue::Value(value.clone()),
+                        None => CachedAccessorValue::Failed,
+                    });
                 }
+                resolved
             }
         }
     }
@@ -521,26 +557,32 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
             ValueOrRef::String(key) => {
                 if let ValueOrRef::Map(mut map) = source {
                     let leaf = depth + 1 == self.path.len();
-                    let value = if leaf {
-                        let unchanged = if matches!(value, ValueOrRef::Null) {
-                            !map.as_map_value().contains_key(key.get_value())
-                        } else {
-                            match &map {
-                                MapValueOrRef::Ref(map) => {
-                                    map.get(key.get_value()).is_some_and(|current| {
-                                        same_primitive_value(&current.to_value().into(), &value)
-                                    })
-                                }
-                                MapValueOrRef::Owned(map) => map
-                                    .get_values()
-                                    .get(key.get_value())
-                                    .is_some_and(|current| same_primitive_value(current, &value)),
+                    let (value, key_exists) = if leaf {
+                        let delete = matches!(value, ValueOrRef::Null);
+                        let (key_exists, unchanged) = match &map {
+                            MapValueOrRef::Ref(map) => {
+                                map.get(key.get_value()).map_or((false, false), |current| {
+                                    (
+                                        true,
+                                        !delete
+                                            && same_primitive_value(
+                                                &current.to_value().into(),
+                                                &value,
+                                            ),
+                                    )
+                                })
                             }
+                            MapValueOrRef::Owned(map) => map
+                                .get_values()
+                                .get(key.get_value())
+                                .map_or((false, false), |current| {
+                                    (true, !delete && same_primitive_value(current, &value))
+                                }),
                         };
-                        if unchanged {
+                        if unchanged || (delete && !key_exists) {
                             return (ValueOrRef::Map(map), false);
                         }
-                        value
+                        (value, key_exists)
                     } else {
                         let current = match &map {
                             MapValueOrRef::Ref(map) => map
@@ -572,7 +614,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                         if !changed {
                             return (ValueOrRef::Map(map), false);
                         }
-                        updated
+                        (updated, true)
                     };
                     let mut map = match map {
                         MapValueOrRef::Owned(map) => map,
@@ -581,6 +623,8 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                     let values = Rc::make_mut(&mut map).get_values_mut();
                     if leaf && matches!(value, ValueOrRef::Null) {
                         values.remove(key.get_value());
+                    } else if key_exists {
+                        *values.get_mut(key.get_value()).expect("key exists") = value;
                     } else {
                         values.insert(key.get_value().into(), value);
                     }
@@ -681,8 +725,11 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
     }
 
     pub(crate) fn report_failures(mut self) {
+        let Some(mut state) = self.accessors.take() else {
+            return;
+        };
         for depth in 0..self.path.len() {
-            if let Some(failures) = self.failures.remove(&depth) {
+            if let Some(failures) = state.failures.remove(&depth) {
                 report_comparison_failures(
                     &self.diagnostic_receiver.bind(self.expression(depth)),
                     failures.into_values(),
