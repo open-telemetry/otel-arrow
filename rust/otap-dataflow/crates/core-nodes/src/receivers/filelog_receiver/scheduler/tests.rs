@@ -3443,3 +3443,98 @@ fn idle_flush_activity_timestamp_is_captured_after_read() {
     assert_eq!(sink.frames.len(), 1);
     assert_eq!(body(&sink.frames[0]), b"partial-record");
 }
+
+/// Scenario: under on_decode_error: fail, an open batch holds earlier valid records from two files when idle flush expires on incomplete UTF-8.
+/// Guarantees: idle expiry seals the open batch and returns Paused first, surfaces Reason::Framing only after batch release, and recovers cleanly if completing bytes arrive during the pause.
+#[test]
+fn idle_flush_decode_fail_flushes_open_batch_first() {
+    use super::super::config::FileMetadata;
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let fail_line = LineConfig {
+        on_decode_error: OnDecodeError::Fail,
+        ..line()
+    };
+
+    // 1. Failing path: seal and resolve the open batch before surfacing Reason::Framing.
+    let mut s = scheduler_with_timers(
+        &[b"good-a\n", b"good-b\nbad\xe2\x82"],
+        64,
+        32,
+        2,
+        2,
+        FramingConfig::Line(fail_line),
+        eof_interval,
+        flush_period,
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = batcher(&s, Rc::clone(&clock), 1024, FileMetadata::None);
+    while s.deadlines.len() < 2 {
+        let turn = s.turn(t0, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    assert!(sink.builder.retained().is_none());
+    assert!(sink.unresolved(ReaderKey(0, 0), 7));
+    assert!(sink.unresolved(ReaderKey(1, 0), 7));
+
+    let t1 = t0 + flush_period;
+    clock.set(t1);
+    let paused = s.turn(t1, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(paused.reason, Reason::Paused), "{paused:?}");
+    let batch = sink.builder.retained().expect("sealed open batch");
+    assert_eq!(batch.record_count, 2);
+    let applied = batch.progress.clone();
+    assert!(applied.iter().all(|p| p.new_committed_offset == 7));
+
+    sink.builder.release_applied(&applied, t1).unwrap();
+    s.resume_sink();
+    let failed = s.turn(t1, permission(), &mut sink, Waker::noop(), || false);
+    assert!(
+        matches!(failed.reason, Reason::Framing(FramingFailure::Line(_))),
+        "{failed:?}"
+    );
+
+    // 2. Recovery path: completing bytes arriving during the pause cancel idle completion.
+    let mut sr = scheduler_with_timers(
+        &[b"good-b\nbad\xe2\x82"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(fail_line),
+        eof_interval,
+        flush_period,
+    );
+    let clock_r = attach_clock(&mut sr, t0);
+    let mut sink_r = batcher(&sr, Rc::clone(&clock_r), 1024, FileMetadata::None);
+    while sr.deadlines.is_empty() {
+        let turn = sr.turn(t0, permission(), &mut sink_r, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    clock_r.set(t1);
+    let paused_r = sr.turn(t1, permission(), &mut sink_r, Waker::noop(), || false);
+    assert!(matches!(paused_r.reason, Reason::Paused), "{paused_r:?}");
+    let applied_r = sink_r.builder.retained().unwrap().progress.clone();
+    assert_eq!(applied_r[0].new_committed_offset, 7);
+    sink_r.builder.release_applied(&applied_r, t1).unwrap();
+    sr.io.files[0].bytes.extend_from_slice(b"\xac\n");
+    sr.resume_sink();
+    while sr.deadlines.is_empty() {
+        let turn = sr.turn(t1, permission(), &mut sink_r, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    sink_r.builder.seal().unwrap();
+    let recovered = sink_r.builder.retained().expect("recovered UTF-8 record");
+    assert_eq!(recovered.record_count, 1);
+    assert_eq!(recovered.progress[0].new_committed_offset, 14);
+}

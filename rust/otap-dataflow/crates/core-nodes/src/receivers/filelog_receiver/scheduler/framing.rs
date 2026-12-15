@@ -5,6 +5,7 @@ pub(crate) use super::super::partial_state::Partial;
 use super::super::partial_state::{self, Framing};
 use super::*;
 use crate::receivers::filelog_receiver::{
+    decoder::{Encoding, OnDecodeError},
     framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
@@ -110,6 +111,14 @@ impl FramingConfig {
             Self::Line(_) => None,
             Self::Multiline(_, p) => Some(p.matcher()),
         }
+    }
+
+    pub(crate) fn fails_on_decode_error(&self) -> bool {
+        let line = match self {
+            Self::Line(c) => c,
+            Self::Multiline(c, _) => &c.line,
+        };
+        line.encoding != Encoding::Raw && line.on_decode_error == OnDecodeError::Fail
     }
 }
 

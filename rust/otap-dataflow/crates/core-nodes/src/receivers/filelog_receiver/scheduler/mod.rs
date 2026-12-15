@@ -1402,6 +1402,13 @@ impl<I: ReaderIo> Scheduler<I> {
                             }
                         };
                         if now >= deadline {
+                            if self.framing.fails_on_decode_error() && sink.flush() == Flow::Stop {
+                                // Resolve earlier valid records in the open batch before idle
+                                // completion can fail on an incomplete unit under fail policy.
+                                reader.check_size = true;
+                                reader.failures = 0;
+                                break Ok(Reason::Paused);
+                            }
                             reader.idle_completing = true;
                             reader.idle_deadline = None;
                             reader.failures = 0;
