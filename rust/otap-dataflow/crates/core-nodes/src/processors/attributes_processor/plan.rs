@@ -4,7 +4,9 @@
 use super::*;
 use enrichment::{SourceReader, invalid_config};
 use otel_arrow_dfe_engine::pdata_context::{Metadata, NodeBindings};
-use otel_arrow_dfe_pdata::otap::transform::{ResolvedAttributesTransform, TransformStats};
+use otel_arrow_dfe_pdata::otap::transform::{
+    PreparedAttributesTransform, ResolvedAttributesTransform, TransformStats,
+};
 use std::borrow::Cow;
 
 /// One action with an optional telemetry-signal filter.
@@ -137,7 +139,7 @@ pub(super) enum SourceBindings<'a> {
 }
 
 pub(super) struct CompiledTransform {
-    pub(super) transform: AttributesTransform,
+    pub(super) transform: PreparedAttributesTransform,
     values: Box<[DynamicValue]>,
 }
 
@@ -190,7 +192,7 @@ impl CompiledTransform {
     }
 
     pub(super) fn is_noop(&self) -> bool {
-        is_noop(&self.transform) && !self.has_dynamic_values()
+        is_noop(self.transform.as_transform()) && !self.has_dynamic_values()
     }
 
     pub(super) fn new(
@@ -234,26 +236,43 @@ impl CompiledTransform {
                 Action::Unsupported => {}
             }
         }
-        // Validate all configured destinations even when their sources are unavailable.
-        let placeholder = |sources: &BTreeMap<&str, &AttributeValueConfig>| {
-            sources
-                .keys()
-                .map(|key| ((*key).to_owned(), LiteralValue::Int(0)))
-                .collect()
-        };
-        let mut transform = values_transform(
-            placeholder(&inserts),
-            placeholder(&upserts),
-            placeholder(&updates),
-        );
-        transform.rename = (!renames.is_empty()).then(|| RenameTransform::new(renames));
-        transform.delete = (!deletes.is_empty()).then(|| DeleteTransform::new(deletes));
-        transform.hash = (!hashes.is_empty()).then(|| HashTransform::new(hashes));
-        transform.validate().map_err(|error| {
+        let invalid_transform = |error| {
             invalid_config(format!(
                 "Invalid attribute transform configuration: {error}"
             ))
-        })?;
+        };
+        let mut transform = AttributesTransform {
+            rename: (!renames.is_empty()).then(|| RenameTransform::new(renames)),
+            delete: (!deletes.is_empty()).then(|| DeleteTransform::new(deletes)),
+            hash: (!hashes.is_empty()).then(|| HashTransform::new(hashes)),
+            ..Default::default()
+        };
+
+        // The factory check has no bindings but must still check destinations
+        // of dynamic actions before they're omitted from the non-executable plan.
+        if matches!(bindings, SourceBindings::ValidateOnly)
+            && [&inserts, &upserts, &updates].into_iter().any(|sources| {
+                sources
+                    .values()
+                    .any(|action| action.context_value.is_some())
+            })
+        {
+            let placeholder = |sources: &BTreeMap<&str, &AttributeValueConfig>| {
+                sources
+                    .keys()
+                    .map(|key| ((*key).to_owned(), LiteralValue::Int(0)))
+                    .collect()
+            };
+            let destinations = values_transform(
+                placeholder(&inserts),
+                placeholder(&upserts),
+                placeholder(&updates),
+            );
+            transform.insert = destinations.insert;
+            transform.upsert = destinations.upsert;
+            transform.update = destinations.update;
+            transform.validate().map_err(invalid_transform)?;
+        }
 
         let mut values = Vec::new();
         let mut split = |sources: BTreeMap<&str, &AttributeValueConfig>|
@@ -272,7 +291,7 @@ impl CompiledTransform {
                             key: key.to_owned(),
                             source: SourceReader::bind(source, bindings)?,
                         });
-                        // Preserve every configured key for validation; resolved values replace this.
+                        // Keep the dynamic destination in the prepared key set.
                         LiteralValue::Int(0)
                     }
                     _ => {
@@ -291,7 +310,7 @@ impl CompiledTransform {
         transform.update = literals.update;
         values.sort_unstable_by(|left, right| left.key.cmp(&right.key));
         Ok(Self {
-            transform,
+            transform: transform.prepare().map_err(invalid_transform)?,
             values: values.into_boxed_slice(),
         })
     }

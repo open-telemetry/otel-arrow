@@ -996,9 +996,15 @@ fn literal_action_conflicts_are_unchanged() {
 }
 
 /// Scenario: Static and dynamic actions share keys within or across action kinds and signals.
-/// Guarantees: Last-wins composition and validation-only no-ops are preserved; intersecting cross-kind collisions fail early.
+/// Guarantees: Last-wins composition and validation-only no-ops are preserved; intersecting cross-kind collisions fail early in both factory validation and node-bound preparation.
 #[test]
 fn static_dynamic_composition() {
+    let dynamic_insert = json!(
+        {"action":"insert","key":"x","context_value":{"domain":"transport_header","named":["missing"]}}
+    );
+    // Bindings come from the non-colliding config, as with a live update, so
+    // `bind_config` is the first check that can reject the collision.
+    let bound_ctx = declared_pipeline_context(&json!({"actions":[dynamic_insert.clone()]}));
     for other in [
         json!({"action":"delete","key":"x"}),
         json!({"action":"upsert","key":"x","value":1}),
@@ -1006,12 +1012,13 @@ fn static_dynamic_composition() {
         json!({"action":"rename","source_key":"x","destination_key":"new"}),
         json!({"action":"hash","key":"x"}),
     ] {
-        assert!(
-            validate_config(&json!({"actions":[
-                {"action":"insert","key":"x","context_value":{"domain":"transport_header","named":["missing"]}}, other
-            ]}))
-            .is_err()
-        );
+        let value = json!({"actions":[dynamic_insert.clone(), other]});
+        assert!(validate_config(&value).is_err());
+        let config: Config = serde_json::from_value(value.clone()).unwrap();
+        let Err(error) = bind_config(&config, &bound_ctx) else {
+            panic!("node-bound plan accepted a colliding key: {value}");
+        };
+        assert!(error.to_string().contains("Duplicate key"), "{error}");
     }
     validate_config(&json!({"actions":[
         {"action":"insert","key":"x","context_value":{"domain":null,"named":["x"]},"signals":["logs"]},
@@ -1036,9 +1043,7 @@ fn static_dynamic_composition() {
         {"action":"insert","key":"x","value":1}
     ]}))
     .unwrap();
-    assert!(!plan::is_noop(
-        &compile_config(&reversed, SourceBindings::ValidateOnly).unwrap()[0].transform
-    ));
+    assert!(!compile_config(&reversed, SourceBindings::ValidateOnly).unwrap()[0].is_noop());
 }
 
 /// Scenario: Mixed value actions resolve present, missing, and changed headers on consecutive messages.
@@ -1861,10 +1866,44 @@ fn decode_failure_does_not_record_mutation_metrics() {
     }
 }
 
-/// Scenario: Dynamic and literal values resolve but a fault-injected transform fails after decoding.
+const LOG_ID_OVERFLOW_ENCODING: otel_arrow_dfe_pdata_codec::PdataEncoding =
+    otel_arrow_dfe_pdata_codec::PdataEncoding::new("test-attribute-log-id-overflow");
+static LOG_ID_OVERFLOW_METADATA: otel_arrow_dfe_pdata_codec::CodecMetadata =
+    otel_arrow_dfe_pdata_codec::CodecMetadata::new(LOG_ID_OVERFLOW_ENCODING, &[SignalType::Logs]);
+
+struct LogIdOverflowDecoder;
+
+impl otel_arrow_dfe_pdata_codec::PdataDecoder for LogIdOverflowDecoder {
+    fn decode(
+        &mut self,
+        _: SignalType,
+        _: &bytes::Bytes,
+    ) -> Result<OtapArrowRecords, otel_arrow_dfe_pdata_codec::CodecError> {
+        use arrow::array::{ArrayRef, RecordBatch, UInt16Array};
+        use otel_arrow_dfe_pdata::otap::Logs;
+        use otel_arrow_dfe_pdata::schema::consts::ID;
+
+        // The batch is valid, but filling the null ID during insert exceeds u16::MAX.
+        let ids: ArrayRef = Arc::new(UInt16Array::from(vec![Some(u16::MAX), None]));
+        let batch = RecordBatch::try_from_iter([(ID, ids)]).unwrap();
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records.set(ArrowPayloadType::Logs, batch).unwrap();
+        Ok(records)
+    }
+}
+
+otel_arrow_dfe_pdata_codec::register_pdata_codec!(
+    LOG_ID_OVERFLOW_CODEC,
+    otel_arrow_dfe_pdata_codec::CodecRegistration::new(&LOG_ID_OVERFLOW_METADATA)
+        .with_decoder(|_| Box::new(LogIdOverflowDecoder))
+        .with_item_counter(|_, _| Some(2)),
+);
+
+/// Scenario: An encoded log batch decodes successfully, but inserts cannot assign an ID past u16::MAX.
 /// Guarantees: RETURN_DATA recovers the original payload and context; resolution records one success and mutation records one failure.
 #[test]
 fn encoded_transform_failure_records_separate_outcomes() {
+    use otel_arrow_dfe_pdata_codec::{CodecRegistry, EncodedPdata};
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 
@@ -1874,26 +1913,19 @@ fn encoded_transform_failure_records_separate_outcomes() {
         {"action":"insert","key":"added","value":"literal"},
         {"action":"insert","key":"dynamic","context_value":{"domain":"transport_header","named":["host"]}}
     ]});
-    let mut processor =
+    let processor =
         AttributesProcessor::from_config(declared_pipeline_context(&config.config), &config.config)
             .unwrap();
-    // Inject a post-compilation collision to exercise mutation failure independently of decoding.
-    processor.plans[0].transform.delete =
-        Some(DeleteTransform::new(BTreeSet::from(["added".to_string()])));
-    let payload = fixture(SignalType::Logs, &[0]);
-    let mut decoded = payload
-        .clone()
-        .try_into_otap(&CodecService::new().unwrap())
-        .unwrap();
-    let expected_error = apply_attribute_transform(
-        &mut decoded,
-        ArrowPayloadType::LogAttrs,
-        &processor.plans[0].transform,
-        true,
-    )
-    .map_err(EngineError::from)
-    .unwrap_err()
-    .to_string();
+    let registry = CodecRegistry::global().unwrap();
+    let payload = OtapPayload::from_encoded(
+        EncodedPdata::new(
+            &registry,
+            &LOG_ID_OVERFLOW_ENCODING,
+            SignalType::Logs,
+            bytes::Bytes::from_static(b"log-id-overflow-fixture"),
+        )
+        .unwrap(),
+    );
     let context = header_context(&[("host", ValueKind::Text, b"example.test")]);
     let original_context = context.clone();
     let input = OtapPdata::new(context, payload).test_subscribe_to(
@@ -1919,7 +1951,12 @@ fn encoded_transform_failure_records_separate_outcomes() {
                 panic!("expected Nack");
             };
             assert!(nack.permanent);
-            assert_eq!(nack.reason, expected_error);
+            assert!(
+                nack.reason.contains("Failed to batch OTAP data")
+                    && nack.reason.to_ascii_lowercase().contains("overflow"),
+                "{}",
+                nack.reason
+            );
             assert_eq!(
                 nack.refused.payload_ref().encoded_bytes().unwrap(),
                 &original

@@ -957,11 +957,18 @@ impl AttributesTransform {
         self
     }
 
+    /// Validates and freezes the configured keys for reuse across messages.
+    pub fn prepare(self) -> Result<PreparedAttributesTransform> {
+        self.validate()?;
+        Ok(PreparedAttributesTransform(self))
+    }
+
     /// Resolves each value action exactly once.
     ///
     /// Omitted actions consume no per-message storage. Keys and unchanged literals
     /// remain borrowed; replacement values may be owned by the returned plan.
     /// Applying the result validates all configured keys, including omitted actions.
+    /// For repeated application, use [`Self::prepare`] to validate once up front.
     pub fn try_resolve_values<'a, E>(
         &'a self,
         mut resolve_value: impl FnMut(
@@ -986,6 +993,7 @@ impl AttributesTransform {
             insert: resolve(self.insert.as_ref().map(|t| &t.entries))?,
             upsert: resolve(self.upsert.as_ref().map(|t| &t.entries))?,
             update: resolve(self.update.as_ref().map(|t| &t.entries))?,
+            keys_validated: false,
         })
     }
 
@@ -1068,6 +1076,30 @@ impl AttributesTransform {
         }
 
         Ok(())
+    }
+}
+
+/// A reusable transform whose configured keys were validated at preparation.
+pub struct PreparedAttributesTransform(AttributesTransform);
+
+impl PreparedAttributesTransform {
+    /// Borrows the configuration without allowing changes to the validated keys.
+    #[must_use]
+    pub fn as_transform(&self) -> &AttributesTransform {
+        &self.0
+    }
+
+    /// Resolves value actions without revalidating the prepared configuration.
+    pub fn try_resolve_values<'a, E>(
+        &'a self,
+        resolve_value: impl FnMut(
+            &str,
+            &'a LiteralValue,
+        ) -> std::result::Result<Option<Cow<'a, LiteralValue>>, E>,
+    ) -> std::result::Result<ResolvedAttributesTransform<'a>, E> {
+        let mut resolved = self.0.try_resolve_values(resolve_value)?;
+        resolved.keys_validated = true;
+        Ok(resolved)
     }
 }
 
@@ -1154,6 +1186,7 @@ pub struct ResolvedAttributesTransform<'a> {
     insert: ResolvedValueActions<'a>,
     upsert: ResolvedValueActions<'a>,
     update: ResolvedValueActions<'a>,
+    keys_validated: bool,
 }
 
 impl ResolvedAttributesTransform<'_> {
@@ -1181,13 +1214,18 @@ impl ResolvedAttributesTransform<'_> {
     }
 
     /// Applies the already-resolved actions to one attributes payload.
+    ///
+    /// For an unprepared transform, this validates every configured key, including
+    /// keys whose actions were omitted during resolution.
     pub fn apply(
         &self,
         otap_batch: &mut OtapArrowRecords,
         attrs_payload_type: ArrowPayloadType,
         compute_stats: bool,
     ) -> Result<Option<TransformStats>> {
-        self.transform.validate()?;
+        if !self.keys_validated {
+            self.transform.validate()?;
+        }
         apply_resolved_attribute_transform(otap_batch, attrs_payload_type, self, compute_stats)
     }
 }
@@ -5009,7 +5047,9 @@ mod test {
                     ("missing_update".into(), LiteralValue::Int(0)),
                 ]
                 .into(),
-            ));
+            ))
+            .prepare()
+            .unwrap();
         let resolved = LiteralValue::Str("resolved".into());
         let resolutions = std::cell::Cell::new(0);
         let active = transform
@@ -5139,6 +5179,10 @@ mod test {
                 |_, _| None,
                 true,
             ),
+            Err(Error::InvalidAttributeTransform { .. })
+        ));
+        assert!(matches!(
+            invalid.prepare(),
             Err(Error::InvalidAttributeTransform { .. })
         ));
     }

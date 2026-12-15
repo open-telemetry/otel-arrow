@@ -68,8 +68,6 @@ use otel_arrow_dfe_otap::{
 };
 #[cfg(test)]
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
-#[cfg(test)]
-use otel_arrow_dfe_pdata::otap::transform::apply_attribute_transform;
 use otel_arrow_dfe_pdata::otap::{
     OtapArrowRecords,
     transform::{
@@ -750,6 +748,8 @@ mod tests {
         );
     }
 
+    /// Scenario: A config with rename, delete, update, and hash actions omits `apply_to`.
+    /// Guarantees: Every action kind reaches the prepared plan and the default attribute domain is applied.
     #[test]
     fn test_config_from_json_parses_actions_and_apply_to_default() {
         let cfg = json!({
@@ -765,10 +765,11 @@ mod tests {
         let pipeline_ctx =
             controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let parsed = AttributesProcessor::from_config(pipeline_ctx, &cfg).expect("config parse");
-        assert!(parsed.plans[0].transform.rename.is_some());
-        assert!(parsed.plans[0].transform.delete.is_some());
-        assert!(parsed.plans[0].transform.update.is_some());
-        assert!(parsed.plans[0].transform.hash.is_some());
+        let transform = parsed.plans[0].transform.as_transform();
+        assert!(transform.rename.is_some());
+        assert!(transform.delete.is_some());
+        assert!(transform.update.is_some());
+        assert!(transform.hash.is_some());
         // default apply_to should include Signal
         assert!(parsed.has_signal_domain);
         // and not necessarily Resource/Scope unless specified
