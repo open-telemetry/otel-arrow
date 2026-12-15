@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080" font-family="Inter, 'Helvetica Neue', Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="132 72 1656 904" width="1656" height="904" font-family="Inter, 'Helvetica Neue', Arial, sans-serif">
 <rect width="1920" height="1080" fill="#ffffff"/>
 <defs>
-<marker id="head-3e4c59" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3e4c59"/></marker>
+<marker id="head-3e4c59" markerUnits="userSpaceOnUse" viewBox="0 0 12 8" refX="11" refY="4" markerWidth="12" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 12 4 L 0 8 z" fill="#3e4c59"/></marker>
 </defs>
 <rect x="156.0" y="426.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe8d4" stroke="#5fa572" stroke-width="0.9"/>
 <rect x="174.0" y="426.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe8d4" stroke="#5fa572" stroke-width="0.9"/>
@@ -31,7 +31,7 @@
 <rect x="300.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="318.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="336.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
-<rect x="354.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
+<rect x="354.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="372.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
 <rect x="390.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
 <rect x="408.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
@@ -65,7 +65,7 @@
 <rect x="1620.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="1638.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="1656.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
-<rect x="1674.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
+<rect x="1674.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#cfe0f7" stroke="#3f7ad6" stroke-width="0.9"/>
 <rect x="1692.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
 <rect x="1710.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
 <rect x="1728.0" y="711.0" width="18.0" height="28.0" rx="2" ry="2" fill="#fbd9b3" stroke="#d97706" stroke-width="0.9"/>
