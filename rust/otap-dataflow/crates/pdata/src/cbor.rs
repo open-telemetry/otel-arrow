@@ -558,6 +558,9 @@ impl<'a> CborCursor<'a> {
 }
 
 /// Decodes an IEEE 754 binary16 (half-precision) bit pattern into an `f64`.
+///
+/// NaN values preserve their sign bit and payload while setting the quiet NaN bit, matching
+/// IEEE 754 widening and `half::f16::to_f64`.
 #[must_use]
 pub fn decode_f16(bits: u16) -> f64 {
     let sign = (bits & 0x8000) != 0;
@@ -580,7 +583,9 @@ pub fn decode_f16(bits: u16) -> f64 {
                 f64::INFINITY
             }
         } else {
-            f64::NAN
+            let f64_sign = u64::from(bits & 0x8000) << 48;
+            let f64_mant = u64::from(mant) << 42;
+            f64::from_bits(f64_sign | 0x7ff8_0000_0000_0000 | f64_mant)
         }
     } else {
         let f64_sign = u64::from(bits & 0x8000) << 48;
@@ -617,7 +622,11 @@ mod tests {
         assert_eq!(decode_f16(0x8001), -(2.0f64.powi(-24)));
         assert_eq!(decode_f16(0x7c00), f64::INFINITY);
         assert_eq!(decode_f16(0xfc00), f64::NEG_INFINITY);
-        assert!(decode_f16(0x7e00).is_nan());
+        assert_eq!(decode_f16(0x7e00).to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(decode_f16(0x7e01).to_bits(), 0x7ff8_0400_0000_0000);
+        assert_eq!(decode_f16(0xfe01).to_bits(), 0xfff8_0400_0000_0000);
+        assert_eq!(decode_f16(0x7c01).to_bits(), 0x7ff8_0400_0000_0000);
+        assert_eq!(decode_f16(0xfc01).to_bits(), 0xfff8_0400_0000_0000);
     }
 
     /// Scenario: Read unsigned and negative CBOR integers at `i64` limits and validate major type 7 simple values and half-precision floats.
