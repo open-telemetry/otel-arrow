@@ -209,8 +209,8 @@ these distinctions.
 
 ### One read token for a standing query
 
-Use the manifest table identity and version as the cluster read token. For
-the requested names and event-time range, that snapshot identifies the
+For archived data, the manifest table identity and version form the read
+token. For the requested names and event-time range, the snapshot identifies
 expected shards on either side of a placement change, their published
 integrator cuts (writer, incarnation and commit), and the exact payloads to
 scan. Pin it once for the whole evaluation, whether it selects one metric or
@@ -233,6 +233,31 @@ and divide. Record the lower-cardinality result with the rule generation
 and input token as provenance, not metric labels. An accepted late correction
 produces a later view; the original token still reproduces the old result
 within retention. This is a proposed reader, not general PromQL support.
+
+### Serving rules from memory
+
+The [push-based monitoring proposal] evaluates `up` on a timer. A scheduled
+reader can pin committed integrator state in memory without waiting for the
+next Parquet file. Record one position per input writer and incarnation for
+the whole evaluation, including unchanged writers. Check placement history,
+handoff versions and coverage at those positions. For example, moving a
+roster shard must preserve the original selection time: a move cannot give
+a silent SDK another grace period.
+
+On startup or for a long dashboard range, pin the archive manifest and
+reserve replay from each archived writer position before scanning files.
+Restore the reader's working set, including opening memberships, lookbacks
+and counter predecessors. Apply subsequent commits through each pinned live
+position, in order within that writer incarnation. Report a missing prefix
+or incompatible handoff as a gap. This restores a reader; the ingestor
+still recovers its private state from its checkpoint and journal.
+
+For example, the archive may contain data through 12:10 while the next live
+commit revises 12:03. Splitting the query at 12:10 would lose that change.
+At the same input positions and evaluation time, a combined read must return
+the same values and coverage as a live read.
+
+[push-based monitoring proposal]: https://github.com/open-telemetry/otel-arrow/pull/5150
 
 ### Acknowledgement and recovery
 
