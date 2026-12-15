@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797270068091,
+  "lastUpdate": 1797299939568,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -5928,6 +5928,82 @@ window.BENCHMARK_DATA = {
             "value": 39.39,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=39.4 MiB, error=0.1%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "albertlockett",
+            "username": "albertlockett",
+            "email": "a.lockett@f5.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "a8317eec064c0b7f93e288c151fbe0fb4f918901",
+          "message": "feat(transform): support OTTL metric_statements for metrics (#5128)\n\n# Change summary\n\nThe transform processor's OTTL frontend accepted only log_statements and\ntrace_statements. Add metric_statements so OTTL set(...) statements can\ntransform metrics.\n\nBasic support only. Additional kinds of statements and metric datapoint\naccess not yet supported (left for future PRs).\n\n<!--Replace with a brief summary of the change in this PR-->\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\n* Relates to #2736 \n\n## Validation\n\nunit test\n\n<!--How did you confirm your change has the intended effect?-->\n\n## User-facing changes\n\nyes transform processor change\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->",
+          "timestamp": "2026-12-14T23:56:22Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/a8317eec064c0b7f93e288c151fbe0fb4f918901"
+        },
+        "date": 1797299938639,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.78,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.85,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.998,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.87,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.6 MiB, error=1.6%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.24,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.5 MiB, error=1.7%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.34,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=0.8%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.01,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.6 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.66,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.5 MiB, error=3.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.42,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.1 MiB, error=0.7%"
           }
         ]
       }
