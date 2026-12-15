@@ -395,3 +395,45 @@ fn closed_handle_reopen_failure_keeps_unfinished_input() {
     frames(&mut readers, &mut sink, 1, later + Duration::from_secs(1));
     assert_eq!(body(&sink.frames[0]), b"partial");
 }
+
+/// Scenario: A missing reader is parked on a long EOF reprobe timer, then fails a read with `EAGAIN`, and later sees validated reappearance.
+/// Guarantees: `next_eof_recheck_deadline` returns `first_observed + rotate_wait` only while confirmed missing and parked cleanly on EOF, suppresses early wake during retry backoff, and clears on validated reappearance.
+#[test]
+fn next_eof_recheck_deadline_tracks_confirmation_backoff_and_reappearance() {
+    let mut f = Fixture::with_file(b"partial", Duration::from_secs(60));
+    let key = ReaderKey(0, 0);
+    let expected = f.clock.get() + f.rotation.rotate_wait;
+
+    // Before two confirming misses, no early EOF recheck deadline is exposed.
+    assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
+    f.miss(0, 1);
+    assert!(f.readers.disappearance(key).unwrap().is_missing());
+    assert!(!f.readers.disappearance(key).unwrap().is_confirmed_missing());
+    assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
+
+    // After the second qualifying miss, the deadline matches `first_observed + rotate_wait`.
+    f.miss(2, 3);
+    assert!(f.readers.disappearance(key).unwrap().is_confirmed_missing());
+    assert_eq!(
+        f.readers.next_eof_recheck_deadline(key, &f.rotation),
+        Some(expected)
+    );
+
+    // Waking into a transient read failure enters error backoff (`failures > 0`), suppressing early EOF recheck.
+    f.readers.wake_reader(key);
+    assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
+    f.readers.io.read_error = Some(libc::EAGAIN);
+    assert!(matches!(f.turn_at(expected), Reason::Retry(_)));
+    assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
+
+    // Validated reappearance clears missing status and deadline even after EOF succeeds again.
+    let retry = f.readers.next_deadline(permission(), &f.sink).unwrap();
+    assert!(matches!(f.turn_at(retry), Reason::Eof));
+    assert!(f.met());
+    f.begin(4);
+    f.observe(5, None);
+    f.finish(6);
+    assert!(!f.readers.disappearance(key).unwrap().is_missing());
+    assert!(!f.readers.disappearance(key).unwrap().is_confirmed_missing());
+    assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
+}
