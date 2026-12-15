@@ -246,6 +246,7 @@ static CONTROLLED: ExporterFactory<OtapPdata> = ExporterFactory {
             cfg,
         ))
     },
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: WiringContract::UNRESTRICTED,
     validate_config: |_| Ok(()),
