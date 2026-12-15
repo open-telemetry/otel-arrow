@@ -1760,6 +1760,165 @@ fn test_match_stats_short_circuit_parity_and_scratch_reuse() {
     );
 }
 
+/// Scenario: Call `PolicyEngine::evaluate` with `Some(&mut stats)` when partial filtering fails (missing `logs.id` while `LogAttrs` is present, and an unrecognized `AttributeValueType` discriminant in non-plain `LogAttrs` during deferred transport-ID decoding), starting from zero and non-zero stats, then succeed on a subsequent batch and reuse `EvaluationScratch` across engines with different policy counts.
+/// Guarantees: Caller-provided `PolicyMatchStats` remain completely unchanged whenever `evaluate` returns `Err`, staged counters do not leak into subsequent calls, and `EvaluationScratch` safely resizes staged stats across different `PolicyEngine` instances.
+#[test]
+fn test_evaluate_leaves_stats_unchanged_on_error() {
+    let engine = compile_engine(&[
+        Policy::log_filter(
+            "drop_debug",
+            vec![LogMatcher {
+                field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                predicate: Predicate::Equals(ScalarValue::String("DEBUG".into())),
+                negate: false,
+            }],
+            Action::Drop,
+        ),
+        Policy::log_filter(
+            "keep_info",
+            vec![LogMatcher {
+                field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                predicate: Predicate::Equals(ScalarValue::String("INFO".into())),
+                negate: false,
+            }],
+            Action::Keep,
+        ),
+    ]);
+
+    // 1. 2 rows where 1 matches `drop_debug` and 1 matches `keep_info`; omitting `logs.id` while
+    //    `LogAttrs` is populated causes `filter_otap_logs_by_bitmap` to fail after evaluation.
+    let no_id_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            consts::SEVERITY_TEXT,
+            DataType::Utf8,
+            false,
+        )])),
+        vec![Arc::new(StringArray::from(vec!["DEBUG", "INFO"]))],
+    )
+    .unwrap();
+    let mut missing_id_batch = OtapArrowRecords::Logs(Logs::default());
+    missing_id_batch
+        .set(ArrowPayloadType::Logs, no_id_root)
+        .unwrap();
+    missing_id_batch
+        .set(
+            ArrowPayloadType::LogAttrs,
+            build_attr_batch(vec![(0, "k", ScalarValue::String("v".into()))], vec![]),
+        )
+        .unwrap();
+
+    let mut scratch = EvaluationScratch::new();
+    let mut stats = engine.new_match_stats();
+    assert!(matches!(
+        engine.evaluate(&missing_id_batch, &mut scratch, Some(&mut stats)),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert_eq!(stats.evaluated_rows(), 0);
+    assert_eq!(
+        stats.counts(),
+        &[PolicyMatchCount::default(), PolicyMatchCount::default()]
+    );
+
+    // 2. Seed `stats` with a successful batch, then fail in both `filter_otap_logs_by_bitmap` and
+    //    deferred `decode_transport_optimized_ids()`, and confirm prior counts stay intact.
+    let valid_batch = build_custom_test_batch(
+        vec![Some("a"), Some("b")],
+        vec![5, 9],
+        vec!["DEBUG", "INFO"],
+        vec![[0u8; 16]; 2],
+        vec![[0u8; 8]; 2],
+        vec![(0, "k", ScalarValue::String("v".into()))],
+        vec![],
+    );
+    let ok_out = engine
+        .evaluate(&valid_batch, &mut scratch, Some(&mut stats))
+        .unwrap();
+    assert_eq!(ok_out.kept_rows, 1);
+    assert_eq!(ok_out.dropped_rows, 1);
+    let snapshot = stats.clone();
+
+    assert!(matches!(
+        engine.evaluate(&missing_id_batch, &mut scratch, Some(&mut stats)),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert_eq!(stats, snapshot);
+
+    // Deferred `decode_transport_optimized_ids()` failure on a schema-valid batch whose `LogAttrs`
+    // omits `plain` encoding metadata and carries an unrecognized `AttributeValueType` discriminant.
+    let bad_decode_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::SEVERITY_TEXT, DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16, 1])),
+            Arc::new(StringArray::from(vec!["DEBUG", "INFO"])),
+        ],
+    )
+    .unwrap();
+    let bad_decode_attrs = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16, 0])),
+            Arc::new(StringArray::from(vec!["k", "k"])),
+            Arc::new(UInt8Array::from(vec![255u8, 255u8])),
+        ],
+    )
+    .unwrap();
+    let mut bad_decode_batch = OtapArrowRecords::Logs(Logs::default());
+    bad_decode_batch
+        .set(ArrowPayloadType::Logs, bad_decode_root)
+        .unwrap();
+    bad_decode_batch
+        .set(ArrowPayloadType::LogAttrs, bad_decode_attrs)
+        .unwrap();
+    assert!(matches!(
+        engine.evaluate(&bad_decode_batch, &mut scratch, Some(&mut stats)),
+        Err(PolicyError::Evaluation(_))
+    ));
+    assert_eq!(stats, snapshot);
+
+    // 3. A subsequent valid call reflects only the 2 successful batches (no leaked staged counts).
+    let retry_out = engine
+        .evaluate(&valid_batch, &mut scratch, Some(&mut stats))
+        .unwrap();
+    assert_eq!(retry_out.kept_rows, 1);
+    assert_eq!(retry_out.dropped_rows, 1);
+    assert_eq!(stats.evaluated_rows(), 4);
+    assert_eq!(
+        stats.iter(&engine).unwrap().collect::<Vec<_>>(),
+        vec![
+            ("drop_debug", PolicyMatchCount { hits: 2, misses: 0 }),
+            ("keep_info", PolicyMatchCount { hits: 2, misses: 0 }),
+        ]
+    );
+
+    // 4. Reusing `scratch` with an engine that has a different policy count resets staged sizing.
+    let single_engine = compile_engine(&[Policy::log_filter(
+        "drop_debug_only",
+        vec![LogMatcher {
+            field: LogFieldSelector::RecordField(LogRecordField::SeverityText),
+            predicate: Predicate::Equals(ScalarValue::String("DEBUG".into())),
+            negate: false,
+        }],
+        Action::Drop,
+    )]);
+    let mut single_stats = single_engine.new_match_stats();
+    let single_out = single_engine
+        .evaluate(&valid_batch, &mut scratch, Some(&mut single_stats))
+        .unwrap();
+    assert_eq!(single_out.kept_rows, 1);
+    assert_eq!(single_stats.evaluated_rows(), 2);
+    assert_eq!(
+        single_stats.counts(),
+        &[PolicyMatchCount { hits: 1, misses: 0 }]
+    );
+}
+
 /// Scenario: Inject malformed CBOR payloads (truncated maps, trailing garbage bytes, and arrays with a matching element followed by corrupt bytes) across all 5 CBOR evaluation sites (`BodyField`, `Body` `Exists`, `Body` `Slice` `Contains`, `LogAttrs` `Slice`/nested `Map`, and `ResourceAttrs`/`ScopeAttrs` nested `Map`) in native and dictionary-encoded `attr_ser`, under both `negate: false` and `negate: true`, `Keep` and `Drop`, short-circuit and stats modes.
 /// Guarantees: Every policy whose matcher hits `CborReadError` fails open on the affected row/entity (never dropping via `negate: true` and never leaking partial staged array matches), while CBOR `null` (`0xf6`) on `Body` still counts as absent and unrelated valid policies still execute on the same row.
 #[test]

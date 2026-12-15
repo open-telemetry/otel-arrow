@@ -38,6 +38,7 @@ pub struct EvaluationScratch {
     id_bitmap_pool: IdBitmapPool,
     string_scratches: Vec<StringScanScratch>,
     bitset_pool: BitsetBufferPool,
+    staged_stats: Option<PolicyMatchStats>,
 }
 
 impl EvaluationScratch {
@@ -51,6 +52,26 @@ impl EvaluationScratch {
         if self.string_scratches.len() < count {
             self.string_scratches
                 .resize_with(count, StringScanScratch::default);
+        }
+    }
+
+    fn take_staged_stats(&mut self, engine: &PolicyEngine) -> PolicyMatchStats {
+        let mut staged = self
+            .staged_stats
+            .take()
+            .unwrap_or_else(|| engine.new_match_stats());
+        staged.engine_id = engine.engine_id;
+        staged.evaluated_rows = 0;
+        staged.counts.clear();
+        staged
+            .counts
+            .resize(engine.policy_ids.len(), PolicyMatchCount::default());
+        staged
+    }
+
+    fn restore_staged_stats(&mut self, staged: Option<PolicyMatchStats>) {
+        if let Some(s) = staged {
+            self.staged_stats = Some(s);
         }
     }
 
@@ -185,6 +206,16 @@ impl PolicyMatchStats {
         self.evaluated_rows = 0;
         for c in &mut self.counts {
             *c = PolicyMatchCount::default();
+        }
+    }
+
+    fn merge_from(&mut self, delta: &Self) {
+        debug_assert_eq!(self.engine_id, delta.engine_id);
+        debug_assert_eq!(self.counts.len(), delta.counts.len());
+        self.evaluated_rows += delta.evaluated_rows;
+        for (dst, src) in self.counts.iter_mut().zip(&delta.counts) {
+            dst.hits += src.hits;
+            dst.misses += src.misses;
         }
     }
 }
@@ -896,9 +927,9 @@ impl PolicyEngine {
     ///
     /// Takes `batch` by shared reference so callers retain ownership of the original payload to
     /// nack on error. When `stats` is `Some`, accumulates `evaluated_rows` and per-policy
-    /// `hit`/`miss` outcomes. Returns [`PolicyError::Evaluation`] if `batch` is not
-    /// [`OtapArrowRecords::Logs`] or if `stats` was created for a different compiled
-    /// [`PolicyEngine`].
+    /// `hit`/`miss` outcomes only if `evaluate` returns `Ok`, leaving `stats` unchanged on error.
+    /// Returns [`PolicyError::Evaluation`] if `batch` is not [`OtapArrowRecords::Logs`] or if
+    /// `stats` was created for a different compiled [`PolicyEngine`].
     pub fn evaluate(
         &self,
         batch: &OtapArrowRecords,
@@ -939,62 +970,78 @@ impl PolicyEngine {
             });
         }
 
-        // Filter stage: defer clone + transport-ID decoding when filter is root-only and no
-        // partial row filtering needs decoded parent IDs.
-        let (keep_bitmap, normalized_opt) = if !self.filter_uses_attributes() {
-            let bm = self.evaluate_filter_normalized(batch, scratch, stats)?;
-            (bm, None)
-        } else {
-            let mut normalized = batch.clone();
-            normalized
-                .decode_transport_optimized_ids()
-                .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
-            let bm = self.evaluate_filter_normalized(&normalized, scratch, stats)?;
-            (bm, Some(normalized))
-        };
-
-        let kept_rows = keep_bitmap.len();
-        let dropped_rows = (total_rows as u64).saturating_sub(kept_rows);
-        if kept_rows == 0 {
-            scratch.bitset_pool.recycle(keep_bitmap);
-            return Ok(EvaluationOutput {
-                records: None,
-                kept_rows: 0,
-                dropped_rows: total_rows as u64,
-            });
-        }
-
-        if kept_rows == total_rows as u64 {
-            scratch.bitset_pool.recycle(keep_bitmap);
-            let out_batch = normalized_opt.unwrap_or_else(|| batch.clone());
-            return Ok(EvaluationOutput {
-                records: Some(out_batch),
-                kept_rows,
-                dropped_rows: 0,
-            });
-        }
-
-        let normalized = match normalized_opt {
-            Some(n) => n,
-            None => {
-                let mut n = batch.clone();
-                n.decode_transport_optimized_ids()
+        // Stage stats in reusable scratch so `stats` stays unchanged if decoding or filtering fails.
+        let mut staged_stats = stats.as_ref().map(|_| scratch.take_staged_stats(self));
+        let result = (|| -> Result<EvaluationOutput, PolicyError> {
+            // Filter stage: defer clone + transport-ID decoding when filter is root-only and no
+            // partial row filtering needs decoded parent IDs.
+            let (keep_bitmap, normalized_opt) = if !self.filter_uses_attributes() {
+                let bm = self.evaluate_filter_normalized(batch, scratch, staged_stats.as_mut())?;
+                (bm, None)
+            } else {
+                let mut normalized = batch.clone();
+                normalized
+                    .decode_transport_optimized_ids()
                     .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
-                n
-            }
-        };
-        let filtered_batch = filter_otap_logs_by_bitmap(
-            &normalized,
-            &keep_bitmap,
-            total_rows,
-            &mut scratch.id_bitmap_pool,
-        )?;
-        scratch.bitset_pool.recycle(keep_bitmap);
+                let bm =
+                    self.evaluate_filter_normalized(&normalized, scratch, staged_stats.as_mut())?;
+                (bm, Some(normalized))
+            };
 
-        Ok(EvaluationOutput {
-            records: Some(filtered_batch),
-            kept_rows,
-            dropped_rows,
-        })
+            let kept_rows = keep_bitmap.len();
+            let dropped_rows = (total_rows as u64).saturating_sub(kept_rows);
+            if kept_rows == 0 {
+                scratch.bitset_pool.recycle(keep_bitmap);
+                return Ok(EvaluationOutput {
+                    records: None,
+                    kept_rows: 0,
+                    dropped_rows: total_rows as u64,
+                });
+            }
+
+            if kept_rows == total_rows as u64 {
+                scratch.bitset_pool.recycle(keep_bitmap);
+                let out_batch = normalized_opt.unwrap_or_else(|| batch.clone());
+                return Ok(EvaluationOutput {
+                    records: Some(out_batch),
+                    kept_rows,
+                    dropped_rows: 0,
+                });
+            }
+
+            let normalized = match normalized_opt {
+                Some(n) => n,
+                None => {
+                    let mut n = batch.clone();
+                    if let Err(e) = n.decode_transport_optimized_ids() {
+                        scratch.bitset_pool.recycle(keep_bitmap);
+                        return Err(PolicyError::Evaluation(e.to_string()));
+                    }
+                    n
+                }
+            };
+            let filtered_res = filter_otap_logs_by_bitmap(
+                &normalized,
+                &keep_bitmap,
+                total_rows,
+                &mut scratch.id_bitmap_pool,
+            );
+            scratch.bitset_pool.recycle(keep_bitmap);
+            let filtered_batch = filtered_res?;
+
+            Ok(EvaluationOutput {
+                records: Some(filtered_batch),
+                kept_rows,
+                dropped_rows,
+            })
+        })();
+
+        if result.is_ok()
+            && let (Some(target), Some(delta)) = (stats, staged_stats.as_ref())
+        {
+            target.merge_from(delta);
+        }
+        scratch.restore_staged_stats(staged_stats);
+        result
     }
 }
