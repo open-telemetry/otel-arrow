@@ -626,7 +626,47 @@ impl SubtractInitialEngine {
                 kept_count: usize,
             }
 
+            impl ActiveState {
+                #[inline]
+                fn get_or_init<'b, A: DpAdjuster>(
+                    slot: &'b mut Option<Self>,
+                    common: &CommonDpColumns<'_>,
+                    table: &mut A::Table<'_>,
+                    num_rows: usize,
+                    row: usize,
+                ) -> &'b mut Self {
+                    slot.get_or_insert_with(|| {
+                        let mut st = StartTimeBuilder::with_capacity(num_rows);
+                        for prev in 0..row {
+                            st.push_opt(common.start_times.and_then(|c| c.get(prev)));
+                        }
+                        A::init_outputs(table, num_rows, row);
+                        Self {
+                            start_times: st,
+                            keep_flags: None,
+                            kept_count: row,
+                        }
+                    })
+                }
+
+                #[inline]
+                fn push_passthrough<A: DpAdjuster>(
+                    &mut self,
+                    table: &mut A::Table<'_>,
+                    orig_start_opt: Option<i64>,
+                    row: usize,
+                ) {
+                    if let Some(kf) = self.keep_flags.as_mut() {
+                        kf.append(true);
+                    }
+                    self.kept_count += 1;
+                    self.start_times.push_opt(orig_start_opt);
+                    A::append_passthrough(table, row);
+                }
+            }
+
             let mut active: Option<ActiveState> = None;
+            let mut dp_hasher_populated = false;
             let mut active_parent_id: Option<Option<u16>> = None;
             let mut active_map: Option<&mut HashMap<AttrHash, SeriesEntry<A::State>>> = None;
 
@@ -652,32 +692,17 @@ impl SubtractInitialEngine {
 
                 if is_preset || active_map.is_none() {
                     if let Some(act) = active.as_mut() {
-                        if let Some(kf) = act.keep_flags.as_mut() {
-                            kf.append(true);
-                        }
-                        act.kept_count += 1;
-                        act.start_times.push_opt(orig_start_opt);
-                        A::append_passthrough(&mut table, row);
+                        act.push_passthrough::<A>(&mut table, orig_start_opt, row);
                     }
                     continue;
                 }
 
-                if active.is_none() {
+                if !dp_hasher_populated {
                     self.dp_attr_hasher
                         .populate::<UInt32Type>(records.get(A::ATTRS_PAYLOAD))?;
-                    let mut st = StartTimeBuilder::with_capacity(num_rows);
-                    for prev in 0..row {
-                        st.push_opt(common.start_times.and_then(|c| c.get(prev)));
-                    }
-                    A::init_outputs(&mut table, num_rows, row);
-                    active = Some(ActiveState {
-                        start_times: st,
-                        keep_flags: None,
-                        kept_count: row,
-                    });
+                    dp_hasher_populated = true;
                 }
 
-                let act = active.as_mut().expect("initialized above");
                 let series_map = active_map.as_deref_mut().expect("checked above");
                 let dp_attr_hash = common
                     .ids
@@ -685,7 +710,21 @@ impl SubtractInitialEngine {
                     .map_or([0, 0], |id| self.dp_attr_hasher.get(id));
 
                 match series_map.entry(dp_attr_hash) {
+                    // Staleness markers carry no observation; pass them through without
+                    // seeding a synthetic zero baseline on uncached series.
+                    Entry::Vacant(_) if common.is_no_recorded_value(row) => {
+                        if let Some(act) = active.as_mut() {
+                            act.push_passthrough::<A>(&mut table, orig_start_opt, row);
+                        }
+                    }
                     Entry::Vacant(vacant) => {
+                        let act = ActiveState::get_or_init::<A>(
+                            &mut active,
+                            &common,
+                            &mut table,
+                            num_rows,
+                            row,
+                        );
                         let _ =
                             vacant.insert(SeriesEntry::new(time_ns, A::seed_initial(&table, row)));
                         let kf = act.keep_flags.get_or_insert_with(|| {
@@ -697,6 +736,13 @@ impl SubtractInitialEngine {
                         stats.dropped_initial += 1;
                     }
                     Entry::Occupied(mut occupied) => {
+                        let act = ActiveState::get_or_init::<A>(
+                            &mut active,
+                            &common,
+                            &mut table,
+                            num_rows,
+                            row,
+                        );
                         let entry = occupied.get_mut();
                         entry.mark();
                         if let Some(kf) = act.keep_flags.as_mut() {
@@ -2480,6 +2526,147 @@ mod tests {
                 CUM,
                 vec![num_dp(10_000_000, 30_000_000, vec![], 25)],
             )])),
+        );
+    }
+
+    /// Scenario: First observed data point for uncached Sum (int and double), Summary, Histogram, and ExponentialHistogram series carries NoRecordedValueMask, followed by two real scrapes.
+    /// Guarantees: Vacant staleness markers pass through without seeding a synthetic zero baseline, the first real scrape drops cleanly as the initial baseline, and the second scrape subtracts it without false resets.
+    #[test]
+    fn test_vacant_no_recorded_value_passes_through_without_seeding_baseline() {
+        let mut proc = test_processor(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let stale = DataPointFlags::NoRecordedValueMask as u32;
+
+        let initial_stale = one_batch(vec![
+            sum_metric(
+                "int_sum",
+                CUM,
+                vec![
+                    NumberDataPoint::build()
+                        .time_unix_nano(5_000_000u64)
+                        .flags(stale)
+                        .finish(),
+                ],
+            ),
+            sum_metric(
+                "dbl_sum",
+                CUM,
+                vec![
+                    NumberDataPoint::build()
+                        .time_unix_nano(5_000_000u64)
+                        .flags(stale)
+                        .finish(),
+                ],
+            ),
+            summary_metric(
+                "sum_m",
+                vec![
+                    SummaryDataPoint::build()
+                        .time_unix_nano(5_000_000u64)
+                        .flags(stale)
+                        .finish(),
+                ],
+            ),
+            hist_metric(
+                "hist_m",
+                CUM,
+                vec![
+                    HistogramDataPoint::build()
+                        .time_unix_nano(5_000_000u64)
+                        .flags(stale)
+                        .finish(),
+                ],
+            ),
+            exp_hist_metric(
+                "eh_m",
+                CUM,
+                vec![
+                    ExponentialHistogramDataPoint::build()
+                        .time_unix_nano(5_000_000u64)
+                        .flags(stale)
+                        .finish(),
+                ],
+            ),
+        ]);
+        assert_step(
+            &mut proc,
+            t0,
+            initial_stale.clone(),
+            (0, 0, 0),
+            Some(initial_stale),
+        );
+
+        let real = |st: u64,
+                    ts: u64,
+                    iv: i64,
+                    dv: f64,
+                    (sc, ss): (u64, f64),
+                    (hc, hs, hb): (u64, f64, Vec<u64>),
+                    (ec, es, ez, eb): (u64, f64, u64, Vec<u64>)| {
+            one_batch(vec![
+                sum_metric("int_sum", CUM, vec![num_dp(st, ts, vec![], iv)]),
+                sum_metric("dbl_sum", CUM, vec![num_dp_f64(st, ts, vec![], dv)]),
+                summary_metric("sum_m", vec![summary_dp(st, ts, vec![], sc, ss, vec![])]),
+                hist_metric(
+                    "hist_m",
+                    CUM,
+                    vec![hist_dp(st, ts, vec![], hc, hs, vec![1.0, 5.0], hb)],
+                ),
+                exp_hist_metric(
+                    "eh_m",
+                    CUM,
+                    vec![exp_hist_dp(
+                        st,
+                        ts,
+                        vec![],
+                        2,
+                        ec,
+                        es,
+                        ez,
+                        Buckets::new(0, eb),
+                        Buckets::new(0, vec![]),
+                    )],
+                ),
+            ])
+        };
+
+        assert_step(
+            &mut proc,
+            t0,
+            real(
+                0,
+                10_000_000,
+                100,
+                50.5,
+                (10, 40.0),
+                (5, 25.0, vec![1, 2, 2]),
+                (8, 30.0, 1, vec![3, 4]),
+            ),
+            (5, 0, 0),
+            None,
+        );
+        assert_step(
+            &mut proc,
+            t0,
+            real(
+                0,
+                20_000_000,
+                125,
+                63.0,
+                (14, 55.0),
+                (9, 45.0, vec![2, 4, 3]),
+                (12, 46.0, 2, vec![5, 5]),
+            ),
+            (0, 5, 0),
+            Some(real(
+                10_000_000,
+                20_000_000,
+                25,
+                12.5,
+                (4, 15.0),
+                (4, 20.0, vec![1, 2, 1]),
+                (4, 16.0, 1, vec![2, 1]),
+            )),
         );
     }
 
