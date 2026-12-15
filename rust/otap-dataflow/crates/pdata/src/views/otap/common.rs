@@ -341,8 +341,8 @@ pub(crate) fn get_attribute_value<'a>(
 
 use crate::cbor::{
     CBOR_BREAK, CBOR_MAJOR_ARRAY, CBOR_MAJOR_BYTES, CBOR_MAJOR_MAP, CBOR_MAJOR_NINT,
-    CBOR_MAJOR_SIMPLE, CBOR_MAJOR_TEXT, CBOR_MAJOR_UINT, CBOR_NULL, CborArg, CborCursor,
-    CborReadError, CborSimple,
+    CBOR_MAJOR_SIMPLE, CBOR_MAJOR_TAG, CBOR_MAJOR_TEXT, CBOR_MAJOR_UINT, CBOR_NULL, CborArg,
+    CborCursor, CborReadError, CborSimple,
 };
 
 /// The `ValueType` of a composite CBOR value stored in `OtapAnyValueView::Serialized`.
@@ -361,56 +361,70 @@ fn cbor_value_type(buf: &[u8]) -> ValueType {
     }
 }
 
-/// Decode a single already-validated CBOR item slice into an `OtapAnyValueView`. Nested maps and
-/// arrays are returned as `Serialized` so they decode lazily on the next `as_kvlist`/`as_array`
-/// call without re-scanning their subtrees.
-fn decode_validated_cbor_item(buf: &[u8]) -> OtapAnyValueView<'_> {
-    let mut cursor = CborCursor::new(buf);
-    let Ok((major, ai)) = cursor.read_head() else {
-        return OtapAnyValueView::Empty;
-    };
+/// Decode one CBOR item from `cursor` at nesting `depth` into an `OtapAnyValueView`.
+///
+/// Nested maps and arrays are bounded structurally without validating descendant text UTF-8 and
+/// returned as `Serialized` so outer levels do not revalidate nested strings repeatedly.
+fn decode_cbor_item<'a>(
+    cursor: &mut CborCursor<'a>,
+    depth: usize,
+) -> Result<OtapAnyValueView<'a>, CborReadError> {
+    if depth >= cursor.max_depth() {
+        return Err(CborReadError);
+    }
+    let start = cursor.position();
+    let item = cursor.remaining();
+    let (major, ai) = cursor.read_head()?;
     match major {
-        CBOR_MAJOR_UINT => cursor
-            .read_uint_i64(ai)
-            .ok()
-            .flatten()
-            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int),
-        CBOR_MAJOR_NINT => cursor
-            .read_nint_i64(ai)
-            .ok()
-            .flatten()
-            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int),
-        CBOR_MAJOR_BYTES => cursor
-            .read_borrowed_bytes(ai)
-            .ok()
-            .flatten()
-            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Bytes),
-        CBOR_MAJOR_TEXT => cursor
-            .read_borrowed_text(ai)
-            .ok()
-            .flatten()
+        CBOR_MAJOR_UINT => Ok(cursor
+            .read_uint_i64(ai)?
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int)),
+        CBOR_MAJOR_NINT => Ok(cursor
+            .read_nint_i64(ai)?
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Int)),
+        CBOR_MAJOR_BYTES => Ok(cursor
+            .read_borrowed_bytes(ai)?
+            .map_or(OtapAnyValueView::Empty, OtapAnyValueView::Bytes)),
+        CBOR_MAJOR_TEXT => Ok(cursor
+            .read_borrowed_text(ai)?
             .map_or(OtapAnyValueView::Empty, |s| {
                 OtapAnyValueView::Str(s.as_bytes())
-            }),
-        CBOR_MAJOR_ARRAY | CBOR_MAJOR_MAP => OtapAnyValueView::Serialized(buf),
-        CBOR_MAJOR_SIMPLE => match cursor.read_simple_or_float(ai) {
-            Ok(CborSimple::False) => OtapAnyValueView::Bool(false),
-            Ok(CborSimple::True) => OtapAnyValueView::Bool(true),
-            Ok(CborSimple::Float(f)) => OtapAnyValueView::Double(f),
-            _ => OtapAnyValueView::Empty,
+            })),
+        CBOR_MAJOR_ARRAY => {
+            cursor.skip_array_body_structure(ai, depth)?;
+            let len = cursor.position() - start;
+            Ok(OtapAnyValueView::Serialized(
+                item.get(..len).ok_or(CborReadError)?,
+            ))
+        }
+        CBOR_MAJOR_MAP => {
+            cursor.skip_map_body_structure(ai, depth)?;
+            let len = cursor.position() - start;
+            Ok(OtapAnyValueView::Serialized(
+                item.get(..len).ok_or(CborReadError)?,
+            ))
+        }
+        CBOR_MAJOR_TAG => match cursor.read_arg(ai)? {
+            CborArg::Val(_) => {
+                cursor.skip_item_at(depth + 1)?;
+                Ok(OtapAnyValueView::Empty)
+            }
+            CborArg::Indefinite => Err(CborReadError),
         },
-        _ => OtapAnyValueView::Empty,
+        CBOR_MAJOR_SIMPLE => match cursor.read_simple_or_float(ai)? {
+            CborSimple::False => Ok(OtapAnyValueView::Bool(false)),
+            CborSimple::True => Ok(OtapAnyValueView::Bool(true)),
+            CborSimple::Float(f) => Ok(OtapAnyValueView::Double(f)),
+            CborSimple::Null | CborSimple::Other => Ok(OtapAnyValueView::Empty),
+        },
+        _ => Err(CborReadError),
     }
 }
 
 #[cfg(test)]
 fn cbor_to_any_value(buf: &[u8]) -> OtapAnyValueView<'_> {
     let mut cursor = CborCursor::new(buf);
-    if cursor.skip_item().is_err() {
-        return OtapAnyValueView::Empty;
-    }
-    buf.get(..cursor.position())
-        .map_or(OtapAnyValueView::Empty, decode_validated_cbor_item)
+    decode_cbor_item(&mut cursor, 0).unwrap_or(OtapAnyValueView::Empty)
 }
 
 /// Iterator over the elements of a CBOR-encoded array in the `ser` column.
@@ -451,14 +465,10 @@ impl<'a> Iterator for CborArrayIter<'a> {
             }
             Some(_) => {}
         }
-        let start = self.cursor.position();
-        let item = self.cursor.remaining();
-        if self.cursor.skip_item_at(1).is_err() {
+        let Ok(value) = decode_cbor_item(&mut self.cursor, 1) else {
             self.remaining = Some(0);
             return None;
-        }
-        let len = self.cursor.position() - start;
-        let value = decode_validated_cbor_item(item.get(..len)?);
+        };
         if let Some(remaining) = self.remaining.as_mut() {
             *remaining -= 1;
         }
@@ -527,14 +537,10 @@ impl<'a> Iterator for CborMapIter<'a> {
             }
         };
 
-        let start = self.cursor.position();
-        let value_rem = self.cursor.remaining();
-        if self.cursor.skip_item_at(1).is_err() {
+        let Ok(value) = decode_cbor_item(&mut self.cursor, 1) else {
             self.remaining = Some(0);
             return None;
-        }
-        let len = self.cursor.position() - start;
-        let value = decode_validated_cbor_item(value_rem.get(..len)?);
+        };
 
         if let Some(remaining) = self.remaining.as_mut() {
             *remaining -= 1;

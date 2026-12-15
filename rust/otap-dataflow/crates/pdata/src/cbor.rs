@@ -248,7 +248,7 @@ impl<'a> CborCursor<'a> {
                 Ok(Some(self.take_bytes(len)?))
             }
             CborArg::Indefinite => {
-                self.skip_indefinite_string_chunks(CBOR_MAJOR_BYTES)?;
+                self.skip_indefinite_string_chunks(CBOR_MAJOR_BYTES, false)?;
                 Ok(None)
             }
         }
@@ -307,7 +307,7 @@ impl<'a> CborCursor<'a> {
                 Ok(Some(s))
             }
             CborArg::Indefinite => {
-                self.skip_indefinite_string_chunks(CBOR_MAJOR_TEXT)?;
+                self.skip_indefinite_string_chunks(CBOR_MAJOR_TEXT, true)?;
                 Ok(None)
             }
         }
@@ -347,7 +347,11 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    fn skip_indefinite_string_chunks(&mut self, expected_major: u8) -> Result<(), CborReadError> {
+    fn skip_indefinite_string_chunks(
+        &mut self,
+        expected_major: u8,
+        validate_utf8: bool,
+    ) -> Result<(), CborReadError> {
         loop {
             match self.peek_byte() {
                 Some(CBOR_BREAK) => {
@@ -364,7 +368,7 @@ impl<'a> CborCursor<'a> {
                     };
                     let len = usize::try_from(n).map_err(|_| CborReadError)?;
                     let slice = self.take_bytes(len)?;
-                    if expected_major == CBOR_MAJOR_TEXT {
+                    if validate_utf8 && expected_major == CBOR_MAJOR_TEXT {
                         let _ = std::str::from_utf8(slice).map_err(|_| CborReadError)?;
                     }
                 }
@@ -373,23 +377,31 @@ impl<'a> CborCursor<'a> {
         }
     }
 
-    fn skip_string_body(&mut self, major: u8, ai: u8) -> Result<(), CborReadError> {
+    fn skip_string_body(
+        &mut self,
+        major: u8,
+        ai: u8,
+        validate_utf8: bool,
+    ) -> Result<(), CborReadError> {
         match self.read_arg(ai)? {
             CborArg::Val(n) => {
                 let len = usize::try_from(n).map_err(|_| CborReadError)?;
                 let slice = self.take_bytes(len)?;
-                if major == CBOR_MAJOR_TEXT {
+                if validate_utf8 && major == CBOR_MAJOR_TEXT {
                     let _ = std::str::from_utf8(slice).map_err(|_| CborReadError)?;
                 }
                 Ok(())
             }
-            CborArg::Indefinite => self.skip_indefinite_string_chunks(major),
+            CborArg::Indefinite => self.skip_indefinite_string_chunks(major, validate_utf8),
         }
     }
 
-    /// Validates and skips the body of an array at nesting `depth`, returning the maximum child
-    /// depth (`0` for an empty array).
-    pub fn skip_array_body(&mut self, ai: u8, depth: usize) -> Result<usize, CborReadError> {
+    fn skip_array_body_inner(
+        &mut self,
+        ai: u8,
+        depth: usize,
+        validate_utf8: bool,
+    ) -> Result<usize, CborReadError> {
         if depth >= self.max_depth {
             return Err(CborReadError);
         }
@@ -401,7 +413,7 @@ impl<'a> CborCursor<'a> {
                     return Err(CborReadError);
                 }
                 for _ in 0..count {
-                    max_child = max_child.max(self.measure_depth_at(depth + 1)?);
+                    max_child = max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
                 }
             }
             CborArg::Indefinite => loop {
@@ -411,7 +423,8 @@ impl<'a> CborCursor<'a> {
                         break;
                     }
                     Some(_) => {
-                        max_child = max_child.max(self.measure_depth_at(depth + 1)?);
+                        max_child =
+                            max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
                     }
                     None => return Err(CborReadError),
                 }
@@ -420,9 +433,12 @@ impl<'a> CborCursor<'a> {
         Ok(max_child)
     }
 
-    /// Validates and skips the body of a map at nesting `depth`, returning the maximum child depth
-    /// (`0` for an empty map).
-    pub fn skip_map_body(&mut self, ai: u8, depth: usize) -> Result<usize, CborReadError> {
+    fn skip_map_body_inner(
+        &mut self,
+        ai: u8,
+        depth: usize,
+        validate_utf8: bool,
+    ) -> Result<usize, CborReadError> {
         if depth >= self.max_depth {
             return Err(CborReadError);
         }
@@ -434,8 +450,8 @@ impl<'a> CborCursor<'a> {
                     return Err(CborReadError);
                 }
                 for _ in 0..pairs {
-                    max_child = max_child.max(self.measure_depth_at(depth + 1)?);
-                    max_child = max_child.max(self.measure_depth_at(depth + 1)?);
+                    max_child = max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
+                    max_child = max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
                 }
             }
             CborArg::Indefinite => loop {
@@ -445,8 +461,10 @@ impl<'a> CborCursor<'a> {
                         break;
                     }
                     Some(_) => {
-                        max_child = max_child.max(self.measure_depth_at(depth + 1)?);
-                        max_child = max_child.max(self.measure_depth_at(depth + 1)?);
+                        max_child =
+                            max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
+                        max_child =
+                            max_child.max(self.measure_depth_inner(depth + 1, validate_utf8)?);
                     }
                     None => return Err(CborReadError),
                 }
@@ -455,13 +473,11 @@ impl<'a> CborCursor<'a> {
         Ok(max_child)
     }
 
-    /// Validates and skips one CBOR item starting at depth 0, returning its nesting depth (`>= 1`).
-    pub fn measure_depth(&mut self) -> Result<usize, CborReadError> {
-        self.measure_depth_at(0)
-    }
-
-    /// Validates and skips one CBOR item at `depth`, returning its subtree nesting depth (`>= 1`).
-    pub fn measure_depth_at(&mut self, depth: usize) -> Result<usize, CborReadError> {
+    fn measure_depth_inner(
+        &mut self,
+        depth: usize,
+        validate_utf8: bool,
+    ) -> Result<usize, CborReadError> {
         if depth >= self.max_depth {
             return Err(CborReadError);
         }
@@ -472,13 +488,13 @@ impl<'a> CborCursor<'a> {
                 CborArg::Indefinite => Err(CborReadError),
             },
             CBOR_MAJOR_BYTES | CBOR_MAJOR_TEXT => {
-                self.skip_string_body(major, ai)?;
+                self.skip_string_body(major, ai, validate_utf8)?;
                 Ok(1)
             }
-            CBOR_MAJOR_ARRAY => Ok(1 + self.skip_array_body(ai, depth)?),
-            CBOR_MAJOR_MAP => Ok(1 + self.skip_map_body(ai, depth)?),
+            CBOR_MAJOR_ARRAY => Ok(1 + self.skip_array_body_inner(ai, depth, validate_utf8)?),
+            CBOR_MAJOR_MAP => Ok(1 + self.skip_map_body_inner(ai, depth, validate_utf8)?),
             CBOR_MAJOR_TAG => match self.read_arg(ai)? {
-                CborArg::Val(_) => Ok(1 + self.measure_depth_at(depth + 1)?),
+                CborArg::Val(_) => Ok(1 + self.measure_depth_inner(depth + 1, validate_utf8)?),
                 CborArg::Indefinite => Err(CborReadError),
             },
             CBOR_MAJOR_SIMPLE => {
@@ -487,6 +503,48 @@ impl<'a> CborCursor<'a> {
             }
             _ => Err(CborReadError),
         }
+    }
+
+    /// Validates and skips the body of an array at nesting `depth`, returning the maximum child
+    /// depth (`0` for an empty array).
+    pub fn skip_array_body(&mut self, ai: u8, depth: usize) -> Result<usize, CborReadError> {
+        self.skip_array_body_inner(ai, depth, true)
+    }
+
+    /// Validates and skips the body of a map at nesting `depth`, returning the maximum child depth
+    /// (`0` for an empty map).
+    pub fn skip_map_body(&mut self, ai: u8, depth: usize) -> Result<usize, CborReadError> {
+        self.skip_map_body_inner(ai, depth, true)
+    }
+
+    /// Skips the body of an array at nesting `depth`, validating CBOR framing, lengths, and depth
+    /// without checking UTF-8 on descendant text payloads.
+    pub(crate) fn skip_array_body_structure(
+        &mut self,
+        ai: u8,
+        depth: usize,
+    ) -> Result<(), CborReadError> {
+        self.skip_array_body_inner(ai, depth, false).map(|_| ())
+    }
+
+    /// Skips the body of a map at nesting `depth`, validating CBOR framing, lengths, and depth
+    /// without checking UTF-8 on descendant text payloads.
+    pub(crate) fn skip_map_body_structure(
+        &mut self,
+        ai: u8,
+        depth: usize,
+    ) -> Result<(), CborReadError> {
+        self.skip_map_body_inner(ai, depth, false).map(|_| ())
+    }
+
+    /// Validates and skips one CBOR item starting at depth 0, returning its nesting depth (`>= 1`).
+    pub fn measure_depth(&mut self) -> Result<usize, CborReadError> {
+        self.measure_depth_at(0)
+    }
+
+    /// Validates and skips one CBOR item at `depth`, returning its subtree nesting depth (`>= 1`).
+    pub fn measure_depth_at(&mut self, depth: usize) -> Result<usize, CborReadError> {
+        self.measure_depth_inner(depth, true)
     }
 
     /// Validates and skips one CBOR item starting at depth 0.
@@ -678,9 +736,21 @@ mod tests {
         let mut c = CborCursor::new(&indef_text);
         assert_eq!(c.match_text_key("ab", 0), Ok(false));
 
-        // Invalid UTF-8 fails closed.
+        // Invalid UTF-8 fails closed in strict skip_item, while structural container skips advance
+        // past framing without checking UTF-8 (still enforcing bounds, simple values, and depth).
         assert_eq!(
             CborCursor::new(&[0x62, 0xff, 0xfe]).skip_item(),
+            Err(CborReadError)
+        );
+        let mut structural = CborCursor::new(&[0x62, 0xff, 0xfe]);
+        assert_eq!(structural.skip_array_body_structure(1, 0), Ok(()));
+        assert!(structural.is_at_end());
+        assert_eq!(
+            CborCursor::new(&[0x62, 0xff]).skip_array_body_structure(1, 0),
+            Err(CborReadError)
+        );
+        assert_eq!(
+            CborCursor::new(&[0xf8, 0x1f]).skip_array_body_structure(1, 0),
             Err(CborReadError)
         );
         // Trailing bytes are rejected by item_depth while skip_item consumes only the first item.
