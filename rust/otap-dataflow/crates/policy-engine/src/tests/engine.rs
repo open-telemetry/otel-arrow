@@ -21,7 +21,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
     LogRecord, LogsData, ResourceLogs, ScopeLogs,
 };
 use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
-use otel_arrow_dfe_pdata::schema::{FieldExt, consts};
+use otel_arrow_dfe_pdata::schema::{FieldExt, consts, get_field_metadata};
 
 use crate::bitset::DenseBitset;
 use crate::field_eval::{
@@ -1401,7 +1401,49 @@ fn test_resource_scope_id_conjunctions_and_otlp_roundtrip() {
         ),
     ]);
 
-    let otap_batch = encode_otlp_logs(&logs);
+    let mut otap_batch = encode_otlp_logs(&logs);
+    otap_batch.encode_transport_optimized().unwrap();
+    let logs_schema = otap_batch.get(ArrowPayloadType::Logs).unwrap().schema();
+    assert_eq!(
+        get_field_metadata(
+            logs_schema.as_ref(),
+            consts::ID,
+            consts::metadata::COLUMN_ENCODING,
+        ),
+        Some(consts::metadata::encodings::DELTA)
+    );
+    for struct_name in [consts::RESOURCE, consts::SCOPE] {
+        let DataType::Struct(fields) = logs_schema
+            .field_with_name(struct_name)
+            .unwrap()
+            .data_type()
+        else {
+            panic!("expected struct field for {struct_name}");
+        };
+        let (_, id_field) = fields.find(consts::ID).unwrap();
+        assert_eq!(
+            id_field
+                .metadata()
+                .get(consts::metadata::COLUMN_ENCODING)
+                .map(String::as_str),
+            Some(consts::metadata::encodings::DELTA)
+        );
+    }
+    for payload_type in [
+        ArrowPayloadType::LogAttrs,
+        ArrowPayloadType::ResourceAttrs,
+        ArrowPayloadType::ScopeAttrs,
+    ] {
+        let attr_schema = otap_batch.get(payload_type).unwrap().schema();
+        assert_eq!(
+            get_field_metadata(
+                attr_schema.as_ref(),
+                consts::PARENT_ID,
+                consts::metadata::COLUMN_ENCODING,
+            ),
+            Some(consts::metadata::encodings::QUASI_DELTA)
+        );
+    }
     // Drop logs where resource `env != prod` AND resource `service.name != payments` (all-negated resource filter -> drops r2),
     // AND drop logs where resource `service.name == payments` AND scope `tier != critical` (mixed resource + negated scope -> drops r1).
     let engine = compile_engine(&[
