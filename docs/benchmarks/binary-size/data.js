@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797360362061,
+  "lastUpdate": 1797361645865,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -111759,6 +111759,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.71,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1cd6b7f23040e887c06e133686be58739c50aaa7",
+          "message": "perf(log-parser): eliminate per-record String and Rc<String> staging allocations (#5024)\n\nDuring `log_parser_processor` staging, `Parser::parse()` allocates a\nheap `String` (`to_owned()`) for every extracted `body` and `severity`,\nand `stage_candidates()` wraps each body in `Rc<String>` and inserts it\ninto a `HashSet<Rc<String>>`. On high-entropy log streams (4,000-8,000\nunique lines per batch), that causes two heap allocations and a\nfull-body SipHash per row, followed by another copy into Arrow's\n`StringBuilder`.\n\nThis change replaces per-record `String`/`Rc<String>` and\n`HashSet<Rc<String>>` staging with `Copy` `StagedCandidate` entries and\n`(u32, u32)` spans:\n- `Format::Regex` and unescaped `Format::Json` (via\n`visit_borrowed_str`) stage zero-copy `(u32, u32)` byte spans directly\ninto the input Arrow string buffer (`arena.capacity() == 0`).\n- Escaped `Format::Json` and `Format::Csv` stage into a contiguous\ncontent-indexed `BodyArena` so identical decoded bodies (including\ndistinct dictionary keys or native rows differing only in ignored\nfields) retain one copy per batch; `DictionaryArray` inputs also cache\nparsed templates per dictionary key via\n`StringArrayAccessor::key_and_str_at` (bounded to `O(min(rows, keys))`),\npreserving `Timestamp`-before-`Severity` error priority and deferring\narena writes when the first row for a key fails `ObservedFallback`.\n- `severity` borrows static key references directly from\n`self.config.severity` via `get_key_value`, eliminating per-row severity\n`String` allocations.\n\n<details>\n<summary>Microbenchmarks (benchfmt.rs + benchstat: a8317eec0 vs\n3cad69181)</summary>\n\nComparing before\n([a8317eec0](https://github.com/open-telemetry/otel-arrow/commit/a8317eec064c0b7f93e288c151fbe0fb4f918901))\nvs after\n([3cad69181](https://github.com/open-telemetry/otel-arrow/commit/3cad69181f87389baafcdfd5e268837dd1ce41c4))\nusing a scratch [`benchfmt.rs`](https://github.com/bwplotka/benchfmt.rs)\n(`benchfmt::Suite` + `CountingAlloc`) harness run across 6 interleaved\n`-benchtime 500ms -count 1 -cpu 2 -benchmem` epochs:\n\n```text\ngoos: linux\ngoarch: amd64\npkg: log_parser_processor\ncpu: Intel(R) Xeon(R) CPU @ 2.20GHz\n                                                                │  before.txt   │              after.txt              │\n                                                                │    sec/op     │    sec/op     vs base               │\nParseRecord/format=regex-2                                         747.4n ±  4%   708.0n ± 44%        ~ (p=0.065 n=6)\nParseRecord/format=json_unescaped-2                                534.8n ± 23%   536.2n ± 38%        ~ (p=0.699 n=6)\nParseRecord/format=json_escaped-2                                  840.6n ± 21%   845.0n ±  4%        ~ (p=0.589 n=6)\nParseRecord/format=csv-2                                           508.5n ± 14%   510.9n ±  3%        ~ (p=0.900 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   1.624m ±  3%   1.134m ±  6%  -30.19% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2         1417.0µ ±  6%   980.6µ ±  8%  -30.80% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            1.656m ±  6%   1.416m ±  9%  -14.50% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     1.330m ±  6%   1.022m ± 25%  -23.12% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2         948.6µ ± 19%   196.3µ ±  5%  -79.31% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          1216.2µ ± 24%   199.9µ ± 34%  -83.56% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                    870.0µ ±  3%   193.1µ ± 26%  -77.81% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        2.750m ± 20%   2.666m ± 24%        ~ (p=0.093 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                 4.202m ± 19%   4.107m ±  4%   -2.28% (p=0.026 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    1.098m ± 52%   1.171m ±  7%        ~ (p=0.394 n=6)\ngeomean                                                            164.9µ         106.9µ        -35.16%\n\n                                                                │  before.txt   │               after.txt                │\n                                                                │      B/s      │      B/s        vs base                │\nParseRecord/format=regex-2                                        85.49Mi ±  4%    90.25Mi ± 31%         ~ (p=0.065 n=6)\nParseRecord/format=json_unescaped-2                               165.9Mi ± 19%    165.4Mi ± 27%         ~ (p=0.699 n=6)\nParseRecord/format=json_escaped-2                                 112.3Mi ± 17%    111.7Mi ±  3%         ~ (p=0.589 n=6)\nParseRecord/format=csv-2                                          138.8Mi ± 13%    138.1Mi ±  3%         ~ (p=0.937 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                  39.99Mi ±  3%    57.28Mi ±  6%   +43.25% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2         63.81Mi ±  6%    92.12Mi ±  8%   +44.36% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2           58.10Mi ±  5%    67.93Mi ±  9%   +16.92% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                    53.99Mi ±  6%    70.22Mi ± 20%   +30.07% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2        95.30Mi ± 16%   460.25Mi ±  5%  +382.97% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          79.09Mi ± 19%   481.32Mi ± 25%  +508.55% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                   82.51Mi ±  3%   371.75Mi ± 20%  +350.56% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2       397.4Mi ± 17%    409.9Mi ± 19%         ~ (p=0.093 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                251.2Mi ± 16%    257.1Mi ±  4%    +2.33% (p=0.026 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2   955.2Mi ± 34%    895.8Mi ±  6%         ~ (p=0.394 n=6)\ngeomean                                                           118.3Mi          182.4Mi         +54.20%\n\n                                                                │  before.txt   │                after.txt                 │\n                                                                │     B/op      │     B/op      vs base                    │\nParseRecord/format=regex-2                                           45.00 ± 0%      0.00 ± 0%  -100.00% (p=0.002 n=6)\nParseRecord/format=json_unescaped-2                                  954.0 ± 0%     909.0 ± 0%    -4.72% (p=0.002 n=6)\nParseRecord/format=json_escaped-2                                  1.022Ki ± 0%   1.018Ki ± 0%    -0.48% (p=0.002 n=6)\nParseRecord/format=csv-2                                             48.00 ± 0%     43.00 ± 0%   -10.42% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   377.5Ki ± 0%   336.8Ki ± 0%   -10.78% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2          1.256Mi ± 0%   1.216Mi ± 0%    -3.16% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            1.350Mi ± 0%   1.457Mi ± 0%    +7.98% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     383.5Ki ± 0%   493.8Ki ± 0%   +28.78% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2        1030.8Ki ± 0%   100.7Ki ± 0%   -90.23% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2          1123.8Ki ± 0%   102.5Ki ± 0%   -90.88% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                   125.28Ki ± 0%   94.74Ki ± 0%   -24.38% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        4.052Mi ± 0%   3.105Mi ± 0%   -23.38% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                1126.6Ki ± 0%   161.6Ki ± 0%   -85.66% (p=0.002 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    3.966Mi ± 0%   3.023Mi ± 0%   -23.79% (p=0.002 n=6)\ngeomean                                                            86.86Ki                      ?                      ¹ ²\n¹ summaries must be >0 to compute geomean\n² ratios must be >0 to compute geomean\n\n                                                                │  before.txt  │                after.txt                │\n                                                                │  allocs/op   │  allocs/op   vs base                    │\nParseRecord/format=regex-2                                          2.000 ± 0%    0.000 ± 0%  -100.00% (p=0.002 n=6)\nParseRecord/format=json_unescaped-2                                 4.000 ± 0%    2.000 ± 0%   -50.00% (p=0.002 n=6)\nParseRecord/format=json_escaped-2                                   7.000 ± 0%    6.000 ± 0%   -14.29% (p=0.002 n=6)\nParseRecord/format=csv-2                                            2.000 ± 0%    1.000 ± 0%   -50.00% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=regex-2                   3196.0 ± 0%    113.0 ± 0%   -96.46% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_unescaped-2          5.244k ± 0%   2.161k ± 0%   -58.79% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=json_escaped-2            8.316k ± 0%   5.254k ± 0%   -36.82% (p=0.002 n=6)\nApplyBatch/mode=high_entropy_1024/format=csv-2                     3196.0 ± 0%    134.0 ± 0%   -95.81% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_unescaped-2         4207.0 ± 0%    115.0 ± 0%   -97.27% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=json_escaped-2           7279.0 ± 0%    146.0 ± 0%   -97.99% (p=0.002 n=6)\nApplyBatch/mode=dict_repeated_1024/format=csv-2                    2159.0 ± 0%    106.0 ± 0%   -95.09% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=json_escaped-2        7.266k ± 0%   5.218k ± 0%   -28.19% (p=0.002 n=6)\nApplyBatch/mode=dict_shared_body_1024/format=csv-2                2146.00 ± 0%    98.00 ± 0%   -95.43% (p=0.002 n=6)\nApplyBatch/mode=dict_failed_fallback_1024/format=json_escaped-2    6.169k ± 0%   5.146k ± 0%   -16.58% (p=0.002 n=6)\ngeomean                                                             562.5                     ?                      ¹ ²\n¹ summaries must be >0 to compute geomean\n² ratios must be >0 to compute geomean\n```\n\n</details>\n\n<details>\n<summary>Verification & dhat heap profile</summary>\n\n- `cargo test -p otel-arrow-dfe-pdata --lib`: 841 passed, 0 failed\n- `cargo test -p otel-arrow-dfe-core-nodes --lib log_parser_processor`:\n60 passed, 0 failed\n- `cargo test -p otel-arrow-dfe-core-nodes --features bench --bench\nparse_logs`: all `dhat` heap-bound and cooperative scheduling assertions\npass (`format=regex` warm peak = `0` bytes; `format=csv` warm peak = `7`\nbytes; `native_batch` 1,024-row peak = `84 KB`)\n- `cargo clippy -p otel-arrow-dfe-pdata --lib --tests --no-deps -- -D\nwarnings`, `cargo clippy -p otel-arrow-dfe-core-nodes --lib --no-deps --\n-D warnings`, and `cargo clippy -p otel-arrow-dfe-core-nodes --lib\n--tests --features bench --no-deps -- -D warnings`: 0 warnings\n- `cargo fmt --all -- --check`, `make chlog-validate`, and `python3\ntools/sanitycheck.py`: clean\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-15T17:58:25Z",
+          "tree_id": "c5936755b56c2eec12576c61be5d4582d374a2fb",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/1cd6b7f23040e887c06e133686be58739c50aaa7"
+        },
+        "date": 1797361627147,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.18,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.78,
             "unit": "MB"
           }
         ]
