@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797354658773,
+  "lastUpdate": 1797360362061,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -111615,6 +111615,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.65,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "8eab412c223a44bcb44ddf441fd2597a7ced9288",
+          "message": "feat(filelog): add bounded multi-in-flight batch pipelining (#5025)\n\n`filelog_receiver` currently allows at most one sealed batch in flight\nat a time, holding file reads until downstream Ack returns. Over WAN\nexport latencies (e.g., ~170ms RTT), the default `batch.max_records:\n1024` caps throughput at ~6,000 logs/s, forcing operators to configure\n4,000-8,000 record batches and increasing peak Arrow/OTLP memory 4-8x.\n\nThis change adds bounded multi-in-flight pipelining while preserving\nstrict ordered at-least-once checkpointing:\n- Adds `batch.max_in_flight` (default `1` for full backwards\ncompatibility; validated `1..=64` in `config/compile.rs`) and scales\n`ResourceEstimates::batch_and_carry_over_bytes` to `max_bytes *\nmax_in_flight + record_bytes`.\n- Replaces the single retained slot in `BatchBuilder` and `Delivery`\nwith an ordered bounded `VecDeque` window of up to `max_in_flight`\nbatches, recycling `progress`/`provenance` buffers across pipelined\nbatches and skipping `retained_files` map churn when `max_in_flight ==\n1`.\n- Releases `OtapArrowRecords` buffers in place and recycles per-row\n`provenance` immediately upon Ack so out-of-order Acked batches waiting\nbehind an earlier unacked slot do not pin payload memory.\n- Advances WAL checkpoints strictly from the contiguous Acked prefix at\nthe head of the window (checking cancellation between consecutive\napplies), keeps `unresolved()` active for any referenced `(key, epoch)`\nuntil applied, prioritizes head retries on Nack, and gates new reads and\nnew-slot dispatch while any slot is retrying or delivery-paused.\n- Scales `workers::channels` batch and command capacities and tracks\nmultiple active `Correlation`s in `runtime.rs` while preserving\n`Sent`-before-`Completion` ordering, drain, and memory-pressure\nbackpressure invariants.\n\n<details>\n<summary>Benchmarks (benchfmt.rs + benchstat)</summary>\n\nComparing `main`\n([`f1fe383a1`](https://github.com/open-telemetry/otel-arrow/commit/f1fe383a11d7142dd6b20f2072bca329cac56f8c),\n`max_in_flight=1`) vs PR `HEAD`\n([`ae320ea12`](https://github.com/open-telemetry/otel-arrow/commit/ae320ea12fbeb16406c0b6cb35e8857d5678593c),\n`max_in_flight=1` for `BatchBuilderCycle`, `BatchBuilderCycleMultiFile`,\nand `FilelogEndToEndLocal`, and `max_in_flight=8` for\n`BatchBuilderWindow8` and `FilelogEndToEndWanRtt`) using\n[`benchfmt.rs`](https://github.com/bwplotka/benchfmt.rs)\n(`ProcessAlloc`, `-benchtime 500ms -count 6 -cpu 2 -benchmem`):\n\n```text\ngoos: linux\ngoarch: amd64\npkg: filelog_receiver\ncpu: Intel(R) Xeon(R) CPU @ 2.20GHz\n                                                    │  before.txt  │              after.txt              │\n                                                    │    sec/op    │    sec/op     vs base               │\nBatchBuilderCycle/records=128-2                        213.9µ ± 3%   214.4µ ±  3%        ~ (p=0.589 n=6)\nBatchBuilderCycle/records=1024-2                       1.513m ± 4%   1.521m ± 12%        ~ (p=0.699 n=6)\nBatchBuilderCycleMultiFile/files=256/records=1024-2    1.505m ± 5%   1.523m ±  1%        ~ (p=0.240 n=6)\nBatchBuilderWindow8/records=1024-2                     12.04m ± 2%   12.19m ±  1%        ~ (p=0.093 n=6)\nFilelogEndToEndLocal/rtt=0ms/batches=8-2               18.27m ± 6%   18.27m ±  1%        ~ (p=0.818 n=6)\nFilelogEndToEndWanRtt/rtt=20ms/batches=8-2            190.46m ± 0%   24.42m ±  1%  -87.18% (p=0.002 n=6)\ngeomean                                                5.227m        3.732m        -28.61%\n\n                                                    │  before.txt  │               after.txt                │\n                                                    │     B/s      │      B/s        vs base                │\nBatchBuilderCycle/records=128-2                       146.7Mi ± 3%    146.4Mi ±  2%         ~ (p=0.589 n=6)\nBatchBuilderCycle/records=1024-2                      165.9Mi ± 4%    165.0Mi ± 10%         ~ (p=0.699 n=6)\nBatchBuilderCycleMultiFile/files=256/records=1024-2   166.7Mi ± 4%    164.8Mi ±  2%         ~ (p=0.240 n=6)\nBatchBuilderWindow8/records=1024-2                    166.8Mi ± 2%    164.7Mi ±  1%         ~ (p=0.093 n=6)\nFilelogEndToEndLocal/rtt=0ms/batches=8-2              54.75Mi ± 6%    54.74Mi ±  1%         ~ (p=0.818 n=6)\nFilelogEndToEndWanRtt/rtt=20ms/batches=8-2            5.250Mi ± 0%   40.946Mi ±  1%  +679.93% (p=0.002 n=6)\ngeomean                                               76.12Mi         106.6Mi         +40.06%\n\n                                                    │  before.txt  │              after.txt               │\n                                                    │     B/op     │     B/op      vs base                │\nBatchBuilderCycle/records=128-2                       197.4Ki ± 0%   197.4Ki ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderCycle/records=1024-2                      422.4Ki ± 0%   422.4Ki ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderCycleMultiFile/files=256/records=1024-2   448.3Ki ± 0%   448.3Ki ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderWindow8/records=1024-2                    3.300Mi ± 0%   3.303Mi ± 0%  +0.09% (p=0.002 n=6)\nFilelogEndToEndLocal/rtt=0ms/batches=8-2              1.937Mi ± 0%   1.937Mi ± 0%       ~ (p=0.255 n=6)\nFilelogEndToEndWanRtt/rtt=20ms/batches=8-2            1.940Mi ± 0%   1.963Mi ± 1%  +1.17% (p=0.002 n=6)\ngeomean                                               890.2Ki        892.1Ki       +0.21%\n¹ all samples are equal\n\n                                                    │ before.txt  │              after.txt              │\n                                                    │  allocs/op  │  allocs/op   vs base                │\nBatchBuilderCycle/records=128-2                        367.0 ± 0%    367.0 ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderCycle/records=1024-2                      1.265k ± 0%   1.265k ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderCycleMultiFile/files=256/records=1024-2   1.265k ± 0%   1.265k ± 0%       ~ (p=1.000 n=6) ¹\nBatchBuilderWindow8/records=1024-2                    10.12k ± 0%   10.12k ± 0%       ~ (p=1.000 n=6) ¹\nFilelogEndToEndLocal/rtt=0ms/batches=8-2              10.03k ± 0%   10.03k ± 0%       ~ (p=1.000 n=6)\nFilelogEndToEndWanRtt/rtt=20ms/batches=8-2            10.04k ± 0%   10.06k ± 0%  +0.16% (p=0.002 n=6)\ngeomean                                               2.903k        2.904k       +0.03%\n¹ all samples are equal\n```\n\n</details>\n\n<details>\n<summary>Verification</summary>\n\n- `OTAP_STATE_DIR_TEST_PARENT=\"/run/user/$(id -u)\" cargo test --lib\n--features experimental-filelog -p otel-arrow-dfe-core-nodes\nfilelog_receiver`: 717 passed, 0 failed, 5 ignored\n- `cargo test --features experimental-filelog -p\notel-arrow-dfe-core-nodes --test filelog_batch_allocations` (both\nstandalone via `--exact` and combined): 2 passed, 0 failed\n- `cargo clippy --no-deps --features experimental-filelog -p\notel-arrow-dfe-core-nodes --lib -- -D warnings` & `--all-targets -- -D\nwarnings`: pass\n- `cargo fmt --all -- --check`: pass\n- `python3 tools/sanitycheck.py` & `make chlog-validate`: pass\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-15T17:54:19Z",
+          "tree_id": "be6d7a6b66d9b45895544995683c99e6599ac2e5",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/8eab412c223a44bcb44ddf441fd2597a7ced9288"
+        },
+        "date": 1797360342778,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.56,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.12,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.68,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.79,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.71,
             "unit": "MB"
           }
         ]
