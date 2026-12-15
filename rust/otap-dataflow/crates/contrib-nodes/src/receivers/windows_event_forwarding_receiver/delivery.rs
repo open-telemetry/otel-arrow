@@ -366,6 +366,10 @@ impl Delivery {
         })
         .ok()
     }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        self.state.borrow().bookmarks.counts()
+    }
 }
 
 struct Admission<'a> {

@@ -12,9 +12,10 @@
 //! advertisement encoding, bounded event extraction, and atomic shared event
 //! mapping. Bounded local delivery integrates whole-batch downstream feedback
 //! with memory-only bookmark commit. A bounded local HTTP/1.1 server integrates
-//! mutual TLS, delivery feedback, ingress drain, and shutdown. Resume bookmark
-//! advertisement, SubscriptionEnd payload validation, and operational metrics
-//! remain deferred. No receiver factory is registered or activated yet.
+//! mutual TLS, delivery feedback, ingress drain, and shutdown. Enumeration
+//! advertises source-scoped committed bookmarks; validated SubscriptionEnd notices
+//! preserve progress. Local operational metrics use bounded action/outcome labels.
+//! No receiver factory is registered or activated yet.
 
 /// Bounded memory-only bookmark progress and admission state.
 pub mod bookmark;
@@ -30,6 +31,8 @@ pub mod event;
 
 /// Identity and authorization of mutually authenticated sources.
 pub mod identity;
+
+mod metrics;
 
 /// Bounded local HTTP/1.1 serving and engine control lifecycle.
 pub mod server;

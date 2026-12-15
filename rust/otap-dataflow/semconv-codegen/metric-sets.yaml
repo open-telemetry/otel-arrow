@@ -725,6 +725,20 @@ params:
     rust:
       package: otel-arrow-dfe-contrib-nodes
       type: UserEventsDropMetrics
+  - id: receiver.windows_event_forwarding
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      types:
+      - type: WefRequestMetrics
+        metrics:
+        - receiver.windows_event_forwarding.requests
+      - type: WefStateMetrics
+        metrics:
+        - receiver.windows_event_forwarding.active.connections
+        - receiver.windows_event_forwarding.retained.sources
+        - receiver.windows_event_forwarding.in.flight.batches
+        - receiver.windows_event_forwarding.accept.failures
+        - receiver.windows_event_forwarding.connection.failures
   - id: receiver.windows_perf_counters
     rust:
       package: otel-arrow-dfe-contrib-nodes
