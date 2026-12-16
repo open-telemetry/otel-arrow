@@ -52,6 +52,14 @@ use tokio::sync::oneshot;
 
 const LIMIT: Duration = Duration::from_secs(60);
 type AdmissionGate = flume::Sender<flume::Sender<()>>;
+pub(super) type FilesSnapshot = (
+    Vec<(
+        std::path::PathBuf,
+        otel_arrow_dfe_filelog_checkpoint::FileId,
+        u64,
+    )>,
+    usize,
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AdmissionStage {
     Advance,
@@ -62,6 +70,7 @@ pub(super) enum AdmissionStage {
 enum DiscoveryEvent {
     Pass,
     DeliveryPaused,
+    RegistrationWaiting(usize),
 }
 
 struct Received {
@@ -88,6 +97,7 @@ pub(super) enum DrainEvent {
 #[derive(Clone)]
 enum RegistrationFault {
     Partial(flume::Sender<()>),
+    CancelPending,
     AtPath(std::path::PathBuf, flume::Sender<()>),
     Sync,
 }
@@ -124,12 +134,20 @@ pub(super) struct Probe {
 impl Probe {
     pub(super) fn configure_store(&self, store: &mut CheckpointStore) {
         match self.registration_fault {
-            Some(RegistrationFault::Partial(_)) => store.inject_write_failure_after(12),
+            Some(RegistrationFault::Partial(_) | RegistrationFault::CancelPending) => {
+                store.inject_write_failure_after(12)
+            }
             Some(RegistrationFault::Sync) => store.inject_sync_failure("append file sync"),
             Some(RegistrationFault::AtPath(..)) | None => {}
         }
     }
-    pub(super) fn pending_registration(&self) {
+    pub(super) fn pending_registration(&self, cancel: &super::workers::Cancellation) {
+        if matches!(
+            self.registration_fault,
+            Some(RegistrationFault::CancelPending)
+        ) {
+            let _ = cancel.cancel();
+        }
         if let Some(RegistrationFault::Partial(observed) | RegistrationFault::AtPath(_, observed)) =
             &self.registration_fault
         {
@@ -204,6 +222,11 @@ impl Probe {
     }
     pub(super) fn discovery_paused(&self) {
         let _ = self.discovery.try_send(DiscoveryEvent::DeliveryPaused);
+    }
+    pub(super) fn registration_waiting(&self, plans: usize) {
+        let _ = self
+            .discovery
+            .try_send(DiscoveryEvent::RegistrationWaiting(plans));
     }
     pub(super) fn register(
         &self,
@@ -821,14 +844,18 @@ impl Pipeline {
         rx.recv_timeout(LIMIT).expect("worker retained item counts")
     }
 
-    fn files_snapshot(&self) -> (std::collections::BTreeMap<String, u64>, usize) {
+    fn registered_files(&self) -> FilesSnapshot {
         let (tx, rx) = flume::bounded(1);
         self.send_worker_command(super::runtime_worker::Command::InspectFiles(tx));
-        let (files, frames) = rx.recv_timeout(LIMIT).expect("per-file worker progress");
+        rx.recv_timeout(LIMIT).expect("per-file worker progress")
+    }
+
+    fn files_snapshot(&self) -> (std::collections::BTreeMap<String, u64>, usize) {
+        let (files, frames) = self.registered_files();
         (
             files
                 .into_iter()
-                .map(|(path, offset)| {
+                .map(|(path, _, offset)| {
                     (
                         path.to_str().expect("UTF-8 fixture path").to_owned(),
                         offset,
@@ -1063,6 +1090,262 @@ fn scanner_setup_and_readiness_handoff() {
             Err(oneshot::error::TryRecvError::Closed)
         );
     }
+}
+
+/// Scenario: A full registration group and a short tail include a hardlink and overlapping globs.
+/// Guarantees: Two durable transactions establish unique EOF anchors; restart keeps each ID and reads only its own tail.
+#[test]
+fn grouped_registration_reopens_exact_anchors() {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.multifile();
+    fixture.config["start_at"] = "end".into();
+    fixture.config["include"] =
+        serde_json::json!([fixture.temp.path().join("*.log"), fixture.path]);
+    std::fs::hard_link(&fixture.path, fixture.temp.path().join("zalias.log")).unwrap();
+    let mut paths = vec![fixture.path.clone()];
+    for index in 1..=super::runtime_worker::REGISTRATION_GROUP {
+        let path = fixture.temp.path().join(format!("{index}.log"));
+        std::fs::write(&path, format!("{index}:{}\n", "x".repeat(index))).unwrap();
+        paths.push(path);
+    }
+    let first = Pipeline::start(&fixture, None);
+    first.wait_for_file_eofs(paths.len());
+    first.shutdown();
+    first.join();
+    let store = fixture.open_store();
+    assert_eq!(store.synced_sequence(), 2);
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), paths.len());
+    let mut ids = Vec::new();
+    for path in &paths {
+        let metadata = std::fs::metadata(path).unwrap();
+        let record = state
+            .get_by_locator(&otel_arrow_dfe_filelog_checkpoint::Locator::PosixDevIno {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+            .unwrap();
+        assert_eq!(record.committed_offset, metadata.len());
+        ids.push(record.file_id);
+    }
+    drop(store);
+    for (index, path) in paths.iter().enumerate() {
+        append_file(path, format!("tail-{index}\n").as_bytes());
+    }
+    let second = Pipeline::start(&fixture, None);
+    let mut tails = Vec::new();
+    for _ in &paths {
+        let batch = second.received.recv_timeout(LIMIT).unwrap();
+        tails.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = second.applied.recv_timeout(LIMIT).unwrap();
+    }
+    second.shutdown();
+    second.join();
+    tails.sort();
+    let mut expected: Vec<_> = (0..paths.len()).map(|i| format!("tail-{i}")).collect();
+    expected.sort();
+    assert_eq!(tails, expected);
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), ids.len());
+    for (id, path) in ids.iter().zip(paths) {
+        assert_eq!(
+            state.get(id).unwrap().committed_offset,
+            std::fs::metadata(path).unwrap().len()
+        );
+    }
+}
+
+/// Scenario: Another lease temporarily excludes one candidate while two independent peers are eligible.
+/// Guarantees: The peers share a transaction, fresh discovery retries the rejected offer, and every source is read and registered once.
+#[test]
+fn grouped_registration_reoffers_leased_peer() {
+    let mut fixture = Fixture::new(b"later\n");
+    fixture.multifile();
+    for body in ["left", "right"] {
+        std::fs::write(
+            fixture.temp.path().join(format!("{body}.log")),
+            format!("{body}\n"),
+        )
+        .unwrap();
+    }
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("other", 1)
+        .unwrap();
+    let held = blocker
+        .acquire(super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&fixture.path).unwrap(),
+        ))
+        .unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("blocked locator deferred");
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        peers.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    peers.sort();
+    assert_eq!(peers, ["left", "right"]);
+    assert_eq!(pipeline.files_snapshot().0.len(), 2);
+    held.release().unwrap();
+    pipeline.next("later").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    assert_eq!(store.synced_sequence(), 5); // Two registrations and three Acks.
+    assert_eq!(store.state().unwrap().records().len(), 3);
+    for record in store.state().unwrap().records() {
+        let path = std::str::from_utf8(record.advisory_path.stored_path_bytes()).unwrap();
+        assert_eq!(
+            record.committed_offset,
+            std::fs::metadata(path).unwrap().len()
+        );
+    }
+}
+
+/// Scenario: Either of two new files can be discovered first; one fingerprint is a prefix of the other.
+/// Guarantees: Only the first uses start_at end. The second is freshly associated and reads from zero, regardless of order.
+#[test]
+fn grouped_registration_splits_common_prefix() {
+    let mut fixture = Fixture::new(b"shared\n");
+    fixture.multifile();
+    fixture.config["start_at"] = "end".into();
+    std::fs::write(fixture.temp.path().join("other.log"), b"shared\npartial").unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("shared").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 7);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    assert_eq!(store.synced_sequence(), 3);
+    assert_eq!(store.state().unwrap().records().len(), 2);
+}
+
+/// Scenario: Comparing a third 65535-byte prefix with the first leaves one byte of budget before its match with the second.
+/// Guarantees: Admission splits after two, re-prepares the third at offset zero like sequential admission, and reads its entire record despite start_at end.
+#[test]
+fn grouped_registration_splits_exhausted_comparison_budget() {
+    use std::os::unix::fs::MetadataExt;
+    const WIDTH: usize = 65535;
+    for offers in [1, 3] {
+        let mut fixture = Fixture::new(b"");
+        fixture.multifile();
+        fixture.config["start_at"] = "end".into();
+        fixture.config["identity"]["fingerprint_bytes"] = WIDTH.into();
+        fixture.config["limits"] = serde_json::json!({
+            "max_open_files": offers, "max_tracked_files": 3, "max_pending_candidates": 3,
+        });
+        // Startup traverses distinct include roots in configured order. One
+        // file per root makes the offer order independent of readdir order.
+        let paths = ["first", "second", "third"].map(|name| {
+            let dir = fixture.temp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("source.log");
+            std::fs::write(
+                &path,
+                vec![if name == "first" { b'a' } else { b'b' }; WIDTH],
+            )
+            .unwrap();
+            path
+        });
+        fixture.config["include"] = serde_json::json!(paths);
+        let pipeline = Pipeline::start(&fixture, None);
+        pipeline.check_and_shutdown(|pipeline| {
+            pipeline.wait_for_file_eofs(3);
+            let initial = pipeline.files_snapshot().0;
+            assert_eq!(initial.len(), 3);
+            assert_eq!(initial[paths[0].to_str().unwrap()], WIDTH as u64);
+            assert_eq!(initial[paths[1].to_str().unwrap()], WIDTH as u64);
+            assert_eq!(
+                initial[paths[2].to_str().unwrap()],
+                0,
+                "associated copy must start at zero"
+            );
+            append_file(&paths[2], b"\n");
+            let row = pipeline.next(&"b".repeat(WIDTH));
+            assert_eq!(row.rows[0].1, paths[2].to_str().unwrap());
+            row.reply.send(true).unwrap();
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).unwrap(),
+                WIDTH as u64 + 1
+            );
+        });
+        let store = fixture.open_store();
+        // Three singleton registrations or two chunks, plus one Ack.
+        assert_eq!(store.synced_sequence(), if offers == 1 { 4 } else { 3 });
+        let state = store.state().unwrap();
+        assert_eq!(state.records().len(), 3);
+        for path in paths {
+            let meta = std::fs::metadata(&path).unwrap();
+            let record = state
+                .get_by_locator(&otel_arrow_dfe_filelog_checkpoint::Locator::PosixDevIno {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                })
+                .unwrap();
+            assert_eq!(
+                record.advisory_path.stored_path_bytes(),
+                path.as_os_str().as_encoded_bytes()
+            );
+            assert_eq!(record.committed_offset, meta.len());
+        }
+    }
+}
+
+/// Scenario: Two fresh files compete for the one slot remaining beside a recovered record.
+/// Guarantees: Only the fitting prefix is preflighted; the other file never publishes a reader or replaces history.
+#[test]
+fn grouped_registration_selects_before_preflight() {
+    let mut fixture = Fixture::new(b"first\n");
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({"max_tracked_files":2, "max_open_files":2});
+    fixture.retain_unrelated(1);
+    std::fs::write(fixture.temp.path().join("peer.log"), b"second\n").unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let path = batch.rows[0].1.clone();
+    assert_eq!(pipeline.files_snapshot().0.len(), 1);
+    batch.reply.send(true).unwrap();
+    let offset = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    pipeline.shutdown();
+    pipeline.join();
+    let saved = fixture.saved_offsets();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[&path], offset);
+}
+
+/// Scenario: Drain is queued while a second member is preparing and the first has a speculative lease.
+/// Guarantees: Neither member reaches the WAL or the downstream, and both leases are available on restart.
+#[test]
+fn grouped_registration_drain_discards_preparation() {
+    let mut fixture = Fixture::new(b"one\n");
+    fixture.multifile();
+    std::fs::write(fixture.temp.path().join("other.log"), b"two\n").unwrap();
+    let (gate, steps) = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(gate));
+    steps.recv_timeout(LIMIT).unwrap().send(()).unwrap();
+    let second = steps.recv_timeout(LIMIT).unwrap();
+    let received = pipeline.received.clone();
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Queued);
+    second.send(()).unwrap();
+    pipeline.join();
+    assert!(received.is_empty());
+    assert!(fixture.saved_offsets().is_empty());
+    fixture.config["start_at"] = "end".into();
+    let restart = Pipeline::start(&fixture, None);
+    restart.wait_for_file_eofs(2);
+    restart.shutdown();
+    restart.join();
+    assert_eq!(fixture.open_store().synced_sequence(), 1);
 }
 
 /// Scenario: new matching files appear after the first Ack, with overlapping includes and an excluded file.
@@ -3201,10 +3484,24 @@ fn scheduler_excluded_reopen_stops_at_acknowledged_offset() {
 #[test]
 fn drain_settles_pending_registration_without_publishing() {
     let mut fixture = Fixture::new(b"hello\n");
+    check_pending_drain(&mut fixture, 1);
+}
+
+/// Scenario: A partial group write is interrupted by drain during retry backoff.
+/// Guarantees: Recovery settles exactly one complete transaction with both zero anchors and no reader publication.
+#[test]
+fn grouped_registration_drain_resolves_original_write() {
+    let mut fixture = Fixture::new(b"hello\n");
+    fixture.multifile();
+    std::fs::write(fixture.temp.path().join("peer.log"), b"world\n").unwrap();
+    check_pending_drain(&mut fixture, 2);
+}
+
+fn check_pending_drain(fixture: &mut Fixture, files: usize) {
     let (tx, pending) = flume::bounded(1);
     fixture.registration_fault = Some(RegistrationFault::Partial(tx));
     fixture.config["retry"]["max_backoff"] = "1h".into();
-    let pipeline = Pipeline::start(&fixture, None);
+    let pipeline = Pipeline::start(fixture, None);
     pending.recv_timeout(LIMIT).expect("registration pending");
     let received = pipeline.received.clone();
     pipeline.shutdown();
@@ -3212,38 +3509,71 @@ fn drain_settles_pending_registration_without_publishing() {
     assert!(received.is_empty());
     let store = fixture.open_store();
     assert_eq!(store.synced_sequence(), 1);
-    assert_eq!(store.state().unwrap().records().len(), 1);
-    assert_eq!(
-        store
-            .state()
-            .unwrap()
-            .records()
-            .next()
-            .unwrap()
-            .committed_offset,
-        0
-    );
+    let state = store.state().expect("recovered registration group");
+    assert_eq!(state.records().len(), files);
+    assert!(state.records().all(|r| r.committed_offset == 0));
 }
 
-/// Scenario: the required file sync fails during first registration.
-/// Guarantees: the receiver reports the original sync error and cannot publish the file through a pending-write retry.
+/// Scenario: the required file sync fails during the first grouped registration.
+/// Guarantees: the receiver reports the original sync error and cannot publish either member through a pending-write retry.
 #[test]
 fn registration_sync_failure_remains_terminal() {
     let mut fixture = Fixture::new(b"hello\n");
+    fixture.multifile();
+    std::fs::write(fixture.temp.path().join("peer.log"), b"world\n").unwrap();
     fixture.registration_fault = Some(RegistrationFault::Sync);
     let (gate, offers) = flume::bounded(1);
     let pipeline = Pipeline::start(&fixture, Some(gate));
     let received = pipeline.received.clone();
-    offers
-        .recv_timeout(LIMIT)
-        .expect("ready before injecting registration fault")
-        .send(())
-        .unwrap();
+    for _ in 0..2 {
+        offers
+            .recv_timeout(LIMIT)
+            .expect("ready before injecting registration fault")
+            .send(())
+            .unwrap();
+    }
     let error = pipeline
         .join_result()
         .expect_err("registration sync is terminal");
     assert!(error.contains("append file sync"), "{error}");
     assert!(received.is_empty());
+}
+
+/// Scenario: Out-of-band cancellation interrupts a partial grouped append before its retry deadline.
+/// Guarantees: No reader is published, restart discards the incomplete frame, and both files can be registered and read exactly once.
+#[test]
+fn grouped_registration_cancel_pending_then_restart() {
+    let mut fixture = Fixture::new(b"one\n");
+    fixture.multifile();
+    std::fs::write(fixture.temp.path().join("peer.log"), b"two\n").unwrap();
+    fixture.registration_fault = Some(RegistrationFault::CancelPending);
+    fixture.config["retry"]["max_backoff"] = "1h".into();
+    let (gate, steps) = flume::bounded(1);
+    let pipeline = Pipeline::start(&fixture, Some(gate));
+    let received = pipeline.received.clone();
+    for _ in 0..2 {
+        steps.recv_timeout(LIMIT).unwrap().send(()).unwrap();
+    }
+    let error = pipeline
+        .join_result()
+        .expect_err("cancelled pending registration");
+    assert!(error.contains("filelog worker stopped"), "{error}");
+    assert!(received.is_empty());
+    assert!(fixture.saved_offsets().is_empty());
+    fixture.registration_fault = None;
+    let restart = Pipeline::start(&fixture, None);
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        let batch = restart.received.recv_timeout(LIMIT).unwrap();
+        rows.push(batch.body);
+        batch.reply.send(true).unwrap();
+        assert_eq!(restart.applied.recv_timeout(LIMIT).unwrap(), 4);
+    }
+    restart.shutdown();
+    restart.join();
+    rows.sort();
+    assert_eq!(rows, ["one", "two"]);
+    assert_eq!(fixture.open_store().synced_sequence(), 3);
 }
 
 /// Scenario: the worker command queue has no free slot when publication completes and drain arrives.
@@ -3299,6 +3629,167 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
+}
+
+/// Scenario: Two outstanding batches leave room in a four-slot window while two new files arrive.
+/// Guarantees: Both plans prepare before the head Ack, but a tail Ack releases only its payload and cannot publish the group.
+#[test]
+fn grouped_registration_overlaps_partial_delivery_window() {
+    check_registration_window(false, false);
+}
+
+/// Scenario: Four held batches fill the window before a directory of new files appears.
+/// Guarantees: Discovery parks until capacity opens, then prepares the group and waits for the remaining ordered progress.
+#[test]
+fn grouped_registration_resumes_after_full_delivery_window() {
+    check_registration_window(true, false);
+}
+
+/// Scenario: Applying the held Ack prefix compacts the checkpoint after two plans prepare but before registration.
+/// Guarantees: The stale group is discarded and freshly admitted once; each recovered ID and offset matches its reader.
+#[test]
+fn grouped_registration_reprepares_after_window_compaction() {
+    check_registration_window(false, true);
+}
+
+fn check_registration_window(full: bool, compact: bool) {
+    let mut fixture = Fixture::new(if full { b"a\nb\nc\nd\n" } else { b"a\nb\n" });
+    fixture.multifile();
+    let incoming = fixture.temp.path().join("incoming");
+    let staged = fixture.temp.path().join("staged");
+    std::fs::create_dir(&staged).expect("staging directory");
+    for body in ["left", "right"] {
+        std::fs::write(staged.join(format!("{body}.log")), format!("{body}\n")).expect("new file");
+    }
+    fixture.config["include"] =
+        serde_json::json!([fixture.temp.path().join("*.log"), incoming.join("*.log")]);
+    fixture.config["batch"]["max_in_flight"] = 4.into();
+    let (stale, invalidations) = flume::bounded(4);
+    fixture.stale_plans = Some(stale);
+    if compact {
+        fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
+    }
+    let pipeline = Pipeline::start(&fixture, None);
+    let wait_for = |expected| {
+        let deadline = Instant::now() + LIMIT;
+        while pipeline
+            .discovery
+            .recv_deadline(deadline)
+            .expect("discovery boundary")
+            != expected
+        {}
+    };
+    let mut head = pipeline.next("a");
+    let mut tail = pipeline.next("b");
+    let mut base_offset = 0;
+    if full {
+        let third = pipeline.next("c");
+        let fourth = pipeline.next("d");
+        wait_for(DiscoveryEvent::DeliveryPaused);
+        std::fs::rename(&staged, &incoming).expect("publish both files while full");
+        assert_eq!(pipeline.retained_item_counts(), [1, 1, 1, 1]);
+        assert_eq!(pipeline.files_snapshot().0.len(), 1);
+        for (batch, offset) in [(head, 2), (tail, 4)] {
+            batch.reply.send(true).expect("open window capacity");
+            pipeline.expect_completed(&batch.route, true);
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).expect("progress"),
+                offset
+            );
+        }
+        head = third;
+        tail = fourth;
+        base_offset = 4;
+    } else {
+        std::fs::rename(&staged, &incoming).expect("publish both files with spare capacity");
+    }
+    wait_for(DiscoveryEvent::RegistrationWaiting(2));
+    assert_eq!(pipeline.retained_item_counts(), [1, 1]);
+    tail.reply.send(true).expect("out-of-order tail Ack");
+    pipeline.expect_completed(&tail.route, true);
+    assert_eq!(pipeline.retained_item_counts(), [1, 0]);
+    let (initial, _) = pipeline.registered_files();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].0, fixture.path);
+    assert_eq!(initial[0].2, base_offset);
+    assert!(pipeline.applied.is_empty());
+    head.reply.send(true).expect("release head");
+    pipeline.expect_completed(&head.route, true);
+    for offset in [base_offset + 2, base_offset + 4] {
+        assert_eq!(
+            pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("ordered progress"),
+            offset
+        );
+    }
+    if compact {
+        assert_eq!(
+            invalidations.recv_timeout(LIMIT).expect("stale group"),
+            AdmissionStage::Commit
+        );
+    }
+    let mut peers = [
+        pipeline.received.recv_timeout(LIMIT).expect("first peer"),
+        pipeline.received.recv_timeout(LIMIT).expect("second peer"),
+    ];
+    peers.sort_by(|a, b| a.body.cmp(&b.body));
+    let (registered, _) = pipeline.registered_files();
+    assert_eq!(registered.len(), 3);
+    for (path, id, offset) in &registered {
+        if path == &fixture.path {
+            assert_eq!(*id, initial[0].1);
+            assert_eq!(*offset, base_offset + 4);
+        } else {
+            assert_eq!(*offset, 0);
+        }
+    }
+    for (batch, body) in peers.into_iter().zip(["left", "right"]) {
+        assert_eq!(
+            batch.rows,
+            [(
+                body.to_owned(),
+                incoming
+                    .join(format!("{body}.log"))
+                    .to_str()
+                    .expect("peer path")
+                    .to_owned()
+            )]
+        );
+        batch.reply.send(true).expect("peer Ack");
+    }
+    let mut offsets = [
+        pipeline.applied.recv_timeout(LIMIT).expect("peer progress"),
+        pipeline.applied.recv_timeout(LIMIT).expect("peer progress"),
+    ];
+    offsets.sort();
+    assert_eq!(offsets, [5, 6]);
+    pipeline.shutdown();
+    pipeline.join();
+    assert!(invalidations.is_empty());
+    let store = fixture.open_store();
+    let state = store.state().expect("recovered state");
+    assert_eq!(state.records().len(), 3);
+    // One initial registration, one group and one transaction per Ack.
+    let transactions = if full { 8 } else { 6 };
+    if compact {
+        assert_eq!(state.generation(), transactions - 1);
+        assert_eq!(store.synced_sequence(), 1);
+    } else {
+        assert_eq!(store.synced_sequence(), transactions);
+    }
+    for (path, id, _) in registered {
+        let record = state.get(&id).expect("same durable identity");
+        assert_eq!(
+            record.advisory_path.stored_path_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(
+            record.committed_offset,
+            std::fs::metadata(path).expect("source").len()
+        );
+    }
 }
 
 /// Scenario: Four records are available with `batch.max_in_flight: 3` and `batch.max_records: 1`.
