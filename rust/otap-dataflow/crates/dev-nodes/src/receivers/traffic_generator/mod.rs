@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::time::Instant as StdInstant;
 use tokio::time::{Duration, Interval, MissedTickBehavior, interval};
 
+use self::file_replay::FileReplay;
 use self::producer::{GenerateError, TrafficProducer};
 
 pub mod attributes;
@@ -56,6 +57,8 @@ mod compression_ratio_tests;
 pub mod config;
 /// provides synthetic data for generated signals
 pub mod fake_data;
+/// Replays requests recorded by the OpenTelemetry Collector file exporter
+mod file_replay;
 /// traffic generator metrics implementation
 pub mod metrics;
 /// Signal generation abstractions
@@ -158,7 +161,7 @@ fn validate_config_impl(config: &Value) -> Result<Config, otel_arrow_dfe_config:
         }
     })?;
 
-    config.get_traffic_config().validate()?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -769,6 +772,22 @@ impl local::Receiver<OtapPdata> for TrafficGeneratorReceiver {
         ctrl_msg_recv: local::ControlChannel<OtapPdata>,
         effect_handler: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        // Recorded batches can be neither dropped, resized, nor planned a second ahead, so they do
+        // not go through the run loops below. See `run_file_replay` for the details.
+        if let config::DataSource::FileReplay(file_replay) = self.config.data_source() {
+            let replay = FileReplay::new(file_replay, self.config.get_traffic_config()).map_err(
+                |error| Error::ReceiverError {
+                    receiver: effect_handler.receiver_id(),
+                    kind: ReceiverErrorKind::Configuration,
+                    error,
+                    source_detail: String::new(),
+                },
+            )?;
+            return self
+                .run_file_replay(ctrl_msg_recv, &effect_handler, replay)
+                .await;
+        }
+
         let producer =
             TrafficProducer::from_config(&self.config).map_err(|e| Error::ReceiverError {
                 receiver: effect_handler.receiver_id(),
@@ -902,7 +921,7 @@ mod tests {
 
     /// Compiles the generator's context bindings into `pipeline_ctx`, as the
     /// engine does, then constructs the receiver.
-    fn traffic_receiver(
+    pub(super) fn traffic_receiver(
         mut pipeline_ctx: PipelineContext,
         config: Config,
     ) -> TrafficGeneratorReceiver {
