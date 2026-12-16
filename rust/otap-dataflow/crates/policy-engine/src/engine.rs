@@ -868,6 +868,73 @@ impl PolicyEngine {
         self.evaluate_filter_view(&view, scratch, stats)
     }
 
+    /// Shared validation, passthrough, stats-staging, and filter-evaluation driver for
+    /// `evaluate_filter` and `evaluate`.
+    ///
+    /// Keeps `stats` unchanged if either filter evaluation or `on_filtered` returns `Err`.
+    fn with_evaluated_filter<T>(
+        &self,
+        batch: &OtapArrowRecords,
+        scratch: &mut EvaluationScratch,
+        stats: Option<&mut PolicyMatchStats>,
+        on_passthrough: impl FnOnce(usize, &mut EvaluationScratch) -> T,
+        on_filtered: impl FnOnce(
+            DenseBitset,
+            Option<OtapArrowRecords>,
+            usize,
+            &mut EvaluationScratch,
+        ) -> Result<T, PolicyError>,
+    ) -> Result<T, PolicyError> {
+        if !matches!(batch, OtapArrowRecords::Logs(_)) {
+            return Err(PolicyError::Evaluation(
+                "PolicyEngine currently only supports Logs batches".into(),
+            ));
+        }
+        if let Some(s) = stats.as_deref() {
+            self.validate_match_stats(s)?;
+        }
+        let total_rows = batch
+            .get(ArrowPayloadType::Logs)
+            .map_or(0, RecordBatch::num_rows);
+        if total_rows == 0 {
+            return Ok(on_passthrough(0, scratch));
+        }
+        if !self.has_filter_rules() || (self.drop_rules.is_empty() && stats.is_none()) {
+            if let Some(s) = stats {
+                s.evaluated_rows += total_rows as u64;
+            }
+            return Ok(on_passthrough(total_rows, scratch));
+        }
+
+        // Stage stats in reusable scratch so `stats` stays unchanged if decoding,
+        // filtering, or batch reconstruction fails.
+        let mut staged_stats = stats.as_ref().map(|_| scratch.take_staged_stats(self));
+        let result = (|| -> Result<T, PolicyError> {
+            let (keep_bitmap, normalized_opt) = if !self.filter_uses_attributes() {
+                // Root-only filter plans do not read parent/entity IDs, avoiding batch clone and ID decoding.
+                let bm = self.evaluate_filter_normalized(batch, scratch, staged_stats.as_mut())?;
+                (bm, None)
+            } else {
+                let mut normalized = batch.clone();
+                normalized
+                    .decode_transport_optimized_ids()
+                    .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+                let bm =
+                    self.evaluate_filter_normalized(&normalized, scratch, staged_stats.as_mut())?;
+                (bm, Some(normalized))
+            };
+            on_filtered(keep_bitmap, normalized_opt, total_rows, scratch)
+        })();
+
+        if result.is_ok()
+            && let (Some(target), Some(delta)) = (stats, staged_stats.as_ref())
+        {
+            target.merge_from(delta);
+        }
+        scratch.restore_staged_stats(staged_stats);
+        result
+    }
+
     /// Evaluates filter policies against a `Logs` batch using reusable `scratch` and returns the
     /// kept row indices (`0..num_rows`).
     ///
@@ -886,53 +953,19 @@ impl PolicyEngine {
         scratch: &mut EvaluationScratch,
         stats: Option<&mut PolicyMatchStats>,
     ) -> Result<RowSelection, PolicyError> {
-        if !matches!(batch, OtapArrowRecords::Logs(_)) {
-            return Err(PolicyError::Evaluation(
-                "PolicyEngine currently only supports Logs batches".into(),
-            ));
-        }
-        if let Some(s) = stats.as_deref() {
-            self.validate_match_stats(s)?;
-        }
-        let num_rows = batch
-            .get(ArrowPayloadType::Logs)
-            .map_or(0, RecordBatch::num_rows);
-        if num_rows == 0 {
-            return Ok(RowSelection {
-                bitmap: DenseBitset::new(),
-            });
-        }
-        if !self.has_filter_rules() || (self.drop_rules.is_empty() && stats.is_none()) {
-            if let Some(s) = stats {
-                s.evaluated_rows += num_rows as u64;
-            }
-            return Ok(RowSelection {
-                bitmap: DenseBitset::full_with_pool(num_rows, &mut scratch.bitset_pool),
-            });
-        }
-
-        // Stage stats in reusable scratch so `stats` stays unchanged if evaluation fails.
-        let mut staged_stats = stats.as_ref().map(|_| scratch.take_staged_stats(self));
-        let result = if !self.filter_uses_attributes() {
-            // Root-only filter plans do not read parent/entity IDs, avoiding batch clone and ID decoding.
-            self.evaluate_filter_normalized(batch, scratch, staged_stats.as_mut())
-        } else {
-            let mut normalized = batch.clone();
-            normalized
-                .decode_transport_optimized_ids()
-                .map_err(|e| PolicyError::Evaluation(e.to_string()))
-                .and_then(|()| {
-                    self.evaluate_filter_normalized(&normalized, scratch, staged_stats.as_mut())
-                })
-        };
-        if result.is_ok()
-            && let (Some(target), Some(delta)) = (stats, staged_stats.as_ref())
-        {
-            target.merge_from(delta);
-        }
-        scratch.restore_staged_stats(staged_stats);
-        let bitmap = result?;
-        Ok(RowSelection { bitmap })
+        self.with_evaluated_filter(
+            batch,
+            scratch,
+            stats,
+            |total_rows, scratch| RowSelection {
+                bitmap: if total_rows == 0 {
+                    DenseBitset::new()
+                } else {
+                    DenseBitset::full_with_pool(total_rows, &mut scratch.bitset_pool)
+                },
+            },
+            |bitmap, _normalized, _total_rows, _scratch| Ok(RowSelection { bitmap }),
+        )
     }
 
     /// Evaluates compiled log filter policies against a `Logs` batch using reusable `scratch` and
@@ -950,112 +983,63 @@ impl PolicyEngine {
         scratch: &mut EvaluationScratch,
         stats: Option<&mut PolicyMatchStats>,
     ) -> Result<EvaluationOutput, PolicyError> {
-        if !matches!(batch, OtapArrowRecords::Logs(_)) {
-            return Err(PolicyError::Evaluation(
-                "PolicyEngine currently only supports Logs batches".into(),
-            ));
-        }
-        if let Some(s) = stats.as_deref() {
-            self.validate_match_stats(s)?;
-        }
-        let total_rows = batch
-            .get(ArrowPayloadType::Logs)
-            .map_or(0, RecordBatch::num_rows);
-        if total_rows == 0 {
-            return Ok(EvaluationOutput {
-                records: Some(batch.clone()),
-                kept_rows: 0,
-                dropped_rows: 0,
-            });
-        }
-
-        let skip_filter =
-            !self.has_filter_rules() || (self.drop_rules.is_empty() && stats.is_none());
-
-        // Pure passthrough: no filter work needed; skip transport-ID decoding entirely.
-        if skip_filter {
-            if let Some(s) = stats {
-                s.evaluated_rows += total_rows as u64;
-            }
-            return Ok(EvaluationOutput {
+        self.with_evaluated_filter(
+            batch,
+            scratch,
+            stats,
+            |total_rows, _scratch| EvaluationOutput {
                 records: Some(batch.clone()),
                 kept_rows: total_rows as u64,
                 dropped_rows: 0,
-            });
-        }
-
-        // Stage stats in reusable scratch so `stats` stays unchanged if decoding or filtering fails.
-        let mut staged_stats = stats.as_ref().map(|_| scratch.take_staged_stats(self));
-        let result = (|| -> Result<EvaluationOutput, PolicyError> {
-            // Filter stage: defer clone + transport-ID decoding when filter is root-only and no
-            // partial row filtering needs decoded parent IDs.
-            let (keep_bitmap, normalized_opt) = if !self.filter_uses_attributes() {
-                let bm = self.evaluate_filter_normalized(batch, scratch, staged_stats.as_mut())?;
-                (bm, None)
-            } else {
-                let mut normalized = batch.clone();
-                normalized
-                    .decode_transport_optimized_ids()
-                    .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
-                let bm =
-                    self.evaluate_filter_normalized(&normalized, scratch, staged_stats.as_mut())?;
-                (bm, Some(normalized))
-            };
-
-            let kept_rows = keep_bitmap.len();
-            let dropped_rows = (total_rows as u64).saturating_sub(kept_rows);
-            if kept_rows == 0 {
-                scratch.bitset_pool.recycle(keep_bitmap);
-                return Ok(EvaluationOutput {
-                    records: None,
-                    kept_rows: 0,
-                    dropped_rows: total_rows as u64,
-                });
-            }
-
-            if kept_rows == total_rows as u64 {
-                scratch.bitset_pool.recycle(keep_bitmap);
-                let out_batch = normalized_opt.unwrap_or_else(|| batch.clone());
-                return Ok(EvaluationOutput {
-                    records: Some(out_batch),
-                    kept_rows,
-                    dropped_rows: 0,
-                });
-            }
-
-            let normalized = match normalized_opt {
-                Some(n) => n,
-                None => {
-                    let mut n = batch.clone();
-                    if let Err(e) = n.decode_transport_optimized_ids() {
-                        scratch.bitset_pool.recycle(keep_bitmap);
-                        return Err(PolicyError::Evaluation(e.to_string()));
-                    }
-                    n
+            },
+            |keep_bitmap, normalized_opt, total_rows, scratch| {
+                let kept_rows = keep_bitmap.len();
+                let dropped_rows = (total_rows as u64).saturating_sub(kept_rows);
+                if kept_rows == 0 {
+                    scratch.bitset_pool.recycle(keep_bitmap);
+                    return Ok(EvaluationOutput {
+                        records: None,
+                        kept_rows: 0,
+                        dropped_rows: total_rows as u64,
+                    });
                 }
-            };
-            let filtered_res = filter_otap_logs_by_bitmap(
-                &normalized,
-                &keep_bitmap,
-                total_rows,
-                &mut scratch.id_bitmap_pool,
-            );
-            scratch.bitset_pool.recycle(keep_bitmap);
-            let filtered_batch = filtered_res?;
 
-            Ok(EvaluationOutput {
-                records: Some(filtered_batch),
-                kept_rows,
-                dropped_rows,
-            })
-        })();
+                if kept_rows == total_rows as u64 {
+                    scratch.bitset_pool.recycle(keep_bitmap);
+                    let out_batch = normalized_opt.unwrap_or_else(|| batch.clone());
+                    return Ok(EvaluationOutput {
+                        records: Some(out_batch),
+                        kept_rows,
+                        dropped_rows: 0,
+                    });
+                }
 
-        if result.is_ok()
-            && let (Some(target), Some(delta)) = (stats, staged_stats.as_ref())
-        {
-            target.merge_from(delta);
-        }
-        scratch.restore_staged_stats(staged_stats);
-        result
+                let normalized = match normalized_opt {
+                    Some(n) => n,
+                    None => {
+                        let mut n = batch.clone();
+                        if let Err(e) = n.decode_transport_optimized_ids() {
+                            scratch.bitset_pool.recycle(keep_bitmap);
+                            return Err(PolicyError::Evaluation(e.to_string()));
+                        }
+                        n
+                    }
+                };
+                let filtered_res = filter_otap_logs_by_bitmap(
+                    &normalized,
+                    &keep_bitmap,
+                    total_rows,
+                    &mut scratch.id_bitmap_pool,
+                );
+                scratch.bitset_pool.recycle(keep_bitmap);
+                let filtered_batch = filtered_res?;
+
+                Ok(EvaluationOutput {
+                    records: Some(filtered_batch),
+                    kept_rows,
+                    dropped_rows,
+                })
+            },
+        )
     }
 }
