@@ -42,14 +42,13 @@ replacement for native metadata validation and restricted database grants.
 
 ## Transport dependency boundary
 
-This is the first session-bearing stage and the first stage that requires a
-Git driver pin. Earlier configuration and query preparation layers remain
-registry-only. `mysql_async` is pinned to accepted upstream merge
-[`0c88ee27cd1e1eef77e2db4c66edc254a64f545b`][driver-commit] from
-[blackbeam/mysql_async#415][driver-pr], providing metadata admission and packet
-bounds before authentication. Direct and transitive `mysql_common` resolve to
-the same `0.38.2` package for typed codec errors. Driver defaults are disabled;
-the workspace's existing `crypto-*` features select the TLS provider.
+This is the first session-bearing stage. It uses published `mysql_async 0.37.1`
+and pins direct `mysql_common` to `=0.37.3` so direct and transitive
+`mysql_common` resolve to the same `0.37.3` package for typed `PacketCodecError`
+downcasts. Pre-auth packet and metadata-block limits
+([blackbeam/mysql_async#415][driver-pr]) are deferred until a crates.io release
+newer than `0.37.1` is published. Driver defaults are disabled; the workspace's
+existing `crypto-*` features select the TLS provider.
 
 Sessions require verified TLS using either an explicit PEM CA or the same
 cached native trust as the shared OTAP TLS helper. Session setup verifies the
@@ -82,9 +81,12 @@ Zero pool count is not a disable switch. Every supported caller must agree
 with the first validated numeric profile. This validates policy, not actual
 pool occupancy, a total heap/RSS cap, or unsupported earlier driver use.
 
-Packet payloads are capped at 4 MiB; each metadata block is capped at 256
-entries and 1 MiB. TLS roots are capped at 4 MiB after loading; platform-native
-certificate loading itself has platform-controlled allocations.
+Published `mysql_async 0.37.1` caps post-auth packet payloads at 4 MiB;
+pre-auth packet and per-block metadata limits
+([blackbeam/mysql_async#415][driver-pr]) will be restored once a crates.io
+release newer than `0.37.1` is published. TLS roots are capped at 4 MiB after
+loading; platform-native certificate loading itself has platform-controlled
+allocations.
 
 ## Stage validation
 
@@ -103,5 +105,4 @@ The [standalone TLS fixture](fixtures/tls/README.md) provides a separate
 real-server preflight and offline Python helper tests. It does not qualify a
 receiver implementation.
 
-[driver-commit]: https://github.com/blackbeam/mysql_async/commit/0c88ee27cd1e1eef77e2db4c66edc254a64f545b
 [driver-pr]: https://github.com/blackbeam/mysql_async/pull/415

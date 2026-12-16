@@ -257,8 +257,6 @@ async fn roots_and_connection_options_are_verified() {
                 assert!(!ssl.skip_domain_validation());
                 assert_eq!(ssl.tls_hostname_override(), Some("localhost"));
                 assert_eq!(opts.max_allowed_packet(), Some(PACKET_BYTES));
-                assert_eq!(opts.max_metadata_count(), Some(METADATA_COUNT));
-                assert_eq!(opts.max_metadata_bytes(), Some(METADATA_BYTES));
                 assert_eq!(opts.stmt_cache_size(), 1);
                 assert!(opts.wait_timeout().is_some());
                 assert!(!opts.prefer_socket());

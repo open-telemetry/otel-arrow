@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Verified session setup requiring the bounded upstream driver's allocation controls.
+//! Verified session setup with published mysql_async 0.37.1 allocation controls.
 
 use super::{MySqlConnectionConfig, MySqlOperation, MySqlWorker, MySqlWorkerError};
 use futures::future::LocalBoxFuture;
@@ -19,12 +19,11 @@ use otel_arrow_dfe_otap::tls_utils::{load_system_certificates_der, read_file_wit
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use std::{ffi::OsStr, io::ErrorKind, sync::OnceLock, time::Duration};
 
-// The required bounded driver applies this finite ceiling before authentication.
-// Packet payload and per-block metadata limits have separate accounting.
+// Published mysql_async 0.37.1 enforces max_allowed_packet(4 MiB) post-auth.
+// Pre-auth packet and metadata-block limits (blackbeam/mysql_async#415) will be
+// restored once released on crates.io.
 const PACKET_BYTES: usize = 4 * 1024 * 1024;
 const ROOT_BYTES: usize = 4 * 1024 * 1024;
-const METADATA_COUNT: usize = 256;
-const METADATA_BYTES: usize = 1024 * 1024;
 // Ample for MySQL 8.4's mode names, without trusting arbitrary server text.
 const SQL_MODE_BYTES: usize = 4096;
 const INCOMPATIBLE_MODES: [&str; 5] = [
@@ -519,8 +518,6 @@ fn options(
     ssl: SslOpts,
 ) -> OptsBuilder {
     OptsBuilder::default()
-        .max_metadata_count(Some(METADATA_COUNT))
-        .max_metadata_bytes(Some(METADATA_BYTES))
         .ip_or_hostname(config.host())
         .tcp_port(config.port())
         .db_name(Some(config.database()))
