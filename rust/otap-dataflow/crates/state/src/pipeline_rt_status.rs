@@ -111,6 +111,9 @@ impl PipelineRuntimeStatus {
                 );
             }
             EventType::Success(OkEv::Ready) => {
+                if self.phase != PipelinePhase::Running {
+                    return;
+                }
                 let message = event.message.clone().or_else(|| {
                     Some(
                         "Pipeline runtime (core) is running and ready to process data.".to_string(),
@@ -322,6 +325,9 @@ impl PipelineRuntimeStatus {
             (PipelinePhase::Starting, EventType::Success(OkEv::Ready)) => {
                 self.goto(PipelinePhase::Running)
             }
+            (PipelinePhase::Starting, EventType::Request(Req::ShutdownRequested)) => {
+                self.goto(PipelinePhase::Draining)
+            }
             (PipelinePhase::Starting, EventType::Error(ErrEv::ConfigRejected(_))) => {
                 self.goto(PipelinePhase::Failed(FailReason::ConfigRejected))
             }
@@ -470,6 +476,7 @@ impl PipelineRuntimeStatus {
             | (PipelinePhase::Updating, EventType::Success(OkEv::IngressDrainStarted))
             | (PipelinePhase::RollingBack, EventType::Success(OkEv::IngressDrainStarted))
             | (PipelinePhase::Draining, EventType::Success(OkEv::IngressDrainStarted))
+            | (PipelinePhase::Draining, EventType::Success(OkEv::Ready))
             | (PipelinePhase::Draining, EventType::Success(OkEv::ReceiversDrained))
             | (PipelinePhase::Draining, EventType::Success(OkEv::DownstreamShutdownStarted))
             | (PipelinePhase::Draining, EventType::Error(ErrEv::DrainDeadlineReached))

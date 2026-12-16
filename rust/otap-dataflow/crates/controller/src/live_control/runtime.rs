@@ -29,6 +29,11 @@ enum RecoveryReadyError {
     Failed(String),
 }
 
+pub(super) enum ShutdownDispatch {
+    RequestedOrExited,
+    ReceiverClosed(String),
+}
+
 struct RuntimeRecoveryAttempt {
     attempt: usize,
     target_key: DeployedPipelineKey,
@@ -69,9 +74,8 @@ fn runtime_recovery_backoff(policy: &RuntimeRecoveryPolicy, attempt: usize) -> D
 
 /// Returns whether a ready replacement ran long enough to earn a fresh budget.
 ///
-/// The reset is evaluated lazily on the next failure, avoiding a timer whose
-/// only purpose would be to mutate an otherwise idle recovery record.
-fn runtime_recovery_streak_expired(
+/// Evaluated at exit, not at deferred recovery admission after a rollout.
+pub(super) fn runtime_recovery_streak_expired(
     ready_since: Option<Instant>,
     reset_after: Duration,
     now: Instant,
@@ -325,6 +329,13 @@ impl<
                 .has_hosts()
                 .then(|| Arc::downgrade(&deployment.work_coordinators)),
             pipeline_key,
+            core_allocation_strategy: deployment
+                .resolved
+                .policies
+                .resources
+                .core_allocation
+                .strategy
+                .clone(),
             control_sender,
             context_bindings,
             startup_ready,
@@ -362,13 +373,17 @@ impl<
         self: &Arc<Self>,
         launched: LaunchedPipelineThread<PData>,
     ) {
-        let context_bindings = Arc::clone(&launched.context_bindings);
         let (should_compact, pending_exit, scoped_failure, global_deadline) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+            // Resize and rollback can reuse a deployed key. Only the new
+            // launch's exit (possibly already pending) can require recovery.
+            _ = state
+                .deferred_runtime_recoveries
+                .remove(&launched.pipeline_key);
             let key = PipelineKey::new(
                 launched.pipeline_key.pipeline_group_id.clone(),
                 launched.pipeline_key.pipeline_id.clone(),
@@ -393,6 +408,7 @@ impl<
             _ = state.runtime_instances.insert(
                 launched.pipeline_key.clone(),
                 RuntimeInstanceRecord {
+                    core_allocation_strategy: launched.core_allocation_strategy,
                     control_sender,
                     coordinator_owner: launched.coordinator_owner.clone(),
                     context_bindings: launched.context_bindings,
@@ -460,20 +476,14 @@ impl<
             self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         if let Some(RuntimeInstanceExit::Error(error)) = pending_exit {
-            self.handle_instance_failure(
-                launched.pipeline_key,
-                launched.coordinator_owner,
-                context_bindings,
-                error,
-            );
+            self.handle_instance_failure(launched.pipeline_key, launched.coordinator_owner, error);
         }
     }
 
     /// Records a pipeline instance exit and closes the registration-before/after-exit race.
     ///
-    /// If the instance is already visible in runtime_instances, the exit is applied immediately.
-    /// Otherwise we store it in pending_instance_exits so register_launched_instance() can
-    /// reconcile it as soon as registration becomes visible.
+    /// Only an active record can own this exit. A missing or already-terminal
+    /// record means registration of the new launch has not caught up yet.
     pub(crate) fn note_instance_exit(
         self: &Arc<Self>,
         pipeline_key: DeployedPipelineKey,
@@ -484,45 +494,42 @@ impl<
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(instance) = state.runtime_instances.get(&pipeline_key) {
-                let owner = instance.coordinator_owner.clone();
-                let bindings = Arc::clone(&instance.context_bindings);
-                let failure = owner
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                    .and_then(|owner| owner.failure.get().cloned());
-                let exit = match (exit, failure) {
-                    (RuntimeInstanceExit::Success, Some(reason)) => {
-                        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(reason))
-                    }
-                    (exit, _) => exit,
-                };
-                (
-                    Self::apply_instance_exit_locked(&mut state, &pipeline_key, &exit),
-                    Some((owner, bindings)),
-                    exit,
-                )
+            let deployment = state
+                .runtime_instances
+                .get(&pipeline_key)
+                .filter(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
+                .map(|instance| instance.coordinator_owner.clone());
+            let failure = deployment
+                .as_ref()
+                .and_then(Option::as_ref)
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|owner| owner.failure.get().cloned());
+            let exit = match (exit, failure) {
+                (RuntimeInstanceExit::Success, Some(reason)) => {
+                    RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(reason))
+                }
+                (exit, _) => exit,
+            };
+            // Enqueue the terminal event before a resize can observe the exit
+            // and launch a new worker with the same deployed key.
+            self.engine_event_reporter.report(match &exit {
+                RuntimeInstanceExit::Success => EngineEvent::drained(pipeline_key.clone(), None),
+                RuntimeInstanceExit::Error(error) => EngineEvent::pipeline_runtime_error(
+                    pipeline_key.clone(),
+                    "Pipeline encountered a runtime error.",
+                    error.error_summary(),
+                ),
+            });
+            let should_compact = if deployment.is_some() {
+                Self::apply_instance_exit_locked(&mut state, &pipeline_key, &exit)
             } else {
                 _ = state
                     .pending_instance_exits
                     .insert(pipeline_key.clone(), exit.clone());
-                (false, None, exit)
-            }
+                false
+            };
+            (should_compact, deployment, exit)
         };
-        match &exit {
-            RuntimeInstanceExit::Success => {
-                self.engine_event_reporter
-                    .report(EngineEvent::drained(pipeline_key.clone(), None));
-            }
-            RuntimeInstanceExit::Error(error) => {
-                self.engine_event_reporter
-                    .report(EngineEvent::pipeline_runtime_error(
-                        pipeline_key.clone(),
-                        "Pipeline encountered a runtime error.",
-                        error.error_summary(),
-                    ));
-            }
-        }
 
         if should_compact {
             let logical_pipeline_key = PipelineKey::new(
@@ -532,8 +539,12 @@ impl<
             self.compact_pipeline_observed_instances(&logical_pipeline_key);
         }
         self.state_changed.notify_all();
-        if let (Some((owner, bindings)), RuntimeInstanceExit::Error(error)) = (deployment, exit) {
-            self.handle_instance_failure(pipeline_key, owner, bindings, error);
+        if let (Some(owner), RuntimeInstanceExit::Error(error)) = (deployment, exit) {
+            #[cfg(test)]
+            if let Some(interleave) = super::tests::BEFORE_EXIT_RECOVERY.take() {
+                interleave();
+            }
+            self.handle_instance_failure(pipeline_key, owner, error);
         }
     }
 
@@ -541,7 +552,6 @@ impl<
         self: &Arc<Self>,
         failed_key: DeployedPipelineKey,
         owner: Option<std::sync::Weak<state::DeploymentCoordinators>>,
-        bindings: Arc<CompiledContextBindings>,
         error: RuntimeInstanceError,
     ) {
         if let Some(owner) = owner {
@@ -555,23 +565,8 @@ impl<
                 );
             }
         } else {
-            self.schedule_runtime_recovery(failed_key, bindings, error);
+            self.schedule_runtime_recovery(&failed_key);
         }
-    }
-
-    /// Retains a runtime failure until an explicit lifecycle owner releases it.
-    fn defer_runtime_recovery_locked(
-        state: &mut ControllerRuntimeState,
-        failed_key: DeployedPipelineKey,
-        context_bindings: Arc<CompiledContextBindings>,
-        error: RuntimeInstanceError,
-    ) {
-        // Deployed keys are unique and operation overlap is bounded by assigned
-        // cores plus rollout candidates, so this queue cannot grow independently
-        // of controller-owned runtime state.
-        let _ = state
-            .deferred_runtime_recoveries
-            .insert(failed_key, (context_bindings, error));
     }
 
     /// Restarts failures deferred for one pipeline after ownership handoff.
@@ -580,7 +575,7 @@ impl<
         pipeline_key: &PipelineKey,
     ) {
         let mut deferred = {
-            let mut state = self
+            let state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -588,7 +583,7 @@ impl<
                 return;
             }
 
-            let keys = state
+            state
                 .deferred_runtime_recoveries
                 .keys()
                 .filter(|deployed_key| {
@@ -596,24 +591,12 @@ impl<
                         && deployed_key.pipeline_id == *pipeline_key.pipeline_id()
                 })
                 .cloned()
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|deployed_key| {
-                    state
-                        .deferred_runtime_recoveries
-                        .remove(&deployed_key)
-                        .map(|(context_bindings, error)| (deployed_key, context_bindings, error))
-                })
                 .collect::<Vec<_>>()
         };
-        deferred.sort_by_key(|(deployed_key, _, _)| {
-            (deployed_key.core_id, deployed_key.deployment_generation)
-        });
-        for (deployed_key, context_bindings, error) in deferred {
-            // schedule_runtime_recovery revalidates the committed serving
-            // generation, so failures for candidates retired by the operation
-            // are ignored while failures for its winner are restarted.
-            self.schedule_runtime_recovery(deployed_key, context_bindings, error);
+        deferred
+            .sort_by_key(|deployed_key| (deployed_key.core_id, deployed_key.deployment_generation));
+        for deployed_key in deferred {
+            self.schedule_runtime_recovery(&deployed_key);
         }
     }
 
@@ -644,125 +627,68 @@ impl<
         }
     }
 
-    /// Starts one supervised recovery worker for a failed serving core.
-    fn schedule_runtime_recovery(
-        self: &Arc<Self>,
-        failed_key: DeployedPipelineKey,
-        context_bindings: Arc<CompiledContextBindings>,
-        error: RuntimeInstanceError,
-    ) {
+    /// Claims a queued failure and admits at most one recovery under the same lock.
+    fn schedule_runtime_recovery(self: &Arc<Self>, failed_key: &DeployedPipelineKey) {
         let pipeline_key = PipelineKey::new(
             failed_key.pipeline_group_id.clone(),
             failed_key.pipeline_id.clone(),
         );
-        let current_deployment = {
+        let (worker_id, restart_count, policy, error) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.recovery_in_shutdown_context(&pipeline_key) {
-                if state.first_error.is_none() {
-                    state.first_error = Some(error.message);
+                if let Some((_, error)) = state.deferred_runtime_recoveries.remove(failed_key) {
+                    _ = state.first_error.get_or_insert(error.message);
                 }
                 return;
             }
             if state.recovery_preempted(&pipeline_key) {
-                // Explicit operations own the generation transition, but a core
-                // can fail after its one-time readiness check. Retain the exit so
-                // ownership release can recover whichever generation ultimately
-                // remains serving.
-                Self::defer_runtime_recovery_locked(
-                    &mut state,
-                    failed_key,
-                    context_bindings,
-                    error,
-                );
                 return;
             }
-            state.logical_pipelines.get(&pipeline_key).cloned()
-        };
-
-        let Some(current_deployment) = current_deployment else {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.first_error.is_none() {
-                state.first_error = Some(error.message);
-            }
-            return;
-        };
-        let policy = current_deployment
-            .resolved
-            .policies
-            .runtime_recovery
-            .clone();
-        let assigned_cores: Vec<_> = current_deployment
-            .placement
-            .cores
-            .iter()
-            .map(|core| core.core_id.id)
-            .collect();
-        if !assigned_cores.contains(&failed_key.core_id) {
-            return;
-        }
-
-        let (worker_id, restart_count) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.recovery_in_shutdown_context(&pipeline_key) {
-                if state.first_error.is_none() {
-                    state.first_error = Some(error.message);
-                }
+            let Some((context_bindings, error)) =
+                state.deferred_runtime_recoveries.remove(failed_key)
+            else {
+                return;
+            };
+            let Some(deployment) = state.logical_pipelines.get(&pipeline_key) else {
+                _ = state.first_error.get_or_insert(error.message);
+                return;
+            };
+            // Stopped members keep their reservations. A resize may also have
+            // relaunched the same (core, generation) since this exit was queued.
+            if deployment.operator_stopped
+                || deployment.core(failed_key.core_id).is_none()
+                || state
+                    .runtime_instances
+                    .get(failed_key)
+                    .is_some_and(|instance| {
+                        matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                    })
+            {
                 return;
             }
-            if state.recovery_preempted(&pipeline_key) {
-                Self::defer_runtime_recovery_locked(
-                    &mut state,
-                    failed_key,
-                    Arc::clone(&context_bindings),
-                    error,
-                );
-                return;
-            }
-
+            let baseline_generation = deployment.baseline_generation;
+            let policy = deployment.resolved.policies.runtime_recovery.clone();
             let recovery_key = (pipeline_key.clone(), failed_key.core_id);
+            let serving = state
+                .runtime_recoveries
+                .get(&recovery_key)
+                .map_or(baseline_generation, |r| r.serving_generation);
+            if serving != failed_key.deployment_generation {
+                return;
+            }
             let recovery = state
                 .runtime_recoveries
                 .entry(recovery_key)
-                .or_insert_with(|| RuntimeRecoveryState {
-                    serving_generation: current_deployment.baseline_generation,
-                    context_bindings: Arc::clone(&context_bindings),
-                    restart_count: 0,
-                    ready_since: None,
-                    worker_id: None,
-                    candidate_generation: None,
-                    cancel_requested: false,
-                });
+                .or_insert_with(|| RuntimeRecoveryState::serving(serving, context_bindings));
             if recovery.worker_id.is_some() {
                 // Multiple exit notifications must not create concurrent workers
                 // that spend the same core's restart budget independently.
                 self.state_changed.notify_all();
                 return;
             }
-            if recovery.serving_generation != failed_key.deployment_generation {
-                // This is a late exit from an instance that has already been
-                // superseded. Only the selected serving generation may recover.
-                return;
-            }
-            recovery.context_bindings = Arc::clone(&context_bindings);
-            if runtime_recovery_streak_expired(
-                recovery.ready_since,
-                policy.reset_after,
-                Instant::now(),
-            ) {
-                recovery.restart_count = 0;
-            }
-            // Clear readiness when the serving runtime fails. A failed candidate
-            // must never inherit time accrued by its predecessor.
-            recovery.ready_since = None;
             recovery.cancel_requested = false;
 
             let restart_count = recovery.restart_count;
@@ -775,28 +701,26 @@ impl<
                 .get_mut(&(pipeline_key.clone(), failed_key.core_id))
                 .expect("runtime recovery was inserted above")
                 .worker_id = Some(worker_id);
-            (worker_id, restart_count)
+            (worker_id, restart_count, policy, error)
         };
 
         if !policy.enabled {
-            self.clear_runtime_recovery_worker(&pipeline_key, failed_key.core_id, worker_id);
             self.fail_runtime_recovery(
                 &pipeline_key,
                 failed_key.core_id,
                 failed_key.deployment_generation,
-                restart_count,
+                worker_id,
                 policy.max_restarts,
                 format!("runtime recovery is disabled: {}", error.message),
             );
             return;
         }
         if restart_count >= policy.max_restarts {
-            self.clear_runtime_recovery_worker(&pipeline_key, failed_key.core_id, worker_id);
             self.fail_runtime_recovery(
                 &pipeline_key,
                 failed_key.core_id,
                 failed_key.deployment_generation,
-                restart_count,
+                worker_id,
                 policy.max_restarts,
                 error.message,
             );
@@ -806,6 +730,7 @@ impl<
         let runtime = Arc::clone(self);
         let worker_pipeline_key = pipeline_key.clone();
         let worker_policy = policy.clone();
+        let failed_key = failed_key.clone();
         let initial_error = error.message;
         let worker_name = format!(
             "pipeline-recovery-{}-{}-core-{}",
@@ -834,28 +759,22 @@ impl<
                         None,
                         Some(failed_key.core_id),
                     );
-                    runtime.clear_runtime_recovery_worker(
-                        &worker_pipeline_key,
-                        failed_key.core_id,
-                        worker_id,
-                    );
                     runtime.fail_runtime_recovery(
                         &worker_pipeline_key,
                         failed_key.core_id,
                         failed_key.deployment_generation,
-                        restart_count,
+                        worker_id,
                         worker_policy.max_restarts,
                         report.detail_message(),
                     );
                 }
             });
         if let Err(spawn_error) = spawn_result {
-            self.clear_runtime_recovery_worker(&pipeline_key, failed_key.core_id, worker_id);
             self.fail_runtime_recovery(
                 &pipeline_key,
                 failed_key.core_id,
                 failed_key.deployment_generation,
-                restart_count,
+                worker_id,
                 policy.max_restarts,
                 format!("failed to spawn runtime recovery worker: {spawn_error}"),
             );
@@ -890,15 +809,11 @@ impl<
                     return;
                 }
                 RuntimeRecoveryAttemptDecision::Exhausted => {
-                    let restart_count = self
-                        .runtime_recovery_restart_count(&pipeline_key, core_id)
-                        .unwrap_or(policy.max_restarts);
-                    self.clear_runtime_recovery_worker(&pipeline_key, core_id, worker_id);
                     self.fail_runtime_recovery(
                         &pipeline_key,
                         core_id,
                         failed_generation,
-                        restart_count,
+                        worker_id,
                         policy.max_restarts,
                         last_error,
                     );
@@ -967,7 +882,7 @@ impl<
             };
 
             let ready_deadline = Instant::now() + policy.startup_timeout;
-            match self.wait_for_runtime_recovery_ready(
+            let cancelled = match self.wait_for_runtime_recovery_ready(
                 &pipeline_key,
                 core_id,
                 worker_id,
@@ -1005,7 +920,15 @@ impl<
                             false
                         } else {
                             recovery.serving_generation = target_key.deployment_generation;
+                            recovery.rollback_candidate = false;
                             recovery.ready_since = Some(Instant::now());
+                            // A rollout must not acquire ownership between promotion and
+                            // publication, then have its newer selection overwritten.
+                            self.observed_state_store.set_pipeline_serving_generation(
+                                pipeline_key.clone(),
+                                core_id,
+                                target_key.deployment_generation,
+                            );
                             recovery.worker_id = None;
                             recovery.candidate_generation = None;
                             true
@@ -1022,7 +945,7 @@ impl<
                                 RuntimeInstanceExit::Error(error) => error.message,
                             },
                         );
-                        let cancelled = {
+                        {
                             let state = self
                                 .state
                                 .lock()
@@ -1035,71 +958,62 @@ impl<
                                         || recovery.cancel_requested
                                 })
                                 || state.recovery_preempted(&pipeline_key)
-                        };
-                        let _ = self.shutdown_instance(
-                            &target_key,
-                            policy.startup_timeout.as_secs().max(1),
-                            "runtime recovery replacement was not promoted",
-                        );
-                        if cancelled {
-                            self.release_cancelled_runtime_recovery_worker(
-                                &pipeline_key,
-                                core_id,
-                                failed_generation,
-                                worker_id,
-                                last_error,
-                            );
-                            return;
                         }
-                        self.clear_runtime_recovery_candidate(&pipeline_key, core_id, worker_id);
-                        continue;
+                    } else {
+                        self.prune_pipeline_runtime_and_history(&pipeline_key);
+                        otel_info!(
+                            "otelcol.pipeline.recovery.complete",
+                            pipeline_group_id = %pipeline_key.pipeline_group_id(),
+                            pipeline_id = %pipeline_key.pipeline_id(),
+                            core_id = core_id,
+                            from_generation = failed_generation,
+                            target_generation = target_key.deployment_generation,
+                            attempt = attempt.attempt,
+                        );
+                        return;
                     }
-
-                    // Publish the serving overlay only after controller state has
-                    // accepted the candidate. Until then, status continues to
-                    // select the failed generation rather than an unready runtime.
-                    self.observed_state_store.set_pipeline_serving_generation(
-                        pipeline_key.clone(),
-                        core_id,
-                        target_key.deployment_generation,
-                    );
-                    self.prune_pipeline_runtime_and_history(&pipeline_key);
-                    otel_info!(
-                        "otelcol.pipeline.recovery.complete",
-                        pipeline_group_id = %pipeline_key.pipeline_group_id(),
-                        pipeline_id = %pipeline_key.pipeline_id(),
-                        core_id = core_id,
-                        from_generation = failed_generation,
-                        target_generation = target_key.deployment_generation,
-                        attempt = attempt.attempt,
-                    );
-                    return;
                 }
-                Err(RecoveryReadyError::Cancelled) => {
-                    let _ = self.shutdown_instance(
-                        &target_key,
-                        policy.startup_timeout.as_secs().max(1),
-                        "runtime recovery cancelled",
-                    );
-                    self.release_cancelled_runtime_recovery_worker(
-                        &pipeline_key,
-                        core_id,
-                        failed_generation,
-                        worker_id,
-                        last_error,
-                    );
-                    return;
-                }
+                Err(RecoveryReadyError::Cancelled) => true,
                 Err(RecoveryReadyError::Failed(error)) => {
                     last_error = error;
-                    let _ = self.shutdown_instance(
-                        &target_key,
-                        policy.startup_timeout.as_secs().max(1),
-                        "runtime recovery attempt failed",
-                    );
-                    self.clear_runtime_recovery_candidate(&pipeline_key, core_id, worker_id);
+                    false
                 }
+            };
+            // Until this exact worker exits, neither a retry nor a handoff may
+            // launch another receiver on its core.
+            if let Err(error) = self.cleanup_instance(
+                &target_key,
+                policy.startup_timeout.as_secs().max(1),
+                if cancelled {
+                    "runtime recovery cancelled"
+                } else {
+                    "runtime recovery attempt failed"
+                },
+            ) {
+                self.fail_runtime_recovery(
+                    &pipeline_key,
+                    core_id,
+                    failed_generation,
+                    worker_id,
+                    policy.max_restarts,
+                    format!(
+                        "failed to retire recovery candidate generation {}: {error}",
+                        target_key.deployment_generation
+                    ),
+                );
+                return;
             }
+            if cancelled {
+                self.release_cancelled_runtime_recovery_worker(
+                    &pipeline_key,
+                    core_id,
+                    failed_generation,
+                    worker_id,
+                    last_error,
+                );
+                return;
+            }
+            self.clear_runtime_recovery_candidate(&pipeline_key, core_id, worker_id);
         }
     }
 
@@ -1350,6 +1264,7 @@ impl<
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.recovery_admission_closed = true;
         for recovery in state.runtime_recoveries.values_mut() {
             if recovery.worker_id.is_some() {
                 recovery.cancel_requested = true;
@@ -1391,7 +1306,7 @@ impl<
 
     /// Releases a cancelled worker and defers its failed serving generation.
     fn release_cancelled_runtime_recovery_worker(
-        &self,
+        self: &Arc<Self>,
         pipeline_key: &PipelineKey,
         core_id: usize,
         failed_generation: u64,
@@ -1403,78 +1318,38 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let recovery_key = (pipeline_key.clone(), core_id);
-        let owns_worker = state
+        let preempted = state.recovery_preempted(pipeline_key);
+        let shutting_down = state.recovery_in_shutdown_context(pipeline_key);
+        let Some(recovery) = state
             .runtime_recoveries
-            .get(&recovery_key)
-            .is_some_and(|recovery| recovery.worker_id == Some(worker_id));
-        if !owns_worker {
+            .get_mut(&recovery_key)
+            .filter(|r| r.worker_id == Some(worker_id))
+        else {
+            return;
+        };
+        recovery.worker_id = None;
+        recovery.candidate_generation = None;
+        self.state_changed.notify_all();
+        if shutting_down || (!preempted && recovery.cancel_requested) {
             return;
         }
-
-        let should_defer = state.recovery_preempted(pipeline_key)
-            && !state.recovery_in_shutdown_context(pipeline_key);
-        if should_defer {
-            let context_bindings = state
-                .runtime_recoveries
-                .get(&recovery_key)
-                .map(|recovery| Arc::clone(&recovery.context_bindings))
-                .expect("recovery worker ownership requires recovery state");
-            Self::defer_runtime_recovery_locked(
-                &mut state,
-                DeployedPipelineKey {
-                    pipeline_group_id: pipeline_key.pipeline_group_id().clone(),
-                    pipeline_id: pipeline_key.pipeline_id().clone(),
-                    core_id,
-                    deployment_generation: failed_generation,
-                },
-                context_bindings,
-                RuntimeInstanceError::runtime(error),
-            );
+        let context_bindings = Arc::clone(&recovery.context_bindings);
+        let key = DeployedPipelineKey {
+            pipeline_group_id: pipeline_key.pipeline_group_id().clone(),
+            pipeline_id: pipeline_key.pipeline_id().clone(),
+            core_id,
+            deployment_generation: failed_generation,
+        };
+        _ = state.deferred_runtime_recoveries.insert(
+            key.clone(),
+            (context_bindings, RuntimeInstanceError::runtime(error)),
+        );
+        drop(state);
+        // An unrelated engine operation can release ownership while this worker
+        // drains its candidate. Its guard has already visited the deferred queue.
+        if !preempted {
+            self.schedule_runtime_recovery(&key);
         }
-
-        if let Some(recovery) = state.runtime_recoveries.get_mut(&recovery_key)
-            && recovery.worker_id == Some(worker_id)
-        {
-            recovery.worker_id = None;
-            recovery.candidate_generation = None;
-        }
-        self.state_changed.notify_all();
-    }
-
-    /// Releases ownership of one per-core recovery worker.
-    fn clear_runtime_recovery_worker(
-        &self,
-        pipeline_key: &PipelineKey,
-        core_id: usize,
-        worker_id: u64,
-    ) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(recovery) = state
-            .runtime_recoveries
-            .get_mut(&(pipeline_key.clone(), core_id))
-            && recovery.worker_id == Some(worker_id)
-        {
-            recovery.worker_id = None;
-            recovery.candidate_generation = None;
-        }
-        self.state_changed.notify_all();
-    }
-
-    /// Returns the current replacement count for one logical core.
-    fn runtime_recovery_restart_count(
-        &self,
-        pipeline_key: &PipelineKey,
-        core_id: usize,
-    ) -> Option<usize> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .runtime_recoveries
-            .get(&(pipeline_key.clone(), core_id))
-            .map(|recovery| recovery.restart_count)
     }
 
     /// Serialize failure with candidate commit. A candidate rolls back, while
@@ -1637,30 +1512,43 @@ impl<
         pipeline_key: &PipelineKey,
         core_id: usize,
         failed_generation: u64,
-        restart_count: usize,
+        worker_id: u64,
         max_restarts: usize,
         error: String,
     ) {
-        let fatal_message = format!(
-            "runtime recovery failed for {}:{} core={} generation={} after {} restart attempt(s): {}",
-            pipeline_key.pipeline_group_id(),
-            pipeline_key.pipeline_id(),
-            core_id,
-            failed_generation,
-            restart_count,
-            error
-        );
-        {
+        const SHUTDOWN_SECS: u64 = 10;
+        let (restart_count, fatal_message) = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Preserve the first fatal cause before requesting asynchronous
-            // shutdown; controller teardown uses it as the process-level error.
-            if state.first_error.is_none() {
-                state.first_error = Some(fatal_message.clone());
-            }
-        }
+            let Some(recovery) = state
+                .runtime_recoveries
+                .get_mut(&(pipeline_key.clone(), core_id))
+                .filter(|r| r.worker_id == Some(worker_id))
+            else {
+                return;
+            };
+            let restart_count = recovery.restart_count;
+            recovery.worker_id = None;
+            recovery.candidate_generation = None;
+            // Close admission before another worker can claim the released core.
+            state.recovery_admission_closed = true;
+            let fatal_message = format!(
+                "runtime recovery failed for {}:{} core={} generation={} after {} restart attempt(s): {}",
+                pipeline_key.pipeline_group_id(),
+                pipeline_key.pipeline_id(),
+                core_id,
+                failed_generation,
+                restart_count,
+                error
+            );
+            _ = state
+                .first_error
+                .get_or_insert_with(|| fatal_message.clone());
+            self.state_changed.notify_all();
+            (restart_count, fatal_message)
+        };
         otel_error!(
             "otelcol.pipeline.recovery.abort",
             pipeline_group_id = %pipeline_key.pipeline_group_id(),
@@ -1672,7 +1560,7 @@ impl<
             error = error.as_str(),
             message = fatal_message.as_str(),
         );
-        if let Err(shutdown_error) = self.request_shutdown_all(10) {
+        if let Err(shutdown_error) = self.request_shutdown_all(SHUTDOWN_SECS) {
             otel_error!(
                 "otelcol.pipeline.recovery.abort",
                 pipeline_group_id = %pipeline_key.pipeline_group_id(),
@@ -1694,29 +1582,22 @@ impl<
         deployed_key: &DeployedPipelineKey,
         deadline: Instant,
     ) -> Result<(), String> {
-        let pipeline_key = PipelineKey::new(
-            deployed_key.pipeline_group_id.clone(),
-            deployed_key.pipeline_id.clone(),
-        );
         loop {
-            if self
+            let state = self
                 .state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .runtime_instances
-                .get(deployed_key)
-                .is_some_and(|instance| {
-                    instance
-                        .startup_ready
-                        .load(std::sync::atomic::Ordering::Acquire)
-                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Resize and rollback can reuse a (core, generation). The observer
+            // can still show the old exit; both signals here belong to this launch.
+            let instance = state.runtime_instances.get(deployed_key);
+            if instance.is_some_and(|i| i.startup_ready.load(std::sync::atomic::Ordering::Acquire))
             {
                 return Ok(());
             }
 
             // Global shutdown already sent stop to this instance; waiting for it
             // to drain would only delay the caller's cleanup.
-            if self.global_shutdown_requested() {
+            if state.global_shutdown_requested {
                 return Err(format!(
                     "engine shutdown requested before pipeline reported ready on core {} \
                      (generation {})",
@@ -1724,36 +1605,17 @@ impl<
                 ));
             }
 
-            let mut observed_terminal_phase = false;
-            if let Some(status) = self.observed_state_handle.pipeline_status(&pipeline_key)
-                && let Some(instance) =
-                    status.instance_status(deployed_key.core_id, deployed_key.deployment_generation)
-            {
-                observed_terminal_phase = matches!(
-                    instance.phase(),
-                    PipelinePhase::Failed(_)
-                        | PipelinePhase::Rejected(_)
-                        | PipelinePhase::Deleted
-                        | PipelinePhase::Stopped
-                );
-            }
-
-            if let Some(exit) = self.instance_exit(deployed_key) {
+            if let Some(RuntimeInstanceLifecycle::Exited(exit)) = instance.map(|i| &i.lifecycle) {
                 return match exit {
                     RuntimeInstanceExit::Success => Err(format!(
                         "pipeline exited before reporting ready on core {} (generation {})",
                         deployed_key.core_id, deployed_key.deployment_generation
                     )),
-                    RuntimeInstanceExit::Error(error) => Err(error.message),
+                    RuntimeInstanceExit::Error(error) => Err(error.message.clone()),
                 };
             }
 
-            if observed_terminal_phase {
-                return Err(format!(
-                    "pipeline failed to become ready on core {} (generation {})",
-                    deployed_key.core_id, deployed_key.deployment_generation
-                ));
-            }
+            drop(state);
 
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -1809,6 +1671,18 @@ impl<
         drain_deadline: Instant,
         reason: &str,
     ) -> Result<(), String> {
+        match self.dispatch_instance_shutdown(deployed_key, drain_deadline, reason)? {
+            ShutdownDispatch::RequestedOrExited => Ok(()),
+            ShutdownDispatch::ReceiverClosed(error) => Err(error),
+        }
+    }
+
+    pub(super) fn dispatch_instance_shutdown(
+        &self,
+        deployed_key: &DeployedPipelineKey,
+        drain_deadline: Instant,
+        reason: &str,
+    ) -> Result<ShutdownDispatch, String> {
         let sender = {
             let state = self
                 .state
@@ -1825,7 +1699,9 @@ impl<
             };
 
             match &instance.lifecycle {
-                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => return Ok(()),
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => {
+                    return Ok(ShutdownDispatch::RequestedOrExited);
+                }
                 RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(error)) => {
                     return Err(error.message.clone());
                 }
@@ -1835,7 +1711,7 @@ impl<
             let Some(sender) = instance.control_sender.clone() else {
                 // Shutdown is already pending. Callers still wait for exit
                 // under their completion deadline; do not send a second stop.
-                return Ok(());
+                return Ok(ShutdownDispatch::RequestedOrExited);
             };
             sender
         };
@@ -1846,13 +1722,19 @@ impl<
         )));
         if let Err(err) = sender.try_send_shutdown(drain_deadline, reason.to_owned()) {
             return match self.instance_exit(deployed_key) {
-                Some(RuntimeInstanceExit::Success) => Ok(()),
+                Some(RuntimeInstanceExit::Success) => Ok(ShutdownDispatch::RequestedOrExited),
                 Some(RuntimeInstanceExit::Error(error)) => Err(error.message),
+                // The runtime drops its receiver before publishing its exit (and
+                // may still be capturing a panic). No further send is possible;
+                // completion still requires the terminal record by the deadline.
+                None if matches!(err, EngineError::ChannelSendError { closed: true, .. }) => {
+                    Ok(ShutdownDispatch::ReceiverClosed(err.to_string()))
+                }
                 None => Err(err.to_string()),
             };
         }
         self.release_instance_control_sender(deployed_key);
-        Ok(())
+        Ok(ShutdownDispatch::RequestedOrExited)
     }
 
     /// Waits until a specific deployed instance exits or the deadline expires.
@@ -1950,7 +1832,7 @@ impl<
         reason: &str,
     ) -> Result<(), String> {
         let drain_deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-        self.request_instance_shutdown_until(deployed_key, drain_deadline, reason)?;
+        let _ = self.dispatch_instance_shutdown(deployed_key, drain_deadline, reason)?;
         self.wait_for_instance_exit(
             deployed_key,
             pipeline_shutdown_completion_deadline(drain_deadline),
@@ -1987,8 +1869,8 @@ impl<
         timeout_secs: u64,
     ) -> Result<(), ControlPlaneError> {
         self.quiesce_work_coordinators(None);
-        self.cancel_all_runtime_recoveries();
         let shutdown_timeout = Duration::from_secs(timeout_secs.max(1));
+        self.cancel_all_runtime_recoveries();
         let deadline = Instant::now() + shutdown_timeout;
 
         // Snapshot under the state lock, then send outside the lock so runtime
@@ -2036,9 +1918,7 @@ impl<
             let coordinator_reserved = !coordinator_active
                 && (!producer_keys.is_empty() || !observability_senders.is_empty());
             state.global_shutdown_requested = true;
-            if state.global_shutdown_deadline.is_none() {
-                state.global_shutdown_deadline = Some(deadline);
-            }
+            _ = state.global_shutdown_deadline.get_or_insert(deadline);
             if coordinator_reserved {
                 state.global_shutdown_coordinators += 1;
             }

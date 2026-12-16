@@ -94,6 +94,74 @@ fn pipeline_status_with_rollout_state(state: &str) -> PipelineStatus {
     serde_json::from_value(value).expect("status fixture should deserialize")
 }
 
+fn pipeline_scale_support(
+    pipeline: serde_json::Value,
+    effective: Option<CoreAllocation>,
+) -> PipelineScaleSupport {
+    let mut details = json!({
+        "pipelineGroupId": "g1", "pipelineId": "p1", "pipeline": pipeline,
+    });
+    if let Some(allocation) = effective {
+        details["effectiveCoreAllocation"] = json!(allocation);
+    }
+    let mut app = AppState::new(UiStartView::Pipelines, true, 200);
+    let probe = pipelines::ProbeResult::new(pipelines::ProbeStatus::Ok, None);
+    app.pipelines.describe = Some(crate::troubleshoot::describe_pipeline(
+        serde_json::from_value(details).unwrap(),
+        pipeline_status(2, 2, true, false),
+        probe.clone(),
+        probe,
+    ));
+    app.selected_pipeline_scale_support().unwrap()
+}
+
+/// Scenario: pipeline details report an inherited fixed or auto pool, with no local allocation.
+/// Guarantees: single-member scaling stays disabled and the menu explains the operation for the actual pool.
+#[test]
+fn pipeline_scale_inherited_pool_guidance() {
+    for (pool, pipeline, guidance) in [
+        (
+            "workers",
+            json!({}),
+            ["`workers`", "full-engine reconciliation", "restart"],
+        ),
+        (
+            "auto",
+            json!({"policies": {"resources": {}}}),
+            ["auto", "startup", "Restart"],
+        ),
+    ] {
+        let support = pipeline_scale_support(pipeline, Some(CoreAllocation::core_pool(pool)));
+        let PipelineScaleSupport::Unsupported { reason } = support else {
+            panic!("enabled single-member scaling for {pool}");
+        };
+        assert!(
+            guidance.iter().all(|text| reason.contains(text)),
+            "{reason}"
+        );
+    }
+}
+
+/// Scenario: a server omits the effective allocation, or reports an inherited positive count.
+/// Guarantees: observed workers never imply a pool or an editable count; an explicit positive count remains editable.
+#[test]
+fn pipeline_scale_requires_local_count_for_shortcut() {
+    let unknown = pipeline_scale_support(json!({}), None);
+    assert!(
+        matches!(unknown, PipelineScaleSupport::Unsupported { reason } if reason.contains("unavailable") && reason.contains("group and engine policies"))
+    );
+    let inherited = pipeline_scale_support(json!({}), Some(CoreAllocation::core_count(2)));
+    assert!(
+        matches!(inherited, PipelineScaleSupport::Unsupported { reason } if reason.contains("pipeline-level"))
+    );
+    let local_count =
+        json!({"policies": {"resources": {"core_allocation": {"type": "core_count", "count": 3}}}});
+    assert_eq!(
+        pipeline_scale_support(local_count, None),
+        PipelineScaleSupport::Supported { current_cores: 3 }
+    );
+}
+
 /// Scenario: the pipelines list is filtered by a substring that matches
 /// only one pipeline key.
 /// Guarantees: the filtered list keeps only matching pipelines and

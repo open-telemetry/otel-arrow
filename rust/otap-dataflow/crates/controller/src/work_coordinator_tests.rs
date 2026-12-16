@@ -204,13 +204,23 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
 );
 
 fn coordinated_config(sink: &str, cores: usize) -> OtelDataflowSpec {
+    coordinated_config_with_allocation(sink, &format!("{{type: core_count, count: {cores}}}"))
+}
+
+fn coordinated_config_with_allocation(sink: &str, allocation: &str) -> OtelDataflowSpec {
     engine_config_with_pipeline(&format!(
         r#"
         policies:
           resources:
-            core_allocation:
-              type: core_count
-              count: {cores}
+            core_allocation: {allocation}
+{}"#,
+        coordinated_pipeline_nodes(sink)
+    ))
+}
+
+fn coordinated_pipeline_nodes(sink: &str) -> String {
+    format!(
+        r#"
         nodes:
           receiver:
             type: "urn:test:receiver:coordinated"
@@ -223,7 +233,7 @@ fn coordinated_config(sink: &str, cores: usize) -> OtelDataflowSpec {
           - from: receiver
             to: exporter
 "#
-    ))
+    )
 }
 
 // Each sender reports to the bound socket. Compare target IDs independently of
@@ -364,6 +374,69 @@ fn basic_reconciliation_rejects_changes_before_mutation() {
         (state.next_rollout_id, state.generation_counters.clone()),
         before
     );
+}
+
+/// Scenario: a Basic pipeline inherits a named pool from the root or auto from its group.
+/// Guarantees: validation names the unsupported pool and allows an explicit CPU set override.
+#[test]
+fn basic_cpu_pool_validation_uses_effective_allocation() {
+    let explicit = coordinated_config_with_allocation(
+        "127.0.0.1:1",
+        "{type: core_set, set: [{start: 0, end: 0}]}",
+    );
+    for pool in ["shared", "auto"] {
+        let mut config = engine_config_with_pipeline(&coordinated_pipeline_nodes("127.0.0.1:1"));
+        config.policies = pool_config_with_size("shared", 1).policies;
+        if pool == "auto" {
+            config.groups.get_mut("g1").unwrap().policies = Some(
+                serde_yaml::from_str("resources: {core_allocation: {type: core_set, pool: auto}}")
+                    .unwrap(),
+            );
+        }
+        let err = startup::validate_engine_components(&config, &FACTORY)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("CPU pool `{pool}`")) && err.contains("g1:p1"),
+            "{err}"
+        );
+        config.groups.get_mut("g1").unwrap().pipelines = explicit.groups["g1"].pipelines.clone();
+        startup::validate_engine_components(&config, &FACTORY)
+            .expect("explicit core set overrides the pool");
+    }
+}
+
+/// Scenario: a live update removes the allocation override from a Basic pipeline on a pooled root.
+/// Guarantees: both update APIs reject the inherited pool before allocating a rollout or changing the deployment.
+#[test]
+fn basic_cpu_pool_live_updates_reject_before_rollout() {
+    let mut config = coordinated_config("127.0.0.1:1", 1);
+    config.policies = pool_config_with_size("shared", 1).policies;
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let next_id = runtime.state.lock().unwrap().next_rollout_id;
+    let mut target = engine_config_with_pipeline(&coordinated_pipeline_nodes("127.0.0.1:1"));
+    target.policies = config.policies.clone();
+    let request = ReconfigureRequest {
+        pipeline: target.groups["g1"].pipelines["p1"].clone(),
+        step_timeout_secs: 1,
+        drain_timeout_secs: 1,
+    };
+    for err in [
+        runtime
+            .request_reconfigure_pipeline("g1", "p1", &request)
+            .unwrap_err(),
+        runtime
+            .reconcile_engine_config(reconcile_request(target, true))
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, ControlPlaneError::InvalidRequest { ref message } if message.contains("CPU pool `shared`") && message.contains("work coordinator")),
+            "{err:?}"
+        );
+    }
+    assert_eq!(runtime.engine_config_snapshot(), config);
+    assert_eq!(runtime.state.lock().unwrap().next_rollout_id, next_id);
 }
 
 /// Scenario: discovery fails on command after a committed receiver signals readiness.
@@ -659,6 +732,7 @@ fn basic_participant_failure_suppresses_per_core_recovery() {
                 .all(|recovery| recovery.worker_id.is_none())
         );
         assert!(!state.global_shutdown_requested);
+        assert!(state.deferred_runtime_recoveries.is_empty());
     }
     runtime.note_instance_exit(deployed_key("g1", "p1", 1, 0), RuntimeInstanceExit::Success);
     assert!(
@@ -683,11 +757,18 @@ fn register_coordinated_control(
     core: usize,
     full: bool,
 ) -> RuntimeCtrlMsgReceiver<()> {
-    let (owner, bindings) = {
+    let (owner, bindings, core_allocation_strategy) = {
         let state = runtime.state.lock().expect("state");
         (
             Arc::downgrade(&state.logical_pipelines[key].work_coordinators),
             Arc::clone(&state.latest_context_bindings),
+            state.logical_pipelines[key]
+                .resolved
+                .policies
+                .resources
+                .core_allocation
+                .strategy
+                .clone(),
         )
     };
     let (tx, rx) = runtime_ctrl_msg_channel(1);
@@ -696,6 +777,7 @@ fn register_coordinated_control(
             .expect("fill sole slot");
     }
     runtime.register_launched_instance(LaunchedPipelineThread {
+        core_allocation_strategy,
         coordinator_owner: Some(owner),
         pipeline_key: deployed_key(
             key.pipeline_group_id().as_ref(),
