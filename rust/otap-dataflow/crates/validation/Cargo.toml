@@ -48,10 +48,10 @@ akv-database-bindings = [
     "otel-arrow-dfe-contrib-nodes/sql-server",
 ]
 crypto-default = ["crypto-ring"]
-crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
-crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
-crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
-crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "otel-arrow-dfe-admin-api/crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "otel-arrow-dfe-admin-api/crypto-aws-lc"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt", "otel-arrow-dfe-admin-api/crypto-symcrypt"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "otel-arrow-dfe-admin-api/crypto-openssl"]
 
 [dev-dependencies]
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
