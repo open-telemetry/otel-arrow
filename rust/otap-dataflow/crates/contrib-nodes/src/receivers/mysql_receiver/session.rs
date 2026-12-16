@@ -214,6 +214,7 @@ impl From<mysql_async::Error> for MySqlSessionError {
                 1049 => Self::Configuration,
                 1153 => Self::Limit,
                 1317 | 3024 => Self::StatementDeadline,
+                3159 => Self::Tls,
                 _ => Self::Statement,
             },
             Error::Driver(DriverError::PacketTooLarge) => Self::Limit,
@@ -275,7 +276,6 @@ impl MySqlSession {
     /// Checks the process profile, then creates an empty owner with a 1ms..5min SELECT ceiling.
     pub fn new(statement_timeout: Duration) -> Result<Self, MySqlSessionError> {
         validate_mysql_process_configuration()?;
-        require_provider()?;
         let _ = MySqlOperation::new(statement_timeout)?;
         Ok(Self {
             worker: MySqlWorker::new()?,
@@ -307,6 +307,10 @@ impl MySqlSession {
         let result = operation
             .wait(async {
                 tokio::time::timeout(config.connect_timeout(), async {
+                    validate_mysql_process_configuration()?;
+                    if config.tls_enabled() {
+                        require_provider()?;
+                    }
                     let credential = acquire_mysql_credential(operation, provider).await?;
                     guard
                         .worker
@@ -424,12 +428,14 @@ pub async fn acquire_mysql_credential(
         .await
 }
 
-/// Prepares mandatory verified-TLS inputs without opening a connection.
+/// Prepares MySQL connection options without opening a connection.
 ///
 /// Call ONLY inside `MySqlWorker::run`, using the original acquisition scope.
-/// Roots load under that total deadline; credential usability is checked again
-/// against the remaining budget before copying login inputs. Options and the
-/// credential stay on the worker and must never be returned or logged.
+/// When TLS is enabled, verified roots load under that total deadline; when
+/// disabled, no crypto provider or CA bundle is required and a warning is
+/// emitted. Credential usability is checked again against the remaining budget
+/// before copying login inputs. Options and the credential stay on the worker
+/// and must never be returned or logged.
 /// The process buffer profile is checked before loading trust or driver options.
 pub async fn prepare_mysql_connection_options(
     operation: &MySqlOperation,
@@ -439,7 +445,15 @@ pub async fn prepare_mysql_connection_options(
     operation
         .wait(async {
             validate_mysql_process_configuration()?;
-            let ssl = tls_options(config).await?;
+            let ssl = if config.tls_enabled() {
+                Some(tls_options(config).await?)
+            } else {
+                otel_arrow_dfe_telemetry::otel_warn!(
+                    "mysql.tls_not_required",
+                    message = "MySQL TLS is not required by this receiver. Credentials and rows may be unencrypted; use only for isolated testing. Server policy may still require encryption."
+                );
+                None
+            };
             usable_credential(
                 credential,
                 std::time::Instant::now() + operation.remaining()?,
@@ -516,9 +530,9 @@ async fn tls_options(config: &MySqlConnectionConfig) -> Result<SslOpts, MySqlSes
 fn options(
     config: &MySqlConnectionConfig,
     credential: &BasicAuthCredential,
-    ssl: SslOpts,
+    ssl: Option<SslOpts>,
 ) -> OptsBuilder {
-    OptsBuilder::default()
+    let builder = OptsBuilder::default()
         .max_metadata_count(Some(METADATA_COUNT))
         .max_metadata_bytes(Some(METADATA_BYTES))
         .ip_or_hostname(config.host())
@@ -534,8 +548,12 @@ fn options(
         .wait_timeout(Some(300))
         .stmt_cache_size(1)
         .init(Vec::<String>::new())
-        .setup(Vec::<String>::new())
-        .ssl_opts(Some(ssl))
+        .setup(Vec::<String>::new());
+    if let Some(ssl) = ssl {
+        builder.ssl_opts(Some(ssl))
+    } else {
+        builder
+    }
 }
 
 fn native_millis(timeout: Duration) -> u64 {

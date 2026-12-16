@@ -3,10 +3,11 @@
 This stage provides side-effect-free configuration and query preparation behind
 the opt-in `mysql` feature, alongside a contained native worker and verified
 session setup for Oracle MySQL 8.4 LTS. It validates explicit connection and
-verified-TLS settings, shared polling/checkpoint budgets, watermark shapes, and
-read-only SQL through the same `SourceQuery` compiler as Oracle, PostgreSQL, and
-SQL Server. Query plans preserve native SQL lexemes and bind cursor values
-separately. Diagnostics and Debug output redact operator-provided values.
+secure-by-default TLS settings, shared polling/checkpoint budgets, watermark
+shapes, and read-only SQL through the same `SourceQuery` compiler as Oracle,
+PostgreSQL, and SQL Server. Query plans preserve native SQL lexemes and bind
+cursor values separately. Diagnostics and Debug output redact operator-provided
+values.
 
 Incremental queries require one final `SELECT`, explicitly projected cursor
 columns, the shared strict cursor guard in `WHERE`, and ascending `ORDER BY`
@@ -51,12 +52,18 @@ bounds before authentication. Direct and transitive `mysql_common` resolve to
 the same `0.38.2` package for typed codec errors. Driver defaults are disabled;
 the workspace's existing `crypto-*` features select the TLS provider.
 
-Sessions require verified TLS using either an explicit PEM CA or the same
-cached native trust as the shared OTAP TLS helper. Session setup verifies the
-authenticated server identity, UTC, utf8mb4, read-only/autocommit state, SQL
-modes, and the native statement deadline. Credential acquisition remains local
-to the pipeline and uses a fresh usable snapshot under the total operation
-deadline. Diagnostics redact driver text and operator-provided values.
+`connection.tls.enabled` defaults to `true`, requiring verified TLS using
+either an explicit PEM CA (`connection.tls.ca_file`) or the same cached native
+trust as the shared OTAP TLS helper, with optional identity verification via
+`connection.tls.server_name_override`. Setting `connection.tls.enabled` to
+`false` opts into unencrypted transport for isolated testing only (emitting
+`mysql.tls_not_required`; server policy may still reject plaintext) and cannot
+be combined with `ca_file` or `server_name_override`. Session setup verifies
+the authenticated server identity, UTC, utf8mb4, read-only/autocommit state,
+SQL modes, and the native statement deadline. Credential acquisition remains
+local to the pipeline and uses a fresh usable snapshot under the total
+operation deadline. Diagnostics redact driver text and operator-provided
+values.
 
 The worker owns its driver, current-thread runtime, capacity-one request queue,
 and bounded blocking pool. Cancellation, errors, or abandoned polled waits

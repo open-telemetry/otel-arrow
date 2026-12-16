@@ -315,6 +315,54 @@ async fn platform_trust_uses_native_der() {
     worker.shutdown().await.expect("native-root worker joined");
 }
 
+/// Scenario: Explicit `tls.enabled = false` prepares connection options on the worker.
+/// Guarantees: Driver options omit `ssl_opts` and skip root loading while retaining packet/metadata bounds and credential checks.
+#[tokio::test]
+async fn plaintext_connection_options_skip_tls() {
+    let mut worker = OwnedWorker::new();
+    let scope = operation();
+    let work = scope.clone();
+    worker
+        .run::<(), MySqlSessionError>(&scope, move |slot| {
+            Box::pin(async move {
+                let connection = config(serde_json::json!({"enabled": false}));
+                assert!(!connection.tls_enabled());
+                let snapshot = credential();
+                let expired = snapshot.clone().with_expiry(std::time::Instant::now());
+                assert!(matches!(
+                    prepare_mysql_connection_options(&work, &connection, &expired).await,
+                    Err(MySqlSessionError::Credential)
+                ));
+                let opts = prepare_mysql_connection_options(&work, &connection, &snapshot)
+                    .await
+                    .expect("plaintext bounded options");
+                assert!(opts.ssl_opts().is_none());
+                assert_eq!(opts.max_allowed_packet(), Some(PACKET_BYTES));
+                assert_eq!(opts.max_metadata_count(), Some(METADATA_COUNT));
+                assert_eq!(opts.max_metadata_bytes(), Some(METADATA_BYTES));
+                assert_eq!(opts.stmt_cache_size(), 1);
+                assert!(opts.wait_timeout().is_some());
+                assert!(!opts.prefer_socket());
+                assert!(opts.socket().is_none() && opts.compression().is_none());
+                assert!(opts.local_infile_handler().is_none());
+                assert!(
+                    opts.init().is_empty()
+                        && opts.setup().is_empty()
+                        && opts.after_connect().is_none()
+                );
+                assert!(opts.secure_auth() && !opts.enable_cleartext_plugin());
+                assert!(slot.is_none(), "preparation never connects");
+                Ok(())
+            })
+        })
+        .await
+        .expect("worker plaintext preparation");
+    worker
+        .shutdown()
+        .await
+        .expect("plaintext preparation worker joined");
+}
+
 /// Scenario: Native errors contain secrets, SQL, endpoints, or TLS errors wrapped as ordinary I/O.
 /// Guarantees: Classification retains no raw text; only transient availability can be retried after cleanup.
 #[test]
@@ -327,6 +375,7 @@ fn native_errors_are_redacted_and_classified() {
         (4031, MySqlSessionError::Unavailable),
         (1153, MySqlSessionError::Limit),
         (3024, MySqlSessionError::StatementDeadline),
+        (3159, MySqlSessionError::Tls),
         (1064, MySqlSessionError::Statement),
     ] {
         let error = MySqlSessionError::from(mysql_async::Error::Server(mysql_async::ServerError {
@@ -505,22 +554,39 @@ async fn connection_deadlines_are_availability() {
 }
 
 /// Scenario: No crypto provider has been installed in an isolated process.
-/// Guarantees: Worker-local preparation fails explicitly rather than choosing a driver-default TLS backend.
+/// Guarantees: Verified TLS fails explicitly before credential acquisition or root loading, while explicit plaintext preparation requires no provider.
 #[tokio::test]
 async fn installed_provider_is_required() {
     const CHILD: &str = "MYSQL_PREPARATION_PROVIDER_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-        assert!(matches!(
-            MySqlSession::new(LIMIT),
+        let provider = Credentials::new(credential());
+        let mut session = Owned::new(LIMIT);
+        assert_eq!(
+            session
+                .connect(&operation(), &config(serde_json::json!({})), &provider)
+                .await,
             Err(MySqlSessionError::TlsProvider)
-        ));
+        );
+        assert_eq!(provider.calls.get(), 0);
+        session
+            .shutdown()
+            .await
+            .expect("provider-failure session joined");
+
         let mut worker = OwnedWorker::new();
         let scope = operation();
         let work = scope.clone();
         let result = worker
             .run::<(), MySqlSessionError>(&scope, move |_| {
                 Box::pin(async move {
+                    let opts = prepare_mysql_connection_options(
+                        &work,
+                        &config(serde_json::json!({"enabled": false})),
+                        &credential(),
+                    )
+                    .await?;
+                    assert!(opts.ssl_opts().is_none());
                     let _ = prepare_mysql_connection_options(
                         &work,
                         &config(serde_json::json!({})),
@@ -869,10 +935,11 @@ async fn process_buffer_profile_isolated() {
                 assert_eq!(validate_mysql_process_configuration(), Ok(()));
                 assert_eq!(CHECKED_BUFFER_PROFILE.get(), Some(&expected));
                 assert_eq!(record_buffer_profile(expected), Ok(()));
-                assert!(matches!(
-                    MySqlSession::new(LIMIT),
-                    Err(MySqlSessionError::TlsProvider)
-                ));
+                let mut session = Owned::new(LIMIT);
+                session
+                    .shutdown()
+                    .await
+                    .expect("valid profile session joined");
                 assert!(rustls::crypto::CryptoProvider::get_default().is_none());
             }
             "invalid" | "changed" => {

@@ -47,7 +47,7 @@ impl MySqlReceiverConfig {
         &self.source_id
     }
 
-    /// Returns the endpoint and mandatory verified-TLS settings, without credentials.
+    /// Returns the endpoint and secure-by-default TLS settings, without credentials.
     #[must_use]
     pub const fn connection(&self) -> &MySqlConnectionConfig {
         &self.connection
@@ -136,7 +136,7 @@ impl MySqlReceiverConfig {
     }
 }
 
-/// Explicit TCP endpoint and TLS trust settings; verification cannot be disabled.
+/// Explicit TCP endpoint and secure-by-default TLS settings; certificate verification cannot be bypassed when TLS is enabled.
 #[derive(Clone)]
 pub struct MySqlConnectionConfig {
     host: String,
@@ -187,6 +187,14 @@ impl MySqlConnectionConfig {
     #[must_use]
     pub const fn connect_timeout(&self) -> Duration {
         self.connect_timeout
+    }
+
+    /// Returns whether verified TLS is required, with no fallback to a non-TLS connection.
+    ///
+    /// False requests an unencrypted connection for isolated testing, which MySQL server policy may refuse.
+    #[must_use]
+    pub const fn tls_enabled(&self) -> bool {
+        self.tls.enabled
     }
 
     /// Returns an optional PEM CA path; preparation never reads the file.
@@ -247,6 +255,12 @@ impl TryFrom<RawConnectionConfig> for MySqlConnectionConfig {
                 "connection.tls.server_name_override must be a DNS name or IP address",
             )?;
         }
+        if !raw.tls.enabled && (raw.tls.ca_file.is_some() || raw.tls.server_name_override.is_some())
+        {
+            return Err(MySqlConfigError::new(
+                "connection.tls.enabled=false cannot be combined with ca_file or server_name_override",
+            ));
+        }
         Ok(Self {
             host: raw.host,
             port: raw.port,
@@ -270,13 +284,25 @@ fn validate_timeout(value: Duration, message: &'static str) -> Result<(), MySqlC
     Ok(())
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TlsConfig {
+    #[serde(default = "default_tls_enabled")]
+    enabled: bool,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     ca_file: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     server_name_override: Option<String>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_tls_enabled(),
+            ca_file: None,
+            server_name_override: None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -345,6 +371,9 @@ impl QueryConfig {
 
 const fn default_port() -> u16 {
     3306
+}
+const fn default_tls_enabled() -> bool {
+    true
 }
 const fn default_connect_timeout() -> Duration {
     Duration::from_secs(10)

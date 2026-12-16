@@ -73,6 +73,7 @@ fn defaults_expose_preparation_contract() {
         config.connection().connect_timeout(),
         Duration::from_secs(10)
     );
+    assert!(config.connection().tls_enabled());
     assert_eq!(config.connection().ca_file(), None);
     assert_eq!(config.connection().server_name_override(), None);
     assert_eq!(config.polling().interval, Duration::from_secs(60));
@@ -287,11 +288,79 @@ fn connection_preparation_preserves_verified_tls_settings() {
         .unwrap();
         assert_eq!(connection.host(), expected);
         assert_eq!(connection.port(), 65535);
+        assert!(connection.tls_enabled());
         assert_eq!(connection.ca_file(), Some(Path::new("missing-ca.pem")));
         assert_eq!(
             connection.server_name_override(),
             Some("mysql.example.test")
         );
+    }
+}
+
+/// Scenario: TLS is omitted, empty, explicitly enabled, or disabled with and without CA/identity overrides.
+/// Guarantees: Verified TLS defaults on, plaintext requires explicit opt-out without CA/override fields, and non-boolean values fail redacted.
+#[test]
+fn tls_enablement_defaults_and_option_combinations() {
+    for tls in [None, Some(json!({})), Some(json!({"enabled": true}))] {
+        let mut raw = composite();
+        if let Some(tls) = tls {
+            raw["connection"]["tls"] = tls;
+        }
+        let direct: MySqlConnectionConfig =
+            serde_json::from_value(raw["connection"].clone()).unwrap();
+        let config = parse(raw);
+        assert!(direct.tls_enabled());
+        assert!(config.connection().tls_enabled());
+        assert_eq!(config.connection().ca_file(), None);
+        assert_eq!(config.connection().server_name_override(), None);
+    }
+
+    for enabled in [false, true] {
+        for ca in [false, true] {
+            for override_name in [false, true] {
+                let mut tls = json!({"enabled": enabled});
+                if ca {
+                    tls["ca_file"] = json!("SENSITIVE-CA.pem");
+                }
+                if override_name {
+                    tls["server_name_override"] = json!("SENSITIVE.EXAMPLE.TEST");
+                }
+                let mut raw = composite();
+                raw["connection"]["tls"] = tls;
+                let valid = enabled || (!ca && !override_name);
+                if valid {
+                    let config = parse(raw);
+                    assert_eq!(config.connection().tls_enabled(), enabled);
+                    assert_eq!(
+                        config.connection().ca_file(),
+                        ca.then_some(Path::new("SENSITIVE-CA.pem"))
+                    );
+                    assert_eq!(
+                        config.connection().server_name_override(),
+                        override_name.then_some("sensitive.example.test")
+                    );
+                } else {
+                    let message = rejects(raw);
+                    assert!(message.contains("connection.tls.enabled=false"));
+                    assert!(!message.contains("SENSITIVE"));
+                    assert!(!message.contains("sensitive"));
+                }
+            }
+        }
+    }
+
+    for invalid in [
+        Value::Null,
+        json!("true"),
+        json!("false"),
+        json!(0),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        let mut raw = composite();
+        raw["connection"]["tls"] = json!({"enabled": invalid});
+        _ = rejects(raw);
     }
 }
 
@@ -390,7 +459,7 @@ fn unknown_and_insecure_fields_are_rejected() {
         _ = rejects(raw);
     }
     for field in [
-        "enabled",
+        "enable",
         "insecure",
         "trust_server_certificate",
         "skip_verify",
@@ -410,7 +479,8 @@ fn explicit_nulls_are_rejected() {
     let mut base = composite();
     base["connection"]["port"] = json!(3306);
     base["connection"]["connect_timeout"] = json!("10s");
-    base["connection"]["tls"] = json!({"ca_file": "ca.pem", "server_name_override": "db.test"});
+    base["connection"]["tls"] =
+        json!({"enabled": true, "ca_file": "ca.pem", "server_name_override": "db.test"});
     base["query"]["interval"] = json!("60s");
     base["query"]["timeout"] = json!("30s");
     base["query"]["fetch_size_rows"] = json!(300);
@@ -425,6 +495,7 @@ fn explicit_nulls_are_rejected() {
         "/connection/database",
         "/connection/connect_timeout",
         "/connection/tls",
+        "/connection/tls/enabled",
         "/connection/tls/ca_file",
         "/connection/tls/server_name_override",
         "/query",
