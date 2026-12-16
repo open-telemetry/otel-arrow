@@ -10,9 +10,16 @@
 		
 		
 		
-			<lastBuildDate>Mon, 07 Dec 2026 00:00:00 +0000</lastBuildDate>
+			<lastBuildDate>Fri, 11 Dec 2026 00:00:00 +0000</lastBuildDate>
 		
 			<atom:link href="https://open-telemetry.github.io/otel-arrow/blog/index.xml" rel="self" type="application/rss+xml" />
+			<item>
+				<title>Zero-copy telemetry transport with OpenTelemetry and Apache Arrow</title>
+				<link>https://open-telemetry.github.io/otel-arrow/blog/otap-zero-copy/</link>
+				<pubDate>Fri, 11 Dec 2026 00:00:00 +0000</pubDate>
+				<guid>https://open-telemetry.github.io/otel-arrow/blog/otap-zero-copy/</guid>
+				<description>&lt;p&gt;By &lt;a href=&#34;https://github.com/jmacd&#34;&gt;Joshua MacDonald&lt;/a&gt; (Microsoft, project maintainer)&lt;/p&gt;&#xA;&lt;p&gt;We designed the OpenTelemetry Arrow Protocol (OTAP) for&#xA;high-performance telemetry transport. The illustrations below show&#xA;how the OpenTelemetry Protocol (OTLP) and OTAP represent the same&#xA;three log records. Select any diagram to see it at full size.&lt;/p&gt;&#xA;&lt;h2 id=&#34;otlp-message-oriented-telemetry-exchange&#34;&gt;OTLP: message-oriented telemetry exchange&lt;/h2&gt;&#xA;&lt;p&gt;The &lt;a href=&#34;https://opentelemetry.io/docs/specs/otlp/&#34;&gt;OpenTelemetry Protocol&lt;/a&gt; specifies how to encode and&#xA;exchange OpenTelemetry data. These illustrations show the binary&#xA;&lt;a href=&#34;https://protobuf.dev/overview/&#34;&gt;Protocol Buffers&lt;/a&gt; representation.&lt;/p&gt;&#xA;&lt;p&gt;OTLP groups &lt;a href=&#34;https://opentelemetry.io/docs/specs/otel/logs/&#34;&gt;log records&lt;/a&gt; by &lt;a href=&#34;https://opentelemetry.io/docs/concepts/resources/&#34;&gt;Resource&lt;/a&gt; and within&#xA;each resource by &lt;a href=&#34;https://opentelemetry.io/docs/concepts/instrumentation-scope/&#34;&gt;Instrumentation Scope&lt;/a&gt;. Using the Protocol&#xA;Buffers compiler, we can generate code to marshal and unmarshal these&#xA;records as message objects.&lt;/p&gt;</description>
+			</item>
 			<item>
 				<title>Smaller compressed logs, same OTLP fields</title>
 				<link>https://open-telemetry.github.io/otel-arrow/blog/otlp-log-field-order/</link>

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zero-copy telemetry transport with OpenTelemetry and Apache Arrow | OpenTelemetry Arrow</title>
+  
+  <link rel="alternate" type="application/rss&#43;xml" title="OTel-Arrow Blog" href="https://open-telemetry.github.io/otel-arrow/blog/index.xml">
+  
+  <style>
+    :root { color-scheme: light; font: 110%/1.65 system-ui, sans-serif; color: #172f42; background: #fcfbf7; }
+    body { max-width: 46rem; margin: auto; padding: 1.25rem; }
+    header { border-bottom: 2px solid #d5a43d; padding-bottom: .8rem; }
+    header a { color: inherit; font-weight: 650; }
+    main { padding: 2rem 0; }
+    h1, h2 { line-height: 1.18; }
+    h1 { font-size: clamp(2rem, 6vw, 3.2rem); margin: .4em 0; }
+    a { color: #075979; text-underline-offset: .15em; }
+    time { color: #455867; font-size: .9rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { padding: .5em; border-bottom: 1px solid #bfcbd0; text-align: left; }
+    img { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body>
+  <header><a href="/otel-arrow/blog/">OTel-Arrow Blog</a></header>
+  <main>
+<article>
+  <time datetime="2026-12-11">December 11, 2026</time>
+  <h1>Zero-copy telemetry transport with OpenTelemetry and Apache Arrow</h1>
+  <p>By <a href="https://github.com/jmacd">Joshua MacDonald</a> (Microsoft, project maintainer)</p>
+<p>We designed the OpenTelemetry Arrow Protocol (OTAP) for
+high-performance telemetry transport. The illustrations below show
+how the OpenTelemetry Protocol (OTLP) and OTAP represent the same
+three log records. Select any diagram to see it at full size.</p>
+<h2 id="otlp-message-oriented-telemetry-exchange">OTLP: message-oriented telemetry exchange</h2>
+<p>The <a href="https://opentelemetry.io/docs/specs/otlp/">OpenTelemetry Protocol</a> specifies how to encode and
+exchange OpenTelemetry data. These illustrations show the binary
+<a href="https://protobuf.dev/overview/">Protocol Buffers</a> representation.</p>
+<p>OTLP groups <a href="https://opentelemetry.io/docs/specs/otel/logs/">log records</a> by <a href="https://opentelemetry.io/docs/concepts/resources/">Resource</a> and within
+each resource by <a href="https://opentelemetry.io/docs/concepts/instrumentation-scope/">Instrumentation Scope</a>. Using the Protocol
+Buffers compiler, we can generate code to marshal and unmarshal these
+records as message objects.</p>
+<p>Here are two small OTLP Logs export requests.</p>
+<p><a href="/otel-arrow/blog/otap-zero-copy/otlp-bytes.svg"><img src="/otel-arrow/blog/otap-zero-copy/otlp-bytes.svg" alt="OTLP bytes grouped by resource, scope, and log record"></a></p>
+<h2 id="otap-column-oriented-telemetry-exchange">OTAP: column-oriented telemetry exchange</h2>
+<p>The <a href="https://github.com/open-telemetry/otel-arrow/blob/main/docs/otap-spec.md">OpenTelemetry Arrow Protocol</a> represents telemetry
+as a set of related <a href="https://arrow.apache.org/">Apache Arrow</a> record batches. OTAP
+exporters and receivers exchange <a href="https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format">Arrow IPC</a> streams
+inside Protocol Buffers messages over gRPC streams.</p>
+<p>Here are the same three log records in one OTAP batch. The diagram
+shows selected columns from its four Apache Arrow record batches.</p>
+<p><a href="/otel-arrow/blog/otap-zero-copy/otap-tables.svg"><img src="/otel-arrow/blog/otap-zero-copy/otap-tables.svg" alt="Log records and their resource, scope, and log attributes"></a></p>
+<blockquote>
+<p>Note:
+OTAP aims for 100% round-trip compatibility with OTLP.
+<a href="https://github.com/open-telemetry/otel-arrow/issues/5146">See the OTLP / OTAP compatibility tracking issue.</a></p>
+</blockquote>
+<h2 id="zero-copy-in-otel-arrow-dataflow-engine">Zero copy in OTel-Arrow Dataflow Engine</h2>
+<p>Working with OTLP means first we decompress the data into a stream of
+bytes, then we unmarshal it meaning to decode and copy the contents
+into relatively many message objects.</p>
+<p>With the Arrow IPC stream format, we decompress bytes directly from
+the network directly into a usable form. With the Arrow format
+designed for direct memory access, OTAP batches can be decoded into
+relatively few arrays and used in computation without an intermediate
+representation.</p>
+<p>In the <a href="https://github.com/open-telemetry/otel-arrow/blob/main/rust/otap-dataflow/crates/quiver/README.md">Quiver</a> library, we use the Arrow IPC file format to
+store uncompressed bytes directly in the form they will be
+used. Quiver consumers receive OTAP batches through memory-mapped file
+access.</p>
+<p>OTAP is the preferred intermediate form in the <a href="https://github.com/open-telemetry/otel-arrow/blob/main/README.md">OTel-Arrow Dataflow
+Engine</a>. When we receive OTLP bytes in this system, they remain as OTLP
+bytes and pass through the pipeline until conversion is necessary.
+When we do convert the batch into OTAP, we &ldquo;transpose unmarshal&rdquo;
+directly from bytes into columns. When we convert back into OTLP, we do
+so directly from columns to bytes.</p>
+<p><a href="/otel-arrow/blog/otap-zero-copy/decode-paths.svg"><img src="/otel-arrow/blog/otap-zero-copy/decode-paths.svg" alt="Message objects, OTLP pass-through, and direct conversion"></a></p>
+<blockquote>
+<p>Note:
+These images were originally presented at Observability Summit 2026
+with <a href="https://github.com/cijothomas">Cijo Thomas</a>, from the <a href="https://cijothomas.github.io/pipeline-conversion-cost-slides/">slides</a>.</p>
+</blockquote>
+
+</article>
+</main>
+</body>
+</html>
