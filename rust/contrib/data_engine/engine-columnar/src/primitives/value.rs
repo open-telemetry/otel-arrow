@@ -11,6 +11,8 @@ use regex::Regex;
 use crate::selection::*;
 use crate::*;
 
+/// A stored value whose equality preserves floating-point bits and timestamp offsets.
+/// Query equality is defined separately by `Value::are_values_equal`.
 #[derive(Debug, Clone)]
 pub enum ValueOrRef<'a> {
     Array(ArrayValueOrRef<'a>),
@@ -132,6 +134,7 @@ impl Hash for ValueOrRef<'_> {
             ValueOrRef::DateTime(d) => {
                 [4].hash(state);
                 d.hash(state);
+                d.offset().hash(state);
             }
             ValueOrRef::TimeSpan(t) => {
                 [5].hash(state);
@@ -175,7 +178,7 @@ impl PartialEq for ValueOrRef<'_> {
                 _ => false,
             },
             ValueOrRef::DateTime(d) => match other {
-                ValueOrRef::DateTime(o) => *d == *o,
+                ValueOrRef::DateTime(o) => *d == *o && d.offset() == o.offset(),
                 _ => false,
             },
             ValueOrRef::TimeSpan(t) => match other {
@@ -276,6 +279,49 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    /// Scenario: Equal timestamp instants have different offsets, directly or inside owned and borrowed maps and arrays.
+    /// Guarantees: Storage distinguishes offsets and deduplicates equivalent wrappers, while query equality still compares instants.
+    #[test]
+    fn timestamp_storage_identity_preserves_offsets_and_query_equality() {
+        let utc = DateTime::parse_from_rfc3339("2024-01-01T00:00:00.123456789Z").unwrap();
+        let shifted = DateTime::parse_from_rfc3339("2024-01-01T01:00:00.123456789+01:00").unwrap();
+        let location = QueryLocation::new_fake();
+        for kind in ["datetime", "map", "array", "map_array"] {
+            let wrap = |timestamp| {
+                let value = ValueOrRef::DateTime(timestamp);
+                match kind {
+                    "datetime" => value,
+                    "map" => ValueOrRef::Map([("timestamp".into(), value)].into()),
+                    "array" => ValueOrRef::Array([value].into()),
+                    "map_array" => ValueOrRef::Map(
+                        [("timestamp".into(), ValueOrRef::Array([value].into()))].into(),
+                    ),
+                    _ => unreachable!(),
+                }
+            };
+            let original = wrap(utc);
+            let replacement = wrap(shifted);
+            assert!(
+                Value::are_values_equal(
+                    &location,
+                    &original.to_value(),
+                    &replacement.to_value(),
+                    false,
+                )
+                .unwrap(),
+                "{kind}",
+            );
+            assert_ne!(original, replacement, "{kind}");
+            let mut values = ValueOrRefSet::default();
+            assert_eq!(values.insert_full(original.clone()), (0, true));
+            assert_eq!(
+                values.insert_full(ValueOrRef::from(original.to_value())),
+                (0, false),
+            );
+            assert_eq!(values.insert_full(replacement), (1, true));
+        }
+    }
 
     /// Scenario: Missing parents or absent deletions are reached through shared maps and arrays.
     /// Guarantees: No-op writes preserve the original map allocation and do not evaluate unreachable selectors.

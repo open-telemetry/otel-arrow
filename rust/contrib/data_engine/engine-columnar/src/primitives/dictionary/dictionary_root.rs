@@ -1095,6 +1095,179 @@ mod tests {
         ValueOrRef::Array(ArrayValueOrRef::Owned(OwnedArrayValue::from(values).into()))
     }
 
+    /// Scenario: Filtered scalar or indexed replacements change only the offset of timestamps, directly or through nested map/array paths.
+    /// Guarantees: Cached writes preserve requested offsets and instants without changing unselected rows, shared sources, key types, or row counts.
+    #[test]
+    fn timestamp_storage_updates_preserve_selected_and_shared_offsets() {
+        fn timestamp(value: Value<'_>) -> chrono::DateTime<chrono::FixedOffset> {
+            match value {
+                Value::DateTime(value) => value.get_value(),
+                Value::Map(value) => timestamp(value.get("x").unwrap().to_value()),
+                Value::Array(value) => timestamp(value.get(0).unwrap().to_value()),
+                _ => panic!("expected a timestamp or a container holding one"),
+            }
+        }
+
+        let rows = 16;
+        let utc = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00.123456789Z").unwrap();
+        let shifted =
+            chrono::DateTime::parse_from_rfc3339("2024-01-01T01:00:00.123456789+01:00").unwrap();
+        let other =
+            chrono::DateTime::parse_from_rfc3339("2023-12-31T19:00:00.123456789-05:00").unwrap();
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let sparse = RoaringBitmap::from_iter([1, 2, 5, 6]);
+        let dense = RoaringBitmap::from_iter(1..13);
+        for kind in ["datetime", "map", "array", "map_array"] {
+            let wrap = |timestamp| {
+                let value = ValueOrRef::DateTime(timestamp);
+                match kind {
+                    "datetime" => value,
+                    "map" => map_value(value),
+                    "array" => array_value(vec![value]),
+                    "map_array" => map_value(array_value(vec![value])),
+                    _ => unreachable!(),
+                }
+            };
+            let source = Dictionary::new_scalar(DictionaryKeyType::Int8, rows, wrap(utc));
+            for nested in [false, true] {
+                if nested && kind == "datetime" {
+                    continue;
+                }
+                let mut path = vec![];
+                if matches!(kind, "map" | "map_array") {
+                    path.push(ColumnarEngineSelectionPath::Key {
+                        expression: &expression,
+                        value: StringValueOrRef::new_ref("x"),
+                    });
+                }
+                if matches!(kind, "array" | "map_array") {
+                    path.push(ColumnarEngineSelectionPath::Index {
+                        expression: &expression,
+                        value: 0,
+                    });
+                }
+                let replacements = [shifted, other].map(|timestamp| {
+                    if nested {
+                        ValueOrRef::DateTime(timestamp)
+                    } else {
+                        wrap(timestamp)
+                    }
+                });
+                for replacement in [
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, rows, replacements[0].clone()),
+                    Dictionary::new(
+                        Int8Array::from((0..rows).map(|row| (row % 2) as i8).collect::<Vec<_>>())
+                            .into(),
+                        replacements.to_vec().into(),
+                    )
+                    .unwrap(),
+                ] {
+                    for filter in [&sparse, &dense] {
+                        let output = if nested {
+                            source.clone().with_values_and_path(
+                                &receiver,
+                                Some(filter),
+                                &path,
+                                &replacement,
+                            )
+                        } else {
+                            source.clone().with_values(
+                                &receiver.bind(&expression),
+                                Some(filter),
+                                &replacement,
+                            )
+                        };
+                        assert_eq!(output.len(), rows);
+                        assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                        for row in 0..rows {
+                            let expected = if filter.contains(row as u32) {
+                                timestamp(replacement.get_value(row).unwrap().to_value())
+                            } else {
+                                utc
+                            };
+                            let actual = timestamp(output.get_value(row).unwrap().to_value());
+                            assert_eq!(actual, expected, "{kind}, nested={nested}, row={row}");
+                            assert_eq!(
+                                actual.offset(),
+                                expected.offset(),
+                                "{kind}, nested={nested}, row={row}",
+                            );
+                            let original = timestamp(source.get_value(row).unwrap().to_value());
+                            assert_eq!(original, utc);
+                            assert_eq!(original.offset(), utc.offset());
+                        }
+                        assert!(diagnostics.borrow().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: Implicit or nullable materialized sources store multiple offsets of the same instant alongside duplicate entries.
+    /// Guarantees: Empty filters and writes to other rows preserve each source offset when normalizing values and remapping keys.
+    #[test]
+    fn timestamp_storage_normalization_preserves_source_offsets() {
+        let utc = chrono::DateTime::parse_from_rfc3339("2024-01-01T00:00:00Z").unwrap();
+        let shifted = chrono::DateTime::parse_from_rfc3339("2024-01-01T01:00:00+01:00").unwrap();
+        let values: DictionaryValueArray<'_> = vec![
+            ValueOrRef::DateTime(utc),
+            ValueOrRef::DateTime(shifted),
+            ValueOrRef::DateTime(utc),
+        ]
+        .into();
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let empty = RoaringBitmap::new();
+        let sparse = RoaringBitmap::from_iter([2]);
+        for source in [
+            Dictionary::new_unique_values(DictionaryKeyType::Int8, values.clone()),
+            Dictionary::new(
+                Int8Array::from(vec![Some(0), Some(1), Some(2), None]).into(),
+                values,
+            )
+            .unwrap(),
+        ] {
+            let replacement = Dictionary::new_scalar(
+                DictionaryKeyType::Int8,
+                source.len(),
+                ValueOrRef::Integer(7),
+            );
+            for filter in [&empty, &sparse] {
+                let output = source.clone().with_values(
+                    &receiver.bind(&expression),
+                    Some(filter),
+                    &replacement,
+                );
+                assert_eq!(output.len(), source.len());
+                assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                for row in 0..source.len() {
+                    let expected = if filter.contains(row as u32) {
+                        ValueOrRef::Integer(7)
+                    } else {
+                        source.get_value(row).unwrap()
+                    };
+                    let actual = output.get_value(row).unwrap();
+                    assert_eq!(actual, expected);
+                    if let (ValueOrRef::DateTime(actual), ValueOrRef::DateTime(expected)) =
+                        (actual, expected)
+                    {
+                        assert_eq!(actual.offset(), expected.offset());
+                    }
+                }
+                assert!(diagnostics.borrow().is_empty());
+            }
+        }
+    }
+
     /// Scenario: Materialized keys describe all-null rows, uniform maps, or uniform conversion failures.
     /// Guarantees: Constant paths broadcast only non-null rows, unused inputs stay silent, and source failures retain attribution.
     #[test]
