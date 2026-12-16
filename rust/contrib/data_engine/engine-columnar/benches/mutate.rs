@@ -109,6 +109,163 @@ fn bench_replacements(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_replacement_cardinality(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let source = common::indexed(rows, common::integers(16), 16, 0);
+    let sparse = (0..rows)
+        .step_by(64)
+        .map(|row| u32::try_from(row).expect("fixture row fits u32"))
+        .collect::<RoaringBitmap>();
+    let mut group = c.benchmark_group("mutate/replacement_cardinality");
+    for cardinality in [64, 1_024, rows] {
+        let replacement = common::indexed(
+            rows,
+            Int64Array::from(
+                (0..cardinality)
+                    .map(|index| 100 + i64::try_from(index).expect("fixture index fits i64"))
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+            cardinality,
+            0,
+        );
+        for (name, filter) in [("full", None), ("sparse", Some(&sparse))] {
+            assert_output(
+                source.clone().with_values(&receiver, filter, &replacement),
+                &source,
+                |row| {
+                    if filter.is_none_or(|filter| {
+                        filter.contains(u32::try_from(row).expect("fixture row fits u32"))
+                    }) {
+                        ValueOrRef::Integer(
+                            100 + i64::try_from(row % cardinality).expect("fixture index fits i64"),
+                        )
+                    } else {
+                        source.get_value(row).expect("valid source")
+                    }
+                },
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.throughput(Throughput::Elements(
+                filter.map_or(rows as u64, RoaringBitmap::len),
+            ));
+            group.bench_function(BenchmarkId::new(cardinality.to_string(), name), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values(
+                        &receiver,
+                        black_box(filter),
+                        black_box(&replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+fn bench_constant_roots(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let mut group = c.benchmark_group("mutate/constant_root");
+    group.throughput(Throughput::Elements(rows as u64));
+    for kind in ["map", "array", "nested"] {
+        let make_value = |id, target| {
+            let id_value = ValueOrRef::Integer(i64::try_from(id).expect("fixture id fits i64"));
+            match kind {
+                "map" => map_value(id, target, 0),
+                "array" => ValueOrRef::Array([id_value, ValueOrRef::Integer(target)].into()),
+                "nested" => ValueOrRef::Map(
+                    [
+                        ("id".into(), id_value),
+                        (
+                            LONG_KEY.into(),
+                            ValueOrRef::Array([ValueOrRef::Integer(target)].into()),
+                        ),
+                    ]
+                    .into(),
+                ),
+                _ => unreachable!("known fixture kind"),
+            }
+        };
+        let mut path = vec![ColumnarEngineSelectionPath::Dictionary {
+            expression: &expression,
+            value: Dictionary::new_scalar(
+                DictionaryKeyType::Int32,
+                rows,
+                if kind == "array" {
+                    ValueOrRef::Integer(1)
+                } else {
+                    ValueOrRef::String(StringValueOrRef::new_ref(LONG_KEY))
+                },
+            ),
+        }];
+        if kind == "nested" {
+            path.push(ColumnarEngineSelectionPath::Dictionary {
+                expression: &expression,
+                value: Dictionary::new_scalar(
+                    DictionaryKeyType::Int32,
+                    rows,
+                    ValueOrRef::Integer(0),
+                ),
+            });
+        }
+        for (storage, source) in [
+            (
+                "scalar",
+                Dictionary::new_scalar(DictionaryKeyType::Int32, rows, make_value(0, 0)),
+            ),
+            (
+                "indexed",
+                common::indexed(
+                    rows,
+                    (0..16)
+                        .map(|id| make_value(id, 0))
+                        .collect::<Vec<_>>()
+                        .into(),
+                    16,
+                    0,
+                ),
+            ),
+        ] {
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, None, &path, &replacement),
+                &source,
+                |row| make_value(if storage == "scalar" { 0 } else { row % 16 }, 7),
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(kind, storage), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values_and_path(
+                        &receiver,
+                        None,
+                        black_box(&path),
+                        black_box(&replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_path_updates(c: &mut Criterion) {
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
     let diagnostics = RefCell::new(Vec::new());
@@ -509,6 +666,13 @@ fn bench_shared_set_filters(c: &mut Criterion) {
     }];
     let mut group = c.benchmark_group("mutate/shared_set");
     group.throughput(Throughput::Elements(rows as u64));
+    let DictionaryValueArray::Set(values) = sources[0].1.values() else {
+        panic!("shared-set fixture must use interned values");
+    };
+    assert_eq!(&values.as_ref().clone(), values.as_ref());
+    group.bench_function("clone_values", |b| {
+        b.iter(|| black_box(values.as_ref().clone()));
+    });
     for (name, source) in sources {
         for (operation, nested, filter) in [
             ("replace", false, &empty),
@@ -1247,6 +1411,8 @@ fn bench_conversion_caches(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_replacements,
+    bench_replacement_cardinality,
+    bench_constant_roots,
     bench_path_updates,
     bench_filtered_scalars,
     bench_source_failures,
