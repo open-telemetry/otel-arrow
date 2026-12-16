@@ -175,6 +175,39 @@ impl DictionaryKeyArray {
             .finish()
     }
 
+    /// Copies unchanged indexes and validity, materializing implicit unique keys if necessary.
+    /// The output type must match the source key type.
+    pub(crate) fn copy_key_builder<KOutput: ArrowDictionaryKeyType>(
+        &self,
+    ) -> Option<DictionaryKeyArrayBuilder<KOutput>> {
+        if let Self::UniqueValues(keys) = self {
+            let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.length);
+            for (index, value) in builder
+                .key_buffer
+                .typed_data_mut::<KOutput::Native>()
+                .iter_mut()
+                .enumerate()
+            {
+                *value = KOutput::Native::from_usize(index)
+                    .expect("implicit indexes fit the declared key type");
+            }
+            return Some(builder);
+        }
+        let Self::KeyArray(array) = self else {
+            return None;
+        };
+        Some(match array {
+            DictionaryArrowKeyArray::UInt8(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt16(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt32(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt64(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int8(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int16(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int32(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int64(array) => copy_key_array::<_, KOutput>(array),
+        })
+    }
+
     /// Uses the same checked key conversion and aggregated overflow warnings as transforms.
     pub(crate) fn into_key_builder<
         'a,
@@ -313,18 +346,7 @@ fn key_array_into_key_builder<
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
         )
     {
-        let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
-        builder
-            .key_buffer
-            .as_slice_mut()
-            .copy_from_slice(keys.values().inner().as_slice());
-        builder.null_buffer = keys.nulls().map(|nulls| {
-            let validity = nulls.inner().sliced();
-            let mut buffer = MutableBuffer::new(validity.len());
-            buffer.extend_from_slice(validity.as_slice());
-            buffer
-        });
-        return builder;
+        return copy_key_array::<KInput, KOutput>(keys);
     }
     if keys.null_count() == 0 {
         keys_into_key_builder(
@@ -342,6 +364,24 @@ fn key_array_into_key_builder<
             lookup,
         )
     }
+}
+
+fn copy_key_array<KInput: ArrowDictionaryKeyType, KOutput: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<KInput>,
+) -> DictionaryKeyArrayBuilder<KOutput> {
+    assert_eq!(KInput::DATA_TYPE, KOutput::DATA_TYPE);
+    let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
+    builder
+        .key_buffer
+        .as_slice_mut()
+        .copy_from_slice(keys.values().inner().as_slice());
+    builder.null_buffer = keys.nulls().map(|nulls| {
+        let validity = nulls.inner().sliced();
+        let mut buffer = MutableBuffer::new(validity.len());
+        buffer.extend_from_slice(validity.as_slice());
+        buffer
+    });
+    builder
 }
 
 #[inline]
@@ -655,7 +695,16 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
     }
 
     pub fn has_nulls(&self) -> bool {
-        self.null_buffer.is_some()
+        // Sparse replacements can fill every null in a copied bitmap.
+        self.null_buffer.as_ref().is_some_and(|buffer| {
+            arrow::util::bit_chunk_iterator::UnalignedBitChunk::new(
+                buffer.as_slice(),
+                0,
+                self.key_length,
+            )
+            .count_ones()
+                != self.key_length
+        })
     }
 
     pub fn finish(self) -> PrimitiveArray<K> {
@@ -710,6 +759,18 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayWriter<'_, K> {
         value_index: K::Native,
     ) {
         unsafe { *self.key_builder.add(key_index) = value_index }
+    }
+
+    /// Marks an existing copied key as valid after assigning its new index.
+    ///
+    /// # Safety
+    ///
+    /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    pub unsafe fn set_valid_unchecked(&mut self, key_index: usize) {
+        if let Some(buffer) = self.null_buffer {
+            let ptr = buffer.typed_data_mut::<u8>().as_mut_ptr();
+            unsafe { *ptr.add(key_index / 8) |= 1 << (key_index % 8) };
+        }
     }
 
     /// # Safety

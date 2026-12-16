@@ -529,6 +529,80 @@ mod tests {
         assert!(diagnostics.borrow().is_empty());
     }
 
+    /// Scenario: Shared map and array parents are assigned their identical Rc-backed map or array child.
+    /// Guarantees: Identity no-ops retain the original parent allocation while distinct replacement containers still update the child.
+    #[test]
+    fn scalar_path_updates_skip_identical_container_writes() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        for child_is_map in [false, true] {
+            let make_child = |value| {
+                if child_is_map {
+                    ValueOrRef::Map([("x".into(), ValueOrRef::Integer(value))].into())
+                } else {
+                    ValueOrRef::Array([ValueOrRef::Integer(value)].into())
+                }
+            };
+            let child = make_child(0);
+            for parent_is_map in [false, true] {
+                let (original, path) = if parent_is_map {
+                    (
+                        ValueOrRef::Map([("leaf".into(), child.clone())].into()),
+                        ColumnarEngineSelectionPath::Key {
+                            expression: &expression,
+                            value: StringValueOrRef::new_ref("leaf"),
+                        },
+                    )
+                } else {
+                    (
+                        ValueOrRef::Array([child.clone()].into()),
+                        ColumnarEngineSelectionPath::Index {
+                            expression: &expression,
+                            value: 0,
+                        },
+                    )
+                };
+                let mut output = original.clone();
+                output.with_value_and_path(&receiver, std::slice::from_ref(&path), child.clone());
+                match (&original, &output) {
+                    (
+                        ValueOrRef::Map(MapValueOrRef::Owned(original)),
+                        ValueOrRef::Map(MapValueOrRef::Owned(output)),
+                    ) => assert!(Rc::ptr_eq(original, output)),
+                    (
+                        ValueOrRef::Array(ArrayValueOrRef::Owned(original)),
+                        ValueOrRef::Array(ArrayValueOrRef::Owned(output)),
+                    ) => assert!(Rc::ptr_eq(original, output)),
+                    _ => panic!("expected matching owned containers"),
+                }
+                assert_eq!(output, original);
+                let replacement = make_child(7);
+                output.with_value_and_path(&receiver, &[path], replacement.clone());
+                let actual = match output {
+                    ValueOrRef::Map(MapValueOrRef::Owned(map)) => map.get_values()["leaf"].clone(),
+                    ValueOrRef::Array(ArrayValueOrRef::Owned(array)) => {
+                        array.get_values()[0].clone()
+                    }
+                    _ => panic!("expected owned parent"),
+                };
+                assert_eq!(actual, replacement);
+                let unchanged = match original {
+                    ValueOrRef::Map(MapValueOrRef::Owned(map)) => map.get_values()["leaf"].clone(),
+                    ValueOrRef::Array(ArrayValueOrRef::Owned(array)) => {
+                        array.get_values()[0].clone()
+                    }
+                    _ => panic!("expected owned parent"),
+                };
+                assert_eq!(unchanged, child);
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
     /// Scenario: Scalar updates use map and array accessors on values of the wrong type.
     /// Guarantees: The source remains unchanged and warnings describe the source type, not the replacement type.
     #[test]

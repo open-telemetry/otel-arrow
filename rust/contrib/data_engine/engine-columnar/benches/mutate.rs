@@ -656,6 +656,293 @@ fn bench_scalar_map_keys(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_materialized_constants(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let mut group = c.benchmark_group("mutate/materialized_constant");
+    for (name, source, expected) in [
+        (
+            "null_keys",
+            Dictionary::new(
+                Int32Array::new_null(rows).into(),
+                UInt64Array::from(vec![u64::MAX; 4_096]).into(),
+            )
+            .expect("valid null keys"),
+            ValueOrRef::Null,
+        ),
+        (
+            "uniform_map",
+            Dictionary::new(
+                Int32Array::from(vec![0; rows]).into(),
+                vec![map_value(0, 0, 0)].into(),
+            )
+            .expect("valid uniform keys"),
+            map_value(0, 7, 0),
+        ),
+    ] {
+        for (level_name, level) in [
+            ("warn", ColumnarEngineDiagnosticLevel::Warn),
+            ("error", ColumnarEngineDiagnosticLevel::Error),
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, None, &path, &replacement),
+                &source,
+                |_| expected.clone(),
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(name, level_name), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values_and_path(
+                        &receiver,
+                        None,
+                        black_box(&path),
+                        black_box(&replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+fn bench_sparse_key_patches(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let filter = (63..rows)
+        .step_by(64)
+        .map(|row| u32::try_from(row).expect("fixture row fits u32"))
+        .collect::<RoaringBitmap>();
+    let originals = (0..16).map(|id| map_value(id, 0, 0)).collect::<Vec<_>>();
+    let updated = (0..16).map(|id| map_value(id, 7, 0)).collect::<Vec<_>>();
+    let mut group = c.benchmark_group("mutate/sparse_patch");
+    for (key_name, unsigned) in [("signed", false), ("unsigned", true)] {
+        for (null_name, nullable) in [("valid", false), ("nullable", true)] {
+            let indexes = (0..rows + 2)
+                .map(|row| {
+                    (!nullable || row % 128 != 0)
+                        .then(|| i32::try_from(row % 16).expect("fixture index fits i32"))
+                })
+                .collect::<Vec<_>>();
+            let keys = if unsigned {
+                UInt32Array::from(
+                    indexes
+                        .iter()
+                        .map(|index| index.map(|index| index as u32))
+                        .collect::<Vec<_>>(),
+                )
+                .slice(1, rows)
+                .into()
+            } else {
+                Int32Array::from(indexes).slice(1, rows).into()
+            };
+            let source =
+                Dictionary::new(keys, originals.clone().into()).expect("valid sliced keys");
+            for (operation, nested) in [("replace", false), ("path", true)] {
+                let apply = |input: Dictionary<'static>| {
+                    if nested {
+                        input.with_values_and_path(&receiver, Some(&filter), &path, &replacement)
+                    } else {
+                        input.with_values(&receiver.bind(&expression), Some(&filter), &replacement)
+                    }
+                };
+                assert_output(apply(source.clone()), &source, |row| {
+                    let selected = filter.contains(u32::try_from(row).expect("row fits u32"));
+                    if selected && !nested {
+                        ValueOrRef::Integer(7)
+                    } else if source.get_value_index(row).is_none() {
+                        ValueOrRef::Null
+                    } else if selected {
+                        updated[(row + 1) % 16].clone()
+                    } else {
+                        originals[(row + 1) % 16].clone()
+                    }
+                });
+                common::assert_diagnostics(&diagnostics, &[]);
+                group.bench_function(
+                    BenchmarkId::new(format!("{key_name}_{null_name}"), operation),
+                    |b| {
+                        b.iter(|| {
+                            black_box(apply(black_box(source.clone())));
+                            diagnostics.borrow_mut().clear();
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
+fn bench_unique_source_updates(c: &mut Criterion) {
+    let rows = 4_096;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let make_value = |id: usize, target| {
+        ValueOrRef::Map(
+            [
+                ("id".into(), ValueOrRef::Integer(id as i64)),
+                (LONG_KEY.into(), ValueOrRef::Integer(target)),
+            ]
+            .into(),
+        )
+    };
+    let originals = (0..rows).map(|id| make_value(id, 0)).collect::<Vec<_>>();
+    let values = originals.iter().cloned().collect::<ValueOrRefSet<'_>>();
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let mut group = c.benchmark_group("mutate/unique_source");
+    for (key_name, source) in [
+        (
+            "implicit",
+            Dictionary::new_unique_values(DictionaryKeyType::Int32, values.clone().into()),
+        ),
+        ("indexed", common::indexed(rows, values.into(), rows, 0)),
+    ] {
+        for (operation, target) in [("change", 7), ("same", 0)] {
+            let replacement =
+                Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(target));
+            let expected = (0..rows)
+                .map(|id| make_value(id, target))
+                .collect::<Vec<_>>();
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, None, &path, &replacement),
+                &source,
+                |row| expected[row].clone(),
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(key_name, operation), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values_and_path(
+                        &receiver,
+                        None,
+                        black_box(&path),
+                        black_box(&replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
+fn bench_container_identity(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref("child"),
+    }];
+    let mut group = c.benchmark_group("mutate/container_identity");
+    for (kind, child) in [
+        ("map", map_value(0, 0, 0)),
+        (
+            "array",
+            ValueOrRef::Array(ArrayValueOrRef::Owned(
+                OwnedArrayValue::from((0..4_096).map(ValueOrRef::Integer).collect::<Vec<_>>())
+                    .into(),
+            )),
+        ),
+    ] {
+        let make_root = |id| {
+            ValueOrRef::Map(
+                [
+                    ("id".into(), ValueOrRef::Integer(id)),
+                    ("child".into(), child.clone()),
+                ]
+                .into(),
+            )
+        };
+        let original = make_root(0);
+        for (ownership, shared) in [("unique", false), ("shared", true)] {
+            let setup = || {
+                if shared {
+                    original.clone()
+                } else {
+                    make_root(0)
+                }
+            };
+            let mut actual = setup();
+            actual.with_value_and_path(&receiver, &path, child.clone());
+            assert_eq!(actual, original);
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(kind, ownership), |b| {
+                b.iter_batched(
+                    setup,
+                    |input| {
+                        let mut input = black_box(input);
+                        input.with_value_and_path(
+                            &receiver,
+                            black_box(&path),
+                            black_box(child.clone()),
+                        );
+                        diagnostics.borrow_mut().clear();
+                        black_box(input)
+                    },
+                    BatchSize::NumIterations(32),
+                );
+            });
+        }
+        let roots = (0..16).map(make_root).collect::<ValueOrRefSet<'_>>();
+        let source = common::indexed(16, roots.into(), 16, 0);
+        let replacement = Dictionary::new_scalar(DictionaryKeyType::Int32, 16, child.clone());
+        assert_output(
+            source
+                .clone()
+                .with_values_and_path(&receiver, None, &path, &replacement),
+            &source,
+            |row| source.get_value(row).expect("valid source"),
+        );
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(BenchmarkId::new(kind, "dictionary"), |b| {
+            b.iter(|| {
+                black_box(black_box(source.clone()).with_values_and_path(
+                    &receiver,
+                    None,
+                    black_box(&path),
+                    black_box(&replacement),
+                ));
+                diagnostics.borrow_mut().clear();
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_conversion_caches(c: &mut Criterion) {
     let rows = common::ROWS;
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
@@ -770,6 +1057,10 @@ criterion_group!(
     bench_noncanonical_null_paths,
     bench_sparse_paths,
     bench_scalar_map_keys,
-    bench_conversion_caches
+    bench_conversion_caches,
+    bench_materialized_constants,
+    bench_sparse_key_patches,
+    bench_unique_source_updates,
+    bench_container_identity
 );
 criterion_main!(benches);

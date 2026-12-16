@@ -565,7 +565,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                                     (
                                         true,
                                         !delete
-                                            && same_primitive_value(
+                                            && same_value_for_update(
                                                 &current.to_value().into(),
                                                 &value,
                                             ),
@@ -576,7 +576,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
                                 .get_values()
                                 .get(key.get_value())
                                 .map_or((false, false), |current| {
-                                    (true, !delete && same_primitive_value(current, &value))
+                                    (true, !delete && same_value_for_update(current, &value))
                                 }),
                         };
                         if unchanged || (delete && !key_exists) {
@@ -713,7 +713,7 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
     ) -> (ValueOrRef<'a>, bool) {
         let depth = depth + 1;
         if depth == self.path.len() {
-            if same_primitive_value(&source, &value) {
+            if same_value_for_update(&source, &value) {
                 return (source, false);
             }
             return (value, true);
@@ -739,8 +739,16 @@ impl<'a, 'b, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
     }
 }
 
-fn same_primitive_value(source: &ValueOrRef<'_>, value: &ValueOrRef<'_>) -> bool {
+fn same_value_for_update(source: &ValueOrRef<'_>, value: &ValueOrRef<'_>) -> bool {
     match (source, value) {
+        (
+            ValueOrRef::Map(MapValueOrRef::Owned(source)),
+            ValueOrRef::Map(MapValueOrRef::Owned(value)),
+        ) => Rc::ptr_eq(source, value),
+        (
+            ValueOrRef::Array(ArrayValueOrRef::Owned(source)),
+            ValueOrRef::Array(ArrayValueOrRef::Owned(value)),
+        ) => Rc::ptr_eq(source, value),
         // Equal instants can still have observably different offsets.
         (ValueOrRef::DateTime(source), ValueOrRef::DateTime(value)) => {
             source == value && source.offset() == value.offset()

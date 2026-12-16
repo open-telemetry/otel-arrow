@@ -248,6 +248,7 @@ impl<'a> Dictionary<'a> {
     /// Unconvertible sources and replacements become null; only referenced entries warn.
     /// Materialized indexes that do not fit the key type become null and warn per affected row.
     /// Empty filters can reuse unchanged keys and null-free interned value sets.
+    /// Sparse filters can initialize unchanged keys in bulk when normalization preserves their indexes.
     pub fn with_values<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
@@ -325,8 +326,9 @@ impl<'a> Dictionary<'a> {
     /// Only referenced entries produce conversion warnings.
     /// Scalar conversions are cached lazily and respect each input's row count.
     /// Materialized indexes that do not fit the key type become null and warn per affected row.
-    /// Canonical scalar inputs with scalar replacements and constant paths retain implicit keys.
+    /// Non-null single-value inputs with scalar replacements and constant paths retain implicit keys.
     /// Empty filters can reuse unchanged keys and null-free interned value sets.
+    /// Sparse filters can initialize unchanged keys in bulk when normalization preserves their indexes.
     pub fn with_values_and_path<TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
         self,
         diagnostic_receiver: &TDiagnostics,
@@ -492,14 +494,16 @@ where
     let source_value_count = source_values.len();
     let mut visited_values = AHashMap::new();
     let mut key_overflows = 0;
-    let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
+    let copied_keys = key_filter
+        .filter(|filter| filter.len() <= (key_length / 4) as u64)
+        .filter(|_| source_value_lookup.is_none())
+        .and_then(|_| source_keys.copy_key_builder::<K>());
+    let patch_keys = copied_keys.is_some();
+    let mut key_builder =
+        copied_keys.unwrap_or_else(|| DictionaryKeyArrayBuilder::<K>::new(key_length));
     let mut key_writer = key_builder.get_writer();
-    let mut selected_keys = key_filter.map(|filter| filter.iter().peekable());
 
-    for key_index in 0..key_length {
-        let selected = selected_keys
-            .as_mut()
-            .is_none_or(|keys| keys.next_if(|key| *key as usize == key_index).is_some());
+    for (key_index, selected) in update_key_indexes(key_length, key_filter, patch_keys) {
         let value_index = if selected {
             *visited_values
                 .entry(values.get_value_index(key_index))
@@ -530,6 +534,9 @@ where
                     .set_value_index_unchecked(key_index, value_index)
                     .is_ok()
             } {
+                if patch_keys {
+                    unsafe { key_writer.set_valid_unchecked(key_index) };
+                }
                 continue;
             }
             key_overflows += 1;
@@ -552,6 +559,29 @@ where
     }
 
     unsafe { Dictionary::new_unvalidated(key_builder.finish().into(), source_values.into()) }
+}
+
+#[inline]
+fn update_key_indexes(
+    key_length: usize,
+    key_filter: Option<&RoaringBitmap>,
+    selected_only: bool,
+) -> impl Iterator<Item = (usize, bool)> + '_ {
+    let mut selected_keys = key_filter.map(|filter| filter.iter().peekable());
+    let all_keys = (0..if selected_only { 0 } else { key_length }).map(move |key_index| {
+        let selected = selected_keys
+            .as_mut()
+            .is_none_or(|keys| keys.next_if(|key| *key as usize == key_index).is_some());
+        (key_index, selected)
+    });
+    let sparse_keys = key_filter
+        .filter(|_| selected_only)
+        .into_iter()
+        .flat_map(RoaringBitmap::iter)
+        .map(|key| key as usize)
+        .take_while(move |key| *key < key_length)
+        .map(|key| (key, true));
+    all_keys.chain(sparse_keys)
 }
 
 fn collect_update_source_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
@@ -603,15 +633,7 @@ where
     DictionaryKeyArray: From<PrimitiveArray<K>>,
 {
     let key_length = source_keys.len();
-    if key_length == 0
-        || matches!(
-            &source_keys,
-            DictionaryKeyArray::SingleValue {
-                value_index: None,
-                ..
-            }
-        )
-    {
+    if key_length == 0 || source_keys.is_null() {
         return Dictionary::new_null(source_keys.data_type(), key_length);
     }
 
@@ -622,14 +644,10 @@ where
         bound_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
     let mut replacement_failures = AHashMap::new();
     if key_filter.is_none()
-        && matches!(
-            &source_keys,
-            DictionaryKeyArray::SingleValue {
-                value_index: Some(0),
-                ..
-            }
-        )
         && source_values.len() == 1
+        && source_keys
+            .nulls()
+            .is_none_or(|nulls| nulls.null_count() == 0)
         && value.len() >= key_length
         && matches!(value.keys(), DictionaryKeyArray::SingleValue { .. })
         && !path
@@ -675,9 +693,12 @@ where
     }
     let source_value_count = source_values.len();
     let mut visited_values = AHashMap::new();
-    let cache_updates = !path[1..]
-        .iter()
-        .any(|path| matches!(path, ColumnarEngineSelectionPath::Dictionary { .. }));
+    // Implicit sources without remapping never revisit an original source index.
+    let cache_updates = (source_value_lookup.is_some()
+        || !matches!(&source_keys, DictionaryKeyArray::UniqueValues(_)))
+        && !path[1..]
+            .iter()
+            .any(|path| matches!(path, ColumnarEngineSelectionPath::Dictionary { .. }));
     let dynamic_root = matches!(&path[0], ColumnarEngineSelectionPath::Dictionary { .. });
     let constant_replacement =
         value.len() >= key_length && matches!(value.keys(), DictionaryKeyArray::SingleValue { .. });
@@ -691,14 +712,16 @@ where
         .then(|| vec![None; source_value_count]);
     let mut key_overflows = 0;
 
-    let mut key_builder = DictionaryKeyArrayBuilder::<K>::new(key_length);
+    let copied_keys = key_filter
+        .filter(|filter| filter.len() <= (key_length / 4) as u64)
+        .filter(|_| source_value_lookup.is_none())
+        .and_then(|_| source_keys.copy_key_builder::<K>());
+    let patch_keys = copied_keys.is_some();
+    let mut key_builder =
+        copied_keys.unwrap_or_else(|| DictionaryKeyArrayBuilder::<K>::new(key_length));
     let mut key_writer = key_builder.get_writer();
-    let mut selected_keys = key_filter.map(|filter| filter.iter().peekable());
 
-    for key_index in 0..key_length {
-        let selected = selected_keys
-            .as_mut()
-            .is_none_or(|keys| keys.next_if(|key| *key as usize == key_index).is_some());
+    for (key_index, selected) in update_key_indexes(key_length, key_filter, patch_keys) {
         let value_index = source_keys
             .get_value_index_for_key_index(key_index)
             .and_then(|v| match source_value_lookup.as_ref() {
@@ -835,6 +858,369 @@ mod tests {
 
     fn array_value(values: Vec<ValueOrRef<'_>>) -> ValueOrRef<'_> {
         ValueOrRef::Array(ArrayValueOrRef::Owned(OwnedArrayValue::from(values).into()))
+    }
+
+    /// Scenario: Materialized keys describe all-null rows, uniform maps, or uniform conversion failures.
+    /// Guarantees: Constant paths broadcast only non-null rows, unused inputs stay silent, and source failures retain attribution.
+    #[test]
+    fn materialized_constant_paths_preserve_nulls_and_diagnostics() {
+        let rows = 16;
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            let invalid =
+                Dictionary::new_scalar(DictionaryKeyType::Int8, rows, ValueOrRef::Integer(0));
+            let invalid = Dictionary::new(
+                invalid.keys().clone(),
+                UInt64Array::from(vec![u64::MAX]).into(),
+            )
+            .unwrap();
+            let nulls = Dictionary::new(
+                Int8Array::new_null(rows).into(),
+                UInt64Array::from(vec![u64::MAX; 32]).into(),
+            )
+            .unwrap();
+            let output = nulls.with_values_and_path(
+                &receiver,
+                None,
+                &[ColumnarEngineSelectionPath::Dictionary {
+                    expression: &expression,
+                    value: invalid.clone(),
+                }],
+                &invalid,
+            );
+            assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+            assert_eq!(output.len(), rows);
+            assert!(output.keys().is_null());
+            assert!(diagnostics.borrow().is_empty());
+
+            let path = [ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("x"),
+            }];
+            let replacement =
+                Dictionary::new_scalar(DictionaryKeyType::Int8, rows, ValueOrRef::Integer(7));
+            for nullable in [false, true] {
+                let keys = Int8Array::from(
+                    (0..rows + 2)
+                        .map(|row| (!nullable || row != 4).then_some(0))
+                        .collect::<Vec<_>>(),
+                )
+                .slice(1, rows);
+                let source =
+                    Dictionary::new(keys.into(), vec![map_value(ValueOrRef::Integer(0))].into())
+                        .unwrap();
+                let output = source.with_values_and_path(&receiver, None, &path, &replacement);
+                assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                assert_eq!(output.len(), rows);
+                if !nullable {
+                    assert!(matches!(
+                        output.keys(),
+                        DictionaryKeyArray::SingleValue { .. }
+                    ));
+                }
+                for row in 0..rows {
+                    assert_eq!(
+                        output.get_value(row),
+                        Ok(if nullable && row == 3 {
+                            ValueOrRef::Null
+                        } else {
+                            map_value(ValueOrRef::Integer(7))
+                        }),
+                    );
+                }
+                assert!(diagnostics.borrow().is_empty());
+            }
+            let source = Dictionary::new(
+                Int8Array::from(vec![0; rows]).into(),
+                UInt64Array::from(vec![u64::MAX]).into(),
+            )
+            .unwrap();
+            let output = source.with_values_and_path(&receiver, None, &path, &invalid);
+            assert!(output.keys().is_null());
+            assert_eq!(output.len(), rows);
+            let warnings = diagnostics.take();
+            assert_eq!(
+                warnings.len(),
+                usize::from(level == ColumnarEngineDiagnosticLevel::Warn)
+            );
+            if level == ColumnarEngineDiagnosticLevel::Warn {
+                assert_eq!(
+                    warnings[0].get_message(),
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                );
+                assert!(std::ptr::addr_eq(
+                    warnings[0].get_expression(),
+                    &expression as &dyn Expression,
+                ));
+            }
+        }
+    }
+
+    /// Scenario: Sparse filters patch sliced signed, unsigned, and widened implicit keys with nulls and overflowing replacements.
+    /// Guarantees: Both kernels preserve untouched validity, fill replacement nulls, ignore out-of-range filters, and count overflow per row.
+    #[test]
+    fn sparse_key_patches_preserve_validity_and_overflow_counts() {
+        let rows = 24;
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let filter = RoaringBitmap::from_iter([3, 7, 11, 23, u32::MAX]);
+        let path = [ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref("x"),
+        }];
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+            for unsigned in [false, true] {
+                let value_count = if unsigned { 256 } else { 128 };
+                let indexes = (0..rows + 3)
+                    .map(|row| (!matches!(row, 6 | 22)).then_some(0_i8))
+                    .collect::<Vec<_>>();
+                let keys: DictionaryKeyArray = if unsigned {
+                    UInt8Array::from(
+                        indexes
+                            .iter()
+                            .map(|index| index.map(|index| index as u8))
+                            .collect::<Vec<_>>(),
+                    )
+                    .slice(3, rows)
+                    .into()
+                } else {
+                    Int8Array::from(indexes).slice(3, rows).into()
+                };
+                for nested in [false, true] {
+                    let make_value = |value| {
+                        if nested {
+                            map_value(ValueOrRef::Integer(value))
+                        } else {
+                            ValueOrRef::Integer(value)
+                        }
+                    };
+                    let source = Dictionary::new(
+                        keys.clone(),
+                        (0..value_count).map(make_value).collect::<Vec<_>>().into(),
+                    )
+                    .unwrap();
+                    for target in [17, 1_000] {
+                        let replacement = Dictionary::new_scalar(
+                            DictionaryKeyType::Int8,
+                            rows,
+                            ValueOrRef::Integer(target),
+                        );
+                        let output = if nested {
+                            source.clone().with_values_and_path(
+                                &receiver,
+                                Some(&filter),
+                                &path,
+                                &replacement,
+                            )
+                        } else {
+                            source.clone().with_values(
+                                &receiver.bind(&expression),
+                                Some(&filter),
+                                &replacement,
+                            )
+                        };
+                        assert_eq!(output.len(), rows);
+                        assert_eq!(output.keys().data_type(), keys.data_type());
+                        for row in 0..rows {
+                            let selected = filter.contains(row as u32);
+                            let expected = if row == 19
+                                || (nested && row == 3)
+                                || (selected && target == 1_000)
+                            {
+                                ValueOrRef::Null
+                            } else if selected {
+                                make_value(target)
+                            } else {
+                                make_value(0)
+                            };
+                            assert_eq!(output.get_value(row), Ok(expected), "row {row}");
+                        }
+                        let warnings = diagnostics.take();
+                        let overflow =
+                            target == 1_000 && level == ColumnarEngineDiagnosticLevel::Warn;
+                        assert_eq!(warnings.len(), usize::from(overflow));
+                        if overflow {
+                            let count = if nested { 3 } else { 4 };
+                            assert_eq!(
+                                warnings[0].get_message(),
+                                format!(
+                                    "Encountered {count} value(s) which could not be stored due to key overflow"
+                                ),
+                            );
+                            assert!(std::ptr::addr_eq(
+                                warnings[0].get_expression(),
+                                &expression as &dyn Expression,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let source = Dictionary::new(
+            Int8Array::from(
+                (0..rows)
+                    .map(|row| (row != 3).then_some(0))
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+            vec![ValueOrRef::Integer(7)].into(),
+        )
+        .unwrap();
+        let replacement =
+            Dictionary::new_scalar(DictionaryKeyType::Int8, rows, ValueOrRef::Integer(7));
+        let output = source.with_values(
+            &receiver.bind(&expression),
+            Some(&RoaringBitmap::from_iter([3])),
+            &replacement,
+        );
+        assert!(matches!(
+            output.keys(),
+            DictionaryKeyArray::SingleValue { .. }
+        ));
+        for row in 0..rows {
+            assert_eq!(output.get_value(row), Ok(ValueOrRef::Integer(7)));
+        }
+        assert!(diagnostics.borrow().is_empty());
+        for rows in [128_usize, 256] {
+            let filter = RoaringBitmap::from_iter([0, (rows - 1) as u32]);
+            for nested in [false, true] {
+                let make_value = |value| {
+                    if nested {
+                        map_value(ValueOrRef::Integer(value))
+                    } else {
+                        ValueOrRef::Integer(value)
+                    }
+                };
+                let source = Dictionary::new_unique_values(
+                    DictionaryKeyType::Int8,
+                    (0..rows)
+                        .map(|row| make_value(row as i64))
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+                let replacement =
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, rows, ValueOrRef::Integer(-1));
+                let output = if nested {
+                    source.clone().with_values_and_path(
+                        &receiver,
+                        Some(&filter),
+                        &path,
+                        &replacement,
+                    )
+                } else {
+                    source.clone().with_values(
+                        &receiver.bind(&expression),
+                        Some(&filter),
+                        &replacement,
+                    )
+                };
+                assert_eq!(output.len(), rows);
+                assert_eq!(output.keys().data_type(), source.keys().data_type());
+                for row in 0..rows {
+                    let expected = if row == 0 || row == rows - 1 {
+                        if rows == 128 {
+                            ValueOrRef::Null
+                        } else {
+                            make_value(-1)
+                        }
+                    } else {
+                        make_value(row as i64)
+                    };
+                    assert_eq!(output.get_value(row), Ok(expected), "row {row}");
+                }
+                let warnings = diagnostics.take();
+                assert_eq!(warnings.len(), usize::from(rows == 128));
+                if rows == 128 {
+                    assert_eq!(
+                        warnings[0].get_message(),
+                        "Encountered 2 value(s) which could not be stored due to key overflow",
+                    );
+                    assert!(std::ptr::addr_eq(
+                        warnings[0].get_expression(),
+                        &expression as &dyn Expression,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Scenario: Implicit unique inputs produce merging updates or normalize duplicate sources before a rejected path.
+    /// Guarantees: Cache bypasses retain original source indexes, and remapped duplicates still coalesce structural warnings.
+    #[test]
+    fn unique_source_updates_preserve_merges_and_remapped_warnings() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let source = Dictionary::new_unique_values(
+            DictionaryKeyType::Int8,
+            (0..3)
+                .map(|value| map_value(ValueOrRef::Integer(value)))
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let output = source.with_values_and_path(
+            &receiver,
+            None,
+            &[ColumnarEngineSelectionPath::Key {
+                expression: &expression,
+                value: StringValueOrRef::new_ref("x"),
+            }],
+            &Dictionary::new_null(DictionaryKeyType::Int8, 3),
+        );
+        assert_eq!(output.len(), 3);
+        assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+        for row in 0..3 {
+            assert_eq!(output.get_value(row), Ok(ValueOrRef::Map([].into())));
+        }
+        assert!(diagnostics.borrow().is_empty());
+        let source = Dictionary::new_unique_values(
+            DictionaryKeyType::Int8,
+            [0, 0, 1]
+                .into_iter()
+                .map(|value| array_value(vec![ValueOrRef::Integer(value)]))
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let output = source.clone().with_values_and_path(
+            &receiver,
+            None,
+            &[ColumnarEngineSelectionPath::Index {
+                expression: &expression,
+                value: 2,
+            }],
+            &Dictionary::new_scalar(DictionaryKeyType::Int8, 3, ValueOrRef::Integer(7)),
+        );
+        for row in 0..3 {
+            assert_eq!(output.get_value(row), source.get_value(row));
+        }
+        let warnings = diagnostics.borrow();
+        assert_eq!(warnings.len(), 2);
+        for warning in warnings.iter() {
+            assert_eq!(
+                warning.get_message(),
+                "Array index '2' specified in accessor expression is invalid"
+            );
+            assert!(std::ptr::addr_eq(
+                warning.get_expression(),
+                &expression as &dyn Expression
+            ));
+        }
     }
 
     /// Scenario: Replacements contain repeated values, null keys, and null values across all source key representations.
