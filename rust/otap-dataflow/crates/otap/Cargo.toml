@@ -79,6 +79,7 @@ rustls-openssl = { workspace = true, optional = true }
 rustls-symcrypt = { workspace = true, optional = true }
 
 [features]
+default = ["crypto-default"]
 test-utils = ["rustls/ring", "otel-arrow-dfe-pdata/testing"]
 crypto-default = ["crypto-ring"]
 crypto-ring = ["rustls/ring", "tokio-rustls/ring"]
