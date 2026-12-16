@@ -3,7 +3,7 @@
 
 #![allow(unused)]
 
-use std::{cell::OnceCell, fmt::Display, hash::Hash};
+use std::{fmt::Display, hash::Hash};
 
 use ahash::AHashMap;
 use arrow::{array::*, buffer::*, datatypes::*};
@@ -379,20 +379,24 @@ impl<'a> Dictionary<'a> {
         }
     }
 
-    /// Produces one primitive element per row, reusing matching Arrow storage for implicit keys.
-    /// Reused arrays are limited to the referenced prefix; failed conversions use the cached null callback.
-    /// Conversion warnings count distinct referenced entries, with no failure tracking when warnings are disabled.
-    pub fn transform_into_primitive_array<
+    /// Materializes one primitive output element per row.
+    /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix.
+    /// `resolve` is a side-effect-free conversion fallback, not a value transformation.
+    /// It must preserve already-compatible values; its invocation count is unspecified.
+    /// Nulls and failed input conversions produce null output without invoking `resolve`.
+    /// A resolver result of `None` represents an unconvertible output value.
+    /// Input-conversion warnings count distinct referenced entries; disabled warnings skip failure tracking.
+    pub fn into_primitive_array<
         T: ArrowPrimitiveType,
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
-        FTransform,
+        FResolve,
     >(
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
-        transform: FTransform,
+        resolve: FResolve,
     ) -> PrimitiveArray<T>
     where
-        FTransform: Fn(ValueOrRef) -> Option<T::Native>,
+        FResolve: Fn(ValueOrRef) -> Option<T::Native>,
     {
         let (keys, values) = self.into_parts();
         let key_length = keys.len();
@@ -403,8 +407,6 @@ impl<'a> Dictionary<'a> {
         {
             return array.slice(0, key_length);
         }
-
-        let null_value = OnceCell::new();
 
         let mut builder = PrimitiveBuilder::<T>::with_capacity(key_length);
 
@@ -422,16 +424,12 @@ impl<'a> Dictionary<'a> {
                     }
                 });
                 if !matches!(value, ValueOrRef::Null) {
-                    if let Some(transformed_value) = (transform)(value) {
-                        builder.append_value(transformed_value);
-                    } else {
-                        builder.append_null();
-                    }
+                    builder.append_option(resolve(value));
                     continue;
                 }
             }
 
-            builder.append_option(*null_value.get_or_init(|| transform(ValueOrRef::Null)));
+            builder.append_null();
         }
 
         report_comparison_failures(diagnostic_receiver, failures.into_values());
@@ -1349,7 +1347,7 @@ mod tests {
                     )
                     .expect("valid implicit prefix");
                     let output = dictionary
-                        .transform_into_primitive_array::<Int64Type, _, _>(receiver, |_| {
+                        .into_primitive_array::<Int64Type, _, _>(receiver, |_| {
                             panic!("matching Arrow storage must bypass the callback")
                         });
                     assert_eq!(
@@ -1360,6 +1358,67 @@ mod tests {
                 },
                 |diagnostics| assert!(diagnostics.is_empty()),
             );
+        }
+    }
+
+    /// Scenario: Equivalent sliced Arrow, vector, and interned dictionaries use implicit or materialized keys with nulls and repeated values.
+    /// Guarantees: Output conversion preserves values, nulls, and prefix lengths across representations without passing nulls to the resolver.
+    #[test]
+    fn primitive_output_resolves_equivalent_storage_representations() {
+        let expected = [Some(7), None, Some(9), Some(7)];
+        let arrow_values: DictionaryValueArray<'_> =
+            Int64Array::from(vec![Some(99), Some(7), None, Some(9), Some(7)])
+                .slice(1, 4)
+                .into();
+        let unsigned_values: DictionaryValueArray<'_> = UInt64Array::from(
+            expected
+                .map(|value| value.map(|value| value as u64))
+                .to_vec(),
+        )
+        .into();
+        let vector_values: DictionaryValueArray<'_> = expected
+            .map(|value| value.map_or(ValueOrRef::Null, ValueOrRef::Integer))
+            .to_vec()
+            .into();
+        let interned_values: DictionaryValueArray<'_> =
+            [ValueOrRef::Integer(7), ValueOrRef::Integer(9)]
+                .into_iter()
+                .collect::<ValueOrRefSet<'_>>()
+                .into();
+        for length in [0, 1, 2, 4] {
+            let implicit = DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length);
+            for dictionary in [
+                Dictionary::new(implicit.clone(), arrow_values.clone()).unwrap(),
+                Dictionary::new(
+                    Int8Array::from(vec![0, 1, 2, 3]).slice(0, length).into(),
+                    arrow_values.clone(),
+                )
+                .unwrap(),
+                Dictionary::new(implicit.clone(), unsigned_values.clone()).unwrap(),
+                Dictionary::new(implicit, vector_values.clone()).unwrap(),
+                Dictionary::new(
+                    Int8Array::from(vec![Some(0), None, Some(1), Some(0)])
+                        .slice(0, length)
+                        .into(),
+                    interned_values.clone(),
+                )
+                .unwrap(),
+            ] {
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let output =
+                            dictionary.into_primitive_array::<Int64Type, _, _>(receiver, |value| {
+                                match value {
+                                    ValueOrRef::Integer(value) => Some(value),
+                                    value => panic!("expected a non-null integer, got {value:?}"),
+                                }
+                            });
+                        assert_eq!(output.len(), length);
+                        assert_eq!(output.iter().collect::<Vec<_>>(), expected[..length]);
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty()),
+                );
+            }
         }
     }
 
@@ -1437,15 +1496,14 @@ mod tests {
                         |receiver| {
                             let output = Dictionary::new(keys, values.clone())
                                 .expect("valid keys")
-                                .transform_into_primitive_array::<Int64Type, _, _>(
-                                    receiver,
-                                    |value| match value {
+                                .into_primitive_array::<Int64Type, _, _>(receiver, |value| {
+                                    match value {
                                         ValueOrRef::Integer(value) => Some(value),
                                         ValueOrRef::DateTime(value) => Some(value.timestamp()),
                                         ValueOrRef::Null => None,
                                         value => panic!("unexpected source value: {value:?}"),
-                                    },
-                                );
+                                    }
+                                });
                             assert_eq!(output.iter().collect::<Vec<_>>(), expected);
                         },
                         |diagnostics| {
@@ -1464,66 +1522,46 @@ mod tests {
         }
     }
 
-    /// Scenario: Failed conversions, stored nulls, and null keys share a callback that optionally replaces nulls and rejects a valid value.
-    /// Guarantees: The null fallback runs once, non-null callbacks retain per-row behavior, and callback-produced nulls are not transformed again.
+    /// Scenario: Null keys, stored nulls, repeated invalid UInt64 entries, and out-of-range integers are materialized as Int8 output.
+    /// Guarantees: Nulls bypass the resolver, input failures warn once per referenced entry, and native conversion failures remain null without affecting valid values.
     #[test]
-    fn primitive_output_preserves_cached_null_fallbacks() {
-        for null_replacement in [None, Some(-1)] {
-            let null_calls = std::cell::Cell::new(0);
-            let nonnull_calls = std::cell::Cell::new(0);
-            run_bound_diagnostic_test(
-                |receiver| {
-                    let dictionary = Dictionary::new(
-                        Int8Array::from(vec![
-                            Some(0),
-                            Some(0),
-                            None,
-                            Some(1),
-                            Some(2),
-                            Some(2),
-                            Some(3),
-                        ])
-                        .into(),
-                        UInt64Array::from(vec![Some(u64::MAX), None, Some(7), Some(8)]).into(),
-                    )
-                    .expect("valid keys");
-                    let output = dictionary.transform_into_primitive_array::<Int64Type, _, _>(
+    fn primitive_output_preserves_nulls_for_failed_conversions() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let dictionary = Dictionary::new(
+                    Int8Array::from(vec![
+                        Some(0),
+                        Some(0),
+                        None,
+                        Some(1),
+                        Some(2),
+                        Some(2),
+                        Some(3),
+                    ])
+                    .into(),
+                    UInt64Array::from(vec![Some(u64::MAX), None, Some(7), Some(128)]).into(),
+                )
+                .expect("valid keys");
+                let output =
+                    dictionary.into_primitive_array::<Int8Type, _, _>(
                         receiver,
                         |value| match value {
-                            ValueOrRef::Null => {
-                                null_calls.set(null_calls.get() + 1);
-                                null_replacement
-                            }
-                            ValueOrRef::Integer(value) => {
-                                nonnull_calls.set(nonnull_calls.get() + 1);
-                                (value == 7).then_some(value * 2)
-                            }
-                            value => panic!("unexpected source value: {value:?}"),
+                            ValueOrRef::Integer(value) => i8::try_from(value).ok(),
+                            value => panic!("expected a non-null integer, got {value:?}"),
                         },
                     );
-                    assert_eq!(
-                        output.iter().collect::<Vec<_>>(),
-                        [
-                            null_replacement,
-                            null_replacement,
-                            null_replacement,
-                            null_replacement,
-                            Some(14),
-                            Some(14),
-                            None,
-                        ],
-                    );
-                    assert_eq!(null_calls.get(), 1);
-                    assert_eq!(nonnull_calls.get(), 3);
-                },
-                |diagnostics| {
-                    assert_warning(
-                        diagnostics,
-                        "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
-                    );
-                },
-            );
-        }
+                assert_eq!(
+                    output.iter().collect::<Vec<_>>(),
+                    [None, None, None, None, Some(7), Some(7), None],
+                );
+            },
+            |diagnostics| {
+                assert_warning(
+                    diagnostics,
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                );
+            },
+        );
     }
 
     /// Scenario: Shared logical/general failure reporting receives repeated and null keys at every diagnostic level.
