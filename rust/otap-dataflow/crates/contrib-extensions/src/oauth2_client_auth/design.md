@@ -530,11 +530,6 @@ oauth2-client-auth = [
     "dep:secrecy",
 ]
 
-# Assertion-signing backend, mirroring the workspace `crypto-*` selection.
-crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "dep:rustls"]
-crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "dep:rustls"]
-crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "dep:rustls"]
-crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt", "dep:rustls"]
 ```
 
 **Crypto provider prerequisite.** The `reqwest`/`rustls` HTTP client requires a
@@ -543,36 +538,12 @@ process-wide `rustls` crypto provider. `Auth::new()` calls
 and the deployed binary **must** enable exactly one `crypto-*` feature; otherwise
 token requests panic at runtime with "No provider set".
 
-#### Assertion-signing backend
+A build with no `crypto-*` feature rejects the JWT-bearer grant when the extension is
+constructed, rather than panicking at the first signature. The client-credentials grant
+needs no signing and is unaffected.
 
-The JWT-bearer grant signs an assertion with `jsonwebtoken`, which is a second
-consumer of cryptography alongside TLS. `jsonwebtoken` 11 selects its algorithms
-through a pluggable `CryptoProvider` rather than linking `ring` unconditionally
-the way 9.x did, so the workspace enables no backend feature on the crate and
-supplies a provider instead. The same `crypto-*` feature that picks the rustls
-provider picks the signing backend, so a build links one cryptographic library
-rather than two - which matters where the choice of library is a compliance
-requirement rather than a preference.
-
-| Feature | Selected Rustls provider |
-| --- | --- |
-| `crypto-ring` | `ring` |
-| `crypto-aws-lc` | `aws-lc-rs` |
-| `crypto-openssl` | `rustls-openssl` |
-| `crypto-symcrypt` | `rustls-symcrypt` |
-
-All four features install the same provider-neutral `jsonwebtoken`
-`CryptoProvider`. It loads private keys and signs or verifies assertions through
-the selected Rustls provider's public `KeyProvider`, `SigningKey`, `Signer`, and
-signature-verification interfaces. A build with no `crypto-*` feature rejects
-the JWT-bearer grant when the extension is constructed, rather than panicking at
-the first signature. The client-credentials grant needs no signing and is
-unaffected.
-
-The adapter implements only the RSA PKCS#1 v1.5 algorithms the grant accepts
-(RS256, RS384, RS512) and does not support JWKs. `jsonwebtoken` has no other
-consumer in the collector, so the narrower algorithm set is not observable
-elsewhere.
+The extension leverages the workspace crypto infrastructure. Please refer to
+[its documentation](../../../../docs/crypto.md) for further details.
 
 ### Factory registration
 
