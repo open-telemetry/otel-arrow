@@ -8,6 +8,6 @@ component: pdata
 note: Accept a dictionary-encoded `parent_span_id` column in OTAP Spans batches.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [PR_NUMBER]
+issues: [5165]
 
 subtext: The OTAP spec allows a dictionary on `parent_span_id`, but the schema required a plain column and the receiver closed the stream with `InvalidSchemaForPayload`.
