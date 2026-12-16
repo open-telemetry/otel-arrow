@@ -32,6 +32,7 @@ use crate::{
     error::{Error, Result},
     otap::transform::{
         create_next_element_equality_array, create_next_eq_array_for_array,
+        create_next_exemplar_equality_array,
         materialize_parent_id_for_attributes, materialize_parent_id_for_exemplars,
         materialize_parent_ids_by_columns, remove_delta_encoding,
         remove_delta_encoding_from_column, sort_to_indices,
@@ -1222,7 +1223,7 @@ where
 
     for column_name in equality_column_names {
         if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
+            let eq_next_column = create_next_exemplar_equality_array(column)?;
             eq_next =
                 and(&eq_next_column, &eq_next).expect("can 'and' arrays together of same length")
         }
