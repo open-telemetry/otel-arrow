@@ -1751,7 +1751,7 @@ mod tests {
             let mut fields = Vec::new();
             let mut arrays: Vec<Arc<dyn Array>> = Vec::new();
             for fd in schema_def.fields() {
-                let (dt, arr) = if fd.name == consts::PARENT_SPAN_ID {
+                let (dt, arr) = if fd.name == PARENT_SPAN_ID {
                     match &dict_key {
                         Some(key) => build_dict_array(key.clone(), &fd.data_type),
                         None => build_array(&DataType::Simple(FixedSizeBinary(8))),
