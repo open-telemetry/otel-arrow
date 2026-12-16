@@ -164,13 +164,21 @@ receiver; a restart alone does not clear these conditions.
 `file_id` and `failure_reason`, but no source path or log contents. One shared
 warning budget limits admission warnings to at most one per minute per running
 receiver, so additional blocked identities can be suppressed within that interval.
-An external locator lease conflict skips the current offer without retaining
-its priority. Discovery can offer the file again even if the lease was held
-for several passes. `filelog.local_locator_conflict` has a separate limit of
-one error per minute per receiver. A conflict with the receiver's own lease
-remains an invariant failure.
-Checkpoint corruption, required sync failures, and lease-integrity failures
-remain receiver-fatal; they are not converted into per-file quarantine.
+
+If another Filelog receiver in the same process already owns a file, this
+receiver skips that file and checks again on later discovery scans. It
+continues collecting other eligible files.
+
+After the other receiver releases the file, this receiver uses its own
+checkpoint and identity recovery rules. It does not inherit the other
+receiver's position. The configured `start_at` policy applies only if the
+file is new and unrelated to any of this receiver's saved identities.
+
+Filelog reports `filelog.local_locator_conflict` at most once per minute
+per receiver, independently of the admission warnings above. A conflict
+with the receiver's own lease is an invariant failure. It stops the receiver,
+as do lease-registry integrity failures, checkpoint corruption and required
+sync failures. None of these failures results in per-file quarantine.
 
 This containment applies to admission only. Decode failures, truncation,
 rotation, and broader runtime failure containment remain outstanding work.
