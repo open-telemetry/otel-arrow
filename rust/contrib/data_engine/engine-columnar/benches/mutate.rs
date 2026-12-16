@@ -231,6 +231,74 @@ fn bench_path_updates(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_filtered_scalars(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let source = common::indexed(rows, common::integers(16), 16, 0);
+    let scalar = Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let invalid = Dictionary::new(
+        DictionaryKeyArray::SingleValue {
+            data_type: DictionaryKeyType::Int32,
+            length: rows,
+            value_index: Some(0),
+        },
+        TimestampSecondArray::from(vec![i64::MAX]).into(),
+    )
+    .expect("valid scalar fixture");
+    let mut group = c.benchmark_group("mutate/filtered_scalar");
+    for (name, step) in [("sparse", 64), ("dense", 2)] {
+        let filter = (0..rows)
+            .step_by(step)
+            .map(|row| u32::try_from(row).expect("fixture row fits u32"))
+            .collect::<RoaringBitmap>();
+        group.throughput(Throughput::Elements(filter.len()));
+        for (replacement_name, replacement, expected) in [
+            ("valid", &scalar, ValueOrRef::Integer(7)),
+            ("invalid", &invalid, ValueOrRef::Null),
+        ] {
+            assert_output(
+                source
+                    .clone()
+                    .with_values(&receiver, Some(&filter), replacement),
+                &source,
+                |row| {
+                    if filter.contains(u32::try_from(row).expect("fixture row fits u32")) {
+                        expected.clone()
+                    } else {
+                        source.get_value(row).expect("valid fixture")
+                    }
+                },
+            );
+            let warnings = if replacement_name == "invalid" {
+                vec![
+                    "Encountered 1 Timestamp value(s) which could not be converted into 'DateTime'"
+                        .to_owned(),
+                ]
+            } else {
+                vec![]
+            };
+            common::assert_diagnostics(&diagnostics, &warnings);
+            group.bench_function(BenchmarkId::new(name, replacement_name), |b| {
+                b.iter(|| {
+                    black_box(black_box(source.clone()).with_values(
+                        &receiver,
+                        Some(black_box(&filter)),
+                        black_box(replacement),
+                    ));
+                    diagnostics.borrow_mut().clear();
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_source_failures(c: &mut Criterion) {
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
     let diagnostics = RefCell::new(Vec::new());
@@ -505,14 +573,20 @@ fn bench_shared_set_noops(c: &mut Criterion) {
     let mut group = c.benchmark_group("mutate/shared_set_noop");
     group.throughput(Throughput::Elements(rows as u64));
     for (name, source) in sources {
-        for nested in [false, true] {
+        for (operation, nested, same) in [
+            ("replace_existing", false, false),
+            ("replace_same", false, true),
+            ("path_same", true, true),
+        ] {
             let replacement = Dictionary::new_scalar(
                 DictionaryKeyType::Int32,
                 rows,
                 if nested {
                     ValueOrRef::Integer(0)
                 } else {
-                    source.get_value(1).expect("fixture contains a second map")
+                    source
+                        .get_value(usize::from(!same))
+                        .expect("fixture contains the map")
                 },
             );
             let apply = |input: Dictionary<'static>| {
@@ -523,22 +597,12 @@ fn bench_shared_set_noops(c: &mut Criterion) {
                 }
             };
             assert_output(apply(source.clone()), &source, |row| {
-                map_value(if !nested && row == 0 { 1 } else { row }, 0, 0)
+                map_value(if !same && row == 0 { 1 } else { row }, 0, 0)
             });
             common::assert_diagnostics(&diagnostics, &[]);
-            group.bench_function(
-                BenchmarkId::new(
-                    name,
-                    if nested {
-                        "path_same"
-                    } else {
-                        "replace_existing"
-                    },
-                ),
-                |b| {
-                    b.iter(|| black_box(apply(black_box(source.clone()))));
-                },
-            );
+            group.bench_function(BenchmarkId::new(name, operation), |b| {
+                b.iter(|| black_box(apply(black_box(source.clone()))));
+            });
         }
     }
     group.finish();
@@ -830,6 +894,8 @@ fn bench_sparse_key_patches(c: &mut Criterion) {
     }];
     let replacement =
         Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(7));
+    let unchanged_replacement =
+        Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(0));
     let filter = (63..rows)
         .step_by(64)
         .map(|row| u32::try_from(row).expect("fixture row fits u32"))
@@ -859,10 +925,23 @@ fn bench_sparse_key_patches(c: &mut Criterion) {
             };
             let source =
                 Dictionary::new(keys, originals.clone().into()).expect("valid sliced keys");
-            for (operation, nested) in [("replace", false), ("path", true)] {
+            for (operation, nested, same) in [
+                ("replace", false, false),
+                ("path", true, false),
+                ("path_same", true, true),
+            ] {
                 let apply = |input: Dictionary<'static>| {
                     if nested {
-                        input.with_values_and_path(&receiver, Some(&filter), &path, &replacement)
+                        input.with_values_and_path(
+                            &receiver,
+                            Some(&filter),
+                            &path,
+                            if same {
+                                &unchanged_replacement
+                            } else {
+                                &replacement
+                            },
+                        )
                     } else {
                         input.with_values(&receiver.bind(&expression), Some(&filter), &replacement)
                     }
@@ -873,7 +952,7 @@ fn bench_sparse_key_patches(c: &mut Criterion) {
                         ValueOrRef::Integer(7)
                     } else if source.get_value_index(row).is_none() {
                         ValueOrRef::Null
-                    } else if selected {
+                    } else if selected && !same {
                         updated[(row + 1) % 16].clone()
                     } else {
                         originals[(row + 1) % 16].clone()
@@ -1169,6 +1248,7 @@ criterion_group!(
     benches,
     bench_replacements,
     bench_path_updates,
+    bench_filtered_scalars,
     bench_source_failures,
     bench_scalar_ownership,
     bench_high_cardinality_maps,
