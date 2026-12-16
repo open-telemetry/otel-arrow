@@ -108,6 +108,9 @@ pub(crate) enum ChannelError {
     /// Cooperative cancellation was requested.
     #[error("filelog workers cancelled")]
     Cancelled,
+    /// The read worker dropped the scanner setup sender.
+    #[error("filelog scanner setup channel closed")]
+    SetupClosed,
     /// Discovery's observation endpoint has gone away.
     #[error("filelog observation channel closed")]
     ObservationsClosed,
@@ -161,11 +164,15 @@ pub(crate) struct Discovery<O> {
 
 impl<O> Discovery<O> {
     /// Cancellation must wake discovery even if the namespace owner still holds the setup sender.
-    pub(super) async fn receive_setup<T>(&self, setup: oneshot::Receiver<T>) -> Option<T> {
+    pub(super) fn receive_setup<T>(&self, setup: oneshot::Receiver<T>) -> Result<T, ChannelError> {
+        block_on(self.receive_setup_async(setup))
+    }
+
+    async fn receive_setup_async<T>(&self, setup: oneshot::Receiver<T>) -> Result<T, ChannelError> {
         tokio::select! {
             biased;
-            _ = self.cancellation.cancelled() => None,
-            result = setup => result.ok(),
+            _ = self.cancellation.cancelled() => Err(ChannelError::Cancelled),
+            result = setup => result.map_err(|_| ChannelError::SetupClosed),
         }
     }
 
