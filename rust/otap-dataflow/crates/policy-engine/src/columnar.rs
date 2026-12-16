@@ -4,10 +4,6 @@
 //! Arrow SIMD compute kernel (`arrow_ord::cmp`) and validity-bitmap helpers
 //! for columnar OTAP policy evaluation.
 
-// Crate-internal columnar kernels are exercised by unit tests until downstream engine modules
-// wire them up.
-#![allow(dead_code)]
-
 use ahash::AHashMap;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, Int32Array,
