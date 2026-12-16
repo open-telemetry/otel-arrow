@@ -382,6 +382,7 @@ impl<'a> Dictionary<'a> {
     /// Materializes one primitive output element per row.
     /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix,
     /// only when conversion to the engine value representation is infallible.
+    /// Output uses `T::DATA_TYPE`; timestamp timezone metadata is not retained.
     /// `resolve` is a side-effect-free conversion fallback, not a value transformation.
     /// It must preserve already-compatible values; its invocation count is unspecified.
     /// Nulls and failed input conversions produce null output without invoking `resolve`.
@@ -407,7 +408,7 @@ impl<'a> Dictionary<'a> {
             && !array.is_fallible_conversion()
             && let Some(array) = array.as_array().as_primitive_opt()
         {
-            return array.slice(0, key_length);
+            return array.slice(0, key_length).with_data_type(T::DATA_TYPE);
         }
 
         let mut builder = PrimitiveBuilder::<T>::with_capacity(key_length);
@@ -1384,6 +1385,56 @@ mod tests {
             },
             |diagnostics| assert!(diagnostics.is_empty()),
         );
+    }
+
+    /// Scenario: Sliced nanosecond timestamp storage has absent, UTC, or non-UTC timezone metadata and implicit or explicit prefix keys.
+    /// Guarantees: Both key representations produce the same timezone-free schema, values, and nulls while implicit output retains shared buffers.
+    #[test]
+    fn primitive_output_timestamp_timezone_matches_key_representations() {
+        let expected = [Some(0), None, Some(7), Some(-7)];
+        for timezone in [None, Some("UTC"), Some("+02:00")] {
+            let values =
+                TimestampNanosecondArray::from(vec![Some(99), Some(0), None, Some(7), Some(-7)])
+                    .with_timezone_opt(timezone)
+                    .slice(1, 4);
+            for length in 0..=expected.len() {
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let explicit = Dictionary::new(
+                            Int8Array::from(vec![0, 1, 2, 3]).slice(0, length).into(),
+                            values.clone().into(),
+                        )
+                        .unwrap()
+                        .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |value| {
+                            match value {
+                                ValueOrRef::DateTime(value) => value.timestamp_nanos_opt(),
+                                value => panic!("expected a non-null timestamp, got {value:?}"),
+                            }
+                        });
+                        let implicit = Dictionary::new(
+                            DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                            values.clone().into(),
+                        )
+                        .unwrap()
+                        .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
+                            panic!("matching nanosecond storage must bypass the resolver")
+                        });
+                        assert_eq!(explicit.data_type(), &TimestampNanosecondType::DATA_TYPE);
+                        assert_eq!(implicit.data_type(), explicit.data_type());
+                        assert_eq!(explicit.iter().collect::<Vec<_>>(), expected[..length]);
+                        assert_eq!(implicit.iter().collect::<Vec<_>>(), expected[..length]);
+                        assert_eq!(implicit.values().as_ptr(), values.values().as_ptr());
+                        if let Some(nulls) = implicit.nulls() {
+                            assert_eq!(
+                                nulls.buffer().as_ptr(),
+                                values.nulls().unwrap().buffer().as_ptr(),
+                            );
+                        }
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty()),
+                );
+            }
+        }
     }
 
     /// Scenario: Equivalent sliced Arrow, vector, and interned dictionaries use implicit or materialized keys with nulls and repeated values.
