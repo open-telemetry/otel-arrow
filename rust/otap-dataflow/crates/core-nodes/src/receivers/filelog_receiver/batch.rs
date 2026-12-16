@@ -3,9 +3,9 @@
 
 //! Worker-local OTAP construction. Delivery authorization and checkpoint I/O stay external.
 
-use std::{rc::Rc, time::Instant};
+use std::{collections::VecDeque, rc::Rc, time::Instant};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry};
 use otel_arrow_dfe_filelog_checkpoint as cp;
 use otel_arrow_dfe_pdata::{
     encode::record::{
@@ -372,22 +372,34 @@ pub struct PendingCapture {
     pub logical_bytes: u64,
 }
 
-/// One open OR retained batch and at most one exact, already-framed carry-over.
+/// Tracks retained in-flight progress for one file across the bounded window.
+struct RetainedFileState {
+    epoch: u32,
+    count: usize,
+    next_offset: u64,
+    resume: cp::FramingResume,
+}
+
+/// One open batch, up to `batch.max_in_flight` sealed batches, and at most one carry-over.
 pub struct BatchBuilder {
     max_records: usize,
     max_bytes: u64,
     max_record_bytes: u64,
     max_body_bytes: usize,
+    max_in_flight: usize,
     flush_period: std::time::Duration,
     logs: LogsRecordBatchBuilder,
     attrs: StrKeysAttributesRecordBatchBuilder<u16, KnownKeyArrayBuilder<14>>,
     progress: Vec<cp::UpdateProgress>,
     provenance: Vec<Provenance>,
+    spare_progress: Vec<cp::UpdateProgress>,
+    spare_provenance: Vec<Provenance>,
     indices: HashMap<cp::FileId, usize>,
     count: usize,
     bytes: u64,
     deadline: Option<Instant>,
-    retained: Option<Batch>,
+    retained: VecDeque<Batch>,
+    retained_files: HashMap<cp::FileId, RetainedFileState>,
     carry: Option<Record>,
     failure: Option<BatchError>,
 }
@@ -396,6 +408,7 @@ impl BatchBuilder {
     /// Uses the same validated size model as configuration admission.
     #[must_use]
     pub fn new(inputs: &ValidatedInputs) -> Self {
+        let max_in_flight = inputs.settings().batch.max_in_flight as usize;
         Self {
             max_records: inputs.settings().batch.max_records as usize,
             max_bytes: inputs.settings().batch.max_bytes,
@@ -408,16 +421,20 @@ impl BatchBuilder {
                     .max_line_bytes
                     .min(inputs.line().max_record_bytes)
             },
+            max_in_flight,
             flush_period: inputs.settings().batch.max_flush_period,
             logs: LogsRecordBatchBuilder::new(),
             attrs: StrKeysAttributesRecordBatchBuilder::new_with_known_keys(&ATTRIBUTE_KEYS),
             progress: Vec::new(),
             provenance: Vec::new(),
+            spare_progress: Vec::new(),
+            spare_provenance: Vec::new(),
             indices: HashMap::new(),
             count: 0,
             bytes: 0,
             deadline: None,
-            retained: None,
+            retained: VecDeque::with_capacity(max_in_flight),
+            retained_files: HashMap::new(),
             carry: None,
             failure: None,
         }
@@ -435,25 +452,72 @@ impl BatchBuilder {
         self.failure.as_ref()
     }
 
-    /// Borrows retained data without releasing ownership or authorizing another source turn.
+    /// Borrows the oldest retained batch without releasing ownership.
     #[must_use]
     pub fn retained(&self) -> Option<&Batch> {
-        self.retained.as_ref()
+        self.retained.front()
+    }
+
+    /// Number of sealed batches currently retained awaiting ordered checkpointing.
+    #[must_use]
+    pub fn retained_len(&self) -> usize {
+        self.retained.len()
+    }
+
+    /// Borrows a retained batch by window offset, where `0` is the oldest batch.
+    #[must_use]
+    pub fn retained_at(&self, index: usize) -> Option<&Batch> {
+        self.retained.get(index)
+    }
+
+    /// Whether the bounded in-flight window is completely full.
+    #[must_use]
+    pub(crate) fn is_full(&self) -> bool {
+        self.retained.len() >= self.max_in_flight
+    }
+
+    /// Drops Arrow payload buffers and per-row provenance for an already-acknowledged
+    /// retained batch while preserving its progress for ordered checkpointing and eviction vetoes.
+    pub fn release_records(&mut self, index: usize) {
+        if let Some(batch) = self.retained.get_mut(index) {
+            // Clear slots in place instead of replacing with `Logs::default()`, avoiding a
+            // fresh `RawLogsStore` heap allocation on every Ack.
+            let _ = batch.records.remove(ArrowPayloadType::Logs);
+            let _ = batch.records.remove(ArrowPayloadType::LogAttrs);
+            let _ = batch.records.remove(ArrowPayloadType::ResourceAttrs);
+            let _ = batch.records.remove(ArrowPayloadType::ScopeAttrs);
+            let provenance = std::mem::take(&mut batch.provenance);
+            self.recycle_provenance(provenance);
+        }
     }
 
     /// Includes open, retained and carry-over progress until release after application.
     #[must_use]
     pub fn unresolved(&self, file_id: cp::FileId, epoch: u32) -> bool {
-        self.indices.get(&file_id).is_some_and(|&index| {
-            let progress = self
-                .retained
+        if self.max_in_flight == 1 {
+            self.indices.get(&file_id).is_some_and(|&index| {
+                let progress = self
+                    .retained
+                    .front()
+                    .map_or(self.progress.as_slice(), |b| b.progress.as_slice());
+                progress[index].expected_file_epoch == epoch
+            }) || self
+                .carry
                 .as_ref()
-                .map_or(self.progress.as_slice(), |b| &b.progress);
-            progress[index].expected_file_epoch == epoch
-        }) || self
-            .carry
-            .as_ref()
-            .is_some_and(|r| r.file_id == file_id && r.epoch == epoch)
+                .is_some_and(|r| r.file_id == file_id && r.epoch == epoch)
+        } else {
+            self.indices
+                .get(&file_id)
+                .is_some_and(|&index| self.progress[index].expected_file_epoch == epoch)
+                || self
+                    .retained_files
+                    .get(&file_id)
+                    .is_some_and(|state| state.epoch == epoch)
+                || self
+                    .carry
+                    .as_ref()
+                    .is_some_and(|r| r.file_id == file_id && r.epoch == epoch)
+        }
     }
 
     /// Services the first-record deadline independently of source activity.
@@ -464,7 +528,7 @@ impl BatchBuilder {
         if self.deadline.is_some_and(|at| at <= now) {
             self.seal()?;
         }
-        Ok(if self.retained.is_some() {
+        Ok(if self.is_full() {
             Flow::Stop
         } else {
             Flow::Continue
@@ -485,8 +549,13 @@ impl BatchBuilder {
         if minimum_logical_bytes > self.max_bytes {
             return self.fail(BatchError::RecordSize);
         }
-        if let Some(&index) = self.indices.get(&file_id)
-            && self.progress[index].expected_file_epoch != epoch
+        if let Some(&index) = self.indices.get(&file_id) {
+            if self.progress[index].expected_file_epoch != epoch {
+                return self.fail(BatchError::Progress);
+            }
+        } else if self.max_in_flight > 1
+            && let Some(state) = self.retained_files.get(&file_id)
+            && state.epoch != epoch
         {
             return self.fail(BatchError::Progress);
         }
@@ -497,7 +566,11 @@ impl BatchBuilder {
                 || minimum_logical_bytes > self.max_bytes - self.bytes)
         {
             self.seal()?;
-            return Ok(Flow::Stop);
+            return Ok(if self.is_full() {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            });
         }
         Ok(Flow::Continue)
     }
@@ -506,7 +579,7 @@ impl BatchBuilder {
     #[allow(clippy::result_large_err)]
     pub fn offer(&mut self, record: Record, now: Instant) -> Result<Flow, RejectedRecord> {
         let result = (|| {
-            if self.failure.is_some() || self.retained.is_some() || self.carry.is_some() {
+            if self.failure.is_some() || self.is_full() || self.carry.is_some() {
                 return Err(BatchError::Stopped);
             }
             record.validate()?;
@@ -529,6 +602,13 @@ impl BatchBuilder {
                 {
                     return Err(BatchError::Progress);
                 }
+            } else if self.max_in_flight > 1
+                && let Some(state) = self.retained_files.get(&record.file_id)
+                && (state.epoch != record.epoch
+                    || state.next_offset != record.frame.range().start
+                    || !follows(state.resume, &record.frame))
+            {
+                return Err(BatchError::Progress);
             }
             // Validate the next first-record deadline before changing any builder.
             let _ = now
@@ -551,21 +631,39 @@ impl BatchBuilder {
                 || self.deadline.is_some_and(|at| at <= now));
         if full {
             self.carry = Some(record);
-            return self.seal().map(|()| Flow::Stop).map_err(|error| {
+            if let Err(error) = self.seal() {
                 // A failed seal is terminal, but the unappended output still belongs to the caller.
-                RejectedRecord {
+                return Err(RejectedRecord {
                     error,
                     record: self.carry.take().expect("owned carry-over"),
+                });
+            }
+            // When window capacity remains, seed the next open batch immediately
+            // so carry-over never stalls pipelining.
+            if !self.is_full()
+                && let Some(carry) = self.carry.take()
+            {
+                self.append(&carry, size, now);
+                if self.count == self.max_records || self.bytes == self.max_bytes {
+                    let _ = self.seal();
                 }
+            }
+            return Ok(if self.is_full() || self.failure.is_some() {
+                Flow::Stop
+            } else {
+                Flow::Continue
             });
         }
         self.append(&record, size, now);
         if self.count == self.max_records || self.bytes == self.max_bytes {
             // The frame is already in Arrow storage, so a failed seal is reported via failure().
             let _ = self.seal();
-            return Ok(Flow::Stop);
         }
-        Ok(Flow::Continue)
+        Ok(if self.is_full() || self.failure.is_some() {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
     }
 
     /// Explicit nonempty flush, including descriptor pressure or normal drain.
@@ -573,7 +671,7 @@ impl BatchBuilder {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        if self.retained.is_some() || self.count == 0 {
+        if self.is_full() || self.count == 0 {
             return Ok(());
         }
         let result = self.finish_records();
@@ -581,10 +679,37 @@ impl BatchBuilder {
             Ok(records) => records,
             Err(error) => return self.fail(BatchError::Encoding(error.to_string())),
         };
-        self.retained = Some(Batch {
+        let progress =
+            std::mem::replace(&mut self.progress, std::mem::take(&mut self.spare_progress));
+        let provenance = std::mem::replace(
+            &mut self.provenance,
+            std::mem::take(&mut self.spare_provenance),
+        );
+        if self.max_in_flight > 1 {
+            self.indices.clear();
+            for p in &progress {
+                match self.retained_files.entry(p.file_id) {
+                    Entry::Occupied(mut entry) => {
+                        let state = entry.get_mut();
+                        state.count += 1;
+                        state.next_offset = p.new_committed_offset;
+                        state.resume = p.new_framing_resume;
+                    }
+                    Entry::Vacant(entry) => {
+                        let _ = entry.insert(RetainedFileState {
+                            epoch: p.expected_file_epoch,
+                            count: 1,
+                            next_offset: p.new_committed_offset,
+                            resume: p.new_framing_resume,
+                        });
+                    }
+                }
+            }
+        }
+        self.retained.push_back(Batch {
             records,
-            progress: std::mem::take(&mut self.progress),
-            provenance: std::mem::take(&mut self.provenance),
+            progress,
+            provenance,
             record_count: self.count,
             logical_bytes: self.bytes,
         });
@@ -595,25 +720,39 @@ impl BatchBuilder {
     }
 
     /// Call ONLY after matching aggregate completion/loss policy and successful application
-    /// of this entire progress transaction. This method performs no Ack authorization or I/O.
+    /// of the oldest retained progress transaction. This method performs no Ack authorization or I/O.
     /// Carry-over seeds the next open batch before the caller may resume the scheduler.
     pub fn release_applied(
         &mut self,
         applied: &[cp::UpdateProgress],
         now: Instant,
     ) -> Result<(), BatchError> {
-        if self.failure.is_some() || self.retained.as_ref().is_none_or(|b| b.progress != applied) {
+        if self.failure.is_some() || self.retained.front().is_none_or(|b| b.progress != applied) {
             return Err(BatchError::Release);
         }
         if self.carry.is_some() && now.checked_add(self.flush_period).is_none() {
             return self.fail(BatchError::Deadline);
         }
-        let mut batch = self.retained.take().expect("validated retained batch");
-        batch.progress.clear();
-        self.progress = std::mem::take(&mut batch.progress);
-        batch.provenance.clear();
-        self.provenance = std::mem::take(&mut batch.provenance);
-        self.indices.clear();
+        let mut batch = self.retained.pop_front().expect("validated retained batch");
+        if self.max_in_flight == 1 {
+            // Single-slot mode keeps `indices` pointing at the sole retained batch until release,
+            // avoiding per-file `retained_files` map churn on the default path.
+            self.indices.clear();
+        } else {
+            for p in &batch.progress {
+                if let Entry::Occupied(mut entry) = self.retained_files.entry(p.file_id) {
+                    let state = entry.get_mut();
+                    state.count -= 1;
+                    if state.count == 0 {
+                        let _ = entry.remove();
+                    }
+                }
+            }
+        }
+        let progress = std::mem::take(&mut batch.progress);
+        let provenance = std::mem::take(&mut batch.provenance);
+        self.recycle_progress(progress);
+        self.recycle_provenance(provenance);
         drop(batch);
         if let Some(record) = self.carry.take() {
             let size = record.logical_size()?;
@@ -630,10 +769,10 @@ impl BatchBuilder {
     pub fn abort(self) -> PendingCapture {
         PendingCapture {
             records: self.count
-                + self.retained.as_ref().map_or(0, |b| b.record_count)
+                + self.retained.iter().map(|b| b.record_count).sum::<usize>()
                 + usize::from(self.carry.is_some()),
             logical_bytes: self.bytes
-                + self.retained.as_ref().map_or(0, |b| b.logical_bytes)
+                + self.retained.iter().map(|b| b.logical_bytes).sum::<u64>()
                 + self
                     .carry
                     .as_ref()
@@ -644,6 +783,30 @@ impl BatchBuilder {
     fn fail<T>(&mut self, error: BatchError) -> Result<T, BatchError> {
         self.failure = Some(error.clone());
         Err(error)
+    }
+
+    fn recycle_progress(&mut self, mut buf: Vec<cp::UpdateProgress>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        if self.count == 0 && self.progress.capacity() < buf.capacity() {
+            self.progress = buf;
+        } else if self.spare_progress.capacity() < buf.capacity() {
+            self.spare_progress = buf;
+        }
+    }
+
+    fn recycle_provenance(&mut self, mut buf: Vec<Provenance>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        if self.count == 0 && self.provenance.capacity() < buf.capacity() {
+            self.provenance = buf;
+        } else if self.spare_provenance.capacity() < buf.capacity() {
+            self.spare_provenance = buf;
+        }
     }
 
     fn append(&mut self, record: &Record, size: u64, now: Instant) {

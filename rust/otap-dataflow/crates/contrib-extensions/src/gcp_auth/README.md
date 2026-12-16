@@ -53,10 +53,8 @@ Enable the extension's feature gate together with the nodes that consume it:
 cargo build --release --features gcp-auth,otlp
 ```
 
-The default build includes `crypto-ring`. If you build with
-`--no-default-features`, enable one of the workspace `crypto-*` features
-(`crypto-ring`, `crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`) so the
-metadata HTTP client has a TLS crypto provider installed.
+The metadata HTTP client requires a TLS crypto provider. See the
+[cryptography guide](../../../../docs/crypto.md) for build instructions.
 
 ## Configuration
 

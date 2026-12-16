@@ -528,9 +528,8 @@ azure_identity = { workspace = true, optional = true }
 requires a process-wide `rustls` crypto provider. `Auth::new()` calls
 `otel_arrow_dfe_otap::crypto::ensure_crypto_provider()` before constructing any
 credential, and the deployed binary **must** enable exactly one `crypto-*`
-feature (`crypto-ring`, `crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`);
-otherwise all token requests panic at runtime with "No provider set". Tests
-enable a `crypto-*` feature via `otel-arrow-dfe-otap`.
+feature otherwise all token requests panic at runtime with "No provider set".
+[More details about crypto features](../../../../docs/crypto.md).
 
 ### Factory registration
 

@@ -157,11 +157,12 @@ file-backed provider features. Existing root database feature bundles also
 register the file provider for backward compatibility; this does not make AKV
 use it or permit fallback.
 
-Enable exactly one workspace crypto provider: `crypto-ring`, `crypto-aws-lc`,
-`crypto-openssl` (Linux), or `crypto-symcrypt` (Windows). Azure dependencies keep
-default crypto features disabled and reuse the selected provider. SQL Server's
-existing native TLS transport is separate. The shared Azure SDK packages are
-published preview versions, not a product/FIPS qualification claim.
+Enable exactly one workspace crypto provider.
+Azure dependencies keep default crypto features disabled and reuse the selected
+provider. SQL Server's existing native TLS transport is separate. The shared
+Azure SDK packages are published preview versions, not a product/FIPS
+qualification claim.
+Learn more about [crypto features](../../../../docs/crypto.md).
 
 ## Validation and live qualification
 

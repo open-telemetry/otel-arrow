@@ -82,13 +82,12 @@ cargo build --release --features oauth2-client-auth
 ```
 
 The extension reaches the token endpoint over TLS through a `reqwest`/`rustls`
-client, which requires a process-wide `rustls` crypto provider. The deployed
-binary **must** enable exactly one `crypto-*` feature (`crypto-ring`,
-`crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`, forwarded to
-`otel-arrow-dfe-otap`); the workspace binary's default build includes `crypto-ring`. A
-build that enables `oauth2-client-auth` without any `crypto-*` feature
+client, which requires a process-wide `rustls` crypto provider.
+A build that enables `oauth2-client-auth` without any `crypto-*` feature
 installs no provider, and token acquisition panics at runtime with "No provider
 set".
+Find [more information](../../../../docs/crypto.md) for build related to
+crypto features.
 
 Verify registration with `./target/release/df_engine --help`;
 `urn:otel:extension:oauth2_client_auth` appears in the Extensions list.

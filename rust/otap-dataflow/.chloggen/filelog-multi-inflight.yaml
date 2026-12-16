@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pipeline
+note: Add bounded multi-in-flight batch pipelining (`batch.max_in_flight`) to `filelog_receiver`
+issues: [5025]
+subtext: |
+  Allows up to `batch.max_in_flight` (1..=64, default 1) concurrent in-flight
+  batches with strict ordered checkpointing and immediate Arrow payload release
+  upon Ack.
