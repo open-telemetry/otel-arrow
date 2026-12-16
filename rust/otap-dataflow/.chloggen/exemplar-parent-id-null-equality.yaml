@@ -8,6 +8,6 @@ component: pdata
 note: Decode exemplar parent ids with null-aware quasi-delta equality.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [PR_NUMBER]
+issues: [5166]
 
 subtext: Null slots in a dictionary-encoded exemplar int_value or double_value hold arbitrary keys, which attributed exemplars to the wrong data points. Adjacent nulls are equal; a null next to a value is not.
