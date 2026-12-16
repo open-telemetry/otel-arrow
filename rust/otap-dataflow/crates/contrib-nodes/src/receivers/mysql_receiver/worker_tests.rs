@@ -238,7 +238,7 @@ async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
     (header[3], bytes)
 }
 
-async fn greeting(listener: &TcpListener) -> TcpStream {
+pub(in super::super) async fn greeting(listener: &TcpListener) -> TcpStream {
     let (mut socket, _) = listener.accept().await.expect("accept");
     let flags: u32 = 1 | 4 | 0x200 | 0x800 | 0x2000 | 0x8000 | 0x20000 | 0x40000 | 0x80000;
     let mut hello = b"\x0a8.4.0-fixture\0".to_vec();
@@ -897,6 +897,34 @@ fn disconnected_completion_is_never_success() {
                 .join()
                 .expect("supervisor joined");
         }
+    });
+}
+
+/// Scenario: The session thread fails before building its runtime (`MySqlWorkerError::Startup`).
+/// Guarantees: Work submission fails closed, while shutdown confirms clean teardown idempotently so leases can be released.
+#[test]
+fn startup_failure_confirms_teardown_without_wedging_shutdown() {
+    scenario(async {
+        let mut worker = Owned(
+            MySqlWorker::spawn_with(|_requests, _stop| Err(MySqlWorkerError::Startup))
+                .expect("start supervisor"),
+        );
+        let result = worker
+            .run::<(), Error>(&operation(), |_| {
+                Box::pin(async { panic!("startup failure must not run callbacks") })
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(Error::Worker(
+                MySqlWorkerError::Submission | MySqlWorkerError::Completion
+            ))
+        ));
+        assert!(!worker.completed);
+        assert_eq!(worker.shutdown().await, Ok(()));
+        assert!(worker.completed);
+        assert!(worker.thread.is_none());
+        assert_eq!(worker.shutdown().await, Ok(()));
     });
 }
 

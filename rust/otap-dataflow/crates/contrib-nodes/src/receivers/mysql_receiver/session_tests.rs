@@ -268,6 +268,20 @@ async fn roots_and_connection_options_are_verified() {
                         && opts.after_connect().is_none()
                 );
                 assert!(opts.secure_auth() && !opts.enable_cleartext_plugin());
+                let default_host_opts = prepare_mysql_connection_options(
+                    &work,
+                    &config(serde_json::json!({"ca_file": path})),
+                    &snapshot,
+                )
+                .await
+                .expect("default host TLS identity");
+                assert_eq!(
+                    default_host_opts
+                        .ssl_opts()
+                        .expect("mandatory TLS")
+                        .tls_hostname_override(),
+                    Some("127.0.0.1")
+                );
                 assert!(slot.is_none(), "preparation never connects");
                 Ok(())
             })
@@ -371,13 +385,16 @@ fn native_errors_are_redacted_and_classified() {
         ))),
         MySqlSessionError::Unavailable
     );
-    for kind in [ErrorKind::NetworkDown, ErrorKind::TimedOut] {
-        assert_eq!(
-            MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
-                kind, "private"
-            ))),
-            MySqlSessionError::Unavailable,
-        );
+    for kind in [
+        ErrorKind::AddrNotAvailable,
+        ErrorKind::NetworkDown,
+        ErrorKind::TimedOut,
+    ] {
+        let error = MySqlSessionError::from(mysql_async::Error::from(std::io::Error::new(
+            kind, "private",
+        )));
+        assert_eq!(error, MySqlSessionError::Unavailable);
+        assert!(error.is_transient_availability());
     }
     let sequence_error = || {
         mysql_async::Error::from(std::io::Error::new(
@@ -446,8 +463,8 @@ async fn idle_probe_disconnects_are_availability() {
     .expect("bounded idle probe scenarios");
 }
 
-/// Scenario: A real TCP connection stalls before its greeting until the configured connection ceiling expires.
-/// Guarantees: Only connection establishment reports retryable availability, cancellation stays explicit, and the retired owner joins before replacement.
+/// Scenario: A real TCP connection stalls before its greeting until the configured connection ceiling expires, including with a short-lived credential valid past `connect_timeout`.
+/// Guarantees: Credential usability is checked against `min(operation.remaining(), connect_timeout)`, connection deadlines report retryable availability, cancellation stays explicit, and the retired owner joins before replacement.
 #[tokio::test]
 async fn connection_deadlines_are_availability() {
     use super::super::worker::tests::listen;
@@ -456,16 +473,27 @@ async fn connection_deadlines_are_availability() {
     let ca = generate_ca("connection deadline");
     let ca_path = directory.path().join("ca.pem");
     std::fs::write(&ca_path, ca.cert_pem).unwrap();
-    for cancel in [false, true] {
+    let connect_ceiling = Duration::from_secs(15);
+    // Run the unpaused cancellation check before advancing the test runtime's
+    // mock clock, so `tokio::time::Instant` stays aligned with the worker's
+    // independent runtime during credential preparation.
+    for cancel in [true, false] {
         let (listener, port) = listen().await;
         let config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
             "host": "127.0.0.1", "port": port, "database": "fixture",
-            "connect_timeout": "1s", "tls": {"ca_file": ca_path}
+            "connect_timeout": "15s", "tls": {"ca_file": ca_path}
         }))
         .unwrap();
         let mut session = Owned::new(LIMIT);
         let scope = operation();
-        let provider = Credentials::new(credential());
+        // Expires before `scope`'s 30s LIMIT, but well after the 15s connect ceiling.
+        let short_lived = credential().with_expiry(
+            std::time::Instant::now()
+                + connect_ceiling
+                + BASIC_AUTH_CREDENTIAL_USABLE_MARGIN
+                + Duration::from_secs(5),
+        );
+        let provider = Credentials::new(short_lived);
         let mut connect = Box::pin(session.connect(&scope, &config, &provider));
         let socket = tokio::select! {
             socket = listener.accept() => socket.unwrap().0,
@@ -475,7 +503,7 @@ async fn connection_deadlines_are_availability() {
             scope.cancel();
         } else {
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::advance(connect_ceiling + Duration::from_secs(1)).await;
         }
         let result = poll!(connect.as_mut());
         if !cancel {
@@ -500,6 +528,162 @@ async fn connection_deadlines_are_availability() {
             .await
             .expect("timed-out connect owner joined");
     }
+}
+
+/// Scenario: DNS resolution fails for an `.invalid` hostname, multiple resolved IPs hit a post-TCP disconnect, or `localhost` resolves to a loopback IP whose certificate presents the wrong name without `server_name_override`.
+/// Guarantees: DNS lookup failures report transient availability (`MySqlSessionError::Unavailable`, never `Protocol`), `dial_resolved` invokes `Conn::new` once via `resolved_ips` so post-TCP failures never loop across `Conn::new` attempts and always retire the worker, and dialing pre-resolved IPs preserves TLS hostname verification against `config.host()`.
+#[tokio::test]
+async fn dns_lookup_failure_and_resolved_host_verification() {
+    use super::super::worker::tests::{greeting, listen};
+    use std::net::Ipv4Addr;
+
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let directory = tempfile::tempdir().unwrap();
+    let ca = generate_ca("dns test CA");
+    let ca_path = directory.path().join("ca.pem");
+    std::fs::write(&ca_path, &ca.cert_pem).unwrap();
+
+    let dns_config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
+        "host": "unresolvable-mysql-host.invalid",
+        "port": 3306,
+        "database": "fixture",
+        "connect_timeout": "15s",
+        "tls": {"ca_file": ca_path}
+    }))
+    .unwrap();
+    let mut session = Owned::new(LIMIT);
+    let provider = Credentials::new(credential());
+    let dns_err = session
+        .connect(&operation(), &dns_config, &provider)
+        .await
+        .expect_err("DNS resolution for .invalid must fail");
+    assert_eq!(dns_err, MySqlSessionError::Unavailable);
+    assert!(dns_err.is_transient_availability());
+    assert_eq!(
+        session.connect(&operation(), &dns_config, &provider).await,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+    );
+    session
+        .shutdown()
+        .await
+        .expect("DNS-failed connect owner joined");
+
+    // Multiple resolved IPs pass through `OptsBuilder::resolved_ips` into one
+    // `Conn::new` call, so a post-TCP transient disconnect never starts a second
+    // `Conn::new` handshake on remaining addresses.
+    let (single_listener, single_port) = listen().await;
+    let single_config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
+        "host": "localhost",
+        "port": single_port,
+        "database": "fixture",
+        "connect_timeout": "15s",
+        "tls": {"ca_file": ca_path}
+    }))
+    .unwrap();
+    let mut single_worker = OwnedWorker::new();
+    let scope = operation();
+    let worker_scope = scope.clone();
+    let ca_for_worker = ca_path.clone();
+    let single_server = async {
+        let (socket, _) = single_listener.accept().await.unwrap();
+        drop(socket);
+    };
+    let single_client = async {
+        let err = single_worker
+            .run::<(), MySqlSessionError>(&scope, move |_| {
+                Box::pin(async move {
+                    let opts = prepare_mysql_connection_options(
+                        &worker_scope,
+                        &single_config,
+                        &credential(),
+                    )
+                    .await?;
+                    assert!(matches!(
+                        dial_resolved(opts.clone(), Vec::new()).await,
+                        Err(MySqlSessionError::Unavailable)
+                    ));
+                    let _ = dial_resolved(
+                        opts,
+                        vec![
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        ],
+                    )
+                    .await?;
+                    let _ = ca_for_worker;
+                    Ok(())
+                })
+            })
+            .await
+            .expect_err("closed socket before greeting must fail");
+        assert_eq!(err, MySqlSessionError::Unavailable);
+    };
+    tokio::join!(single_server, single_client);
+    assert!(
+        poll!(Box::pin(single_listener.accept())).is_pending(),
+        "post-TCP failure must not open a second Conn::new"
+    );
+    assert_eq!(
+        single_worker
+            .run::<(), MySqlSessionError>(&operation(), |_| {
+                Box::pin(async { panic!("retired worker must not run") })
+            })
+            .await,
+        Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+    );
+    single_worker
+        .shutdown()
+        .await
+        .expect("single-attempt worker joined");
+
+    // Dialing `localhost` resolves to pre-resolved IPs, yet TLS must still verify
+    // `localhost` rather than accepting a certificate issued only for `127.0.0.1`.
+    let leaf = ca.issue_leaf(
+        "127.0.0.1",
+        Some("127.0.0.1"),
+        Some(otel_arrow_dfe_test_tls_certs::ExtendedKeyUsage::ServerAuth),
+    );
+    let certs = CertificateDer::pem_slice_iter(leaf.cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    ));
+    let (listener, port) = listen().await;
+    let host_config: MySqlConnectionConfig = serde_json::from_value(serde_json::json!({
+        "host": "localhost",
+        "port": port,
+        "database": "fixture",
+        "connect_timeout": "15s",
+        "tls": {"ca_file": ca_path}
+    }))
+    .unwrap();
+    let mut mismatch_session = Owned::new(LIMIT);
+    let server = async {
+        let socket = greeting(&listener).await;
+        assert!(acceptor.accept(socket).await.is_err());
+    };
+    let client = async {
+        let result = mismatch_session
+            .connect(&operation(), &host_config, &provider)
+            .await;
+        assert_eq!(result, Err(MySqlSessionError::Tls));
+        assert_eq!(
+            mismatch_session
+                .connect(&operation(), &host_config, &provider)
+                .await,
+            Err(MySqlSessionError::Worker(MySqlWorkerError::Retired))
+        );
+        mismatch_session
+            .shutdown()
+            .await
+            .expect("TLS name mismatch owner joined");
+    };
+    tokio::join!(server, client);
 }
 
 /// Scenario: No crypto provider has been installed in an isolated process.

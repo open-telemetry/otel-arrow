@@ -17,11 +17,13 @@ use otel_arrow_dfe_engine::{
 };
 use otel_arrow_dfe_otap::tls_utils::{load_system_certificates_der, read_file_with_limit_async};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
-use std::{ffi::OsStr, io::ErrorKind, sync::OnceLock, time::Duration};
+use std::{ffi::OsStr, io::ErrorKind, net::IpAddr, sync::OnceLock, time::Duration};
 
-// Published mysql_async 0.37.1 enforces max_allowed_packet(4 MiB) post-auth.
-// Pre-auth packet and metadata-block limits (blackbeam/mysql_async#415) will be
-// restored once released on crates.io.
+// Published mysql_async 0.37.1 / mysql_common 0.37.3 already enforces the
+// default 4 MiB pre-auth packet limit via DEFAULT_MAX_ALLOWED_PACKET and
+// enforces max_allowed_packet(4 MiB) post-auth. Custom pre-auth overrides and
+// prepare/result-set metadata-block limits (blackbeam/mysql_async#415) are
+// deferred until an upstream crates.io release newer than 0.37.1 is published.
 const PACKET_BYTES: usize = 4 * 1024 * 1024;
 const ROOT_BYTES: usize = 4 * 1024 * 1024;
 // Ample for MySQL 8.4's mode names, without trusting arbitrary server text.
@@ -189,7 +191,8 @@ impl From<mysql_async::Error> for MySqlSessionError {
                     Self::Tls
                 } else if matches!(
                     error.kind(),
-                    ErrorKind::ConnectionRefused
+                    ErrorKind::AddrNotAvailable
+                        | ErrorKind::ConnectionRefused
                         | ErrorKind::ConnectionReset
                         | ErrorKind::ConnectionAborted
                         | ErrorKind::NotConnected
@@ -230,6 +233,7 @@ impl From<mysql_async::Error> for MySqlSessionError {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn probe_error(error: mysql_async::Error) -> MySqlSessionError {
     // No operator SQL has been submitted. An idle server can send an ERR at
     // sequence zero while this idempotent setup probe expects sequence one.
@@ -298,36 +302,42 @@ impl MySqlSession {
     ) -> Result<(), MySqlSessionError> {
         let config = config.clone();
         let timeout = self.statement_timeout;
-        let scope = operation.clone();
+        let connect_deadline = tokio::time::Instant::now() + config.connect_timeout();
+        let connect_scope = operation.with_deadline(operation.deadline().min(connect_deadline));
+        let worker_scope = connect_scope.clone();
         let mut guard = OperationGuard {
             worker: &mut self.worker,
             succeeded: false,
         };
-        let result = operation
+        let result = connect_scope
             .wait(async {
-                tokio::time::timeout(config.connect_timeout(), async {
-                    let credential = acquire_mysql_credential(operation, provider).await?;
-                    guard
-                        .worker
-                        .run(operation, move |slot| {
-                            Box::pin(async move {
-                                if slot.is_some() {
-                                    return Err(MySqlSessionError::Protocol);
-                                }
-                                let options =
-                                    prepare_mysql_connection_options(&scope, &config, &credential)
-                                        .await?;
-                                let mut conn = Conn::new(options).await?;
-                                initialize(&mut conn, timeout).await?;
-                                usable_credential(&credential, std::time::Instant::now())?;
-                                *slot = Some(conn);
-                                Ok(())
-                            })
+                let credential = acquire_mysql_credential(&connect_scope, provider).await?;
+                guard
+                    .worker
+                    .run(&connect_scope, move |slot| {
+                        Box::pin(async move {
+                            if slot.is_some() {
+                                return Err(MySqlSessionError::Protocol);
+                            }
+                            let options = prepare_mysql_connection_options(
+                                &worker_scope,
+                                &config,
+                                &credential,
+                            )
+                            .await?;
+                            let ips = tokio::net::lookup_host((config.host(), config.port()))
+                                .await
+                                .map_err(|_| MySqlSessionError::Unavailable)?
+                                .map(|addr| addr.ip())
+                                .collect();
+                            let mut conn = dial_resolved(options, ips).await?;
+                            initialize(&mut conn, timeout).await?;
+                            usable_credential(&credential, std::time::Instant::now())?;
+                            *slot = Some(conn);
+                            Ok(())
                         })
-                        .await
-                })
-                .await
-                .map_err(|_| MySqlSessionError::Worker(MySqlWorkerError::Deadline))?
+                    })
+                    .await
             })
             .await
             .map_err(|error| match error {
@@ -348,7 +358,8 @@ impl MySqlSession {
     /// session settings, issue operator SQL through text protocol, or return
     /// driver objects. B supplies SQL/binds; C/F supply metadata/row validation.
     /// Every error or abandoned polled wait permanently retires the worker.
-    pub async fn run<T, E>(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) async fn run<T, E>(
         &mut self,
         operation: &MySqlOperation,
         callback: impl for<'a> FnOnce(&'a mut Conn) -> LocalBoxFuture<'a, Result<T, E>> + Send + 'static,
@@ -403,7 +414,7 @@ fn require_provider() -> Result<(), MySqlSessionError> {
 /// Expiry must cover its remaining budget plus the shared usable margin.
 /// Move only the acquired snapshot into the worker; never log its contents.
 /// The process buffer profile is checked before invoking the local provider.
-pub async fn acquire_mysql_credential(
+pub(super) async fn acquire_mysql_credential(
     operation: &MySqlOperation,
     provider: &dyn BasicAuthProvider,
 ) -> Result<BasicAuthCredential, MySqlSessionError> {
@@ -430,7 +441,7 @@ pub async fn acquire_mysql_credential(
 /// against the remaining budget before copying login inputs. Options and the
 /// credential stay on the worker and must never be returned or logged.
 /// The process buffer profile is checked before loading trust or driver options.
-pub async fn prepare_mysql_connection_options(
+pub(super) async fn prepare_mysql_connection_options(
     operation: &MySqlOperation,
     config: &MySqlConnectionConfig,
     credential: &BasicAuthCredential,
@@ -505,11 +516,20 @@ async fn tls_options(config: &MySqlConnectionConfig) -> Result<SslOpts, MySqlSes
     if roots.is_empty() {
         return Err(MySqlSessionError::TlsRoots);
     }
+    let server_name = config.server_name_override().unwrap_or(config.host());
     Ok(SslOpts::default()
         .with_root_certs(roots)
         .with_disable_built_in_roots(true)
-        // Despite its name, this only selects the identity to verify.
-        .with_danger_tls_hostname_override(config.server_name_override().map(str::to_owned)))
+        // Despite its name, this only selects the identity to verify, preserving
+        // host verification when TCP dials pre-resolved IP addresses.
+        .with_danger_tls_hostname_override(Some(server_name.to_owned())))
+}
+
+async fn dial_resolved(options: Opts, ips: Vec<IpAddr>) -> Result<Conn, MySqlSessionError> {
+    if ips.is_empty() {
+        return Err(MySqlSessionError::Unavailable);
+    }
+    Ok(Conn::new(OptsBuilder::from_opts(options).resolved_ips(Some(ips))).await?)
 }
 
 fn options(

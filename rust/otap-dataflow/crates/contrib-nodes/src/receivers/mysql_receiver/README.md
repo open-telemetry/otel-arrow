@@ -45,7 +45,9 @@ replacement for native metadata validation and restricted database grants.
 This is the first session-bearing stage. It uses published `mysql_async 0.37.1`
 and pins direct `mysql_common` to `=0.37.3` so direct and transitive
 `mysql_common` resolve to the same `0.37.3` package for typed `PacketCodecError`
-downcasts. Pre-auth packet and metadata-block limits
+downcasts. `mysql_common 0.37.3` already enforces the default 4 MiB pre-auth
+packet limit via `DEFAULT_MAX_ALLOWED_PACKET`; custom pre-auth packet overrides
+and prepare/result-set metadata-block limits
 ([blackbeam/mysql_async#415][driver-pr]) are deferred until a crates.io release
 newer than `0.37.1` is published. Driver defaults are disabled; the workspace's
 existing `crypto-*` features select the TLS provider.
@@ -81,12 +83,13 @@ Zero pool count is not a disable switch. Every supported caller must agree
 with the first validated numeric profile. This validates policy, not actual
 pool occupancy, a total heap/RSS cap, or unsupported earlier driver use.
 
-Published `mysql_async 0.37.1` caps post-auth packet payloads at 4 MiB;
-pre-auth packet and per-block metadata limits
-([blackbeam/mysql_async#415][driver-pr]) will be restored once a crates.io
-release newer than `0.37.1` is published. TLS roots are capped at 4 MiB after
-loading; platform-native certificate loading itself has platform-controlled
-allocations.
+Published `mysql_async 0.37.1` and `mysql_common 0.37.3` enforce the default
+4 MiB pre-auth packet limit (`DEFAULT_MAX_ALLOWED_PACKET`) and cap post-auth
+packet payloads at 4 MiB; custom pre-auth packet overrides and prepare or
+result-set metadata-block limits ([blackbeam/mysql_async#415][driver-pr]) are
+deferred until a crates.io release newer than `0.37.1` is published. TLS roots
+are capped at 4 MiB after loading; platform-native certificate loading itself
+has platform-controlled allocations.
 
 ## Stage validation
 

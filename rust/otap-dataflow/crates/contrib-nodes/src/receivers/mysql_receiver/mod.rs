@@ -16,11 +16,9 @@ mod worker;
 pub use config::{MySqlConnectionConfig, MySqlReceiverConfig};
 pub use error::MySqlConfigError;
 pub use query::{MySqlParameter, MySqlQueryPlan};
-pub use session::{
-    MySqlSession, MySqlSessionError, acquire_mysql_credential, prepare_mysql_connection_options,
-    validate_mysql_process_configuration,
-};
-pub use worker::{MySqlOperation, MySqlWorker, MySqlWorkerError};
+pub use session::{MySqlSession, MySqlSessionError, validate_mysql_process_configuration};
+use worker::MySqlWorker;
+pub use worker::{MySqlOperation, MySqlWorkerError};
 
 #[cfg(test)]
 mod tests;

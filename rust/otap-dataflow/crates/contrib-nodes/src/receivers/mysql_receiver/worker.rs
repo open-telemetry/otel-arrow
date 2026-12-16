@@ -93,6 +93,17 @@ impl MySqlOperation {
         self.stop.request();
     }
 
+    pub(super) const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(super) fn with_deadline(&self, deadline: Instant) -> Self {
+        Self {
+            stop: self.stop.clone(),
+            deadline: self.deadline.min(deadline),
+        }
+    }
+
     fn check(&self) -> Result<(), MySqlWorkerError> {
         if self.stop.requested() {
             Err(MySqlWorkerError::Cancelled)
@@ -144,7 +155,7 @@ impl Drop for RetireOnDrop {
 /// Callers must retain this owner after cancellation or a timed-out shutdown;
 /// only successful `shutdown` permits replacement or source-lease release.
 #[must_use = "retain the MySQL worker until shutdown positively confirms cleanup"]
-pub struct MySqlWorker {
+pub(super) struct MySqlWorker {
     jobs: Option<mpsc::Sender<Job>>,
     stop: Stop,
     exited: Option<oneshot::Receiver<Result<(), MySqlWorkerError>>>,
@@ -154,7 +165,13 @@ pub struct MySqlWorker {
 
 impl MySqlWorker {
     /// Creates an empty worker. This does not connect or validate a MySQL server.
-    pub fn new() -> Result<Self, MySqlWorkerError> {
+    pub(super) fn new() -> Result<Self, MySqlWorkerError> {
+        Self::spawn_with(session_thread)
+    }
+
+    fn spawn_with(
+        session: impl FnOnce(mpsc::Receiver<Job>, Stop) -> Result<(), MySqlWorkerError> + Send + 'static,
+    ) -> Result<Self, MySqlWorkerError> {
         let (jobs, requests) = mpsc::channel::<Job>(1);
         let (exit, exited) = oneshot::channel();
         let stop = Stop::new();
@@ -167,7 +184,7 @@ impl MySqlWorker {
                 // work. It never enters the runtime or executes callbacks.
                 let result = std::thread::Builder::new()
                     .name("mysql-session".into())
-                    .spawn(move || session_thread(requests, stopping))
+                    .spawn(move || session(requests, stopping))
                     .map_err(|_| MySqlWorkerError::Startup)
                     .and_then(|thread| thread.join().map_err(|_| MySqlWorkerError::Completion)?);
                 let _ = exit.send(result);
@@ -189,7 +206,7 @@ impl MySqlWorker {
     /// Do not capture/return a Conn, statement, stream, provider, or raw error.
     /// Drain all results before reporting success. After submission, every error,
     /// cancellation, or dropped in-flight wait permanently retires this worker.
-    pub async fn run<T: Send + 'static, E: From<MySqlWorkerError> + Send + 'static>(
+    pub(super) async fn run<T: Send + 'static, E: From<MySqlWorkerError> + Send + 'static>(
         &mut self,
         operation: &MySqlOperation,
         callback: impl for<'a> FnOnce(&'a mut Option<Conn>) -> LocalBoxFuture<'a, Result<T, E>>
@@ -233,7 +250,7 @@ impl MySqlWorker {
     }
 
     /// Closes admission and requests retirement without claiming any completion.
-    pub fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
         self.stop.request();
         drop(self.jobs.take());
     }
@@ -241,10 +258,12 @@ impl MySqlWorker {
     /// Confirms runtime disposal and the off-pipeline join of the session thread.
     ///
     /// Cancellation-safe: timing out this borrowed wait retains the receiver
-    /// and thread handle. A disconnected completion channel remains an error
-    /// on every subsequent call. Native DNS/blocking work may withhold completion
-    /// indefinitely; the source must remain retained and cannot reconnect.
-    pub async fn shutdown(&mut self) -> Result<(), MySqlWorkerError> {
+    /// and thread handle. A disconnected completion channel or session panic
+    /// remains an error on every subsequent call, whereas a pre-runtime
+    /// startup failure confirms that no session resources remain. Native
+    /// DNS/blocking work may withhold completion indefinitely; the source must
+    /// remain retained and cannot reconnect.
+    pub(super) async fn shutdown(&mut self) -> Result<(), MySqlWorkerError> {
         self.retire();
         if self.completed {
             return Ok(());
@@ -255,14 +274,16 @@ impl MySqlWorker {
             .ok_or(MySqlWorkerError::Completion)?
             .await;
         self.exited = None;
-        result.map_err(|_| MySqlWorkerError::Completion)??;
-        // Only the supervisor's return remains. It never runs driver/native
-        // work or callback-installed thread-local destructors.
-        self.thread
-            .take()
-            .ok_or(MySqlWorkerError::Completion)?
-            .join()
-            .map_err(|_| MySqlWorkerError::Completion)?;
+        match result {
+            Ok(Ok(())) | Ok(Err(MySqlWorkerError::Startup)) => {}
+            Ok(Err(_)) | Err(_) => return Err(MySqlWorkerError::Completion),
+        }
+        if self.thread.take().is_none() {
+            return Err(MySqlWorkerError::Completion);
+        }
+        // The supervisor sends completion as its final action after joining
+        // the session thread and never installs runtime/driver destructors of
+        // its own. Detach its handle rather than blocking the async pipeline.
         self.completed = true;
         Ok(())
     }
