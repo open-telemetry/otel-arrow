@@ -380,7 +380,8 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Materializes one primitive output element per row.
-    /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix.
+    /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix,
+    /// only when conversion to the engine value representation is infallible.
     /// `resolve` is a side-effect-free conversion fallback, not a value transformation.
     /// It must preserve already-compatible values; its invocation count is unspecified.
     /// Nulls and failed input conversions produce null output without invoking `resolve`.
@@ -403,6 +404,7 @@ impl<'a> Dictionary<'a> {
 
         if matches!(keys, DictionaryKeyArray::UniqueValues(_))
             && let DictionaryValueArray::Array(array) = &values
+            && !array.is_fallible_conversion()
             && let Some(array) = array.as_array().as_primitive_opt()
         {
             return array.slice(0, key_length);
@@ -1361,6 +1363,29 @@ mod tests {
         }
     }
 
+    /// Scenario: Matching nanosecond timestamp output contains both signed extremes and a null.
+    /// Guarantees: Infallible timestamp input retains zero-copy output without invoking the resolver.
+    #[test]
+    fn primitive_output_nanoseconds_reuses_storage_at_signed_extremes() {
+        let expected = vec![Some(i64::MIN), None, Some(i64::MAX)];
+        let values = TimestampNanosecondArray::from(expected.clone());
+        run_bound_diagnostic_test(
+            |receiver| {
+                let output = Dictionary::new(
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, values.len()),
+                    values.clone().into(),
+                )
+                .unwrap()
+                .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
+                    panic!("matching nanosecond storage must bypass the resolver")
+                });
+                assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                assert_eq!(output.values().as_ptr(), values.values().as_ptr());
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
     /// Scenario: Equivalent sliced Arrow, vector, and interned dictionaries use implicit or materialized keys with nulls and repeated values.
     /// Guarantees: Output conversion preserves values, nulls, and prefix lengths across representations without passing nulls to the resolver.
     #[test]
@@ -1420,6 +1445,139 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn assert_matching_primitive_output_range<T: ArrowPrimitiveType>(
+        valid: [T::Native; 2],
+        invalid: [T::Native; 2],
+        warning_suffix: &str,
+        resolve: impl Fn(ValueOrRef) -> Option<T::Native>,
+    ) where
+        PrimitiveArray<T>: Into<DictionaryValueArray<'static>>,
+    {
+        let values: DictionaryValueArray<'static> = [
+            Some(invalid[0]),
+            Some(valid[0]),
+            Some(valid[1]),
+            None,
+            Some(invalid[0]),
+            Some(invalid[1]),
+            Some(invalid[1]),
+        ]
+        .into_iter()
+        .collect::<PrimitiveArray<T>>()
+        .slice(1, 6)
+        .into();
+        let expected = [Some(valid[0]), Some(valid[1]), None, None, None, None];
+        let mut cases = Vec::new();
+        for length in 0..=expected.len() {
+            for keys in [
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                Int8Array::from(vec![0, 1, 2, 3, 4, 5])
+                    .slice(0, length)
+                    .into(),
+            ] {
+                cases.push((keys, expected[..length].to_vec(), length.saturating_sub(3)));
+            }
+        }
+        cases.push((
+            Int8Array::from(vec![Some(0), Some(3), Some(3), None, Some(4), Some(4)]).into(),
+            vec![Some(valid[0]), None, None, None, None, None],
+            2,
+        ));
+
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for (keys, expected, failure_count) in &cases {
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let output = Dictionary::new(keys.clone(), values.clone())
+                            .unwrap()
+                            .into_primitive_array::<T, _, _>(receiver, &resolve);
+                        assert_eq!(output.iter().collect::<Vec<_>>(), *expected);
+                    },
+                    |diagnostics| {
+                        if *failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
+                            assert_warning(
+                                diagnostics,
+                                &format!("Encountered {failure_count} {warning_suffix}"),
+                            );
+                        } else {
+                            assert!(diagnostics.is_empty());
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Scenario: Matching UInt64 output references engine integer boundaries and larger values using implicit or explicit keys.
+    /// Guarantees: Both representations preserve valid values and nulls, reject invalid inputs, and report only distinct referenced failures.
+    #[test]
+    fn primitive_output_uint64_enforces_engine_range() {
+        assert_matching_primitive_output_range::<UInt64Type>(
+            [0, i64::MAX as u64],
+            [i64::MAX as u64 + 1, u64::MAX],
+            "UInt64 value(s) which could not be converted into 'Integer'",
+            |value| match value {
+                ValueOrRef::Integer(value) => u64::try_from(value).ok(),
+                value => panic!("expected a non-null integer, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching second timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_seconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp();
+        assert_matching_primitive_output_range::<TimestampSecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching millisecond timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_milliseconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp_millis();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp_millis();
+        assert_matching_primitive_output_range::<TimestampMillisecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp_millis()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching microsecond timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_microseconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp_micros();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp_micros();
+        assert_matching_primitive_output_range::<TimestampMicrosecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp_micros()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
     }
 
     /// Scenario: Primitive, scalar, null, and implicit keys reference repeated UInt64 or timestamp conversion failures with unused suffixes.

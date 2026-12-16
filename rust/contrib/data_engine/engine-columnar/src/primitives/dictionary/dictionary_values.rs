@@ -380,6 +380,30 @@ pub enum DictionaryArrowValueArray {
 }
 
 impl DictionaryArrowValueArray {
+    /// Whether converting a stored non-null value to the engine representation can fail.
+    pub fn is_fallible_conversion(&self) -> bool {
+        match self {
+            DictionaryArrowValueArray::UInt64(_)
+            | DictionaryArrowValueArray::TimestampSecond(_)
+            | DictionaryArrowValueArray::TimestampMillisecond(_)
+            | DictionaryArrowValueArray::TimestampMicrosecond(_) => true,
+            DictionaryArrowValueArray::Int8(_)
+            | DictionaryArrowValueArray::Int16(_)
+            | DictionaryArrowValueArray::Int32(_)
+            | DictionaryArrowValueArray::Int64(_)
+            | DictionaryArrowValueArray::UInt8(_)
+            | DictionaryArrowValueArray::UInt16(_)
+            | DictionaryArrowValueArray::UInt32(_)
+            | DictionaryArrowValueArray::Float16(_)
+            | DictionaryArrowValueArray::Float32(_)
+            | DictionaryArrowValueArray::Float64(_)
+            | DictionaryArrowValueArray::Utf8(_)
+            | DictionaryArrowValueArray::LargeUtf8(_)
+            | DictionaryArrowValueArray::FixedSizeBinary(_)
+            | DictionaryArrowValueArray::TimestampNanosecond(_) => false,
+        }
+    }
+
     pub fn as_array(&self) -> &dyn Array {
         match self {
             DictionaryArrowValueArray::Int8(a) => a,
