@@ -370,11 +370,10 @@ fn copy_key_array<KInput: ArrowDictionaryKeyType, KOutput: ArrowDictionaryKeyTyp
     keys: &PrimitiveArray<KInput>,
 ) -> DictionaryKeyArrayBuilder<KOutput> {
     assert_eq!(KInput::DATA_TYPE, KOutput::DATA_TYPE);
-    let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
-    builder
-        .key_buffer
-        .as_slice_mut()
-        .copy_from_slice(keys.values().inner().as_slice());
+    let values = keys.values().inner().as_slice();
+    let mut buffer = MutableBuffer::new(values.len());
+    buffer.extend_from_slice(values);
+    let mut builder = DictionaryKeyArrayBuilder::<KOutput>::from_buffer(keys.len(), buffer);
     builder.null_buffer = keys.nulls().map(|nulls| {
         let validity = nulls.inner().sliced();
         let mut buffer = MutableBuffer::new(validity.len());
@@ -669,12 +668,15 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
         let key_byte_length = size_of::<K::Native>()
             .checked_mul(key_length)
             .expect("dictionary key buffer size overflow");
-        let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
+        Self::from_buffer(key_length, MutableBuffer::from_len_zeroed(key_byte_length))
+    }
 
+    fn from_buffer(key_length: usize, key_buffer: MutableBuffer) -> Self {
+        debug_assert_eq!(key_buffer.len(), key_length * size_of::<K::Native>());
         Self {
             key_length,
-            key_bit_length,
-            key_buffer: MutableBuffer::from_len_zeroed(key_byte_length),
+            key_bit_length: arrow::util::bit_util::ceil(key_length, 8),
+            key_buffer,
             null_buffer: None,
             marker: Default::default(),
         }
@@ -814,8 +816,8 @@ mod tests {
     use super::*;
     use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
 
-    /// Scenario: Every primitive input width supplies sliced nullable keys with identity or short, nullable remapping tables.
-    /// Guarantees: Materialization preserves row order and nulls, and missing or removed mappings become null without overflow warnings.
+    /// Scenario: Every primitive input width supplies sliced nullable keys for copying or identity and short, nullable remapping tables.
+    /// Guarantees: Copies retain initialized bytes, and materialization preserves row order and nulls without unexpected overflow warnings.
     #[test]
     fn key_builder_preserves_primitive_remaps_and_sliced_nulls() {
         fn check<K: ArrowDictionaryKeyType>()
@@ -830,6 +832,12 @@ mod tests {
                         }),
                     )
                     .slice(1, 5);
+                    let copied = DictionaryKeyArray::from(input.clone())
+                        .copy_key_builder::<K>()
+                        .expect("materialized keys support copying")
+                        .finish();
+                    assert_eq!(copied, input);
+                    assert_eq!(copied.values(), input.values());
                     for (lookup, expected) in [
                         (None, vec![Some(3), None, Some(0), Some(1), Some(4)]),
                         (

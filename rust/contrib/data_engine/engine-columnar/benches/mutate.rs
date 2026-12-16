@@ -11,7 +11,7 @@ use benchmark_engine::*;
 
 use std::{cell::RefCell, hint::black_box};
 
-use arrow::array::*;
+use arrow::{array::*, datatypes::UInt32Type};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
@@ -474,6 +474,106 @@ fn bench_shared_set_filters(c: &mut Criterion) {
                 });
             });
         }
+    }
+    group.finish();
+}
+
+fn bench_shared_set_noops(c: &mut Criterion) {
+    let rows = 4_096;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let values: DictionaryValueArray<'_> = (0..rows)
+        .map(|id| map_value(id, 0, 0))
+        .collect::<ValueOrRefSet<'_>>()
+        .into();
+    let sources = [
+        ("indexed", common::indexed(rows, values.clone(), rows, 0)),
+        (
+            "implicit",
+            Dictionary::new_unique_values(DictionaryKeyType::Int32, values),
+        ),
+    ];
+    let filter = RoaringBitmap::from_iter([0]);
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let mut group = c.benchmark_group("mutate/shared_set_noop");
+    group.throughput(Throughput::Elements(rows as u64));
+    for (name, source) in sources {
+        for nested in [false, true] {
+            let replacement = Dictionary::new_scalar(
+                DictionaryKeyType::Int32,
+                rows,
+                if nested {
+                    ValueOrRef::Integer(0)
+                } else {
+                    source.get_value(1).expect("fixture contains a second map")
+                },
+            );
+            let apply = |input: Dictionary<'static>| {
+                if nested {
+                    input.with_values_and_path(&receiver, Some(&filter), &path, &replacement)
+                } else {
+                    input.with_values(&receiver.bind(&expression), Some(&filter), &replacement)
+                }
+            };
+            assert_output(apply(source.clone()), &source, |row| {
+                map_value(if !nested && row == 0 { 1 } else { row }, 0, 0)
+            });
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(
+                BenchmarkId::new(
+                    name,
+                    if nested {
+                        "path_same"
+                    } else {
+                        "replace_existing"
+                    },
+                ),
+                |b| {
+                    b.iter(|| black_box(apply(black_box(source.clone()))));
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
+fn bench_key_copies(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let mut group = c.benchmark_group("mutate/key_copy");
+    group.throughput(Throughput::Bytes((rows * size_of::<u32>()) as u64));
+    for nullable in [false, true] {
+        let source = UInt32Array::from(
+            (0..rows + 3)
+                .map(|row| (!nullable || row % 7 != 0).then_some((row % 16) as u32))
+                .collect::<Vec<_>>(),
+        )
+        .slice(3, rows);
+        let keys: DictionaryKeyArray = source.clone().into();
+        let copy = || {
+            keys.copy_key_builder::<UInt32Type>()
+                .expect("materialized keys support copying")
+                .finish()
+        };
+        let actual = copy();
+        assert_eq!(actual, source);
+        assert_eq!(actual.values(), source.values());
+        group.bench_function(
+            if nullable {
+                "sliced_nullable"
+            } else {
+                "sliced_valid"
+            },
+            |b| {
+                b.iter(|| black_box(copy()));
+            },
+        );
     }
     group.finish();
 }
@@ -973,12 +1073,20 @@ fn bench_conversion_caches(c: &mut Criterion) {
     for name in [
         "selector_valid",
         "selector_invalid",
+        "selector_out_of_range",
         "replacement_timestamp",
         "replacement_invalid",
     ] {
         let selector_invalid = name == "selector_invalid";
-        let selector =
-            scalar(UInt64Array::from(vec![if selector_invalid { u64::MAX } else { 0 }]).into());
+        let selector_out_of_range = name == "selector_out_of_range";
+        let selector = scalar(
+            UInt64Array::from(vec![if selector_invalid {
+                u64::MAX
+            } else {
+                u64::from(selector_out_of_range)
+            }])
+            .into(),
+        );
         let (replacement, expected) = match name {
             "replacement_timestamp" => (
                 scalar(TimestampSecondArray::from(vec![0]).into()),
@@ -990,7 +1098,11 @@ fn bench_conversion_caches(c: &mut Criterion) {
             ),
             _ => (
                 scalar(vec![ValueOrRef::Integer(7)].into()),
-                ValueOrRef::Integer(if selector_invalid { 0 } else { 7 }),
+                ValueOrRef::Integer(if selector_invalid || selector_out_of_range {
+                    0
+                } else {
+                    7
+                }),
             ),
         };
         let path = [
@@ -1017,6 +1129,8 @@ fn bench_conversion_caches(c: &mut Criterion) {
             );
             let warning = if selector_invalid {
                 Some("Encountered 1 UInt64 value(s) which could not be converted into 'Integer'")
+            } else if selector_out_of_range {
+                Some("Array index '1' specified in accessor expression is invalid")
             } else if name == "replacement_invalid" {
                 Some(
                     "Encountered 1 Timestamp value(s) which could not be converted into 'DateTime'",
@@ -1026,8 +1140,13 @@ fn bench_conversion_caches(c: &mut Criterion) {
             };
             let warnings = warning
                 .filter(|_| level == ColumnarEngineDiagnosticLevel::Warn)
-                .map(str::to_owned)
                 .into_iter()
+                .flat_map(|warning| {
+                    std::iter::repeat_n(
+                        warning.to_owned(),
+                        if selector_out_of_range { rows } else { 1 },
+                    )
+                })
                 .collect::<Vec<_>>();
             common::assert_diagnostics(&diagnostics, &warnings);
             group.bench_function(BenchmarkId::new(name, level_name), |b| {
@@ -1054,6 +1173,8 @@ criterion_group!(
     bench_scalar_ownership,
     bench_high_cardinality_maps,
     bench_shared_set_filters,
+    bench_shared_set_noops,
+    bench_key_copies,
     bench_noncanonical_null_paths,
     bench_sparse_paths,
     bench_scalar_map_keys,
