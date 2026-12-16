@@ -7992,6 +7992,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "cpu-time",
+ "criterion",
  "data-encoding",
  "flume",
  "futures",

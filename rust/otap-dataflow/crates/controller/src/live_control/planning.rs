@@ -1010,23 +1010,17 @@ impl<
             .collect::<Vec<_>>();
         let current_core_set: HashSet<_> = current_assigned_cores.iter().copied().collect();
         let target_core_set: HashSet<_> = target_assigned_cores.iter().copied().collect();
-        let has_coordinators = |pipeline: &PipelineConfig| {
-            self.pipeline_factory
-                .work_coordinator_declarations(pipeline)
-                .map(|roles| !roles.is_empty())
-                .map_err(|e| ControlPlaneError::InvalidRequest {
-                    message: e.to_string(),
-                })
-        };
-        let coordinated_update = if let Some(current) = &current_deployment {
-            has_coordinators(&current.resolved.pipeline)?
-                || has_coordinators(&resolved_pipeline.pipeline)?
-        } else {
-            false
-        };
-        // Ordinary pipelines cancel recovery before classifying the serving fleet.
-        // A Basic fleet cannot recover individual cores or mutate during planning.
-        if !coordinated_update {
+        // Join recovery workers before taking the serving snapshot. Incompatible
+        // updates must leave the running fleet alone, but may still be no-ops.
+        let coordinator_update = current_deployment.as_ref().map_or(Ok(false), |current| {
+            work_coordinator::validate_update(
+                self.pipeline_factory,
+                &current.resolved.pipeline,
+                &resolved_pipeline.pipeline,
+                target_assigned_cores.len(),
+            )
+        });
+        if coordinator_update.is_ok() {
             self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
         }
         let active_runtime_state = current_deployment
@@ -1099,11 +1093,9 @@ impl<
         } else {
             RolloutAction::Create
         };
-        if coordinated_update && action != RolloutAction::NoOp {
-            return Err(ControlPlaneError::InvalidRequest {
-                message: "Basic work coordination requires stop/delete and create for configuration or fleet changes".into(),
-            });
-        }
+        let reuse_coordinators = action == RolloutAction::NoOp
+            || coordinator_update
+                .map_err(|message| ControlPlaneError::InvalidRequest { message })?;
         let (resize_start_cores, resize_stop_cores) = match action {
             RolloutAction::Resize => (resize_start_cores, resize_stop_cores),
             RolloutAction::Create | RolloutAction::NoOp | RolloutAction::Replace => {
@@ -1196,12 +1188,21 @@ impl<
             target_listener_group_snapshot,
         );
 
-        if matches!(action, RolloutAction::NoOp) {
+        if reuse_coordinators {
             target_deployment.work_coordinators = Arc::clone(
                 &current_deployment
                     .as_ref()
-                    .expect("no-op deployment")
+                    .expect("existing coordinated or unchanged deployment")
                     .work_coordinators,
+            );
+        }
+
+        if matches!(action, RolloutAction::NoOp) {
+            target_deployment.work_coordinator_revisions = Arc::clone(
+                &current_deployment
+                    .as_ref()
+                    .expect("no-op deployment")
+                    .work_coordinator_revisions,
             );
         }
 
@@ -1512,6 +1513,9 @@ impl<
             state
                 .runtime_recoveries
                 .retain(|(pipeline_key, _), _| pipeline_key != &plan.pipeline_key);
+        }
+        if let Some(Ok(hosts)) = plan.target_deployment.work_coordinators.hosts.get() {
+            hosts.mark_decision();
         }
         self.observed_state_store.register_pipeline_health_policy(
             plan.pipeline_key.clone(),

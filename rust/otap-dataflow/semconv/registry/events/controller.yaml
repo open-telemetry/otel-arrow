@@ -1765,6 +1765,54 @@ events:
         sources:
         - crates/controller/src/work_coordinator/supervision.rs
         availability: []
+- name: work_coordinator.finalization.pending
+  brief: The deployment committed, but the work coordinator has yet to confirm cleanup of the previous revision.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/live_control/execution.rs
+        availability: []
+- name: work_coordinator.panic_cleanup.failed
+  brief: The controller could not finalize work coordinator state after a rollout worker panicked.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/live_control/execution.rs
+        availability: []
 - name: work_coordinator.pipeline.failed
   brief: A work coordinator or participant failed and triggered shutdown of the affected pipeline.
   stability: development

@@ -64,6 +64,7 @@ tikv-jemalloc-ctl = { workspace = true, optional = true }
 tikv-jemalloc-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 otel-arrow-dfe-pdata-codec = { workspace = true, features = ["testing"] }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
@@ -75,3 +76,7 @@ prost = { workspace = true }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 tikv-jemallocator = { workspace = true }
+
+[[bench]]
+name = "work_coordinator_handoff"
+harness = false
