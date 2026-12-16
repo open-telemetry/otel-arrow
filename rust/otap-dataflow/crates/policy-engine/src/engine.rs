@@ -714,9 +714,6 @@ impl PolicyEngine {
         let mut all_rows = DenseBitset::full_with_pool(view.num_rows, &mut scratch.bitset_pool);
 
         let short_circuit = stats.is_none();
-        if !self.has_filter_rules() || (self.drop_rules.is_empty() && short_circuit) {
-            return Ok(all_rows);
-        }
 
         // 1. Evaluate Keep rules first so `keep_exempt` is known before running Drop rules.
         let mut keep_exempt = DenseBitset::new();
