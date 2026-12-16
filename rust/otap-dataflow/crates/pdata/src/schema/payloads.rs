@@ -1742,6 +1742,40 @@ mod tests {
     }
 
     #[test]
+    fn test_spans_parent_span_id_accepts_dictionary_and_plain() {
+        // The OTAP spec allows `parent_span_id` to be dictionary-encoded (like `trace_id` and
+        // `span_id`); a plain FixedSizeBinary(8) column must keep working.
+        let pt = ArrowPayloadType::Spans;
+        let schema_def = get(pt);
+        let build = |dict_key: Option<ArrowDT>| -> RecordBatch {
+            let mut fields = Vec::new();
+            let mut arrays: Vec<Arc<dyn Array>> = Vec::new();
+            for fd in schema_def.fields() {
+                let (dt, arr) = if fd.name == consts::PARENT_SPAN_ID {
+                    match &dict_key {
+                        Some(key) => build_dict_array(key.clone(), &fd.data_type),
+                        None => build_array(&DataType::Simple(FixedSizeBinary(8))),
+                    }
+                } else {
+                    build_array(&fd.data_type)
+                };
+                fields.push(ArrowField::new(fd.name, dt, !fd.required));
+                arrays.push(arr);
+            }
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap()
+        };
+        for (label, key) in [
+            ("plain", None),
+            ("dict u8", Some(ArrowDT::UInt8)),
+            ("dict u16", Some(ArrowDT::UInt16)),
+        ] {
+            schema_def
+                .check_match(&build(key))
+                .unwrap_or_else(|e| panic!("Spans.parent_span_id {label} should be accepted: {e:?}"));
+        }
+    }
+
+    #[test]
     fn test_validate_rejects_extraneous_column_all_payload_types() {
         use arrow::array::Int32Array;
 
