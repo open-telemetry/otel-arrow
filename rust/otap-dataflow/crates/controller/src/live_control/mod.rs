@@ -129,7 +129,7 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
-    /// One-shot test handoff after recording an exit but before publishing its failure.
+    /// One-shot test handoff after releasing the instance exit's state lock.
     #[cfg(test)]
     after_instance_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// One-shot test observation after ownership release but before claiming a deferred failure.

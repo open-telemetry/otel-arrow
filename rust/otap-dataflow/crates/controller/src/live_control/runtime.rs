@@ -622,7 +622,9 @@ impl<
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(instance) = state.runtime_instance(&pipeline_key) {
+            let (should_compact, failure_context, exit) = if let Some(instance) =
+                state.runtime_instance(&pipeline_key)
+            {
                 let active = matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active);
                 let owner = instance.coordinator_owner.clone();
                 let bindings = Arc::clone(&instance.context_bindings);
@@ -660,23 +662,30 @@ impl<
                     .pending_instance_exits
                     .insert(pipeline_key.clone(), exit.clone());
                 (false, None, exit)
-            }
+            };
+            // A rollback can reserve this key as soon as the lock is released. Queue the
+            // terminal observation on the engine channel before a new launch can report StartRequested.
+            self.engine_event_reporter.report(match &exit {
+                RuntimeInstanceExit::Success => EngineEvent::drained(pipeline_key.clone(), None),
+                RuntimeInstanceExit::Error(error) => EngineEvent::pipeline_runtime_error(
+                    pipeline_key.clone(),
+                    "Pipeline encountered a runtime error.",
+                    error.error_summary(),
+                ),
+            });
+            (should_compact, failure_context, exit)
         };
-        match &exit {
-            RuntimeInstanceExit::Success => {
-                self.engine_event_reporter
-                    .report(EngineEvent::drained(pipeline_key.clone(), None));
-            }
-            RuntimeInstanceExit::Error(error) => {
-                self.engine_event_reporter
-                    .report(EngineEvent::pipeline_runtime_error(
-                        pipeline_key.clone(),
-                        "Pipeline encountered a runtime error.",
-                        error.error_summary(),
-                    ));
+        #[cfg(test)]
+        {
+            let after_exit = self
+                .after_instance_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(after_exit) = after_exit {
+                after_exit();
             }
         }
-
         if should_compact {
             let logical_pipeline_key = PipelineKey::new(
                 pipeline_key.pipeline_group_id.clone(),
@@ -700,17 +709,6 @@ impl<
         context_bindings: Arc<CompiledContextBindings>,
         error: RuntimeInstanceError,
     ) {
-        #[cfg(test)]
-        {
-            let after_exit = self
-                .after_instance_exit
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(after_exit) = after_exit {
-                after_exit();
-            }
-        }
         if let Some(owner) = owner {
             if let Some(owner) = owner.upgrade() {
                 let key = PipelineKey::new(

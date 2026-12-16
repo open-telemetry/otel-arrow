@@ -4809,6 +4809,59 @@ fn replace_rollback_preserves_incumbent_when_unready_candidate_cleanup_fails() {
     );
 }
 
+/// Scenario: rollback reuses a draining instance's key as soon as its clean exit releases the state lock.
+/// Guarantees: the predecessor's terminal event cannot mark the ready replacement stopped or unready.
+#[test]
+fn same_key_rollback_orders_drained_before_replacement_start() {
+    let config = engine_config_with_pipeline(&rollback_test_pipeline_yaml(1, false));
+    let runtime = test_runtime(&config);
+    register_existing_pipeline(&runtime, &config);
+    let runner = ObservedStateRunner::start(&runtime);
+    let key = deployed_key("g1", "p1", 0, 0);
+    let _old =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    report_ready(&runtime, key.clone());
+    runtime
+        .engine_event_reporter
+        .report(EngineEvent::shutdown_requested(key.clone(), None));
+
+    let replacement = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+    let relaunch = Arc::downgrade(&runtime);
+    *runtime.after_instance_exit.lock().expect("exit hook") = Some(Box::new(move || {
+        let runtime = relaunch.upgrade().expect("live runtime");
+        let key = replacement.pipeline_key.clone();
+        runtime
+            .reserve_instance_launch(
+                &key,
+                Arc::clone(&replacement.context_bindings),
+                Arc::clone(&replacement.startup_ready),
+            )
+            .expect("reuse predecessor key");
+        runtime
+            .engine_event_reporter
+            .report(EngineEvent::start_requested(key.clone(), None));
+        report_ready(&runtime, key.clone());
+        replacement.startup_ready.store(true, Ordering::Release);
+        runtime.register_launched_instance(replacement);
+        runtime
+            .wait_for_pipeline_ready(&key, Instant::now())
+            .expect("rollback sees ready replacement");
+    }));
+    runtime.note_instance_exit(key.clone(), RuntimeInstanceExit::Success);
+    // Join the consumer after it has applied every queued lifecycle event.
+    drop(runner);
+    let status = runtime
+        .observed_state_handle
+        .pipeline_status(&PipelineKey::new("g1".into(), "p1".into()))
+        .expect("pipeline status");
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert_eq!(
+        status.instance_status(0, 0).expect("replacement").phase(),
+        PipelinePhase::Running
+    );
+    assert!(status.readiness());
+}
+
 /// Scenario: replace rollback relaunches a predecessor observed as Stopped but
 /// its candidate cannot be stopped.
 /// Guarantees: finishing the rollout keeps both generations visible while the
