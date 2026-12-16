@@ -1095,6 +1095,171 @@ mod tests {
         ValueOrRef::Array(ArrayValueOrRef::Owned(OwnedArrayValue::from(values).into()))
     }
 
+    fn regex_matches(value: Value<'_>, haystack: &str) -> bool {
+        match value {
+            Value::Regex(value) => value.get_value().is_match(haystack),
+            Value::Map(value) => regex_matches(value.get("x").unwrap().to_value(), haystack),
+            Value::Array(value) => regex_matches(value.get(0).unwrap().to_value(), haystack),
+            _ => panic!("expected a regex or a container holding one"),
+        }
+    }
+
+    /// Scenario: Filtered scalar or indexed writes replace a regex with the same pattern compiled case-insensitively, directly or through map/array paths.
+    /// Guarantees: Updated rows gain case-insensitive matching without changing unselected rows, shared sources, key types, or row counts.
+    #[test]
+    fn regex_storage_updates_preserve_matching_options() {
+        let sensitive = RegexValueOrRef::new_owned(regex::Regex::new("^otel$").unwrap());
+        let insensitive = RegexValueOrRef::new_owned(
+            regex::RegexBuilder::new("^otel$")
+                .case_insensitive(true)
+                .build()
+                .unwrap(),
+        );
+        let rows = 4;
+        let filter = RoaringBitmap::from_iter([1, 3]);
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        for kind in ["regex", "map", "array", "map_array"] {
+            let wrap = |regex| {
+                let value = ValueOrRef::Regex(regex);
+                match kind {
+                    "regex" => value,
+                    "map" => map_value(value),
+                    "array" => array_value(vec![value]),
+                    "map_array" => map_value(array_value(vec![value])),
+                    _ => unreachable!(),
+                }
+            };
+            let source =
+                Dictionary::new_scalar(DictionaryKeyType::Int8, rows, wrap(sensitive.clone()));
+            let mut path = vec![];
+            if matches!(kind, "map" | "map_array") {
+                path.push(ColumnarEngineSelectionPath::Key {
+                    expression: &expression,
+                    value: StringValueOrRef::new_ref("x"),
+                });
+            }
+            if matches!(kind, "array" | "map_array") {
+                path.push(ColumnarEngineSelectionPath::Index {
+                    expression: &expression,
+                    value: 0,
+                });
+            }
+            for nested in [false, true] {
+                if nested && path.is_empty() {
+                    continue;
+                }
+                let replacement = if nested {
+                    ValueOrRef::Regex(insensitive.clone())
+                } else {
+                    wrap(insensitive.clone())
+                };
+                for replacement in [
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, rows, replacement.clone()),
+                    Dictionary::new(
+                        Int8Array::from(vec![0; rows]).into(),
+                        vec![replacement].into(),
+                    )
+                    .unwrap(),
+                ] {
+                    let output = if nested {
+                        source.clone().with_values_and_path(
+                            &receiver,
+                            Some(&filter),
+                            &path,
+                            &replacement,
+                        )
+                    } else {
+                        source.clone().with_values(
+                            &receiver.bind(&expression),
+                            Some(&filter),
+                            &replacement,
+                        )
+                    };
+                    assert_eq!(output.len(), rows);
+                    assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                    for row in 0..rows {
+                        let actual = output.get_value(row).unwrap();
+                        assert!(regex_matches(actual.to_value(), "otel"));
+                        assert_eq!(
+                            regex_matches(actual.to_value(), "OTEL"),
+                            filter.contains(row as u32),
+                            "{kind}, nested={nested}, row={row}",
+                        );
+                        let original = source.get_value(row).unwrap();
+                        assert!(regex_matches(original.to_value(), "otel"));
+                        assert!(!regex_matches(original.to_value(), "OTEL"));
+                    }
+                    assert!(diagnostics.borrow().is_empty());
+                }
+            }
+        }
+    }
+
+    /// Scenario: Implicit or nullable explicit source keys reference duplicate regex objects and equal patterns compiled with different options.
+    /// Guarantees: Source normalization preserves matching behavior for untouched rows with empty or partial update filters.
+    #[test]
+    fn regex_storage_normalization_preserves_matching_options() {
+        let sensitive = ValueOrRef::Regex(RegexValueOrRef::new_owned(
+            regex::Regex::new("^otel$").unwrap(),
+        ));
+        let insensitive = ValueOrRef::Regex(RegexValueOrRef::new_owned(
+            regex::RegexBuilder::new("^otel$")
+                .case_insensitive(true)
+                .build()
+                .unwrap(),
+        ));
+        let values: DictionaryValueArray<'_> =
+            vec![sensitive.clone(), insensitive, sensitive].into();
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let empty = RoaringBitmap::new();
+        let partial = RoaringBitmap::from_iter([2]);
+        for source in [
+            Dictionary::new_unique_values(DictionaryKeyType::Int8, values.clone()),
+            Dictionary::new(
+                Int8Array::from(vec![Some(0), Some(1), Some(2), None]).into(),
+                values,
+            )
+            .unwrap(),
+        ] {
+            let replacement = Dictionary::new_scalar(
+                DictionaryKeyType::Int8,
+                source.len(),
+                ValueOrRef::Integer(7),
+            );
+            for filter in [&empty, &partial] {
+                let output = source.clone().with_values(
+                    &receiver.bind(&expression),
+                    Some(filter),
+                    &replacement,
+                );
+                assert_eq!(output.len(), source.len());
+                assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                for row in 0..source.len() {
+                    let actual = output.get_value(row).unwrap();
+                    if filter.contains(row as u32) {
+                        assert_eq!(actual, ValueOrRef::Integer(7));
+                    } else if row == 3 {
+                        assert_eq!(actual, ValueOrRef::Null);
+                    } else {
+                        assert!(regex_matches(actual.to_value(), "otel"));
+                        assert_eq!(regex_matches(actual.to_value(), "OTEL"), row == 1);
+                    }
+                }
+                assert!(diagnostics.borrow().is_empty());
+            }
+        }
+    }
+
     /// Scenario: Filtered scalar or indexed replacements change only the offset of timestamps, directly or through nested map/array paths.
     /// Guarantees: Cached writes preserve requested offsets and instants without changing unselected rows, shared sources, key types, or row counts.
     #[test]

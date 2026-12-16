@@ -11,7 +11,8 @@ use regex::Regex;
 use crate::selection::*;
 use crate::*;
 
-/// A stored value whose equality preserves floating-point bits and timestamp offsets.
+/// A stored value whose equality preserves floating-point bits, timestamp offsets,
+/// and compiled regex object identity.
 /// Query equality is defined separately by `Value::are_values_equal`.
 #[derive(Debug, Clone)]
 pub enum ValueOrRef<'a> {
@@ -142,7 +143,7 @@ impl Hash for ValueOrRef<'_> {
             }
             ValueOrRef::Regex(r) => {
                 [6].hash(state);
-                r.get_value().as_str().hash(state);
+                std::ptr::from_ref(r.get_value()).hash(state);
             }
             ValueOrRef::Array(a) => {
                 a.hash(state);
@@ -187,7 +188,9 @@ impl PartialEq for ValueOrRef<'_> {
             },
             ValueOrRef::Regex(r) => {
                 if let ValueOrRef::Regex(other) = other {
-                    r.get_value().as_str() == other.get_value().as_str()
+                    // Work around Regex's missing options API with reference equality;
+                    // identical pattern text can have different compiled matching behavior.
+                    std::ptr::eq(r.get_value(), other.get_value())
                 } else {
                     false
                 }
@@ -320,6 +323,62 @@ mod tests {
                 (0, false),
             );
             assert_eq!(values.insert_full(replacement), (1, true));
+        }
+    }
+
+    /// Scenario: Equal regex patterns use different compiled options, directly or inside owned and borrowed maps and arrays.
+    /// Guarantees: Storage distinguishes compiled objects and retains matching behavior while query equality still compares pattern text.
+    #[test]
+    fn regex_storage_identity_preserves_options_and_query_equality() {
+        let sensitive = RegexValueOrRef::new_owned(Regex::new("^otel$").unwrap());
+        let insensitive = RegexValueOrRef::new_owned(
+            regex::RegexBuilder::new("^otel$")
+                .case_insensitive(true)
+                .build()
+                .unwrap(),
+        );
+        assert!(!sensitive.get_value().is_match("OTEL"));
+        assert!(insensitive.get_value().is_match("OTEL"));
+        let location = QueryLocation::new_fake();
+        for kind in ["regex", "map", "array", "map_array"] {
+            let wrap = |regex| {
+                let value = ValueOrRef::Regex(regex);
+                match kind {
+                    "regex" => value,
+                    "map" => ValueOrRef::Map([("regex".into(), value)].into()),
+                    "array" => ValueOrRef::Array([value].into()),
+                    "map_array" => ValueOrRef::Map(
+                        [("regex".into(), ValueOrRef::Array([value].into()))].into(),
+                    ),
+                    _ => unreachable!(),
+                }
+            };
+            let original = wrap(sensitive.clone());
+            let replacement = wrap(insensitive.clone());
+            assert!(
+                Value::are_values_equal(
+                    &location,
+                    &original.to_value(),
+                    &replacement.to_value(),
+                    false,
+                )
+                .unwrap(),
+                "{kind}",
+            );
+            assert_ne!(original, replacement, "{kind}");
+            let mut values = ValueOrRefSet::default();
+            assert_eq!(values.insert_full(original.clone()), (0, true));
+            assert_eq!(
+                values.insert_full(ValueOrRef::from(original.to_value())),
+                (0, false),
+            );
+            assert_eq!(values.insert_full(replacement), (1, true));
+            assert_eq!(
+                values.insert_full(wrap(RegexValueOrRef::new_owned(
+                    sensitive.get_value().clone(),
+                ))),
+                (2, true),
+            );
         }
     }
 
@@ -889,16 +948,20 @@ mod tests {
         assert_ne!(ValueOrRef::Double(0.0), ValueOrRef::Double(-0.0));
     }
 
-    /// Scenario: A regex is alternately borrowed and retained by an owned reference.
-    /// Guarantees: Both forms expose equal values and preserve the Regex value type through AsValue.
+    /// Scenario: A compiled regex object is alternately borrowed and retained by a shared owned reference.
+    /// Guarantees: Both forms deduplicate to one stored value and preserve the Regex value type through AsValue.
     #[test]
     fn regex_references_and_owned_values_are_equivalent() {
-        let regex = Regex::new("^otel$").unwrap();
+        let regex = Rc::new(Regex::new("^otel$").unwrap());
         let borrowed = ValueOrRef::Regex(RegexValueOrRef::new_ref(&regex));
-        let owned = ValueOrRef::Regex(RegexValueOrRef::new_owned(regex.clone()));
+        let owned = ValueOrRef::Regex(RegexValueOrRef::Owned(regex.clone()));
 
         assert_eq!(borrowed, owned);
         assert_eq!(borrowed.get_value_type(), ValueType::Regex);
         assert_eq!(borrowed.to_value().convert_to_string().as_ref(), "^otel$");
+        let mut values = ValueOrRefSet::default();
+        assert_eq!(values.insert_full(borrowed), (0, true));
+        assert_eq!(values.insert_full(owned.clone()), (0, false));
+        assert_eq!(values.insert_full(owned), (0, false));
     }
 }
