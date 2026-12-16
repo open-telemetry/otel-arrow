@@ -702,6 +702,7 @@ impl MetricsProtoBytesEncoder {
         if let Some(metrics_attrs) = metrics_data_arrays.metrics_attrs.as_ref()
             && let Some(id) = metrics_arrays.id.value_at(index)
         {
+            eprintln!("DBG metric idx={index} id={id} attr_parents={:?}", (0..metrics_attrs.parent_id.len()).map(|i| metrics_attrs.parent_id.value_at(i)).collect::<Vec<_>>());
             let attrs_index_iter =
                 ChildIndexIter::new(id, &metrics_attrs.parent_id, &mut self.metrics_attrs_cursor);
             for attr_index in attrs_index_iter {
