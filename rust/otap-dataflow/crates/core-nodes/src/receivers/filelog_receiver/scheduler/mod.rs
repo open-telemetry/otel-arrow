@@ -635,7 +635,7 @@ impl<I: ReaderIo> Scheduler<I> {
         if self.terminal.is_some() {
             return None;
         }
-        let reader = if !permission.allowed() || self.sink_stopped {
+        let reader = if !permission.allowed() || self.sink_stopped || self.drain_cursor.is_some() {
             None
         } else {
             self.deadlines.first().map(|(at, _)| *at)
