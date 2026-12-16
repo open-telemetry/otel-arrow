@@ -8,6 +8,7 @@ package arrow
 // Exemplars are represented as Arrow records.
 
 import (
+	"cmp"
 	"errors"
 	"math"
 	"sort"
@@ -331,13 +332,15 @@ func (s *ExemplarsByTypeValueParentId) Sort(exemplars []Exemplar) {
 					return exI.IntValue() < exJ.IntValue()
 				}
 			case pmetric.ExemplarValueTypeDouble:
-				if exI.DoubleValue() == exJ.DoubleValue() {
+				// cmp.Compare puts NaN before every number, a total order.
+				if c := cmp.Compare(exI.DoubleValue(), exJ.DoubleValue()); c == 0 {
 					return exemplars[i].ParentID < exemplars[j].ParentID
 				} else {
-					return exI.DoubleValue() < exJ.DoubleValue()
+					return c < 0
 				}
 			default:
-				return false
+				// Exemplars without a value are one group for Encode.
+				return exemplars[i].ParentID < exemplars[j].ParentID
 			}
 		} else {
 			return exI.ValueType() < exJ.ValueType()

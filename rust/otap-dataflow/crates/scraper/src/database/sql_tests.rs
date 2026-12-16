@@ -55,6 +55,25 @@ fn execution(sql: &str, mode: &str, system: DatabaseSystem) -> String {
         .unwrap()
 }
 
+/// Scenario: MySQL joins the shared compiler with repeated binds and a bounded incremental result.
+/// Guarantees: Shared guards retain bind identities while native SQL uses ordered anonymous parameters.
+#[test]
+fn mysql_uses_the_shared_query_compiler() {
+    let sql = "SELECT id, :last_id AS previous FROM events WHERE id>:last_id ORDER BY id";
+    let query = query(sql, "int64");
+    let plan = SourceQuery::compile(&query, DatabaseSystem::MySql).unwrap();
+    assert_eq!(plan.parameter_order(), [0, 0]);
+    assert_eq!(plan.sql(), sql.replace(":last_id", "?"));
+    assert_eq!(
+        plan.paged_sql(&query, &columns()).unwrap(),
+        format!("{}\nLIMIT ?", sql.replace(":last_id", "?"))
+    );
+    assert_eq!(
+        SourceQuery::trim_statement("SELECT 1;", DatabaseSystem::MySql).unwrap(),
+        "SELECT 1"
+    );
+}
+
 /// Scenario: Each dialect keeps the explicit scalar bind, ORDER BY, and native business expressions.
 /// Guarantees: Only parameter spelling and fetch bounds change; no null predicates or order modifiers are added.
 #[test]
@@ -75,6 +94,11 @@ fn explicit_native_queries_share_one_path() {
             ":last_id",
             "'2026-11-01T00:00:00Z'::timestamptz",
         ),
+        (
+            DatabaseSystem::MySql,
+            ":last_id",
+            "CAST('2026-11-01 00:00:00' AS DATETIME)",
+        ),
     ] {
         let sql = format!(
             "WITH eligible AS (SELECT id, customer_id FROM events WHERE created_at >= {datetime}) SELECT e.id, COALESCE(c.name, 'unknown') AS payload FROM eligible e LEFT JOIN customers c ON c.id=e.customer_id WHERE e.id > {bind} AND (c.status IN ('ready','retry') OR c.priority > 5) ORDER BY e.id ASC"
@@ -94,12 +118,14 @@ fn explicit_native_queries_share_one_path() {
             }
             DatabaseSystem::Oracle => sql.clone(),
             DatabaseSystem::PostgreSQL => format!("{}\nLIMIT 3", sql.replace(":last_id", "$1")),
+            DatabaseSystem::MySql => format!("{}\nLIMIT ?", sql.replace(":last_id", "?")),
         };
         assert_eq!(plan, expected);
         let dialect: &dyn Dialect = match system {
             DatabaseSystem::SqlServer => &MsSqlDialect {},
             DatabaseSystem::Oracle => &OracleDialect {},
             DatabaseSystem::PostgreSQL => &PostgreSqlDialect {},
+            DatabaseSystem::MySql => &mysql::MySql {},
         };
         assert_eq!(Parser::parse_sql(dialect, &plan).unwrap().len(), 1);
     }
@@ -876,6 +902,7 @@ fn nested_pagination_preserves_independent_sources() {
                 DatabaseSystem::PostgreSQL => sql.replace(bind, "$1"),
                 DatabaseSystem::SqlServer => sql.replace(bind, "@P1"),
                 DatabaseSystem::Oracle => sql.clone(),
+                DatabaseSystem::MySql => unreachable!("fixture covers the other three dialects"),
             };
             assert_eq!(compiled.sql(), expected);
         }
