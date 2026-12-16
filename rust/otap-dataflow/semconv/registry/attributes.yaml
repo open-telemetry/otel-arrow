@@ -1030,6 +1030,18 @@ attributes:
   type: string
   stability: development
   brief: The file_type value recorded by OTAP Dataflow internal telemetry.
+- key: filelog_lease_owner
+  type: string
+  stability: development
+  brief: The bounded checkpoint ID of the Filelog receiver holding the locator lease.
+- key: filelog_lease_requester
+  type: string
+  stability: development
+  brief: The bounded checkpoint ID of the Filelog receiver requesting the locator lease.
+- key: filelog_locator
+  type: string
+  stability: development
+  brief: The local device and inode identifying a Filelog source, separated by a colon.
 - key: first
   type: string
   stability: development

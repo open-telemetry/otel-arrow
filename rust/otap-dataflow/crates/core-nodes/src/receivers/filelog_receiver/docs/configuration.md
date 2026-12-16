@@ -164,6 +164,11 @@ receiver; a restart alone does not clear these conditions.
 `file_id` and `failure_reason`, but no source path or log contents. One shared
 warning budget limits admission warnings to at most one per minute per running
 receiver, so additional blocked identities can be suppressed within that interval.
+An external locator lease conflict skips the current offer without retaining
+its priority. Discovery can offer the file again even if the lease was held
+for several passes. `filelog.local_locator_conflict` has a separate limit of
+one error per minute per receiver. A conflict with the receiver's own lease
+remains an invariant failure.
 Checkpoint corruption, required sync failures, and lease-integrity failures
 remain receiver-fatal; they are not converted into per-file quarantine.
 
