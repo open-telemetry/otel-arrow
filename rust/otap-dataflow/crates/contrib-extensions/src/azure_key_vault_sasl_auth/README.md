@@ -167,11 +167,12 @@ From `rust/otap-dataflow`:
 cargo build --release --features azure-key-vault-sasl-auth
 ```
 
-Enable exactly one workspace `crypto-*` backend in the deployed binary. The
-workspace default enables `crypto-ring`; custom no-default-feature builds must
-select a backend explicitly. The Azure SDK reuses the workspace crypto-provider
-initialization. The selected provider still handles SDK HTTPS connections when
-it is installed before client construction.
+Enable exactly one workspace `crypto-*` backend in the deployed binary.
+The Azure SDK reuses the workspace crypto-provider initialization. The selected
+provider still handles SDK HTTPS connections when it is installed before client
+construction.
+See [this documentation](../../../../docs/crypto.md) for enabling other
+crypto providers.
 
 ### Published preview SDK
 

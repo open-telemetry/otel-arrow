@@ -927,7 +927,7 @@ enum StatusCode {
 1. Apache Arrow IPC Format: <https://arrow.apache.org/docs/format/Columnar.html>
 2. OTLP Specification: <https://opentelemetry.io/docs/specs/otlp/>
 3. gRPC Status Codes: <https://grpc.io/docs/guides/status-codes/>
-4. OTEP 0156: <https://github.com/open-telemetry/oteps/blob/main/text/0156-columnar-encoding.md>
+4. OTEP 0156: <https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0156-columnar-encoding.md>
 5. Reference Implementation (Go):
    [Producer](https://github.com/open-telemetry/otel-arrow/blob/main/pkg/otel/arrow_record/producer.go),
    [Consumer](https://github.com/open-telemetry/otel-arrow/blob/main/pkg/otel/arrow_record/consumer.go)

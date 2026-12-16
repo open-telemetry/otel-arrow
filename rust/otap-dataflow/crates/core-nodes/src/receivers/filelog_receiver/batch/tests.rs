@@ -555,3 +555,243 @@ fn multiline_known_end_rejects_early_clean_resume() {
         }
     ));
 }
+
+/// Scenario: A multi-in-flight builder seals multiple batches from one file, drops payload on the second, and releases in order.
+/// Guarantees: Eviction vetoes persist across all retained batches for the matching epoch, payload release drops records and provenance while keeping progress intact, and non-contiguous offers against the latest retained batch are rejected.
+#[test]
+fn multi_in_flight_retains_ordered_window_and_tracks_unresolved() {
+    let mut cfg = config(1, 300);
+    cfg.batch.max_in_flight = 3;
+    let inputs = cfg
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let now = Instant::now();
+    let file_id = cp::FileId::from_bytes(1u128.to_be_bytes());
+
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 1);
+    assert_eq!(
+        builder.offer(record(1, 4, "bbb"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 2);
+    assert_eq!(builder.offer(record(1, 8, "ccc"), now).unwrap(), Flow::Stop);
+    assert_eq!(builder.retained_len(), 3);
+    assert!(builder.is_full());
+    assert!(builder.unresolved(file_id, 7));
+    assert!(!builder.unresolved(file_id, 8));
+
+    // Releasing Arrow records for an out-of-order Acked slot drops payload and provenance but keeps progress.
+    builder.release_records(1);
+    assert!(
+        builder
+            .retained_at(1)
+            .unwrap()
+            .records
+            .get(ArrowPayloadType::Logs)
+            .is_none()
+    );
+    assert!(builder.retained_at(1).unwrap().provenance.is_empty());
+    assert_eq!(
+        builder.retained_at(1).unwrap().progress[0].new_committed_offset,
+        8
+    );
+    assert!(builder.unresolved(file_id, 7));
+
+    // Release batch 0 -> batches 1 and 2 remain unresolved and window opens for a new batch.
+    let p0 = builder.retained_at(0).unwrap().progress.clone();
+    builder.release_applied(&p0, now).unwrap();
+    assert_eq!(builder.retained_len(), 2);
+    assert!(!builder.is_full());
+    assert!(builder.unresolved(file_id, 7));
+
+    // Non-contiguous offer against the latest retained batch is rejected.
+    let bad = builder.offer(record(1, 10, "gap"), now).unwrap_err();
+    assert_eq!(bad.error, BatchError::Progress);
+
+    // Separate builder verifies full release clears unresolved only after the final batch.
+    let mut builder = BatchBuilder::new(&inputs);
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(
+        builder.offer(record(1, 4, "bbb"), now).unwrap(),
+        Flow::Continue
+    );
+    let p0 = builder.retained_at(0).unwrap().progress.clone();
+    let p1 = builder.retained_at(1).unwrap().progress.clone();
+    builder.release_applied(&p0, now).unwrap();
+    assert!(builder.unresolved(file_id, 7));
+    builder.release_applied(&p1, now).unwrap();
+    assert!(!builder.unresolved(file_id, 7));
+}
+
+/// Scenario: A multi-in-flight builder overflows `max_bytes` both while window capacity remains and when sealing fills the window, releases while an open batch is populated, and aborts with multiple retained batches plus carry-over.
+/// Guarantees: Carry-over immediately seeds the next open batch while `!is_full()`, waits only when full and promotes on `release_applied`, releasing head does not clobber an active open batch, and `abort()` sums all retained batches plus carry-over.
+#[test]
+fn multi_in_flight_carry_over_open_release_and_abort() {
+    let mut cfg = config(10, 300);
+    cfg.batch.max_in_flight = 2;
+    let inputs = cfg
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let now = Instant::now();
+    let file_id = cp::FileId::from_bytes(1u128.to_be_bytes());
+    let big = "x".repeat(60);
+
+    // Record 1 enters open batch; record 2 overflows max_bytes, sealing batch 0 and seeding
+    // the next open batch immediately because window capacity (1 < 2) remains.
+    assert_eq!(
+        builder.offer(record(1, 0, "0123456789"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(
+        builder.offer(record(1, 11, &big), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 1);
+    assert!(builder.carry.is_none());
+    assert_eq!(builder.count, 1);
+    assert_eq!(builder.progress[0].expected_committed_offset, 11);
+    assert_eq!(builder.provenance.len(), 1);
+
+    // Releasing batch 0 while count == 1 must preserve the active open batch's progress and provenance.
+    let p0 = builder.retained_at(0).unwrap().progress.clone();
+    builder.release_applied(&p0, now).unwrap();
+    assert_eq!(builder.retained_len(), 0);
+    assert_eq!(builder.count, 1);
+    assert_eq!(builder.progress[0].expected_committed_offset, 11);
+    assert_eq!(builder.provenance.len(), 1);
+
+    // Seal batch 1 via preflight overflow while !is_full() -> returns Flow::Continue.
+    let end1 = 11 + 61;
+    assert_eq!(
+        builder.preflight(file_id, 7, 250, now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(builder.retained_len(), 1);
+    assert_eq!(builder.count, 0);
+
+    // Populate open batch, then overflow into batch 2 which fills the 2-slot window so carry waits.
+    assert_eq!(
+        builder.offer(record(1, end1, "0123456789"), now).unwrap(),
+        Flow::Continue
+    );
+    let end2 = end1 + 11;
+    assert_eq!(
+        builder.offer(record(1, end2, &big), now).unwrap(),
+        Flow::Stop
+    );
+    assert_eq!(builder.retained_len(), 2);
+    assert!(builder.is_full());
+    assert!(builder.carry.is_some());
+
+    // Release batch 1 -> waiting carry-over promotes into the next open batch.
+    let p1 = builder.retained_at(0).unwrap().progress.clone();
+    builder.release_applied(&p1, now).unwrap();
+    assert_eq!(builder.retained_len(), 1);
+    assert!(builder.carry.is_none());
+    assert_eq!(builder.count, 1);
+    assert_eq!(builder.progress[0].expected_committed_offset, end2);
+
+    // Separate builder verifies abort() sums across all retained batches plus carry-over.
+    let mut aborted = BatchBuilder::new(&inputs);
+    let r0 = record(1, 0, "0123456789");
+    let r1 = record(1, 11, &big);
+    let r2 = record(1, 72, &big);
+    let expected_bytes =
+        r0.logical_size().unwrap() + r1.logical_size().unwrap() + r2.logical_size().unwrap();
+    assert_eq!(aborted.offer(r0, now).unwrap(), Flow::Continue);
+    assert_eq!(aborted.offer(r1, now).unwrap(), Flow::Continue);
+    assert_eq!(aborted.offer(r2, now).unwrap(), Flow::Stop);
+    assert_eq!(aborted.retained_len(), 2);
+    assert!(aborted.carry.is_some());
+    let pending = aborted.abort();
+    assert_eq!(pending.records, 3);
+    assert_eq!(pending.logical_bytes, expected_bytes);
+}
+
+/// Scenario: A retained batch exists for a file, and a later preflight or offer arrives with a mismatched epoch or framing continuation.
+/// Guarantees: `retained_files` rejects epoch mismatches in both `preflight` and `offer` and rejects framing-resume mismatches in `offer` with `BatchError::Progress`.
+#[test]
+fn multi_in_flight_retained_files_rejects_epoch_and_resume_mismatches() {
+    let mut cfg = config(1, 2048);
+    cfg.framing.max_log_size_behavior = OversizeBehavior::Split;
+    cfg.batch.max_in_flight = 3;
+    let inputs = cfg
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let now = Instant::now();
+    let file_id = cp::FileId::from_bytes(1u128.to_be_bytes());
+
+    // Preflight rejects mismatched epoch against retained_files.
+    let mut builder = BatchBuilder::new(&inputs);
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    assert_eq!(
+        builder.preflight(file_id, 8, RECORD_OVERHEAD, now),
+        Err(BatchError::Progress)
+    );
+
+    // Offer rejects mismatched epoch against retained_files.
+    let mut builder = BatchBuilder::new(&inputs);
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    let mut wrong_epoch = record(1, 4, "bbb");
+    wrong_epoch.epoch = 8;
+    assert_eq!(
+        builder.offer(wrong_epoch, now).unwrap_err().error,
+        BatchError::Progress
+    );
+
+    // Offer rejects mismatched framing continuation against retained_files.
+    let mut builder = BatchBuilder::new(&inputs);
+    assert_eq!(
+        builder.offer(record(1, 0, "aaa"), now).unwrap(),
+        Flow::Continue
+    );
+    let mut wrong_resume = record(1, 4, "bbb");
+    let Frame::Line(frame) = &mut wrong_resume.frame else {
+        unreachable!()
+    };
+    frame.fragment = Some(LineFragment {
+        record_start_offset: 0,
+        index: 1,
+        is_last: true,
+    });
+    assert_eq!(
+        builder.offer(wrong_resume, now).unwrap_err().error,
+        BatchError::Progress
+    );
+}
