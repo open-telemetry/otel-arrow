@@ -24,7 +24,7 @@ use super::{
     },
     source::{FileAccessError, FileLocator, PinnedSource, SourceFile, SymlinkPolicy},
     startup::WorkerInputs,
-    workers::{Cancellation, Discovery, Input, ReadCheckpoint},
+    workers::{Cancellation, Discovery, Input, Publish, ReadCheckpoint},
 };
 use futures::FutureExt;
 use otel_arrow_dfe_engine::control::CallData;
@@ -67,6 +67,8 @@ pub(super) enum Command {
     InspectFiles(flume::Sender<(Vec<(PathBuf, u64)>, usize)>),
     #[cfg(test)]
     InspectProbeBudget(flume::Sender<Arc<ProbeBudget>>),
+    #[cfg(test)]
+    InspectRetained(flume::Sender<Vec<usize>>),
     #[cfg(test)]
     CheckReopen(flume::Sender<Result<(), FileAccessError>>),
     #[cfg(test)]
@@ -731,7 +733,9 @@ pub(super) fn run(
                 .expect("report live sync");
         }
         let _ = sync;
-        if let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)? {
+        while !cancel.is_cancelled()
+            && let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)?
+        {
             for delta in progress {
                 let key = *readers
                     .get(&delta.file_id)
@@ -750,10 +754,15 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
+        let admission_needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
+            || pending
+                .as_ref()
+                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))));
         set_discovery_blocked(
             delivery.is_draining()
-                || delivery.builder().builder.retained().is_some()
-                || delivery.builder_mut(now).is_none(),
+                || delivery.builder_mut(now).is_none()
+                || (admission_needs_empty_window
+                    && delivery.builder().builder.retained().is_some()),
         );
         let intake_allowed = permission.memory && !delivery.is_draining();
         if intake_allowed
@@ -770,14 +779,14 @@ pub(super) fn run(
             // Normally interleave scans with readers. Repeated compaction can
             // invalidate every scan, so settle delivery and briefly prioritize
             // this offer without removing bounded steps or control handling.
-            if stale_admissions >= ADMISSION_STALE_LIMIT
-                || pending
-                    .as_ref()
-                    .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))))
-            {
+            let needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
+                || pending.as_ref().is_some_and(|(_, admission, _)| {
+                    matches!(admission, Some(Admission::Ready(_)))
+                });
+            if needs_empty_window {
                 sink.builder.seal()?;
             }
-            if sink.builder.retained().is_none() {
+            if !needs_empty_window || sink.builder.retained().is_none() {
                 let (mut offer, admission, _) = pending.take().expect("pending admission");
                 match admission {
                     None => {
@@ -1059,45 +1068,68 @@ pub(super) fn run(
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
+        let admission_needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
+            || pending
+                .as_ref()
+                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))));
         set_discovery_blocked(
             delivery.is_draining()
-                || delivery.builder().builder.retained().is_some()
-                || delivery.builder_mut(now).is_none(),
+                || delivery.builder_mut(now).is_none()
+                || (admission_needs_empty_window
+                    && delivery.builder().builder.retained().is_some()),
         );
         // A drain never waits out a retry backoff to start another attempt.
-        if let Some(attempt) = delivery.next_attempt(now)? {
+        let mut handled_command = false;
+        while let Some(attempt) = delivery.next_attempt(now)? {
             #[cfg(test)]
             if let Some(probe) = &probe {
                 probe.before_publication(pending.as_ref().is_some_and(|(_, admission, _)| {
                     matches!(admission, Some(Admission::Ready(_)))
                 }));
             }
-            let mut command_error = None;
-            endpoint.publish(attempt, |command| {
-                if matches!(command, Command::Drain) {
-                    #[cfg(test)]
-                    if let Some(probe) = &probe {
-                        probe.publication_drain();
+            let mut pending_attempt = attempt;
+            loop {
+                match endpoint.publish_until(pending_attempt, None)? {
+                    Publish::Sent => break,
+                    Publish::Command { batch, command } => {
+                        handled_command = true;
+                        apply_command(
+                            command,
+                            &mut delivery,
+                            &mut scheduler,
+                            &mut pending,
+                            &mut set_discovery_blocked,
+                            worker_now(),
+                            #[cfg(test)]
+                            true,
+                            #[cfg(test)]
+                            &owner,
+                            #[cfg(test)]
+                            &readers,
+                            #[cfg(test)]
+                            &sources,
+                            #[cfg(test)]
+                            &intake,
+                            #[cfg(test)]
+                            &open,
+                            #[cfg(test)]
+                            probe.as_ref(),
+                        )?;
+                        if delivery.is_stopped() {
+                            break;
+                        }
+                        pending_attempt = batch;
                     }
-                    begin_drain(
-                        &mut scheduler,
-                        &mut delivery,
-                        &mut pending,
-                        &mut set_discovery_blocked,
-                        #[cfg(test)]
-                        probe.as_ref(),
-                    );
-                } else if let Command::Completion(data, ack) = command {
-                    if let Err(e) = delivery.complete(&data, ack, worker_now()) {
-                        command_error = Some(e);
-                    }
-                } else {
-                    command_error = Some(super::delivery::DeliveryError::Invariant);
+                    Publish::Deadline(_) => unreachable!("untimed publish has no deadline"),
                 }
-            })?;
-            if let Some(error) = command_error {
-                return Err(error.into());
             }
+            if delivery.is_stopped() {
+                break;
+            }
+        }
+        if handled_command {
+            // Re-enter the loop immediately so newly received Acks, retries, or Drain are serviced.
+            continue;
         }
         #[cfg(test)]
         if delivery.is_draining()
@@ -1109,9 +1141,18 @@ pub(super) fn run(
             });
         }
         let intake_allowed = intake_allowed && !delivery.is_draining();
+        let admission_waiting_on_window = (stale_admissions >= ADMISSION_STALE_LIMIT
+            || pending
+                .as_ref()
+                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_)))))
+            && delivery.builder().builder.retained().is_some();
         let admission_deadline = pending
             .as_ref()
-            .filter(|_| intake_allowed && delivery.builder_mut(now).is_some())
+            .filter(|_| {
+                intake_allowed
+                    && delivery.builder_mut(now).is_some()
+                    && !admission_waiting_on_window
+            })
             .map(|(_, _, at)| *at);
         #[cfg(test)]
         if let Some(probe) = &probe {
@@ -1136,66 +1177,28 @@ pub(super) fn run(
             Err(error) => Err(error),
         };
         match next_input {
-            Ok(Input::Command(Command::Sent(id, result))) => {
-                delivery.sent(id, result, worker_now())?
-            }
-            Ok(Input::Command(Command::Completion(data, ack))) => {
-                let _ = delivery.complete(&data, ack, worker_now())?;
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::Evict)) => {
-                let key = *readers.values().next().ok_or("missing test reader")?;
-                scheduler
-                    .evict_for_test(key, delivery.builder())
-                    .map_err(|e| format!("eviction failed: {e:?}"))?;
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::CheckReopen(reply))) => {
-                let _reservation = intake
-                    .budget
-                    .try_reserve()
-                    .ok_or("unexpected reopen probe contention")?;
-                let key = *readers.values().next().ok_or("missing test reader")?;
-                let _ = reply.try_send(open(key).map(drop));
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::Inspect(reply))) => {
-                let id = readers.keys().next().ok_or("missing test reader")?;
-                let record = owner.state()?.get(id).ok_or("missing checkpoint")?;
-                let _ = reply.try_send((record.committed_offset, delivery.builder().frames));
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::InspectProbeBudget(reply))) => {
-                let _ = reply.try_send(Arc::clone(&intake.budget));
-            }
-            #[cfg(test)]
-            Ok(Input::Command(Command::InspectFiles(reply))) => {
-                let sources = sources.borrow();
-                let offsets = readers
-                    .iter()
-                    .map(|(id, key)| {
-                        Ok((
-                            sources[key].path.clone(),
-                            owner
-                                .state()?
-                                .get(id)
-                                .ok_or("missing checkpoint")?
-                                .committed_offset,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, Failure>>()?;
-                let _ = reply.try_send((offsets, delivery.builder().frames));
-            }
-            Ok(Input::Command(Command::Drain)) => {
-                begin_drain(
-                    &mut scheduler,
-                    &mut delivery,
-                    &mut pending,
-                    &mut set_discovery_blocked,
-                    #[cfg(test)]
-                    probe.as_ref(),
-                );
-            }
+            Ok(Input::Command(command)) => apply_command(
+                command,
+                &mut delivery,
+                &mut scheduler,
+                &mut pending,
+                &mut set_discovery_blocked,
+                worker_now(),
+                #[cfg(test)]
+                false,
+                #[cfg(test)]
+                &owner,
+                #[cfg(test)]
+                &readers,
+                #[cfg(test)]
+                &sources,
+                #[cfg(test)]
+                &intake,
+                #[cfg(test)]
+                &open,
+                #[cfg(test)]
+                probe.as_ref(),
+            )?,
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(offer)) => {
                 pending = Some((offer, None, worker_now()));
@@ -1207,6 +1210,112 @@ pub(super) fn run(
     }
     let _ = owner.sync_checkpoint()?;
     Ok(WorkerExit::Stopped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_command<I, C>(
+    command: Command,
+    delivery: &mut Delivery<Batcher<C>>,
+    scheduler: &mut Scheduler<I>,
+    pending: &mut Option<(Offer, Option<Admission>, Instant)>,
+    pause_discovery: &mut impl FnMut(bool),
+    now: Instant,
+    #[cfg(test)] during_publication: bool,
+    #[cfg(test)] owner: &IdentityOwner,
+    #[cfg(test)] readers: &HashMap<FileId, ReaderKey>,
+    #[cfg(test)] sources: &RefCell<HashMap<ReaderKey, Source>>,
+    #[cfg(test)] intake: &Intake,
+    #[cfg(test)] open: &impl Fn(ReaderKey) -> Result<SourceFile, FileAccessError>,
+    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+) -> Result<(), Failure>
+where
+    I: ReaderIo,
+    C: Fn() -> Instant,
+{
+    match command {
+        Command::Sent(id, result) => delivery.sent(id, result, now)?,
+        Command::Completion(data, ack) => {
+            let _applied = delivery.complete(&data, ack, now)?;
+            #[cfg(test)]
+            if _applied && let Some(probe) = probe {
+                probe.completed(&data, ack);
+            }
+        }
+        #[cfg(test)]
+        Command::Evict => {
+            let key = *readers.values().next().ok_or("missing test reader")?;
+            scheduler
+                .evict_for_test(key, delivery.builder())
+                .map_err(|e| format!("eviction failed: {e:?}"))?;
+        }
+        #[cfg(test)]
+        Command::CheckReopen(reply) => {
+            let _reservation = intake
+                .budget
+                .try_reserve()
+                .ok_or("unexpected reopen probe contention")?;
+            let key = *readers.values().next().ok_or("missing test reader")?;
+            let _ = reply.try_send(open(key).map(drop));
+        }
+        #[cfg(test)]
+        Command::Inspect(reply) => {
+            let id = readers.keys().next().ok_or("missing test reader")?;
+            let record = owner.state()?.get(id).ok_or("missing checkpoint")?;
+            let _ = reply.try_send((record.committed_offset, delivery.builder().frames));
+        }
+        #[cfg(test)]
+        Command::InspectProbeBudget(reply) => {
+            let _ = reply.try_send(Arc::clone(&intake.budget));
+        }
+        #[cfg(test)]
+        Command::InspectFiles(reply) => {
+            let sources = sources.borrow();
+            let offsets = readers
+                .iter()
+                .map(|(id, key)| {
+                    Ok((
+                        sources[key].path.clone(),
+                        owner
+                            .state()?
+                            .get(id)
+                            .ok_or("missing checkpoint")?
+                            .committed_offset,
+                    ))
+                })
+                .collect::<Result<Vec<_>, Failure>>()?;
+            let _ = reply.try_send((offsets, delivery.builder().frames));
+        }
+        #[cfg(test)]
+        Command::InspectRetained(reply) => {
+            use super::delivery::RetainedBatch;
+            let items = (0..delivery.builder().retained_len())
+                .map(|i| {
+                    delivery
+                        .builder()
+                        .retained_at(i)
+                        .expect("valid retained index")
+                        .records
+                        .num_items()
+                })
+                .collect();
+            let _ = reply.try_send(items);
+        }
+        Command::Drain => {
+            #[cfg(test)]
+            if during_publication && let Some(probe) = probe {
+                probe.publication_drain();
+            }
+            begin_drain(
+                scheduler,
+                delivery,
+                pending,
+                pause_discovery,
+                #[cfg(test)]
+                probe,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn begin_drain(
@@ -1418,6 +1527,7 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     let workers = Workers::new(Duration::from_secs(5)).unwrap();
     let cancel = workers.cancellation();
     let (out, mut input, _pipeline) = super::workers::channels::<Offer, (), ()>(
+        std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         cancel.clone(),

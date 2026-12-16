@@ -16,7 +16,7 @@ use std::{
 use arrow::{
     array::{
         Array, ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, PrimitiveArray,
-        PrimitiveBuilder, RecordBatch, UInt16Array,
+        PrimitiveBuilder, RecordBatch, RecordBatchOptions, UInt16Array,
     },
     buffer::{MutableBuffer, ScalarBuffer},
     compute::{SortColumn, SortOptions, and, take_record_batch},
@@ -962,9 +962,11 @@ pub fn remove_transport_optimized_encodings(
             }
 
             // safety: we should have a valid schema with matching columns where all columns are the
-            // same length, so it should be safe to call expect here
+            // same length, so it should be safe to call expect here. Pass `row_count` explicitly
+            // so zero-column batches keep their row count instead of failing `RecordBatch::try_new`.
             let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
-            let rb = RecordBatch::try_new(Arc::new(schema), columns)
+            let options = RecordBatchOptions::new().with_row_count(Some(record_batch.num_rows()));
+            let rb = RecordBatch::try_new_with_options(Arc::new(schema), columns, &options)
                 .expect("could not create record batch after removing struct ID encodings");
 
             // remove the delta encoding on the ID column and return
@@ -2385,5 +2387,33 @@ mod test {
             ),
             Some(consts::metadata::encodings::PLAIN)
         );
+    }
+
+    /// Scenario: Call `remove_transport_optimized_encodings` on zero-column root signal batches (`Logs`, `UnivariateMetrics`, `MultivariateMetrics`, `Spans`) with both non-zero and zero explicit row counts and schema metadata.
+    /// Guarantees: Decoding succeeds without panicking and preserves zero columns, exact `num_rows()`, and schema metadata.
+    #[test]
+    fn test_remove_transport_optimized_encodings_preserves_zero_column_row_count() {
+        use std::collections::HashMap;
+
+        let mut meta = HashMap::new();
+        let _ = meta.insert("otap.custom.meta".to_string(), "keep-me".to_string());
+        let schema = Arc::new(Schema::new_with_metadata(Vec::<Field>::new(), meta.clone()));
+
+        for payload_type in [
+            ArrowPayloadType::Logs,
+            ArrowPayloadType::UnivariateMetrics,
+            ArrowPayloadType::MultivariateMetrics,
+            ArrowPayloadType::Spans,
+        ] {
+            for row_count in [0usize, 3] {
+                let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+                let input =
+                    RecordBatch::try_new_with_options(schema.clone(), vec![], &options).unwrap();
+                let decoded = remove_transport_optimized_encodings(payload_type, &input).unwrap();
+                assert_eq!(decoded.num_columns(), 0);
+                assert_eq!(decoded.num_rows(), row_count);
+                assert_eq!(decoded.schema().metadata(), &meta);
+            }
+        }
     }
 }

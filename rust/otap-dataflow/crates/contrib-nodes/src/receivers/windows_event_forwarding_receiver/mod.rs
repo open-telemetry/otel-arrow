@@ -11,9 +11,10 @@
 //! along with WS-Man routing, request validation, and bounded subscription
 //! advertisement encoding, bounded event extraction, and atomic shared event
 //! mapping. Bounded local delivery integrates whole-batch downstream feedback
-//! with memory-only bookmark commit. Resume advertisement integration and the
-//! transport/control event loop remain deferred.
-//! No receiver is registered or serving HTTP yet.
+//! with memory-only bookmark commit. A bounded local HTTP/1.1 server integrates
+//! mutual TLS, delivery feedback, ingress drain, and shutdown. Resume bookmark
+//! advertisement, SubscriptionEnd payload validation, and operational metrics
+//! remain deferred. No receiver factory is registered or activated yet.
 
 /// Bounded memory-only bookmark progress and admission state.
 pub mod bookmark;
@@ -29,6 +30,9 @@ pub mod event;
 
 /// Identity and authorization of mutually authenticated sources.
 pub mod identity;
+
+/// Bounded local HTTP/1.1 serving and engine control lifecycle.
+pub mod server;
 
 /// Mandatory mutual TLS and source authorization for accepted connections.
 pub mod tls;
