@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797356054223,
+  "lastUpdate": 1797385603514,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -6080,6 +6080,82 @@ window.BENCHMARK_DATA = {
             "value": 41,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.8 MiB, error=0.6%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ben Du",
+            "username": "bendu",
+            "email": "5668844+bendu@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "27cda93fa7bc245a67f5a2ec46615d59fe32b5c1",
+          "message": "chore: reuse Linux partition for checkpoint mount qualification (#5096)\n\n# Chore Summary\n\n<!-- Briefly describe the maintenance work in this PR. -->\n\nReject root helper invocation and reuse Linux partition 1's extracted\nnextest artifacts for required mount qualification. Preserve ordinary\ntest coverage and fail-closed gating; update invocation docs.\n\n## Related issue\n\n<!-- Link the related issue if one exists. -->\n\nFollow-ups to #5075.\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+          "timestamp": "2026-12-15T22:28:58Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/27cda93fa7bc245a67f5a2ec46615d59fe32b5c1"
+        },
+        "date": 1797385602174,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.65,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.88,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9994,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.94,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.5 MiB, error=2.8%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.41,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.4 MiB, error=0.0%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.06,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=0.6%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.37,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.7 MiB, error=1.5%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.55,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.7 MiB, error=0.6%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.95,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.8 MiB, error=0.4%"
           }
         ]
       }
