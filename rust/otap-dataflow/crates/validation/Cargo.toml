@@ -39,6 +39,7 @@ otel-arrow-dfe-controller = { workspace = true }
 prost = { workspace = true }
 
 [features]
+default = ["crypto-default"]
 integration-tests = []
 # Offline real-factory coverage; keep Azure and database features opt-in.
 akv-database-bindings = [
