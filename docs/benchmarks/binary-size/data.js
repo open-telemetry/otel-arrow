@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797439365916,
+  "lastUpdate": 1797442318349,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -112621,6 +112621,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d2dd1e587d514004d2d9cfd5c44c9450177c3ed6",
+          "message": "feat(pdata): add shared streaming CBOR cursor and reuse in OTAP views and policy-engine (#5047)\n\n# Change summary\n\nThis PR extracts a zero-copy streaming RFC 8949 CBOR cursor into\n`otel_arrow_dfe_pdata::cbor` (`crates/pdata/src/cbor.rs`) and reuses it\nfrom both `pdata`'s OTAP CBOR views\n(`crates/pdata/src/views/otap/common.rs`) and\n`otel-arrow-dfe-policy-engine` (`crates/policy-engine/src/otap_ops.rs`),\nremoving `policy-engine`'s private cursor copy:\n\n- Adds `CborCursor`, `CborArg`, `CborSimple`, `CborReadError`,\n`decode_f16`, `item_depth`, `DEFAULT_MAX_DEPTH`, and RFC 8949\nmajor-type/marker constants in `crates/pdata/src/cbor.rs`.\n- Supports configurable nesting depth (`CborCursor::with_max_depth`,\ndefaulting to `128` for OTAP views while letting `policy-engine` keep\n`64`), definite and indefinite strings/bytes/arrays/maps, per-chunk\nUTF-8 validation, upfront forged container-count rejection, RFC 8949\nSection 3.3 1-byte simple value (`< 32`) rejection, semantic tags, and\nIEEE 754 binary16/32/64 float decoding.\n- Migrates `cbor_value_type`, `decode_validated_cbor_item`,\n`CborArrayIter`, and `CborMapIter` in\n`crates/pdata/src/views/otap/common.rs` onto `crate::cbor`:\n- Decodes binary16 (16-bit float) CBOR items (such as `1.5`) as `Double`\ninstead of `Empty` and fails closed on invalid UTF-8 in CBOR text\nstrings.\n- Limits `OtapAnyValueView::Serialized`'s `value_type()` classification\nto composites (`Array` / `KeyValueList`, otherwise `Empty`) so\n`value_type()` never contradicts `as_*()`.\n- Enforces the exact `DEFAULT_MAX_DEPTH` cap in `CborArrayIter` and\n`CborMapIter`, avoids repeated subtree rescans on nested containers, and\nkeeps iterators fused after malformed items/keys.\n- Migrates `crates/policy-engine/src/otap_ops.rs` onto\n`otel_arrow_dfe_pdata::cbor`, deleting its private `CborCursor`,\n`CborArg`, `CborReadError`, and `decode_cbor_f16` copies while keeping\npredicate extraction and path evaluation inside `policy-engine`.\n\n## Related issue\n\n* Closes #5045\n* Related to #4726 and #5028 (raised in\nhttps://github.com/open-telemetry/otel-arrow/pull/5028#discussion_r4806924202)\n\n## Validation\n\n* `cargo test --locked -p otel-arrow-dfe-pdata --lib -- cbor\nviews::otap` (54 passed, 0 failed), including boundary tests for\n`decode_f16`, binary16 array elements (`1.5`),\n`OtapAnyValueView::Serialized` non-composite `value_type()` parity,\n`i64` boundaries, indefinite byte/text strings, malformed indefinite\nencodings, forged container counts, exact `DEFAULT_MAX_DEPTH` vs\n`DEFAULT_MAX_DEPTH + 1` array/map nesting limits, and iterator fusing.\n* `cargo test --locked -p otel-arrow-dfe-policy-engine --lib` (28\npassed, 0 failed).\n* `clippy-driver` (`-D warnings`) on `otel-arrow-dfe-policy-engine --lib\n--tests` and `otel-arrow-dfe-pdata --lib` (0 warnings).\n* `rustfmt --edition 2024 --check` on all added/modified Rust files.\n* `python3 tools/sanitycheck.py` (passed).\n\n## User-facing changes\n\nOTAP views now decode RFC 8949 16-bit CBOR floating-point values as\n`Double` instead of `Empty` and enforce RFC 8949 UTF-8 and container\nvalidation. Changelog entry added (`enhancement`, `pdata`).\n\n---------\n\nCo-authored-by: albertlockett <a.lockett@f5.com>",
+          "timestamp": "2026-12-16T16:41:39Z",
+          "tree_id": "b25efee70eb48da86ed885cacfdbbeaf1bd75681",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/d2dd1e587d514004d2d9cfd5c44c9450177c3ed6"
+        },
+        "date": 1797442290426,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.12,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.71,
             "unit": "MB"
           }
         ]
