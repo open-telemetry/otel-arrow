@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797380765118,
+  "lastUpdate": 1797439365916,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -112417,6 +112417,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-text-size",
             "value": 79.18,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.62,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7ef9ed5548be4e7b2ac6f1679c849474d9fbca28",
+          "message": "chore(policy-engine): add policy compiler, columnar field evaluator, and filter engine (#5125)\n\n## Summary\n\nThis PR is part 4 of 6 implementing the pure-Rust columnar telemetry\npolicy evaluation engine for OTAP / Arrow Dataflow (#4726), building on\n#4928, #4984, and #5028.\n\nThis PR adds policy compilation, per-field columnar evaluation, and log\nfilter orchestration to `otel-arrow-dfe-policy-engine`:\n\n- **`src/compile.rs`**: Validates enabled policies atomically, rejects\nduplicate policy IDs commutatively, deduplicates predicates via\ncanonical keys (including wildcard-free `Glob` into `Equals(String)` and\n`-0.0` into `+0.0`), and compiles filter matchers into per-stage\n`StagePlan`s (`keep` and `drop`). Unsupported policy types\n(`LogTransform`, deferred to PR 5, plus `MetricFilter`, `SpanSampling`,\nand `CustomPolicy`) are reported in `CompileOutput::errors` and kept\ninert while valid policies continue to compile and run.\n- **`src/field_eval.rs`**: Evaluates root log fields, structured\n`logs.body`, and `LogAttrs`/`ResourceAttrs`/`ScopeAttrs` columnarly\nusing `pdata::arrays::{StringArrayAccessor, ByteArrayAccessor,\nMaybeDictArrayAccessor}` directly, dictionary memoization (adaptive\ndense/sparse caches for sliced dictionaries), a 20% selectivity gate for\nattribute tables, single-pass CBOR array streaming via\n`visit_cbor_path_status`, and `DictCborEvalCache` for dictionary-encoded\n`attr_ser`.\n- **`src/engine.rs` & `src/lib.rs`**: Exposes `PolicyEngine`,\n`CompileOutput`, `EvaluationOutput`, `EvaluationScratch`,\n`PolicyMatchCount`, `PolicyMatchStats`, and `RowSelection`. Enforces\n`ACTION_KEEP` overriding `ACTION_DROP`, evaluates\n`ResourceAttrs`/`ScopeAttrs` in compact parent-ID space, supports\nshort-circuit execution (`stats = None`) alongside exact `hit`/`miss`\naccounting (`stats = Some`), defers transport-optimized ID decoding\nuntil attributes or partial row filtering require it, and tracks\nper-predicate `CborReadError` bitmaps so malformed CBOR payloads fail\nopen per policy even under `negate: true`.\n- **`src/columnar.rs` & `src/string_index.rs`**: Removes crate-level\n`#![allow(dead_code)]` now that the engine wires up these modules.\n- **`src/tests/engine.rs` & `README.md`**: Adds unit and OTLP roundtrip\ntests covering filter precedence, compilation error isolation and\ndeduplication, all 9 predicates and root/body/attribute selectors,\ndictionary memoization and selectivity paths, multi-matcher\nrow/resource/scope conjunctions, `PolicyMatchStats` parity and\n`EvaluationScratch` reuse, and fail-open `CborReadError` handling across\nall 5 CBOR evaluation sites.\n\nI kept 4-stage log transforms (`transform.rs`) out of this PR to keep\nreview scope focused on compilation and filtering; `LogTransform`\npolicies are rejected at compile time until PR 5 lands. No `Cargo.toml`\nor `Cargo.lock` changes are needed.\n\n## Verification\n\n- `cargo test --locked -p otel-arrow-dfe-policy-engine --lib` (35\npassed, 0 failed)\n- `cargo clippy --locked -p otel-arrow-dfe-policy-engine --all-targets\n-- -D warnings`\n- `cargo fmt --check`\n- `python3 tools/sanitycheck.py`\n\nPart of #4726.",
+          "timestamp": "2026-12-16T15:57:25Z",
+          "tree_id": "367130091763a982a32859cd42a96bf7475f3fbf",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/7ef9ed5548be4e7b2ac6f1679c849474d9fbca28"
+        },
+        "date": 1797439337507,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.05,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.57,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.17,
             "unit": "MB"
           },
           {
