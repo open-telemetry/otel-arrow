@@ -4666,6 +4666,57 @@ mod test {
     }
 
     #[test]
+    fn test_materialize_parent_id_for_exemplar_null_vs_zero() {
+        // A null int_value next to a real 0 is a value change, even though the (arbitrary)
+        // bits behind the null slot are 0. Adjacent nulls remain equal.
+        let parent_ids = UInt32Array::from_iter_values([1, 1, 1, 1]);
+        let int_values = Int64Array::from(vec![Some(0), None, None, Some(0)]);
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(consts::INT_VALUE, DataType::Int64, true),
+            ])),
+            vec![Arc::new(parent_ids), Arc::new(int_values)],
+        )
+        .unwrap();
+
+        let result = materialize_parent_id_for_exemplars::<u32>(&record_batch).unwrap();
+        let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
+        let expected = UInt32Array::from_iter_values([1, 1, 2, 1]);
+        assert_eq!(result_parent_ids, &expected);
+    }
+
+    #[test]
+    fn test_materialize_parent_id_for_exemplar_dict_int_value_null_keys() {
+        // Dictionary-encoded int_value whose null slots hold arbitrary, differing keys: the
+        // keys behind nulls must not decide equality.
+        let parent_ids = UInt32Array::from_iter_values([1, 1, 1, 1]);
+        let keys = UInt8Array::new(
+            vec![0u8, 1, 2, 0].into(),
+            Some(NullBuffer::from(vec![true, false, false, true])),
+        );
+        let values = Int64Array::from(vec![10, 20, 30]);
+        let int_values = DictionaryArray::<UInt8Type>::try_new(keys, Arc::new(values)).unwrap();
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(
+                    consts::INT_VALUE,
+                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Int64)),
+                    true,
+                ),
+            ])),
+            vec![Arc::new(parent_ids), Arc::new(int_values)],
+        )
+        .unwrap();
+
+        let result = materialize_parent_id_for_exemplars::<u32>(&record_batch).unwrap();
+        let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
+        let expected = UInt32Array::from_iter_values([1, 1, 2, 1]);
+        assert_eq!(result_parent_ids, &expected);
+    }
+
+    #[test]
     fn test_materialize_parent_id_for_exemplar_empty_batch() {
         let parent_ids = UInt32Array::from_iter_values(Vec::new());
         let int_values = Int64Array::from_iter(Vec::<i64>::new());
