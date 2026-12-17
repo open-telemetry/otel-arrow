@@ -636,7 +636,11 @@ async fn dns_lookup_failure_and_resolved_host_verification() {
             .expect_err("closed socket before greeting must fail");
         assert_eq!(err, MySqlSessionError::Unavailable);
     };
-    tokio::join!(single_server, single_client);
+    tokio::time::timeout(LIMIT, async {
+        tokio::join!(single_server, single_client);
+    })
+    .await
+    .expect("single-attempt client/server wait must finish within budget");
     assert!(
         poll!(Box::pin(single_listener.accept())).is_pending(),
         "post-TCP failure must not open a second Conn::new"
@@ -701,7 +705,11 @@ async fn dns_lookup_failure_and_resolved_host_verification() {
             .await
             .expect("TLS name mismatch owner joined");
     };
-    tokio::join!(server, client);
+    tokio::time::timeout(LIMIT, async {
+        tokio::join!(server, client);
+    })
+    .await
+    .expect("resolved-host TLS mismatch client/server wait must finish within budget");
 }
 
 /// Scenario: No crypto provider has been installed in an isolated process.
