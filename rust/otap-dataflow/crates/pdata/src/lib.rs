@@ -19,6 +19,7 @@ pub mod schema;
 
 pub mod arrays;
 pub mod batching;
+pub mod cbor;
 pub(crate) mod decode;
 pub mod encode;
 pub(crate) mod payload;
