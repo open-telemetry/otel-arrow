@@ -872,6 +872,136 @@ fn append_file(path: &std::path::Path, bytes: &[u8]) {
         .expect("append fixture bytes");
 }
 
+/// Scenario: Another receiver owns a singleton's locator until after the first offer.
+/// Guarantees: The receiver defers without progress and reads the file exactly once after release.
+#[test]
+fn registration_lease_conflict_recovers_on_rescan() {
+    let fixture = Fixture::new(b"later\n");
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("other", 1)
+        .unwrap();
+    let held = blocker
+        .acquire(super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&fixture.path).unwrap(),
+        ))
+        .unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("blocked locator deferred");
+    assert!(pipeline.files_snapshot().0.is_empty());
+    held.release().unwrap();
+    pipeline.next("later").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 6);
+    assert_eq!(fixture.open_store().synced_sequence(), 2);
+}
+
+/// Scenario: A persistently leased file consumes the only offer before a second file appears.
+/// Guarantees: The second file is read before lease release, then the first resumes discovery without duplicate progress.
+#[test]
+fn registration_lease_conflict_one_of_one() {
+    check_lease_fairness(1, 1);
+}
+
+/// Scenario: Eight external leases fill all eight offers, without overflowing the pending table.
+/// Guarantees: An unrelated late file is collected while all leases remain held, then each released locator is collected once.
+#[test]
+fn registration_lease_conflict_all_offers() {
+    check_lease_fairness(8, 8);
+}
+
+/// Scenario: Seven persistent lease conflicts leave one offer available for a later file.
+/// Guarantees: The free offer still admits the healthy file and all seven peers retain their own progress after release.
+#[test]
+fn registration_lease_conflict_one_free_offer() {
+    check_lease_fairness(7, 8);
+}
+
+fn check_lease_fairness(conflicts: usize, offers: usize) {
+    use std::collections::BTreeMap;
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({
+        "max_open_files": offers,
+        "max_pending_candidates": offers + 2,
+    });
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("external", conflicts)
+        .expect("external reader");
+    let mut leases = Vec::new();
+    let mut expected = BTreeMap::new();
+    for i in 0..conflicts {
+        let path = if i == 0 {
+            fixture.path.clone()
+        } else {
+            fixture.temp.path().join(format!("held-{i}.log"))
+        };
+        let body = format!("held-{i}-{}", "x".repeat(i));
+        std::fs::write(&path, format!("{body}\n")).expect("held source");
+        let locator = super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&path).expect("held locator"),
+        );
+        leases.push(blocker.acquire(locator).expect("hold locator"));
+        let _ = expected.insert(path.to_str().expect("fixture path").to_owned(), body);
+    }
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("only leased files in first scan");
+    let late = fixture.temp.path().join("late.log");
+    std::fs::write(&late, b"healthy\n").expect("late source");
+    let path = late.to_str().expect("late path").to_owned();
+    let mut offsets = BTreeMap::from([(path.clone(), 8)]);
+    pipeline.check_and_shutdown(|pipeline| {
+        let healthy = pipeline.next("healthy");
+        assert_eq!(healthy.rows[0].1, path);
+        healthy.reply.send(true).expect("Ack healthy file");
+        assert_eq!(
+            pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("healthy progress"),
+            8
+        );
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+
+        drop(leases);
+        for _ in 0..conflicts {
+            let batch = pipeline
+                .received
+                .recv_timeout(LIMIT)
+                .expect("released peer");
+            assert_eq!(batch.rows.len(), 1);
+            let (body, path) = &batch.rows[0];
+            assert_eq!(expected.remove(path).as_ref(), Some(body));
+            let offset = body.len() as u64 + 1;
+            let _ = offsets.insert(path.clone(), offset);
+            batch.reply.send(true).expect("Ack released file");
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).expect("peer progress"),
+                offset
+            );
+        }
+        assert!(expected.is_empty());
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+    });
+    assert_eq!(fixture.saved_offsets(), offsets);
+    assert_eq!(
+        fixture
+            .open_store()
+            .state()
+            .expect("recovered state")
+            .records()
+            .len(),
+        conflicts + 1
+    );
+}
+
 /// Scenario: Startup is cancelled or either handoff receiver closes before the worker runs.
 /// Guarantees: Cancellation skips setup and readiness, while unexpected closure identifies the failed peer.
 #[test]
