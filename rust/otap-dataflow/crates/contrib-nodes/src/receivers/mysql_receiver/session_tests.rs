@@ -665,7 +665,7 @@ async fn dns_lookup_failure_and_resolved_host_verification() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
         rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)
