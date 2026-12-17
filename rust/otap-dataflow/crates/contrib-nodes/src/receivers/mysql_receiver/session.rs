@@ -347,7 +347,7 @@ impl MySqlSession {
                                 .await
                                 .map_err(|_| MySqlSessionError::Unavailable)?;
                             let mut conn = dial_resolved(options, ips).await?;
-                            initialize(&mut conn, timeout).await?;
+                            initialize(&mut conn, config.database(), timeout).await?;
                             usable_credential(&credential, std::time::Instant::now())?;
                             *slot = Some(conn);
                             Ok(())
@@ -626,7 +626,11 @@ fn compatible_sql_modes(modes: &str) -> Result<String, MySqlSessionError> {
         .join(","))
 }
 
-async fn initialize(conn: &mut Conn, timeout: Duration) -> Result<(), MySqlSessionError> {
+async fn initialize(
+    conn: &mut Conn,
+    expected_database: &str,
+    timeout: Duration,
+) -> Result<(), MySqlSessionError> {
     let row = one_row(
         conn,
         "SELECT @@version, @@version_comment, @@license, @@session.sql_mode",
@@ -639,31 +643,47 @@ async fn initialize(conn: &mut Conn, timeout: Duration) -> Result<(), MySqlSessi
     }
     let modes = compatible_sql_modes(&modes)?;
     let millis = native_millis(timeout);
-    // Enabling autocommit would commit inherited work. Discard any transaction
-    // first, including an explicit transaction opened while autocommit was on.
-    conn.query_drop("ROLLBACK").await?;
+    // Enabling autocommit would commit inherited work, while a bare ROLLBACK
+    // obeys completion_type (RELEASE disconnects; CHAIN opens a new snapshot).
+    // Discard any transaction first without chaining or releasing.
+    conn.query_drop("ROLLBACK AND NO CHAIN NO RELEASE").await?;
     conn.query_drop("SET NAMES utf8mb4").await?;
     conn.exec_drop(
-        "SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_mode = ?, max_execution_time = ?",
+        "SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = DEFAULT, sql_mode = ?, max_execution_time = ?",
         (modes, millis),
     ).await?;
-    let row = one_row(conn, "SELECT @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_read_only, @@session.autocommit, @@session.max_execution_time, @@session.sql_mode").await?;
-    let (zone, client, connection, results, read_only, autocommit, deadline, modes): (
+    let row = one_row(conn, "SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode").await?;
+    let (
+        database,
+        zone,
+        client,
+        connection,
+        results,
+        read_only,
+        autocommit,
+        select_limit,
+        deadline,
+        modes,
+    ): (
+        Option<String>,
         String,
         String,
         String,
         String,
+        u64,
         u64,
         u64,
         u64,
         String,
     ) = mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
-    if zone != "+00:00"
+    if database.as_deref() != Some(expected_database)
+        || zone != "+00:00"
         || client != "utf8mb4"
         || connection != "utf8mb4"
         || results != "utf8mb4"
         || read_only != 1
         || autocommit != 1
+        || select_limit != u64::MAX
         || deadline != millis
         || checked_sql_modes(&modes)?.any(|mode| INCOMPATIBLE_MODES.contains(&mode))
     {

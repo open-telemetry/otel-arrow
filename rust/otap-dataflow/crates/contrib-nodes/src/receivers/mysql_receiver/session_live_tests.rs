@@ -98,19 +98,33 @@ async fn mysql_native_session() {
         .await
         .expect("verified production setup");
     let first_id = session_id(&mut session).await;
+    let expected_database = config.database().to_owned();
+    let drift_database = expected_database.clone();
     session
-        .run::<_, MySqlSessionError>(&operation(), |conn| {
+        .run::<_, MySqlSessionError>(&operation(), move |conn| {
             Box::pin(async move {
                 conn.exec_drop(
-                    "SET SESSION sql_mode = ?",
+                    "SET SESSION sql_mode = ?, sql_select_limit = 1",
                     ("ANSI,NO_BACKSLASH_ESCAPES,HIGH_NOT_PRECEDENCE,STRICT_TRANS_TABLES",),
                 )
                 .await?;
-                initialize(conn, LIMIT).await?;
-                let (modes,): (String,) =
-                    mysql_async::from_row_opt(one_row(conn, "SELECT @@session.sql_mode").await?)
-                        .map_err(|_| MySqlSessionError::Protocol)?;
+                initialize(conn, &expected_database, LIMIT).await?;
+                let (modes, select_limit): (String, u64) = mysql_async::from_row_opt(
+                    one_row(
+                        conn,
+                        "SELECT @@session.sql_mode, @@session.sql_select_limit",
+                    )
+                    .await?,
+                )
+                .map_err(|_| MySqlSessionError::Protocol)?;
                 assert!(modes.split(',').any(|mode| mode == "STRICT_TRANS_TABLES"));
+                assert_eq!(select_limit, u64::MAX);
+                // Without resetting an inherited sql_select_limit = 1, a multi-row
+                // snapshot query without an explicit LIMIT would silently return one row.
+                let snapshot: Vec<i32> = conn
+                    .exec("SELECT row_id FROM snapshot_rows ORDER BY row_id", ())
+                    .await?;
+                assert_eq!(snapshot, vec![1, 2, 3]);
                 let statement = conn
                     .prep("SELECT CAST(? AS UNSIGNED), CAST(? AS CHAR CHARACTER SET utf8mb4)")
                     .await?;
@@ -133,6 +147,16 @@ async fn mysql_native_session() {
         .await
         .expect("prepared binary unsigned/text");
     assert_eq!(session_id(&mut session).await, first_id);
+    // Simulate a server-side init_connect hook switching schemas after login.
+    let schema_drift = session
+        .run::<(), MySqlSessionError>(&operation(), move |conn| {
+            Box::pin(async move {
+                conn.query_drop("USE information_schema").await?;
+                initialize(conn, &drift_database, LIMIT).await
+            })
+        })
+        .await;
+    assert_eq!(schema_drift, Err(MySqlSessionError::Protocol));
     session.shutdown().await.expect("first owner joined");
 
     let mut reconnected = Owned::new(LIMIT);
@@ -308,62 +332,68 @@ async fn rollback_count(conn: &mut Conn) -> Result<u64, MySqlSessionError> {
     count.parse().map_err(|_| MySqlSessionError::Protocol)
 }
 
-/// Scenario: Production initialization inherits autocommit off or an explicit open InnoDB snapshot.
-/// Guarantees: The engine rolls back before enabling autocommit, reads back read-only policy, and leaves no snapshot across polls.
+/// Scenario: Production initialization inherits autocommit off, completion_type CHAIN/RELEASE, or an explicit open InnoDB snapshot.
+/// Guarantees: ROLLBACK AND NO CHAIN NO RELEASE discards the snapshot without disconnecting or chaining, reads back read-only policy, and leaves no snapshot across polls.
 #[tokio::test]
 #[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
 async fn inherited_transactions_are_rolled_back() {
     otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
     let metadata = Metadata::load();
+    let config = metadata.config();
+    let expected_database = config.database().to_owned();
     let mut session = Owned::new(LIMIT);
     session
-        .connect(&operation(), &metadata.config(), &metadata.credentials())
+        .connect(&operation(), &config, &metadata.credentials())
         .await
         .expect("transaction policy session");
     for inherited_autocommit in [0_u8, 1] {
-        session
-            .run::<_, MySqlSessionError>(&operation(), move |conn| {
-                Box::pin(async move {
-                    conn.exec_drop(
-                        "SET SESSION transaction_read_only = 0, autocommit = ?",
-                        (inherited_autocommit,),
-                    )
-                    .await?;
-                    let before = rollback_count(conn).await?;
-                    conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
-                        .await?;
-                    let _ = one_row(conn, "SELECT COUNT(*) FROM scalar_events").await?;
-                    initialize(conn, LIMIT).await?;
-                    // A ROLLBACK after an implicit commit would not reach InnoDB.
-                    assert!(
-                        rollback_count(conn).await? > before,
-                        "storage-engine rollback"
-                    );
-                    let row = one_row(
-                        conn,
-                        "SELECT @@session.autocommit, @@session.transaction_read_only",
-                    )
-                    .await?;
-                    let policy: (u64, u64) =
-                        mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
-                    assert_eq!(policy, (1, 1));
-                    Ok(())
-                })
-            })
-            .await
-            .expect("inherited transaction discarded");
-        for _ in 0..2 {
+        for completion_type in ["NO_CHAIN", "CHAIN", "RELEASE"] {
+            let expected_database = expected_database.clone();
             session
-                .run::<_, MySqlSessionError>(&operation(), |conn| {
+                .run::<_, MySqlSessionError>(&operation(), move |conn| {
                     Box::pin(async move {
+                        conn.exec_drop(
+                            "SET SESSION transaction_read_only = 0, autocommit = ?, completion_type = ?",
+                            (inherited_autocommit, completion_type),
+                        )
+                        .await?;
+                        let before = rollback_count(conn).await?;
+                        conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+                            .await?;
                         let _ = one_row(conn, "SELECT COUNT(*) FROM scalar_events").await?;
-                        // MySQL rejects this if a transaction/snapshot remains active.
-                        conn.query_drop("SET TRANSACTION READ ONLY").await?;
+                        initialize(conn, &expected_database, LIMIT).await?;
+                        // A ROLLBACK after an implicit commit would not reach InnoDB.
+                        assert!(
+                            rollback_count(conn).await? > before,
+                            "storage-engine rollback"
+                        );
+                        let row = one_row(
+                            conn,
+                            "SELECT @@session.autocommit, @@session.transaction_read_only",
+                        )
+                        .await?;
+                        let policy: (u64, u64) =
+                            mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
+                        assert_eq!(policy, (1, 1));
                         Ok(())
                     })
                 })
                 .await
-                .expect("poll completed its transaction");
+                .expect("inherited transaction discarded without chain or release");
+            for _ in 0..2 {
+                session
+                    .run::<_, MySqlSessionError>(&operation(), |conn| {
+                        Box::pin(async move {
+                            let _ = one_row(conn, "SELECT COUNT(*) FROM scalar_events").await?;
+                            // MySQL rejects this if a transaction/snapshot remains active
+                            // (including one started by a chained ROLLBACK).
+                            conn.query_drop("SET TRANSACTION READ ONLY").await?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .expect("poll completed its transaction");
+            }
         }
     }
 

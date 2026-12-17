@@ -1222,3 +1222,190 @@ fn sql_mode_preserves_compatible_inheritance() {
         Ok("STRICT_TRANS_TABLES,ONLY_FULL_GROUP_BY,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION".into())
     );
 }
+
+/// Scenario: Session initialization runs against a scripted MySQL 8.4 server that reports matching or hijacked DATABASE() values and unlimited or capped sql_select_limit values.
+/// Guarantees: Setup always issues `ROLLBACK AND NO CHAIN NO RELEASE` and `sql_select_limit = DEFAULT`, accepts only the configured database with `sql_select_limit == u64::MAX`, and rejects NULL/mismatched schemas or capped select limits with `MySqlSessionError::Protocol`.
+#[tokio::test]
+async fn session_initialization_verifies_database_select_limit_and_rollback_clauses() {
+    use super::super::worker::tests::{EOF, Fixture, OK, closed, listen, packet, read_packet};
+
+    fn column_def(col_type: u8, charset: u8, flags: u8) -> Vec<u8> {
+        vec![
+            3, b'd', b'e', b'f', 0, 0, 0, 1, b'c', 0, 12, charset, 0, 64, 0, 0, 0, col_type, flags,
+            0, 0, 0, 0,
+        ]
+    }
+
+    fn push_str(buf: &mut Vec<u8>, value: &str) {
+        buf.push(u8::try_from(value.len()).expect("short fixture string"));
+        buf.extend_from_slice(value.as_bytes());
+    }
+
+    async fn next_command<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, tag: u8) -> Vec<u8> {
+        loop {
+            let (seq, bytes) = read_packet(stream).await;
+            assert_eq!(seq, 0);
+            if bytes[0] == 0x19 {
+                continue;
+            }
+            assert_eq!(bytes[0], tag);
+            return bytes;
+        }
+    }
+
+    let varchar_col = column_def(0xfd, 45, 0);
+    let u64_col = column_def(0x08, 63, 0x20);
+
+    for (reported_db, reported_limit, expected) in [
+        (Some("fixture"), u64::MAX, Ok(())),
+        (
+            Some("hijacked_by_init_connect"),
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (None, u64::MAX, Err(MySqlSessionError::Protocol)),
+        (Some("fixture"), 1, Err(MySqlSessionError::Protocol)),
+        (
+            Some("fixture"),
+            u64::MAX - 1,
+            Err(MySqlSessionError::Protocol),
+        ),
+    ] {
+        let fixture = Fixture::new("localhost");
+        let (listener, port) = listen().await;
+        let options = fixture.options(port).db_name(Some("fixture"));
+        let mut worker = OwnedWorker::new();
+        let varchar_col = varchar_col.clone();
+        let u64_col = u64_col.clone();
+
+        let server = async move {
+            let mut stream = fixture.authenticated(&listener).await;
+
+            let prep1 = next_command(&mut stream, 0x16).await;
+            assert_eq!(
+                &prep1[1..],
+                b"SELECT @@version, @@version_comment, @@license, @@session.sql_mode"
+            );
+            packet(&mut stream, 1, &[0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0]).await;
+            for seq in 2..=5 {
+                packet(&mut stream, seq, &varchar_col).await;
+            }
+            packet(&mut stream, 6, EOF).await;
+
+            let _ = next_command(&mut stream, 0x17).await;
+            packet(&mut stream, 1, &[4]).await;
+            for seq in 2..=5 {
+                packet(&mut stream, seq, &varchar_col).await;
+            }
+            packet(&mut stream, 6, EOF).await;
+            let mut row1 = vec![0, 0];
+            for value in [
+                "8.4.13",
+                "MySQL Community Server - GPL",
+                "GPL",
+                "ANSI,STRICT_TRANS_TABLES",
+            ] {
+                push_str(&mut row1, value);
+            }
+            packet(&mut stream, 7, &row1).await;
+            packet(&mut stream, 8, EOF).await;
+
+            let rollback = next_command(&mut stream, 0x03).await;
+            assert_eq!(&rollback[1..], b"ROLLBACK AND NO CHAIN NO RELEASE");
+            packet(&mut stream, 1, OK).await;
+
+            let names = next_command(&mut stream, 0x03).await;
+            assert_eq!(&names[1..], b"SET NAMES utf8mb4");
+            packet(&mut stream, 1, OK).await;
+
+            let prep2 = next_command(&mut stream, 0x16).await;
+            assert_eq!(
+                &prep2[1..],
+                b"SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = DEFAULT, sql_mode = ?, max_execution_time = ?"
+            );
+            packet(&mut stream, 1, &[0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]).await;
+            packet(&mut stream, 2, &varchar_col).await;
+            packet(&mut stream, 3, &u64_col).await;
+            packet(&mut stream, 4, EOF).await;
+
+            let exec2 = next_command(&mut stream, 0x17).await;
+            assert!(
+                exec2
+                    .windows(b"STRICT_TRANS_TABLES".len())
+                    .any(|w| w == b"STRICT_TRANS_TABLES")
+            );
+            assert!(!exec2.windows(b"ANSI".len()).any(|w| w == b"ANSI"));
+            packet(&mut stream, 1, OK).await;
+
+            let prep3 = next_command(&mut stream, 0x16).await;
+            assert_eq!(
+                &prep3[1..],
+                b"SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
+            );
+            let cols: [&[u8]; 10] = [
+                &varchar_col,
+                &varchar_col,
+                &varchar_col,
+                &varchar_col,
+                &varchar_col,
+                &u64_col,
+                &u64_col,
+                &u64_col,
+                &u64_col,
+                &varchar_col,
+            ];
+            packet(&mut stream, 1, &[0, 3, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0]).await;
+            for (idx, col) in cols.iter().enumerate() {
+                packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
+            }
+            packet(&mut stream, 12, EOF).await;
+
+            let _ = next_command(&mut stream, 0x17).await;
+            packet(&mut stream, 1, &[10]).await;
+            for (idx, col) in cols.iter().enumerate() {
+                packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
+            }
+            packet(&mut stream, 12, EOF).await;
+
+            let mut row3 = vec![0x00, if reported_db.is_none() { 0x04 } else { 0x00 }, 0x00];
+            if let Some(db) = reported_db {
+                push_str(&mut row3, db);
+            }
+            for text in ["+00:00", "utf8mb4", "utf8mb4", "utf8mb4"] {
+                push_str(&mut row3, text);
+            }
+            for num in [1_u64, 1_u64, reported_limit, 30_000_u64] {
+                row3.extend_from_slice(&num.to_le_bytes());
+            }
+            push_str(&mut row3, "STRICT_TRANS_TABLES");
+            packet(&mut stream, 13, &row3).await;
+            packet(&mut stream, 14, EOF).await;
+
+            closed(stream.get_mut().0).await;
+        };
+
+        let client = async {
+            let outcome = worker
+                .run::<(), MySqlSessionError>(&operation(), move |slot| {
+                    Box::pin(async move {
+                        let mut conn = Conn::new(options).await?;
+                        initialize(&mut conn, "fixture", LIMIT).await?;
+                        *slot = Some(conn);
+                        Ok(())
+                    })
+                })
+                .await;
+            assert_eq!(outcome, expected);
+            worker
+                .shutdown()
+                .await
+                .expect("initialization test worker joined");
+        };
+
+        tokio::time::timeout(LIMIT, async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("scripted initialization scenario completed within budget");
+    }
+}

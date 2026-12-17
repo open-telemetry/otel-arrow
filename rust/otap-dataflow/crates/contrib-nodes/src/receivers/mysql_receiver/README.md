@@ -53,9 +53,11 @@ newer than `0.37.1` is published. Driver defaults are disabled; the workspace's
 existing `crypto-*` features select the TLS provider.
 
 Sessions require verified TLS using either an explicit PEM CA or the same
-cached native trust as the shared OTAP TLS helper. Session setup verifies the
-authenticated server identity, UTC, utf8mb4, read-only/autocommit state, SQL
-modes, and the native statement deadline. Credential acquisition remains local
+cached native trust as the shared OTAP TLS helper. Session setup discards
+inherited transactions without chaining or releasing, and verifies the
+authenticated server identity, active database, UTC, utf8mb4,
+read-only/autocommit state, unlimited `sql_select_limit`, SQL modes, and the
+native statement deadline. Credential acquisition remains local
 to the pipeline and uses a fresh usable snapshot under the total operation
 deadline. Diagnostics redact driver text and operator-provided values.
 

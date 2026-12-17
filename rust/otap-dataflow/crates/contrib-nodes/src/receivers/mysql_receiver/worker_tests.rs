@@ -228,7 +228,7 @@ pub(in super::super) async fn packet<S: AsyncWrite + Unpin>(stream: &mut S, seq:
     stream.flush().await.expect("flush packet");
 }
 
-async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
+pub(in super::super) async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
     let mut header = [0; 4];
     let _ = stream.read_exact(&mut header).await.expect("header");
     let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
