@@ -872,6 +872,69 @@ fn append_file(path: &std::path::Path, bytes: &[u8]) {
         .expect("append fixture bytes");
 }
 
+/// Scenario: Startup is cancelled or either handoff receiver closes before the worker runs.
+/// Guarantees: Cancellation skips setup and readiness, while unexpected closure identifies the failed peer.
+#[test]
+fn scanner_setup_and_readiness_handoff() {
+    use super::{runtime_worker, startup::WorkerInputs, workers};
+    use std::num::NonZeroUsize;
+
+    for failure in [
+        None,
+        Some("discovery worker stopped"),
+        Some("receiver stopped"),
+    ] {
+        let fixture = Fixture::new(b"");
+        let workers = workers::Workers::new(LIMIT).unwrap();
+        let cancel = workers.cancellation();
+        let config = Config::from_json(fixture.config.clone())
+            .unwrap()
+            .compile("group", "main", "logs", fixture.temp.path())
+            .unwrap();
+        let root = StateRoot::from_borrowed_fd(fixture.root.as_fd()).unwrap();
+        let startup = WorkerInputs::open(config, &root, &cancel).unwrap();
+        let (_, input, _) = workers::channels(
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+            cancel.clone(),
+            cancel.clone(),
+        );
+        let (scanner_tx, mut scanner_rx) = oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let (_pause_tx, paused) = tokio::sync::watch::channel(false);
+        let intake = runtime_worker::Intake {
+            budget: Default::default(),
+            paused,
+        };
+        match failure {
+            None => {
+                let _ = cancel.cancel();
+            }
+            Some("discovery worker stopped") => scanner_rx.close(),
+            Some(_) => ready_rx.close(),
+        }
+        let result =
+            runtime_worker::run(startup, input, scanner_tx, ready_tx, intake, cancel, None);
+        if let Some(message) = failure {
+            assert_eq!(result.err().expect("handoff failure").to_string(), message);
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                runtime_worker::WorkerExit::Stopped
+            ));
+            assert!(matches!(
+                scanner_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+        assert_eq!(
+            ready_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
+}
+
 /// Scenario: new matching files appear after the first Ack, with overlapping includes and an excluded file.
 /// Guarantees: discovery continues, aliases are not read twice, and restart restores each file's own source-byte offset.
 #[test]
