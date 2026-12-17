@@ -63,6 +63,43 @@ interface otel-kernels {
         key: string,
         value: string,
     ) -> pdata;
+
+    /// Flat typed view of eligible cumulative monotonic Sum data points lacking
+    /// a distinct `start_time_unix_nano`. Attribute and metric strings stay on
+    /// the host; the guest receives only 128-bit series identity hashes and raw
+    /// timestamp/value arrays.
+    record cumulative-sum-view {
+        row-indices: list<u32>,
+        series-hash-lo: list<u64>,
+        series-hash-hi: list<u64>,
+        time-unix-nano: list<s64>,
+        /// 0 = int64, 1 = float64.
+        value-kind: list<u8>,
+        /// Raw 64-bit value bits (`i64 as u64` or `f64::to_bits()`).
+        value-bits: list<u64>,
+    }
+
+    /// Per-row edits returned by a guest for the rows in `cumulative-sum-view`.
+    record cumulative-sum-edits {
+        row-indices: list<u32>,
+        /// 1 = keep row with updated start time and value, 0 = drop row.
+        keep-mask: list<u8>,
+        start-time-unix-nano: list<s64>,
+        /// Raw 64-bit value bits matching each row's value kind.
+        value-bits: list<u64>,
+    }
+
+    /// Extract eligible cumulative monotonic Sum points that need start-time
+    /// adjustment. Returns empty lists when no points require adjustment.
+    extract-cumulative-sum-points: async func(data: borrow<pdata>) -> cumulative-sum-view;
+
+    /// Apply keep/drop mask and updated start times and values to
+    /// `NumberDataPoints`, preserving unchanged columns via `Arc::clone` and
+    /// filtering child tables and empty metrics on drops.
+    apply-cumulative-sum-edits: async func(
+        data: pdata,
+        edits: cumulative-sum-edits,
+    ) -> pdata;
 }
 
 /// Processor plugin export.
@@ -346,5 +383,29 @@ world kernel-processor {
     import otel-kernels;
     import host-services;
     export processor;
+    export lifecycle;
+}
+
+/// Experimental OTLP protobuf copy-in processor interface for shootout
+/// benchmarking against `kernel-processor`.
+interface otlp-processor-iface {
+    enum signal-type {
+        logs,
+        metrics,
+        traces,
+    }
+
+    record otlp-output {
+        port: option<string>,
+        payload: list<u8>,
+    }
+
+    process-otlp: async func(signal: signal-type, payload: list<u8>) -> list<otlp-output>;
+}
+
+/// Capability tier for OTLP protobuf copy-in processor plugins.
+world otlp-processor {
+    import host-services;
+    export otlp-processor-iface;
     export lifecycle;
 }

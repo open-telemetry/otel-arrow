@@ -29,15 +29,105 @@ pub use bindings::{
     exports::otel::otap_dataflow_plugin::processor::Output,
     otel::otap_dataflow_plugin::{
         host_services::{LogLevel, OutputInfo, OutputInfoError, get_output_info},
-        otel_kernels::{AttrScope, Pdata, clone_pdata, filter_by_attribute_eq, pdata_num_rows},
+        otel_kernels::{
+            AttrScope, CumulativeSumEdits, CumulativeSumView, Pdata, apply_cumulative_sum_edits,
+            clone_pdata, extract_cumulative_sum_points, filter_by_attribute_eq, pdata_num_rows,
+        },
     },
 };
+
+/// Experimental OTLP copy-in world bindings for shootout benchmarking.
+///
+/// Mutually exclusive with `guest` because both worlds export `lifecycle`.
+#[cfg(all(feature = "otlp-guest", not(feature = "guest")))]
+pub mod otlp {
+    /// Generated bindings for the `otlp-processor` world.
+    #[doc(hidden)]
+    pub mod bindings {
+        wit_bindgen::generate!({
+            world: "otlp-processor",
+            path: "wit",
+            async: true,
+            std_feature,
+            pub_export_macro: true,
+            export_macro_name: "__export_otlp_processor",
+        });
+    }
+
+    pub use bindings::{
+        exports::otel::otap_dataflow_plugin::lifecycle::InitError,
+        exports::otel::otap_dataflow_plugin::otlp_processor_iface::{OtlpOutput, SignalType},
+        otel::otap_dataflow_plugin::host_services::{
+            LogLevel, OutputInfo, OutputInfoError, get_output_info,
+        },
+    };
+
+    /// OTLP copy-in processor behavior implemented by a guest plugin.
+    #[allow(async_fn_in_trait)]
+    pub trait OtlpPlugin {
+        /// Process one serialized OTLP service-request payload.
+        async fn process_otlp(signal: SignalType, payload: Vec<u8>) -> Vec<OtlpOutput>;
+    }
+
+    /// One-time initialization behavior for an OTLP copy-in guest plugin.
+    #[allow(async_fn_in_trait)]
+    pub trait OtlpLifecycle {
+        /// Initialize the plugin after the SDK confirms the exact host ABI version.
+        async fn initialize() -> Result<(), InitError>;
+    }
+
+    /// Fetch and deserialize the plugin-specific JSON configuration.
+    pub async fn get_config<T: serde::de::DeserializeOwned>() -> Result<T, crate::ConfigError> {
+        let raw = bindings::otel::otap_dataflow_plugin::host_services::get_config().await;
+        crate::decode_config(&raw)
+    }
+
+    /// Export a type implementing [`OtlpPlugin`] and [`OtlpLifecycle`].
+    #[macro_export]
+    macro_rules! export_otlp_plugin {
+        ($plugin:ident) => {
+            impl $crate::otlp::bindings::exports::otel::otap_dataflow_plugin::otlp_processor_iface::Guest
+                for $plugin
+            {
+                async fn process_otlp(
+                    signal: $crate::otlp::SignalType,
+                    payload: Vec<u8>,
+                ) -> Vec<$crate::otlp::OtlpOutput> {
+                    <$plugin as $crate::otlp::OtlpPlugin>::process_otlp(signal, payload).await
+                }
+            }
+
+            impl $crate::otlp::bindings::exports::otel::otap_dataflow_plugin::lifecycle::Guest
+                for $plugin
+            {
+                async fn initialize() -> Result<(), $crate::otlp::InitError> {
+                    let host_abi_version =
+                        $crate::otlp::bindings::otel::otap_dataflow_plugin::host_services::host_abi_version()
+                            .await;
+                    if host_abi_version != $crate::HOST_SERVICES_ABI_VERSION {
+                        return Err($crate::otlp::InitError {
+                            message: format!(
+                                "unsupported host-services ABI version {host_abi_version} (expected {})",
+                                $crate::HOST_SERVICES_ABI_VERSION
+                            ),
+                        });
+                    }
+                    <$plugin as $crate::otlp::OtlpLifecycle>::initialize().await
+                }
+            }
+
+            $crate::otlp::bindings::__export_otlp_processor!(
+                $plugin with_types_in $crate::otlp::bindings
+            );
+        };
+    }
+}
 
 /// Exact host-services ABI version supported by this SDK.
 pub const HOST_SERVICES_ABI_VERSION: u32 = 2;
 
 /// Error returned when plugin configuration cannot be fetched or deserialized.
-#[cfg(feature = "guest")]
+#[cfg(any(feature = "guest", feature = "otlp-guest"))]
 #[derive(Debug)]
 pub enum ConfigError {
     /// The host's shared host-service call budget is exhausted.
@@ -46,7 +136,7 @@ pub enum ConfigError {
     Deserialize(serde_json::Error),
 }
 
-#[cfg(feature = "guest")]
+#[cfg(any(feature = "guest", feature = "otlp-guest"))]
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -56,7 +146,7 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
-#[cfg(feature = "guest")]
+#[cfg(any(feature = "guest", feature = "otlp-guest"))]
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -107,7 +197,7 @@ pub async fn get_config<T: serde::de::DeserializeOwned>() -> Result<T, ConfigErr
     decode_config(&raw)
 }
 
-#[cfg(feature = "guest")]
+#[cfg(any(feature = "guest", feature = "otlp-guest"))]
 fn decode_config<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, ConfigError> {
     if raw.is_empty() {
         return Err(ConfigError::Throttled);
