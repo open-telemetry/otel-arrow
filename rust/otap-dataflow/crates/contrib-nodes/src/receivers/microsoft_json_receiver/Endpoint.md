@@ -176,6 +176,8 @@ The first matching rule wins for each source field, including when exact and
 wildcard rules overlap. Source object keys are visited in lexicographic order,
 so colliding destinations have deterministic last-write-wins behavior.
 Metadata-only container rules allow traversal into their children.
+Parents that only group children contribute path prefixes, not terminal
+matches, so they cannot shadow descendant mappings for dotted input.
 Rules without a target must declare children or validation, allowed-key,
 required-field or additional-target metadata; bare targetless leaves are
 configuration errors. Omitting a target does not implicitly drop values.
@@ -205,6 +207,9 @@ to the full source path for exact rules and the suffix beginning at the first
 wildcard for wildcard rules. A configured prefix is prepended to that key.
 Required-field lookup prefers the longest complete dotted-key match over nested
 traversal, trying shorter prefixes when a longer one is a dead end.
+Default insertion likewise tries the longest viable parent chain, creating
+missing nested parents without replacing non-object values. An event is rejected
+if no parent chain can accept the default.
 `allowed_keys` accepts an immediate literal child name or its first dotted
 segment. Listing `foo.bar` accepts that literal key but does not permit a
 separate nested `foo` object; listing `foo` permits both forms. The same check
@@ -330,6 +335,9 @@ validate:
 
   Missing required defaults are injected into the logical event and pass through
   the ordinary mapper, including child rules and allowed-key constraints.
+  Inspecting and materializing defaults consumes traversal work, not the output
+  byte allowance. Large defaults may be truncated or dropped; emitted values
+  still obey output limits, and default depth and node limits remain enforced.
   Synthetic defaults are not counted by `filtered_item_size`, which measures
   retained source data. Required wildcard paths are rejected during compilation
   because their missing-field semantics are ambiguous.
@@ -382,7 +390,10 @@ Each override can specify an `action`:
 
 By default, an override inherits all endpoint-level `rules` and overlays its
 own rules by path. Set `inherit_rules: false` to compile the override using
-only the rules declared within that override:
+only the rules declared within that override.
+Only the first override declaration at a path can overlay an inherited rule.
+Later declarations at that path remain independent rules in declaration order,
+using the same first-match precedence as base rules, with or without inheritance:
 
 ```yaml
 event_overrides:

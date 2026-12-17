@@ -193,11 +193,11 @@ impl CompiledEndpoint {
                             .default_value
                             .as_ref()
                             .ok_or_else(|| MappingError::Config("missing default value".into()))?;
-                        budget.charge(json_size(default, self.limits.output_bytes)?)?;
+                        budget.charge(json_size(default, budget.remaining())?)?;
                         if matches!(logical, Cow::Borrowed(_)) {
                             budget.charge(event_bytes)?;
                         }
-                        insert_default(
+                        if !insert_default(
                             logical.to_mut(),
                             &rule.path,
                             default,
@@ -205,7 +205,11 @@ impl CompiledEndpoint {
                             &mut budget,
                             &mut nodes,
                             1,
-                        )?;
+                        )? {
+                            return Err(MappingError::Rejected(
+                                "default field has a non-object parent".into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1034,6 +1038,8 @@ fn resolve<'a>(
     Ok(None)
 }
 
+/// Insert beneath the longest viable dotted parent, backtracking from dead ends.
+/// Structural failure returns `false` without mutation; resource errors never backtrack.
 fn insert_default(
     value: &mut Value,
     path: &[String],
@@ -1042,13 +1048,14 @@ fn insert_default(
     budget: &mut Budget,
     nodes: &mut usize,
     depth: usize,
-) -> Result<(), MappingError> {
+) -> Result<bool, MappingError> {
     if path.is_empty() {
         return Err(MappingError::Config("empty default path".into()));
     }
-    let map = value
-        .as_object_mut()
-        .ok_or_else(|| MappingError::Rejected("default field has a non-object parent".into()))?;
+    budget.charge(1)?;
+    let Some(map) = value.as_object_mut() else {
+        return Ok(false);
+    };
     if path.len() == 1 {
         budget.charge(path[0].len() + 1)?;
         let added = inspect_json(
@@ -1062,48 +1069,85 @@ fn insert_default(
         )?;
         *nodes += added;
         _ = map.insert(path[0].clone(), default.clone());
-        return Ok(());
+        return Ok(true);
     }
-    // Honor dotted literal parent keys using the same precedence as lookup.
-    let mut length = 1;
-    for candidate in (1..path.len()).rev() {
-        budget.charge(path[..candidate].iter().map(|part| part.len() + 1).sum())?;
-        if map.contains_key(&path[..candidate].join(".")) {
-            length = candidate;
-            break;
+    for length in (1..path.len()).rev() {
+        budget.charge(path[..length].iter().map(|part| part.len() + 1).sum())?;
+        let key = path[..length].join(".");
+        let child = match map.entry(key) {
+            serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
+            serde_json::map::Entry::Vacant(entry) => {
+                if length > 1 {
+                    continue;
+                }
+                if depth >= limits.depth {
+                    return Err(MappingError::Limit("nesting depth"));
+                }
+                if *nodes >= limits.nodes {
+                    return Err(MappingError::Limit("value nodes"));
+                }
+                budget.charge(1)?;
+                *nodes += 1;
+                entry.insert(Value::Object(Map::new()))
+            }
+        };
+        if insert_default(
+            child,
+            &path[length..],
+            default,
+            limits,
+            budget,
+            nodes,
+            depth + 1,
+        )? {
+            return Ok(true);
         }
     }
-    budget.charge(path[..length].iter().map(|part| part.len() + 1).sum())?;
-    let key = path[..length].join(".");
-    let child = match map.entry(key) {
-        serde_json::map::Entry::Occupied(entry) => entry.into_mut(),
-        serde_json::map::Entry::Vacant(entry) => {
-            if depth >= limits.depth {
-                return Err(MappingError::Limit("nesting depth"));
-            }
-            if *nodes >= limits.nodes {
-                return Err(MappingError::Limit("value nodes"));
-            }
-            budget.charge(1)?;
-            *nodes += 1;
-            entry.insert(Value::Object(Map::new()))
-        }
-    };
-    insert_default(
-        child,
-        &path[length..],
-        default,
-        limits,
-        budget,
-        nodes,
-        depth + 1,
-    )
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Scenario: a scalar dotted parent adds a failed probe before the same nested default insertion path.
+    /// Guarantees: failed parent probes consume work instead of permitting unmetered backtracking.
+    #[test]
+    fn default_insertion_backtracking_consumes_work() {
+        let limits = Limits::default();
+        let path = vec!["a".into(), "b".into(), "c".into()];
+        let mut direct = json!({"a": {"b": {}}});
+        let mut nodes =
+            inspect_json(&direct, limits, &mut Budget::new(limits.work)).expect("direct nodes");
+        let mut budget = Budget::new(1024);
+        _ = insert_default(
+            &mut direct,
+            &path,
+            &json!(1),
+            limits,
+            &mut budget,
+            &mut nodes,
+            1,
+        )
+        .expect("direct insertion");
+        let direct_work = 1024 - budget.remaining();
+        let mut fallback = json!({"a.b": false, "a": {"b": {}}});
+        let mut nodes =
+            inspect_json(&fallback, limits, &mut Budget::new(limits.work)).expect("fallback nodes");
+        assert_eq!(
+            insert_default(
+                &mut fallback,
+                &path,
+                &json!(1),
+                limits,
+                &mut Budget::new(direct_work),
+                &mut nodes,
+                1,
+            ),
+            Err(MappingError::Limit("traversal work"))
+        );
+    }
 
     /// Scenario: a longer dotted prefix succeeds or is a dead end before a shorter prefix resolves.
     /// Guarantees: complete dotted matches win and fallback lookups consume additional bounded traversal work.

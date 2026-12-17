@@ -1744,6 +1744,57 @@ fn onecollector_trace_context_and_allowed_keys() {
     }
 }
 
+/// Scenario: unknown OneCollector extension fields use nested, partially dotted and fully dotted encodings.
+/// Guarantees: grouping-only rules cannot intercept the catch-all leaf mapping or leave equivalent inputs in the body.
+#[test]
+fn onecollector_extension_catchall_accepts_equivalent_encodings() {
+    let ep = endpoint(include_str!("onecollector-1ds-endpoint.yaml"));
+    for event in [
+        json!({"name": "Test.Event", "ext": {"custom": {"field": 1}}}),
+        json!({"name": "Test.Event", "ext": {"custom.field": 1}}),
+        json!({"name": "Test.Event", "ext.custom": {"field": 1}}),
+        json!({"name": "Test.Event", "ext.custom.field": 1}),
+    ] {
+        let log = accepted(&ep, event);
+        assert_eq!(log.attributes["cs.ext.custom.field"], "1");
+        assert!(log.body.is_none());
+    }
+}
+
+/// Scenario: a grouping-only parent precedes a same-path allow-list for nested and dotted inputs.
+/// Guarantees: structural groups do not shadow semantic container constraints, while allowed children still map.
+#[test]
+fn grouping_containers_do_not_shadow_allowed_keys() {
+    let ep = endpoint(
+        r#"
+rules:
+  - path: data
+    children:
+      - path: allowed
+        target: { kind: attribute, key: allowed }
+  - path: data
+    allowed_keys: [allowed]
+"#,
+    );
+    for event in [
+        json!({"data": {"allowed": true}}),
+        json!({"data.allowed": true}),
+    ] {
+        let log = accepted(&ep, event);
+        assert_eq!(log.attributes["allowed"], true);
+        assert!(log.body.is_none());
+    }
+    for event in [
+        json!({"data": {"forbidden": true}}),
+        json!({"data.forbidden": true}),
+    ] {
+        assert!(matches!(
+            ep.map_event(&event, &MappingContext::default()),
+            Err(MappingError::Rejected(_))
+        ));
+    }
+}
+
 /// Scenario: the shipped OneCollector mapping receives valid, zero, or overlong trace context.
 /// Guarantees: truncation cannot turn an invalid identifier into a different valid identifier; zero IDs remain absent.
 #[test]
@@ -1869,6 +1920,45 @@ event_overrides:
     assert_eq!(independent.resource["independent"], 4);
     assert!(independent.event_name.is_none());
     assert_eq!(independent.body, Some(json!({"name": "Independent"})));
+}
+
+/// Scenario: an override repeats a drop or attribute path with inheritance enabled or disabled.
+/// Guarantees: the first local rule wins even after replacing an inherited rule; later duplicates cannot emit dropped data.
+#[test]
+fn duplicate_override_rules_preserve_declaration_order() {
+    for inherit_rules in [false, true] {
+        for first_kind in ["drop", "attribute"] {
+            let config = serde_json::from_value(json!({
+                "rules": [
+                    {"path": "name", "target": {"kind": "event_name"}},
+                    {"path": "value", "target": {"kind": "attribute", "key": "base"}}
+                ],
+                "event_overrides": {"E": {
+                    "inherit_rules": inherit_rules,
+                    "rules": [
+                        {"path": "value", "target": {"kind": first_kind}},
+                        {"path": "value", "target": {"kind": "attribute", "key": "later"}}
+                    ]
+                }}
+            }))
+            .expect("config");
+            let ep = CompiledEndpoint::compile(&config, None, &no_environment).expect("compile");
+            let log = accepted(&ep, json!({"name": "E", "value": "payload"}));
+            if first_kind == "attribute" {
+                assert_eq!(log.attributes["value"], "payload");
+            } else {
+                assert!(log.attributes.is_empty());
+            }
+            assert!(!log.attributes.contains_key("base"));
+            assert!(!log.attributes.contains_key("later"));
+            assert!(
+                log.body
+                    .as_ref()
+                    .and_then(|body| body.get("value"))
+                    .is_none()
+            );
+        }
+    }
 }
 
 /// Scenario: rules overlap a wildcard and exact path and collide on destination keys.
@@ -2023,6 +2113,58 @@ rules:
         ep.map_event(&json!({}), &MappingContext::default()),
         Err(MappingError::Rejected(_))
     ));
+}
+
+/// Scenario: required defaults exceed the output allowance but are truncated or dropped during mapping.
+/// Guarantees: default materialization uses work rather than output capacity, without bypassing work or emitted-byte limits.
+#[test]
+fn required_defaults_use_work_before_output_is_emitted() {
+    let limits = Limits {
+        output_bytes: 512,
+        ..Limits::default()
+    };
+    for (kind, validation) in [
+        (
+            "attribute",
+            json!({"expected_type": "string", "max_length": 1}),
+        ),
+        ("drop", Value::Null),
+    ] {
+        let mut config: EndpointConfig = serde_json::from_value(json!({
+            "rules": [{
+                "path": "value",
+                "target": {"kind": kind},
+                "validate": validation,
+                "required": {"on_missing": "default", "default_value": "x".repeat(1024)}
+            }]
+        }))
+        .expect("config");
+        let mut ep =
+            CompiledEndpoint::with_limits(&config, None, &no_environment, limits).expect("compile");
+        let log = accepted(&ep, json!({}));
+        if kind == "attribute" {
+            assert_eq!(log.attributes["value"], "x");
+        } else {
+            assert!(log.attributes.is_empty());
+        }
+        assert!(log.body.is_none());
+        assert!(json_size(&log, usize::MAX).expect("log size") <= limits.output_bytes);
+
+        ep.limits.work = 1024;
+        assert!(matches!(
+            ep.map_event(&json!({}), &MappingContext::default()),
+            Err(MappingError::Limit("traversal work" | "serialized bytes"))
+        ));
+        if kind == "attribute" {
+            config.rules[0].validate = None;
+            let ep = CompiledEndpoint::with_limits(&config, None, &no_environment, limits)
+                .expect("compile untruncated default");
+            assert!(matches!(
+                ep.map_event(&json!({}), &MappingContext::default()),
+                Err(MappingError::Limit(_))
+            ));
+        }
+    }
 }
 
 /// Scenario: fields require numeric coercion, UTF-8 truncation, skipping and strict length validation.
@@ -2945,8 +3087,46 @@ fn defaults_do_not_reinspect_the_entire_event() {
     assert_eq!(event.as_object().expect("source object").len(), 1);
 }
 
-/// Scenario: defaults introduce intermediate parents or use an existing literal dotted parent.
-/// Guarantees: new parents count toward the node limit, and depth follows actual JSON nesting rather than path segments.
+/// Scenario: defaults encounter scalar or deeper dotted-parent dead ends alongside viable insertion paths.
+/// Guarantees: defaults use the longest viable parent chain without replacing conflicting source values.
+#[test]
+fn default_insertion_falls_back_from_unusable_dotted_parents() {
+    for (path, source, expected) in [
+        (
+            "data.baseData.ver",
+            json!({"data.baseData": "oops", "data": {"baseData": {}}}),
+            json!({"data.baseData": "oops", "data": {"baseData": {"ver": "1"}}}),
+        ),
+        (
+            "data.baseData.context.ver",
+            json!({"data.baseData": {"context": false}, "data": {"baseData": {"context": {}}}}),
+            json!({"data.baseData": {"context": false}, "data": {"baseData": {"context": {"ver": "1"}}}}),
+        ),
+        (
+            "data.baseData.ver",
+            json!({"data.baseData": {}, "data": {"baseData": {}}}),
+            json!({"data.baseData": {"ver": "1"}, "data": {"baseData": {}}}),
+        ),
+        (
+            "data.baseData.ver",
+            json!({"data.baseData": "oops"}),
+            json!({"data.baseData": "oops", "data": {"baseData": {"ver": "1"}}}),
+        ),
+    ] {
+        let config = serde_json::from_value(json!({
+            "rules": [{
+                "path": path,
+                "required": {"on_missing": "default", "default_value": "1"}
+            }]
+        }))
+        .expect("config");
+        let ep = CompiledEndpoint::compile(&config, None, &no_environment).expect("compile");
+        assert_eq!(accepted(&ep, source).body, Some(expected));
+    }
+}
+
+/// Scenario: defaults create parents, use literal dotted parents or fall back from unusable dotted parents.
+/// Guarantees: only inserted values consume node slots, depth follows actual nesting, and blocked parents remain explicit errors.
 #[test]
 fn default_parent_nodes_and_depth_are_bounded() {
     let config = serde_yaml::from_str(
@@ -2987,6 +3167,40 @@ fn default_parent_nodes_and_depth_are_bounded() {
             },
             json!({}),
             Ok(json!({"a": {"b": {"c": 1}}})),
+        ),
+        (
+            Limits {
+                nodes: 4,
+                depth: 4,
+                ..Limits::default()
+            },
+            json!({"a.b": false, "a": {"b": {}}}),
+            Err(MappingError::Limit("value nodes")),
+        ),
+        (
+            Limits {
+                nodes: 5,
+                depth: 3,
+                ..Limits::default()
+            },
+            json!({"a.b": false, "a": {"b": {}}}),
+            Err(MappingError::Limit("nesting depth")),
+        ),
+        (
+            Limits {
+                nodes: 5,
+                depth: 4,
+                ..Limits::default()
+            },
+            json!({"a.b": false, "a": {"b": {}}}),
+            Ok(json!({"a.b": false, "a": {"b": {"c": 1}}})),
+        ),
+        (
+            Limits::default(),
+            json!({"a.b": false, "a": {"b": []}}),
+            Err(MappingError::Rejected(
+                "default field has a non-object parent".into(),
+            )),
         ),
     ] {
         let ep =

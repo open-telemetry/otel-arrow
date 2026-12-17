@@ -205,10 +205,13 @@ impl CompiledEndpoint {
             } else {
                 Vec::new()
             };
+            // Only the first local declaration can overlay an inherited path.
+            budget.charge(merged.len())?;
+            let mut overlaid = vec![false; merged.len()];
             for addition in additions {
                 let addition_bytes = addition.path.iter().map(String::len).sum::<usize>();
                 let mut matching = None;
-                for (index, candidate) in merged.iter().enumerate() {
+                for (index, candidate) in merged.iter().take(overlaid.len()).enumerate() {
                     budget.charge(
                         addition_bytes
                             + addition.path.len()
@@ -217,11 +220,14 @@ impl CompiledEndpoint {
                             + 1,
                     )?;
                     if candidate.path == addition.path {
-                        matching = Some(index);
+                        if !overlaid[index] {
+                            matching = Some(index);
+                        }
                         break;
                     }
                 }
                 if let Some(index) = matching {
+                    overlaid[index] = true;
                     let existing = &mut merged[index];
                     if addition.rule.target.is_some() {
                         let required = addition
@@ -533,6 +539,7 @@ fn validate_pattern(pattern: &str) -> Result<(), MappingError> {
 /// Validate individual rule definitions and compile their nested paths in declaration order.
 ///
 /// Produces absolute paths without child-rule trees and enforces compilation safeguards.
+/// Grouping-only parents contribute path prefixes, not terminal matching rules.
 /// Defaults, targets and transform settings are validated here; event-value transforms
 /// are not executed. Cross-rule checks and override merging belong to endpoint compilation.
 fn compile_field_rules(
@@ -548,13 +555,12 @@ fn compile_field_rules(
         budget: &mut Budget,
     ) -> Result<(), MappingError> {
         for rule in source {
-            if rule.target.is_none()
-                && rule.children.as_ref().is_none_or(Vec::is_empty)
+            let grouping_only = rule.target.is_none()
                 && rule.validate.is_none()
                 && rule.allowed_keys.is_none()
                 && rule.required.is_none()
-                && rule.also.is_empty()
-            {
+                && rule.also.is_empty();
+            if grouping_only && rule.children.as_ref().is_none_or(Vec::is_empty) {
                 return Err(MappingError::Config(
                     "targetless leaf rules require validation or mapping metadata".into(),
                 ));
@@ -624,20 +630,22 @@ fn compile_field_rules(
                     }
                 }
             }
-            let flat = FieldRule {
-                path: rule.path.clone(),
-                target: rule.target.clone(),
-                validate: rule.validate.clone(),
-                allowed_keys: rule.allowed_keys.clone(),
-                required: rule.required.clone(),
-                also: rule.also.clone(),
-                children: None,
-            };
-            result.push(CompiledRule {
-                path: path.clone(),
-                rule: flat,
-                allocation_work: before - budget.remaining(),
-            });
+            if !grouping_only {
+                let flat = FieldRule {
+                    path: rule.path.clone(),
+                    target: rule.target.clone(),
+                    validate: rule.validate.clone(),
+                    allowed_keys: rule.allowed_keys.clone(),
+                    required: rule.required.clone(),
+                    also: rule.also.clone(),
+                    children: None,
+                };
+                result.push(CompiledRule {
+                    path: path.clone(),
+                    rule: flat,
+                    allocation_work: before - budget.remaining(),
+                });
+            }
             if let Some(children) = &rule.children {
                 compile_nested_rules(children, &path, result, limits, budget)?;
             }
