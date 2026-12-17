@@ -131,6 +131,13 @@ pub async fn create_client_config(config: &TlsClientConfig) -> Result<Option<Cli
             unreachable!()
         };
 
+        if config.config.strict_identity_validation {
+            otel_arrow_dfe_otap::tls_utils::validate_client_keys_match(&cert_pem, &key_pem, true)
+                .map_err(|e| Error::ConfigHttpClientBuildFailed {
+                details: format!("invalid local OpAMP client identity: {e}"),
+            })?;
+        }
+
         let cert_chain = CertificateDer::pem_slice_iter(&cert_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| {
@@ -172,4 +179,36 @@ fn add_cert(cert_store: &mut RootCertStore, cert: CertificateDer<'_>) -> Result<
         .map_err(|e| Error::ConfigHttpClientBuildFailed {
             details: format!("failed to add cert to root trust store {e}"),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: an OpAMP client is configured with a matching server-only identity.
+    /// Guarantees: legacy loading succeeds and the explicit strict opt-in enforces client usage.
+    #[tokio::test]
+    async fn strict_identity_validation_is_opt_in() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+        let ca = otel_arrow_dfe_test_tls_certs::generate_ca("OpAMP test CA");
+        let identity = ca.issue_leaf(
+            "client",
+            Some("client"),
+            Some(otel_arrow_dfe_test_tls_certs::ExtendedKeyUsage::ServerAuth),
+        );
+        for strict in [false, true] {
+            let config = TlsClientConfig {
+                config: otel_arrow_dfe_config::tls::TlsConfig {
+                    cert_pem: Some(identity.cert_pem.clone()),
+                    key_pem: Some(identity.key_pem.clone()),
+                    strict_identity_validation: strict,
+                    ..Default::default()
+                },
+                ca_pem: Some(ca.cert_pem.clone()),
+                include_system_ca_certs_pool: Some(false),
+                ..Default::default()
+            };
+            assert_eq!(create_client_config(&config).await.is_err(), strict);
+        }
+    }
 }

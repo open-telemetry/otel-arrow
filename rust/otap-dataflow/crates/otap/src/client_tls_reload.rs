@@ -292,6 +292,7 @@ mod tests {
                 cert_pem: None,
                 key_file: Some(key),
                 key_pem: None,
+                strict_identity_validation: false,
                 reload_interval: None,
             },
             ca_file: Some(ca),
@@ -524,6 +525,95 @@ mod tests {
             .expect("last-known-good identity");
         assert_eq!(still_identity.cert_pem, good_identity.cert_pem);
         assert_eq!(still_identity.key_pem, good_identity.key_pem);
+    }
+
+    /// Scenario: matching client replacements have invalid dates or usage before a valid rotation.
+    /// Guarantees: failed candidates are retried without publication and a corrected identity recovers.
+    #[tokio::test]
+    async fn local_identity_validation_retains_client_generation_and_recovers() {
+        crate::crypto::ensure_crypto_provider();
+        let dir = TempDir::new().expect("temp dir");
+        let mut config = write_material(dir.path(), "ca-1", "client-1");
+        config.config.strict_identity_validation = true;
+        let provider =
+            ClientTlsProvider::new(Some(&config), ENDPOINT, Some(Duration::from_millis(10)))
+                .await
+                .expect("load")
+                .expect("provider present");
+        let accepted = provider.current();
+        let updates = provider.subscribe();
+        let key = rcgen::KeyPair::generate().expect("replacement key");
+        for case in ["expired", "not-yet-valid", "wrong-key-usage", "server-only"] {
+            let mut params =
+                rcgen::CertificateParams::new(vec!["client".to_string()]).expect("client SAN");
+            match case {
+                "expired" => {
+                    params.not_before = rcgen::date_time_ymd(1999, 1, 1);
+                    params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+                }
+                "not-yet-valid" => {
+                    params.not_before = rcgen::date_time_ymd(2099, 1, 1);
+                    params.not_after = rcgen::date_time_ymd(2100, 1, 1);
+                }
+                "wrong-key-usage" => {
+                    params.key_usages = vec![rcgen::KeyUsagePurpose::KeyEncipherment];
+                }
+                "server-only" => {
+                    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+                }
+                _ => unreachable!(),
+            }
+            let certificate = params.self_signed(&key).expect("replacement certificate");
+            fs::write(dir.path().join("tls.crt"), certificate.pem()).expect("replace certificate");
+            fs::write(dir.path().join("tls.key"), key.serialize_pem()).expect("replace key");
+            for _ in 0..2 {
+                assert_eq!(provider.poll_once().await, ReloadOutcome::Failed, "{case}");
+                assert!(
+                    Arc::ptr_eq(&accepted, &provider.current()),
+                    "Published {case}"
+                );
+                assert!(!updates.has_changed().expect("notification channel open"));
+            }
+        }
+        let replacement = tls_certs::generate_self_signed_cert("client-2", Some("client-2"), false);
+        fs::write(dir.path().join("tls.crt"), replacement.cert_pem).expect("replace certificate");
+        fs::write(dir.path().join("tls.key"), replacement.key_pem).expect("replace key");
+        assert_eq!(provider.poll_once().await, ReloadOutcome::Updated(1));
+        assert!(updates.has_changed().expect("notification channel open"));
+    }
+
+    /// Scenario: a default-policy client rotates to a matching expired certificate.
+    /// Guarantees: reload preserves legacy acceptance when strict validation was not enabled.
+    #[tokio::test]
+    async fn local_identity_validation_default_allows_expired_client_reload() {
+        crate::crypto::ensure_crypto_provider();
+        let dir = TempDir::new().expect("temp dir");
+        let config = write_material(dir.path(), "ca-1", "client-1");
+        let provider =
+            ClientTlsProvider::new(Some(&config), ENDPOINT, Some(Duration::from_millis(10)))
+                .await
+                .expect("load")
+                .expect("provider present");
+        let mut params =
+            rcgen::CertificateParams::new(vec!["client".to_string()]).expect("client SAN");
+        params.not_before = rcgen::date_time_ymd(1999, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+        let key = rcgen::KeyPair::generate().expect("replacement key");
+        let certificate = params.self_signed(&key).expect("expired certificate");
+        let cert_pem = certificate.pem();
+        fs::write(dir.path().join("tls.crt"), &cert_pem).expect("replace certificate");
+        fs::write(dir.path().join("tls.key"), key.serialize_pem()).expect("replace key");
+        assert_eq!(provider.poll_once().await, ReloadOutcome::Updated(1));
+        assert_eq!(
+            provider
+                .current()
+                .material
+                .client_identity
+                .as_ref()
+                .expect("client identity")
+                .cert_pem,
+            cert_pem.as_bytes()
+        );
     }
 
     /// Scenario: append a PEM certificate containing malformed DER to an
