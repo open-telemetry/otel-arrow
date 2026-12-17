@@ -36,14 +36,21 @@
 //!
 //! ## TDH Decoding
 //!
-//! For TraceLogging (including TraceLoggingDynamic) and manifest events the callback uses
-//! [`one_collect::etw::tdh::TdhDecoder`] to discover the event schema at
-//! runtime via the Windows TDH APIs.  The decoder maintains a schema cache
-//! so that repeated events with the same layout avoid kernel transitions.
-//! For manifest events the cache key is the provider GUID, event ID, and version.
+//! The callback uses [`one_collect::etw::tdh::TdhDecoder`] to discover each
+//! event's schema at runtime: TraceLogging / TraceLoggingDynamic events from
+//! their inline metadata, OS-registered manifest events via the Windows TDH
+//! APIs, and .NET `EventSource` (manifest mode) events from the manifest the
+//! provider emits in-band.  The decoder maintains a schema cache so that
+//! repeated events with the same layout avoid kernel transitions.
 //! Each field's bytes are interpreted into a typed [`EtwAttributeValue`]
 //! (see [`interpret_field_value`]) and stored in a [`DecodedField`], which is
 //! sent across the channel alongside the event header metadata.
+//!
+//! EventSource in-band manifest chunk events are schema metadata: they are
+//! consumed by the decoder, counted in `receiver.etw.decode.manifest.events`,
+//! and never forwarded as log records.  Because decoding happens here on the
+//! single `ProcessTrace` thread before the per-core fan-out, the manifest
+//! state is shared by every core.
 //!
 //! ## Lifecycle
 //!
@@ -65,7 +72,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use one_collect::etw::tdh::TdhDecoder;
+use one_collect::etw::tdh::{TdhDecodeError, TdhDecoder};
 use one_collect::etw::{
     self, EtwSession, ProviderSchemaSource, RegisteredProvider, for_each_registered_provider,
 };
@@ -298,9 +305,7 @@ pub struct EtwEventData {
     pub level: u8,
     /// Keywords from the event descriptor.
     pub keywords: u64,
-    /// TraceLogging event name discovered via TDH (e.g. `"AppStarted"`).
-    ///
-    /// Empty for manifest-based events or when TDH decoding fails.
+    /// Event name from TDH or the in-band manifest, empty if unavailable.
     pub event_name: String,
     /// Activity ID from the event header for correlating related events, in
     /// canonical byte order.
@@ -310,11 +315,7 @@ pub struct EtwEventData {
     /// Value of the `EVENT_HEADER_EXT_TYPE_CONTAINER_ID` extended data item, if
     /// present. This is not the containerd/CRI container ID.
     pub source_container_id: Option<String>,
-    /// TDH-decoded event payload fields.
-    ///
-    /// Populated for TraceLogging / TraceLoggingDynamic events whose schema
-    /// can be discovered via TDH.  Empty for manifest-based events (which
-    /// will be supported in a future extension) or when decoding fails.
+    /// Payload fields decoded via TDH or the in-band manifest, empty on failure.
     pub decoded_fields: Vec<DecodedField>,
 }
 
@@ -1030,10 +1031,9 @@ fn decode_utf16le(data: &[u8]) -> String {
 /// Called during the `ProcessTrace` callback while the `EVENT_RECORD` (and its
 /// `UserData`) is still valid. `fields_with_data` reads only within the payload
 /// slice and yields an empty slice for any field (and all following) whose
-/// length can't be resolved. It cannot panic here because TDH emits only
-/// fixed / string / counted-array layouts, never the `__rel_loc`/`__data_loc`
-/// types that hit `todo!()` in `get_data_with_offset_direct`. So no
-/// `catch_unwind` is needed in this `extern "system"` callback.
+/// length can't be resolved. TDH uses fixed-size fields, strings and
+/// u16-prefixed arrays. Only the in-band EventSource decoder produces
+/// u32-prefixed arrays for `byte[]` fields.
 fn extract_decoded_fields(
     format: &one_collect::event::EventFormat,
     event_data: &[u8],
@@ -1047,7 +1047,16 @@ fn extract_decoded_fields(
         .collect()
 }
 
-// -- Per-session telemetry bridge ---------------------------------------------
+/// Returns `true` for the decode outcome of an EventSource in-band manifest
+/// chunk event: schema metadata that must not be forwarded as a log record or
+/// counted as a decode failure.
+///
+/// one_collect reports every reserved-descriptor manifest event this way,
+/// including chunks it could not ingest, so this single check drops all
+/// manifest metadata.
+fn is_manifest_metadata_error(error: &TdhDecodeError) -> bool {
+    matches!(error, TdhDecodeError::InbandManifest)
+}
 
 /// Counters written by the `!Send` `ProcessTrace` callback and read by the
 /// async per-core receivers.
@@ -1062,8 +1071,8 @@ fn extract_decoded_fields(
 /// total with no happens-before relationship to other state.
 #[derive(Debug, Default)]
 pub(super) struct SessionWideMetrics {
-    /// Every event the `ProcessTrace` callback observed from the trace
-    /// session, counted *before* any per-core channel send is attempted.
+    /// Events observed by `ProcessTrace` excluding EventSource manifest chunks,
+    /// counted before any per-core channel send is attempted.
     /// Published as `events.received` (`receiver.etw.events.received`) in the metric set.
     ///
     /// This is the producer-side ingress denominator. The slow-worker drop
@@ -1075,6 +1084,10 @@ pub(super) struct SessionWideMetrics {
     pub dropped_slow_worker: AtomicU64,
     /// Events whose TDH decode failed (`receiver.etw.decode.errors`).
     pub decode_failed: AtomicU64,
+    /// EventSource in-band manifest chunk events consumed as schema metadata
+    /// and therefore *not* forwarded (`receiver.etw.decode.manifest.events`).
+    /// Not part of `total`.
+    pub manifest_events: AtomicU64,
     /// Kernel-side ETW events lost (buffer overrun) before `one_collect` ever
     /// saw them, from `TraceStats::events_lost`. A background poller converts
     /// the cumulative session counter into per-interval deltas and
@@ -1472,6 +1485,7 @@ fn spawn_etw_session(
                     let mut event_name = String::new();
                     let mut decoded_provider_name = None;
                     let mut decoded_fields = Vec::new();
+                    let mut is_manifest_metadata = false;
 
                     if let Some(record) = anc.record() {
                         level = record.EventHeader.EventDescriptor.Level;
@@ -1490,7 +1504,9 @@ fn spawn_etw_session(
 
                         // A TDH decode failure increments `receiver.etw.decode.errors`
                         // but does not drop the event: its header metadata is still
-                        // forwarded with empty `decoded_fields`.
+                        // forwarded with empty `decoded_fields`. EventSource in-band
+                        // manifest chunks are schema metadata instead: they are
+                        // counted separately and not forwarded (handled below).
                         match decoder.borrow_mut().decode(record) {
                             Ok(result) => {
                                 decoded_provider_name = result.provider_name.map(str::to_owned);
@@ -1500,12 +1516,16 @@ fn spawn_etw_session(
                                     result.event_data.event_data(),
                                 );
                             }
+                            Err(e) if is_manifest_metadata_error(&e) => {
+                                is_manifest_metadata = true;
+                            }
                             Err(e) => {
                                 let _ = telemetry.decode_failed.fetch_add(1, Ordering::Relaxed);
                                 // Per-event diagnostic at DEBUG (suppressed at the
                                 // default `info` log level). `NotFound` is expected
-                                // for unregistered-manifest, EventSource in-band, and
-                                // opaque events (e.g. EventWriteString);
+                                // for unregistered-manifest events, EventSource events
+                                // that precede their in-band manifest, and opaque
+                                // events (e.g. EventWriteString);
                                 // `Malformed`/`Win32` signal a truncated payload or a
                                 // real TDH failure.
                                 otel_debug!(
@@ -1518,6 +1538,16 @@ fn spawn_etw_session(
                                 );
                             }
                         }
+                    }
+
+                    if is_manifest_metadata {
+                        // EventSource in-band manifest chunk: consumed by the
+                        // decoder as schema metadata, so it is neither a log
+                        // record nor a decode failure. Excluded from
+                        // `events.received` to keep the counter algebra exact.
+                        let _ = telemetry.manifest_events.fetch_add(1, Ordering::Relaxed);
+                        drop(anc);
+                        return Ok(());
                     }
 
                     // Build EtwEventData with all available metadata.
@@ -3019,6 +3049,67 @@ mod tests {
         assert_eq!(fields[0].value, EtwAttributeValue::Str("hello".to_string()));
         assert_eq!(fields[1].name, "n");
         assert_eq!(fields[1].value, EtwAttributeValue::Int(123));
+    }
+
+    #[test]
+    fn extract_handles_eventsource_byte_array() {
+        // EventSource `byte[]` arguments decode (via one_collect's in-band
+        // manifest path) to a `binary` field with a u32 length prefix. The
+        // prefix is consumed by the framework, the bytes surface as
+        // `EtwAttributeValue::Bytes`, and the following field stays aligned.
+        use one_collect::event::{EventField, EventFormat, LocationType};
+
+        let mut format = EventFormat::new();
+        format.add_field(EventField::new(
+            "before".to_string(),
+            "s32".to_string(),
+            LocationType::Static,
+            0,
+            4,
+        ));
+        format.add_field(EventField::new(
+            "data".to_string(),
+            "binary".to_string(),
+            LocationType::StaticLenPrefix32Array,
+            4,
+            0,
+        ));
+        format.add_field(EventField::new(
+            "after".to_string(),
+            "s32".to_string(),
+            LocationType::Static,
+            0,
+            4,
+        ));
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&7i32.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        data.extend_from_slice(&9i32.to_le_bytes());
+
+        let fields = extract_decoded_fields(&format, &data);
+
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].value, EtwAttributeValue::Int(7));
+        assert_eq!(
+            fields[1].value,
+            EtwAttributeValue::Bytes(vec![0xAA, 0xBB, 0xCC])
+        );
+        assert_eq!(fields[2].value, EtwAttributeValue::Int(9));
+    }
+
+    /// Scenario: The decoder distinguishes manifest metadata from payload decode failures.
+    /// Guarantees: Only manifest chunks are excluded from log forwarding and decode errors.
+    #[test]
+    fn only_inband_manifest_outcome_is_metadata() {
+        // Manifest chunks are dropped as metadata; every other decode
+        // failure is still forwarded and counted as a decode error.
+        assert!(is_manifest_metadata_error(&TdhDecodeError::InbandManifest));
+        assert!(!is_manifest_metadata_error(&TdhDecodeError::NotFound));
+        assert!(!is_manifest_metadata_error(&TdhDecodeError::Unsupported));
+        assert!(!is_manifest_metadata_error(&TdhDecodeError::Malformed("x")));
+        assert!(!is_manifest_metadata_error(&TdhDecodeError::Win32(5)));
     }
 
     // -- Trace-stats poller edge cases --------------
