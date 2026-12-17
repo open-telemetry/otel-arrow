@@ -246,7 +246,7 @@ policies:
 ### Extending defaults and overrides
 
 This proposal retains the existing `default` and ordered `overrides`
-form.
+form. For each source, the first matching override applies.
 
 For example, drop captured headers by default, propagate a composite
 entry by its stored name, an authorized identity field with a custom
@@ -271,6 +271,7 @@ header_propagation:
         type: authorized_identity
         named: [customer_id]
       action: propagate
+      type: authorized_identity
       name: literal
       literal: x-customer-id
 
@@ -279,6 +280,7 @@ header_propagation:
         type: named
         named: ["delivery:id"]
       action: propagate
+      type: randomness
       name: literal
       literal: x-correlation-id
 ```
@@ -332,26 +334,35 @@ header_propagation:
       action: propagate
       name: fields
       fields:
-        customer: x-customer-id
-        workspace: x-workspace-id
+        customer: {name: x-customer-id, type: authorized_identity}
+        workspace: {name: x-workspace-id}
 ```
 
-This form of selector expands into the same configuration as an
-explicit match clause for every entry in the composite.
+Each value in the new `fields` map is an object with a required `name`
+and an optional `type`. Each listed value-bearing member expands to a
+`name: literal` rule with the same optional `type`.
 
 ### Propagation semantics
 
 Transport-header values retain their text or binary kind, and their
-original wire name when capture policy requires it. Constant,
-randomness, and network-info values have no original wire name, so
+original wire name when capture policy requires it. Authorized identity,
+constant, randomness, and network-info values have no original wire name, so
 `name: preserve` falls back to the entry or member name. Repeated
 source values retain source order.
 
-Each outbound header name has one source. The compiler compares output names
-case-insensitively after applying the effective propagation rules and rejects
-collisions between distinct sources. For example, `x-customer-id` can carry
-the verified `customer_id` or a captured client header, but configuring both
-to emit that name is an error. Repeated values from one source are valid.
+Several sources may contribute values to the same header. `match.type`
+selects the source. An explicit `type` on any propagation rule sets the
+required domain for every value the exporter sends under that wire name.
+The compiler rejects conflicting `type` declarations for the same header.
+Wire names are compared case-insensitively, including the gRPC `-bin` suffix.
+
+For example, the rule above requires `authorized_identity` for `x-customer-id`.
+On replay, a captured value with that wire name fails the type check even
+when the verified `customer_id` is absent.
+
+The exporter counts and logs each type mismatch. `on_error: drop` (the default)
+omits only the offending values; `on_error: nack` permanently Nacks the
+message without sending it.
 
 ## Context transfer
 
@@ -368,7 +379,7 @@ cases an implicit transfer binding will suffice:
   the implicit composite of all captured headers (see [All captured
   transfer](#all-captured-transfer)).
 - Import transfer: these bindings define a function from the flat
-  record to a Pdata Context in which each field is a primitive entry of
+  record to a Pdata Context in which each primitive field is an entry of
   its declared domain, under its field name (see [Context
   import](#context-import)).
 
@@ -404,12 +415,16 @@ topics:
           type: transport_header
 ```
 
+The topic's `context.transfer` maps distinct field names to types.
+Each topic exporter can use `context.export` to rename incoming entries
+or select the first present source for a field.
+
 ### Context export
 
 Ordinarily, a topic or durable buffer needs no context
 configuration. The compiler derives a flat schema of field names and
 domains from the entries upstream producers can supply and downstream
-consumers refer to. Users can optionall declare a `context.transfer`
+consumers refer to. Users can optionally declare a `context.transfer`
 schema with explicit transfer configuration.
 
 By default, each transfer field is optional and reads the input entry of the
@@ -476,8 +491,8 @@ dest_name:
 
 Import restores each field under its stored name and domain. A downgrade to
 `transport_header` occurs at export, when the writer maps a source into a
-field declared with that domain. Importing receivers evaluate their own
-composites over the restored entries.
+field declared with that domain. Topic receivers and durable buffers on
+replay evaluate the current composite definitions over the restored entries.
 
 ### Pass-through optimization
 
@@ -610,6 +625,9 @@ policy or `queue_on_full` publisher override, the full queue drops the new
 publication instead. `required_in` remains a presence assertion. Topics
 without `dispatch` retain their existing delivery behavior.
 
+A permanent Nack stays permanent across topic hops so the durable
+buffer does not retry the request.
+
 ### Derived transfer configuration
 
 A topic or durable buffer processor without a `context.transfer`
@@ -630,6 +648,9 @@ reference, preserving its domain and name. The compiler supplies the correspondi
 and import bindings. Explicit configuration is needed only
 to depart from this derived mapping or impose additional transfer
 requirements.
+
+The compiler follows references through topics and buffers, including
+explicit mappings and all inputs and conditions of referenced composites.
 
 The derived configuration is equivalent to an explicit configuration
 that the engine can print for users to inspect, copy, and modify.
@@ -695,7 +716,7 @@ topics:
     context:
       transfer:
         all_headers:
-          type: transport_header
+          type: all_captured
 ```
 
 The `all_captured` selector selects this implicit composite as a
