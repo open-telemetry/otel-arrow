@@ -16,6 +16,7 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -46,8 +47,10 @@ use wasmtime::{Config, Engine, Store};
 
 use crate::bindings::KernelProcessor;
 use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
+use crate::columnar_kernel;
 use crate::host::{
-    GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, add_wasi_clocks_to_linker,
+    GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, MAX_GUEST_MEMORY_BYTES,
+    add_wasi_clocks_to_linker,
 };
 use crate::metrics::WasmProcessorAllMetrics;
 
@@ -142,6 +145,25 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.processor.wasm_processor",
 );
 
+/// Mechanism used by Wasmtime to bound runaway synchronous guest loops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionGuard {
+    /// Per-instruction Wasmtime fuel accounting (default).
+    #[default]
+    Fuel,
+    /// Low-overhead Wasmtime epoch interruption ticked every 50 ms.
+    Epoch,
+}
+
+const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
+
+fn epoch_deadline_ticks(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis() / EPOCH_TICK_INTERVAL.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 /// Configuration for the WASM processor node.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WasmProcessorConfig {
@@ -160,6 +182,19 @@ pub struct WasmProcessorConfig {
     /// Maximum inputs awaiting downstream completion (1..=1024).
     #[serde(default = "default_max_inflight")]
     pub max_inflight_inputs: usize,
+    /// Per-instance WASM linear-memory ceiling in bytes (default 64 MiB).
+    #[serde(default = "default_max_memory_bytes")]
+    pub max_memory_bytes: usize,
+    /// Wasmtime instruction fuel granted per `initialize`/`process` call when
+    /// `execution_guard` is `fuel`.
+    #[serde(default = "default_fuel_per_call")]
+    pub fuel_per_call: u64,
+    /// Maximum canonical-ABI hostcall lift size in bytes.
+    #[serde(default = "default_max_hostcall_bytes")]
+    pub max_hostcall_bytes: usize,
+    /// Runaway-loop guard mechanism (`fuel` or `epoch`).
+    #[serde(default)]
+    pub execution_guard: ExecutionGuard,
 }
 
 const fn default_max_outputs() -> usize {
@@ -167,6 +202,15 @@ const fn default_max_outputs() -> usize {
 }
 const fn default_max_inflight() -> usize {
     128
+}
+const fn default_max_memory_bytes() -> usize {
+    MAX_GUEST_MEMORY_BYTES
+}
+const fn default_fuel_per_call() -> u64 {
+    GUEST_FUEL_PER_CALL
+}
+const fn default_max_hostcall_bytes() -> usize {
+    MAX_GUEST_HOSTCALL_BYTES
 }
 
 impl WasmProcessorConfig {
@@ -176,6 +220,14 @@ impl WasmProcessorConfig {
         {
             return Err(ConfigError::InvalidUserConfig {
                 error: "wasm max_outputs_per_call must be 1..=256 and max_inflight_inputs must be 1..=1024".into(),
+            });
+        }
+        if !(64 * 1024..=1024 * 1024 * 1024).contains(&self.max_memory_bytes)
+            || self.fuel_per_call == 0
+            || !(MAX_GUEST_HOSTCALL_BYTES..=64 * 1024 * 1024).contains(&self.max_hostcall_bytes)
+        {
+            return Err(ConfigError::InvalidUserConfig {
+                error: "wasm resource limits out of range".into(),
             });
         }
         Ok(())
@@ -203,11 +255,22 @@ pub struct WasmProcessor {
     _engine: Engine,
     _component: Component,
     guest_call_timeout: Duration,
+    fuel_per_call: u64,
+    execution_guard: ExecutionGuard,
+    epoch_stop: Option<Arc<AtomicBool>>,
     // Terminal after a guest-call or output-cleanup failure, including
     // host-detected violations that do not themselves trap Wasmtime.
     poisoned: bool,
     max_outputs_per_call: usize,
     contexts: Contexts,
+}
+
+impl Drop for WasmProcessor {
+    fn drop(&mut self) {
+        if let Some(ref stop) = self.epoch_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl WasmProcessor {
@@ -220,8 +283,9 @@ impl WasmProcessor {
     /// so a misconfigured plugin fails pipeline *startup*, not a later
     /// runtime `process` call.
     ///
+    #[cfg(test)]
     fn from_path(
-        wasm_path: &PathBuf,
+        wasm_path: &std::path::Path,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         metrics: WasmProcessorAllMetrics,
@@ -235,15 +299,48 @@ impl WasmProcessor {
         )
     }
 
+    #[cfg(test)]
     fn from_path_with_timeout(
-        wasm_path: &PathBuf,
+        wasm_path: &std::path::Path,
         plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+        guest_call_timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::from_config_with_timeout(
+            &WasmProcessorConfig {
+                wasm_path: wasm_path.to_path_buf(),
+                config: plugin_config.cloned(),
+                max_outputs_per_call: default_max_outputs(),
+                max_inflight_inputs: default_max_inflight(),
+                max_memory_bytes: default_max_memory_bytes(),
+                fuel_per_call: default_fuel_per_call(),
+                max_hostcall_bytes: default_max_hostcall_bytes(),
+                execution_guard: ExecutionGuard::Fuel,
+            },
+            node_name,
+            metrics,
+            guest_call_timeout,
+        )
+    }
+
+    fn from_config_with_timeout(
+        cfg: &WasmProcessorConfig,
         node_name: String,
         mut metrics: WasmProcessorAllMetrics,
         guest_call_timeout: Duration,
     ) -> Result<Self, ConfigError> {
+        let wasm_path = &cfg.wasm_path;
+        let plugin_config = cfg.config.as_ref();
         let mut engine_config = Config::new();
-        let _ = engine_config.consume_fuel(true);
+        match cfg.execution_guard {
+            ExecutionGuard::Fuel => {
+                let _ = engine_config.consume_fuel(true);
+            }
+            ExecutionGuard::Epoch => {
+                let _ = engine_config.epoch_interruption(true);
+            }
+        }
         let _ = engine_config.wasm_component_model_async(true);
         let _ = engine_config.wasm_component_model_more_async_builtins(true);
         let _ = engine_config.wasm_component_model_async_stackful(true);
@@ -251,6 +348,22 @@ impl WasmProcessor {
         let engine = Engine::new(&engine_config).map_err(|e| ConfigError::InvalidUserConfig {
             error: format!("failed to configure wasm engine: {e}"),
         })?;
+        let epoch_stop = if cfg.execution_guard == ExecutionGuard::Epoch {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let engine_bg = engine.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("wasm-epoch-{node_name}"))
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(EPOCH_TICK_INTERVAL);
+                        engine_bg.increment_epoch();
+                    }
+                });
+            Some(stop)
+        } else {
+            None
+        };
         let component = Component::from_file(&engine, wasm_path).map_err(|e| {
             ConfigError::InvalidUserConfig {
                 error: format!("failed to load wasm component at {wasm_path:?}: {e:?}"),
@@ -287,17 +400,24 @@ impl WasmProcessor {
 
         let mut store = Store::new(
             &engine,
-            HostState::with_config_for_node(config_blob, node_name),
+            HostState::with_config_and_limits(config_blob, node_name, cfg.max_memory_bytes),
         );
         // Limit canonical-ABI lifting before allocating guest-sized strings,
         // including imports during instantiation and exported error results.
-        store.set_hostcall_fuel(MAX_GUEST_HOSTCALL_BYTES);
+        store.set_hostcall_fuel(cfg.max_hostcall_bytes);
         store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        match cfg.execution_guard {
+            ExecutionGuard::Fuel => {
+                store
+                    .set_fuel(cfg.fuel_per_call)
+                    .map_err(|e| ConfigError::InvalidUserConfig {
+                        error: format!("failed to configure wasm execution fuel: {e}"),
+                    })?;
+            }
+            ExecutionGuard::Epoch => {
+                store.set_epoch_deadline(epoch_deadline_ticks(guest_call_timeout));
+            }
+        }
         let instance = futures::executor::block_on(KernelProcessor::instantiate_async(
             &mut store, &component, &linker,
         ))
@@ -305,15 +425,19 @@ impl WasmProcessor {
             error: format!("failed to instantiate wasm plugin: {e}"),
         })?;
 
-        // Reset fuel after instantiation: instantiation runs guest code
-        // (component/core start functions), so without this `initialize`
-        // would run on whatever budget instantiation happened to leave,
-        // making startup failures depend on instantiation cost.
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        // Reset execution budget after instantiation so `initialize` gets a fresh budget.
+        match cfg.execution_guard {
+            ExecutionGuard::Fuel => {
+                store
+                    .set_fuel(cfg.fuel_per_call)
+                    .map_err(|e| ConfigError::InvalidUserConfig {
+                        error: format!("failed to configure wasm execution fuel: {e}"),
+                    })?;
+            }
+            ExecutionGuard::Epoch => {
+                store.set_epoch_deadline(epoch_deadline_ticks(guest_call_timeout));
+            }
+        }
         // Call the guest's `initialize` export exactly once, before any
         // `process` call is ever attempted.
         store.data_mut().begin_guest_call();
@@ -386,12 +510,15 @@ impl WasmProcessor {
             _engine: engine,
             _component: component,
             guest_call_timeout,
+            fuel_per_call: cfg.fuel_per_call,
+            execution_guard: cfg.execution_guard,
+            epoch_stop,
             poisoned: false,
-            max_outputs_per_call: default_max_outputs(),
+            max_outputs_per_call: cfg.max_outputs_per_call,
             contexts: Contexts::new(
-                NonZeroUsize::new(default_max_inflight()).expect("positive default"),
-                NonZeroUsize::new(default_max_inflight() * default_max_outputs())
-                    .expect("positive default"),
+                NonZeroUsize::new(cfg.max_inflight_inputs).expect("validated positive limit"),
+                NonZeroUsize::new(cfg.max_inflight_inputs * cfg.max_outputs_per_call)
+                    .expect("validated bounded limits"),
             ),
         })
     }
@@ -412,7 +539,26 @@ impl WasmProcessor {
         if self.poisoned {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
         }
-        self.store.set_fuel(GUEST_FUEL_PER_CALL)?;
+        // Host-side declarative interest skip: if the plugin registered a
+        // NumberDataPoints interest filter during `initialize` and this batch
+        // has zero matching rows, forward directly without entering WASM.
+        if let Some(filter) = self.store.data().number_point_interest
+            && !columnar_kernel::has_matching_number_points(&otap_batch, filter)
+        {
+            return Ok(vec![NativeOutput {
+                port: None,
+                records: otap_batch,
+            }]);
+        }
+        match self.execution_guard {
+            ExecutionGuard::Fuel => {
+                self.store.set_fuel(self.fuel_per_call)?;
+            }
+            ExecutionGuard::Epoch => {
+                self.store
+                    .set_epoch_deadline(epoch_deadline_ticks(self.guest_call_timeout));
+            }
+        }
         let input = self
             .store
             .data_mut()
@@ -781,18 +927,12 @@ fn create_wasm_processor(
 
     let metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
     config.validate()?;
-    let mut processor = WasmProcessor::from_path(
-        &config.wasm_path,
-        config.config.as_ref(),
+    let processor = WasmProcessor::from_config_with_timeout(
+        &config,
         node.name.to_string(),
         metrics,
+        GUEST_CALL_TIMEOUT,
     )?;
-    processor.max_outputs_per_call = config.max_outputs_per_call;
-    processor.contexts = Contexts::new(
-        NonZeroUsize::new(config.max_inflight_inputs).expect("validated positive limit"),
-        NonZeroUsize::new(config.max_inflight_inputs * config.max_outputs_per_call)
-            .expect("validated bounded limits"),
-    );
 
     Ok(ProcessorWrapper::local(
         processor,
@@ -914,7 +1054,7 @@ mod tests {
         let pipeline_ctx =
             controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let result = WasmProcessor::from_path_with_timeout(
-            &fixture.path().to_path_buf(),
+            fixture.path(),
             None,
             "empty-waitable-initialize-test".to_string(),
             WasmProcessorAllMetrics::new(&pipeline_ctx),
@@ -943,7 +1083,7 @@ mod tests {
         let pipeline_ctx =
             controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let mut processor = WasmProcessor::from_path_with_timeout(
-            &fixture.path().to_path_buf(),
+            fixture.path(),
             None,
             "empty-waitable-process-test".to_string(),
             WasmProcessorAllMetrics::new(&pipeline_ctx),
@@ -1025,7 +1165,7 @@ mod tests {
         );
         let pipeline = controller.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
         let mut processor = WasmProcessor::from_path(
-            &fixture.path().to_path_buf(),
+            fixture.path(),
             None,
             "outputs".into(),
             WasmProcessorAllMetrics::new(&pipeline),
