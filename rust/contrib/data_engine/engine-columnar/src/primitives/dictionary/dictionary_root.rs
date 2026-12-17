@@ -33,7 +33,9 @@ impl Dictionary<'_> {
         self.keys.is_empty()
     }
 
-    pub fn is_null(&self) -> bool {
+    /// Recognizes canonical null storage, not every all-null representation.
+    #[cfg(test)]
+    fn is_null_variant(&self) -> bool {
         matches!(
             &self.keys,
             DictionaryKeyArray::SingleValue {
@@ -2823,7 +2825,7 @@ mod tests {
                                 }
                             ));
                         } else {
-                            assert!(output.is_null());
+                            assert!(output.is_null_variant());
                         }
                         let diagnostics = diagnostics.borrow();
                         let has_failure = rows > 0
@@ -3358,7 +3360,7 @@ mod tests {
                             .clone()
                             .with_values_and_path(&receiver, None, &[path], &replacement);
                     assert_eq!(output.len(), 512);
-                    assert!(output.is_null());
+                    assert!(output.is_null_variant());
                     assert_eq!(output.get_value(511), Ok(ValueOrRef::Null));
                     let mut diagnostics = diagnostics.borrow_mut();
                     assert_eq!(diagnostics.len(), usize::from(invalid));
@@ -3455,7 +3457,7 @@ mod tests {
                 &invalid,
             );
             assert_eq!(output.len(), rows);
-            assert!(output.is_null());
+            assert!(output.is_null_variant());
             assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
             for row in 0..rows {
                 assert_eq!(output.get_value(row), Ok(ValueOrRef::Null));
