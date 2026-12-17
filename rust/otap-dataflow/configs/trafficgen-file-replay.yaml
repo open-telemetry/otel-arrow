@@ -16,6 +16,8 @@ groups:
                   traces: ["/tmp/otel-capture/traces*.json"]
                   # Start over when the files run out (default: false).
                   loop: true
+                  # Skip lines longer than this, not counting the newline (default: 64 MiB).
+                  # max_line_bytes: 67108864
               traffic_config:
                 # Shared by all signals. Recorded requests are never split.
                 signals_per_second: 1000

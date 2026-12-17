@@ -531,14 +531,7 @@ impl TrafficGeneratorReceiver {
 
         match handler.try_send_message_with_source_node(pdata) {
             Ok(()) => {
-                if self.config.enable_ack_nack() {
-                    self.pending_completions = self.pending_completions.saturating_add(1);
-                    self.metrics
-                        .other
-                        .completion_pending
-                        .set(self.pending_completions);
-                }
-
+                self.count_pending_completion();
                 Ok(Ok(count))
             }
             Err(e) => {
@@ -554,6 +547,18 @@ impl TrafficGeneratorReceiver {
                 Ok(Err(pdata))
             }
         }
+    }
+
+    /// Counts a batch that the output channel accepted as awaiting its Ack or Nack.
+    fn count_pending_completion(&mut self) {
+        if !self.config.enable_ack_nack() {
+            return;
+        }
+        self.pending_completions = self.pending_completions.saturating_add(1);
+        self.metrics
+            .other
+            .completion_pending
+            .set(self.pending_completions);
     }
 }
 

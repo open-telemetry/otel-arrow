@@ -11,7 +11,8 @@ use super::config::{ProductionMode, TrafficConfig};
 use super::producer::GenerateError;
 use super::{TrafficGeneratorReceiver, fake_data, handle_control_msg, wait_for_terminal};
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind};
+use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension;
+use otel_arrow_dfe_engine::error::{Error, ReceiverErrorKind, TypedError};
 use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
@@ -26,11 +27,15 @@ use otel_arrow_dfe_pdata_codec::OtapPayload;
 use prost::EncodeError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::fmt;
+use std::future::Future;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::time::{Instant, sleep_until};
 
 /// Selects the recorded files to replay.
@@ -47,7 +52,7 @@ use tokio::time::{Instant, sleep_until};
 ///     metrics: ["/captures/metrics*.json"]
 ///     loop: true
 /// ```
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileReplayConfig {
     /// Paths or globs for files containing logs.
@@ -63,10 +68,34 @@ pub struct FileReplayConfig {
     /// By default everything is replayed once.
     #[serde(default, rename = "loop")]
     pub repeat: bool,
+    /// Longest line to replay, in bytes, not counting the newline. Longer lines are skipped
+    /// without being held in memory. The default matches the largest line that the file exporter
+    /// of this engine writes by default.
+    #[serde(default = "default_max_line_bytes")]
+    pub max_line_bytes: usize,
+}
+
+const fn default_max_line_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+impl Default for FileReplayConfig {
+    fn default() -> Self {
+        Self {
+            logs: Vec::new(),
+            metrics: Vec::new(),
+            traces: Vec::new(),
+            repeat: false,
+            max_line_bytes: default_max_line_bytes(),
+        }
+    }
 }
 
 impl FileReplayConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
+        if self.max_line_bytes == 0 {
+            return Err("file_replay max_line_bytes must be at least 1".to_owned());
+        }
         let mut globs = [&self.logs, &self.metrics, &self.traces]
             .into_iter()
             .flatten()
@@ -94,8 +123,8 @@ impl TrafficGeneratorReceiver {
     ///
     /// - Batches must not be lost. When a run is late, the shared loops abandon what is left of it,
     ///   and `run_open` also drops a batch that the channel refused. Generated data can be
-    ///   replaced by more of the same, but a recording would have gaps. Here, every batch that is
-    ///   read is retried until it is sent, and the next one is not read before that.
+    ///   replaced by more of the same, but a recording would have gaps. Here, a batch that finds
+    ///   the output channel full waits for room, and the next one is not read before it is sent.
     /// - The number of batches in a second is not known in advance. `run_smooth` needs it to space
     ///   batches evenly, but recorded batches vary in size, so finding it means decoding a second
     ///   of data ahead. That memory use grows with the rate, and the decoding would hold up the
@@ -107,7 +136,8 @@ impl TrafficGeneratorReceiver {
     /// The price is a second implementation of [`ProductionMode`]. Changes to its meaning, or to how
     /// the shared loops handle control messages and full channels, may be needed here too. The two
     /// already differ in that smooth mode spaces batches by item count here and evenly in
-    /// `run_smooth`, and in that this loop does not report the smooth metrics.
+    /// `run_smooth`, in that this loop waits for room in a full channel where `run_open` retries
+    /// right away, and in that this loop does not report the smooth metrics.
     pub(super) async fn run_file_replay(
         mut self: Box<Self>,
         mut ctrl_msg_recv: local::ControlChannel<OtapPdata>,
@@ -118,7 +148,6 @@ impl TrafficGeneratorReceiver {
         enum Next {
             Read,
             Send(Batch),
-            Retry(OtapPdata),
         }
 
         let enable_ack_nack = self.config.enable_ack_nack();
@@ -131,6 +160,9 @@ impl TrafficGeneratorReceiver {
         let mut due = Instant::now();
         let mut pacer = Pacer::new(rate, smooth, due);
         let mut next = Next::Read;
+        // A batch that found the output channel full, waiting for room. Nothing else is read until
+        // it is sent. Dropping it drops the batch, so it is only dropped at shutdown.
+        let mut sending: Option<PendingSend<'_>> = None;
         loop {
             tokio::select! {
                 biased;
@@ -149,14 +181,26 @@ impl TrafficGeneratorReceiver {
                     continue;
                 }
 
-                _ = sleep_until(due), if due > Instant::now() => {}
+                result = finish_send(&mut sending), if sending.is_some() => {
+                    sending = None;
+                    result.map_err(|error| Error::ReceiverError {
+                        receiver: handler.receiver_id(),
+                        kind: ReceiverErrorKind::Other,
+                        error: format!("Failed to send recorded data: {error}"),
+                        source_detail: String::new(),
+                    })?;
+                    self.count_pending_completion();
+                    continue;
+                }
 
-                _ = std::future::ready(()), if due <= Instant::now() => {}
+                _ = sleep_until(due), if sending.is_none() && due > Instant::now() => {}
+
+                _ = std::future::ready(()), if sending.is_none() && due <= Instant::now() => {}
             }
 
             let sent = match next {
                 Next::Read => {
-                    let step = replay.step().map_err(|error| Error::ReceiverError {
+                    let step = replay.step().await.map_err(|error| Error::ReceiverError {
                         receiver: handler.receiver_id(),
                         kind: ReceiverErrorKind::Other,
                         error: format!("Failed to replay recorded data: {error}"),
@@ -192,16 +236,23 @@ impl TrafficGeneratorReceiver {
                         .map_err(GenerateError::from);
                     self.handle_payload(handler, payload)?
                 }
-                Next::Retry(pdata) => self.export_pdata(handler, pdata)?,
             };
-            next = match sent {
-                Ok(_) => Next::Read,
-                Err(pdata) => {
-                    tokio::task::yield_now().await;
-                    Next::Retry(pdata)
-                }
-            };
+            next = Next::Read;
+            if let Err(pdata) = sent {
+                sending = Some(handler.send_message_with_source_node(pdata));
+            }
         }
+    }
+}
+
+/// Sending a batch once the output channel has room.
+type PendingSend<'a> = Pin<Box<dyn Future<Output = Result<(), TypedError<OtapPdata>>> + 'a>>;
+
+/// Completes when the pending send does, and never if there is none.
+async fn finish_send(sending: &mut Option<PendingSend<'_>>) -> Result<(), TypedError<OtapPdata>> {
+    match sending {
+        Some(send) => send.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -324,7 +375,12 @@ impl FileReplay {
                     "file_replay found no files for {signal:?} matching {globs:?}"
                 ));
             }
-            streams.push(SignalStream::new(signal, files, config.repeat));
+            streams.push(SignalStream::new(
+                signal,
+                files,
+                config.repeat,
+                config.max_line_bytes,
+            ));
         }
         Ok(Self {
             streams,
@@ -334,11 +390,11 @@ impl FileReplay {
     }
 
     /// Reads at most one line of the signal whose turn it is.
-    fn step(&mut self) -> io::Result<Step> {
+    async fn step(&mut self) -> io::Result<Step> {
         let Some(stream) = self.streams.get_mut(self.turn) else {
             return Ok(Step::Finished);
         };
-        match stream.step()? {
+        match stream.step().await? {
             Step::Batch(batch) => {
                 if let Some(remaining) = &mut self.remaining_items {
                     let Some(left) = remaining.checked_sub(batch.items) else {
@@ -371,6 +427,7 @@ struct SignalStream {
     current: Option<LineReader<BufReader<File>>>,
     /// Holds the line being decoded. Reused for every line of every file.
     line: Vec<u8>,
+    max_line_bytes: usize,
     repeat: bool,
     /// Whether the current pass over `files` has produced a batch.
     pass_has_batch: bool,
@@ -379,24 +436,30 @@ struct SignalStream {
 }
 
 impl SignalStream {
-    const fn new(signal: SignalType, files: Vec<PathBuf>, repeat: bool) -> Self {
+    const fn new(
+        signal: SignalType,
+        files: Vec<PathBuf>,
+        repeat: bool,
+        max_line_bytes: usize,
+    ) -> Self {
         Self {
             signal,
             files,
             next_file: 0,
             current: None,
             line: Vec::new(),
+            max_line_bytes,
             repeat,
             pass_has_batch: false,
             first_pass: true,
         }
     }
 
-    fn step(&mut self) -> io::Result<Step> {
+    async fn step(&mut self) -> io::Result<Step> {
         let Some(reader) = &mut self.current else {
-            return self.open_next_file();
+            return self.open_next_file().await;
         };
-        match reader.read_line(self.signal, &mut self.line)? {
+        match reader.read_line(self.signal, &mut self.line).await? {
             Line::Batch(batch) => {
                 self.pass_has_batch = true;
                 Ok(Step::Batch(batch))
@@ -412,11 +475,14 @@ impl SignalStream {
         }
     }
 
-    fn open_next_file(&mut self) -> io::Result<Step> {
+    async fn open_next_file(&mut self) -> io::Result<Step> {
         if let Some(path) = self.files.get(self.next_file) {
             self.next_file += 1;
-            let file = File::open(path).map_err(|error| with_path(path, error))?;
-            self.current = Some(LineReader::new(path.clone(), BufReader::new(file)));
+            let file = File::open(path)
+                .await
+                .map_err(|error| with_path(path, error))?;
+            let reader = BufReader::with_capacity(READ_BUFFER_BYTES, file);
+            self.current = Some(LineReader::new(path.clone(), reader, self.max_line_bytes));
             return Ok(Step::Skipped);
         }
 
@@ -445,20 +511,25 @@ enum Line {
     EndOfFile,
 }
 
+/// How much of a file is read at a time.
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+
 /// Reads batches from one file, keeping track of lines that cannot be decoded.
 struct LineReader<R> {
     path: PathBuf,
     reader: R,
+    max_line_bytes: usize,
     line_number: u64,
     bad_lines: u64,
-    first_bad_line: Option<(u64, JsonDecodeError)>,
+    first_bad_line: Option<(u64, BadLine)>,
 }
 
-impl<R: BufRead> LineReader<R> {
-    const fn new(path: PathBuf, reader: R) -> Self {
+impl<R: AsyncBufRead + Unpin> LineReader<R> {
+    const fn new(path: PathBuf, reader: R, max_line_bytes: usize) -> Self {
         Self {
             path,
             reader,
+            max_line_bytes,
             line_number: 0,
             bad_lines: 0,
             first_bad_line: None,
@@ -466,16 +537,22 @@ impl<R: BufRead> LineReader<R> {
     }
 
     /// Reads one line into `line`, replacing its contents, and decodes it.
-    fn read_line(&mut self, signal: SignalType, line: &mut Vec<u8>) -> io::Result<Line> {
-        line.clear();
-        let read = self
-            .reader
-            .read_until(b'\n', line)
-            .map_err(|error| with_path(&self.path, error))?;
-        if read == 0 {
+    async fn read_line(&mut self, signal: SignalType, line: &mut Vec<u8>) -> io::Result<Line> {
+        let Some(length) = self
+            .read_bounded_line(line)
+            .await
+            .map_err(|error| with_path(&self.path, error))?
+        else {
             return Ok(Line::EndOfFile);
-        }
+        };
         self.line_number += 1;
+        if length > self.max_line_bytes {
+            self.record_bad_line(BadLine::TooLong {
+                length,
+                max: self.max_line_bytes,
+            });
+            return Ok(Line::Skipped);
+        }
         if line.trim_ascii().is_empty() {
             return Ok(Line::Skipped);
         }
@@ -483,10 +560,7 @@ impl<R: BufRead> LineReader<R> {
         let message = match OtlpJsonMessage::from_slice(signal, line) {
             Ok(json) => OtlpProtoMessage::from(json),
             Err(error) => {
-                self.bad_lines += 1;
-                if self.first_bad_line.is_none() {
-                    self.first_bad_line = Some((self.line_number, error));
-                }
+                self.record_bad_line(BadLine::Malformed(error));
                 return Ok(Line::Skipped);
             }
         };
@@ -499,6 +573,44 @@ impl<R: BufRead> LineReader<R> {
         Ok(Line::Batch(Batch { message, items }))
     }
 
+    /// Reads up to the next newline and returns the length of the line without it, or `None` at
+    /// the end of the file. A line is stored in `line` only if it fits in `max_line_bytes`, so a
+    /// longer one leaves `line` empty without ever being held in memory.
+    async fn read_bounded_line(&mut self, line: &mut Vec<u8>) -> io::Result<Option<usize>> {
+        line.clear();
+        let mut length = 0;
+        let mut consumed_any = false;
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                break;
+            }
+            consumed_any = true;
+            let newline = available.iter().position(|&byte| byte == b'\n');
+            let part = &available[..newline.unwrap_or(available.len())];
+            length += part.len();
+            if length <= self.max_line_bytes {
+                line.extend_from_slice(part);
+            } else {
+                line.clear();
+            }
+            let consumed = newline.map_or(part.len(), |newline| newline + 1);
+            self.reader.consume(consumed);
+            if newline.is_some() {
+                break;
+            }
+        }
+        debug_assert!(line.len() <= self.max_line_bytes);
+        Ok(consumed_any.then_some(length))
+    }
+
+    fn record_bad_line(&mut self, bad_line: BadLine) {
+        self.bad_lines += 1;
+        if self.first_bad_line.is_none() {
+            self.first_bad_line = Some((self.line_number, bad_line));
+        }
+    }
+
     fn report_bad_lines(&self) {
         let Some((first_line, error)) = &self.first_bad_line else {
             return;
@@ -509,8 +621,25 @@ impl<R: BufRead> LineReader<R> {
             skipped = self.bad_lines,
             first_line,
             error = %error,
-            message = "Skipped lines that are not valid OTLP JSON"
+            message = "Skipped lines that are not valid OTLP JSON or exceed max_line_bytes"
         );
+    }
+}
+
+/// Why a line could not be replayed.
+enum BadLine {
+    Malformed(JsonDecodeError),
+    TooLong { length: usize, max: usize },
+}
+
+impl fmt::Display for BadLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed(error) => error.fmt(f),
+            Self::TooLong { length, max } => {
+                write!(f, "line of {length} bytes exceeds max_line_bytes of {max}")
+            }
+        }
     }
 }
 
@@ -741,6 +870,7 @@ mod tests {
     use super::super::tests::traffic_receiver;
     use super::super::{TRAFFIC_GENERATOR_RECEIVER_URN, validate_config_impl};
     use super::*;
+    use cpu_time::ThreadTime;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_engine::config::ReceiverConfig;
     use otel_arrow_dfe_engine::context::ControllerContext;
@@ -760,11 +890,12 @@ mod tests {
     use std::cell::Cell;
     use std::fmt::Write as _;
     use std::fs;
-    use std::io::Read;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::task::{Context, Poll};
     use std::time::Instant as StdInstant;
     use tempfile::TempDir;
+    use tokio::io::{AsyncRead, ReadBuf};
 
     // Configuration
 
@@ -802,18 +933,20 @@ mod tests {
         }
     }
 
-    /// Scenario: `loop` is not configured.
-    /// Guarantees: The recording is replayed once.
+    /// Scenario: Neither `loop` nor `max_line_bytes` is configured.
+    /// Guarantees: The recording is replayed once, and lines of up to 64 MiB are replayed.
     #[test]
-    fn file_replay_does_not_loop_by_default() {
+    fn file_replay_defaults() {
         let config = file_replay_config(json!({ "traces": ["t"] }), json!({})).expect("parses");
         let DataSource::FileReplay(file_replay) = config.data_source() else {
             panic!("expected file_replay, got {:?}", config.data_source());
         };
         assert!(!file_replay.repeat);
+        assert_eq!(file_replay.max_line_bytes, 64 * 1024 * 1024);
     }
 
-    /// Scenario: A file replay source has no paths, a malformed glob, or a rate of zero.
+    /// Scenario: A file replay source has no paths, a malformed glob, a line limit of zero, or a
+    /// rate of zero.
     /// Guarantees: Each is rejected with an error naming the problem.
     #[test]
     fn file_replay_rejects_invalid_settings() {
@@ -828,6 +961,11 @@ mod tests {
                 json!({ "logs": ["ok"], "metrics": ["a/***"] }),
                 json!({}),
                 "a/***",
+            ),
+            (
+                json!({ "logs": ["ok"], "max_line_bytes": 0 }),
+                json!({}),
+                "max_line_bytes",
             ),
             (
                 json!({ "logs": ["ok"] }),
@@ -848,16 +986,22 @@ mod tests {
 
     // Receiver
 
-    /// Runs a file replay of `lines` until `expected` batches arrive and then for a short while
-    /// longer. Returns the first log record of every batch received.
+    /// Runs a file replay of `lines` on paused time and receives `expected` batches. Unless
+    /// `file_replay` enables `loop`, it then checks that no other batch arrives before the
+    /// receiver has nothing left to do. Returns the first log record of every batch with the time
+    /// it arrived.
+    ///
+    /// With paused time, Tokio moves the clock forward only while every task waits, so a timeout
+    /// expires only once the receiver is idle, and rate limits take no real time.
     fn replay_logs(
         lines: &[String],
         file_replay: Value,
         signals_per_second: Option<usize>,
         expected: usize,
-    ) -> Vec<LogRecord> {
+    ) -> Vec<(Instant, LogRecord)> {
         let root = TempDir::new().expect("creates directory");
         fs::write(root.path().join("logs.json"), lines.join("\n")).expect("writes file");
+        let repeat = file_replay["loop"] == json!(true);
         let mut file_replay = file_replay;
         file_replay["logs"] = json!([format!("{}/*.json", root.path().display())]);
         let config = validate_config_impl(&json!({
@@ -868,32 +1012,21 @@ mod tests {
 
         TestRuntime::new()
             .set_receiver(file_replay_receiver(config))
-            .run_test(|_| async {})
+            .run_test(|_| async { tokio::time::pause() })
             .run_validation_concurrent(move |mut ctx| async move {
                 let mut received = Vec::with_capacity(expected);
-                // Once everything expected has arrived, keep listening briefly for extra batches.
-                while let Ok(Ok(pdata)) = tokio::time::timeout(
-                    match received.len() < expected {
-                        true => Duration::from_secs(5),
-                        false => Duration::from_millis(50),
-                    },
-                    ctx.recv(),
-                )
-                .await
-                {
-                    let payload = pdata.payload().clone();
-                    let Ok(OtlpProtoBytes::ExportLogsRequest(bytes)) =
-                        payload.try_into_with_default()
-                    else {
-                        panic!("expected logs");
-                    };
-                    let logs = LogsData::decode(bytes.as_ref()).expect("can decode bytes");
-                    received.push(logs.resource_logs[0].scope_logs[0].log_records[0].clone());
-                    if received.len() > expected {
-                        break;
-                    }
+                while received.len() < expected {
+                    let pdata = tokio::time::timeout(Duration::from_secs(60), ctx.recv())
+                        .await
+                        .expect("receiver sends the next batch")
+                        .expect("receiver is still running");
+                    received.push((Instant::now(), first_log_record(pdata)));
                     // Let the receiver run into the full channel before making room.
                     tokio::task::yield_now().await;
+                }
+                if !repeat {
+                    let extra = tokio::time::timeout(Duration::from_secs(60), ctx.recv()).await;
+                    assert!(extra.is_err(), "received more batches than were recorded");
                 }
                 ctx.send_control_msg(NodeControlMsg::Shutdown {
                     deadline: StdInstant::now(),
@@ -904,6 +1037,15 @@ mod tests {
                 drop(root);
                 received
             })
+    }
+
+    fn first_log_record(pdata: OtapPdata) -> LogRecord {
+        let Ok(OtlpProtoBytes::ExportLogsRequest(bytes)) = pdata.payload().try_into_with_default()
+        else {
+            panic!("expected logs");
+        };
+        let logs = LogsData::decode(bytes.as_ref()).expect("can decode bytes");
+        logs.resource_logs[0].scope_logs[0].log_records[0].clone()
     }
 
     /// Wraps a receiver whose output channel has a single slot, so that it runs into a full
@@ -929,10 +1071,10 @@ mod tests {
         )
     }
 
-    fn event_names(records: &[LogRecord]) -> Vec<&str> {
-        records
+    fn event_names(received: &[(Instant, LogRecord)]) -> Vec<&str> {
+        received
             .iter()
-            .map(|record| record.event_name.as_str())
+            .map(|(_, record)| record.event_name.as_str())
             .collect()
     }
 
@@ -948,10 +1090,61 @@ mod tests {
 
         let expected: Vec<_> = (0..BATCHES).map(|name| name.to_string()).collect();
         assert_eq!(event_names(&received), expected);
-        for record in &received {
+        for (_, record) in &received {
             assert!((before..=fake_data::current_time()).contains(&record.time_unix_nano));
             assert_eq!(record.observed_time_unix_nano, record.time_unix_nano + 500);
         }
+    }
+
+    /// Scenario: The output channel stays full while the receiver holds a batch that it cannot
+    /// send yet.
+    /// Guarantees: The receiver waits for room instead of retrying in a busy loop, and no batch is
+    /// lost.
+    #[test]
+    fn receiver_waits_for_room_in_a_full_channel() {
+        const BATCHES: usize = 3;
+        let root = TempDir::new().expect("creates directory");
+        let path = root.path().join("logs.json");
+        let lines: Vec<_> = (0..BATCHES).map(recorded_log).collect();
+        fs::write(&path, lines.join("\n")).expect("writes file");
+        let config = validate_config_impl(&json!({
+            "data_source": { "file_replay": { "logs": [path] } },
+            "traffic_config": {},
+        }))
+        .expect("valid config");
+
+        TestRuntime::new()
+            .set_receiver(file_replay_receiver(config))
+            .run_test(|_| async {})
+            .run_validation_concurrent(move |mut ctx| async move {
+                // The first batch takes the only slot, and the receiver then holds the second.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let cpu = ThreadTime::now();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let busy = cpu.elapsed();
+
+                let mut names = Vec::with_capacity(BATCHES);
+                while names.len() < BATCHES {
+                    let pdata = tokio::time::timeout(Duration::from_secs(5), ctx.recv())
+                        .await
+                        .expect("receiver sends the next batch")
+                        .expect("receiver is still running");
+                    names.push(first_log_record(pdata).event_name);
+                }
+                ctx.send_control_msg(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now(),
+                    reason: "test".to_owned(),
+                })
+                .await
+                .expect("receiver is still running");
+                drop(root);
+
+                assert_eq!(names, ["0", "1", "2"]);
+                assert!(
+                    busy < Duration::from_millis(100),
+                    "used {busy:?} of CPU time in 300ms"
+                );
+            });
     }
 
     /// Scenario: A two-line recording is replayed with `loop` enabled.
@@ -959,7 +1152,7 @@ mod tests {
     #[test]
     fn receiver_loops_until_shutdown() {
         let lines = [recorded_log(0), recorded_log(1)];
-        let received = replay_logs(&lines, json!({ "loop": true }), None, 4);
+        let received = replay_logs(&lines, json!({ "loop": true }), None, 5);
         assert_eq!(event_names(&received), ["0", "1", "0", "1", "0"]);
     }
 
@@ -995,10 +1188,15 @@ mod tests {
     #[test]
     fn receiver_respects_the_rate() {
         let lines = [recorded_log(0), recorded_log(1)];
-        let start = StdInstant::now();
         let received = replay_logs(&lines, json!({}), Some(1), 2);
         assert_eq!(event_names(&received), ["0", "1"]);
-        assert!(start.elapsed() >= Duration::from_secs(1));
+        // The window starts when the receiver does, shortly before the clock is paused, and
+        // timers fire on whole milliseconds.
+        let gap = received[1].0 - received[0].0;
+        assert!(
+            gap > Duration::from_millis(900) && gap < Duration::from_millis(1100),
+            "{gap:?}"
+        );
     }
 
     // Reading and ordering batches
@@ -1042,10 +1240,10 @@ mod tests {
     }
 
     /// Steps until `limit` batches were produced or replay finished, and returns the batch names.
-    fn batch_names(replay: &mut FileReplay, limit: usize) -> Vec<String> {
+    async fn batch_names(replay: &mut FileReplay, limit: usize) -> Vec<String> {
         let mut names = Vec::new();
         while names.len() < limit {
-            match replay.step().expect("reads files") {
+            match replay.step().await.expect("reads files") {
                 Step::Batch(batch) => names.push(batch_name(&batch)),
                 Step::Skipped => {}
                 Step::Finished => break,
@@ -1057,8 +1255,8 @@ mod tests {
     /// Scenario: A rotated capture is replayed once, and the last line has no newline.
     /// Guarantees: Every line becomes one batch, in file and line order, and replay then stays
     /// finished.
-    #[test]
-    fn replays_every_line_once_in_order() {
+    #[tokio::test]
+    async fn replays_every_line_once_in_order() {
         let root = TempDir::new().expect("creates directory");
         let _ = write(&root, "logs.json", &[logs_line("c", 1)]);
         let _ = write(
@@ -1072,14 +1270,14 @@ mod tests {
             ..Default::default()
         };
         let mut replay = replay(config, None);
-        assert_eq!(batch_names(&mut replay, usize::MAX), ["a", "b", "c"]);
-        assert!(matches!(replay.step(), Ok(Step::Finished)));
+        assert_eq!(batch_names(&mut replay, usize::MAX).await, ["a", "b", "c"]);
+        assert!(matches!(replay.step().await, Ok(Step::Finished)));
     }
 
     /// Scenario: Two signals with different numbers of batches are replayed once.
     /// Guarantees: They alternate until one runs out, after which the other continues alone.
-    #[test]
-    fn signals_take_turns() {
+    #[tokio::test]
+    async fn signals_take_turns() {
         let root = TempDir::new().expect("creates directory");
         let config = FileReplayConfig {
             logs: vec![write(
@@ -1095,15 +1293,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            batch_names(&mut replay(config, None), usize::MAX),
+            batch_names(&mut replay(config, None), usize::MAX).await,
             ["log1", "span1", "log2", "log3"]
         );
     }
 
     /// Scenario: Looping is enabled for signals with different numbers of batches.
     /// Guarantees: Each signal starts over by itself, in the original order.
-    #[test]
-    fn loops_each_signal_independently() {
+    #[tokio::test]
+    async fn loops_each_signal_independently() {
         let root = TempDir::new().expect("creates directory");
         let config = FileReplayConfig {
             logs: vec![write(
@@ -1116,15 +1314,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            batch_names(&mut replay(config, None), 6),
+            batch_names(&mut replay(config, None), 6).await,
             ["log1", "span1", "log2", "span1", "log1", "span1"]
         );
     }
 
     /// Scenario: One file mixes signals, blank lines, malformed JSON, and a truncated last line.
     /// Guarantees: Each signal replays exactly its own usable lines.
-    #[test]
-    fn skips_lines_without_usable_data() {
+    #[tokio::test]
+    async fn skips_lines_without_usable_data() {
         let root = TempDir::new().expect("creates directory");
         let truncated = logs_line("truncated", 1)[..40].to_owned();
         let path = write(
@@ -1145,15 +1343,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            batch_names(&mut replay(config, None), usize::MAX),
+            batch_names(&mut replay(config, None), usize::MAX).await,
             ["log1", "span1", "log2"]
         );
     }
 
     /// Scenario: Looping is enabled but no line contains data for the signal.
     /// Guarantees: Replay finishes instead of reading the files forever.
-    #[test]
-    fn looping_stops_without_usable_data() {
+    #[tokio::test]
+    async fn looping_stops_without_usable_data() {
         let root = TempDir::new().expect("creates directory");
         let config = FileReplayConfig {
             logs: vec![write(&root, "spans.json", &[spans_line("span1")])],
@@ -1161,15 +1359,18 @@ mod tests {
             ..Default::default()
         };
         let mut replay = replay(config, None);
-        let finished = (0..20).any(|_| matches!(replay.step(), Ok(Step::Finished)));
+        let mut finished = false;
+        for _ in 0..20 {
+            finished |= matches!(replay.step().await, Ok(Step::Finished));
+        }
         assert!(finished);
     }
 
     /// Scenario: `max_signal_count` is reached exactly, or falls inside a batch.
     /// Guarantees: Batches are sent whole, the limit is never exceeded, and replay then stops even
     /// when a later batch would fit.
-    #[test]
-    fn stops_before_exceeding_max_signal_count() {
+    #[tokio::test]
+    async fn stops_before_exceeding_max_signal_count() {
         let root = TempDir::new().expect("creates directory");
         let lines = [logs_line("a", 3), logs_line("b", 3), logs_line("c", 1)];
         let path = write(&root, "logs.json", &lines);
@@ -1180,7 +1381,11 @@ mod tests {
                 ..Default::default()
             };
             let mut replay = replay(config, Some(limit));
-            assert_eq!(batch_names(&mut replay, 100), expected, "limit {limit}");
+            assert_eq!(
+                batch_names(&mut replay, 100).await,
+                expected,
+                "limit {limit}"
+            );
         }
     }
 
@@ -1206,8 +1411,8 @@ mod tests {
 
     /// Scenario: A file disappears between discovery and replay.
     /// Guarantees: The error names the file.
-    #[test]
-    fn reports_unreadable_files() {
+    #[tokio::test]
+    async fn reports_unreadable_files() {
         let root = TempDir::new().expect("creates directory");
         let path = write(&root, "logs.json", &[logs_line("a", 1)]);
         let config = FileReplayConfig {
@@ -1216,30 +1421,57 @@ mod tests {
         };
         let mut replay = replay(config, None);
         fs::remove_file(&path).expect("removes file");
-        let Err(error) = replay.step() else {
+        let Err(error) = replay.step().await else {
             panic!("expected an error");
         };
         assert!(error.to_string().contains("logs.json"), "{error}");
     }
 
+    /// Counts the bytes read from `inner`.
+    struct CountingReader<R> {
+        inner: R,
+        bytes: Rc<Cell<usize>>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buffer.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(cx, buffer);
+            self.bytes
+                .set(self.bytes.get() + buffer.filled().len() - before);
+            result
+        }
+    }
+
+    /// Wraps `contents` in a line reader whose read buffer holds `read_buffer` bytes, and returns
+    /// it with a count of the bytes it has read.
+    fn line_reader(
+        contents: &str,
+        read_buffer: usize,
+        max_line_bytes: usize,
+    ) -> (
+        LineReader<BufReader<CountingReader<&[u8]>>>,
+        Rc<Cell<usize>>,
+    ) {
+        let bytes = Rc::new(Cell::new(0));
+        let inner = CountingReader {
+            inner: contents.as_bytes(),
+            bytes: Rc::clone(&bytes),
+        };
+        let reader = BufReader::with_capacity(read_buffer, inner);
+        let reader = LineReader::new(PathBuf::from("logs.json"), reader, max_line_bytes);
+        (reader, bytes)
+    }
+
     /// Scenario: Batches are taken one by one from a file much larger than the read buffer.
     /// Guarantees: Reading never gets more than one read buffer ahead of the line being returned, and
     /// the line buffer does not grow after the first line.
-    #[test]
-    fn reads_files_incrementally() {
-        struct CountingReader<R> {
-            inner: R,
-            bytes: Rc<Cell<usize>>,
-        }
-
-        impl<R: Read> Read for CountingReader<R> {
-            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-                let read = self.inner.read(buffer)?;
-                self.bytes.set(self.bytes.get() + read);
-                Ok(read)
-            }
-        }
-
+    #[tokio::test]
+    async fn reads_files_incrementally() {
         const READ_BUFFER: usize = 64;
         const LINES: usize = 100;
         let line = logs_line("a", 1);
@@ -1250,18 +1482,13 @@ mod tests {
         let line_len = line.len() + 1;
         assert!(line_len > READ_BUFFER);
 
-        let bytes = Rc::new(Cell::new(0));
-        let inner = CountingReader {
-            inner: contents.as_bytes(),
-            bytes: Rc::clone(&bytes),
-        };
-        let reader = BufReader::with_capacity(READ_BUFFER, inner);
-        let mut reader = LineReader::new(PathBuf::from("logs.json"), reader);
+        let (mut reader, bytes) = line_reader(&contents, READ_BUFFER, usize::MAX);
         let mut buffer = Vec::new();
         let mut capacity = None;
         for index in 1..=LINES {
             let line = reader
                 .read_line(SignalType::Logs, &mut buffer)
+                .await
                 .expect("reads line");
             assert!(matches!(line, Line::Batch(_)));
             assert!(bytes.get() < index * line_len + READ_BUFFER);
@@ -1271,9 +1498,49 @@ mod tests {
             );
         }
         assert!(matches!(
-            reader.read_line(SignalType::Logs, &mut buffer),
+            reader.read_line(SignalType::Logs, &mut buffer).await,
             Ok(Line::EndOfFile)
         ));
+    }
+
+    /// Scenario: Lines at the limit alternate with lines far over it, the last of which has no
+    /// newline, and every line spans several reads.
+    /// Guarantees: Lines at the limit are replayed, and longer lines are skipped and reported
+    /// without the line buffer growing to hold them.
+    #[tokio::test]
+    async fn skips_lines_longer_than_max_line_bytes() {
+        const READ_BUFFER: usize = 16;
+        let fits = logs_line("a", 1);
+        let max = fits.len();
+        // Whitespace keeps the long line valid JSON, so only its length can reject it.
+        let too_long = format!("{fits}{}", " ".repeat(10 * max));
+        let contents = format!("{fits}\n{too_long}\n{fits}\n{too_long}");
+
+        let (mut reader, _) = line_reader(&contents, READ_BUFFER, max);
+        let mut buffer = Vec::new();
+        let mut capacity = None;
+        let mut lines = Vec::new();
+        loop {
+            let line = reader
+                .read_line(SignalType::Logs, &mut buffer)
+                .await
+                .expect("reads line");
+            assert_eq!(
+                *capacity.get_or_insert(buffer.capacity()),
+                buffer.capacity()
+            );
+            match line {
+                Line::Batch(_) => lines.push("batch"),
+                Line::Skipped => lines.push("skipped"),
+                Line::EndOfFile => break,
+            }
+        }
+        assert_eq!(lines, ["batch", "skipped", "batch", "skipped"]);
+        assert_eq!(reader.bad_lines, 2);
+        let Some((2, BadLine::TooLong { length, max: limit })) = reader.first_bad_line else {
+            panic!("expected line 2 to be too long");
+        };
+        assert_eq!((length, limit), (11 * max, max));
     }
 
     // File discovery

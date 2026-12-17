@@ -93,6 +93,8 @@ config:
       traces: ["/captures/traces.json"]
       # Start over when the files of a signal run out (default: false).
       loop: false
+      # Longest line to replay, not counting the newline (default: 64 MiB).
+      max_line_bytes: 67108864
   traffic_config:
     production_mode: smooth
     signals_per_second: 10000
@@ -121,9 +123,11 @@ that is gone by the time it is replayed stops the receiver with an error.
 - **End of data:** without `loop`, the receiver idles until shutdown. With
   `loop`, each signal starts over independently. Replay also ends before the
   batch that would exceed `max_signal_count`.
-- **Unusable lines:** malformed lines are skipped and reported once per file.
-  Lines of other signals are skipped, so a file can be matched by several
-  signals.
+- **Unusable lines:** malformed lines and lines longer than `max_line_bytes`
+  are skipped and reported once per file. Long lines are never held in memory.
+  The default limit fits every line that this engine's file exporter writes
+  with its default `max_frame_bytes`. Lines of other signals are skipped, so a
+  file can be matched by several signals.
 - **Multiple cores:** every instance of the receiver replays all matched files.
 
 Files are read one line at a time, so they can be larger than memory.
