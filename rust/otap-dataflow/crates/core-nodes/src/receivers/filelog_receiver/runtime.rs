@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::{CompiledConfig, Config, literal_include_target},
-    delivery::{Correlation, send_attempt},
+    config::{CompiledConfig, Config},
+    delivery::{Correlation, SendOutcome, send_attempt},
     runtime_worker::{self, Command},
     startup::{StartupError, WorkerInputs},
     workers::{self, WorkerOutcome, Workers},
@@ -25,9 +25,10 @@ use otel_arrow_dfe_engine::{
 use otel_arrow_dfe_filelog_checkpoint::store::StateRoot;
 use otel_arrow_dfe_otap::{OTAP_RECEIVER_FACTORIES, pdata::OtapPdata};
 use std::{
+    collections::{HashSet, VecDeque},
     num::NonZeroUsize,
     os::fd::AsFd,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 use tokio::sync::oneshot;
@@ -35,7 +36,6 @@ use tokio::sync::oneshot;
 struct Receiver {
     config: CompiledConfig,
     root: StateDirectory,
-    file: PathBuf,
     pressure: LocalReceiverAdmissionState,
 }
 
@@ -50,7 +50,7 @@ fn compile(
     group: &str,
     pipeline: &str,
     node: &str,
-) -> Result<(CompiledConfig, PathBuf), ConfigError> {
+) -> Result<CompiledConfig, ConfigError> {
     let config = Config::from_json(value.clone()).map_err(invalid)?;
     if !config.framing.force_flush_period.is_zero() {
         return Err(invalid(
@@ -66,14 +66,12 @@ fn compile(
         .compile(group, pipeline, node, Path::new(""))
         .map_err(invalid)?;
     let config = compiled.inputs().settings();
-    if config.follow_symlinks || config.include.len() != 1 {
+    if config.follow_symlinks {
         return Err(invalid(
-            "experimental filelog requires one absolute literal file and follow_symlinks: false",
+            "experimental filelog requires follow_symlinks: false",
         ));
     }
-    let file = literal_include_target(&compiled.paths().include_roots()[0], &config.include[0])
-        .ok_or_else(|| invalid("experimental filelog requires a literal include path"))?;
-    Ok((compiled, file))
+    Ok(compiled)
 }
 
 #[allow(unsafe_code)]
@@ -89,7 +87,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             .state_directory()
             .cloned()
             .ok_or_else(|| invalid("filelog requires a durable state directory"))?;
-        let (config, file) = compile(
+        let config = compile(
             &user.config,
             pipeline.pipeline_group_id().as_ref(),
             pipeline.pipeline_id().as_ref(),
@@ -101,7 +99,6 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
             Receiver {
                 config,
                 root,
-                file,
                 pressure,
             },
             node,
@@ -110,6 +107,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         )
         .with_startup_readiness())
     },
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: WiringContract {
         topic_requirements: TopicRequirements::SUBSCRIBER_ACK
@@ -135,16 +133,25 @@ impl local::Receiver<OtapPdata> for Receiver {
         let Receiver {
             root,
             config,
-            file,
             pressure,
         } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
+        let max_in_flight = config.inputs().settings().batch.max_in_flight as usize;
         let mut workers = Workers::new(config.inputs().settings().worker_shutdown_timeout)
             .map_err(|e| error(e.to_string()))?;
         let cancel = workers.cancellation();
+        let batch_capacity =
+            NonZeroUsize::new(max_in_flight).expect("validated batch.max_in_flight >= 1");
+        let command_capacity = NonZeroUsize::new(if max_in_flight == 1 {
+            1
+        } else {
+            max_in_flight * 2
+        })
+        .expect("nonzero command capacity");
         let (observations, input, mut output) = workers::channels(
             NonZeroUsize::MIN,
-            NonZeroUsize::MIN,
+            batch_capacity,
+            command_capacity,
             cancel.clone(),
             cancel.clone(),
         );
@@ -159,16 +166,13 @@ impl local::Receiver<OtapPdata> for Receiver {
         let discovery_intake = intake.clone();
         workers
             .start_discovery(move |cancel| {
-                if let Ok((scanner, interval, jitter)) = scanner_rx.blocking_recv() {
-                    runtime_worker::discover(
-                        scanner,
-                        observations,
-                        discovery_intake,
-                        cancel,
-                        interval,
-                        jitter,
-                        &file,
-                    );
+                if let Ok(setup) = scanner_rx.blocking_recv()
+                    && let Err(error) =
+                        runtime_worker::discover(setup, observations, discovery_intake, cancel)
+                {
+                    // The worker group propagates termination to the receiver.
+                    // Preserve the concrete discovery failure in its join report.
+                    panic!("filelog discovery stopped: {error}");
                 }
             })
             .map_err(|e| error(e.to_string()))?;
@@ -202,16 +206,27 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut draining = false;
         let mut send = std::pin::pin!(None);
         let mut sending: Option<Correlation> = None;
-        // One outstanding batch permits at most one matching Ack/Nack. Keep it
-        // and its send outcome here until a worker command slot becomes available.
-        let mut awaiting_reply: Option<Correlation> = None;
-        let mut pending_sent = None;
-        let mut pending_reply = None;
+        // Track up to `max_in_flight` correlations awaiting Ack/Nack. Every `Sent`
+        // outcome is forwarded strictly before its matching `Completion`.
+        let mut in_flight: HashSet<Correlation> = HashSet::with_capacity(max_in_flight);
+        let mut pending_sent: VecDeque<Command> = VecDeque::with_capacity(max_in_flight);
+        let mut pending_replies: VecDeque<(Correlation, Command)> =
+            VecDeque::with_capacity(max_in_flight);
         let mut pending_drain = false;
         let (deadline_tx, deadline_rx) = oneshot::channel();
         let mut deadline_tx = Some(deadline_tx);
         let reactor = async {
             loop {
+                // Only forward a completion once all queued `Sent` outcomes have drained
+                // and its own `send_attempt` is no longer in progress.
+                let ready_reply = pending_sent
+                    .is_empty()
+                    .then(|| {
+                        pending_replies
+                            .iter()
+                            .position(|(id, _)| sending != Some(*id))
+                    })
+                    .flatten();
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -248,13 +263,14 @@ impl local::Receiver<OtapPdata> for Receiver {
                             }
                             _ => continue,
                         };
-                        if awaiting_reply.is_some_and(|id| data == id.calldata()) {
-                            awaiting_reply = None;
-                            pending_reply = Some(Command::Completion(data, ack));
+                        if let Some(id) = Correlation::from_calldata(&data)
+                            && in_flight.remove(&id)
+                        {
+                            pending_replies.push_back((id, Command::Completion(data, ack)));
                         }
                     }
-                    permit = commands.reserve(), if pending_drain || pending_sent.is_some()
-                        || (sending.is_none() && pending_reply.is_some()) => {
+                    permit = commands.reserve(), if pending_drain || !pending_sent.is_empty()
+                        || ready_reply.is_some() => {
                         let permit = permit.map_err(|_| error(workers::ChannelError::CommandsClosed.to_string()))?;
                         if pending_drain {
                             permit.send(Command::Drain);
@@ -263,10 +279,16 @@ impl local::Receiver<OtapPdata> for Receiver {
                             if let Some(p) = super::runtime_tests::probe() {
                                 p.drain_event(super::runtime_tests::DrainEvent::Queued);
                             }
-                        } else if let Some(sent) = pending_sent.take() {
+                        } else if let Some(sent) = pending_sent.pop_front() {
                             permit.send(sent);
                         } else {
-                            permit.send(pending_reply.take().expect("pending completion"));
+                            let idx = ready_reply.expect("ready completion");
+                            permit.send(
+                                pending_replies
+                                    .remove(idx)
+                                    .expect("ready completion")
+                                    .1,
+                            );
                         }
                     }
                     ready_result = &mut ready, if starting => {
@@ -279,21 +301,25 @@ impl local::Receiver<OtapPdata> for Receiver {
                     }, if sending.is_some() => {
                         let id = sending.take().expect("pending publication");
                         send.set(None);
-                        pending_sent = Some(Command::Sent(id, outcome?));
+                        let outcome = outcome?;
+                        if outcome != SendOutcome::Accepted {
+                            let _ = in_flight.remove(&id);
+                        }
+                        pending_sent.push_back(Command::Sent(id, outcome));
                         #[cfg(test)]
                         if commands.capacity() == 0 && let Some(p) = super::runtime_tests::probe() {
                             p.drain_event(super::runtime_tests::DrainEvent::PublicationBlocked);
                         }
                     }
-                    batch = output.batch(), if !starting && sending.is_none()
-                        && pending_sent.is_none() && pending_reply.is_none() && !pending_drain => {
+                    batch = output.batch(), if !starting && sending.is_none() && !pending_drain => {
                         let attempt = match batch {
                             Ok(attempt) => attempt,
                             Err(_) if draining => break,
                             Err(e) => return Err(error(e.to_string())),
                         };
-                        sending = Some(attempt.correlation);
-                        awaiting_reply = sending;
+                        let id = attempt.correlation;
+                        sending = Some(id);
+                        let _ = in_flight.insert(id);
                         send.set(Some(send_attempt(&effects, attempt, cancel.cancelled())));
                     }
                 }

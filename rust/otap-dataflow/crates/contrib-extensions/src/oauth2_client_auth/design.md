@@ -63,7 +63,7 @@ standard OAuth 2.0 endpoints rather than Azure identity flows.
   token endpoint.
 - Preserve the engine's performance model: no locks on the data-path hot path,
   no blocking I/O on the per-core async runtime.
-- Emit telemetry (success/failure counts, publish count, acquisition latency)
+- Emit telemetry (acquisition counts by outcome, acquisition duration)
   for operability.
 
 ## Non-Goals
@@ -169,7 +169,7 @@ reused by every bearer-token extension (see
 type alias over that generic machinery:
 
 ```rust
-pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, OAuth2ClientAuthMetrics>;
+pub type OAuth2ClientAuthExtension = TokenProviderExtension<Auth, AuthExtensionMetrics>;
 ```
 
 ```rust
@@ -206,9 +206,10 @@ Only two things are OAuth-specific:
   the configured grant type (client credentials or JWT bearer), and
   `log_refresh_failure()` emits the `oauth2_client_auth.token_refresh_failed`
   event.
-- `OAuth2ClientAuthMetrics` (metric set `extension.oauth2_client_auth`)
-  implements `token_refresh::TokenProviderMetrics`, exposing its counters and
-  latency histogram to the generic tracker.
+- `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
+  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  exposing its dimensioned acquisition counter (`outcome`) and duration
+  histogram to the generic tracker.
 
 ## Configuration
 
@@ -461,12 +462,10 @@ withholds export rather than sending unauthenticated data. Any other
 Metrics are recorded in the background refresh loop and the slow-path
 `get_token()` branch, and flushed via `ExtensionControlMsg::CollectTelemetry`.
 
-| Metric (set: `extension.oauth2_client_auth`) | Type | Description |
-| --- | --- | --- |
-| `auth_successes` | Counter | Successful token acquisitions. |
-| `auth_failures` | Counter | Failed token acquisitions. |
-| `auth_token_publish` | Counter | Tokens published to consumers via the watch channel. |
-| `auth_success_latency` | Mmsc (ms) | Latency of successful acquisitions (min/max/sum/count). |
+| Metric | Set | Type | Description |
+| --- | --- | --- | --- |
+| `acquisitions` | `extension.auth` | Counter | Token acquisitions partitioned by outcome. |
+| `duration` | `extension.auth` | Mmsc (s) | Acquisition duration in seconds partitioned by outcome (min/max/sum/count). |
 
 ## Lifecycle
 
@@ -530,11 +529,6 @@ oauth2-client-auth = [
     "dep:secrecy",
 ]
 
-# Assertion-signing backend, mirroring the workspace `crypto-*` selection.
-crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "dep:rustls"]
-crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "dep:rustls"]
-crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "dep:rustls"]
-crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt", "dep:rustls"]
 ```
 
 **Crypto provider prerequisite.** The `reqwest`/`rustls` HTTP client requires a
@@ -543,36 +537,12 @@ process-wide `rustls` crypto provider. `Auth::new()` calls
 and the deployed binary **must** enable exactly one `crypto-*` feature; otherwise
 token requests panic at runtime with "No provider set".
 
-#### Assertion-signing backend
+A build with no `crypto-*` feature rejects the JWT-bearer grant when the extension is
+constructed, rather than panicking at the first signature. The client-credentials grant
+needs no signing and is unaffected.
 
-The JWT-bearer grant signs an assertion with `jsonwebtoken`, which is a second
-consumer of cryptography alongside TLS. `jsonwebtoken` 11 selects its algorithms
-through a pluggable `CryptoProvider` rather than linking `ring` unconditionally
-the way 9.x did, so the workspace enables no backend feature on the crate and
-supplies a provider instead. The same `crypto-*` feature that picks the rustls
-provider picks the signing backend, so a build links one cryptographic library
-rather than two - which matters where the choice of library is a compliance
-requirement rather than a preference.
-
-| Feature | Selected Rustls provider |
-| --- | --- |
-| `crypto-ring` | `ring` |
-| `crypto-aws-lc` | `aws-lc-rs` |
-| `crypto-openssl` | `rustls-openssl` |
-| `crypto-symcrypt` | `rustls-symcrypt` |
-
-All four features install the same provider-neutral `jsonwebtoken`
-`CryptoProvider`. It loads private keys and signs or verifies assertions through
-the selected Rustls provider's public `KeyProvider`, `SigningKey`, `Signer`, and
-signature-verification interfaces. A build with no `crypto-*` feature rejects
-the JWT-bearer grant when the extension is constructed, rather than panicking at
-the first signature. The client-credentials grant needs no signing and is
-unaffected.
-
-The adapter implements only the RSA PKCS#1 v1.5 algorithms the grant accepts
-(RS256, RS384, RS512) and does not support JWKs. `jsonwebtoken` has no other
-consumer in the collector, so the narrower algorithm set is not observable
-elsewhere.
+The extension leverages the workspace crypto infrastructure. Please refer to
+[its documentation](../../../../docs/crypto.md) for further details.
 
 ### Factory registration
 
@@ -649,7 +619,7 @@ OAuth-specific coverage:
 
 - **Client-credentials happy path.** A `client_credentials` config against a test
   token endpoint publishes a token, the bound OTLP exporter only exports once a
-  token exists, and `auth_successes` / `auth_token_publish` increment.
+  token exists, and `acquisitions` (with `outcome: success`) increments.
 - **JWT-bearer grant.** A `jwt-bearer` config signs a JWT assertion with the
   configured key/algorithm and obtains a token; `client_credentials`-only fields
   are rejected for this grant and vice versa.
@@ -659,7 +629,7 @@ OAuth-specific coverage:
 - **Credential rotation.** Updating a `client_secret_file` (or key file) causes
   the next acquisition to use the new value with no restart.
 - **Endpoint errors.** A 4xx/5xx or timeout from the token endpoint increments
-  `auth_failures`, the loop reschedules with bounded exponential backoff plus
+  `acquisitions` with `outcome: failure`, the loop reschedules with bounded exponential backoff plus
   jitter, and a subsequent success recovers without restarting the extension.
 
 ## Open Questions

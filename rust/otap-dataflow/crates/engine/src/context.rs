@@ -12,7 +12,10 @@ use crate::attributes::{
     PipelineAttributeSet, config_map_to_telemetry,
 };
 pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::entity_context::{current_node_telemetry_handle, node_entity_key};
+pub use crate::entity_context::ExtensionTelemetryHandle;
+use crate::entity_context::{
+    EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
+};
 use crate::listener_group::ListenerGroupSnapshot;
 use crate::memory_limiter::MemoryPressureState;
 use crate::node::NodeId as EngineNodeId;
@@ -153,6 +156,7 @@ pub struct PipelineContext {
     compiled_context_bindings: Arc<CompiledContextBindings>,
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
+    work_coordinators: Arc<crate::work_coordinator::CoordinatorBindings>,
 }
 
 /// Registrar that binds generated metric-set registration to an existing entity.
@@ -335,6 +339,32 @@ impl From<&PipelineContextParams> for PipelineKey {
 }
 
 impl PipelineContext {
+    /// Install controller-prepared bindings before constructing nodes.
+    pub fn set_work_coordinators(
+        &mut self,
+        bindings: Arc<crate::work_coordinator::CoordinatorBindings>,
+    ) {
+        self.work_coordinators = bindings;
+    }
+
+    /// Bind this node's declared coordinator once during initialization.
+    pub fn work_coordinator<P: crate::work_coordinator::WorkProtocol>(
+        &self,
+        role: &str,
+    ) -> Result<
+        crate::work_coordinator::WorkParticipant<P>,
+        crate::work_coordinator::CoordinatorError,
+    > {
+        self.work_coordinators.take::<P>(
+            &self.pipeline_group_id(),
+            &self.pipeline_id(),
+            &self.node_id,
+            role,
+            self.core_id(),
+            self.deployment_generation,
+        )
+    }
+
     /// Returns the engine [StateDirectory](crate::state_dir::StateDirectory),
     /// or `None` when no state root is configured.
     #[must_use]
@@ -376,6 +406,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::new(ListenerGroupSnapshot::empty()),
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
+            work_coordinators: Arc::default(),
         }
     }
 
@@ -899,6 +930,7 @@ impl PipelineContext {
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
             codec_registry: self.codec_registry.clone(),
+            work_coordinators: Arc::clone(&self.work_coordinators),
         }
     }
 }
@@ -1106,7 +1138,7 @@ impl ExtensionContext {
 
     /// Registers an extension entity at this scope.
     #[must_use]
-    pub fn register_extension_entity(
+    pub(crate) fn register_extension_entity(
         &self,
         extension_id: Cow<'static, str>,
         variant: crate::extension::wrapper::ExtensionVariant,
@@ -1114,6 +1146,22 @@ impl ExtensionContext {
         self.controller_context
             .telemetry_registry_handle
             .register_entity(self.extension_attribute_set(extension_id, variant))
+    }
+
+    /// Creates an owning telemetry handle for a single extension variant instance.
+    ///
+    /// Metric sets registered through this handle are associated with the
+    /// returned extension entity and automatically unregistered alongside it
+    /// when the extension shuts down, is pruned, or fails construction.
+    #[must_use]
+    pub fn extension_telemetry_handle(
+        &self,
+        extension_id: Cow<'static, str>,
+        variant: crate::extension::wrapper::ExtensionVariant,
+    ) -> ExtensionTelemetryHandle {
+        let entity_key = self.register_extension_entity(extension_id, variant);
+        let handle = EntityTelemetryHandle::new(self.metrics_registry(), entity_key);
+        ExtensionTelemetryHandle::new(variant, EntityTelemetryGuard::new(handle))
     }
 
     /// Returns a channel attribute set tied to the given extension.
@@ -1158,11 +1206,14 @@ impl ExtensionContext {
 
     /// Registers a metric set for the given entity key.
     ///
-    /// Unlike [`PipelineContext::register_metric_set_for_entity`], this does
-    /// not hook into any ambient node telemetry -- extension entities own their
-    /// own lifecycle via the per-variant `EntityTelemetryGuard`.
+    /// Used by engine-internal monitor/channel instrumentation that explicitly
+    /// manages metric-set unregistration on drop. Extensions should obtain an
+    /// [`ExtensionTelemetryHandle`] via [`Self::extension_telemetry_handle`]
+    /// so every metric set is automatically tracked and released.
     #[must_use]
-    pub fn register_metric_set_for_entity<T: MetricSetHandler + Default + Debug + Send + Sync>(
+    pub(crate) fn register_metric_set_for_entity<
+        T: MetricSetHandler + Default + Debug + Send + Sync,
+    >(
         &self,
         entity_key: EntityKey,
     ) -> MetricSet<T> {

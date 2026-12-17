@@ -245,6 +245,7 @@ async fn verified_tls_startup_cancellation_and_shutdown() {
                     .connect(
                         &Operation::default(),
                         &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await
                     .expect("verified connection");
@@ -300,6 +301,7 @@ async fn ca_only_cancellation_rejects_untrusted_endpoint() {
                 .connect(
                     &Operation::default(),
                     &super::super::tests::fixed_credential(),
+                    Instant::now() + CONNECTION_TIMEOUT,
                 )
                 .await
                 .expect("private CA session");
@@ -341,6 +343,7 @@ async fn untrusted_and_mismatched_certificates_fail_closed() {
                     .connect(
                         &Operation::default(),
                         &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await
                     .expect_err("certificate rejected");
@@ -380,7 +383,8 @@ async fn tls_refusal_does_not_downgrade() {
                 adapter
                     .connect(
                         &Operation::default(),
-                        &super::super::tests::fixed_credential()
+                        &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await,
                 Err(Error::TlsHandshake)
@@ -423,6 +427,7 @@ async fn explicit_plaintext_connects_without_ssl_request() {
                 .connect(
                     &Operation::default(),
                     &super::super::tests::fixed_credential(),
+                    Instant::now() + CONNECTION_TIMEOUT,
                 )
                 .await
                 .expect("plaintext");
@@ -465,7 +470,8 @@ async fn interrupted_rustls_handshake_is_retryable() {
                 adapter
                     .connect(
                         &Operation::default(),
-                        &super::super::tests::fixed_credential()
+                        &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await,
                 Err(Error::Unavailable)
@@ -584,6 +590,7 @@ async fn reconnect_reloads_custom_ca_file() {
                     .connect(
                         &Operation::default(),
                         &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await
                     .expect("first CA");
@@ -596,6 +603,7 @@ async fn reconnect_reloads_custom_ca_file() {
                     .connect(
                         &Operation::default(),
                         &super::super::tests::fixed_credential(),
+                        Instant::now() + CONNECTION_TIMEOUT,
                     )
                     .await
                     .expect("rotated CA");

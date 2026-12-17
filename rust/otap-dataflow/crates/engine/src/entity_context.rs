@@ -8,6 +8,7 @@
 use otel_arrow_dfe_config::PortName;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
+    MetricSetRegistrar, RegistrationMetricSetHandler,
 };
 use otel_arrow_dfe_telemetry::registry::{EntityKey, MetricSetKey, TelemetryRegistryHandle};
 use std::cell::{Cell, RefCell};
@@ -247,6 +248,24 @@ impl EntityTelemetryHandle {
         metrics
     }
 
+    /// Registers a metric set with registration attributes for an arbitrary entity and tracks it for cleanup.
+    pub(crate) fn register_registration_metric_set_for_entity<
+        T: RegistrationMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        entity_key: EntityKey,
+        registration_attrs: &T::RegistrationAttributes,
+    ) -> MetricSet<T> {
+        let metrics = self
+            .registry
+            .register_metric_set_with_registration_attributes_for_entity::<T>(
+                entity_key,
+                registration_attrs,
+            );
+        self.track_metric_set(metrics.metric_set_key());
+        metrics
+    }
+
     /// Registers a measurement metric set for an arbitrary entity and tracks it for cleanup.
     pub(crate) fn register_measurement_metric_set_for_entity<
         T: MeasurementMetricSetHandler + Debug + Send + Sync,
@@ -257,6 +276,25 @@ impl EntityTelemetryHandle {
         let metrics = self
             .registry
             .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key);
+        self.track_metric_set(metrics.metric_set_key());
+        metrics
+    }
+
+    /// Registers a metric set with registration and measurement attributes for an
+    /// arbitrary entity and tracks it for cleanup.
+    pub(crate) fn register_registration_and_measurement_metric_set_for_entity<
+        T: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        entity_key: EntityKey,
+        registration_attrs: &T::RegistrationAttributes,
+    ) -> MeasurementMetricSet<T> {
+        let metrics = self
+            .registry
+            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<T>(
+                entity_key,
+                registration_attrs,
+            );
         self.track_metric_set(metrics.metric_set_key());
         metrics
     }
@@ -302,11 +340,146 @@ impl EntityTelemetryGuard {
     pub(crate) const fn new(handle: EntityTelemetryHandle) -> Self {
         Self { handle }
     }
+
+    pub(crate) const fn handle(&self) -> &EntityTelemetryHandle {
+        &self.handle
+    }
 }
 
 impl Drop for EntityTelemetryGuard {
     fn drop(&mut self) {
         self.handle.cleanup();
+    }
+}
+
+/// Owning telemetry handle for a single extension variant instance.
+///
+/// Metric sets registered through this handle are associated with the extension's
+/// entity and tracked so dropping the handle (on factory failure, unconsumed
+/// pruning, or extension shutdown after terminal metrics handoff) unregisters
+/// both every metric set and the extension entity.
+pub struct ExtensionTelemetryHandle {
+    variant: crate::extension::wrapper::ExtensionVariant,
+    guard: Option<EntityTelemetryGuard>,
+}
+
+impl ExtensionTelemetryHandle {
+    pub(crate) const fn new(
+        variant: crate::extension::wrapper::ExtensionVariant,
+        guard: EntityTelemetryGuard,
+    ) -> Self {
+        Self {
+            variant,
+            guard: Some(guard),
+        }
+    }
+
+    fn guard(&self) -> &EntityTelemetryGuard {
+        self.guard
+            .as_ref()
+            .expect("ExtensionTelemetryHandle guard is present until consumed")
+    }
+
+    /// Returns the entity key owned by this extension telemetry handle.
+    #[must_use]
+    pub fn entity_key(&self) -> EntityKey {
+        self.guard().handle().entity_key()
+    }
+
+    /// Registers a metric set on this extension entity and tracks it for cleanup.
+    #[must_use]
+    pub fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
+        &self,
+    ) -> MetricSet<T> {
+        self.guard().handle().register_metric_set::<T>()
+    }
+
+    /// Registers a registration-attributed metric set on this extension entity
+    /// and tracks it for cleanup.
+    #[must_use]
+    pub fn register_registration_metric_set<
+        T: RegistrationMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        registration_attrs: &T::RegistrationAttributes,
+    ) -> MetricSet<T> {
+        let handle = self.guard().handle();
+        handle.register_registration_metric_set_for_entity::<T>(
+            handle.entity_key(),
+            registration_attrs,
+        )
+    }
+
+    /// Registers a measurement metric set on this extension entity and tracks it
+    /// for cleanup.
+    #[must_use]
+    pub fn register_measurement_metric_set<T: MeasurementMetricSetHandler + Debug + Send + Sync>(
+        &self,
+    ) -> MeasurementMetricSet<T> {
+        let handle = self.guard().handle();
+        handle.register_measurement_metric_set_for_entity::<T>(handle.entity_key())
+    }
+
+    /// Registers a metric set with registration and measurement attributes on
+    /// this extension entity and tracks it for cleanup.
+    #[must_use]
+    pub fn register_registration_and_measurement_metric_set<
+        T: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        registration_attrs: &T::RegistrationAttributes,
+    ) -> MeasurementMetricSet<T> {
+        let handle = self.guard().handle();
+        handle.register_registration_and_measurement_metric_set_for_entity::<T>(
+            handle.entity_key(),
+            registration_attrs,
+        )
+    }
+
+    pub(crate) fn into_guard(
+        mut self,
+    ) -> (
+        crate::extension::wrapper::ExtensionVariant,
+        EntityTelemetryGuard,
+    ) {
+        let guard = self
+            .guard
+            .take()
+            .expect("ExtensionTelemetryHandle guard is present until consumed");
+        (self.variant, guard)
+    }
+}
+
+impl MetricSetRegistrar for ExtensionTelemetryHandle {
+    fn register_metric_set<M: MetricSetHandler + Default + Debug + Send + Sync>(
+        &self,
+    ) -> MetricSet<M> {
+        ExtensionTelemetryHandle::register_metric_set::<M>(self)
+    }
+
+    fn register_registration_metric_set<M: RegistrationMetricSetHandler + Debug + Send + Sync>(
+        &self,
+        registration_attrs: &M::RegistrationAttributes,
+    ) -> MetricSet<M> {
+        ExtensionTelemetryHandle::register_registration_metric_set::<M>(self, registration_attrs)
+    }
+
+    fn register_measurement_metric_set<M: MeasurementMetricSetHandler + Debug + Send + Sync>(
+        &self,
+    ) -> MeasurementMetricSet<M> {
+        ExtensionTelemetryHandle::register_measurement_metric_set::<M>(self)
+    }
+
+    fn register_registration_and_measurement_metric_set<
+        M: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        registration_attrs: &M::RegistrationAttributes,
+    ) -> MeasurementMetricSet<M> {
+        ExtensionTelemetryHandle::register_registration_and_measurement_metric_set::<M>(
+            self,
+            registration_attrs,
+        )
     }
 }
 

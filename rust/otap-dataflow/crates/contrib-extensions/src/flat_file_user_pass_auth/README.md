@@ -86,3 +86,13 @@ Duration fields accept human-readable values such as `5m`, `1h`, or `1d`.
 File polling runs at this interval independently of credential expiry. If a
 poll fails, the last successfully read credential pair remains available and the
 extension retries with bounded backoff.
+
+## Metrics
+
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:flat_file_user_pass_auth"`):
+
+- `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
+  unit `{acquisition}`.
+- `duration`: Acquisition duration in seconds partitioned by `outcome`
+  (`s`, min/max/sum/count).

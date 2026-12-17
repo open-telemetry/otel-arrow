@@ -103,8 +103,10 @@ impl DenseBitset {
         self.buf.len() / 8
     }
 
+    /// Returns the 64-bit word at `word_idx` (caller must ensure `word_idx < self.word_len()`).
     #[inline]
-    fn word_at(&self, word_idx: usize) -> u64 {
+    #[must_use]
+    pub(crate) fn word_at(&self, word_idx: usize) -> u64 {
         let start = word_idx * 8;
         let s = &self.buf.as_slice()[start..start + 8];
         u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
@@ -122,6 +124,14 @@ impl DenseBitset {
     #[must_use]
     pub(crate) fn len(&self) -> u64 {
         UnalignedBitChunk::new(self.buf.as_slice(), 0, self.bit_len()).count_ones() as u64
+    }
+
+    /// Returns the number of set bits within `0..num_bits`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn count_ones_prefix(&self, num_bits: usize) -> usize {
+        let bits = num_bits.min(self.bit_len());
+        UnalignedBitChunk::new(self.buf.as_slice(), 0, bits).count_ones()
     }
 
     /// Returns `true` if `idx` is set.
