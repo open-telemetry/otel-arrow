@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797471735884,
+  "lastUpdate": 1797528710564,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -6308,6 +6308,82 @@ window.BENCHMARK_DATA = {
             "value": 40.46,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.8 MiB, error=0.8%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Swapnil Ashtekar",
+            "username": "swashtek",
+            "email": "46826200+swashtek@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "f7a59fc9c9a6f571b454dfd258bab95d0316d2f2",
+          "message": "chore(etw_receiver): emit payload GUID fields as standard GUID strings (#5090)\n\n# Change summary\nGUID fields in ETW event payloads were passed through as raw bytes and\nhex-encoded by the Arrow encoder, so a correlation ID logged as\n`fb66daf4-b995-48fe-b7da-1a7d724a3036` arrived as\n`f4da66fb95b9fe48b7da1a7d724a3036` : no dashes, and Data1/Data2/Data3\nstill in little-endian memory order. Searching for the logged GUID found\nnothing.\n\nDecode a 16-byte \"guid\" field through CanonicalGuid, the same conversion\nused for `etw.provider.id` and `etw.activity.id`, and emit the standard\ndashed string. A \"guid\" of any other length still falls back to raw\nbytes.\n\nUpdate the Windows e2e test, which asserted the old 32-char hex form, to\ncheck the exact GUID string the producer wrote.\n\n## Validation\nLocal validation\nCI, Integration tests\n\n## User-facing changes\nNone",
+          "timestamp": "2026-12-17T15:17:29Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/f7a59fc9c9a6f571b454dfd258bab95d0316d2f2"
+        },
+        "date": 1797528709483,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.56,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.81,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.999,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.02,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.4 MiB, error=2.5%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.13,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.2 MiB, error=0.4%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.11,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=16.8 MiB, error=1.7%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.47,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.1 MiB, error=1.9%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 26.31,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=26.6 MiB, error=1.1%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 39.66,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=39.6 MiB, error=0.1%"
           }
         ]
       }
