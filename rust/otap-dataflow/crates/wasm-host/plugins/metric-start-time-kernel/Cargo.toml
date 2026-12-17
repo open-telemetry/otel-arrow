@@ -1,0 +1,21 @@
+[package]
+name = "metric-start-time-kernel-guest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hashbrown = "0.17"
+serde = { version = "1", features = ["derive"] }
+wasm-guest-sdk = { package = "otel-arrow-dfe-wasm-guest-sdk", path = "../../../wasm-guest-sdk", features = ["guest"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
