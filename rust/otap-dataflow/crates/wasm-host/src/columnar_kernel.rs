@@ -147,10 +147,7 @@ fn metric_row_matches(
     }
     if let Some(want_temp) = filter.temporality {
         let code = temporality_code(want_temp);
-        if !temp
-            .and_then(|t| t.value_at(row))
-            .is_some_and(|v| v == code)
-        {
+        if temp.and_then(|t| t.value_at(row)) != Some(code) {
             return false;
         }
     }
