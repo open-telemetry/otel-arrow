@@ -581,6 +581,25 @@ fn lookup_literal(
     }
 }
 
+/// Returns false when shutdown interrupts a startup handoff.
+fn startup_send(
+    cancel: &Cancellation,
+    message: &'static str,
+    send: impl FnOnce() -> bool,
+) -> Result<bool, Failure> {
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    let sent = send();
+    if cancel.is_cancelled() {
+        Ok(false)
+    } else if sent {
+        Ok(true)
+    } else {
+        Err(message.into())
+    }
+}
+
 pub(super) fn run(
     startup: WorkerInputs,
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
@@ -660,10 +679,14 @@ pub(super) fn run(
         setup.probe = probe.clone();
         setup
     };
-    scanner_tx
-        .send(setup)
-        .map_err(|_| "discovery worker stopped")?;
-    ready.send(()).map_err(|_| "receiver stopped")?;
+    if !startup_send(&cancel, "discovery worker stopped", || {
+        scanner_tx.send(setup).is_ok()
+    })? {
+        return Ok(WorkerExit::Stopped);
+    }
+    if !startup_send(&cancel, "receiver stopped", || ready.send(()).is_ok())? {
+        return Ok(WorkerExit::Stopped);
+    }
     #[cfg(test)]
     {
         endpoint.test_clock = probe
@@ -1373,6 +1396,22 @@ fn warn_admission_blocked(
             message = "Filelog skipped a blocked checkpoint identity; inspect its retained quarantine or framing profile before attempting recovery"
         );
     }
+}
+
+/// Scenario: Cancellation races with a startup send after the worker checked for shutdown.
+/// Guarantees: A failed send observed during shutdown is a clean stop.
+#[cfg(test)]
+#[test]
+fn scanner_setup_cancelled_during_send() {
+    let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
+    let cancel = workers.cancellation();
+    let (tx, rx) = oneshot::channel();
+    let sent = startup_send(&cancel, "discovery worker stopped", || {
+        let _ = cancel.cancel();
+        drop(rx);
+        tx.send(()).is_ok()
+    });
+    assert!(!sent.unwrap());
 }
 
 /// Scenario: many blocked identities and both failure categories arrive within one reporting interval.
