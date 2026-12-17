@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797481476807,
+  "lastUpdate": 1797488735349,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -113051,6 +113051,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.78,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "geukhanuslu@gmail.com",
+            "name": "Gokhan Uslu",
+            "username": "gouslu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "aba918bf090c5bc3d03778b67f7d3bc7fafc7792",
+          "message": "fix(controller): account for pipeline launches before spawning (#4490)\n\n# Change summary\n\n<!--Replace with a brief summary of the change in this PR-->\n\nA pipeline thread can be running before the controller registers its\nshutdown channel. If the last registered producer exits in that window,\nshutdown can stop the observability pipeline too early and lose the new\nproducer's final telemetry.\n\nThe controller now reserves each launch before spawning its thread:\n\n- A duplicate launch is rejected. A failed spawn releases its\nreservation, and late registration cannot mark an exited thread active\nagain.\n- A replacement on the same core and generation uses its own readiness,\nexit state, and context bindings, not its predecessor's.\n- Automatic shutdown waits for failure handling and scheduled recovery\neven when no producer thread is running. Explicit shutdown can cancel\nrecovery without waiting for the backoff to expire.\n- Once global shutdown starts, it rejects new launches and signals\nalready-admitted producers when they register. If a pipeline failure\ninterrupts startup, teardown preserves the original error.\n\nThese transitions use the existing controller state mutex; they add no\nsynchronization to the telemetry data path.\n\n**Where this fits:** This is step 1 of the [hierarchical extensions\ntracker\n(open-telemetry/otel-arrow#5114)](https://github.com/open-telemetry/otel-arrow/issues/5114).\nA shared provider must outlive its consumers, so shutdown first needs an\naccurate count of pipelines still starting or recovering. [Reviewers\nasked to split\nopen-telemetry/otel-arrow#4090](https://github.com/open-telemetry/otel-arrow/pull/4090#issuecomment-6158090315)\ninto three steps: launch accounting (this PR), shutdown ordering, then\nengine- and group-scoped providers. This fix stands on its own and\nintroduces no new extension scope.\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\nRelated: open-telemetry/otel-arrow#4220 describes the late-registration\nshutdown race.\n\n## Validation\n\n<!--How did you confirm your change has the intended effect?-->\n\nRegression tests cover shutdown before registration, same-key rollback\nreadiness, and cancellation while recovery and producer drain are both\nwaiting.\n\nOn `04bf53fb2`, from `rust/otap-dataflow` on macOS:\n\n- `cargo test --locked -q -p otel-arrow-dfe-controller` passed: 353\ntests, one ignored doctest.\n- `cargo fmt --all -- --check` passed.\n- `weaver registry check --v2 --registry semconv` passed with Weaver\nv0.28.0. `python3 -B -m unittest discover -s semconv-codegen/tests -p\ntest_entity_map.py` passed all five map tests.\n\nFrom the repository root, `python3 tools/sanitycheck.py` and `make\nchlog-validate` passed. The full workspace check was not rerun on this\nmerge.\n\n## User-facing changes\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->\n\nGraceful shutdown keeps observability available for producers that are\nstill starting or recovering. If a pipeline failure interrupts startup,\nthe controller reports that failure after teardown. No configuration\nchange is required.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 2e3af76d-568b-4607-bd12-c83affa5ade0\nCopilot-Session: 9df7c34b-464c-4275-a298-9ce82d141e16\nCopilot-Session: 53f9893a-9986-436a-8749-421401696968",
+          "timestamp": "2026-12-17T05:40:33Z",
+          "tree_id": "5750c5d370e3eba8df23eca889113a036fd6c732",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/aba918bf090c5bc3d03778b67f7d3bc7fafc7792"
+        },
+        "date": 1797488708171,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.16,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.65,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.86,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.84,
             "unit": "MB"
           }
         ]
