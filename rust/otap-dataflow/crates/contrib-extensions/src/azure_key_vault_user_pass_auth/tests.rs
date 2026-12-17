@@ -12,7 +12,6 @@ use otel_arrow_dfe_engine::shared::capability::auth::basic_auth_provider::BasicA
 use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension};
 use otel_arrow_dfe_engine::shared::message::SharedReceiver;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
 
 use super::error::{FailureKind, Stage};
 use super::*;
@@ -33,8 +32,10 @@ fn extension(
         RetryOptions::none(),
     );
     let registry = TelemetryRegistryHandle::new();
-    let metrics =
-        registry.register_metric_set::<AzureKeyVaultUserPassAuthMetrics>(EmptyAttributes());
+    let metrics = crate::common::background_refresh::new_test_auth_extension_metrics(
+        &registry,
+        AZURE_KEY_VAULT_USER_PASS_AUTH_URN,
+    );
     let (tx, _rx) = watch::channel(None);
     AzureKeyVaultUserPassAuthExtension::new(
         "vault-test",
@@ -97,6 +98,17 @@ fn factory_registers_basic_auth_and_readiness() {
     let probe =
         otel_arrow_dfe_engine::testing::take_test_extension_readiness_probe(&mut wrapper).unwrap();
     assert_eq!(probe.timeout(), Duration::from_secs(45));
+}
+
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `AZURE_KEY_VAULT_USER_PASS_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+#[test]
+fn factory_registers_extension_auth_metrics() {
+    crate::common::background_refresh::assert_factory_registers_extension_auth_metrics(
+        &AZURE_KEY_VAULT_USER_PASS_AUTH_EXTENSION,
+        config_value(),
+        AZURE_KEY_VAULT_USER_PASS_AUTH_URN,
+    );
 }
 
 /// Scenario: Inputs request inline/file fallback, rotation, malformed references, or unsafe endpoints.

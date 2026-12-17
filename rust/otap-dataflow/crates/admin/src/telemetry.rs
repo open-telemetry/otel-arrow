@@ -1659,6 +1659,7 @@ fn format_line_protocol(
 
     let mut visit = |descriptor: &'static MetricsDescriptor,
                      attributes: &dyn AttributeSetHandler,
+                     item_attributes: &[(&str, &str)],
                      metrics_iter: MetricsIterator<'_>| {
         // Measurement is the metric set name when available; fallback to "metrics".
         let measurement_name = if descriptor.name.is_empty() {
@@ -1668,16 +1669,9 @@ fn format_line_protocol(
         };
         let measurement = escape_lp_measurement(measurement_name);
 
-        // Tags from attributes only.
+        // Tags from scope attributes and item-level measurement attributes.
         let mut tags = String::new();
-        for (key, value) in attributes.iter_attributes() {
-            let _ = write!(
-                &mut tags,
-                ",{}={}",
-                escape_lp_tag_key(key),
-                escape_lp_tag_value(&value.to_string_value())
-            );
-        }
+        write_lp_tags(&mut tags, attributes, item_attributes);
 
         // Collect fields for this metric set into a single line
         let mut fields = String::new();
@@ -1736,12 +1730,95 @@ fn format_line_protocol(
     };
 
     if reset {
-        telemetry_registry.visit_admin_metrics_and_reset(|d, a, m| visit(d, a, m));
+        telemetry_registry
+            .visit_admin_metrics_and_reset_with_item_attrs(|d, a, ia, m| visit(d, a, ia, m), false);
     } else {
-        telemetry_registry.visit_current_metrics(|d, a, m| visit(d, a, m));
+        telemetry_registry
+            .visit_current_metrics_with_item_attrs(|d, a, ia, m| visit(d, a, ia, m), false);
     }
 
     out
+}
+
+/// Appends InfluxDB line-protocol tags for scope and measurement attributes.
+///
+/// When a scope attribute key collides with an item attribute key, the scope
+/// attribute is renamed with an `otel_scope_` prefix (disambiguated with a
+/// numeric suffix if needed) so distinct series never collapse to the same point.
+fn write_lp_tags(
+    tags: &mut String,
+    attributes: &dyn AttributeSetHandler,
+    item_attributes: &[(&str, &str)],
+) {
+    if item_attributes.is_empty() {
+        for (key, value) in attributes.iter_attributes() {
+            let _ = write!(
+                tags,
+                ",{}={}",
+                escape_lp_tag_key(key),
+                escape_lp_tag_value(&value.to_string_value())
+            );
+        }
+        return;
+    }
+
+    let item_escaped: Vec<String> = item_attributes
+        .iter()
+        .map(|(k, _)| escape_lp_tag_key(k))
+        .collect();
+    let has_scope_collision = attributes
+        .iter_attributes()
+        .any(|(key, _)| item_escaped.contains(&escape_lp_tag_key(key)));
+
+    if !has_scope_collision {
+        for (key, value) in attributes.iter_attributes() {
+            let _ = write!(
+                tags,
+                ",{}={}",
+                escape_lp_tag_key(key),
+                escape_lp_tag_value(&value.to_string_value())
+            );
+        }
+    } else {
+        let scope_attrs: Vec<(&str, String)> = attributes
+            .iter_attributes()
+            .map(|(k, v)| (k, v.to_string_value()))
+            .collect();
+        let mut used_keys = HashSet::with_capacity(scope_attrs.len() + item_escaped.len());
+        for k in &item_escaped {
+            let _ = used_keys.insert(k.clone());
+        }
+        for &(key, _) in &scope_attrs {
+            let _ = used_keys.insert(escape_lp_tag_key(key));
+        }
+        for (key, value) in scope_attrs {
+            let escaped_key = escape_lp_tag_key(key);
+            let tag_key = if item_escaped.contains(&escaped_key) {
+                distinct_scope_lp_tag_key(key, &mut used_keys)
+            } else {
+                escaped_key
+            };
+            let _ = write!(tags, ",{}={}", tag_key, escape_lp_tag_value(&value));
+        }
+    }
+
+    for ((_, value), escaped_key) in item_attributes.iter().zip(&item_escaped) {
+        let _ = write!(tags, ",{}={}", escaped_key, escape_lp_tag_value(value));
+    }
+}
+
+fn distinct_scope_lp_tag_key(raw_key: &str, used_keys: &mut HashSet<String>) -> String {
+    let candidate = escape_lp_tag_key(&format!("otel_scope_{raw_key}"));
+    if used_keys.insert(candidate.clone()) {
+        return candidate;
+    }
+    for suffix in 2.. {
+        let candidate = escape_lp_tag_key(&format!("otel_scope_{raw_key}_{suffix}"));
+        if used_keys.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded suffix range guarantees a fresh tag key")
 }
 
 fn format_prometheus_text(
@@ -6183,6 +6260,387 @@ mod tests {
         assert!(
             output.contains("core_0") && output.contains("core_1"),
             "output should contain samples from both entities.\nOutput:\n{output}"
+        );
+    }
+
+    #[attribute_set(scope, name = "test.line_protocol.scope")]
+    #[derive(Debug, Clone)]
+    struct LineProtocolAuthScopeAttributes {
+        #[attribute_key = "extension.id"]
+        extension_id: String,
+    }
+
+    #[attribute_set(item, registration)]
+    #[derive(Debug, Clone)]
+    struct LineProtocolAuthRegistrationAttributes {
+        #[attribute_key = "extension.type"]
+        extension_type: String,
+    }
+
+    #[derive(Debug, Clone, Copy, AttributeEnum)]
+    enum LineProtocolAuthOutcome {
+        Success,
+        Failure,
+    }
+
+    #[attribute_set(item, measurement)]
+    #[derive(Debug, Clone, Copy)]
+    struct LineProtocolAuthOutcomeAttributes {
+        #[attribute_key = "outcome"]
+        outcome: LineProtocolAuthOutcome,
+    }
+
+    #[metric_set(
+        name = "extension.auth",
+        registration_attributes = LineProtocolAuthRegistrationAttributes,
+        measurement_attributes = LineProtocolAuthOutcomeAttributes
+    )]
+    #[derive(Debug, Default, Clone)]
+    struct LineProtocolAuthMetrics {
+        #[metric(unit = "{acquisition}")]
+        acquisitions: Counter<u64>,
+    }
+
+    // Ensures ?format=line_protocol preserves both registration and measurement item tags across scrapes.
+    #[tokio::test]
+    async fn metrics_handler_line_protocol_preserves_measurement_item_attributes() {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
+        let mut metrics = registry
+            .register_metric_set_with_registration_and_measurement_attributes::<LineProtocolAuthMetrics>(
+                LineProtocolAuthScopeAttributes {
+                    extension_id: "primary_auth".to_string(),
+                },
+                &LineProtocolAuthRegistrationAttributes {
+                    extension_type: "urn:otel:extension:test_auth".to_string(),
+                },
+            );
+        metrics
+            .with(LineProtocolAuthOutcomeAttributes {
+                outcome: LineProtocolAuthOutcome::Success,
+            })
+            .acquisitions
+            .add(2);
+        metrics
+            .with(LineProtocolAuthOutcomeAttributes {
+                outcome: LineProtocolAuthOutcome::Failure,
+            })
+            .acquisitions
+            .add(1);
+        reporter
+            .report_measurement(&mut metrics)
+            .expect("measurement metrics should report");
+
+        while let Ok(snapshot) = receiver.try_recv() {
+            registry.accumulate_metric_set_snapshot(
+                snapshot.key(),
+                snapshot.bucket(),
+                snapshot.get_metrics(),
+            );
+        }
+
+        let assert_scrape = |body_str: &str| {
+            let lines: Vec<&str> = body_str
+                .lines()
+                .filter(|line| line.starts_with("extension.auth,"))
+                .collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "expected two extension.auth points:\n{body_str}"
+            );
+
+            let success_line = lines
+                .iter()
+                .find(|line| line.contains("outcome=success"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing outcome=success line:\n{body_str}"));
+            let failure_line = lines
+                .iter()
+                .find(|line| line.contains("outcome=failure"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing outcome=failure line:\n{body_str}"));
+
+            for line in [success_line, failure_line] {
+                assert!(
+                    line.contains("extension.id=primary_auth"),
+                    "missing extension.id scope tag on line:\n{line}"
+                );
+                assert!(
+                    line.contains("extension.type=urn:otel:extension:test_auth"),
+                    "missing extension.type tag on line:\n{line}"
+                );
+            }
+            assert!(
+                success_line.contains("acquisitions=2i"),
+                "expected acquisitions=2i on success line:\n{success_line}"
+            );
+            assert!(
+                failure_line.contains("acquisitions=1i"),
+                "expected acquisitions=1i on failure line:\n{failure_line}"
+            );
+            assert_ne!(
+                success_line.split_once(' ').expect("lp tags/fields").0,
+                failure_line.split_once(' ').expect("lp tags/fields").0,
+                "measurement buckets must produce distinct tag sets:\n{body_str}"
+            );
+        };
+
+        // Non-reset scrape must preserve both item-level points.
+        let non_reset_resp = get_metrics(
+            State(state.clone()),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol non-reset scrape should render");
+        let non_reset_body = to_bytes(non_reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol non-reset body should collect");
+        assert_scrape(
+            std::str::from_utf8(&non_reset_body).expect("line protocol body should be utf-8"),
+        );
+
+        // Reset scrape must also use item-aware visitor and reset counters afterward.
+        let reset_resp = get_metrics(
+            State(state.clone()),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol reset scrape should render");
+        let reset_body = to_bytes(reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol reset body should collect");
+        assert_scrape(
+            std::str::from_utf8(&reset_body).expect("line protocol body should be utf-8"),
+        );
+
+        let after_reset_resp = get_metrics(
+            State(state),
+            Query(MetricsQuery {
+                format: Some(OutputFormat::LineProtocol),
+                reset: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("line protocol post-reset scrape should render");
+        let after_reset_body = to_bytes(after_reset_resp.into_body(), usize::MAX)
+            .await
+            .expect("line protocol post-reset body should collect");
+        let after_reset_str =
+            std::str::from_utf8(&after_reset_body).expect("line protocol body should be utf-8");
+        assert!(
+            !after_reset_str
+                .lines()
+                .any(|line| line.starts_with("extension.auth")),
+            "reset scrape should clear zeroed counters:\n{after_reset_str}"
+        );
+    }
+
+    #[attribute_set(scope, name = "test.lp.collision.scope")]
+    #[derive(Debug, Clone)]
+    struct LineProtocolCollisionScopeAttributes {
+        #[attribute_key = "shared.key"]
+        shared_key: String,
+    }
+
+    #[attribute_set(scope, name = "test.lp.collision.nested_scope")]
+    #[derive(Debug, Clone)]
+    struct LineProtocolPrefixedCollisionScopeAttributes {
+        #[attribute_key = "shared.key"]
+        shared_key: String,
+        #[attribute_key = "otel_scope_shared.key"]
+        otel_scope_shared_key: String,
+    }
+
+    #[derive(Debug, Clone, Copy, AttributeEnum)]
+    enum LineProtocolCollisionValue {
+        Same,
+        #[allow(dead_code)]
+        Other,
+    }
+
+    #[attribute_set(item, measurement)]
+    #[derive(Debug, Clone, Copy)]
+    struct LineProtocolCollisionItemAttributes {
+        #[attribute_key = "shared.key"]
+        shared_key: LineProtocolCollisionValue,
+    }
+
+    #[metric_set(
+        name = "test.lp.collision",
+        measurement_attributes = LineProtocolCollisionItemAttributes
+    )]
+    #[derive(Debug, Default, Clone)]
+    struct LineProtocolCollisionMetrics {
+        #[metric(unit = "{item}")]
+        count: Counter<u64>,
+    }
+
+    #[tokio::test]
+    async fn metrics_handler_line_protocol_preserves_colliding_scope_and_item_attributes() {
+        let state = test_app_state();
+        let registry = state.metrics_registry.clone();
+        let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(4);
+
+        let mut metrics_a = registry
+            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
+                LineProtocolCollisionScopeAttributes {
+                    shared_key: "A".to_string(),
+                },
+            );
+        metrics_a
+            .with(LineProtocolCollisionItemAttributes {
+                shared_key: LineProtocolCollisionValue::Same,
+            })
+            .count
+            .add(2);
+
+        let mut metrics_b = registry
+            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
+                LineProtocolCollisionScopeAttributes {
+                    shared_key: "B".to_string(),
+                },
+            );
+        metrics_b
+            .with(LineProtocolCollisionItemAttributes {
+                shared_key: LineProtocolCollisionValue::Same,
+            })
+            .count
+            .add(3);
+
+        reporter
+            .report_measurement(&mut metrics_a)
+            .expect("metrics_a should report");
+        reporter
+            .report_measurement(&mut metrics_b)
+            .expect("metrics_b should report");
+
+        while let Ok(snapshot) = receiver.try_recv() {
+            registry.accumulate_metric_set_snapshot(
+                snapshot.key(),
+                snapshot.bucket(),
+                snapshot.get_metrics(),
+            );
+        }
+
+        let assert_distinct = |body_str: &str| {
+            let lines: Vec<&str> = body_str
+                .lines()
+                .filter(|line| line.starts_with("test.lp.collision,"))
+                .collect();
+            assert_eq!(
+                lines.len(),
+                2,
+                "expected two colliding-key series:\n{body_str}"
+            );
+
+            let line_a = lines
+                .iter()
+                .find(|line| line.contains("otel_scope_shared.key=A"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing scope A line:\n{body_str}"));
+            let line_b = lines
+                .iter()
+                .find(|line| line.contains("otel_scope_shared.key=B"))
+                .copied()
+                .unwrap_or_else(|| panic!("missing scope B line:\n{body_str}"));
+
+            assert!(
+                line_a.contains(",shared.key=same") && line_a.contains("count=2i"),
+                "unexpected series A line:\n{line_a}"
+            );
+            assert!(
+                line_b.contains(",shared.key=same") && line_b.contains("count=3i"),
+                "unexpected series B line:\n{line_b}"
+            );
+            assert_ne!(
+                line_a.split_once(' ').expect("lp tags/fields").0,
+                line_b.split_once(' ').expect("lp tags/fields").0,
+                "colliding scope/item keys must produce distinct tag sets:\n{body_str}"
+            );
+        };
+
+        for reset in [false, true] {
+            let resp = get_metrics(
+                State(state.clone()),
+                Query(MetricsQuery {
+                    format: Some(OutputFormat::LineProtocol),
+                    reset,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("line protocol scrape should render");
+            let body = to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("line protocol body should collect");
+            assert_distinct(
+                std::str::from_utf8(&body).expect("line protocol body should be utf-8"),
+            );
+        }
+    }
+
+    #[test]
+    fn format_line_protocol_disambiguates_existing_otel_scope_tag_on_collision() {
+        let registry = TelemetryRegistryHandle::new();
+        let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
+
+        let mut metrics = registry
+            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
+                LineProtocolPrefixedCollisionScopeAttributes {
+                    shared_key: "A".to_string(),
+                    otel_scope_shared_key: "preexisting".to_string(),
+                },
+            );
+        metrics
+            .with(LineProtocolCollisionItemAttributes {
+                shared_key: LineProtocolCollisionValue::Same,
+            })
+            .count
+            .add(4);
+
+        reporter
+            .report_measurement(&mut metrics)
+            .expect("metrics should report");
+        while let Ok(snapshot) = receiver.try_recv() {
+            registry.accumulate_metric_set_snapshot(
+                snapshot.key(),
+                snapshot.bucket(),
+                snapshot.get_metrics(),
+            );
+        }
+
+        let output = format_line_protocol(&registry, false, Some(1000));
+        let line = output
+            .lines()
+            .find(|l| l.starts_with("test.lp.collision,"))
+            .unwrap_or_else(|| panic!("missing collision line:\n{output}"));
+
+        assert!(
+            line.contains("otel_scope_shared.key_2=A"),
+            "expected suffixed scope tag for colliding key:\n{line}"
+        );
+        assert!(
+            line.contains("otel_scope_shared.key=preexisting"),
+            "expected existing otel_scope_ scope tag preserved:\n{line}"
+        );
+        assert!(
+            line.contains(",shared.key=same"),
+            "expected item tag preserved:\n{line}"
+        );
+        assert!(
+            line.contains("count=4i"),
+            "expected counter field preserved:\n{line}"
         );
     }
 }
