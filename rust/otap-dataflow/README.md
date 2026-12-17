@@ -467,6 +467,35 @@ is itself a thin wrapper over these library calls.
 For a complete runnable example, see
 [`examples/custom_collector.rs`](examples/custom_collector.rs).
 
+### Generating a distribution from a manifest
+
+Instead of writing the binary by hand, describe it in an OCB-style YAML
+manifest and let `cargo xtask build-dist` generate (and build) the Cargo
+project. Each listed crate is linked into the binary; node features select
+which components are compiled in.
+
+```yaml
+dist:
+  name: my-collector
+  output_path: ./my-collector
+  # engine_version: 0.70.0   # defaults to this checkout's version
+  # engine_path: /path/to/rust/otap-dataflow   # build against a local checkout
+  # crypto: ring             # ring | aws-lc | openssl | symcrypt
+receivers:
+  - crate: otel-arrow-dfe-core-nodes
+    features: [otlp, otap]
+exporters:
+  - crate: otel-arrow-dfe-core-nodes
+    features: [otlp]
+  - crate: my-vendor-exporter
+    version: "1.2"           # or path: / git:
+```
+
+```bash
+cargo xtask build-dist my-collector.yaml                     # generate + release build
+cargo xtask build-dist my-collector.yaml --skip-compilation  # generate only
+```
+
 ### Developing Controller Extensions
 
 Controller extensions are trusted in-process tasks started by the controller
