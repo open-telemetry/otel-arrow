@@ -896,6 +896,7 @@ fn scanner_setup_and_readiness_handoff() {
         let (_, input, _) = workers::channels(
             NonZeroUsize::MIN,
             NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
             cancel.clone(),
             cancel.clone(),
         );
