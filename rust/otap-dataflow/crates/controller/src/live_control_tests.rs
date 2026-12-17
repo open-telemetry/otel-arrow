@@ -11436,10 +11436,12 @@ fn prune_pipeline_runtime_and_history_keeps_last_stopped_generation_view() {
     report_stopped(&runtime, deployed_key("g1", "p1", 0, 0));
     report_stopped(&runtime, deployed_key("g1", "p1", 0, 1));
     let status = wait_for_observed_status(&runtime, &pipeline_key, |status| {
-        status.per_instance().len() == 2
+        status
+            .instance_status(0, 1)
+            .is_some_and(|instance| instance.phase() == PipelinePhase::Stopped)
     });
+    assert_eq!(status.per_instance().len(), 2);
     assert!(status.instance_status(0, 0).is_some());
-    assert!(status.instance_status(0, 1).is_some());
 
     runtime
         .observed_state_store
@@ -11496,12 +11498,13 @@ fn prune_pipeline_runtime_and_history_compacts_resize_down_same_generation() {
     report_ready(&runtime, deployed_key("g1", "p1", 0, 0));
     report_stopped(&runtime, deployed_key("g1", "p1", 1, 0));
     let status = wait_for_observed_status(&runtime, &pipeline_key, |status| {
-        status.per_instance().len() == 2
+        status
+            .instance_status(1, 0)
+            .is_some_and(|instance| instance.phase() == PipelinePhase::Stopped)
     });
     assert_eq!(status.total_cores(), 2);
     assert_eq!(status.running_cores(), 1);
     assert!(status.instance_status(0, 0).is_some());
-    assert!(status.instance_status(1, 0).is_some());
 
     runtime
         .observed_state_store
