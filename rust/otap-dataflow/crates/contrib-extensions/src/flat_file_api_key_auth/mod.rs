@@ -11,7 +11,6 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 mod auth;
 pub mod config;
 pub mod error;
-mod metrics;
 
 #[cfg(test)]
 mod tests;
@@ -34,20 +33,16 @@ use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 use tokio::sync::watch;
 
 use crate::common::background_refresh::{
-    BackgroundProviderExtension, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
+    AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
+    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
 };
 
 use self::auth::FlatFileApiKeyAuth;
 use self::config::Config;
-use self::metrics::FlatFileApiKeyAuthMetrics;
 
 /// The flat file API key extension using the shared background refresher.
-pub type FlatFileApiKeyAuthExtension = BackgroundProviderExtension<
-    FlatFileApiKeyAuth,
-    FlatFileApiKeyAuthMetrics,
-    ApiKey,
-    ApiKeyProvider,
->;
+pub type FlatFileApiKeyAuthExtension =
+    BackgroundProviderExtension<FlatFileApiKeyAuth, AuthExtensionMetrics, ApiKey, ApiKeyProvider>;
 
 /// URN under which this extension is registered.
 pub const FLAT_FILE_API_KEY_AUTH_URN: &str = "urn:otel:extension:flat_file_api_key_auth";
@@ -86,10 +81,9 @@ fn create(
 ) -> Result<ExtensionBundle, ConfigError> {
     let (config, attributes) = parse_config(&ext_config.config)?;
 
-    let entity_key = ext_ctx.register_extension_entity(name.clone(), ExtensionVariant::Shared);
-    let metric_set =
-        ext_ctx.register_metric_set_for_entity::<FlatFileApiKeyAuthMetrics>(entity_key);
-    let tracker = BackgroundProviderMetricsTracker::new(metric_set);
+    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
+    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_API_KEY_AUTH_URN);
+    let tracker = BackgroundProviderMetricsTracker::new(metrics);
 
     let (tx, _rx) = watch::channel(None);
     let refresh_policy = if config.key_secret_file.is_some() {
@@ -114,6 +108,7 @@ fn create(
         .active()
         .with_readiness_probe()
         .shared::<FlatFileApiKeyAuthExtension>(extension)
+        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),
