@@ -5,19 +5,21 @@
 //! as a BooleanArray for the Spans, ResourceAttr, SpansAttr, SpanEvents, SpanEventAttrs, and SpanLinkAttrs OTAP Record Batches
 //!
 
-use crate::arrays::{get_required_array, get_required_array_from_struct_array_from_record_batch};
+use crate::arrays::{
+    get_optional_array_from_struct_array_from_record_batch, get_required_array,
+    get_required_array_from_struct_array_from_record_batch,
+};
 use crate::otap::OtapArrowRecords;
 use crate::otap::error::{Error, Result};
 use crate::otap::filter::{
-    AttrMatcher, NO_RECORD_BATCH_FILTER_SIZE, Pattern, apply_filter, get_attr_filter,
-    get_resource_attr_filter, new_child_record_batch_filter, new_parent_record_batch_filter,
-    nulls_to_false, update_child_record_batch_filter, update_parent_record_batch_filter,
+    AttrMatcher, MatchMode, NO_RECORD_BATCH_FILTER_SIZE, Pattern, apply_filter,
+    new_child_record_batch_filter, new_parent_record_batch_filter, nulls_to_false,
+    parents_with_matching_attrs, records_with_matching_resource,
 };
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts;
-use arrow::array::BooleanArray;
+use arrow::array::{BooleanArray, RecordBatch};
 use arrow::buffer::BooleanBuffer;
-use std::collections::HashMap;
 
 /// Compiled filter that describes the overall requirements used to filter traces.
 #[derive(Debug, Clone)]
@@ -70,6 +72,12 @@ impl TraceFilter {
     }
 
     /// take a traces payload and return the filtered result
+    ///
+    /// Include rules keep spans that match all of their configured criteria and
+    /// exclude rules drop spans that match any of theirs. Child batches keep only
+    /// rows whose parent is kept.
+    ///
+    /// returns tuple of (filtered batch, spans_consumed, spans_filtered)
     pub fn filter(
         &self,
         mut traces_payload: OtapArrowRecords,
@@ -77,410 +85,142 @@ impl TraceFilter {
         if traces_payload.num_items() == 0 {
             return Ok((traces_payload, 0, 0));
         }
+        let num_spans = traces_payload
+            .get(ArrowPayloadType::Spans)
+            // Safety: We check at the top of this function whether the
+            // number of items is 0 and return early. Items > 0 implies a
+            // root record batch is present.
+            .expect("Traces payload has a root record")
+            .num_rows();
+        if self.include.is_none() && self.exclude.is_none() {
+            return Ok((traces_payload, num_spans as u64, 0));
+        }
 
-        let (
-            resource_attr_filter,
-            span_filter,
-            span_attr_filter,
-            span_event_filter,
-            span_event_attr_filter,
-            span_link_attr_filter,
-        ) = if let Some(include_config) = &self.include
-            && let Some(exclude_config) = &self.exclude
-        {
-            let (
-                include_resource_attr_filter,
-                include_span_filter,
-                include_span_attr_filter,
-                include_span_event_filter,
-                include_span_event_attr_filter,
-                include_span_link_attr_filter,
-            ) = include_config.create_filters(&traces_payload, false)?;
-            let (
-                exclude_resource_attr_filter,
-                exclude_span_filter,
-                exclude_span_attr_filter,
-                exclude_span_event_filter,
-                exclude_span_event_attr_filter,
-                exclude_span_link_attr_filter,
-            ) = exclude_config.create_filters(&traces_payload, true)?;
-            // combine the include and exclude filters
-            let resource_attr_filter = arrow::compute::and_kleene(
-                &include_resource_attr_filter,
-                &exclude_resource_attr_filter,
-            )
-            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        let mut span_filter = BooleanArray::from(BooleanBuffer::new_set(num_spans));
+        let mut include_events = None;
+        let mut include_links = None;
+        if let Some(include) = &self.include {
+            let matches = include.match_spans(&traces_payload, MatchMode::All)?;
+            span_filter = matches.spans;
+            include_events = matches.events;
+            include_links = matches.links;
+        }
+        if let Some(exclude) = &self.exclude {
+            let matches = exclude.match_spans(&traces_payload, MatchMode::Any)?;
+            let not_excluded = arrow::compute::not(&matches.spans)
+                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+            span_filter = arrow::compute::and(&span_filter, &not_excluded)
+                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        }
+        debug_assert_eq!(span_filter.len(), num_spans);
 
-            let span_filter =
-                arrow::compute::and_kleene(&include_span_filter, &exclude_span_filter).map_err(
-                    |e: arrow_schema::ArrowError| Error::ColumnLengthMismatch { source: e },
-                )?;
-            let span_attr_filter =
-                arrow::compute::and_kleene(&include_span_attr_filter, &exclude_span_attr_filter)
-                    .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            let span_event_filter =
-                arrow::compute::and_kleene(&include_span_event_filter, &exclude_span_event_filter)
-                    .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        // Nothing to remove, so leave the batch untouched.
+        if span_filter.false_count() == 0 && include_events.is_none() && include_links.is_none() {
+            return Ok((traces_payload, num_spans as u64, 0));
+        }
 
-            let span_event_attr_filter = arrow::compute::and_kleene(
-                &include_span_event_attr_filter,
-                &exclude_span_event_attr_filter,
-            )
-            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            let span_link_attr_filter = arrow::compute::and_kleene(
-                &include_span_link_attr_filter,
-                &exclude_span_link_attr_filter,
-            )
-            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            (
-                resource_attr_filter,
-                span_filter,
-                span_attr_filter,
-                span_event_filter,
-                span_event_attr_filter,
-                span_link_attr_filter,
-            )
-        } else if self.include.is_none()
-            && let Some(exclude_config) = &self.exclude
-        {
-            exclude_config.create_filters(&traces_payload, true)?
-        } else if let Some(include_config) = &self.include
-            && self.exclude.is_none()
-        {
-            include_config.create_filters(&traces_payload, false)?
-        } else {
-            // Both include and exclude are absent, so every span is kept.
-            let num_rows = traces_payload
-                .get(ArrowPayloadType::Spans)
-                // Safety: We check at the top of this function whether the
-                // number of rows is 0 and return early. Rows > 0 implies a
-                // root record batch is present.
-                .expect("Traces payload has a root record")
-                .num_rows() as u64;
-            return Ok((traces_payload, num_rows, 0));
-        };
-
-        let (span_filter, child_record_batch_filters) = self.sync_up_filters(
+        let child_filters = self.child_filters(
             &traces_payload,
-            resource_attr_filter,
-            span_filter,
-            span_attr_filter,
-            span_event_filter,
-            span_event_attr_filter,
-            span_link_attr_filter,
+            &span_filter,
+            include_events.as_ref(),
+            include_links.as_ref(),
         )?;
 
         let (span_rows_before, span_rows_removed) =
             apply_filter(&mut traces_payload, ArrowPayloadType::Spans, &span_filter)?;
 
-        for (payload_type, filter) in child_record_batch_filters {
+        for (payload_type, filter) in child_filters {
             let (_, _) = apply_filter(&mut traces_payload, payload_type, &filter)?;
         }
 
         Ok((traces_payload, span_rows_before, span_rows_removed))
     }
 
-    /// this function takes the filters for each record batch and makes sure that incomplete
-    /// returns the cleaned up filters that can be immediately applied on the record batches
-    fn sync_up_filters(
+    /// Builds a filter for each child batch present so it keeps only rows whose
+    /// parent is kept. `include_events` and `include_links` further restrict
+    /// events and links to those that matched the include rule's event and link
+    /// criteria.
+    fn child_filters(
         &self,
         traces_payload: &OtapArrowRecords,
-        resource_attr_filter: BooleanArray,
-        mut span_filter: BooleanArray,
-        span_attr_filter: BooleanArray,
-        mut span_event_filter: BooleanArray,
-        span_event_attr_filter: BooleanArray,
-        span_link_attr_filter: BooleanArray,
-    ) -> Result<(BooleanArray, HashMap<ArrowPayloadType, BooleanArray>)> {
-        // get the record batches we are going to filter
-        let resource_attrs = traces_payload.get(ArrowPayloadType::ResourceAttrs);
+        span_filter: &BooleanArray,
+        include_events: Option<&BooleanArray>,
+        include_links: Option<&BooleanArray>,
+    ) -> Result<Vec<(ArrowPayloadType, BooleanArray)>> {
         let spans = traces_payload
             .get(ArrowPayloadType::Spans)
             .ok_or_else(|| Error::SpanRecordNotFound {})?;
-        let span_attrs = traces_payload.get(ArrowPayloadType::SpanAttrs);
-        let scope_attrs = traces_payload.get(ArrowPayloadType::ScopeAttrs);
-        let span_events = traces_payload.get(ArrowPayloadType::SpanEvents);
-        let span_event_attrs = traces_payload.get(ArrowPayloadType::SpanEventAttrs);
-        let span_links = traces_payload.get(ArrowPayloadType::SpanLinks);
-        let span_link_attrs = traces_payload.get(ArrowPayloadType::SpanLinkAttrs);
-
-        // get the id columns from record batch
-        let span_ids_column = get_required_array(spans, consts::ID)?;
-        let span_resource_ids_column = get_required_array_from_struct_array_from_record_batch(
-            spans,
-            consts::RESOURCE,
-            consts::ID,
-        )?;
-        let span_scope_ids_column = get_required_array_from_struct_array_from_record_batch(
-            spans,
-            consts::SCOPE,
-            consts::ID,
-        )?;
-
-        // use the event and link attrs to update the event and link record batches (their parent record batches)
-        // and then we use those to update the span record batch
-        match span_event_attrs {
-            Some(span_event_attrs_record_batch) => {
-                // get event id column
-                if let Some(span_events_record_batch) = span_events {
-                    let span_event_ids_column =
-                        get_required_array(span_events_record_batch, consts::ID)?;
-                    span_event_filter = update_parent_record_batch_filter(
-                        span_event_attrs_record_batch,
-                        span_event_ids_column,
-                        &span_event_attr_filter,
-                        &span_event_filter,
-                    )?;
-                } else {
-                    return Err(Error::UnexpectedRecordBatchState { reason: "Span Event Attribute Record Batch found without Span Event Record Batch".to_string() });
-                }
-            }
-            None => {
-                if span_event_attr_filter.true_count() == 0 {
-                    // the configuration required certain resource_attributes but found none so we can return early
-                    // remove all elements as nothing matches
-                    return Ok((
-                        BooleanArray::from(BooleanBuffer::new_unset(span_filter.len())),
-                        HashMap::new(),
-                    ));
-                }
-            }
-        }
-
-        // if we have span link attributes then we can create the span link filter
-        let mut span_link_filter = match span_link_attrs {
-            Some(span_link_attrs_record_batch) => {
-                // get event id column
-                if let Some(span_links_record_batch) = span_links {
-                    let span_link_ids_column =
-                        get_required_array(span_links_record_batch, consts::ID)?;
-                    Some(new_parent_record_batch_filter(
-                        span_link_attrs_record_batch,
-                        span_link_ids_column,
-                        &span_link_attr_filter,
-                    )?)
-                } else {
-                    return Err(Error::UnexpectedRecordBatchState { reason: "Span Event Attribute Record Batch found without Span Event Record Batch".to_string() });
-                }
-            }
-            None => {
-                if span_link_attr_filter.true_count() == 0 {
-                    // the configuration required certain resource_attributes but found none so we can return early
-                    // remove all elements as nothing matches
-                    return Ok((
-                        BooleanArray::from(BooleanBuffer::new_unset(span_filter.len())),
-                        HashMap::new(),
-                    ));
-                }
-                None
-            }
+        let span_ids = || {
+            spans
+                .column_by_name(consts::ID)
+                .ok_or_else(|| Error::ColumnNotFound {
+                    name: consts::ID.into(),
+                })
         };
+        let mut child_filters = Vec::with_capacity(7);
 
-        // optional record batch
-        match resource_attrs {
-            Some(resource_attrs_record_batch) => {
-                span_filter = update_parent_record_batch_filter(
-                    resource_attrs_record_batch,
-                    span_resource_ids_column,
-                    &resource_attr_filter,
-                    &span_filter,
-                )?;
-                // apply current logic
-            }
-            None => {
-                if resource_attr_filter.true_count() == 0 {
-                    // the configuration required certain resource_attributes but found none so we can return early
-                    // remove all elements as nothing matches
-                    return Ok((
-                        BooleanArray::from(BooleanBuffer::new_unset(span_filter.len())),
-                        HashMap::new(),
-                    ));
-                }
-            }
-        }
-
-        match span_attrs {
-            Some(span_attrs_record_batch) => {
-                span_filter = update_parent_record_batch_filter(
-                    span_attrs_record_batch,
-                    span_ids_column,
-                    &span_attr_filter,
-                    &span_filter,
-                )?;
-            }
-            None => {
-                if span_attr_filter.true_count() == 0 {
-                    // the configuration required certain resource_attributes but found none so we can return early
-                    // remove all elements as nothing matches
-                    return Ok((
-                        BooleanArray::from(BooleanBuffer::new_unset(span_filter.len())),
-                        HashMap::new(),
-                    ));
-                }
-            }
-        }
-
-        match span_events {
-            Some(span_events_record_batch) => {
-                span_filter = update_parent_record_batch_filter(
-                    span_events_record_batch,
-                    span_ids_column,
-                    &span_event_filter,
-                    &span_filter,
-                )?;
-            }
-            None => {
-                if span_event_filter.true_count() == 0 {
-                    // the configuration required certain resource_attributes but found none so we can return early
-                    // remove all elements as nothing matches
-                    return Ok((
-                        BooleanArray::from(BooleanBuffer::new_unset(span_filter.len())),
-                        HashMap::new(),
-                    ));
-                }
-            }
-        }
-
-        if let Some(link_filter) = &span_link_filter {
-            match span_links {
-                Some(span_links_record_batch) => {
-                    span_filter = update_parent_record_batch_filter(
-                        span_links_record_batch,
-                        span_ids_column,
-                        link_filter,
-                        &span_filter,
-                    )?;
-                }
-                None => {
-                    return Err(Error::UnexpectedRecordBatchState { reason: "Span Link Filter created from Span Link Attribute Record Batch but no Span Link Record Batch found".to_string() });
-                }
-            }
-        }
-
-        // now using the updated span_filter we need to update the rest of the filers
-
-        // use hashmap to map filters to their payload types to return,
-        // only record batches that exist will have their filter added to this hashmap
-        let mut child_record_batch_filters = HashMap::new();
-
-        if let Some(span_attrs_record_batch) = span_attrs {
-            _ = child_record_batch_filters.insert(
-                ArrowPayloadType::SpanAttrs,
-                update_child_record_batch_filter(
-                    span_attrs_record_batch,
-                    span_ids_column,
-                    &span_attr_filter,
-                    &span_filter,
-                )?,
-            );
-        }
-
-        if let Some(span_events_record_batch) = span_events {
-            // we update the span event filter because we still need it to
-            // update its child
-            span_event_filter = update_child_record_batch_filter(
-                span_events_record_batch,
-                span_ids_column,
-                &span_event_filter,
-                &span_filter,
+        if let Some(resource_attrs) = traces_payload.get(ArrowPayloadType::ResourceAttrs) {
+            let resource_ids = get_required_array_from_struct_array_from_record_batch(
+                spans,
+                consts::RESOURCE,
+                consts::ID,
             )?;
-            _ = child_record_batch_filters
-                .insert(ArrowPayloadType::SpanEvents, span_event_filter.clone());
-        }
-
-        span_link_filter = if let Some(span_links_record_batch) = span_links {
-            if let Some(link_filter) = &span_link_filter {
-                let updated_filter = update_child_record_batch_filter(
-                    span_links_record_batch,
-                    span_ids_column,
-                    link_filter,
-                    &span_filter,
-                )?;
-
-                _ = child_record_batch_filters
-                    .insert(ArrowPayloadType::SpanLinks, updated_filter.clone());
-                Some(updated_filter)
-            } else {
-                let new_filter = new_child_record_batch_filter(
-                    span_links_record_batch,
-                    span_ids_column,
-                    &span_filter,
-                )?;
-                _ = child_record_batch_filters
-                    .insert(ArrowPayloadType::SpanLinks, new_filter.clone());
-                Some(new_filter)
-            }
-        } else {
-            None
-        };
-
-        if let Some(resource_attrs_record_batch) = resource_attrs {
-            _ = child_record_batch_filters.insert(
+            child_filters.push((
                 ArrowPayloadType::ResourceAttrs,
-                update_child_record_batch_filter(
-                    resource_attrs_record_batch,
-                    span_resource_ids_column,
-                    &resource_attr_filter,
-                    &span_filter,
-                )?,
-            );
+                new_child_record_batch_filter(resource_attrs, resource_ids, span_filter)?,
+            ));
         }
 
-        if let Some(scope_attrs_record_batch) = scope_attrs {
-            _ = child_record_batch_filters.insert(
+        if let Some(scope_attrs) = traces_payload.get(ArrowPayloadType::ScopeAttrs) {
+            let scope_ids = get_required_array_from_struct_array_from_record_batch(
+                spans,
+                consts::SCOPE,
+                consts::ID,
+            )?;
+            child_filters.push((
                 ArrowPayloadType::ScopeAttrs,
-                new_child_record_batch_filter(
-                    scope_attrs_record_batch,
-                    span_scope_ids_column,
-                    &span_filter,
-                )?,
-            );
+                new_child_record_batch_filter(scope_attrs, scope_ids, span_filter)?,
+            ));
         }
 
-        if let Some(span_event_attrs_record_batch) = span_event_attrs {
-            let span_event_ids_column = if let Some(span_events_record_batch) = span_events {
-                get_required_array(span_events_record_batch, consts::ID)?
-            } else {
-                return Err(Error::UnexpectedRecordBatchState {
-                    reason:
-                        "Span Event Attribute Record Batch found without Span Event Record Batch"
-                            .to_string(),
-                });
-            };
-            _ = child_record_batch_filters.insert(
-                ArrowPayloadType::SpanEventAttrs,
-                update_child_record_batch_filter(
-                    span_event_attrs_record_batch,
-                    span_event_ids_column,
-                    &span_event_attr_filter,
-                    &span_event_filter,
-                )?,
-            );
+        if let Some(span_attrs) = traces_payload.get(ArrowPayloadType::SpanAttrs) {
+            child_filters.push((
+                ArrowPayloadType::SpanAttrs,
+                new_child_record_batch_filter(span_attrs, span_ids()?, span_filter)?,
+            ));
         }
 
-        if let Some(span_link_attrs_record_batch) = span_link_attrs
-            && let Some(link_filter) = &span_link_filter
-        {
-            let span_link_ids_column = if let Some(span_links_record_batch) = span_links {
-                get_required_array(span_links_record_batch, consts::ID)?
-            } else {
-                return Err(Error::UnexpectedRecordBatchState {
-                    reason: "Span Link Attribute Record Batch found without Span Link Record Batch"
-                        .to_string(),
-                });
-            };
-            _ = child_record_batch_filters.insert(
-                ArrowPayloadType::SpanLinkAttrs,
-                update_child_record_batch_filter(
-                    span_link_attrs_record_batch,
-                    span_link_ids_column,
-                    &span_link_attr_filter,
-                    link_filter,
-                )?,
-            );
+        if let Some(span_events) = traces_payload.get(ArrowPayloadType::SpanEvents) {
+            let event_filter = keep_matching(
+                new_child_record_batch_filter(span_events, span_ids()?, span_filter)?,
+                include_events,
+            )?;
+            if let Some(event_attrs) = traces_payload.get(ArrowPayloadType::SpanEventAttrs) {
+                let event_ids = get_required_array(span_events, consts::ID)?;
+                child_filters.push((
+                    ArrowPayloadType::SpanEventAttrs,
+                    new_child_record_batch_filter(event_attrs, event_ids, &event_filter)?,
+                ));
+            }
+            child_filters.push((ArrowPayloadType::SpanEvents, event_filter));
         }
 
-        Ok((span_filter, child_record_batch_filters))
+        if let Some(span_links) = traces_payload.get(ArrowPayloadType::SpanLinks) {
+            let link_filter = keep_matching(
+                new_child_record_batch_filter(span_links, span_ids()?, span_filter)?,
+                include_links,
+            )?;
+            if let Some(link_attrs) = traces_payload.get(ArrowPayloadType::SpanLinkAttrs) {
+                let link_ids = get_required_array(span_links, consts::ID)?;
+                child_filters.push((
+                    ArrowPayloadType::SpanLinkAttrs,
+                    new_child_record_batch_filter(link_attrs, link_ids, &link_filter)?,
+                ));
+            }
+            child_filters.push((ArrowPayloadType::SpanLinks, link_filter));
+        }
+
+        Ok(child_filters)
     }
 }
 
@@ -505,103 +245,121 @@ impl TraceMatchProperties {
         }
     }
 
-    /// create filter takes a traces_payload and returns the filters for each of the record batches, also takes a invert flag to determine if the filters will be inverted
-    pub fn create_filters(
+    /// Matches spans against the criteria this rule configures, combined by
+    /// `mode`. Criteria that are not configured do not affect the result. A span
+    /// with no rows in a child batch does not match criteria on that batch.
+    fn match_spans(
         &self,
         traces_payload: &OtapArrowRecords,
-        invert: bool,
-    ) -> Result<(
-        BooleanArray,
-        BooleanArray,
-        BooleanArray,
-        BooleanArray,
-        BooleanArray,
-        BooleanArray,
-    )> {
-        let (
-            mut resource_attr_filter,
-            mut span_filter,
-            mut span_attr_filter,
-            mut span_event_filter,
-            mut span_event_attr_filter,
-            mut span_link_attr_filter,
-        ) = (
-            get_resource_attr_filter(traces_payload, &self.resource_attributes)?,
-            self.get_span_filter(traces_payload)?,
-            get_attr_filter(
+        mode: MatchMode,
+    ) -> Result<SpanMatches> {
+        let spans = traces_payload
+            .get(ArrowPayloadType::Spans)
+            .ok_or_else(|| Error::SpanRecordNotFound {})?;
+        let num_spans = spans.num_rows();
+        let span_ids = spans.column_by_name(consts::ID);
+        let mut matched = mode.empty(num_spans);
+
+        if !self.resource_attributes.is_empty() {
+            let resource_ids = get_optional_array_from_struct_array_from_record_batch(
+                spans,
+                consts::RESOURCE,
+                consts::ID,
+            )?;
+            let criterion = records_with_matching_resource(
+                traces_payload,
+                &self.resource_attributes,
+                resource_ids,
+                num_spans,
+            )?;
+            matched = mode.combine(&matched, &criterion)?;
+        }
+
+        if !self.span_names.is_empty() {
+            matched = mode.combine(&matched, &self.get_span_filter(traces_payload)?)?;
+        }
+
+        if !self.span_attributes.is_empty() {
+            let criterion = parents_with_matching_attrs(
                 traces_payload,
                 &self.span_attributes,
                 ArrowPayloadType::SpanAttrs,
-            )?,
-            self.get_span_event_filter(traces_payload)?,
-            get_attr_filter(
+                span_ids,
+                num_spans,
+            )?;
+            matched = mode.combine(&matched, &criterion)?;
+        }
+
+        let mut events = None;
+        if !self.event_names.is_empty() || !self.event_attributes.is_empty() {
+            let criterion = match traces_payload.get(ArrowPayloadType::SpanEvents) {
+                Some(span_events) => {
+                    let event_matches = self.match_events(traces_payload, span_events, mode)?;
+                    let criterion =
+                        spans_with_matching_children(span_events, span_ids, &event_matches)?;
+                    events = Some(event_matches);
+                    criterion
+                }
+                None => BooleanArray::from(BooleanBuffer::new_unset(num_spans)),
+            };
+            matched = mode.combine(&matched, &criterion)?;
+        }
+
+        let mut links = None;
+        if !self.link_attributes.is_empty() {
+            let criterion = match traces_payload.get(ArrowPayloadType::SpanLinks) {
+                Some(span_links) => {
+                    let link_matches = parents_with_matching_attrs(
+                        traces_payload,
+                        &self.link_attributes,
+                        ArrowPayloadType::SpanLinkAttrs,
+                        span_links.column_by_name(consts::ID),
+                        span_links.num_rows(),
+                    )?;
+                    let criterion =
+                        spans_with_matching_children(span_links, span_ids, &link_matches)?;
+                    links = Some(link_matches);
+                    criterion
+                }
+                None => BooleanArray::from(BooleanBuffer::new_unset(num_spans)),
+            };
+            matched = mode.combine(&matched, &criterion)?;
+        }
+
+        Ok(SpanMatches {
+            spans: matched,
+            events,
+            links,
+        })
+    }
+
+    /// Matches span events against this rule's event name and event attribute
+    /// criteria, combined by `mode`.
+    fn match_events(
+        &self,
+        traces_payload: &OtapArrowRecords,
+        span_events: &RecordBatch,
+        mode: MatchMode,
+    ) -> Result<BooleanArray> {
+        let num_events = span_events.num_rows();
+        let mut matched = mode.empty(num_events);
+
+        if !self.event_names.is_empty() {
+            matched = mode.combine(&matched, &self.get_span_event_filter(traces_payload)?)?;
+        }
+
+        if !self.event_attributes.is_empty() {
+            let criterion = parents_with_matching_attrs(
                 traces_payload,
                 &self.event_attributes,
                 ArrowPayloadType::SpanEventAttrs,
-            )?,
-            get_attr_filter(
-                traces_payload,
-                &self.link_attributes,
-                ArrowPayloadType::SpanLinkAttrs,
-            )?,
-            // self.get_span_event_attr_filter(traces_payload)?,
-            // self.get_span_link_attr_filter(traces_payload)?,
-        );
-
-        // invert flag depending on whether we are excluding or including
-        if invert {
-            // default filter is all true
-
-            // if no resource_attributes to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.resource_attributes.is_empty() {
-                resource_attr_filter =
-                    arrow::compute::not(&resource_attr_filter).expect("not doesn't fail");
-            }
-
-            // if no span_names to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.span_names.is_empty() {
-                span_filter = arrow::compute::not(&span_filter).expect("not doesn't fail");
-            }
-
-            // if no span_attributes to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.span_attributes.is_empty() {
-                span_attr_filter =
-                    arrow::compute::not(&span_attr_filter).expect("not doesn't fail");
-            }
-
-            // if no event_names to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.event_names.is_empty() {
-                span_event_filter =
-                    arrow::compute::not(&span_event_filter).expect("not doesn't fail");
-            }
-
-            // if no event_attributes to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.event_attributes.is_empty() {
-                span_event_attr_filter =
-                    arrow::compute::not(&span_event_attr_filter).expect("not doesn't fail");
-            }
-
-            // if no link_attributes to filter on are defined then we can ignore them
-            // that is we will resort to the default filter otherwise we can invert if the flag is set
-            if !self.link_attributes.is_empty() {
-                span_link_attr_filter =
-                    arrow::compute::not(&span_link_attr_filter).expect("not doesn't fail");
-            }
+                span_events.column_by_name(consts::ID),
+                num_events,
+            )?;
+            matched = mode.combine(&matched, &criterion)?;
         }
 
-        Ok((
-            resource_attr_filter,
-            span_filter,
-            span_attr_filter,
-            span_event_filter,
-            span_event_attr_filter,
-            span_link_attr_filter,
-        ))
+        Ok(matched)
     }
 
     /// Creates a booleanarray that will filter a span record batch based on the
@@ -674,6 +432,39 @@ impl TraceMatchProperties {
 
         Ok(nulls_to_false(&filter))
     }
+}
+
+/// The result of matching spans against one rule.
+struct SpanMatches {
+    /// Spans that match the rule.
+    spans: BooleanArray,
+    /// Events that match the rule's event criteria, when it has any and the
+    /// batch has events.
+    events: Option<BooleanArray>,
+    /// Links that match the rule's link criteria, when it has any and the batch
+    /// has links.
+    links: Option<BooleanArray>,
+}
+
+/// Selects the spans that have at least one row in `children` (events or links)
+/// selected by `child_matches`. Spans with no such rows are not selected.
+fn spans_with_matching_children(
+    children: &RecordBatch,
+    span_ids: Option<&arrow::array::ArrayRef>,
+    child_matches: &BooleanArray,
+) -> Result<BooleanArray> {
+    let span_ids = span_ids.ok_or_else(|| Error::ColumnNotFound {
+        name: consts::ID.into(),
+    })?;
+    new_parent_record_batch_filter(children, span_ids, child_matches)
+}
+
+/// Restricts `filter` to the rows also selected by `matches`, when given.
+fn keep_matching(filter: BooleanArray, matches: Option<&BooleanArray>) -> Result<BooleanArray> {
+    let Some(matches) = matches else {
+        return Ok(filter);
+    };
+    arrow::compute::and(&filter, matches).map_err(|e| Error::ColumnLengthMismatch { source: e })
 }
 
 #[cfg(test)]
@@ -814,6 +605,165 @@ mod test {
                 ..Default::default()
             }],
         }));
+        assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
+    }
+
+    /// Scenario: An exclude rule on a span attribute runs over a batch where only
+    /// some spans carry that attribute, some carry no attributes at all, and only
+    /// one span has an event (so the SpanEvents table exists but most spans have
+    /// no rows in it). This mirrors real recorded traffic, where ~98% of spans
+    /// lack `url.path`.
+    /// Guarantees: Only the span whose attribute matches is removed; spans that
+    /// lack the attribute, lack attributes entirely, or lack events are kept.
+    #[test]
+    fn test_filter_exclude_span_attribute_keeps_spans_without_match() {
+        use crate::otap::filter::ValueMatcher;
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use crate::proto::opentelemetry::trace::v1::span::Event;
+
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            vec![AttrMatcher {
+                key: "url.path".into(),
+                value: ValueMatcher::String(Pattern::Exact("/health".into())),
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let spans = vec![
+            // kept: has the key with a different value, no events
+            Span::build()
+                .name("other_path")
+                .attributes(vec![KeyValue::new(
+                    "url.path",
+                    AnyValue::new_string("/foo"),
+                )])
+                .finish(),
+            // kept: unrelated attribute only, has an event
+            Span::build()
+                .name("unrelated_attr")
+                .attributes(vec![KeyValue::new(
+                    "http.method",
+                    AnyValue::new_string("GET"),
+                )])
+                .events(vec![Event::build().name("event").finish()])
+                .finish(),
+            // kept: no attributes, no events
+            Span::build().name("bare").finish(),
+            // removed: matches the exclude rule
+            Span::build()
+                .name("health")
+                .attributes(vec![KeyValue::new(
+                    "url.path",
+                    AnyValue::new_string("/health"),
+                )])
+                .finish(),
+        ];
+
+        let traces_data = TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: spans.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(traces_data));
+        // The filter processor normalizes ids before filtering; do the same.
+        input.decode_transport_optimized_ids().unwrap();
+        let (result, spans_consumed, spans_filtered) = filter.filter(input).unwrap();
+
+        assert_eq!(spans_consumed, 4);
+        assert_eq!(spans_filtered, 1);
+
+        let expected = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: spans[0..3].to_vec(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+
+        assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
+    }
+
+    /// Scenario: An exclude rule on a span attribute runs over a span that carries
+    /// the matching attribute alongside other attributes, as real `/health`
+    /// spans do.
+    /// Guarantees: The span is removed because one of its attributes matches,
+    /// regardless of its other attributes.
+    #[test]
+    fn test_filter_exclude_span_attribute_removes_match_among_other_attrs() {
+        use crate::otap::filter::ValueMatcher;
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            vec![AttrMatcher {
+                key: "url.path".into(),
+                value: ValueMatcher::String(Pattern::Exact("/health".into())),
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let spans = vec![
+            // kept
+            Span::build()
+                .name("other_path")
+                .attributes(vec![
+                    KeyValue::new("url.path", AnyValue::new_string("/foo")),
+                    KeyValue::new("http.method", AnyValue::new_string("GET")),
+                ])
+                .finish(),
+            // removed: url.path matches even though http.method does not
+            Span::build()
+                .name("health")
+                .attributes(vec![
+                    KeyValue::new("url.path", AnyValue::new_string("/health")),
+                    KeyValue::new("http.method", AnyValue::new_string("GET")),
+                ])
+                .finish(),
+        ];
+
+        let traces_data = TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: spans.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(traces_data));
+        input.decode_transport_optimized_ids().unwrap();
+        let (result, spans_consumed, spans_filtered) = filter.filter(input).unwrap();
+
+        assert_eq!(spans_consumed, 2);
+        assert_eq!(spans_filtered, 1);
+
+        let expected = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: spans[0..1].to_vec(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+
         assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
     }
 }
