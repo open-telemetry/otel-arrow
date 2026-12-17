@@ -35,6 +35,8 @@ use otel_arrow_dfe_engine::testing::{receiver::TestRuntime, test_node, test_pipe
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_telemetry::metrics::MetricValue;
+use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -1364,8 +1366,8 @@ const ES_MANIFEST_EVENT_ID: i64 = 0xFFFE;
 /// Guarantees: Payload events are decoded from the in-band manifest (event
 /// name from `symbol`, typed attributes including `byte[]`), the provider
 /// name comes from each event's metadata (distinct manifest and TraceLogging
-/// names under one GUID), the TraceLogging event still decodes, and no
-/// manifest chunk is forwarded as a log record.
+/// names under one GUID), the TraceLogging event still decodes, manifest
+/// chunks are counted but never forwarded, and no pass reports decode errors.
 #[test]
 #[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
 fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
@@ -1395,7 +1397,8 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
     let receiver = EtwReceiver::from_config(pipeline_ctx, &config_json)
         .expect("EtwReceiver::from_config should succeed (Administrator required)");
 
-    let test_runtime = TestRuntime::<OtapPdata>::new();
+    let (reports, reporter) = MetricsReporter::create_new_and_receiver(64);
+    let test_runtime = TestRuntime::<OtapPdata>::new().with_metrics_reporter(reporter);
     let node_config = Arc::new(NodeUserConfig::new_receiver_config(ETW_RECEIVER_URN));
     let receiver_wrapper = ReceiverWrapper::local(
         receiver,
@@ -1413,6 +1416,32 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
             })) as Pin<Box<dyn Future<Output = ()>>>
         })
         .run_validation(eventsource_validation(provider_name));
+
+    // Include every snapshot so a successful resend cannot mask an earlier failure.
+    let snapshots: Vec<_> = reports
+        .try_iter()
+        .filter(|snapshot| snapshot.descriptor().name == "receiver.etw.decode")
+        .collect();
+    assert!(!snapshots.is_empty(), "missing ETW decode metrics");
+    let total = |name: &str| {
+        snapshots
+            .iter()
+            .map(|snapshot| {
+                let index = snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|field| field.name == name)
+                    .unwrap_or_else(|| panic!("missing decode counter {name}"));
+                let MetricValue::U64(value) = snapshot.get_metrics()[index] else {
+                    panic!("expected unsigned decode counter {name}");
+                };
+                value
+            })
+            .sum::<u64>()
+    };
+    assert!(total("manifest.events") > 0, "no manifest chunks counted");
+    assert_eq!(total("errors"), 0, "unexpected ETW decode failures");
 }
 
 /// Runs `body`, then always sends `DrainIngress` + `Shutdown` (re-raising a

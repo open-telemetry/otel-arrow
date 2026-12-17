@@ -21,7 +21,7 @@
 //! * `receiver.etw.events.received`: Ingress denominator, counted in the ETW event callback before channel enqueue.
 //! * `receiver.etw.events.forwarded`: Events handed off to the next pipeline stage in batches.
 //! * `receiver.etw.decode.errors`: TDH decoding failures. Events that fail decoding are still forwarded with empty fields where possible.
-//! * `receiver.etw.decode.manifest.events`: EventSource in-band manifest chunk events consumed as schema metadata. They are **not** log records, are never forwarded, and are excluded from `events.received`.
+//! * `receiver.etw.decode.manifest.events`: EventSource manifest chunks seen, including rejected chunks. They are never forwarded or counted in `events.received` or `decode.errors`.
 //! * `receiver.etw.session.events.lost`: Kernel buffer overrun before the receiver saw the events.
 //! * `receiver.etw.session.buffers.written`: Kernel buffers written by the session.
 //! * `receiver.etw.session.buffers.lost`: Kernel buffers lost, split by `delivery="real_time"` vs `delivery="log_file"`.
@@ -44,8 +44,8 @@ use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 )]
 #[derive(Debug, Default, Clone)]
 pub(super) struct EtwEventMetrics {
-    /// Total events produced/received by the session before channel enqueue.
-    /// This is the ingress denominator and authoritative total.
+    /// Events received before channel enqueue, excluding EventSource manifest chunks.
+    /// This is the ingress denominator.
     #[metric(unit = "{event}")]
     pub(super) received: Counter<u64>,
 
@@ -66,8 +66,8 @@ pub(super) struct EtwDecodeMetrics {
     #[metric(unit = "{event}")]
     pub(super) errors: Counter<u64>,
 
-    /// EventSource in-band manifest chunk events consumed as schema metadata.
-    /// These are never forwarded and are not counted in `events.received`.
+    /// EventSource manifest chunks seen, including rejected chunks.
+    /// Chunks are never forwarded or counted in `events.received` or `decode.errors`.
     #[metric(unit = "{event}")]
     pub(super) manifest_events: Counter<u64>,
 }

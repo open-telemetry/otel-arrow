@@ -22,8 +22,8 @@ metrics:
       metric_set: receiver.etw.decode
       availability: all (feature = "etw" , target_os = "windows")
 - name: receiver.etw.decode.manifest.events
-  brief: EventSource in-band manifest chunk events consumed as schema metadata. These are never forwarded
-    and are not counted in `events.received`.
+  brief: EventSource manifest chunks seen, including rejected chunks. Chunks are never forwarded or counted
+    in `events.received` or `decode.errors`.
   instrument: counter
   unit: '{event}'
   stability: development

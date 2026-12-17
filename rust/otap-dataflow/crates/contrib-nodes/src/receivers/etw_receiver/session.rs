@@ -324,9 +324,7 @@ pub struct EtwEventData {
     pub level: u8,
     /// Keywords from the event descriptor.
     pub keywords: u64,
-    /// TraceLogging event name discovered via TDH (e.g. `"AppStarted"`).
-    ///
-    /// Empty for manifest-based events or when TDH decoding fails.
+    /// Event name from TDH or the in-band manifest, empty if unavailable.
     pub event_name: String,
     /// Activity ID from the event header for correlating related events, in
     /// canonical byte order.
@@ -336,11 +334,7 @@ pub struct EtwEventData {
     /// Value of the `EVENT_HEADER_EXT_TYPE_CONTAINER_ID` extended data item, if
     /// present. This is not the containerd/CRI container ID.
     pub source_container_id: Option<String>,
-    /// TDH-decoded event payload fields.
-    ///
-    /// Populated for TraceLogging / TraceLoggingDynamic events whose schema
-    /// can be discovered via TDH.  Empty for manifest-based events (which
-    /// will be supported in a future extension) or when decoding fails.
+    /// Payload fields decoded via TDH or the in-band manifest, empty on failure.
     pub decoded_fields: Vec<DecodedField>,
 }
 
@@ -1052,11 +1046,9 @@ fn decode_utf16le(data: &[u8]) -> String {
 /// Called during the `ProcessTrace` callback while the `EVENT_RECORD` (and its
 /// `UserData`) is still valid. `fields_with_data` reads only within the payload
 /// slice and yields an empty slice for any field (and all following) whose
-/// length can't be resolved. It cannot panic here because TDH emits only
-/// fixed / string / counted-array (u16- or u32-length-prefixed) layouts, never
-/// the `__rel_loc`/`__data_loc` types that hit `todo!()` in
-/// `get_data_with_offset_direct`. So no `catch_unwind` is needed in this
-/// `extern "system"` callback.
+/// length can't be resolved. TDH uses fixed-size fields, strings and
+/// u16-prefixed arrays. Only the in-band EventSource decoder produces
+/// u32-prefixed arrays for `byte[]` fields.
 fn extract_decoded_fields(
     format: &one_collect::event::EventFormat,
     event_data: &[u8],
@@ -1094,8 +1086,8 @@ fn is_manifest_metadata_error(error: &TdhDecodeError) -> bool {
 /// total with no happens-before relationship to other state.
 #[derive(Debug, Default)]
 pub(super) struct SessionWideMetrics {
-    /// Every event the `ProcessTrace` callback observed from the trace
-    /// session, counted *before* any per-core channel send is attempted.
+    /// Events observed by `ProcessTrace` excluding EventSource manifest chunks,
+    /// counted before any per-core channel send is attempted.
     /// Published as `events.received` (`receiver.etw.events.received`) in the metric set.
     ///
     /// This is the producer-side ingress denominator. The slow-worker drop

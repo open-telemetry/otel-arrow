@@ -46,9 +46,16 @@
 //! they emit in-band (no OS registration needed). The manifest is written at
 //! level `LogAlways` with keywords `0x00FF_FFFF_FFFF_FFFF`, so it is delivered
 //! at any configured `level` and for any `keywords` mask except one that only
-//! uses the top eight (channel) bits. It is sent when the session enables the
-//! provider; if ETW loses those events, payload events stay undecoded (and
-//! count as `decode.errors`) until the process re-sends its manifest.
+//! uses the top eight (channel) bits. The provider sends it when enabled.
+//! An `event_ids` allow-list that omits `0xFFFE` (65534) filters out the
+//! manifest chunks, leaving only the OS-registered schema for these events.
+//!
+//! Until the process's in-band manifest is complete, the decoder falls back
+//! to Windows TDH. A registered event might be named `Request` by TDH but
+//! `RequestStart` by the in-band manifest. If neither schema is available,
+//! the receiver emits `etw.<id>` with no decoded fields and counts a decode
+//! error. Route manifest-mode events by `etw.provider.id` and `etw.event.id`
+//! rather than by name.
 //!
 //! The optional `etw.provider.name` attribute uses the name decoded from the
 //! current event. If that name is unavailable, the receiver uses the configured

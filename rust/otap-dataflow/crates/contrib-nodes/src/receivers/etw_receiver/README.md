@@ -74,6 +74,9 @@ For EventSource providers that send their manifest in-band and run on .NET
 versions earlier than 8, source-container tracking can push large manifest
 events over ETW's size limit, and they are then lost
 ([dotnet/runtime#87255](https://github.com/dotnet/runtime/issues/87255)).
+Without a matching manifest registered on the host, losing even one chunk
+leaves payloads undecoded until the process sends a complete manifest again.
+The receiver still forwards event headers and counts decode errors.
 Upgrade these providers to .NET 8 or later before enabling container collection.
 TraceLogging providers do not use these in-band manifest events. Tracking still
 adds metadata to every event, so ETW's general event-size limit applies to them
@@ -96,11 +99,11 @@ The following table lists the telemetry emitted by this receiver. All metric set
 
 | Scope | Instrument | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
-| `receiver.etw.events` | `received` | `{event}` | None | Total ETW events produced/received by the session before channel enqueue (ingress denominator). |
+| `receiver.etw.events` | `received` | `{event}` | None | ETW events received before channel enqueue, excluding EventSource manifest chunks (ingress denominator). |
 | `receiver.etw.events` | `forwarded` | `{event}` | None | ETW events successfully handed off to the next pipeline stage in batches (not guaranteed delivery to final backend). |
 | `receiver.etw.drops` | `events` | `{event}` | `reason` | Number of events dropped at the receiver boundary. Values: `slow_worker` (internal channel backpressure), `forward_failed` (batch build or forward error), and `memory_pressure` (reserved/not currently recorded; the receiver does not implement memory-pressure shedding). |
 | `receiver.etw.decode` | `errors` | `{event}` | None | Number of ETW events that failed TDH decode/parsing. Decode-failed events remain eligible for forwarding downstream with empty decoded fields (successful forwarding is not guaranteed), so they are counted under `received` and (if handed off) `forwarded`. |
-| `receiver.etw.decode` | `manifest.events` | `{event}` | None | .NET `EventSource` in-band manifest chunk events consumed as schema metadata. They are never forwarded and are **not** counted under `received`. |
+| `receiver.etw.decode` | `manifest.events` | `{event}` | None | .NET `EventSource` manifest chunks seen, including rejected chunks. This does not count successful manifest loads. Chunks are never forwarded or counted under `received` or `errors`. |
 | `receiver.etw.session` | `events.lost` | `{event}` | None | Number of events lost inside Windows kernel ETW buffers before delivery (buffer overrun). |
 | `receiver.etw.session` | `buffers.written` | `{buffer}` | None | Total number of kernel ETW buffers written by the session (activity/throughput denominator). |
 | `receiver.etw.session` | `buffers.lost` | `{buffer}` | `delivery` | Number of kernel ETW buffers lost, distinguishing real-time consumer delivery (`real_time`) from trace-log-file output (`log_file`). |
