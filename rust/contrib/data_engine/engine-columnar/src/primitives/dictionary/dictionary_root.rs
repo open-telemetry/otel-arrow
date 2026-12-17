@@ -251,6 +251,7 @@ impl<'a> Dictionary<'a> {
 
     /// Replaces selected rows without changing the dictionary's key type or row count.
     /// Unconvertible sources and replacements become null; only referenced entries warn.
+    /// Full replacements retain only referenced replacement values, not overwritten source values.
     /// Unused value slots are reclaimed before materialized key overflow makes rows null and warns per affected row.
     /// Empty filters can reuse unchanged keys and null-free interned value sets.
     /// Sparse filters can initialize unchanged keys in bulk when normalization preserves their indexes.
@@ -478,27 +479,128 @@ where
             key_filter,
             values,
         )
+    } else if key_filter.is_none() {
+        with_full_replacements::<K, _>(diagnostic_receiver, source_keys, source_values, values)
     } else {
-        let value_count = values.values().len();
-        let selected_count = selected_update_count(source_keys.len().min(values.len()), key_filter);
-        if value_count > 0 && value_count as u64 <= selected_count / 4 {
-            with_values_typed_impl::<K, TDiagnostics, false, true>(
-                diagnostic_receiver,
-                source_keys,
-                source_values,
-                key_filter,
-                values,
-            )
-        } else {
-            with_values_typed_impl::<K, TDiagnostics, false, false>(
-                diagnostic_receiver,
-                source_keys,
-                source_values,
-                key_filter,
-                values,
-            )
-        }
+        with_indexed_replacements::<K, _>(
+            diagnostic_receiver,
+            source_keys,
+            source_values,
+            key_filter,
+            values,
+        )
     }
+}
+
+fn with_indexed_replacements<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    source_keys: DictionaryKeyArray,
+    source_values: DictionaryValueArray<'a>,
+    key_filter: Option<&RoaringBitmap>,
+    values: &Dictionary<'a>,
+) -> Dictionary<'a>
+where
+    DictionaryKeyArray: From<PrimitiveArray<K>>,
+{
+    let value_count = values.values().len();
+    let selected_count = selected_update_count(source_keys.len().min(values.len()), key_filter);
+    if value_count > 0 && value_count as u64 <= selected_count / 4 {
+        with_values_typed_impl::<K, TDiagnostics, false, true>(
+            diagnostic_receiver,
+            source_keys,
+            source_values,
+            key_filter,
+            values,
+        )
+    } else {
+        with_values_typed_impl::<K, TDiagnostics, false, false>(
+            diagnostic_receiver,
+            source_keys,
+            source_values,
+            key_filter,
+            values,
+        )
+    }
+}
+
+// Keep full-replacement normalization out of the sparse-update kernel's stack frame.
+#[inline(never)]
+fn with_full_replacements<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    source_keys: DictionaryKeyArray,
+    source_values: DictionaryValueArray<'a>,
+    values: &Dictionary<'a>,
+) -> Dictionary<'a>
+where
+    DictionaryKeyArray: From<PrimitiveArray<K>>,
+{
+    let key_length = source_keys.len();
+    let key_data_type = source_keys.data_type();
+    if key_length == 0 {
+        return Dictionary::new_null(key_data_type, 0);
+    }
+    // Preserve source conversion warnings even though every source row is overwritten.
+    if diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+        && matches!(&source_values, DictionaryValueArray::Array(values) if values.is_fallible_conversion())
+    {
+        collect_update_values(diagnostic_receiver, &source_keys, source_values);
+    } else {
+        drop(source_values);
+    }
+    drop(source_keys);
+    if matches!(values.keys(), DictionaryKeyArray::UniqueValues(_)) {
+        let replacement_keys = DictionaryKeyArray::new_unique_values(
+            values.keys().data_type(),
+            key_length.min(values.len()),
+        );
+        let (replacements, lookup) = collect_update_values(
+            diagnostic_receiver,
+            &replacement_keys,
+            values.values().clone(),
+        );
+        return with_interned_replacements::<K, _>(
+            diagnostic_receiver,
+            key_data_type,
+            key_length,
+            &replacement_keys,
+            replacements,
+            lookup,
+        );
+    }
+    // Oversized tables must still be interned in row order before checking key capacity.
+    if let DictionaryValueArray::Set(replacements) = values.values()
+        && replacements.len() <= key_length
+        && !replacements.contains(&ValueOrRef::Null)
+        && K::Native::from_usize(replacements.len().saturating_sub(1)).is_some()
+    {
+        return with_interned_replacements::<K, _>(
+            diagnostic_receiver,
+            key_data_type,
+            key_length,
+            values.keys(),
+            replacements.clone(),
+            None,
+        );
+    }
+    with_indexed_replacements::<K, _>(
+        diagnostic_receiver,
+        DictionaryKeyArray::SingleValue {
+            data_type: key_data_type,
+            length: key_length,
+            value_index: None,
+        },
+        DictionaryValueArray::Set(Rc::default()),
+        None,
+        values,
+    )
 }
 
 fn with_values_typed_impl<
@@ -537,7 +639,7 @@ where
     }
 
     let (mut source_values, source_value_lookup) =
-        collect_update_source_values(diagnostic_receiver, &source_keys, source_values);
+        collect_update_values(diagnostic_receiver, &source_keys, source_values);
     if key_filter.is_some_and(RoaringBitmap::is_empty)
         && (source_values.is_empty()
             || (source_value_lookup.is_none()
@@ -642,6 +744,66 @@ where
         Dictionary::new_unvalidated(
             key_builder.finish().into(),
             DictionaryValueArray::Set(source_values),
+        )
+    }
+}
+
+fn with_interned_replacements<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    key_data_type: DictionaryKeyType,
+    key_length: usize,
+    replacement_keys: &DictionaryKeyArray,
+    replacement_values: Rc<ValueOrRefSet<'a>>,
+    replacement_value_lookup: IndexLookup,
+) -> Dictionary<'a>
+where
+    DictionaryKeyArray: From<PrimitiveArray<K>>,
+{
+    if replacement_values.is_empty() {
+        return Dictionary::new_null(key_data_type, key_length);
+    }
+    let mut referenced = BooleanBufferBuilder::new(replacement_values.len());
+    referenced.append_n(replacement_values.len(), false);
+    let mut referenced_count = 0;
+    let keys = collect_key_indexes::<K, _>(
+        diagnostic_receiver,
+        (0..key_length).map(|row| {
+            let index = replacement_keys
+                .get_value_index_for_key_index(row)
+                .and_then(|index| match &replacement_value_lookup {
+                    Some(lookup) => lookup.get(index).copied().flatten(),
+                    None => Some(index),
+                })
+                .filter(|index| *index < replacement_values.len());
+            if let Some(index) = index
+                && referenced_count < replacement_values.len()
+                && !referenced.get_bit(index)
+            {
+                referenced.set_bit(index, true);
+                referenced_count += 1;
+            }
+            Ok(index)
+        }),
+    );
+    if referenced_count < replacement_values.len() {
+        return compact_update_values(
+            diagnostic_receiver,
+            keys.finish(),
+            replacement_values,
+            Vec::new(),
+        );
+    }
+    if replacement_values.len() == 1 && !keys.has_nulls() {
+        return Dictionary::new_scalar(key_data_type, key_length, replacement_values[0].clone());
+    }
+    unsafe {
+        Dictionary::new_unvalidated(
+            keys.finish().into(),
+            DictionaryValueArray::Set(replacement_values),
         )
     }
 }
@@ -766,7 +928,7 @@ fn update_key_indexes(
     all_keys.chain(sparse_keys)
 }
 
-fn collect_update_source_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+fn collect_update_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: &DictionaryKeyArray,
     values: DictionaryValueArray<'a>,
@@ -947,7 +1109,7 @@ where
     }
 
     let (mut source_values, source_value_lookup) =
-        collect_update_source_values(&bound_receiver, &source_keys, source_values);
+        collect_update_values(&bound_receiver, &source_keys, source_values);
     if source_values.is_empty() {
         return Dictionary::new_null(source_keys.data_type(), key_length);
     }
@@ -1935,6 +2097,309 @@ mod tests {
             }
         }
         assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Repeated full indexed replacements write fresh strings, nulls, and missing rows over owned or shared Vec/Set sources.
+    /// Guarantees: Only referenced non-null replacements occupy output slots, without changing row counts, key types, or shared inputs.
+    #[test]
+    fn full_replacements_keep_only_referenced_values() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        for rows in [1_usize, 8] {
+            for interned in [false, true] {
+                for shared in [false, true] {
+                    let initial = (0..rows)
+                        .map(|row| {
+                            ValueOrRef::String(StringValueOrRef::new_owned(format!(
+                                "initial-{row}"
+                            )))
+                        })
+                        .collect::<Vec<_>>();
+                    let values = if interned {
+                        initial
+                            .iter()
+                            .cloned()
+                            .collect::<ValueOrRefSet<'_>>()
+                            .into()
+                    } else {
+                        initial.clone().into()
+                    };
+                    let mut source =
+                        Dictionary::new_unique_values(DictionaryKeyType::Int32, values);
+                    let shared_source = shared.then(|| source.clone());
+                    for generation in 0..16 {
+                        let replacement_rows = rows.saturating_sub(generation % 3);
+                        let expected = (0..rows)
+                            .map(|row| {
+                                if row >= replacement_rows || row % 4 == 3 {
+                                    ValueOrRef::Null
+                                } else {
+                                    ValueOrRef::String(StringValueOrRef::new_owned(format!(
+                                        "replacement-{generation}-{row}"
+                                    )))
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        let mut values = expected[..replacement_rows].to_vec();
+                        values.push(map_value(ValueOrRef::Integer(-1)));
+                        let replacement = Dictionary::new(
+                            DictionaryKeyArray::new_unique_values(
+                                DictionaryKeyType::Int16,
+                                replacement_rows,
+                            ),
+                            values.into(),
+                        )
+                        .unwrap();
+                        source =
+                            source.with_values(&receiver.bind(&expression), None, &replacement);
+                        assert_eq!(source.len(), rows);
+                        assert_eq!(source.keys().data_type(), DictionaryKeyType::Int32);
+                        assert_eq!(
+                            source.values().len(),
+                            expected
+                                .iter()
+                                .filter(|value| !matches!(value, ValueOrRef::Null))
+                                .count(),
+                        );
+                        for (row, value) in expected.iter().enumerate() {
+                            assert_eq!(source.get_value(row).as_ref(), Ok(value));
+                        }
+                    }
+                    if let Some(shared_source) = shared_source {
+                        for (row, value) in initial.iter().enumerate() {
+                            assert_eq!(shared_source.get_value(row).as_ref(), Ok(value));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Full indexed writes replace nested containers held only by a consumed Vec/Set source.
+    /// Guarantees: The latest result does not keep obsolete source containers and their nested allocations alive.
+    #[test]
+    fn full_replacements_release_obsolete_nested_values() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        for interned in [false, true] {
+            let old = map_value(array_value(vec![map_value(ValueOrRef::Integer(1))]));
+            let ValueOrRef::Map(MapValueOrRef::Owned(map)) = &old else {
+                panic!("fixture must own its map");
+            };
+            let obsolete = Rc::downgrade(map);
+            let values = vec![old, map_value(ValueOrRef::Integer(2))];
+            let values = if interned {
+                values.into_iter().collect::<ValueOrRefSet<'_>>().into()
+            } else {
+                values.into()
+            };
+            let source = Dictionary::new_unique_values(DictionaryKeyType::Int32, values);
+            let replacement = Dictionary::new_unique_values(
+                DictionaryKeyType::Int8,
+                vec![
+                    map_value(ValueOrRef::Integer(3)),
+                    array_value(vec![ValueOrRef::Integer(4)]),
+                ]
+                .into(),
+            );
+            let output = source.with_values(&receiver.bind(&expression), None, &replacement);
+            assert!(obsolete.upgrade().is_none());
+            for row in 0..2 {
+                assert_eq!(output.get_value(row), replacement.get_value(row));
+            }
+        }
+        assert!(diagnostics.borrow().is_empty());
+    }
+
+    /// Scenario: Full indexed writes replace fallible Arrow sources, including implicit prefixes, with null, invalid, and missing replacements.
+    /// Guarantees: Rebuilding the output preserves referenced-entry warning counts and levels without retaining overwritten values.
+    #[test]
+    fn full_replacements_preserve_source_and_replacement_diagnostics() {
+        for (implicit, replacement_implicit) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                let expression = NullScalarExpression::new(QueryLocation::new_fake());
+                let diagnostics = RefCell::new(vec![]);
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let keys = if implicit {
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 4)
+                } else {
+                    Int8Array::from(vec![Some(0), Some(0), Some(1), None]).into()
+                };
+                let source = Dictionary::new(
+                    keys,
+                    UInt64Array::from(vec![u64::MAX, 5, u64::MAX, 5, u64::MAX]).into(),
+                )
+                .unwrap();
+                let replacement_keys = if replacement_implicit {
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int16, 3)
+                } else {
+                    Int16Array::from(vec![Some(0), Some(1), None]).into()
+                };
+                let replacement = Dictionary::new(
+                    replacement_keys,
+                    UInt64Array::from(vec![u64::MAX, 7, u64::MAX, u64::MAX]).into(),
+                )
+                .unwrap();
+                let output = source.with_values(&receiver.bind(&expression), None, &replacement);
+                assert_eq!(output.len(), 4);
+                assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
+                assert_eq!(output.values().len(), 1);
+                for (row, expected) in [
+                    ValueOrRef::Null,
+                    ValueOrRef::Integer(7),
+                    ValueOrRef::Null,
+                    ValueOrRef::Null,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    assert_eq!(output.get_value(row), Ok(expected));
+                }
+                let diagnostics = diagnostics.borrow();
+                if level == ColumnarEngineDiagnosticLevel::Warn {
+                    assert_eq!(diagnostics.len(), 2);
+                    assert_eq!(
+                        diagnostics[0].get_message(),
+                        format!(
+                            "Encountered {} UInt64 value(s) which could not be converted into 'Integer'",
+                            if implicit { 2 } else { 1 },
+                        ),
+                    );
+                    assert_eq!(
+                        diagnostics[1].get_message(),
+                        format!(
+                            "Encountered {} UInt64 value(s) which could not be converted into 'Integer'",
+                            if replacement_implicit { 2 } else { 1 },
+                        ),
+                    );
+                } else {
+                    assert!(diagnostics.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Scenario: Full writes use interned replacements with sliced/null/missing keys and unused high indexes.
+    /// Guarantees: Fully referenced tables are shared, while unused slots are dropped without false key overflows.
+    #[test]
+    fn full_replacements_reuse_only_live_interned_values() {
+        for (key_type, all_referenced) in [
+            (DictionaryKeyType::Int16, true),
+            (DictionaryKeyType::Int16, false),
+            (DictionaryKeyType::Int8, false),
+        ] {
+            let expression = NullScalarExpression::new(QueryLocation::new_fake());
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let source = Dictionary::new_null(key_type.clone(), 301);
+            let expected = (0..300)
+                .map(|row| {
+                    (row % 17 != 0).then_some(if all_referenced {
+                        row % 150
+                    } else if row % 2 == 0 {
+                        149
+                    } else {
+                        2
+                    })
+                })
+                .collect::<Vec<_>>();
+            let keys = Int16Array::from(
+                [None, None]
+                    .into_iter()
+                    .chain(expected.iter().map(|index| index.map(|index| index as i16)))
+                    .collect::<Vec<_>>(),
+            )
+            .slice(2, 300);
+            let values = (0..150)
+                .map(ValueOrRef::Integer)
+                .collect::<ValueOrRefSet<'_>>();
+            let replacement = Dictionary::new(keys.into(), values.into()).unwrap();
+            let output = source.with_values(&receiver.bind(&expression), None, &replacement);
+            assert_eq!(output.len(), 301);
+            assert_eq!(output.keys().data_type(), key_type);
+            for (row, index) in expected.iter().copied().chain([None]).enumerate() {
+                let expected =
+                    index.map_or(ValueOrRef::Null, |index| ValueOrRef::Integer(index as i64));
+                assert_eq!(output.get_value(row), Ok(expected));
+            }
+            if all_referenced {
+                let (DictionaryValueArray::Set(output), DictionaryValueArray::Set(replacement)) =
+                    (output.values(), replacement.values())
+                else {
+                    panic!("fully referenced tables must remain interned");
+                };
+                assert!(Rc::ptr_eq(output, replacement));
+            } else {
+                assert_eq!(output.values().len(), 2);
+            }
+            assert!(diagnostics.borrow().is_empty());
+        }
+    }
+
+    /// Scenario: Full replacements exceed Int8 key capacity with implicit or reverse-ordered explicit keys over Vec or Set storage.
+    /// Guarantees: Both representations retain the first referenced values and null only the same genuinely overflowing rows.
+    #[test]
+    fn full_replacement_key_overflow_is_representation_independent() {
+        for (interned, implicit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let expression = NullScalarExpression::new(QueryLocation::new_fake());
+            let diagnostics = RefCell::new(vec![]);
+            let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+            );
+            let values = (0..150).map(ValueOrRef::Integer).collect::<Vec<_>>();
+            let values = if interned {
+                values.into_iter().collect::<ValueOrRefSet<'_>>().into()
+            } else {
+                values.into()
+            };
+            let keys = if implicit {
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int16, 150)
+            } else {
+                Int16Array::from((0_i16..150).rev().collect::<Vec<_>>()).into()
+            };
+            let replacement = Dictionary::new(keys, values).unwrap();
+            let output = Dictionary::new_null(DictionaryKeyType::Int8, 150).with_values(
+                &receiver.bind(&expression),
+                None,
+                &replacement,
+            );
+            for row in 0..150 {
+                let expected = if row < 128 {
+                    ValueOrRef::Integer(if implicit {
+                        row as i64
+                    } else {
+                        149 - row as i64
+                    })
+                } else {
+                    ValueOrRef::Null
+                };
+                assert_eq!(output.get_value(row), Ok(expected));
+            }
+            let diagnostics = diagnostics.borrow();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(
+                diagnostics[0].get_message(),
+                "Encountered 22 value(s) which could not be stored due to key overflow",
+            );
+        }
     }
 
     /// Scenario: Empty filters apply to sliced primitive, Boolean, and implicit keys whose source values need no remapping.

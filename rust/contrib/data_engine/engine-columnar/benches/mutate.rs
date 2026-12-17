@@ -171,6 +171,91 @@ fn bench_replacement_cardinality(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_full_replacements(c: &mut Criterion) {
+    let rows = 4_096;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let receiver = receiver.bind(&expression);
+    let mut group = c.benchmark_group("mutate/full_replace");
+    group.throughput(Throughput::Elements(rows as u64));
+    for (kind, cardinality) in [("integer", 16), ("guid", rows), ("map", 256)] {
+        let make_values = |offset| {
+            (offset..offset + cardinality)
+                .map(|id| match kind {
+                    "integer" => ValueOrRef::Integer(id as i64),
+                    "guid" => ValueOrRef::String(StringValueOrRef::new_owned(format!(
+                        "{id:08x}-0000-0000-0000-{id:012x}"
+                    ))),
+                    "map" => map_value(id, 0, 0),
+                    _ => unreachable!(),
+                })
+                .collect::<ValueOrRefSet<'_>>()
+        };
+        let source = common::indexed(rows, make_values(0).into(), cardinality, 0);
+        let fresh = common::indexed(rows, make_values(cardinality).into(), cardinality, 0);
+        let DictionaryValueArray::Set(source_values) = source.values() else {
+            panic!("full-replacement fixture must use interned values");
+        };
+        let raw_guids = (kind == "guid").then(|| {
+            [&source, &fresh].map(|input| {
+                Dictionary::new_unique_values(
+                    DictionaryKeyType::Int32,
+                    (0..rows)
+                        .map(|row| input.get_value(row).expect("valid GUID"))
+                        .collect::<Vec<_>>()
+                        .into(),
+                )
+            })
+        });
+        let mut replacements = vec![("existing", &source), ("fresh", &fresh)];
+        if let Some([existing, fresh]) = &raw_guids {
+            replacements.extend([("vec_existing", existing), ("vec_fresh", fresh)]);
+        }
+        for (replacement_name, replacement) in replacements {
+            assert_output(
+                source.clone().with_values(&receiver, None, replacement),
+                &source,
+                |row| replacement.get_value(row).expect("valid replacement"),
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            for shared in [false, true] {
+                let ownership = if shared { "shared" } else { "owned" };
+                group.bench_function(
+                    BenchmarkId::new(format!("{kind}_{ownership}"), replacement_name),
+                    |b| {
+                        b.iter_batched(
+                            || {
+                                if shared {
+                                    source.clone()
+                                } else {
+                                    Dictionary::new(
+                                        source.keys().clone(),
+                                        source_values.as_ref().clone().into(),
+                                    )
+                                    .expect("valid uniquely owned fixture")
+                                }
+                            },
+                            |input| {
+                                black_box(input.with_values(
+                                    &receiver,
+                                    None,
+                                    black_box(replacement),
+                                ))
+                            },
+                            BatchSize::SmallInput,
+                        );
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 fn bench_constant_roots(c: &mut Criterion) {
     let rows = common::ROWS;
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
@@ -1508,6 +1593,7 @@ criterion_group!(
     benches,
     bench_replacements,
     bench_replacement_cardinality,
+    bench_full_replacements,
     bench_constant_roots,
     bench_path_updates,
     bench_filtered_scalars,
