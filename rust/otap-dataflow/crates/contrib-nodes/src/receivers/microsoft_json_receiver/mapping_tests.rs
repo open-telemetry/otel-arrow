@@ -696,8 +696,8 @@ fn split_transform_can_shrink_large_input() {
     assert!(log.body.is_none());
 }
 
-/// Scenario: wildcard parents consume literal dotted keys before virtual child-key validation.
-/// Guarantees: dotted wildcard boundaries cannot bypass allowed children or reject explicitly allowed real children.
+/// Scenario: wildcard parents contain multi-segment literal keys in nested and flattened encodings.
+/// Guarantees: virtual suffixes cannot bypass allow-lists, while wildcards never span separate actual keys.
 #[test]
 fn wildcard_parent_boundaries_enforce_allowed_keys() {
     let ep = endpoint("rules: [{ path: 'groups.*.parent', allowed_keys: [ok] }]");
@@ -705,6 +705,9 @@ fn wildcard_parent_boundaries_enforce_allowed_keys() {
         json!({"groups": {"foo.bar": {"parent.bad": 1}}}),
         json!({"groups.foo.bar": {"parent.bad": 1}}),
         json!({"groups": {"foo.bar": {"parent": {"bad": 1}}}}),
+        json!({"groups": {"foo.bar.parent": {"bad": 1}}}),
+        json!({"groups": {"foo.bar.parent.bad": 1}}),
+        json!({"groups.foo.bar.parent.bad": 1}),
     ] {
         let result = ep.map_event(&event, &MappingContext::default());
         assert!(
@@ -712,8 +715,16 @@ fn wildcard_parent_boundaries_enforce_allowed_keys() {
             "{event}: {result:?}"
         );
     }
-    let event = json!({"groups": {"foo.bar": {"parent.ok": 1}}});
-    assert_eq!(accepted(&ep, event.clone()).body, Some(event));
+    for event in [
+        json!({"groups": {"foo.bar": {"parent.ok": 1}}}),
+        json!({"groups": {"foo.bar.parent": {"ok": 1}}}),
+        json!({"groups": {"foo.bar.parent.ok": 1}}),
+        json!({"groups.foo.bar.parent.ok": 1}),
+        json!({"groups": {"foo": {"bar": {"parent": {"bad": 1}}}}}),
+        json!({"groups.foo": {"bar.parent.bad": 1}}),
+    ] {
+        assert_eq!(accepted(&ep, event.clone()).body, Some(event));
+    }
     let ep = endpoint("rules: [{ path: 'groups.*', allowed_keys: [safe] }]");
     for event in [
         json!({"groups": {"foo.bar": {"safe": 1}}}),
@@ -1060,8 +1071,8 @@ fn accepted_media_types_require_valid_tokens() {
     );
 }
 
-/// Scenario: wildcard trace rules receive nested, partially dotted and fully dotted SDK fields.
-/// Guarantees: equivalent encodings populate identical trace context rather than silently retaining it in the body.
+/// Scenario: wildcard trace rules receive nested and flattened fields with multi-segment literal keys.
+/// Guarantees: equivalent encodings populate identical trace context without wildcards crossing actual object-key boundaries.
 #[test]
 fn wildcard_trace_paths_support_dotted_keys() {
     let ep = endpoint("rules: [{ path: 'ext.*.traceId', target: { kind: trace_id } }]");
@@ -1071,12 +1082,17 @@ fn wildcard_trace_paths_support_dotted_keys() {
         json!({"ext": {"dt.traceId": trace}}),
         json!({"ext.dt": {"traceId": trace}}),
         json!({"ext.dt.traceId": trace}),
+        json!({"ext": {"dt.extra": {"traceId": trace}}}),
+        json!({"ext": {"dt.extra.traceId": trace}}),
+        json!({"ext.dt.extra.traceId": trace}),
     ] {
         assert_eq!(accepted(&ep, event).trace_id, Some([1; 16]));
     }
     for event in [
         json!({"ext.dt.notTraceId": trace}),
         json!({"ext.dt.traceId.extra": trace}),
+        json!({"ext": {"dt": {"extra": {"traceId": trace}}}}),
+        json!({"ext.dt": {"extra.traceId": trace}}),
     ] {
         assert!(accepted(&ep, event).trace_id.is_none());
     }
@@ -1116,6 +1132,36 @@ fn wildcard_attribute_suffixes_support_dotted_keys() {
     let ep = endpoint("rules: [{ path: 'tags.*.value', target: { kind: attribute } }]");
     let log = accepted(&ep, json!({"tags": {"foo.bar": {"value": "kept"}}}));
     assert_eq!(log.attributes["foo.bar.value"], "kept");
+}
+
+/// Scenario: wildcard attribute/resource targets derive keys from empty source names, with or without a prefix.
+/// Guarantees: empty final keys are rejected, but a non-empty prefix makes an otherwise empty destination valid.
+#[test]
+fn wildcard_attribute_keys_must_be_nonempty_after_prefixing() {
+    for target in ["attribute", "resource"] {
+        for (path, source) in [
+            ("*", json!({"": 1})),
+            ("parent.*", json!({"parent": {"": 1}})),
+        ] {
+            let ep = endpoint(&format!(
+                "rules: [{{ path: '{path}', target: {{ kind: {target} }} }}]"
+            ));
+            assert!(matches!(
+                ep.map_event(&source, &MappingContext::default()),
+                Err(MappingError::Rejected(_))
+            ));
+            let ep = endpoint(&format!(
+                "rules: [{{ path: '{path}', target: {{ kind: {target}, prefix: 'p.' }} }}]"
+            ));
+            let log = accepted(&ep, source);
+            let attributes = if target == "attribute" {
+                &log.attributes
+            } else {
+                &log.resource
+            };
+            assert_eq!(attributes.get("p."), Some(&json!(1)));
+        }
+    }
 }
 
 /// Scenario: a targetless leaf has no metadata, while legitimate validation and inherited overlays omit targets.
@@ -2082,6 +2128,72 @@ rules:
         log.body,
         Some(json!({"container": {"unknown": [1, {"deep": true}]}, "empty": {}}))
     );
+}
+
+/// Scenario: mapped or targetless defaults are injected beneath original empty, absent or dropped parents.
+/// Guarantees: empty source containers survive in the body and retained size without counting defaults or reviving dropped parents.
+#[test]
+fn defaults_preserve_original_empty_source_containers() {
+    for target in [Some(json!({"kind": "attribute", "key": "child"})), None] {
+        let mapped = target.is_some();
+        for tracking in [false, true] {
+            let config = serde_json::from_value(json!({
+                "filtered_item_size": tracking,
+                "rules": [{
+                    "path": "parent.child",
+                    "target": target,
+                    "required": {"on_missing": "default", "default_value": 1}
+                }]
+            }))
+            .expect("config");
+            let ep = CompiledEndpoint::compile(&config, None, &no_environment).expect("compile");
+            for (source, size) in [(json!({"parent": {}}), 13), (json!({}), 2)] {
+                let expected_body = if mapped {
+                    source.get("parent").map(|_| json!({"parent": {}}))
+                } else {
+                    Some(json!({"parent": {"child": 1}}))
+                };
+                let log = accepted(&ep, source);
+                assert_eq!(log.body, expected_body);
+                if mapped {
+                    assert_eq!(log.attributes["child"], 1);
+                }
+                if tracking {
+                    assert_eq!(log.attributes["filtered_item_size"], size);
+                } else {
+                    assert!(!log.attributes.contains_key("filtered_item_size"));
+                }
+            }
+        }
+    }
+    let ep = endpoint(
+        "filtered_item_size: true\nunmapped: { mode: attribute, attribute_key: unknown }\nrules: [{ path: parent.child, required: { on_missing: default, default_value: 1 } }]",
+    );
+    let log = accepted(&ep, json!({"parent": {}}));
+    assert!(log.body.is_none());
+    assert_eq!(log.attributes["unknown"], json!(["parent.child"]));
+    assert_eq!(log.attributes["filtered_item_size"], 2);
+    let ep = endpoint(
+        "filtered_item_size: true\nrules: [{ path: parent, required: { on_missing: default, default_value: {} } }]",
+    );
+    let log = accepted(&ep, json!({}));
+    assert_eq!(log.body, Some(json!({"parent": {}})));
+    assert_eq!(log.attributes["filtered_item_size"], 2);
+    let ep = endpoint(
+        r#"
+filtered_item_size: true
+rules:
+  - path: parent
+    target: { kind: drop }
+  - path: parent.child
+    target: { kind: attribute, key: child }
+    required: { on_missing: default, default_value: 1 }
+"#,
+    );
+    let log = accepted(&ep, json!({"parent": {}}));
+    assert!(log.body.is_none());
+    assert_eq!(log.attributes["child"], 1);
+    assert_eq!(log.attributes["filtered_item_size"], 2);
 }
 
 /// Scenario: unmapped fields are configured as paths-only or dropped entirely.

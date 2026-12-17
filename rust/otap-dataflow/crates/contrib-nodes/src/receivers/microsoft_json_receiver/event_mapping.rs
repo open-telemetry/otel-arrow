@@ -515,13 +515,9 @@ impl Mapper<'_> {
         if !self.endpoint.config.filtered_item_size {
             return Ok(None);
         }
-        let mut value = self.event;
-        for key in path {
-            let Some(child) = value.get(key) else {
-                return Ok(None);
-            };
-            value = child;
-        }
+        let Some(value) = source_value_at_path(self.event, path, &mut self.budget)? else {
+            return Ok(None);
+        };
         self.budget
             .charge(json_size(value, self.budget.remaining())?)?;
         Ok(Some(value.clone()))
@@ -556,9 +552,24 @@ impl Mapper<'_> {
             self.budget.charge(size)?;
             self.write_attribute(false, "filtered_item_size", &Value::from(size))?;
         }
-        // Preserve empty source objects rather than treating them as absent.
-        if map.is_empty() && !path.is_empty() && !suppress_unmapped {
-            return self.handle_unmapped_value(&Value::Object(Map::new()), path);
+        // Defaults can add children without changing the original empty source object.
+        if !path.is_empty() && !suppress_unmapped {
+            let preserve_empty_source = map.is_empty()
+                || (self.endpoint.config.unmapped.mode == UnmappedMode::Body
+                    && retained.is_empty()
+                    && (body.is_empty() || self.endpoint.config.filtered_item_size)
+                    && source_value_at_path(self.event, path, &mut self.budget)?
+                        .and_then(Value::as_object)
+                        .is_some_and(Map::is_empty));
+            if preserve_empty_source {
+                if body.is_empty() {
+                    return self.handle_unmapped_value(&Value::Object(Map::new()), path);
+                }
+                return Ok((
+                    Some(Value::Object(body)),
+                    self.clone_source_for_size_tracking(path)?,
+                ));
+            }
         }
         Ok((
             (!body.is_empty()).then_some(Value::Object(body)),
@@ -616,7 +627,13 @@ impl Mapper<'_> {
                 .join(".");
             &source
         };
-        Ok(format!("{}{destination}", prefix.unwrap_or("")))
+        let key = format!("{}{destination}", prefix.unwrap_or(""));
+        if key.is_empty() {
+            return Err(MappingError::Rejected(
+                "attribute key must not be empty".into(),
+            ));
+        }
+        Ok(key)
     }
 
     fn write_target(
@@ -976,6 +993,23 @@ fn hex_id<const N: usize>(value: &Value) -> Result<Option<[u8; N]>, MappingError
         *byte = hex(pair[0]) * 16 + hex(pair[1]);
     }
     Ok(id.iter().any(|byte| *byte != 0).then_some(id))
+}
+
+/// Look up original source keys without reinterpreting their dots as path separators.
+fn source_value_at_path<'a>(
+    source: &'a Value,
+    path: &[String],
+    budget: &mut Budget,
+) -> Result<Option<&'a Value>, MappingError> {
+    let mut value = source;
+    for key in path {
+        budget.charge(key.len() + 1)?;
+        let Some(child) = value.get(key) else {
+            return Ok(None);
+        };
+        value = child;
+    }
+    Ok(Some(value))
 }
 
 /// Prefer the longest complete dotted-key match, falling back from dead ends.

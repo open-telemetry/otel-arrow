@@ -88,10 +88,12 @@ impl CompiledRule {
     /// Match a complete source path whose entries are actual object keys.
     ///
     /// Exact segments may cross dotted-key boundaries; a wildcard can consume
-    /// the remainder of one literal key. Thus `tags.*` matches
+    /// multiple dotted segments within one actual key, but not across actual keys.
+    /// Thus `tags.*` matches
     /// `["tags", "ai.user.id"]`, without matching two separate nested keys.
-    /// `current[i]` tracks matched pattern prefixes; `boundary` retains wildcard
-    /// matches until the actual object key ends. Work is charged before DP allocation.
+    /// `current[i]` tracks matched pattern prefixes; `boundary` keeps wildcard
+    /// continuations available at each virtual suffix within the current actual key.
+    /// Work is charged before DP allocation.
     pub fn matches(&self, path: &[String], budget: &mut Budget) -> Result<bool, MappingError> {
         let pattern_bytes = self.path.iter().map(String::len).sum::<usize>();
         budget.charge(pattern_bytes + path.iter().map(String::len).sum::<usize>() + 1)?;
@@ -112,7 +114,7 @@ impl CompiledRule {
                 for (index, expected) in self.path.iter().enumerate() {
                     if current[index] {
                         if expected == "*" {
-                            // A wildcard also captures the remainder of a literal key.
+                            // Keep consuming dotted segments within this actual key.
                             boundary[index + 1] = true;
                             next[index + 1] = true;
                         } else if expected == part {
@@ -121,9 +123,9 @@ impl CompiledRule {
                     }
                 }
                 std::mem::swap(&mut current, &mut next);
-            }
-            for (matched, end) in current.iter_mut().zip(&boundary) {
-                *matched |= end;
+                for (matched, end) in current.iter_mut().zip(&boundary) {
+                    *matched |= end;
+                }
             }
         }
         Ok(current[self.path.len()])
