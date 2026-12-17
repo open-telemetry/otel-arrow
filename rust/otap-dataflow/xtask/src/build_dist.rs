@@ -3,11 +3,15 @@
 
 //! `cargo xtask build-dist <manifest.yaml> [--skip-compilation]`
 //!
-//! Generates a custom OTAP dataflow engine distribution from an OCB-style YAML
+//! Generates a custom OTAP dataflow engine distribution from a YAML build
 //! manifest (see issue #5172). The manifest lists component crates under the
 //! familiar `receivers` / `processors` / `exporters` / `extensions` sections;
 //! the generator emits a standalone Cargo project whose `main.rs` links each
 //! crate so its `linkme` factory registrations are visible to the engine.
+//!
+//! `dist.engine` and `config_styles` follow the shared-builder sketch in the
+//! OTel-Arrow Phase 3 proposal (#3258) so manifests stay forward compatible;
+//! this generator builds only the Rust engine with its native configuration.
 //!
 //! ```yaml
 //! dist:
@@ -17,6 +21,8 @@
 //!   # engine_version: 0.70.0      # defaults to this checkout's version
 //!   # engine_path: /path/to/rust/otap-dataflow  # use a local checkout
 //!   # crypto: ring                # ring | aws-lc | openssl | symcrypt
+//!   # engine: rust                # rust | auto (go and mixed are not supported)
+//! # config_styles: [dfe]          # only the engine's native style is supported
 //! receivers:
 //!   - crate: otel-arrow-dfe-core-nodes
 //!     features: [otlp, otap]
@@ -41,6 +47,7 @@ const CORE_NODES: &str = "otel-arrow-dfe-core-nodes";
 #[serde(deny_unknown_fields)]
 struct Manifest {
     dist: Dist,
+    config_styles: Option<Vec<String>>,
     #[serde(default)]
     receivers: Vec<Component>,
     #[serde(default)]
@@ -62,6 +69,7 @@ struct Dist {
     engine_path: Option<PathBuf>,
     #[serde(default = "default_crypto")]
     crypto: String,
+    engine: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,7 +117,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let manifest: Manifest = serde_yaml::from_str(&text)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
 
-    // Relative paths in the manifest are relative to the manifest, as in ocb.
+    // Relative paths in the manifest are relative to the manifest file.
     let base = manifest_path.parent().unwrap_or(Path::new("."));
     let out = base.join(&manifest.dist.output_path);
     let (cargo_toml, main_rs) = generate(&manifest, base)?;
@@ -136,6 +144,19 @@ fn generate(m: &Manifest, base: &Path) -> anyhow::Result<(String, String)> {
         c @ ("ring" | "aws-lc" | "openssl" | "symcrypt") => format!("crypto-{c}"),
         other => bail!("dist.crypto must be ring, aws-lc, openssl or symcrypt, got {other:?}"),
     };
+    match m.dist.engine.as_deref() {
+        // `auto` resolves to rust: only Rust crates can be listed here.
+        None | Some("rust" | "auto") => {}
+        Some(other) => bail!(
+            "dist.engine {other:?} is not supported: this generator builds only the Rust engine \
+             (use rust or auto)"
+        ),
+    }
+    if let Some(styles) = &m.config_styles
+        && (styles.is_empty() || styles.iter().any(|s| s != "dfe"))
+    {
+        bail!("config_styles {styles:?} is not supported: only [dfe], the native configuration");
+    }
     if m.dist.engine_version.is_some() && m.dist.engine_path.is_some() {
         bail!("dist: set at most one of engine_version or engine_path");
     }
@@ -479,6 +500,22 @@ mod tests {
         assert_eq!(deps["otel-arrow-dfe-otap"].get("version"), None);
     }
 
+    /// Scenario: a manifest uses the proposed shared-builder fields with values
+    /// this generator can honour.
+    /// Guarantees: `engine: rust|auto` and `config_styles: [dfe]` are accepted.
+    #[test]
+    fn accepts_forward_compatible_fields() {
+        for yaml in [
+            "dist: {name: c, output_path: o, engine: rust}\nconfig_styles: [dfe]\n",
+            "dist: {name: c, output_path: o, engine: auto}\n",
+        ] {
+            assert!(
+                generate(&parse(yaml), Path::new(".")).is_ok(),
+                "rejected: {yaml}"
+            );
+        }
+    }
+
     /// Scenario: manifests that are ambiguous or would inject text into the
     /// generated files.
     /// Guarantees: each is rejected instead of silently picking one meaning or
@@ -502,6 +539,11 @@ mod tests {
             "dist: {name: c, output_path: o}\nreceivers: [{crate: ../evil, path: p}]\n",
             "dist: {name: c, output_path: o}\nreceivers: [{crate: clap, version: \"4\"}]\n",
             "dist: {name: c, output_path: o}\nreceivers: [{crate: otel-arrow-dfe-}]\n",
+            // engines and config styles this generator cannot build
+            "dist: {name: c, output_path: o, engine: go}\n",
+            "dist: {name: c, output_path: o, engine: mixed}\n",
+            "dist: {name: c, output_path: o}\nconfig_styles: [collector, dfe]\n",
+            "dist: {name: c, output_path: o}\nconfig_styles: []\n",
         ] {
             assert!(
                 generate(&parse(yaml), Path::new(".")).is_err(),

@@ -8,7 +8,7 @@ change_type: enhancement
 component: engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "`cargo xtask build-dist` generates and builds a custom engine distribution from an OCB-style YAML manifest listing component crates."
+note: "`cargo xtask build-dist` generates and builds a custom engine distribution from a YAML build manifest listing component crates."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [5172]

@@ -469,7 +469,7 @@ For a complete runnable example, see
 
 ### Generating a distribution from a manifest
 
-Instead of writing the binary by hand, describe it in an OCB-style YAML
+Instead of writing the binary by hand, describe it in a YAML build
 manifest and let `cargo xtask build-dist` generate (and build) the Cargo
 project. Each listed crate is linked into the binary; node features select
 which components are compiled in.
@@ -481,6 +481,8 @@ dist:
   # engine_version: 0.70.0   # defaults to this checkout's version
   # engine_path: /path/to/rust/otap-dataflow   # build against a local checkout
   # crypto: ring             # ring | aws-lc | openssl | symcrypt
+  # engine: rust             # rust | auto
+# config_styles: [dfe]       # only the engine's native configuration
 receivers:
   - crate: otel-arrow-dfe-core-nodes
     features: [otlp, otap]
