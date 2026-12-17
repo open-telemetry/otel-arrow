@@ -617,6 +617,9 @@ the browser SDK, which embeds a dashless key in the envelope name while
 retaining the original GUID in `iKey`. Other identifiers compare exactly and
 case-sensitively; a missing field never matches. This normalization applies
 only to event-name stripping, not to the iKey filter's exact-key matching.
+Match-field paths share the configured field-path depth limit (64 components
+by default). Overdeep paths fail compilation, and per-event traversal work is
+charged before path materialization and lookup.
 The comparison helper is available for the future mapper; the receiver still
 returns `NotImplemented`.
 

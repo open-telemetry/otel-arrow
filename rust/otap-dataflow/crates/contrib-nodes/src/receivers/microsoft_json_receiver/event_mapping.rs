@@ -15,7 +15,7 @@ use super::config::{
 };
 use super::data_limits::{Budget, Limits, inspect_json, json_size};
 use super::error::MappingError;
-use super::field_mapping::{CompiledEndpoint, CompiledRule, pattern_matches};
+use super::field_mapping::{CompiledEndpoint, CompiledRule, pattern_matches, validate_match_field};
 use super::ikey_filter::FilterVerdict;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -913,9 +913,12 @@ fn event_name(
     budget.charge(raw.len())?;
     let mut name = raw.to_owned();
     if let Some(strip) = strip_segment {
-        let match_path = strip
-            .match_field()
-            .map(|p| p.split('.').map(str::to_owned).collect::<Vec<_>>());
+        let match_path = if let Some(path) = strip.match_field() {
+            validate_match_field(path, limits, budget)?;
+            Some(path.split('.').map(str::to_owned).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let field = match &match_path {
             Some(path) => resolve(event, path, budget)?.and_then(Value::as_str),
             None => None,
@@ -1110,6 +1113,70 @@ fn insert_default(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Scenario: event-name lookup receives a match path deeper than its processing limit.
+    /// Guarantees: lookup rejects excessive path depth even when the source event is empty.
+    #[test]
+    fn strip_match_field_runtime_depth_is_enforced() {
+        let target = serde_json::from_value(json!({
+            "kind": "event_name",
+            "strip_segment": {"index": 1, "match_field": "a.b.c"}
+        }))
+        .expect("target");
+        assert_eq!(
+            event_name(
+                &target,
+                &json!("Event.key"),
+                &json!({}),
+                &mut Budget::new(Limits::default().work),
+                Limits {
+                    depth: 2,
+                    ..Limits::default()
+                },
+            ),
+            Err(MappingError::Limit("rule depth"))
+        );
+    }
+
+    /// Scenario: an absent match field fits the lookup budget but leaves no allowance to materialize its path.
+    /// Guarantees: path preparation consumes work in addition to lookup, while sufficient allowance preserves the name.
+    #[test]
+    fn strip_match_field_materialization_consumes_work() {
+        let path = "k".repeat(1024);
+        let target = serde_json::from_value(json!({
+            "kind": "event_name",
+            "strip_segment": {"index": 1, "match_field": path}
+        }))
+        .expect("target");
+        let event = json!({});
+        let value = json!("Event.key");
+        let mut budget = Budget::new(Limits::default().work);
+        assert_eq!(
+            resolve(&event, std::slice::from_ref(&path), &mut budget).expect("lookup"),
+            None
+        );
+        let lookup_work = Limits::default().work - budget.remaining();
+        assert_eq!(
+            event_name(
+                &target,
+                &value,
+                &event,
+                &mut Budget::new("Event.key".len() + lookup_work),
+                Limits::default(),
+            ),
+            Err(MappingError::Limit("traversal work"))
+        );
+        assert_eq!(
+            event_name(
+                &target,
+                &value,
+                &event,
+                &mut Budget::new(Limits::default().work),
+                Limits::default(),
+            ),
+            Ok("Event.key".into())
+        );
+    }
 
     /// Scenario: a scalar dotted parent adds a failed probe before the same nested default insertion path.
     /// Guarantees: failed parent probes consume work instead of permitting unmetered backtracking.

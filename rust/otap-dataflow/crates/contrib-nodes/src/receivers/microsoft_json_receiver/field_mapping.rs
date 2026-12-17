@@ -305,7 +305,7 @@ impl CompiledEndpoint {
                     "header mappings require a valid name and an attribute/resource target".into(),
                 ));
             }
-            validate_target(&mapping.target, &mut budget)?;
+            validate_target(&mapping.target, limits, &mut budget)?;
         }
         let (ikey_validator, _) = match &config.ikey_filter {
             Some(source) => {
@@ -605,7 +605,7 @@ fn compile_field_rules(
                 }
             }
             if let Some(target) = &rule.target {
-                validate_target(target, budget)?;
+                validate_target(target, limits, budget)?;
             }
             if let Some(keys) = &rule.allowed_keys {
                 for key in keys {
@@ -614,7 +614,7 @@ fn compile_field_rules(
             }
             budget.charge(rule.also.len())?;
             for also in &rule.also {
-                validate_target(&also.target, budget)?;
+                validate_target(&also.target, limits, budget)?;
                 if let Some(transform) = &also.transform {
                     match transform {
                         ValueTransform::SplitTake { delimiter, .. } if delimiter.is_empty() => {
@@ -657,7 +657,31 @@ fn compile_field_rules(
     Ok(result)
 }
 
-fn validate_target(target: &MappingTarget, budget: &mut Budget) -> Result<(), MappingError> {
+/// Charge and validate an exact match path before allocating its components.
+pub(super) fn validate_match_field(
+    path: &str,
+    limits: Limits,
+    budget: &mut Budget,
+) -> Result<(), MappingError> {
+    budget.charge(path.len().saturating_add(1))?;
+    for (index, part) in path.split('.').enumerate() {
+        if part.is_empty() || part.contains('*') {
+            return Err(MappingError::Config(
+                "strip_segment needs an exact match_field path".into(),
+            ));
+        }
+        if index >= limits.depth {
+            return Err(MappingError::Limit("rule depth"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_target(
+    target: &MappingTarget,
+    limits: Limits,
+    budget: &mut Budget,
+) -> Result<(), MappingError> {
     match target {
         MappingTarget::EventName {
             prefix,
@@ -676,15 +700,7 @@ fn validate_target(target: &MappingTarget, budget: &mut Budget) -> Result<(), Ma
                 budget.charge(separator.len())?;
             }
             if let Some(path) = strip_segment.as_ref().and_then(|strip| strip.match_field()) {
-                budget.charge(path.len())?;
-            }
-            if let Some(strip) = strip_segment
-                && let Some(path) = strip.match_field()
-                && (path.is_empty() || path.split('.').any(|p| p.is_empty() || p.contains('*')))
-            {
-                return Err(MappingError::Config(
-                    "strip_segment needs an exact match_field path".into(),
-                ));
+                validate_match_field(path, limits, budget)?;
             }
         }
         MappingTarget::Attribute { key, prefix } | MappingTarget::Resource { key, prefix } => {

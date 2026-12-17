@@ -1400,6 +1400,47 @@ query_string_headers: { ApiKey: X-Api-Key }
     assert_eq!(ep.config.query_string_headers["apikey"], "x-api-key");
 }
 
+/// Scenario: base and override event-name match paths reach or exceed the configured field-path depth.
+/// Guarantees: exact-depth paths compile, while deeper paths, including a 100,000-component path, fail at startup.
+#[test]
+fn strip_match_field_depth_is_enforced_during_compilation() {
+    for (depth, components) in [(2, 2), (2, 3), (64, 64), (64, 65), (64, 100_000)] {
+        let path = std::iter::repeat_n("k", components)
+            .collect::<Vec<_>>()
+            .join(".");
+        let rule = json!({
+            "path": "name",
+            "target": {
+                "kind": "event_name",
+                "strip_segment": {"index": 1, "match_field": path}
+            }
+        });
+        for config in [
+            json!({"rules": [rule]}),
+            json!({"event_overrides": {"Event": {"rules": [rule]}}}),
+        ] {
+            let config: EndpointConfig = serde_json::from_value(config).expect("config");
+            let compiled = CompiledEndpoint::with_limits(
+                &config,
+                None,
+                &no_environment,
+                Limits {
+                    depth,
+                    ..Limits::default()
+                },
+            );
+            if components <= depth {
+                _ = compiled.expect("match path at depth limit");
+            } else {
+                assert!(
+                    matches!(compiled, Err(MappingError::Limit("rule depth"))),
+                    "{components} components with depth limit {depth}"
+                );
+            }
+        }
+    }
+}
+
 /// Scenario: compilation inherits base rules and encounters a very small work budget or invalid zero safeguards.
 /// Guarantees: compile-time expansion is budgeted and every zero safeguard is refused rather than disabling its limit.
 #[test]
