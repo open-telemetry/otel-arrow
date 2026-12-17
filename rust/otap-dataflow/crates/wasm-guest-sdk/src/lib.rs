@@ -28,8 +28,14 @@ pub use bindings::{
     exports::otel::otap_dataflow_plugin::lifecycle::InitError,
     exports::otel::otap_dataflow_plugin::processor::Output,
     otel::otap_dataflow_plugin::{
-        host_services::{LogLevel, OutputInfo, OutputInfoError, get_output_info},
-        otel_kernels::{AttrScope, Pdata, clone_pdata, filter_by_attribute_eq, pdata_num_rows},
+        host_services::{
+            LogLevel, OutputInfo, OutputInfoError, get_output_info, register_number_point_interest,
+        },
+        otel_kernels::{
+            AggregationTemporality, AttrScope, MetricType, NumberPointFields, NumberPointFilter,
+            NumberPointMutation, NumberPointSlice, Pdata, clone_pdata, filter_by_attribute_eq,
+            mutate_number_points, pdata_num_rows, read_number_points,
+        },
     },
 };
 
