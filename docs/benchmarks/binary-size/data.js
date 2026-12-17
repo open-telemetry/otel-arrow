@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797546760317,
+  "lastUpdate": 1797547983378,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -113453,6 +113453,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
             "value": 2.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.86,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.84,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "rbg@users.noreply.github.com",
+            "name": "Robert Gordon",
+            "username": "rbg"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "28686512df9451191be3804dd807a5f61351ce78",
+          "message": "fix(pdata): avoid underflow inserting attributes when parents have no records (#5164)\n\n# Change summary\n\nA resource (or scope) with no log records still has rows in\n`ResourceAttrs`, so more parents can carry a key than appear in the\nparent batch's ID column. Two places subtracted those counts as unsigned\nintegers:\n\n- `pdata/src/otap/transform.rs` (`apply_inserts_upserts_and_updates`,\nthe attribute processor's `insert`): the difference only sizes a\n`Vec::with_capacity`, so it now uses `saturating_sub`. The existing\nmembership checks still decide the actual insert targets.\n- `query-engine/src/pipeline/assign.rs`\n(`create_upsert_attrs_values_buffer_from_iter`, e.g. `extend\nresource.attributes[\"x\"] = ...`): same subtraction, but the result sized\na pre-filled `vec!` that was then written by index. A saturating\nestimate alone would turn the overflow into an out-of-bounds panic, so\nit now pushes into a `Vec::with_capacity` instead.\n\n## Related issue\n\n* Closes #5147\n\n## Validation\n\n- `test_insert_with_attrs_for_parents_missing_from_id_column` (pdata):\nattrs parent IDs `{0,1,2}` vs. parent ID column `{2}`; asserts 0 inserts\nwhen every parent has the key, and exactly 1 when only the populated\nparent lacks it.\n- `test_upsert_resource_attribute_with_empty_resources` (query-engine):\ntwo empty resources carrying the key plus one populated resource without\nit; asserts the populated resource gets the attribute.\n- Both tests panic with `attempt to subtract with overflow` on `main`\nand pass with this change.\n- `cargo test -p otel-arrow-dfe-pdata -p otel-arrow-dfe-query-engine`:\nall pass. `cargo clippy --all-targets -D warnings` and `cargo fmt\n--check` clean.\n\nNot added: a scope-specific test. The fixed code is agnostic to the\nparent kind, so the same path covers scope attributes.\n\n## User-facing changes\n\nFixes a panic when inserting resource or scope attributes into a batch\nwith empty resource/scope groups. Changelog entry in\n`rust/otap-dataflow/.chloggen/resource-attr-insert-underflow.yaml`.",
+          "timestamp": "2026-12-17T21:54:54Z",
+          "tree_id": "08391a58c73646cfeb3c1a70a21ab82f77671c2b",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/28686512df9451191be3804dd807a5f61351ce78"
+        },
+        "date": 1797547958609,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.64,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
             "unit": "MB"
           },
           {
