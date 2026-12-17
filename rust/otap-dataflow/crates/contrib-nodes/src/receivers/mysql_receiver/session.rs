@@ -649,8 +649,8 @@ async fn initialize(
     conn.query_drop("ROLLBACK AND NO CHAIN NO RELEASE").await?;
     conn.query_drop("SET NAMES utf8mb4").await?;
     conn.exec_drop(
-        "SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = DEFAULT, sql_mode = ?, max_execution_time = ?",
-        (modes, millis),
+        "SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?",
+        (u64::MAX, modes, millis),
     ).await?;
     let row = one_row(conn, "SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode").await?;
     let (

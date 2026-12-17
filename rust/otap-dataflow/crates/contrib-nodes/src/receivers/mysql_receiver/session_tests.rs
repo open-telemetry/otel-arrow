@@ -1321,12 +1321,13 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep2 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep2[1..],
-                b"SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = DEFAULT, sql_mode = ?, max_execution_time = ?"
+                b"SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?"
             );
-            packet(&mut stream, 1, &[0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]).await;
-            packet(&mut stream, 2, &varchar_col).await;
-            packet(&mut stream, 3, &u64_col).await;
-            packet(&mut stream, 4, EOF).await;
+            packet(&mut stream, 1, &[0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]).await;
+            packet(&mut stream, 2, &u64_col).await;
+            packet(&mut stream, 3, &varchar_col).await;
+            packet(&mut stream, 4, &u64_col).await;
+            packet(&mut stream, 5, EOF).await;
 
             let exec2 = next_command(&mut stream, 0x17).await;
             assert!(
