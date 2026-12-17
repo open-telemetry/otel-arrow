@@ -111,6 +111,36 @@ async fn async_cancellation_wakes_pending_and_late_waiters() {
     joined(workers.join().await, false, false);
 }
 
+/// Scenario: The read worker drops the setup sender without cancelling discovery.
+/// Guarantees: Discovery distinguishes a closed setup channel from cancellation.
+#[test]
+fn scanner_setup_sender_closed() {
+    let (_workers, discovery, _reader, _owner) = setup();
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    assert_eq!(discovery.receive_setup(rx), Err(ChannelError::SetupClosed));
+}
+
+/// Scenario: discovery is waiting for scanner setup while its peer still owns the setup sender.
+/// Guarantees: cancellation wakes discovery and its native join completes without requiring sender drop.
+#[tokio::test]
+async fn cancellation_joins_discovery_before_scanner_setup() {
+    let (mut workers, discovery, _reader, _owner) = setup();
+    let (setup_tx, setup_rx) = oneshot::channel::<()>();
+    let (blocked_tx, blocked_rx) = oneshot::channel();
+    workers
+        .start_discovery(move |_| {
+            assert_eq!(
+                block_on(pending(discovery.receive_setup_async(setup_rx), blocked_tx)),
+                Err(ChannelError::Cancelled)
+            );
+        })
+        .unwrap();
+    signalled(blocked_rx).await;
+    joined(workers.join().await, true, false);
+    assert!(setup_tx.is_closed());
+}
+
 /// Scenario: Discovery hands an observation to a reader that fills the batch slot.
 /// Guarantees: Batches arrive in order and commands are acknowledged before the slot is freed.
 #[tokio::test]
