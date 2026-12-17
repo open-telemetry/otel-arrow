@@ -1945,6 +1945,31 @@ mod tests {
         Pattern::Regex(Regex::new(p).unwrap())
     }
 
+    /// Scenario: An id column long enough (>= ID_COLUMN_LENGTH_MIN_THRESHOLD)
+    /// is matched against a small id set, which takes the per-id scalar
+    /// comparison fast path. Covers an empty set (an exclude rule that matches
+    /// nothing) and a single id, for both the u16 and u32 builders.
+    /// Guarantees: The selection has no nulls: matching rows are true, all other
+    /// rows are false. A null would survive the `not` applied by exclude rules
+    /// and drop every non-matching record.
+    #[test]
+    fn test_build_id_filter_fast_path_has_no_nulls() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let u16_col: ArrayRef = Arc::new(UInt16Array::from_iter_values((0..len).map(|i| i as u16)));
+        let u32_col: ArrayRef = Arc::new(UInt32Array::from_iter_values((0..len).map(|i| i as u32)));
+
+        for ids in [RoaringBitmap::new(), RoaringBitmap::from_iter([7u32])] {
+            for out in [
+                build_uint16_id_filter(&u16_col, &ids).unwrap(),
+                build_uint32_id_filter(&u32_col, &ids).unwrap(),
+            ] {
+                assert_eq!(out.len(), len);
+                assert_eq!(out.null_count(), 0, "ids={ids:?}");
+                assert_eq!(out.true_count() as u64, ids.len(), "ids={ids:?}");
+            }
+        }
+    }
+
     /// Scenario: a regex Pattern matched against a Utf8 array containing a null.
     /// Guarantees: non-null values report their match result and null inputs stay
     /// null (the caller is responsible for resolving nulls).
