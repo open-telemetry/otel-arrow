@@ -7261,7 +7261,9 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "one_collect"
-version = "0.2.0-dev"
+version = "0.2.36301"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df399bead4c7f7335a16e9c9933753edd913f7d6401e8b8bcb1bc53b11c2a510"
 dependencies = [
  "anyhow",
  "chrono",
