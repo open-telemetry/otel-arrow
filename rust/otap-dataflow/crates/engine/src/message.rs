@@ -583,7 +583,16 @@ where
                     .try_recv()
                 {
                     Ok(pdata) => return Ok(self.pdata_message(pdata)),
-                    Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
+                    Err(RecvError::Closed) => {
+                        if self
+                            .control_rx
+                            .as_ref()
+                            .expect("control_rx must exist")
+                            .is_empty()
+                        {
+                            return Ok(self.closed_pdata_shutdown());
+                        }
+                    }
                     Err(RecvError::Empty) => {}
                 }
             }
@@ -1431,6 +1440,78 @@ mod tests {
             .await
             .expect("shutdown should arrive")
             .expect("shutdown control should succeed");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
+        ));
+    }
+
+    /// Scenario: `consecutive_control` reaches `CONTROL_BURST_LIMIT`, `pdata`
+    /// closes, and `accept_pdata` reopens while controls and `Shutdown` are queued.
+    /// Guarantees: queued controls and the requested `Shutdown` deadline are
+    /// delivered before synthesizing `closed_pdata_shutdown()`.
+    #[tokio::test]
+    async fn exporter_inbox_drains_queued_controls_and_shutdown_at_burst_limit() {
+        let (control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(64);
+        let (pdata_tx, pdata_rx) = mpsc::Channel::<TestMsg>::new(16);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(pdata_rx)),
+            12,
+            Interests::empty(),
+        );
+
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+
+        for i in 0..CONTROL_BURST_LIMIT {
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new(format!(
+                    "pre-{i}"
+                )))))
+                .await
+                .expect("pre-burst ack should enqueue");
+            let msg = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+                .await
+                .expect("pre-burst ack should arrive")
+                .expect("pre-burst ack should succeed");
+            assert!(matches!(msg, Message::Control(NodeControlMsg::Ack(_))));
+        }
+
+        for i in 0..3 {
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new(format!(
+                    "post-{i}"
+                )))))
+                .await
+                .expect("post-burst ack should enqueue");
+        }
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
+        let requested_reason = "burst-shutdown";
+        control_tx
+            .send_async(NodeControlMsg::Shutdown {
+                deadline: requested_deadline,
+                reason: requested_reason.to_owned(),
+            })
+            .await
+            .expect("shutdown should enqueue");
+        drop(pdata_tx);
+
+        for i in 0..3 {
+            let msg = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(true))
+                .await
+                .expect("queued ack should arrive at burst limit")
+                .expect("queued ack should succeed");
+            assert!(
+                matches!(msg, Message::Control(NodeControlMsg::Ack(ack)) if ack.accepted.0 == format!("post-{i}"))
+            );
+        }
+
+        let shutdown = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(true))
+            .await
+            .expect("queued shutdown should arrive")
+            .expect("queued shutdown should succeed");
         assert!(matches!(
             shutdown,
             Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
