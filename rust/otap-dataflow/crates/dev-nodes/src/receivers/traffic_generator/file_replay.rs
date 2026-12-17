@@ -504,9 +504,10 @@ impl SignalStream {
     }
 }
 
-/// The outcome of reading one line.
+/// The outcome of one call to [`LineReader::read_line`].
 enum Line {
     Batch(Batch),
+    /// No batch, because the line is unusable or not complete yet.
     Skipped,
     EndOfFile,
 }
@@ -519,6 +520,9 @@ struct LineReader<R> {
     path: PathBuf,
     reader: R,
     max_line_bytes: usize,
+    /// The length so far of a line that continues past the bytes read, which are in the caller's
+    /// line buffer if the line still fits.
+    partial_line: Option<usize>,
     line_number: u64,
     bad_lines: u64,
     first_bad_line: Option<(u64, BadLine)>,
@@ -530,20 +534,24 @@ impl<R: AsyncBufRead + Unpin> LineReader<R> {
             path,
             reader,
             max_line_bytes,
+            partial_line: None,
             line_number: 0,
             bad_lines: 0,
             first_bad_line: None,
         }
     }
 
-    /// Reads one line into `line`, replacing its contents, and decodes it.
+    /// Reads at most one read buffer, and decodes the line in `line` once it is complete. A line
+    /// longer than the read buffer takes several calls, which must all pass the same `line`.
     async fn read_line(&mut self, signal: SignalType, line: &mut Vec<u8>) -> io::Result<Line> {
-        let Some(length) = self
-            .read_bounded_line(line)
+        let length = match self
+            .read_chunk(line)
             .await
             .map_err(|error| with_path(&self.path, error))?
-        else {
-            return Ok(Line::EndOfFile);
+        {
+            Chunk::Line(length) => length,
+            Chunk::Partial => return Ok(Line::Skipped),
+            Chunk::EndOfFile => return Ok(Line::EndOfFile),
         };
         self.line_number += 1;
         if length > self.max_line_bytes {
@@ -573,35 +581,40 @@ impl<R: AsyncBufRead + Unpin> LineReader<R> {
         Ok(Line::Batch(Batch { message, items }))
     }
 
-    /// Reads up to the next newline and returns the length of the line without it, or `None` at
-    /// the end of the file. A line is stored in `line` only if it fits in `max_line_bytes`, so a
-    /// longer one leaves `line` empty without ever being held in memory.
-    async fn read_bounded_line(&mut self, line: &mut Vec<u8>) -> io::Result<Option<usize>> {
-        line.clear();
-        let mut length = 0;
-        let mut consumed_any = false;
-        loop {
-            let available = self.reader.fill_buf().await?;
-            if available.is_empty() {
-                break;
-            }
-            consumed_any = true;
-            let newline = available.iter().position(|&byte| byte == b'\n');
-            let part = &available[..newline.unwrap_or(available.len())];
-            length += part.len();
-            if length <= self.max_line_bytes {
-                line.extend_from_slice(part);
-            } else {
-                line.clear();
-            }
-            let consumed = newline.map_or(part.len(), |newline| newline + 1);
-            self.reader.consume(consumed);
-            if newline.is_some() {
-                break;
-            }
+    /// Reads up to the next newline, or to the end of the read buffer if that comes first. A line
+    /// is kept in `line` only while it fits in `max_line_bytes`, so a longer one is never held in
+    /// memory and leaves `line` empty.
+    async fn read_chunk(&mut self, line: &mut Vec<u8>) -> io::Result<Chunk> {
+        let started = self.partial_line.is_some();
+        let mut length = self.partial_line.take().unwrap_or_else(|| {
+            line.clear();
+            0
+        });
+        let available = self.reader.fill_buf().await?;
+        if available.is_empty() {
+            // A last line without a newline ends with the file.
+            return Ok(match started {
+                true => Chunk::Line(length),
+                false => Chunk::EndOfFile,
+            });
         }
+
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let part = &available[..newline.unwrap_or(available.len())];
+        length += part.len();
+        if length <= self.max_line_bytes {
+            line.extend_from_slice(part);
+        } else {
+            line.clear();
+        }
+        let consumed = newline.map_or(part.len(), |newline| newline + 1);
+        self.reader.consume(consumed);
         debug_assert!(line.len() <= self.max_line_bytes);
-        Ok(consumed_any.then_some(length))
+        if newline.is_none() {
+            self.partial_line = Some(length);
+            return Ok(Chunk::Partial);
+        }
+        Ok(Chunk::Line(length))
     }
 
     fn record_bad_line(&mut self, bad_line: BadLine) {
@@ -624,6 +637,15 @@ impl<R: AsyncBufRead + Unpin> LineReader<R> {
             message = "Skipped lines that are not valid OTLP JSON or exceed max_line_bytes"
         );
     }
+}
+
+/// The outcome of reading one chunk of a file.
+enum Chunk {
+    /// A line is complete. Holds its length without the newline.
+    Line(usize),
+    /// The line continues past the bytes read so far.
+    Partial,
+    EndOfFile,
 }
 
 /// Why a line could not be replayed.
@@ -870,7 +892,6 @@ mod tests {
     use super::super::tests::traffic_receiver;
     use super::super::{TRAFFIC_GENERATOR_RECEIVER_URN, validate_config_impl};
     use super::*;
-    use cpu_time::ThreadTime;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_engine::config::ReceiverConfig;
     use otel_arrow_dfe_engine::context::ControllerContext;
@@ -1098,7 +1119,7 @@ mod tests {
 
     /// Scenario: The output channel stays full while the receiver holds a batch that it cannot
     /// send yet.
-    /// Guarantees: The receiver waits for room instead of retrying in a busy loop, and no batch is
+    /// Guarantees: The receiver waits for room without running in the meantime, and no batch is
     /// lost.
     #[test]
     fn receiver_waits_for_room_in_a_full_channel() {
@@ -1115,20 +1136,17 @@ mod tests {
 
         TestRuntime::new()
             .set_receiver(file_replay_receiver(config))
-            .run_test(|_| async {})
+            .run_test(|_| async { tokio::time::pause() })
             .run_validation_concurrent(move |mut ctx| async move {
-                // The first batch takes the only slot, and the receiver then holds the second.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let cpu = ThreadTime::now();
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let busy = cpu.elapsed();
+                // On paused time, the clock only moves on once every task waits, and not while a
+                // file read is in progress. With no rate, the receiver can only wait while it
+                // holds a batch that does not fit in the channel's only slot. A receiver that
+                // kept retrying would keep this sleep from ever ending.
+                tokio::time::sleep(Duration::from_secs(3600)).await;
 
                 let mut names = Vec::with_capacity(BATCHES);
-                while names.len() < BATCHES {
-                    let pdata = tokio::time::timeout(Duration::from_secs(5), ctx.recv())
-                        .await
-                        .expect("receiver sends the next batch")
-                        .expect("receiver is still running");
+                for _ in 0..BATCHES {
+                    let pdata = ctx.recv().await.expect("receiver is still running");
                     names.push(first_log_record(pdata).event_name);
                 }
                 ctx.send_control_msg(NodeControlMsg::Shutdown {
@@ -1138,12 +1156,7 @@ mod tests {
                 .await
                 .expect("receiver is still running");
                 drop(root);
-
                 assert_eq!(names, ["0", "1", "2"]);
-                assert!(
-                    busy < Duration::from_millis(100),
-                    "used {busy:?} of CPU time in 300ms"
-                );
             });
     }
 
@@ -1178,8 +1191,9 @@ mod tests {
                     .expect("receiver is still running");
             })
             .run_validation(|mut ctx| async move {
-                let received = tokio::time::timeout(Duration::from_millis(50), ctx.recv()).await;
-                assert!(!matches!(received, Ok(Ok(_))), "replay ran to the end");
+                // The receiver has stopped, so this returns at once.
+                let received = ctx.recv().await;
+                assert!(received.is_err(), "replay ran to the end");
             });
     }
 
@@ -1467,46 +1481,68 @@ mod tests {
         (reader, bytes)
     }
 
-    /// Scenario: Batches are taken one by one from a file much larger than the read buffer.
-    /// Guarantees: Reading never gets more than one read buffer ahead of the line being returned, and
-    /// the line buffer does not grow after the first line.
-    #[tokio::test]
-    async fn reads_files_incrementally() {
-        const READ_BUFFER: usize = 64;
-        const LINES: usize = 100;
-        let line = logs_line("a", 1);
-        let mut contents = String::new();
-        for _ in 0..LINES {
-            writeln!(contents, "{line}").expect("writes to string");
-        }
-        let line_len = line.len() + 1;
-        assert!(line_len > READ_BUFFER);
-
-        let (mut reader, bytes) = line_reader(&contents, READ_BUFFER, usize::MAX);
+    /// Calls `read_line` until the end of the file and returns, in order, the batches read and the
+    /// lines reported as bad. Checks that no call reads more than `read_buffer` bytes, and that the
+    /// line buffer stops growing once the first batch has been read.
+    async fn read_all(
+        reader: &mut LineReader<BufReader<CountingReader<&[u8]>>>,
+        bytes: &Cell<usize>,
+        read_buffer: usize,
+    ) -> Vec<&'static str> {
         let mut buffer = Vec::new();
         let mut capacity = None;
-        for index in 1..=LINES {
+        let mut events = Vec::new();
+        loop {
+            let (bytes_before, bad_before) = (bytes.get(), reader.bad_lines);
             let line = reader
                 .read_line(SignalType::Logs, &mut buffer)
                 .await
                 .expect("reads line");
-            assert!(matches!(line, Line::Batch(_)));
-            assert!(bytes.get() < index * line_len + READ_BUFFER);
-            assert_eq!(
-                *capacity.get_or_insert(buffer.capacity()),
-                buffer.capacity()
+            assert!(
+                bytes.get() - bytes_before <= read_buffer,
+                "read past one buffer"
             );
+            if reader.bad_lines > bad_before {
+                events.push("bad");
+            }
+            match line {
+                Line::Batch(_) => {
+                    events.push("batch");
+                    let _ = capacity.get_or_insert(buffer.capacity());
+                }
+                Line::Skipped => {}
+                Line::EndOfFile => return events,
+            }
+            if let Some(capacity) = capacity {
+                assert_eq!(capacity, buffer.capacity(), "line buffer grew");
+            }
         }
-        assert!(matches!(
-            reader.read_line(SignalType::Logs, &mut buffer).await,
-            Ok(Line::EndOfFile)
-        ));
+    }
+
+    /// Scenario: Batches are taken one by one from a file whose lines are longer than the read
+    /// buffer.
+    /// Guarantees: Every line becomes a batch, each call reads at most one read buffer, so control
+    /// messages can be handled in between, and the line buffer does not grow after the first line.
+    #[tokio::test]
+    async fn reads_files_one_buffer_at_a_time() {
+        const READ_BUFFER: usize = 64;
+        const LINES: usize = 100;
+        let line = logs_line("a", 1);
+        assert!(line.len() > READ_BUFFER);
+        let mut contents = String::new();
+        for _ in 0..LINES {
+            writeln!(contents, "{line}").expect("writes to string");
+        }
+
+        let (mut reader, bytes) = line_reader(&contents, READ_BUFFER, usize::MAX);
+        let events = read_all(&mut reader, &bytes, READ_BUFFER).await;
+        assert_eq!(events, ["batch"; LINES]);
     }
 
     /// Scenario: Lines at the limit alternate with lines far over it, the last of which has no
     /// newline, and every line spans several reads.
     /// Guarantees: Lines at the limit are replayed, and longer lines are skipped and reported
-    /// without the line buffer growing to hold them.
+    /// one read buffer at a time, without the line buffer growing to hold them.
     #[tokio::test]
     async fn skips_lines_longer_than_max_line_bytes() {
         const READ_BUFFER: usize = 16;
@@ -1516,27 +1552,9 @@ mod tests {
         let too_long = format!("{fits}{}", " ".repeat(10 * max));
         let contents = format!("{fits}\n{too_long}\n{fits}\n{too_long}");
 
-        let (mut reader, _) = line_reader(&contents, READ_BUFFER, max);
-        let mut buffer = Vec::new();
-        let mut capacity = None;
-        let mut lines = Vec::new();
-        loop {
-            let line = reader
-                .read_line(SignalType::Logs, &mut buffer)
-                .await
-                .expect("reads line");
-            assert_eq!(
-                *capacity.get_or_insert(buffer.capacity()),
-                buffer.capacity()
-            );
-            match line {
-                Line::Batch(_) => lines.push("batch"),
-                Line::Skipped => lines.push("skipped"),
-                Line::EndOfFile => break,
-            }
-        }
-        assert_eq!(lines, ["batch", "skipped", "batch", "skipped"]);
-        assert_eq!(reader.bad_lines, 2);
+        let (mut reader, bytes) = line_reader(&contents, READ_BUFFER, max);
+        let events = read_all(&mut reader, &bytes, READ_BUFFER).await;
+        assert_eq!(events, ["batch", "bad", "batch", "bad"]);
         let Some((2, BadLine::TooLong { length, max: limit })) = reader.first_bad_line else {
             panic!("expected line 2 to be too long");
         };
