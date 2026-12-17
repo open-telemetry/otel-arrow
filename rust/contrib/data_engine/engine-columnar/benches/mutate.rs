@@ -180,6 +180,7 @@ fn bench_full_replacements(c: &mut Criterion) {
         &diagnostics,
     );
     let receiver = receiver.bind(&expression);
+    let full_filter = RoaringBitmap::from_iter((0..rows as u32).chain([u32::MAX]));
     let mut group = c.benchmark_group("mutate/full_replace");
     group.throughput(Throughput::Elements(rows as u64));
     for (kind, cardinality) in [("integer", 16), ("guid", rows), ("map", 256)] {
@@ -216,42 +217,148 @@ fn bench_full_replacements(c: &mut Criterion) {
             replacements.extend([("vec_existing", existing), ("vec_fresh", fresh)]);
         }
         for (replacement_name, replacement) in replacements {
-            assert_output(
-                source.clone().with_values(&receiver, None, replacement),
-                &source,
-                |row| replacement.get_value(row).expect("valid replacement"),
-            );
-            common::assert_diagnostics(&diagnostics, &[]);
-            for shared in [false, true] {
-                let ownership = if shared { "shared" } else { "owned" };
-                group.bench_function(
-                    BenchmarkId::new(format!("{kind}_{ownership}"), replacement_name),
-                    |b| {
-                        b.iter_batched(
-                            || {
-                                if shared {
-                                    source.clone()
-                                } else {
-                                    Dictionary::new(
-                                        source.keys().clone(),
-                                        source_values.as_ref().clone().into(),
-                                    )
-                                    .expect("valid uniquely owned fixture")
-                                }
-                            },
-                            |input| {
-                                black_box(input.with_values(
-                                    &receiver,
-                                    None,
-                                    black_box(replacement),
-                                ))
-                            },
-                            BatchSize::SmallInput,
-                        );
-                    },
+            for (selection, filter) in [("", None), ("_filtered", Some(&full_filter))] {
+                assert_output(
+                    source.clone().with_values(&receiver, filter, replacement),
+                    &source,
+                    |row| replacement.get_value(row).expect("valid replacement"),
                 );
+                common::assert_diagnostics(&diagnostics, &[]);
+                for shared in [false, true] {
+                    let ownership = if shared { "shared" } else { "owned" };
+                    group.bench_function(
+                        BenchmarkId::new(
+                            format!("{kind}_{ownership}"),
+                            format!("{replacement_name}{selection}"),
+                        ),
+                        |b| {
+                            b.iter_batched(
+                                || {
+                                    if shared {
+                                        source.clone()
+                                    } else {
+                                        Dictionary::new(
+                                            source.keys().clone(),
+                                            source_values.as_ref().clone().into(),
+                                        )
+                                        .expect("valid uniquely owned fixture")
+                                    }
+                                },
+                                |input| {
+                                    black_box(input.with_values(
+                                        &receiver,
+                                        black_box(filter),
+                                        black_box(replacement),
+                                    ))
+                                },
+                                BatchSize::SmallInput,
+                            );
+                        },
+                    );
+                }
             }
         }
+    }
+    group.finish();
+}
+
+fn bench_retained_mutation_values(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref(LONG_KEY),
+    }];
+    let mut group = c.benchmark_group("mutate/retention");
+    let rows = 4_096;
+    let cardinality = 256;
+    let source = common::indexed(
+        rows,
+        (0..cardinality)
+            .map(|id| map_value(id, 0, 0))
+            .collect::<ValueOrRefSet<'_>>()
+            .into(),
+        cardinality,
+        0,
+    );
+    let full_filter = RoaringBitmap::from_iter((0..rows as u32).chain([u32::MAX]));
+    for (name, target) in [("change", 7), ("same", 0)] {
+        let replacement =
+            Dictionary::new_scalar(DictionaryKeyType::Int32, rows, ValueOrRef::Integer(target));
+        for (selection, filter) in [("full", None), ("filtered_full", Some(&full_filter))] {
+            assert_output(
+                source
+                    .clone()
+                    .with_values_and_path(&receiver, filter, &path, &replacement),
+                &source,
+                |row| map_value(row % cardinality, target, 0),
+            );
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.bench_function(BenchmarkId::new(selection, name), |b| {
+                b.iter(|| {
+                    black_box(source.clone().with_values_and_path(
+                        &receiver,
+                        black_box(filter),
+                        black_box(&path),
+                        black_box(&replacement),
+                    ))
+                });
+            });
+        }
+    }
+    let rows = 64;
+    let cardinality = 16;
+    let source = common::indexed(
+        rows,
+        (0..cardinality)
+            .map(|id| map_value(id, 0, 0))
+            .collect::<ValueOrRefSet<'_>>()
+            .into(),
+        cardinality,
+        0,
+    );
+    let filter = RoaringBitmap::from_iter([0]);
+    for nested in [false, true] {
+        let replacements = (1..=rows * 4)
+            .map(|generation| {
+                Dictionary::new_scalar(
+                    DictionaryKeyType::Int32,
+                    rows,
+                    if nested {
+                        ValueOrRef::Integer(generation as i64)
+                    } else {
+                        map_value(0, generation as i64, 0)
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let update = || {
+            replacements
+                .iter()
+                .fold(source.clone(), |input, replacement| {
+                    if nested {
+                        input.with_values_and_path(&receiver, Some(&filter), &path, replacement)
+                    } else {
+                        input.with_values(&receiver.bind(&expression), Some(&filter), replacement)
+                    }
+                })
+        };
+        assert_output(update(), &source, |row| {
+            map_value(
+                row % cardinality,
+                if row == 0 { (rows * 4) as i64 } else { 0 },
+                0,
+            )
+        });
+        common::assert_diagnostics(&diagnostics, &[]);
+        group.bench_function(
+            BenchmarkId::new("sparse_sequence", if nested { "path" } else { "replace" }),
+            |b| b.iter(|| black_box(update())),
+        );
     }
     group.finish();
 }
@@ -1594,6 +1701,7 @@ criterion_group!(
     bench_replacements,
     bench_replacement_cardinality,
     bench_full_replacements,
+    bench_retained_mutation_values,
     bench_constant_roots,
     bench_path_updates,
     bench_filtered_scalars,
