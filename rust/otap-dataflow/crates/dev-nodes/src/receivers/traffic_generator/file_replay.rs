@@ -36,8 +36,9 @@ use tokio::time::{Instant, sleep_until};
 /// Selects the recorded files to replay.
 ///
 /// Files must hold uncompressed, newline-delimited OTLP JSON, which is the file
-/// exporter's default format. Each signal takes a list of glob patterns, where
-/// `**` matches any number of directories.
+/// exporter's default format. Each signal takes a list of paths or glob patterns.
+/// A path without wildcards matches that one file, and `**` matches any number of
+/// directories.
 ///
 /// ```yaml
 /// data_source:
@@ -49,13 +50,13 @@ use tokio::time::{Instant, sleep_until};
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileReplayConfig {
-    /// Globs for files containing logs.
+    /// Paths or globs for files containing logs.
     #[serde(default)]
     pub logs: Vec<String>,
-    /// Globs for files containing metrics.
+    /// Paths or globs for files containing metrics.
     #[serde(default)]
     pub metrics: Vec<String>,
-    /// Globs for files containing traces.
+    /// Paths or globs for files containing traces.
     #[serde(default)]
     pub traces: Vec<String>,
     /// Whether to start over once all files of a signal have been replayed.
@@ -72,7 +73,8 @@ impl FileReplayConfig {
             .peekable();
         if globs.peek().is_none() {
             return Err(
-                "file_replay requires at least one glob in logs, metrics, or traces".to_owned(),
+                "file_replay requires at least one path or glob in logs, metrics, or traces"
+                    .to_owned(),
             );
         }
         for pattern in globs {
@@ -811,16 +813,16 @@ mod tests {
         assert!(!file_replay.repeat);
     }
 
-    /// Scenario: A file replay source has no globs, a malformed glob, or a rate of zero.
+    /// Scenario: A file replay source has no paths, a malformed glob, or a rate of zero.
     /// Guarantees: Each is rejected with an error naming the problem.
     #[test]
     fn file_replay_rejects_invalid_settings() {
         let cases = [
-            (json!({}), json!({}), "at least one glob"),
+            (json!({}), json!({}), "at least one path"),
             (
                 json!({ "logs": [], "loop": true }),
                 json!({}),
-                "at least one glob",
+                "at least one path",
             ),
             (
                 json!({ "logs": ["ok"], "metrics": ["a/***"] }),

@@ -85,11 +85,12 @@ type: receiver:traffic_generator
 config:
   data_source:
     file_replay:
-      # Globs per signal. `**` matches any number of directories. At least one
-      # glob is required, and signals without globs are not produced.
+      # Paths or glob patterns per signal. A path without wildcards matches that
+      # one file, and `**` matches any number of directories. Signals with an
+      # empty list are not produced, but at least one signal needs a path.
       logs: ["/captures/logs/**/*.json"]
       metrics: ["/captures/metrics*.json"]
-      traces: []
+      traces: ["/captures/traces.json"]
       # Start over when the files of a signal run out (default: false).
       loop: false
   traffic_config:
@@ -99,6 +100,8 @@ config:
 
 Files must use the exporter's default format: uncompressed OTLP JSON with one
 request per line. Files created by `rotation` and `group_by` are supported.
+Replay a finished capture: files are found when the receiver starts, and a file
+that is gone by the time it is replayed stops the receiver with an error.
 
 - **Batches:** each line is exported as one batch and is never split or merged.
   `max_batch_size`, the signal weights, `generation_strategy`, and the settings
