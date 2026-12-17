@@ -489,7 +489,7 @@ impl SignalStream {
         if !self.pass_has_batch {
             otel_warn!(
                 "traffic_generator.file_replay.no_batches",
-                signal = ?self.signal,
+                signal = signal_name(self.signal),
                 message = "None of the matched files contain usable data for this signal"
             );
             return Ok(Step::Finished);
@@ -501,6 +501,15 @@ impl SignalStream {
         self.pass_has_batch = false;
         self.first_pass = false;
         Ok(Step::Skipped)
+    }
+}
+
+/// The value of the `signal` attribute in internal telemetry.
+const fn signal_name(signal: SignalType) -> &'static str {
+    match signal {
+        SignalType::Logs => "logs",
+        SignalType::Metrics => "metrics",
+        SignalType::Traces => "traces",
     }
 }
 
