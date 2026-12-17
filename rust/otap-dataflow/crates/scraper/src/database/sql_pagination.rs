@@ -5,8 +5,8 @@
 
 use super::{DatabaseSystem, SourceQueryError, has_rownum_filter, parameter, same_ident};
 use sqlparser::ast::{
-    Expr, Ident, JoinOperator, Query, Select, SetExpr, TableFactor, TableWithJoins, Value,
-    ValueWithSpan, Visit, Visitor,
+    Expr, Ident, JoinConstraint, JoinOperator, Query, Select, SetExpr, TableFactor, TableWithJoins,
+    Value, ValueWithSpan, Visit, Visitor,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +33,9 @@ struct Scope {
     recursive: bool,
     definition: Option<usize>,
     sources: Option<usize>,
-    correlation_floor: usize,
+    visible_sources: Vec<usize>,
+    visible_projections: Vec<usize>,
+    projections_suspended: usize,
     single_select: bool,
 }
 
@@ -44,6 +46,8 @@ struct Dependencies<'a> {
     // Addresses identify nodes only during this immutable AST traversal.
     queries: HashMap<*const Query, usize>,
     relations: HashMap<*const TableFactor, usize>,
+    projection_exprs: HashMap<*const Expr, usize>,
+    suspended_exprs: HashSet<*const Expr>,
     apply: HashSet<*const TableFactor>,
     blocks: Vec<usize>,
     scopes: Vec<Scope>,
@@ -82,6 +86,58 @@ impl Dependencies<'_> {
         ControlFlow::Continue(())
     }
 
+    fn suspend_join_exprs(&mut self, from: &TableWithJoins) {
+        let mut stack = vec![from];
+        while let Some(twj) = stack.pop() {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = &twj.relation
+            {
+                stack.push(table_with_joins);
+            }
+            for join in &twj.joins {
+                if let TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } = &join.relation
+                {
+                    stack.push(table_with_joins);
+                }
+                let constraint = match &join.join_operator {
+                    JoinOperator::Join(c)
+                    | JoinOperator::Inner(c)
+                    | JoinOperator::Left(c)
+                    | JoinOperator::LeftOuter(c)
+                    | JoinOperator::Right(c)
+                    | JoinOperator::RightOuter(c)
+                    | JoinOperator::FullOuter(c)
+                    | JoinOperator::CrossJoin(c)
+                    | JoinOperator::Semi(c)
+                    | JoinOperator::LeftSemi(c)
+                    | JoinOperator::RightSemi(c)
+                    | JoinOperator::Anti(c)
+                    | JoinOperator::LeftAnti(c)
+                    | JoinOperator::RightAnti(c)
+                    | JoinOperator::StraightJoin(c) => Some(c),
+                    JoinOperator::AsOf {
+                        match_condition,
+                        constraint,
+                    } => {
+                        let _ = self.suspended_exprs.insert(ptr::from_ref(match_condition));
+                        Some(constraint)
+                    }
+                    JoinOperator::CrossApply
+                    | JoinOperator::OuterApply
+                    | JoinOperator::ArrayJoin
+                    | JoinOperator::LeftArrayJoin
+                    | JoinOperator::InnerArrayJoin => None,
+                };
+                if let Some(JoinConstraint::On(expr)) = constraint {
+                    let _ = self.suspended_exprs.insert(ptr::from_ref(expr));
+                }
+            }
+        }
+    }
+
     fn mark_apply(&mut self, from: &TableWithJoins) {
         for join in &from.joins {
             if matches!(
@@ -97,6 +153,9 @@ impl Dependencies<'_> {
         let mut inputs = Vec::new();
         for scope in self.scopes.iter().rev() {
             let visible = match scope.definition {
+                Some(index) if self.system == DatabaseSystem::MySql => {
+                    index + usize::from(scope.recursive)
+                }
                 Some(index) if !scope.recursive => {
                     index + usize::from(self.system != DatabaseSystem::PostgreSQL)
                 }
@@ -136,8 +195,9 @@ impl Dependencies<'_> {
     }
 }
 
-// Dependency checks must not assume a SQL Server collation is case-sensitive.
-// Uncertain matches retain outer candidates rather than hiding a dependency.
+// Dependency checks must not assume a SQL Server or MySQL collation/table-name
+// setting is case-sensitive. Uncertain matches retain outer candidates rather
+// than hiding a dependency.
 fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool, bool) {
     if system == DatabaseSystem::SqlServer {
         let left = left.value.trim_end_matches(' ');
@@ -145,6 +205,14 @@ fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool,
         return (
             !left.is_ascii() || !right.is_ascii() || left.eq_ignore_ascii_case(right),
             left == right,
+        );
+    }
+    if system == DatabaseSystem::MySql {
+        return (
+            !left.value.is_ascii()
+                || !right.value.is_ascii()
+                || left.value.eq_ignore_ascii_case(&right.value),
+            left.value == right.value,
         );
     }
     if left.value.is_ascii() && right.value.is_ascii() {
@@ -161,29 +229,56 @@ fn cte_name_match(left: &Ident, right: &Ident, system: DatabaseSystem) -> (bool,
     )
 }
 
+fn query_has_unqualified_ident(query: &Query) -> bool {
+    struct HasIdent;
+    impl Visitor for HasIdent {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            // Outer MySQL SELECT-list aliases have no table qualifier and can
+            // only be referenced by an unqualified Expr::Identifier.
+            if matches!(expr, Expr::Identifier(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+    query.visit(&mut HasIdent).is_break()
+}
+
 impl Visitor for Dependencies<'_> {
     type Break = SourceQueryError;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         let node = self.query_node(query);
-        let correlation_floor = if self
+        let isolated = self
             .blocks
             .last()
-            .is_some_and(|&parent| self.nodes[parent].isolation_boundary)
-        {
-            self.scopes.len()
-        } else {
-            self.scopes
-                .last()
-                .map_or(0, |scope| scope.correlation_floor)
+            .is_some_and(|&parent| self.nodes[parent].isolation_boundary);
+        // Non-LATERAL derived tables in MySQL cannot reference same-FROM siblings,
+        // but can still correlate with grandparent scopes.
+        let visible_sources = match self.scopes.last() {
+            None => Vec::new(),
+            Some(_) if isolated && self.system != DatabaseSystem::MySql => Vec::new(),
+            Some(parent) if isolated => parent.visible_sources.clone(),
+            Some(parent) => {
+                let mut visible = parent.visible_sources.clone();
+                if let Some(sources) = parent.sources {
+                    visible.push(sources);
+                }
+                if parent.projections_suspended == 0
+                    && !parent.visible_projections.is_empty()
+                    && query_has_unqualified_ident(query)
+                {
+                    visible.extend_from_slice(&parent.visible_projections);
+                }
+                visible
+            }
         };
         // Correlated scopes can read cursor-derived values from outer inputs.
         // Do not inherit outer WHERE/projection dependencies: the mandatory
         // outer guard alone must not make an independent source unsafe.
-        for source in self.scopes[correlation_floor..]
-            .iter()
-            .filter_map(|scope| scope.sources)
-        {
+        for &source in &visible_sources {
             self.nodes[node].inputs.push(source);
         }
         let definition = if let Some(parent) = self.scopes.last_mut() {
@@ -214,7 +309,9 @@ impl Visitor for Dependencies<'_> {
             recursive: query.with.as_ref().is_some_and(|with| with.recursive),
             definition: None,
             sources: None,
-            correlation_floor,
+            visible_sources,
+            visible_projections: Vec::new(),
+            projections_suspended: 0,
             single_select: matches!(&*query.body, SetExpr::Select(_)),
         });
         self.blocks.push(node);
@@ -246,16 +343,36 @@ impl Visitor for Dependencies<'_> {
         let Some(scope) = self.scopes.last() else {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
-        for source in self.scopes[scope.correlation_floor..self.scopes.len() - 1]
-            .iter()
-            .filter_map(|scope| scope.sources)
-        {
+        for &source in &scope.visible_sources {
             self.nodes[node].inputs.push(source);
         }
         let Some(scope) = self.scopes.last_mut() else {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
         scope.sources = Some(sources);
+        scope.visible_projections.clear();
+        scope.projections_suspended = 0;
+        if self.system == DatabaseSystem::MySql {
+            // MySQL exposes SELECT-list aliases to later SELECT items and post-WHERE
+            // clauses (GROUP BY, HAVING, ORDER BY), but not to FROM or WHERE.
+            for item in &select.projection {
+                let expr = match item {
+                    sqlparser::ast::SelectItem::UnnamedExpr(expr)
+                    | sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                    _ => None,
+                };
+                if let Some(expr) = expr {
+                    let proj_node = self.new_node();
+                    let _ = self.projection_exprs.insert(ptr::from_ref(expr), proj_node);
+                }
+            }
+            if let Some(selection) = &select.selection {
+                let _ = self.suspended_exprs.insert(ptr::from_ref(selection));
+            }
+            for from in &select.from {
+                self.suspend_join_exprs(from);
+            }
+        }
         for from in &select.from {
             self.mark_apply(from);
         }
@@ -275,6 +392,7 @@ impl Visitor for Dependencies<'_> {
         };
         if !scope.single_select {
             scope.sources = None;
+            scope.visible_projections.clear();
         }
         ControlFlow::Continue(())
     }
@@ -287,9 +405,13 @@ impl Visitor for Dependencies<'_> {
             matches!(table, TableFactor::Derived { lateral: false, .. })
                 && !self.apply.contains(&address);
         self.input(node)?;
-        let Some(source) = self.scopes.last().and_then(|scope| scope.sources) else {
+        let Some(scope) = self.scopes.last_mut() else {
             return ControlFlow::Break(SourceQueryError::Composition);
         };
+        let Some(source) = scope.sources else {
+            return ControlFlow::Break(SourceQueryError::Composition);
+        };
+        scope.projections_suspended += 1;
         self.nodes[source].inputs.push(node);
         self.blocks.push(node);
         if let TableFactor::NestedJoin {
@@ -314,12 +436,43 @@ impl Visitor for Dependencies<'_> {
         if self.blocks.pop() != self.relations.get(&ptr::from_ref(table)).copied() {
             return ControlFlow::Break(SourceQueryError::Composition);
         }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.projections_suspended = scope.projections_suspended.saturating_sub(1);
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let address = ptr::from_ref(expr);
+        if self.suspended_exprs.contains(&address)
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.projections_suspended += 1;
+        }
+        if let Some(&proj_node) = self.projection_exprs.get(&address) {
+            self.input(proj_node)?;
+            self.blocks.push(proj_node);
+        }
         if self.binds.iter().any(|bind| parameter(expr, bind)) {
             self.mark_cursor()?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        let address = ptr::from_ref(expr);
+        if let Some(&proj_node) = self.projection_exprs.get(&address) {
+            if self.blocks.pop() != Some(proj_node) {
+                return ControlFlow::Break(SourceQueryError::Composition);
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.visible_projections.push(proj_node);
+            }
+        }
+        if self.suspended_exprs.contains(&address)
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.projections_suspended = scope.projections_suspended.saturating_sub(1);
         }
         ControlFlow::Continue(())
     }
@@ -345,6 +498,8 @@ pub(super) fn validate(
         nodes: Vec::new(),
         queries: HashMap::new(),
         relations: HashMap::new(),
+        projection_exprs: HashMap::new(),
+        suspended_exprs: HashSet::new(),
         apply: HashSet::new(),
         blocks: Vec::new(),
         scopes: Vec::new(),

@@ -7,6 +7,7 @@ package arrow
 
 import (
 	"bytes"
+	"cmp"
 	"math"
 	"unsafe"
 
@@ -246,6 +247,10 @@ func Equal(a, b *pcommon.Value) bool {
 	}
 }
 
+// IsLess and Compare order doubles with cmp.Compare: NaN before every number
+// and equal to NaN. The attribute sorts need this total order to keep the rows
+// of one key and value in parent id order. Equal still never matches NaN, so
+// NaN rows are not delta encoded.
 func IsLess(a, b *pcommon.Value) bool {
 	if a == nil || b == nil {
 		return false
@@ -260,7 +265,7 @@ func IsLess(a, b *pcommon.Value) bool {
 		}
 	case pcommon.ValueTypeDouble:
 		if b.Type() == pcommon.ValueTypeDouble {
-			return a.Double() < b.Double()
+			return cmp.Less(a.Double(), b.Double())
 		} else {
 			return false
 		}
@@ -310,16 +315,8 @@ func Compare(a, b *pcommon.Value) int {
 			return 1
 		}
 	case pcommon.ValueTypeDouble:
-		aD := a.Double()
 		if b.Type() == pcommon.ValueTypeDouble {
-			bD := b.Double()
-			if aD == bD {
-				return 0
-			} else if aD < bD {
-				return -1
-			} else {
-				return 1
-			}
+			return cmp.Compare(a.Double(), b.Double())
 		} else {
 			return 1
 		}

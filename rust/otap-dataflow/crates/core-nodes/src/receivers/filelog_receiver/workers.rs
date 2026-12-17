@@ -108,6 +108,9 @@ pub(crate) enum ChannelError {
     /// Cooperative cancellation was requested.
     #[error("filelog workers cancelled")]
     Cancelled,
+    /// The read worker dropped the scanner setup sender.
+    #[error("filelog scanner setup channel closed")]
+    SetupClosed,
     /// Discovery's observation endpoint has gone away.
     #[error("filelog observation channel closed")]
     ObservationsClosed,
@@ -119,17 +122,18 @@ pub(crate) enum ChannelError {
     BatchesClosed,
 }
 
-/// One bounded observation queue, one batch slot, and one bounded command queue.
+/// One bounded observation queue, one bounded batch queue, and one bounded command queue.
 /// Standalone composition supplies the same cancellation for both workers;
 /// coordinator-owned discovery may instead have its own lifetime.
 pub(crate) fn channels<O, B, C>(
     observation_capacity: NonZeroUsize,
+    batch_capacity: NonZeroUsize,
     command_capacity: NonZeroUsize,
     discovery_cancellation: Cancellation,
     read_cancellation: Cancellation,
 ) -> (Discovery<O>, ReadCheckpoint<O, B, C>, Async<B, C>) {
     let (observations_tx, observations_rx) = mpsc::channel(observation_capacity.get());
-    let (batches_tx, batches_rx) = mpsc::channel(1);
+    let (batches_tx, batches_rx) = mpsc::channel(batch_capacity.get());
     let (commands_tx, commands_rx) = mpsc::channel(command_capacity.get());
     (
         Discovery {
@@ -160,6 +164,19 @@ pub(crate) struct Discovery<O> {
 }
 
 impl<O> Discovery<O> {
+    /// Cancellation must wake discovery even if the namespace owner still holds the setup sender.
+    pub(super) fn receive_setup<T>(&self, setup: oneshot::Receiver<T>) -> Result<T, ChannelError> {
+        block_on(self.receive_setup_async(setup))
+    }
+
+    async fn receive_setup_async<T>(&self, setup: oneshot::Receiver<T>) -> Result<T, ChannelError> {
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(ChannelError::Cancelled),
+            result = setup => result.map_err(|_| ChannelError::SetupClosed),
+        }
+    }
+
     /// Stops traversal under backpressure without retaining filesystem handles.
     pub(crate) fn observe(&self, observation: O) -> Result<(), ChannelError> {
         block_on(self.observe_async(observation))
