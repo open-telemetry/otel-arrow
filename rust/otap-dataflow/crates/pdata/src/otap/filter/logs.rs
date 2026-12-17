@@ -562,8 +562,8 @@ mod test {
         const LARGE_MATCHING: usize = 10;
         let large_non_matching = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
         let large_total = LARGE_MATCHING + large_non_matching;
-        assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD);
-        assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD);
+        const { assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD) };
+        const { assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD) };
         assert!(LARGE_MATCHING as f64 / large_total as f64 <= IDS_PERCENTAGE_MAX_THRESHOLD);
 
         let (small_consumed, small_removed) = run(SMALL_MATCHING, SMALL_NON_MATCHING);

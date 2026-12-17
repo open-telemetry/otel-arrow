@@ -628,7 +628,10 @@ pub fn build_uint16_id_filter(
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
         && (id_set.len() as usize) <= ID_SET_MAX_LENGTH_THRESHOLD
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        // Start from all-false, not all-null: under Kleene logic `null OR false`
+        // stays null, and exclude rules negate this filter, where `not(null)` is
+        // still null and drops the row.
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt16Array::new_scalar(id as u16);
@@ -645,6 +648,10 @@ pub fn build_uint16_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
+        // A null id compares as null; treat it as unselected like the slow path.
+        if combined_id_filter.null_count() > 0 {
+            combined_id_filter = nulls_to_false(&combined_id_filter);
+        }
         Ok(combined_id_filter)
     } else {
         // convert id to something we can iterate through
@@ -704,7 +711,10 @@ pub fn build_uint32_id_filter(
     if (id_column.len() >= ID_COLUMN_LENGTH_MIN_THRESHOLD)
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        // Start from all-false, not all-null: under Kleene logic `null OR false`
+        // stays null, and exclude rules negate this filter, where `not(null)` is
+        // still null and drops the row.
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt32Array::new_scalar(id);
@@ -721,6 +731,10 @@ pub fn build_uint32_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
+        // A null id compares as null; treat it as unselected like the slow path.
+        if combined_id_filter.null_count() > 0 {
+            combined_id_filter = nulls_to_false(&combined_id_filter);
+        }
         Ok(combined_id_filter)
     } else {
         // convert id to something we can iterate through
