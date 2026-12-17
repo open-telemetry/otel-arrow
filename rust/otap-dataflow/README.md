@@ -488,7 +488,7 @@ exporters:
   - crate: otel-arrow-dfe-core-nodes
     features: [otlp]
   - crate: my-vendor-exporter
-    version: "1.2"           # or path: / git:
+    version: "1.2"           # or path: / git: (+ rev, tag or branch)
 ```
 
 ```bash
