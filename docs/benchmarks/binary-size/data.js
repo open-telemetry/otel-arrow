@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797547983378,
+  "lastUpdate": 1797550423905,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -113507,6 +113507,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/28686512df9451191be3804dd807a5f61351ce78"
         },
         "date": 1797547958609,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.64,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.86,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.84,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "0822e315f280048d67d461f1f96d88a643b14639",
+          "message": "fix(filelog): keep collecting other files when a file is already in use (#5161)\n\n## Change summary\n\nWhen two Filelog receivers match the same file, only one receiver can\nread it at a time. Previously, encountering such a conflict could stop\nthe entire receiver, preventing it from collecting unrelated files.\n\n  For example, consider two receivers configured to collect:\n\n  - Receiver A: `app.log`\n  - Receiver B: `app.log` and `service.log`\n\nIf Receiver A already owns `app.log`, Receiver B should still be able to\ncollect `service.log`.\n\nThis can happen when independently configured Filelog receivers in the\nsame collector process use overlapping include patterns, even across\ndifferent pipelines. WorkCoordinator manages assignments within a\nlogical receiver, so overlaps between independent receivers still\nrequire process-local lease protection.\n\nThis PR fixes that behavior by:\n\n- Skipping files currently owned by another local receiver and\nreconsidering them during subsequent discovery scans.\n- Preventing persistent conflicts from blocking other files waiting to\nbe collected.\n- Reporting conflicts through a rate-limited\n`filelog.local_locator_conflict` error.\n\n  Existing checkpoint and single-reader guarantees are preserved.\n\n  ## Related issues\n\n  - #5051\n\n  ## Validation\n\nAdded regression tests covering persistent lease conflicts, continued\ncollection of unrelated files, and successful collection after a lease\nis released.\n\n  Verified on Linux:\n\n  - 8 focused tests passed five consecutive runs.\n  - 764 Filelog tests passed, 5 ignored.\n  - 230 checkpoint tests passed.\n  - All 12 Filelog integration targets passed.\n  - `cargo xtask check` passed.\n\n  ## User-facing changes\n\nOverlapping Filelog receivers can continue collecting unrelated files\nwhen another receiver already owns a matching file.\n\n  No configuration changes or migration are required.\n\n---------\n\nSigned-off-by: Lalit Bhasin <lalit_fin@yahoo.com>",
+          "timestamp": "2026-12-17T22:43:01Z",
+          "tree_id": "0bad1fd5b0d97f97fe1545aad53f8c305ba41dda",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/0822e315f280048d67d461f1f96d88a643b14639"
+        },
+        "date": 1797550405531,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
