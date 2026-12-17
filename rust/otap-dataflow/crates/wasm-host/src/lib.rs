@@ -31,11 +31,15 @@
 //! [#3227]: https://github.com/open-telemetry/otel-arrow/issues/3227
 
 #[cfg(feature = "wasm")]
+mod attr_hash;
+#[cfg(feature = "wasm")]
 mod host;
 #[cfg(feature = "wasm")]
 mod metrics;
 #[cfg(feature = "wasm")]
 mod processor;
+#[cfg(feature = "wasm")]
+mod sum_kernel;
 
 /// Generated component-model bindings for the `kernel-processor` world.
 ///
@@ -60,6 +64,27 @@ mod bindings {
         imports: { default: trappable },
         with: {
             "otel:otap-dataflow-plugin/otel-kernels@0.2.0.pdata": crate::host::HostPdata,
+        },
+    });
+}
+
+/// Generated component-model bindings for the experimental `otlp-processor` world.
+#[cfg(feature = "wasm")]
+#[allow(
+    missing_docs,
+    unsafe_code,
+    unused_qualifications,
+    clippy::all,
+    clippy::pedantic
+)]
+mod otlp_bindings {
+    wasmtime::component::bindgen!({
+        world: "otlp-processor",
+        path: "../wasm-guest-sdk/wit",
+        require_store_data_send: true,
+        imports: { default: trappable },
+        with: {
+            "otel:otap-dataflow-plugin/host-services@0.2.0": crate::bindings::otel::otap_dataflow_plugin::host_services,
         },
     });
 }

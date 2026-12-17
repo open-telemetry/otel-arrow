@@ -1,0 +1,9 @@
+change_type: enhancement
+
+component: pipeline
+
+note: Add configurable stateful limits, cumulative Sum kernels, OTLP copy-in world, and metric_start_time WASM prototype plugins to wasm-host.
+
+issues: [2973, 3227, 4690]
+
+subtext: Experimental WASM prototype comparing host-kernel Sum extraction against OTLP protobuf copy-in for metric_start_time.

@@ -33,6 +33,9 @@ otel-arrow-dfe-wasm-guest-sdk = { workspace = true, optional = true }
 arrow.workspace = true
 arrow-cast.workspace = true
 arrow-select.workspace = true
+bytes.workspace = true
+hashbrown.workspace = true
+xxhash-rust.workspace = true
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 async-trait.workspace = true
@@ -53,6 +56,14 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 wat.workspace = true
 tempfile.workspace = true
+criterion.workspace = true
+prost.workspace = true
+
+[[bench]]
+name = "metric_start_time_wasm"
+path = "benches/metric_start_time_wasm.rs"
+harness = false
+required-features = ["wasm"]
 
 # The end-to-end integration test drives the wasmtime runtime, so it only
 # builds when the experimental `wasm` feature is enabled.

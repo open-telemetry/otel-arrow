@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::{Either, select};
 use linkme::distributed_slice;
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -38,7 +39,11 @@ use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_otap::accessory::context::split_contexts::{Contexts, OutboundError};
 use otel_arrow_dfe_otap::accessory::slots::Key;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
-use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_pdata::otlp::metrics::MetricsProtoBytesEncoder;
+use otel_arrow_dfe_pdata::otlp::{ProtoBuffer, ProtoBytesEncoder};
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtlpProtoBytes};
+use otel_arrow_dfe_pdata_codec::builtins::OtlpBestEffortDecoder;
+use otel_arrow_dfe_pdata_codec::{OtapPayload, PdataDecoder};
 use serde::{Deserialize, Serialize};
 use slotmap::Key as _;
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -47,9 +52,14 @@ use wasmtime::{Config, Engine, Store};
 use crate::bindings::KernelProcessor;
 use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
 use crate::host::{
-    GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, add_wasi_clocks_to_linker,
+    GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, MAX_GUEST_MEMORY_BYTES,
+    add_wasi_clocks_to_linker,
 };
 use crate::metrics::WasmProcessorAllMetrics;
+use crate::otlp_bindings::OtlpProcessor;
+use crate::otlp_bindings::exports::otel::otap_dataflow_plugin::otlp_processor_iface::{
+    OtlpOutput, SignalType as WitSignalType,
+};
 
 /// URN identifying the WASM processor component.
 pub const WASM_PROCESSOR_URN: &str = "urn:otel:processor:wasm_processor";
@@ -160,6 +170,18 @@ pub struct WasmProcessorConfig {
     /// Maximum inputs awaiting downstream completion (1..=1024).
     #[serde(default = "default_max_inflight")]
     pub max_inflight_inputs: usize,
+    /// Maximum linear memory bytes for the guest instance (1 MiB..=1 GiB).
+    #[serde(default = "default_max_memory_bytes")]
+    pub max_memory_bytes: usize,
+    /// Wasmtime fuel budget per guest call (100_000..=1_000_000_000).
+    #[serde(default = "default_fuel_per_call")]
+    pub fuel_per_call: u64,
+    /// Canonical-ABI hostcall lift byte limit (16 KiB..=64 MiB).
+    #[serde(default = "default_max_hostcall_bytes")]
+    pub max_hostcall_bytes: usize,
+    /// For `otlp-processor` guests: decode returned OTLP bytes back to OTAP Arrow records.
+    #[serde(default)]
+    pub otlp_decode_output: bool,
 }
 
 const fn default_max_outputs() -> usize {
@@ -168,18 +190,35 @@ const fn default_max_outputs() -> usize {
 const fn default_max_inflight() -> usize {
     128
 }
+const fn default_max_memory_bytes() -> usize {
+    MAX_GUEST_MEMORY_BYTES
+}
+const fn default_fuel_per_call() -> u64 {
+    GUEST_FUEL_PER_CALL
+}
+const fn default_max_hostcall_bytes() -> usize {
+    MAX_GUEST_HOSTCALL_BYTES
+}
 
 impl WasmProcessorConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         if !(1..=256).contains(&self.max_outputs_per_call)
             || !(1..=1024).contains(&self.max_inflight_inputs)
+            || !(1024 * 1024..=1024 * 1024 * 1024).contains(&self.max_memory_bytes)
+            || !(100_000..=1_000_000_000).contains(&self.fuel_per_call)
+            || !(MAX_GUEST_HOSTCALL_BYTES..=64 * 1024 * 1024).contains(&self.max_hostcall_bytes)
         {
             return Err(ConfigError::InvalidUserConfig {
-                error: "wasm max_outputs_per_call must be 1..=256 and max_inflight_inputs must be 1..=1024".into(),
+                error: "wasm processor limits out of allowed range".into(),
             });
         }
         Ok(())
     }
+}
+
+enum WasmInstance {
+    Kernel(KernelProcessor),
+    Otlp(OtlpProcessor),
 }
 
 #[derive(Debug)]
@@ -189,13 +228,13 @@ struct NativeOutput {
 }
 
 /// A processor node that delegates `process` to a WASM guest plugin driving
-/// native host kernels.
+/// native host kernels (or an experimental OTLP copy-in world).
 ///
 /// The wasmtime types are `!Send`/`!Sync`; the node is therefore a local
 /// (single-threaded) processor confined to one pipeline/core thread.
 pub struct WasmProcessor {
     store: Store<HostState>,
-    instance: KernelProcessor,
+    instance: WasmInstance,
     metrics: WasmProcessorAllMetrics,
     // Kept alive for the lifetime of the node; the compiled component and
     // engine are the once-at-startup artifacts we deliberately do not rebuild
@@ -203,6 +242,11 @@ pub struct WasmProcessor {
     _engine: Engine,
     _component: Component,
     guest_call_timeout: Duration,
+    fuel_per_call: u64,
+    otlp_decode_output: bool,
+    otlp_metrics_encoder: MetricsProtoBytesEncoder,
+    otlp_encode_buf: ProtoBuffer,
+    otlp_decoder: OtlpBestEffortDecoder,
     // Terminal after a guest-call or output-cleanup failure, including
     // host-detected violations that do not themselves trap Wasmtime.
     poisoned: bool,
@@ -220,6 +264,7 @@ impl WasmProcessor {
     /// so a misconfigured plugin fails pipeline *startup*, not a later
     /// runtime `process` call.
     ///
+    #[cfg(test)]
     fn from_path(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
@@ -235,12 +280,38 @@ impl WasmProcessor {
         )
     }
 
+    #[cfg(test)]
     fn from_path_with_timeout(
+        wasm_path: &PathBuf,
+        plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+        guest_call_timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::from_path_with_limits(
+            wasm_path,
+            plugin_config,
+            node_name,
+            metrics,
+            guest_call_timeout,
+            default_max_memory_bytes(),
+            default_fuel_per_call(),
+            default_max_hostcall_bytes(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_path_with_limits(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         mut metrics: WasmProcessorAllMetrics,
         guest_call_timeout: Duration,
+        max_memory_bytes: usize,
+        fuel_per_call: u64,
+        max_hostcall_bytes: usize,
+        otlp_decode_output: bool,
     ) -> Result<Self, ConfigError> {
         let mut engine_config = Config::new();
         let _ = engine_config.consume_fuel(true);
@@ -258,10 +329,6 @@ impl WasmProcessor {
         })?;
 
         let mut linker: Linker<HostState> = Linker::new(&engine);
-        // Link the plugin contract plus only the WASI CLI and clock interfaces
-        // required by Rust `std`. This call site is the capability boundary:
-        // filesystem, sockets, random, and other WASI interfaces remain
-        // unavailable and fail component instantiation if imported.
         KernelProcessor::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |s| s)
             .map_err(|e| ConfigError::InvalidUserConfig {
                 error: format!("failed to link wasm host kernels: {e}"),
@@ -275,11 +342,6 @@ impl WasmProcessor {
             error: format!("failed to link WASI clock interfaces: {e}"),
         })?;
 
-        // Serve *only* the plugin-owned `config` sub-object. The host's own
-        // fields (notably `wasm_path`) stay host-side: a guest in this world
-        // has no filesystem capability, so it has no use for a host path, and
-        // withholding it keeps `WasmProcessorConfig`'s shape from silently
-        // becoming part of the plugin ABI.
         let config_blob =
             serde_json::to_string(&plugin_config).map_err(|e| ConfigError::InvalidUserConfig {
                 error: format!("failed to serialize plugin config for the guest: {e}"),
@@ -287,52 +349,62 @@ impl WasmProcessor {
 
         let mut store = Store::new(
             &engine,
-            HostState::with_config_for_node(config_blob, node_name),
+            HostState::with_config_and_limits(config_blob, node_name, max_memory_bytes),
         );
-        // Limit canonical-ABI lifting before allocating guest-sized strings,
-        // including imports during instantiation and exported error results.
-        store.set_hostcall_fuel(MAX_GUEST_HOSTCALL_BYTES);
+        store.set_hostcall_fuel(max_hostcall_bytes);
         store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
         store
-            .set_fuel(GUEST_FUEL_PER_CALL)
+            .set_fuel(fuel_per_call)
             .map_err(|e| ConfigError::InvalidUserConfig {
                 error: format!("failed to configure wasm execution fuel: {e}"),
             })?;
-        let instance = futures::executor::block_on(KernelProcessor::instantiate_async(
+        let instance = match futures::executor::block_on(KernelProcessor::instantiate_async(
             &mut store, &component, &linker,
-        ))
-        .map_err(|e| ConfigError::InvalidUserConfig {
-            error: format!("failed to instantiate wasm plugin: {e}"),
-        })?;
+        )) {
+            Ok(inst) => WasmInstance::Kernel(inst),
+            Err(kernel_err) => {
+                // Fall back to the experimental `otlp-processor` world if the component exports it.
+                store
+                    .set_fuel(fuel_per_call)
+                    .map_err(|e| ConfigError::InvalidUserConfig {
+                        error: format!("failed to configure wasm execution fuel: {e}"),
+                    })?;
+                match futures::executor::block_on(OtlpProcessor::instantiate_async(
+                    &mut store, &component, &linker,
+                )) {
+                    Ok(inst) => WasmInstance::Otlp(inst),
+                    Err(_) => {
+                        return Err(ConfigError::InvalidUserConfig {
+                            error: format!("failed to instantiate wasm plugin: {kernel_err}"),
+                        });
+                    }
+                }
+            }
+        };
 
-        // Reset fuel after instantiation: instantiation runs guest code
-        // (component/core start functions), so without this `initialize`
-        // would run on whatever budget instantiation happened to leave,
-        // making startup failures depend on instantiation cost.
         store
-            .set_fuel(GUEST_FUEL_PER_CALL)
+            .set_fuel(fuel_per_call)
             .map_err(|e| ConfigError::InvalidUserConfig {
                 error: format!("failed to configure wasm execution fuel: {e}"),
             })?;
-        // Call the guest's `initialize` export exactly once, before any
-        // `process` call is ever attempted.
         store.data_mut().begin_guest_call();
-        let init_result = futures::executor::block_on(with_guest_call_timeout(
-            store.run_concurrent(async |accessor| {
-                instance
-                    .otel_otap_dataflow_plugin_lifecycle()
-                    .call_initialize(accessor)
-                    .await
-            }),
-            guest_call_timeout,
-        ));
+        let init_result: Result<wasmtime::Result<Result<Result<(), String>, wasmtime::Error>>, ()> =
+            futures::executor::block_on(with_guest_call_timeout(
+                store.run_concurrent(async |accessor| match &instance {
+                    WasmInstance::Kernel(inst) => inst
+                        .otel_otap_dataflow_plugin_lifecycle()
+                        .call_initialize(accessor)
+                        .await
+                        .map(|r| r.map_err(|e| e.message)),
+                    WasmInstance::Otlp(inst) => inst
+                        .otel_otap_dataflow_plugin_lifecycle()
+                        .call_initialize(accessor)
+                        .await
+                        .map(|r| r.map_err(|e| e.message)),
+                }),
+                guest_call_timeout,
+            ));
 
-        // Fold whatever host-service activity `initialize` produced into the
-        // metric set on every path. On the failure paths this is bookkeeping
-        // only: no node is constructed, so nothing will ever deliver
-        // `CollectTelemetry` to report it. The failure itself is surfaced by
-        // the `otel_warn!` below plus the returned config error, which is
-        // what an operator actually sees when a pipeline refuses to start.
         let drained = store.data_mut().drain_counter_add_calls();
         fold_guest_counter_metrics(&mut metrics, drained);
         let budget_drained = store.data_mut().drain_host_service_budget_calls();
@@ -370,10 +442,10 @@ impl WasmProcessor {
             Ok(Ok(Err(init_error))) => {
                 otel_warn!(
                     "wasm_processor.initialize_failed",
-                    error = init_error.message.as_str()
+                    error = init_error.as_str()
                 );
                 return Err(ConfigError::InvalidUserConfig {
-                    error: format!("wasm plugin initialize failed: {}", init_error.message),
+                    error: format!("wasm plugin initialize failed: {init_error}"),
                 });
             }
             Ok(Ok(Ok(()))) => {}
@@ -386,6 +458,11 @@ impl WasmProcessor {
             _engine: engine,
             _component: component,
             guest_call_timeout,
+            fuel_per_call,
+            otlp_decode_output,
+            otlp_metrics_encoder: MetricsProtoBytesEncoder::new(),
+            otlp_encode_buf: ProtoBuffer::with_capacity(64 * 1024),
+            otlp_decoder: OtlpBestEffortDecoder,
             poisoned: false,
             max_outputs_per_call: default_max_outputs(),
             contexts: Contexts::new(
@@ -412,17 +489,19 @@ impl WasmProcessor {
         if self.poisoned {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
         }
-        self.store.set_fuel(GUEST_FUEL_PER_CALL)?;
+        self.store.set_fuel(self.fuel_per_call)?;
         let input = self
             .store
             .data_mut()
             .begin_process_call(otap_batch, self.max_outputs_per_call)?;
         let input_rep = input.rep();
 
+        let WasmInstance::Kernel(ref inst) = self.instance else {
+            return Err(wasmtime::Error::msg("expected kernel-processor instance"));
+        };
         let call_result = with_guest_call_timeout(
             self.store.run_concurrent(async |accessor| {
-                self.instance
-                    .otel_otap_dataflow_plugin_processor()
+                inst.otel_otap_dataflow_plugin_processor()
                     .call_process(accessor, input)
                     .await
             }),
@@ -487,6 +566,57 @@ impl WasmProcessor {
         }
 
         Ok(result)
+    }
+
+    async fn run_guest_otlp(
+        &mut self,
+        signal: SignalType,
+        payload: Vec<u8>,
+    ) -> wasmtime::Result<Vec<OtlpOutput>> {
+        if self.poisoned {
+            return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
+        }
+        self.store.set_fuel(self.fuel_per_call)?;
+        self.store.data_mut().begin_guest_call();
+        let wit_signal = match signal {
+            SignalType::Logs => WitSignalType::Logs,
+            SignalType::Metrics => WitSignalType::Metrics,
+            SignalType::Traces => WitSignalType::Traces,
+        };
+        let WasmInstance::Otlp(ref inst) = self.instance else {
+            return Err(wasmtime::Error::msg("expected otlp-processor instance"));
+        };
+        let call_result = with_guest_call_timeout(
+            self.store.run_concurrent(async |accessor| {
+                inst.otel_otap_dataflow_plugin_otlp_processor_iface()
+                    .call_process_otlp(accessor, wit_signal, payload)
+                    .await
+            }),
+            self.guest_call_timeout,
+        )
+        .await
+        .map_err(|()| {
+            wasmtime::Error::msg(format!(
+                "WASM plugin process_otlp timed out after {:?}",
+                self.guest_call_timeout
+            ))
+        })
+        .and_then(|r| r)
+        .and_then(|r| r);
+
+        match call_result {
+            Ok(outputs) => {
+                if outputs.len() > self.max_outputs_per_call {
+                    self.poisoned = true;
+                    return Err(wasmtime::Error::msg("guest exceeded max_outputs_per_call"));
+                }
+                Ok(outputs)
+            }
+            Err(err) => {
+                self.poisoned = true;
+                Err(err)
+            }
+        }
     }
 
     async fn complete_output(
@@ -679,6 +809,93 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                 self.prepare_output_info(effect_handler);
                 let processor_id = effect_handler.processor_id();
                 let flow_compute = pdata.take_flow_compute();
+
+                if matches!(self.instance, WasmInstance::Otlp(_)) {
+                    let (delivery, payload) = pdata.into_work();
+                    let signal_type = delivery.signal_type();
+                    let raw_bytes: Vec<u8> = if let Some(bytes) = payload.encoded_bytes() {
+                        bytes.to_vec()
+                    } else if let Some(records_ref) = payload.otap_ref() {
+                        if signal_type != SignalType::Metrics {
+                            let out = delivery.with_payload(payload);
+                            return Self::send_output(None, out, effect_handler).await;
+                        }
+                        let mut records = records_ref.clone();
+                        self.otlp_encode_buf.clear();
+                        self.otlp_metrics_encoder
+                            .encode(&mut records, &mut self.otlp_encode_buf)
+                            .map_err(|e| EngineError::ProcessorError {
+                                processor: processor_id.clone(),
+                                kind: ProcessorErrorKind::Other,
+                                error: format!("failed to encode OTAP metrics to OTLP: {e}"),
+                                source_detail: String::new(),
+                            })?;
+                        self.otlp_encode_buf.as_ref().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.metrics.pdata.guest_process_calls.add(1);
+                    let outputs =
+                        self.run_guest_otlp(signal_type, raw_bytes)
+                            .await
+                            .map_err(|e| {
+                                self.metrics.pdata.guest_process_errors.add(1);
+                                EngineError::ProcessorError {
+                                    processor: processor_id.clone(),
+                                    kind: ProcessorErrorKind::Other,
+                                    error: format!("wasm otlp plugin process failed: {e:#}"),
+                                    source_detail: String::new(),
+                                }
+                            })?;
+                    self.drain_host_service_counters();
+                    if outputs.is_empty() {
+                        self.metrics.pdata.pdata_dropped.add(1);
+                        let mut pdata = delivery.into_pdata();
+                        pdata.complete_processor_without_output(effect_handler);
+                        return effect_handler.notify_ack(AckMsg::new(pdata)).await;
+                    }
+                    if outputs.len() == 1 && !delivery.context().may_return_payload() {
+                        let out = outputs.into_iter().next().expect("one output");
+                        let bytes = bytes::Bytes::from(out.payload);
+                        let next_payload: OtapPayload = if self.otlp_decode_output {
+                            self.otlp_decoder
+                                .decode(signal_type, &bytes)
+                                .map_err(|e| EngineError::ProcessorError {
+                                    processor: processor_id.clone(),
+                                    kind: ProcessorErrorKind::Other,
+                                    error: format!("failed to decode OTLP output to OTAP: {e}"),
+                                    source_detail: String::new(),
+                                })?
+                                .into()
+                        } else {
+                            OtlpProtoBytes::new_from_bytes(signal_type, bytes).into()
+                        };
+                        let pdata = delivery.with_payload(next_payload);
+                        return Self::send_output(out.port, pdata, effect_handler).await;
+                    }
+                    // Multi-output fallback: decode to NativeOutput and reuse dispatch_outputs.
+                    let mut native_outputs = Vec::with_capacity(outputs.len());
+                    for out in outputs {
+                        let bytes = bytes::Bytes::from(out.payload);
+                        let records =
+                            self.otlp_decoder.decode(signal_type, &bytes).map_err(|e| {
+                                EngineError::ProcessorError {
+                                    processor: processor_id.clone(),
+                                    kind: ProcessorErrorKind::Other,
+                                    error: format!("failed to decode OTLP output to OTAP: {e}"),
+                                    source_detail: String::new(),
+                                }
+                            })?;
+                        native_outputs.push(NativeOutput {
+                            port: out.port,
+                            records,
+                        });
+                    }
+                    return self
+                        .dispatch_outputs(delivery, native_outputs, flow_compute, effect_handler)
+                        .await;
+                }
+
                 let (delivery, records) = match effect_handler.prepare_otap_work(pdata).await {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -781,11 +998,16 @@ fn create_wasm_processor(
 
     let metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
     config.validate()?;
-    let mut processor = WasmProcessor::from_path(
+    let mut processor = WasmProcessor::from_path_with_limits(
         &config.wasm_path,
         config.config.as_ref(),
         node.name.to_string(),
         metrics,
+        GUEST_CALL_TIMEOUT,
+        config.max_memory_bytes,
+        config.fuel_per_call,
+        config.max_hostcall_bytes,
+        config.otlp_decode_output,
     )?;
     processor.max_outputs_per_call = config.max_outputs_per_call;
     processor.contexts = Contexts::new(

@@ -17,8 +17,11 @@ use wasmtime_wasi::cli::{WasiCliCtx, WasiCliCtxView, WasiCliView};
 use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types as clock_types};
 
 use crate::bindings::otel::otap_dataflow_plugin::host_services::{self, LogLevel};
-use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{self, AttrScope};
+use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{
+    self, AttrScope, CumulativeSumEdits, CumulativeSumView,
+};
 use crate::processor::WASM_PROCESSOR_URN;
+use crate::sum_kernel::SumKernelScratch;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
 use otel_arrow_dfe_pdata::otap::memory::{CountedAllocations, record_batch_pinned_bytes};
@@ -75,7 +78,7 @@ const GUEST_COPY_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
 /// TODO: Like `GUEST_FUEL_PER_CALL` in `processor.rs`, this is a placeholder
 /// rather than a profiled budget, and is not yet configurable per
 /// plugin/pipeline. Revisit as part of the limits-and-cache follow-on work.
-const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of core-Wasm linear memories a guest component may create.
 ///
 /// Keeping this at one makes [`MAX_GUEST_MEMORY_BYTES`] an aggregate
@@ -294,6 +297,10 @@ pub struct HostState {
     wasi_monotonic_origin: std::time::Instant,
     /// Reusable bitmap pool for OTAP child-batch filtering propagation.
     pub id_bitmap_pool: IdBitmapPool,
+    /// Reusable scratch state for cumulative Sum host kernels.
+    sum_scratch: SumKernelScratch,
+    /// Configured per-instance linear memory cap.
+    max_memory_bytes: usize,
     /// Accumulator for total host kernel invocations during a single guest call.
     /// Drained and added to telemetry counters after each `run_guest` return.
     pub kernel_calls: u64,
@@ -378,6 +385,16 @@ impl HostState {
     /// and attributes guest telemetry to the pipeline node named `node_name`.
     #[must_use]
     pub fn with_config_for_node(config: String, node_name: String) -> Self {
+        Self::with_config_and_limits(config, node_name, MAX_GUEST_MEMORY_BYTES)
+    }
+
+    /// Create host state with an explicit linear memory cap.
+    #[must_use]
+    pub fn with_config_and_limits(
+        config: String,
+        node_name: String,
+        max_memory_bytes: usize,
+    ) -> Self {
         let mut table = ResourceTable::new();
         table.set_max_capacity(MAX_GUEST_TABLE_ELEMENTS);
         Self {
@@ -385,6 +402,8 @@ impl HostState {
             wasi_cli: WasiCliCtx::default(),
             wasi_monotonic_origin: std::time::Instant::now(),
             id_bitmap_pool: IdBitmapPool::new(),
+            sum_scratch: SumKernelScratch::default(),
+            max_memory_bytes,
             kernel_calls: 0,
             live_pdata: 0,
             max_live_pdata: MAX_GUEST_TABLE_ELEMENTS,
@@ -716,7 +735,7 @@ impl wasmtime::ResourceLimiter for HostState {
         // Returning `Ok(false)` makes `memory.grow` return -1 to the guest
         // (a normal allocation failure it can observe) rather than trapping
         // the store outright.
-        Ok(desired <= MAX_GUEST_MEMORY_BYTES)
+        Ok(desired <= self.max_memory_bytes)
     }
 
     fn table_growing(
@@ -813,6 +832,39 @@ impl HostState {
         };
 
         self.push_kernel_output(&input, result)
+    }
+
+    fn extract_cumulative_sum_points(
+        &mut self,
+        data: Resource<HostPdata>,
+    ) -> wasmtime::Result<CumulativeSumView> {
+        self.consume_kernel_call_budget()?;
+        let HostState {
+            table, sum_scratch, ..
+        } = self;
+        let host_pdata = table
+            .get_mut(&data)
+            .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?;
+        crate::sum_kernel::extract_cumulative_sum_points(&mut host_pdata.otap_batch, sum_scratch)
+            .map_err(|e| wasmtime::Error::msg(format!("extract-cumulative-sum-points failed: {e}")))
+    }
+
+    fn apply_cumulative_sum_edits(
+        &mut self,
+        data: Resource<HostPdata>,
+        edits: CumulativeSumEdits,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        self.consume_kernel_call_budget()?;
+        let input = self
+            .delete_pdata(data)
+            .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?
+            .otap_batch;
+        // Clone the input handle cheaply (`Arc` bumps) only for native-byte accounting.
+        let before = input.clone();
+        let result =
+            crate::sum_kernel::apply_cumulative_sum_edits(input, &edits, &mut self.id_bitmap_pool)
+                .map_err(wasmtime::Error::msg)?;
+        self.push_kernel_output(&before, result)
     }
 
     fn host_abi_version(&mut self) -> wasmtime::Result<u32> {
@@ -976,6 +1028,21 @@ impl otel_kernels::HostWithStore<HostState> for HasSelf<HostState> {
         value: String,
     ) -> wasmtime::Result<Resource<HostPdata>> {
         accessor.with(|mut access| access.get().filter_by_attribute_eq(data, scope, key, value))
+    }
+
+    async fn extract_cumulative_sum_points(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+    ) -> wasmtime::Result<CumulativeSumView> {
+        accessor.with(|mut access| access.get().extract_cumulative_sum_points(data))
+    }
+
+    async fn apply_cumulative_sum_edits(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+        edits: CumulativeSumEdits,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        accessor.with(|mut access| access.get().apply_cumulative_sum_edits(data, edits))
     }
 }
 
