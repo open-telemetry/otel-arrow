@@ -819,6 +819,11 @@ fn ensure_crypto_provider() -> Result<(), Error> {
         // Feature unification can enable multiple crypto backends at once, for
         // example during `--all-features` CI builds. Prefer the most explicit
         // override in that case rather than failing the entire build.
+
+        // install_default() doesn't overwrite any already installed provider, and
+        // its return value is ignored, consequently an existing provider will remain
+        // in use.
+
         #[cfg(feature = "crypto-openssl")]
         {
             let _ = rustls_openssl::default_provider().install_default();
