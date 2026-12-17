@@ -1408,6 +1408,102 @@ fn bench_conversion_caches(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_live_value_compaction(c: &mut Criterion) {
+    let rows = common::ROWS;
+    let cardinality = 128;
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref("x"),
+    }];
+    let sparse = (0..rows)
+        .step_by(cardinality)
+        .map(|row| u32::try_from(row).expect("fixture row fits u32"))
+        .collect::<RoaringBitmap>();
+    let scalar = Dictionary::new_scalar(
+        DictionaryKeyType::Int8,
+        rows,
+        ValueOrRef::Integer(cardinality as i64),
+    );
+    let indexed = Dictionary::new(
+        Int8Array::from(
+            (0..rows)
+                .map(|row| (row % cardinality) as i8)
+                .collect::<Vec<_>>(),
+        )
+        .into(),
+        (cardinality..cardinality * 2)
+            .map(|value| ValueOrRef::Integer(value as i64))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+    .unwrap();
+    let mut group = c.benchmark_group("mutate/live_value_compaction");
+    for nested in [false, true] {
+        let wrap = |value| {
+            let value = ValueOrRef::Integer(value);
+            if nested {
+                ValueOrRef::Map([("x".into(), value)].into())
+            } else {
+                value
+            }
+        };
+        let source = Dictionary::new(
+            indexed.keys().clone(),
+            (0..cardinality)
+                .map(|value| wrap(value as i64))
+                .collect::<ValueOrRefSet<'_>>()
+                .into(),
+        )
+        .unwrap();
+        for (name, replacement, filter) in [
+            ("one_value", &scalar, Some(&sparse)),
+            ("full", &indexed, None),
+        ] {
+            let update = || {
+                if nested {
+                    source
+                        .clone()
+                        .with_values_and_path(&receiver, filter, &path, replacement)
+                } else {
+                    source
+                        .clone()
+                        .with_values(&receiver.bind(&expression), filter, replacement)
+                }
+            };
+            assert_output(update(), &source, |row| {
+                wrap(
+                    (row % cardinality
+                        + if filter.is_none() || row % cardinality == 0 {
+                            cardinality
+                        } else {
+                            0
+                        }) as i64,
+                )
+            });
+            common::assert_diagnostics(&diagnostics, &[]);
+            group.throughput(Throughput::Elements(
+                filter.map_or(rows as u64, RoaringBitmap::len),
+            ));
+            group.bench_function(
+                BenchmarkId::new(if nested { "path" } else { "replace" }, name),
+                |b| {
+                    b.iter(|| {
+                        black_box(update());
+                        diagnostics.borrow_mut().clear();
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_replacements,
@@ -1428,6 +1524,7 @@ criterion_group!(
     bench_materialized_constants,
     bench_sparse_key_patches,
     bench_unique_source_updates,
-    bench_container_identity
+    bench_container_identity,
+    bench_live_value_compaction
 );
 criterion_main!(benches);

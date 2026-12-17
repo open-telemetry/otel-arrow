@@ -249,7 +249,7 @@ impl<'a> Dictionary<'a> {
 
     /// Replaces selected rows without changing the dictionary's key type or row count.
     /// Unconvertible sources and replacements become null; only referenced entries warn.
-    /// Materialized indexes that do not fit the key type become null and warn per affected row.
+    /// Unused value slots are reclaimed before materialized key overflow makes rows null and warns per affected row.
     /// Empty filters can reuse unchanged keys and null-free interned value sets.
     /// Sparse filters can initialize unchanged keys in bulk when normalization preserves their indexes.
     /// Repeated replacement indexes can use a selection-bounded dense cache.
@@ -330,7 +330,7 @@ impl<'a> Dictionary<'a> {
     /// Only referenced entries produce conversion warnings.
     /// Scalar conversions are cached lazily and respect each input's row count.
     /// Full-span scalar dictionary accessors can use constant-path caching and broadcasting.
-    /// Materialized indexes that do not fit the key type become null and warn per affected row.
+    /// Unused value slots are reclaimed before materialized key overflow makes rows null and warns per affected row.
     /// Non-null single-value inputs with scalar replacements and constant paths retain implicit keys.
     /// Empty filters can reuse unchanged keys and null-free interned value sets.
     /// Sparse filters can initialize unchanged keys in bulk when normalization preserves their indexes.
@@ -551,7 +551,7 @@ where
     } else {
         Vec::new()
     };
-    let mut key_overflows = 0;
+    let mut overflowed_keys = None;
     let copied_keys = key_filter
         .filter(|filter| filter.len() <= (key_length / 4) as u64)
         .filter(|_| source_value_lookup.is_none())
@@ -610,14 +610,21 @@ where
                 }
                 continue;
             }
-            key_overflows += 1;
+            UpdateKeyOverflows::record(&mut overflowed_keys, key_index, value_index);
         }
 
         unsafe { key_writer.set_null_unchecked(key_index) }
     }
 
     report_comparison_failures(diagnostic_receiver, replacement_failures.into_values());
-    report_key_overflows(diagnostic_receiver, key_overflows);
+    if let Some(overflowed_keys) = overflowed_keys {
+        return compact_update_values(
+            diagnostic_receiver,
+            key_builder.finish(),
+            source_values,
+            overflowed_keys.keys,
+        );
+    }
 
     if source_values.is_empty() {
         return Dictionary::new_null(key_data_type, key_length);
@@ -635,6 +642,81 @@ where
             DictionaryValueArray::Set(source_values),
         )
     }
+}
+
+// Boxing keeps cold overflow bookkeeping to one pointer in the mutation kernels.
+#[derive(Default)]
+struct UpdateKeyOverflows {
+    keys: Vec<(usize, usize)>,
+}
+
+impl UpdateKeyOverflows {
+    #[cold]
+    fn record(overflows: &mut Option<Box<Self>>, row: usize, value_index: usize) {
+        overflows
+            .get_or_insert_with(Default::default)
+            .keys
+            .push((row, value_index));
+    }
+}
+
+#[cold]
+fn compact_update_values<
+    'a,
+    K: ArrowDictionaryKeyType,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: PrimitiveArray<K>,
+    values: Rc<ValueOrRefSet<'a>>,
+    overflowed_keys: Vec<(usize, usize)>,
+) -> Dictionary<'a>
+where
+    DictionaryKeyArray: From<PrimitiveArray<K>>,
+{
+    let mut lookup = vec![None; values.len()];
+    for index in keys.iter().flatten() {
+        lookup[index.as_usize()] = Some(0);
+    }
+    for &(_, index) in &overflowed_keys {
+        lookup[index] = Some(0);
+    }
+    // Keep source order so compaction never evicts an already representable live value.
+    let mut next_index = 0;
+    for index in &mut lookup {
+        if index.is_some() {
+            *index = Some(next_index);
+            next_index += 1;
+        }
+    }
+    let values = match Rc::try_unwrap(values) {
+        Ok(mut values) => {
+            let mut index = 0;
+            values.retain(|_| {
+                let keep = lookup[index].is_some();
+                index += 1;
+                keep
+            });
+            values
+        }
+        Err(values) => values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| lookup[index].map(|_| value.clone()))
+            .collect(),
+    };
+    let mut overflowed_keys = overflowed_keys.into_iter().peekable();
+    let keys = collect_key_indexes::<K, _>(
+        diagnostic_receiver,
+        keys.iter().enumerate().map(|(row, key)| {
+            let index = overflowed_keys
+                .next_if(|(overflowed_row, _)| *overflowed_row == row)
+                .map(|(_, index)| index)
+                .or_else(|| key.map(|index| index.as_usize()));
+            Ok(index.and_then(|index| lookup[index]))
+        }),
+    );
+    dictionary_with_unchanged_keys(keys.finish().into(), values)
 }
 
 #[inline]
@@ -923,7 +1005,7 @@ where
         0
     };
 
-    let mut key_overflows = 0;
+    let mut overflowed_keys = None;
     let copied_keys = key_filter
         .filter(|filter| filter.len() <= (key_length / 4) as u64)
         .filter(|_| source_value_lookup.is_none())
@@ -1018,7 +1100,7 @@ where
             } {
                 continue;
             }
-            key_overflows += 1;
+            UpdateKeyOverflows::record(&mut overflowed_keys, key_index, value_index);
         }
 
         unsafe { key_writer.set_null_unchecked(key_index) }
@@ -1026,7 +1108,14 @@ where
 
     path_updater.report_failures();
     report_comparison_failures(&bound_receiver, replacement_failures.into_values());
-    report_key_overflows(&bound_receiver, key_overflows);
+    if let Some(overflowed_keys) = overflowed_keys {
+        return compact_update_values(
+            &bound_receiver,
+            key_builder.finish(),
+            source_values,
+            overflowed_keys.keys,
+        );
+    }
 
     if source_values.len() == 1 && !key_builder.has_nulls() {
         return Dictionary::new_scalar(
@@ -1534,10 +1623,10 @@ mod tests {
         }
     }
 
-    /// Scenario: Sparse filters patch sliced signed, unsigned, and widened implicit keys with nulls and overflowing replacements.
-    /// Guarantees: Both kernels preserve untouched validity, fill replacement nulls, ignore out-of-range filters, and count overflow per row.
+    /// Scenario: Sparse filters patch sliced signed, unsigned, and widened implicit keys with nulls and replacements beyond the original value table.
+    /// Guarantees: Both kernels reclaim unused slots, preserve untouched validity, fill replacement nulls, and ignore out-of-range filters without false overflow warnings.
     #[test]
-    fn sparse_key_patches_preserve_validity_and_overflow_counts() {
+    fn sparse_key_patches_preserve_validity_and_reclaim_slots() {
         let rows = 24;
         let expression = NullScalarExpression::new(QueryLocation::new_fake());
         let diagnostics = RefCell::new(vec![]);
@@ -1605,10 +1694,7 @@ mod tests {
                         assert_eq!(output.keys().data_type(), keys.data_type());
                         for row in 0..rows {
                             let selected = filter.contains(row as u32);
-                            let expected = if row == 19
-                                || (nested && row == 3)
-                                || (selected && target == 1_000)
-                            {
+                            let expected = if row == 19 || (nested && row == 3) {
                                 ValueOrRef::Null
                             } else if selected {
                                 make_value(target)
@@ -1617,23 +1703,7 @@ mod tests {
                             };
                             assert_eq!(output.get_value(row), Ok(expected), "row {row}");
                         }
-                        let warnings = diagnostics.take();
-                        let overflow =
-                            target == 1_000 && level == ColumnarEngineDiagnosticLevel::Warn;
-                        assert_eq!(warnings.len(), usize::from(overflow));
-                        if overflow {
-                            let count = if nested { 3 } else { 4 };
-                            assert_eq!(
-                                warnings[0].get_message(),
-                                format!(
-                                    "Encountered {count} value(s) which could not be stored due to key overflow"
-                                ),
-                            );
-                            assert!(std::ptr::addr_eq(
-                                warnings[0].get_expression(),
-                                &expression as &dyn Expression,
-                            ));
-                        }
+                        assert!(diagnostics.borrow().is_empty());
                     }
                 }
             }
@@ -1704,28 +1774,13 @@ mod tests {
                 assert_eq!(output.keys().data_type(), source.keys().data_type());
                 for row in 0..rows {
                     let expected = if row == 0 || row == rows - 1 {
-                        if rows == 128 {
-                            ValueOrRef::Null
-                        } else {
-                            make_value(-1)
-                        }
+                        make_value(-1)
                     } else {
                         make_value(row as i64)
                     };
                     assert_eq!(output.get_value(row), Ok(expected), "row {row}");
                 }
-                let warnings = diagnostics.take();
-                assert_eq!(warnings.len(), usize::from(rows == 128));
-                if rows == 128 {
-                    assert_eq!(
-                        warnings[0].get_message(),
-                        "Encountered 2 value(s) which could not be stored due to key overflow",
-                    );
-                    assert!(std::ptr::addr_eq(
-                        warnings[0].get_expression(),
-                        &expression as &dyn Expression,
-                    ));
-                }
+                assert!(diagnostics.borrow().is_empty());
             }
         }
     }
@@ -2092,8 +2147,8 @@ mod tests {
         }
     }
 
-    /// Scenario: Repeated replacement indexes reference nulls, invalid values, and overflowing results on either side of the dense-cache threshold.
-    /// Guarantees: Caching preserves short-input bounds, selected null rows, referenced-only warnings, and per-row overflow counts for signed and unsigned keys.
+    /// Scenario: Repeated replacement indexes reference nulls, invalid values, and reclaimable results on either side of the dense-cache threshold.
+    /// Guarantees: Caching preserves short-input bounds, selected null rows, and referenced-only conversion warnings without false key overflows.
     #[test]
     fn replacement_index_caches_preserve_bounds_and_diagnostics() {
         let rows = 40;
@@ -2172,7 +2227,6 @@ mod tests {
                             assert_eq!(output.len(), rows);
                             assert_eq!(output.keys().data_type(), key_type);
                             let mut conversion_referenced = false;
-                            let mut overflows = 0;
                             for row in 0..rows {
                                 let expected =
                                     if filter.is_none_or(|filter| filter.contains(row as u32)) {
@@ -2185,10 +2239,8 @@ mod tests {
                                                     ValueOrRef::Null
                                                 }
                                                 2 => ValueOrRef::Integer(7),
-                                                _ => {
-                                                    overflows += 1;
-                                                    ValueOrRef::Null
-                                                }
+                                                0 => ValueOrRef::Integer(1_000),
+                                                _ => ValueOrRef::Integer(1_001),
                                             }
                                         }
                                     } else {
@@ -2197,13 +2249,9 @@ mod tests {
                                 assert_eq!(output.get_value(row), Ok(expected), "row {row}");
                             }
                             let mut expected = vec![];
-                            if level == ColumnarEngineDiagnosticLevel::Warn {
-                                if conversion_referenced {
-                                    expected.push("Encountered 1 UInt64 value(s) which could not be converted into 'Integer'".to_owned());
-                                }
-                                if overflows > 0 {
-                                    expected.push(format!("Encountered {overflows} value(s) which could not be stored due to key overflow"));
-                                }
+                            if level == ColumnarEngineDiagnosticLevel::Warn && conversion_referenced
+                            {
+                                expected.push("Encountered 1 UInt64 value(s) which could not be converted into 'Integer'".to_owned());
                             }
                             let diagnostics = diagnostics.borrow();
                             assert_eq!(
@@ -2600,10 +2648,10 @@ mod tests {
             .with_values_and_path(&receiver, Some(&RoaringBitmap::new()), &[], &source);
     }
 
-    /// Scenario: Empty filters target empty, null, scalar, nullable, or prefix-limited sources, including an overflowing synthetic index.
-    /// Guarantees: Vec and Set storage retain normalization, remapping, prefix trimming, and per-row overflow warnings.
+    /// Scenario: Empty filters target empty, null, scalar, nullable, or prefix-limited sources, including a synthetic index beyond its key type.
+    /// Guarantees: Vec and Set storage retain normalization, remapping, and prefix trimming while reclaiming unused slots before materialization.
     #[test]
-    fn empty_update_filters_preserve_normalization_and_overflow_checks() {
+    fn empty_update_filters_preserve_normalization_and_reclaim_slots() {
         let expression = NullScalarExpression::new(QueryLocation::new_fake());
         let diagnostics = RefCell::new(vec![]);
         let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
@@ -2612,11 +2660,10 @@ mod tests {
         );
         let filter = RoaringBitmap::new();
         let null = Dictionary::new_null(DictionaryKeyType::Int8, 3);
-        for (source, expected, overflow) in [
+        for (source, expected) in [
             (
                 Dictionary::new(Int8Array::from(vec![None; 3]).into(), vec![].into()).unwrap(),
                 null.clone(),
-                false,
             ),
             (
                 Dictionary::new(
@@ -2625,7 +2672,6 @@ mod tests {
                 )
                 .unwrap(),
                 Dictionary::new_scalar(DictionaryKeyType::Int8, 3, ValueOrRef::Integer(10)),
-                false,
             ),
             (
                 Dictionary::new(
@@ -2640,8 +2686,7 @@ mod tests {
                         .into(),
                 )
                 .unwrap(),
-                null.clone(),
-                true,
+                Dictionary::new_scalar(DictionaryKeyType::Int8, 3, ValueOrRef::Integer(128)),
             ),
             (
                 Dictionary::new(
@@ -2650,7 +2695,6 @@ mod tests {
                 )
                 .unwrap(),
                 Dictionary::new_null(DictionaryKeyType::Int8, 0),
-                false,
             ),
             (
                 Dictionary::new(
@@ -2667,7 +2711,6 @@ mod tests {
                     DictionaryKeyType::Int8,
                     vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into(),
                 ),
-                false,
             ),
             (
                 Dictionary::new(
@@ -2685,7 +2728,6 @@ mod tests {
                     vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into(),
                 )
                 .unwrap(),
-                false,
             ),
         ] {
             for set_values in [false, true] {
@@ -2724,18 +2766,8 @@ mod tests {
                     for row in 0..output.len() {
                         assert_eq!(output.get_value(row), expected.get_value(row));
                     }
-                    if !overflow {
-                        assert_eq!(output, expected);
-                    }
-                    let mut diagnostics = diagnostics.borrow_mut();
-                    assert_eq!(diagnostics.len(), usize::from(overflow));
-                    if overflow {
-                        assert_eq!(
-                            diagnostics[0].get_message(),
-                            "Encountered 3 value(s) which could not be stored due to key overflow",
-                        );
-                    }
-                    diagnostics.clear();
+                    assert_eq!(output, expected);
+                    assert!(diagnostics.borrow().is_empty());
                 }
             }
         }
@@ -2939,10 +2971,207 @@ mod tests {
         assert!(diagnostics.borrow().is_empty());
     }
 
-    /// Scenario: Int8 and UInt8 replacements append indexes at and beyond their limits, including a cached overflowing replacement.
-    /// Guarantees: The boundary index survives, overflow nulls only affected rows, and enabled warnings count rows rather than values.
+    /// Scenario: Int8 and UInt8 sources at capacity receive one-row or full indexed replacements, directly or through a nested path.
+    /// Guarantees: Dead source slots do not cause data loss, shared inputs remain unchanged, and both value-table representations preserve the destination key type.
     #[test]
-    fn value_updates_report_key_overflows_per_row() {
+    fn mutation_updates_compact_live_values_at_key_capacity() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let diagnostics = RefCell::new(vec![]);
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            ColumnarEngineDiagnosticLevel::Warn,
+            &diagnostics,
+        );
+        let single = RoaringBitmap::from_iter([0]);
+        let path = [ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref("x"),
+        }];
+        for (key_type, capacity) in [
+            (DictionaryKeyType::Int8, 128),
+            (DictionaryKeyType::UInt8, 256),
+        ] {
+            for nested in [false, true] {
+                let wrap = |value| {
+                    if nested {
+                        map_value(ValueOrRef::Integer(value))
+                    } else {
+                        ValueOrRef::Integer(value)
+                    }
+                };
+                let source_values = (0..capacity)
+                    .map(|index| wrap(index as i64))
+                    .collect::<Vec<_>>();
+                for values in [
+                    DictionaryValueArray::from(source_values.clone()),
+                    source_values
+                        .into_iter()
+                        .collect::<ValueOrRefSet<'_>>()
+                        .into(),
+                ] {
+                    let source = Dictionary::new_unique_values(key_type.clone(), values);
+                    let replacement = Dictionary::new_unique_values(
+                        DictionaryKeyType::Int16,
+                        (capacity..capacity * 2)
+                            .map(|index| ValueOrRef::Integer(index as i64))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    for filter in [Some(&single), None] {
+                        let output = if nested {
+                            source.clone().with_values_and_path(
+                                &receiver,
+                                filter,
+                                &path,
+                                &replacement,
+                            )
+                        } else {
+                            source.clone().with_values(
+                                &receiver.bind(&expression),
+                                filter,
+                                &replacement,
+                            )
+                        };
+                        assert_eq!(output.len(), capacity);
+                        assert_eq!(output.keys().data_type(), key_type);
+                        assert_eq!(output.values().len(), capacity);
+                        for row in 0..capacity {
+                            let expected = if filter.is_none() || row == 0 {
+                                capacity + row
+                            } else {
+                                row
+                            };
+                            assert_eq!(output.get_value(row), Ok(wrap(expected as i64)));
+                            assert_eq!(source.get_value(row), Ok(wrap(row as i64)));
+                        }
+                        assert!(diagnostics.borrow().is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: Int8 and UInt8 mutations add two repeated new values while all or all but one original value remain live.
+    /// Guarantees: Reclaimed capacity admits representable replacements, only remaining overflows become null, and unselected values retain their indexes.
+    #[test]
+    fn mutation_updates_report_true_key_overflows_per_row() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        let path = [ColumnarEngineSelectionPath::Key {
+            expression: &expression,
+            value: StringValueOrRef::new_ref("x"),
+        }];
+        for (key_type, capacity) in [
+            (DictionaryKeyType::Int8, 128),
+            (DictionaryKeyType::UInt8, 256),
+        ] {
+            for live in [capacity - 1, capacity] {
+                let indexes = (0..live).chain([0, 0, 0, 0]).collect::<Vec<_>>();
+                let keys: DictionaryKeyArray = match key_type {
+                    DictionaryKeyType::Int8 => Int8Array::from(
+                        indexes.iter().map(|index| *index as i8).collect::<Vec<_>>(),
+                    )
+                    .into(),
+                    DictionaryKeyType::UInt8 => UInt8Array::from(
+                        indexes.iter().map(|index| *index as u8).collect::<Vec<_>>(),
+                    )
+                    .into(),
+                    _ => unreachable!(),
+                };
+                for nested in [false, true] {
+                    let wrap = |value| {
+                        if nested {
+                            map_value(ValueOrRef::Integer(value))
+                        } else {
+                            ValueOrRef::Integer(value)
+                        }
+                    };
+                    let source = Dictionary::new(
+                        keys.clone(),
+                        (0..capacity)
+                            .map(|index| wrap(index as i64))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    )
+                    .unwrap();
+                    let replacement = Dictionary::new(
+                        Int8Array::from(
+                            (0..source.len())
+                                .map(|row| (row.saturating_sub(live) % 2) as i8)
+                                .collect::<Vec<_>>(),
+                        )
+                        .into(),
+                        vec![
+                            ValueOrRef::Integer(capacity as i64),
+                            ValueOrRef::Integer(capacity as i64 + 1),
+                        ]
+                        .into(),
+                    )
+                    .unwrap();
+                    let filter =
+                        RoaringBitmap::from_iter((live..source.len()).map(|row| row as u32));
+                    for level in [
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        ColumnarEngineDiagnosticLevel::Error,
+                    ] {
+                        let diagnostics = RefCell::new(vec![]);
+                        let receiver =
+                            ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                        let output = if nested {
+                            source.clone().with_values_and_path(
+                                &receiver,
+                                Some(&filter),
+                                &path,
+                                &replacement,
+                            )
+                        } else {
+                            source.clone().with_values(
+                                &receiver.bind(&expression),
+                                Some(&filter),
+                                &replacement,
+                            )
+                        };
+                        assert_eq!(output.len(), source.len());
+                        assert_eq!(output.keys().data_type(), key_type);
+                        for row in 0..live {
+                            assert_eq!(output.get_value(row), Ok(wrap(row as i64)));
+                            assert_eq!(output.get_value_index(row), Some(row));
+                        }
+                        for row in live..source.len() {
+                            let expected = if live < capacity && (row - live) % 2 == 0 {
+                                wrap(capacity as i64)
+                            } else {
+                                ValueOrRef::Null
+                            };
+                            assert_eq!(output.get_value(row), Ok(expected));
+                            assert_eq!(source.get_value(row), Ok(wrap(0)));
+                        }
+                        let diagnostics = diagnostics.borrow();
+                        assert_eq!(
+                            diagnostics.len(),
+                            usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
+                        );
+                        if level == ColumnarEngineDiagnosticLevel::Warn {
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                format!(
+                                    "Encountered {} value(s) which could not be stored due to key overflow",
+                                    if live < capacity { 2 } else { 4 },
+                                ),
+                            );
+                            assert!(std::ptr::addr_eq(
+                                diagnostics[0].get_expression(),
+                                &expression as &dyn Expression,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scenario: Int8 and UInt8 replacements append indexes at and beyond their limits while most original slots are unused.
+    /// Guarantees: Stable live-value compaction preserves repeated replacements and unselected rows without false overflow warnings.
+    #[test]
+    fn value_updates_compact_unused_slots() {
         for (key_type, max_index) in [
             (DictionaryKeyType::Int8, i8::MAX as usize),
             (DictionaryKeyType::UInt8, u8::MAX as usize),
@@ -2982,30 +3211,21 @@ mod tests {
                     &replacements,
                 );
                 assert_eq!(output.keys().data_type(), key_type);
-                assert_eq!(output.get_value_index(0), Some(max_index));
                 assert_eq!(
                     output.get_value(0),
                     Ok(ValueOrRef::Integer(max_index as i64)),
                 );
-                assert_eq!(output.get_value(1), Ok(ValueOrRef::Null));
-                assert_eq!(output.get_value(2), Ok(ValueOrRef::Null));
+                assert_eq!(
+                    output.get_value(1),
+                    Ok(ValueOrRef::Integer(max_index as i64 + 1)),
+                );
+                assert_eq!(
+                    output.get_value(2),
+                    Ok(ValueOrRef::Integer(max_index as i64 + 1)),
+                );
                 assert_eq!(output.get_value(3), Ok(ValueOrRef::Integer(0)));
                 assert_eq!(output.get_value(4), Ok(ValueOrRef::Null));
-                let diagnostics = diagnostics.borrow();
-                assert_eq!(
-                    diagnostics.len(),
-                    usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
-                );
-                if level == ColumnarEngineDiagnosticLevel::Warn {
-                    assert_eq!(
-                        diagnostics[0].get_message(),
-                        "Encountered 2 value(s) which could not be stored due to key overflow",
-                    );
-                    assert!(std::ptr::addr_eq(
-                        diagnostics[0].get_expression(),
-                        &expression as &dyn Expression,
-                    ));
-                }
+                assert!(diagnostics.borrow().is_empty());
             }
         }
     }
@@ -3983,10 +4203,10 @@ mod tests {
         }
     }
 
-    /// Scenario: Narrow keys overflow during literal or scalar-dictionary suffix updates, including filtered dense-cache hits at its reuse threshold.
-    /// Guarantees: The boundary index survives, every overflowing row is null, filters remain intact, and warnings count rows.
+    /// Scenario: Narrow keys temporarily overflow during literal or scalar-dictionary suffix updates, including filtered dense-cache hits at its reuse threshold.
+    /// Guarantees: Live-value compaction preserves every representable nested result, repeated updates, and unselected rows without false warnings.
     #[test]
-    fn path_updates_report_key_overflows_per_row() {
+    fn path_updates_compact_unused_slots() {
         for level in [
             ColumnarEngineDiagnosticLevel::Warn,
             ColumnarEngineDiagnosticLevel::Error,
@@ -4055,26 +4275,15 @@ mod tests {
                     assert_eq!(output.keys().data_type(), DictionaryKeyType::Int8);
                     assert_eq!(output.keys().len(), row_count);
                     for row in 0..row_count {
-                        assert_eq!(output.get_value(row), Ok(ValueOrRef::Null));
-                    }
-                    let mut diagnostics = diagnostics.borrow_mut();
-                    assert_eq!(
-                        diagnostics.len(),
-                        usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
-                    );
-                    if level == ColumnarEngineDiagnosticLevel::Warn {
                         assert_eq!(
-                            diagnostics[0].get_message(),
-                            format!(
-                                "Encountered {row_count} value(s) which could not be stored due to key overflow",
-                            ),
+                            output.get_value(row),
+                            Ok(map_value(array_value(vec![
+                                ValueOrRef::Integer((row % source_length) as i64),
+                                ValueOrRef::Integer(7),
+                            ]))),
                         );
-                        assert!(std::ptr::addr_eq(
-                            diagnostics[0].get_expression(),
-                            &expression as &dyn Expression,
-                        ));
                     }
-                    diagnostics.clear();
+                    assert!(diagnostics.borrow().is_empty());
                 }
             }
         }
@@ -4125,32 +4334,21 @@ mod tests {
                     &replacements,
                 );
                 assert_eq!(output.keys().data_type(), key_type);
-                assert_eq!(output.get_value_index(0), Some(max_index));
                 assert_eq!(
                     output.get_value(0),
                     Ok(array_value(vec![ValueOrRef::Integer(max_index as i64)])),
                 );
-                assert_eq!(output.get_value(1), Ok(ValueOrRef::Null));
-                assert_eq!(output.get_value(2), Ok(ValueOrRef::Null));
+                for row in [1, 2] {
+                    assert_eq!(
+                        output.get_value(row),
+                        Ok(array_value(vec![ValueOrRef::Integer(max_index as i64 + 1)])),
+                    );
+                }
                 assert_eq!(
                     output.get_value(3),
                     Ok(array_value(vec![ValueOrRef::Integer(0)])),
                 );
-                let diagnostics = diagnostics.borrow();
-                assert_eq!(
-                    diagnostics.len(),
-                    usize::from(level == ColumnarEngineDiagnosticLevel::Warn),
-                );
-                if level == ColumnarEngineDiagnosticLevel::Warn {
-                    assert_eq!(
-                        diagnostics[0].get_message(),
-                        "Encountered 2 value(s) which could not be stored due to key overflow",
-                    );
-                    assert!(std::ptr::addr_eq(
-                        diagnostics[0].get_expression(),
-                        &expression as &dyn Expression,
-                    ));
-                }
+                assert!(diagnostics.borrow().is_empty());
             }
         }
     }

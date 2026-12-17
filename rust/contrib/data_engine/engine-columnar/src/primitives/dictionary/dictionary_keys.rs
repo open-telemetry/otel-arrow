@@ -405,7 +405,7 @@ fn keys_into_key_builder<
 }
 
 #[inline]
-fn collect_key_indexes<
+pub(crate) fn collect_key_indexes<
     'a,
     KOutput: ArrowDictionaryKeyType,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
