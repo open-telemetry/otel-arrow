@@ -530,12 +530,16 @@ async fn connection_deadlines_are_availability() {
     }
 }
 
-/// Scenario: DNS resolution fails for an `.invalid` hostname, multiple resolved IPs hit a post-TCP disconnect, or `localhost` resolves to a loopback IP whose certificate presents the wrong name without `server_name_override`.
-/// Guarantees: DNS lookup failures report transient availability (`MySqlSessionError::Unavailable`, never `Protocol`), `dial_resolved` invokes `Conn::new` once via `resolved_ips` so post-TCP failures never loop across `Conn::new` attempts and always retire the worker, and dialing pre-resolved IPs preserves TLS hostname verification against `config.host()`.
+/// Scenario: An injected host resolver returns an uncategorized transient DNS error, multiple resolved IPs hit a post-TCP disconnect, or `localhost` resolves to a loopback IP whose certificate presents the wrong name without `server_name_override`.
+/// Guarantees: DNS lookup failures deterministically report transient availability (`MySqlSessionError::Unavailable`, never `Protocol`) without relying on system DNS or attempting TCP, `dial_resolved` invokes `Conn::new` once via `resolved_ips` so post-TCP failures never loop across `Conn::new` attempts and always retire the worker, and dialing pre-resolved IPs preserves TLS hostname verification against `config.host()`.
 #[tokio::test]
 async fn dns_lookup_failure_and_resolved_host_verification() {
     use super::super::worker::tests::{greeting, listen};
     use std::net::Ipv4Addr;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
     let directory = tempfile::tempdir().unwrap();
@@ -553,10 +557,24 @@ async fn dns_lookup_failure_and_resolved_host_verification() {
     .unwrap();
     let mut session = Owned::new(LIMIT);
     let provider = Credentials::new(credential());
+    let resolver_called = Arc::new(AtomicBool::new(false));
+    let resolver_flag = Arc::clone(&resolver_called);
     let dns_err = session
-        .connect(&operation(), &dns_config, &provider)
+        .connect_with_resolver(&operation(), &dns_config, &provider, move |host, port| {
+            let resolver_flag = Arc::clone(&resolver_flag);
+            async move {
+                assert_eq!(host, "unresolvable-mysql-host.invalid");
+                assert_eq!(port, 3306);
+                resolver_flag.store(true, Ordering::SeqCst);
+                Err(std::io::Error::other("simulated EAI_AGAIN"))
+            }
+        })
         .await
-        .expect_err("DNS resolution for .invalid must fail");
+        .expect_err("injected DNS resolver error must fail connect");
+    assert!(
+        resolver_called.load(Ordering::SeqCst),
+        "injected resolver must be invoked"
+    );
     assert_eq!(dns_err, MySqlSessionError::Unavailable);
     assert!(dns_err.is_transient_availability());
     assert_eq!(

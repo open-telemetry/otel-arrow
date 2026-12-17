@@ -300,6 +300,24 @@ impl MySqlSession {
         config: &MySqlConnectionConfig,
         provider: &dyn BasicAuthProvider,
     ) -> Result<(), MySqlSessionError> {
+        self.connect_with_resolver(operation, config, provider, |host, port| async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), port)).await?;
+            Ok(addrs.map(|addr| addr.ip()).collect())
+        })
+        .await
+    }
+
+    async fn connect_with_resolver<F, Fut>(
+        &mut self,
+        operation: &MySqlOperation,
+        config: &MySqlConnectionConfig,
+        provider: &dyn BasicAuthProvider,
+        resolve: F,
+    ) -> Result<(), MySqlSessionError>
+    where
+        F: FnOnce(String, u16) -> Fut + Send + 'static,
+        Fut: Future<Output = std::io::Result<Vec<IpAddr>>>,
+    {
         let config = config.clone();
         let timeout = self.statement_timeout;
         let connect_deadline = tokio::time::Instant::now() + config.connect_timeout();
@@ -325,11 +343,9 @@ impl MySqlSession {
                                 &credential,
                             )
                             .await?;
-                            let ips = tokio::net::lookup_host((config.host(), config.port()))
+                            let ips = resolve(config.host().to_owned(), config.port())
                                 .await
-                                .map_err(|_| MySqlSessionError::Unavailable)?
-                                .map(|addr| addr.ip())
-                                .collect();
+                                .map_err(|_| MySqlSessionError::Unavailable)?;
                             let mut conn = dial_resolved(options, ips).await?;
                             initialize(&mut conn, timeout).await?;
                             usable_credential(&credential, std::time::Instant::now())?;
