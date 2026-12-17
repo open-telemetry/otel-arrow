@@ -9,7 +9,14 @@ mod provider;
 #[cfg(test)]
 mod tests;
 
-pub use metrics::{BackgroundProviderMetrics, BackgroundProviderMetricsTracker};
+pub use metrics::{
+    AuthExtensionMetrics, BackgroundProviderMetrics, BackgroundProviderMetricsTracker,
+    register_auth_extension_metrics,
+};
+#[cfg(test)]
+pub use metrics::{
+    assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
+};
 pub use provider::{
     BackgroundProviderExtension, BackgroundProviderRefreshPolicy, BackgroundProviderSource,
 };

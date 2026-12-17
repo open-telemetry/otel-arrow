@@ -31,6 +31,7 @@ pub mod wrapper;
 #[cfg(test)]
 mod tests;
 
+pub use crate::entity_context::ExtensionTelemetryHandle;
 pub use builder::{
     ActiveCompleteStage, ActiveLocalStage, ActiveSharedStage, ActiveStage, BackgroundCompleteStage,
     BackgroundEmptyStage, ExtensionBundleBuilder, LocalDecomposed, PassiveClonedCompleteStage,
