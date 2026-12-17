@@ -1132,56 +1132,6 @@ fn apply_filter(
     Ok((num_rows_before, num_rows_removed))
 }
 
-/// update_child_record_batch_filter() takes an child record batch, with it's respective filter
-/// id column from the parent record batch, and the parent record batch filter.
-/// This function extracts the masked id from the parent record batch and uses these ids to update
-/// the optional record batch
-/// This function will return an error if the id column is not DataType::UInt16 or the filter
-/// column length doesn't match the record batch column length
-fn update_child_record_batch_filter(
-    record_batch: &RecordBatch,
-    id_column: &Arc<dyn Array>,
-    child_filter: &BooleanArray,
-    parent_filter: &BooleanArray,
-) -> Result<BooleanArray> {
-    let parent_id_column = get_required_array(record_batch, consts::PARENT_ID)?;
-    let ids_filtered = get_ids(id_column, parent_filter)?;
-    let parent_id_filter = build_id_filter(parent_id_column, ids_filtered)?;
-
-    arrow::compute::and_kleene(child_filter, &parent_id_filter)
-        .map_err(|e| Error::ColumnLengthMismatch { source: e })
-}
-
-/// update_parent_record_batch_filter() takes an child record batch, with it's respective filter
-/// id column from the parent record batch, and the parent record batch filter.
-/// This function extracts the masked id from the optional record batch and uses these ids to update
-/// the parent record batch
-/// This function will return an error if the id column is not DataType::UInt16 or the filter
-/// column length doesn't match the record batch column length
-fn update_parent_record_batch_filter(
-    record_batch: &RecordBatch,
-    id_column: &Arc<dyn Array>,
-    child_filter: &BooleanArray,
-    parent_filter: &BooleanArray,
-) -> Result<BooleanArray> {
-    // starting with the resource_attr
-    // -> get ids of filtered attributes
-    // -> map ids to resource_ids in span
-    // -> create filter to require these resource_ids
-    // -> update span filter
-    let parent_ids_column = get_required_array(record_batch, consts::PARENT_ID)?;
-
-    // let ids_filter = match parent_ids_column.data_type() {
-    //     DataType::UInt16 => {
-    let parent_ids_filtered = get_ids(parent_ids_column, child_filter)?;
-
-    // create filter to remove these ids from span
-    let ids_filter = build_id_filter(id_column, parent_ids_filtered)?;
-
-    arrow::compute::and_kleene(parent_filter, &ids_filter)
-        .map_err(|e| Error::ColumnLengthMismatch { source: e })
-}
-
 /// new_child_record_batch_filter() takes an child record batch,
 /// id column from the parent record batch, and the parent record batch filter.
 /// This function extracts the masked id from the parent record batch and uses these ids to
@@ -1215,6 +1165,84 @@ fn new_parent_record_batch_filter(
 
     // create filter to remove these ids from span
     build_id_filter(id_column, parent_ids_filtered)
+}
+
+/// How the criteria of one match rule combine into a single per-record match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatchMode {
+    /// Include rules: a record matches only if it matches every configured criterion.
+    All,
+    /// Exclude rules: a record matches if it matches any configured criterion.
+    Any,
+}
+
+impl MatchMode {
+    /// The match of a rule with no configured criteria: include rules keep every
+    /// record and exclude rules drop none.
+    fn empty(self, num_records: usize) -> BooleanArray {
+        match self {
+            MatchMode::All => BooleanArray::from(BooleanBuffer::new_set(num_records)),
+            MatchMode::Any => BooleanArray::from(BooleanBuffer::new_unset(num_records)),
+        }
+    }
+
+    /// Fold one criterion's per-record match into the rule's running match.
+    fn combine(self, matched: &BooleanArray, criterion: &BooleanArray) -> Result<BooleanArray> {
+        debug_assert_eq!(matched.len(), criterion.len());
+        let combined = match self {
+            MatchMode::All => arrow::compute::and(matched, criterion),
+            MatchMode::Any => arrow::compute::or(matched, criterion),
+        };
+        combined.map_err(|e| Error::ColumnLengthMismatch { source: e })
+    }
+}
+
+/// Selects the parent records that have at least one attribute row matching
+/// `attributes`.
+///
+/// Parents with no rows in the attribute batch never match, and if the batch is
+/// absent no parent matches. `parent_id_column` is the parents' `id` column; it
+/// is only required when the attribute batch is present.
+fn parents_with_matching_attrs(
+    payload: &OtapArrowRecords,
+    attributes: &[AttrMatcher],
+    attribute_payload_type: ArrowPayloadType,
+    parent_id_column: Option<&ArrayRef>,
+    num_parents: usize,
+) -> Result<BooleanArray> {
+    debug_assert!(!attributes.is_empty());
+    let Some(attrs) = payload.get(attribute_payload_type) else {
+        return Ok(BooleanArray::from(BooleanBuffer::new_unset(num_parents)));
+    };
+    let parent_id_column = parent_id_column.ok_or_else(|| Error::ColumnNotFound {
+        name: consts::ID.into(),
+    })?;
+    let matching_rows = get_attr_filter(payload, attributes, attribute_payload_type)?;
+    new_parent_record_batch_filter(attrs, parent_id_column, &matching_rows)
+}
+
+/// Selects the records whose resource has attributes matching all of
+/// `attributes`.
+///
+/// Records whose resource has no attributes never match, and if the resource
+/// attributes batch is absent no record matches. `resource_id_column` is the
+/// records' `resource.id` column; it is only required when the resource
+/// attributes batch is present.
+fn records_with_matching_resource(
+    payload: &OtapArrowRecords,
+    attributes: &[AttrMatcher],
+    resource_id_column: Option<&ArrayRef>,
+    num_records: usize,
+) -> Result<BooleanArray> {
+    debug_assert!(!attributes.is_empty());
+    let Some(resource_attrs) = payload.get(ArrowPayloadType::ResourceAttrs) else {
+        return Ok(BooleanArray::from(BooleanBuffer::new_unset(num_records)));
+    };
+    let resource_id_column = resource_id_column.ok_or_else(|| Error::ColumnNotFound {
+        name: format!("{}.{}", consts::RESOURCE, consts::ID),
+    })?;
+    let matching_rows = get_resource_attr_filter(payload, attributes)?;
+    new_parent_record_batch_filter(resource_attrs, resource_id_column, &matching_rows)
 }
 
 /// Result of evaluating a [`ValueMatcher`] against an attribute record batch.
