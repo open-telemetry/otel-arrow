@@ -670,7 +670,6 @@ async fn test_filter_by_is_transport_header_string() {
 #[tokio::test]
 async fn test_assign_resource_attribute_from_metadata_null_assertion_with_ids_not_aligned() {
     let header_name = "foo";
-    let header_val = "my-header-value";
     let context = HeaderContext::text(header_name, ContextEntryTake::All);
     let pipeline_options = PipelineOptions {
         node_bindings: context.node_bindings(),
