@@ -39,6 +39,8 @@ mod host;
 #[cfg(feature = "wasm")]
 mod metrics;
 #[cfg(feature = "wasm")]
+mod opl_operator;
+#[cfg(feature = "wasm")]
 mod processor;
 
 /// Generated component-model bindings for the `kernel-processor` world.
@@ -68,6 +70,28 @@ mod bindings {
     });
 }
 
+/// Generated component-model bindings for the `wasm-operator` world (OPL UDO).
+#[cfg(feature = "wasm")]
+#[allow(
+    missing_docs,
+    unsafe_code,
+    unused_qualifications,
+    clippy::all,
+    clippy::pedantic
+)]
+mod operator_bindings {
+    wasmtime::component::bindgen!({
+        world: "wasm-operator",
+        path: "../wasm-guest-sdk/wit",
+        imports: { default: trappable },
+        with: {
+            "otel:otap-dataflow-plugin/host-services@0.2.0": crate::bindings::otel::otap_dataflow_plugin::host_services,
+        },
+    });
+}
+
+#[cfg(feature = "wasm")]
+pub use opl_operator::{WasmNumberPointOperatorConfig, WasmNumberPointOperatorStage};
 #[cfg(feature = "wasm")]
 pub use processor::{
     ExecutionGuard, WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmProcessor, WasmProcessorConfig,

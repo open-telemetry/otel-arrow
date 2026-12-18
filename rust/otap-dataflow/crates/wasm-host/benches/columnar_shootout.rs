@@ -46,7 +46,10 @@ use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
 use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
 use serde_json::{Value, json};
 
-use otel_arrow_dfe_wasm_host::{WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN};
+use otel_arrow_dfe_wasm_host::{
+    ExecutionGuard, WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmNumberPointOperatorConfig,
+    WasmNumberPointOperatorStage,
+};
 
 criterion_group!(benches, bench_process_batch);
 criterion_main!(benches);
@@ -227,12 +230,137 @@ fn cfg_for(wasm_path: &Path, guard: &str) -> Value {
     })
 }
 
+fn bench_opl_wasm_mode(c: &mut Criterion, rt: &tokio::runtime::LocalRuntime, guard_str: &str) {
+    let guard = if guard_str == "fuel" {
+        ExecutionGuard::Fuel
+    } else {
+        ExecutionGuard::Epoch
+    };
+    let path = if let Ok(p) = std::env::var("WASM_PATH") {
+        PathBuf::from(p)
+    } else {
+        let target_dir = std::env::var("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp/cargo_targets/open-telemetry_otel-arrow"));
+        target_dir
+            .join("wasm32-wasip3/release")
+            .join("metric_start_time_opl_udo_guest.wasm")
+    };
+    let size_bytes = std::fs::metadata(&path)
+        .unwrap_or_else(|e| panic!("missing wasm artifact {path:?}: {e}"))
+        .len();
+
+    let make_cfg = || {
+        let mut cfg = WasmNumberPointOperatorConfig::new(path.clone());
+        cfg.metric_type = Some(otel_arrow_dfe_pdata::otlp::metrics::MetricType::Sum);
+        cfg.metric_predicate =
+            Some("is_monotonic == true and aggregation_temporality == 2".to_string());
+        cfg.datapoint_predicate = Some(
+            r#"start_time_unix_nano == null or start_time_unix_nano == timestamp"1970-01-01T00:00:00Z" or start_time_unix_nano == time_unix_nano"#
+                .to_string(),
+        );
+        cfg.config = json!({ "gc_interval_secs": 600, "max_series": 500000 });
+        cfg.execution_guard = guard;
+        cfg
+    };
+
+    let t0 = Instant::now();
+    let mut sum_stage =
+        WasmNumberPointOperatorStage::try_new(make_cfg()).expect("create opl wasm operator");
+    let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!(
+            "[WASM_META] track=opl_wasm guard={guard_str} wasm_bytes={size_bytes} startup_ms={startup_ms:.2}"
+        );
+    }
+
+    let seed_records = otlp_to_otap(&OtlpProtoMessage::Metrics(build_sum_metrics_data(
+        10,
+        100,
+        10_000_000_000,
+        1_000,
+        0,
+    )));
+    let steady_records = otlp_to_otap(&OtlpProtoMessage::Metrics(build_sum_metrics_data(
+        10,
+        100,
+        20_000_000_000,
+        2_000,
+        0,
+    )));
+    let preset_records = otlp_to_otap(&OtlpProtoMessage::Metrics(build_sum_metrics_data(
+        10,
+        100,
+        20_000_000_000,
+        2_000,
+        5_000_000_000,
+    )));
+
+    let _ = rt
+        .block_on(sum_stage.apply_batch(seed_records))
+        .expect("seed");
+    let first_steady = rt
+        .block_on(sum_stage.apply_batch(steady_records.clone()))
+        .expect("steady");
+    let dp_rb = first_steady
+        .get(otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType::NumberDataPoints)
+        .expect("NumberDataPoints present");
+    assert_eq!(dp_rb.num_rows(), 1_000, "all 1000 steady points kept");
+    let starts = dp_rb
+        .column_by_name(otel_arrow_dfe_pdata::schema::consts::START_TIME_UNIX_NANO)
+        .expect("start_time column")
+        .as_any()
+        .downcast_ref::<arrow::array::TimestampNanosecondArray>()
+        .expect("timestamp array");
+    let ints = dp_rb
+        .column_by_name(otel_arrow_dfe_pdata::schema::consts::INT_VALUE)
+        .expect("int_value column")
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("int64 array");
+    assert_eq!(starts.value(0), 10_000_000_000, "start time set from seed");
+    assert_eq!(ints.value(0), 1_000, "initial value subtracted for row 0");
+    assert_eq!(
+        ints.value(999),
+        1_000,
+        "initial value subtracted for row 999"
+    );
+
+    let mut preset_stage =
+        WasmNumberPointOperatorStage::try_new(make_cfg()).expect("create preset operator");
+
+    let mut group = c.benchmark_group("ProcessBatch");
+    let _ = group.throughput(Throughput::Elements(1_000));
+    let _ = group.bench_function("case=steady_sum_1000dp", |b| {
+        b.iter(|| {
+            black_box(
+                rt.block_on(sum_stage.apply_batch(steady_records.clone()))
+                    .expect("steady"),
+            )
+        })
+    });
+    let _ = group.bench_function("case=passthrough_preset_1000dp", |b| {
+        b.iter(|| {
+            black_box(
+                rt.block_on(preset_stage.apply_batch(preset_records.clone()))
+                    .expect("preset"),
+            )
+        })
+    });
+    group.finish();
+}
+
 fn bench_process_batch(c: &mut Criterion) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build_local(Default::default())
         .expect("local runtime");
     let guard = std::env::var("WASM_GUARD").unwrap_or_else(|_| "epoch".to_string());
+    if std::env::var("WASM_MODE").as_deref() == Ok("opl_wasm") {
+        bench_opl_wasm_mode(c, &rt, &guard);
+        return;
+    }
     let path = wasm_path();
     let size_bytes = std::fs::metadata(&path)
         .unwrap_or_else(|e| panic!("missing wasm artifact {path:?}: {e}"))

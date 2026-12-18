@@ -8503,6 +8503,7 @@ dependencies = [
  "arrow-select",
  "async-trait",
  "criterion",
+ "datafusion",
  "futures",
  "futures-timer",
  "hashbrown 0.17.2",

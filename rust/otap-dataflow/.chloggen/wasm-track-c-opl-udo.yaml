@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pipeline
+note: Add vectorized wasm-operator WIT world and OPL WasmNumberPointOperatorStage PipelineStage (Position 2).
+issues: [2973, 3227]
+subtext: >-
+  Adds the wasm-operator WIT world in wasm-guest-sdk, WasmNumberPointOperatorStage
+  implementing query-engine PipelineStage in wasm-host, a metric-start-time-opl-udo
+  guest plugin reusing metric-start-time-core, and WASM_MODE=opl_wasm in columnar_shootout.
