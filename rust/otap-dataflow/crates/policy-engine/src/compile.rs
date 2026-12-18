@@ -10,11 +10,13 @@ use regex_syntax::hir::Hir;
 
 use crate::field_eval::{FieldEvaluator, StagePlan};
 use crate::model::{
-    Action, AttributePath, LogFieldSelector, LogMatcher, LogRecordField, NumericValue, Policy,
+    Action, AttributePath, LogAdd, LogAttributeSelector, LogFieldSelector, LogMatcher,
+    LogRecordField, LogRedact, LogTargetSelector, LogTransformPolicy, NumericValue, Policy,
     PolicyCompileError, PolicyDefinition, PolicyError, Predicate, ScalarValue, ScopeField,
-    compile_matcher_regex, matches_glob,
+    compile_matcher_regex, compile_redact_regex, matches_glob,
 };
 use crate::string_index::FieldStringIndexBuilder;
+use crate::transform::{CompiledLogRedact, CompiledTransformPolicy};
 
 /// Compiled matcher reference (`pred_id` + `negate`).
 #[derive(Debug, Clone, Copy)]
@@ -39,13 +41,23 @@ pub(crate) struct CompiledFilterRule {
     pub(crate) matchers: CompiledRuleMatchers,
 }
 
+/// Compiled transform policy matcher conjunction aligned with `CompiledTransformPolicy`.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledTransformRule {
+    pub(crate) policy_idx: usize,
+    pub(crate) matchers: CompiledRuleMatchers,
+}
+
 /// All compiled artifacts assembled by [`compile_policies`] for [`crate::PolicyEngine`].
 pub(crate) struct CompiledPolicies {
     pub(crate) policy_ids: Vec<String>,
     pub(crate) keep_plan: StagePlan,
     pub(crate) drop_plan: StagePlan,
+    pub(crate) transform_plan: StagePlan,
     pub(crate) keep_rules: Vec<CompiledFilterRule>,
     pub(crate) drop_rules: Vec<CompiledFilterRule>,
+    pub(crate) transform_rules: Vec<CompiledTransformRule>,
+    pub(crate) compiled_transforms: Vec<CompiledTransformPolicy>,
     pub(crate) errors: Vec<PolicyCompileError>,
 }
 
@@ -456,6 +468,162 @@ fn validate_log_matcher(
     }
 }
 
+fn validate_unsupported_log_attr(loc: &str, path: &AttributePath, policy_errors: &mut Vec<String>) {
+    validate_attr_path(loc, "log_attribute", path, policy_errors);
+    policy_errors.push(format!(
+        "{loc}: log_attribute targets in transforms are not yet supported"
+    ));
+}
+
+fn validate_unsupported_body_field(
+    loc: &str,
+    path: &AttributePath,
+    policy_errors: &mut Vec<String>,
+) {
+    validate_attr_path(loc, "body_field", path, policy_errors);
+    policy_errors.push(format!(
+        "{loc}: body_field targets in transforms are not yet supported"
+    ));
+}
+
+fn validate_attr_selector(loc: &str, sel: &LogAttributeSelector, policy_errors: &mut Vec<String>) {
+    match sel {
+        LogAttributeSelector::LogAttribute(p) => {
+            validate_unsupported_log_attr(loc, p, policy_errors);
+        }
+        LogAttributeSelector::BodyField(p) => {
+            validate_unsupported_body_field(loc, p, policy_errors);
+        }
+    }
+}
+
+fn validate_log_add(idx: usize, op: &LogAdd, policy_errors: &mut Vec<String>) {
+    let loc = format!("add[{idx}]");
+    validate_finite_scalar(&format!("{loc}.value"), &op.value, policy_errors);
+
+    match &op.target {
+        LogTargetSelector::RecordField(LogRecordField::Unspecified) => {
+            policy_errors.push(format!("{loc}.target: record_field is unspecified"));
+        }
+        LogTargetSelector::RecordField(LogRecordField::TraceId | LogRecordField::SpanId) => {
+            policy_errors.push(format!(
+                "{loc}.target: read-only record_field cannot be modified by add"
+            ));
+        }
+        LogTargetSelector::RecordField(
+            LogRecordField::SeverityText | LogRecordField::EventName,
+        ) => {
+            if !matches!(op.value, ScalarValue::String(_)) {
+                policy_errors.push(format!(
+                    "{loc}.value: string record_field requires string_value"
+                ));
+            }
+        }
+        LogTargetSelector::RecordField(LogRecordField::SeverityNumber) => {
+            if !matches!(op.value, ScalarValue::Int(i) if (1..=24).contains(&i)) {
+                policy_errors.push(format!(
+                    "{loc}.value: severity_number requires int_value in 1..=24"
+                ));
+            }
+        }
+        LogTargetSelector::RecordField(LogRecordField::Body) => {}
+        LogTargetSelector::LogAttribute(p) => {
+            validate_unsupported_log_attr(&format!("{loc}.target"), p, policy_errors);
+        }
+        LogTargetSelector::BodyField(p) => {
+            validate_unsupported_body_field(&format!("{loc}.target"), p, policy_errors);
+        }
+    }
+}
+
+fn validate_and_compile_redact(
+    idx: usize,
+    op: &LogRedact,
+    policy_errors: &mut Vec<String>,
+) -> Option<CompiledLogRedact> {
+    let loc = format!("redact[{idx}]");
+    match &op.target {
+        LogTargetSelector::RecordField(LogRecordField::Unspecified) => {
+            policy_errors.push(format!("{loc}.target: record_field is unspecified"));
+        }
+        LogTargetSelector::RecordField(LogRecordField::TraceId | LogRecordField::SpanId) => {
+            policy_errors.push(format!(
+                "{loc}.target: read-only record_field cannot be redacted"
+            ));
+        }
+        LogTargetSelector::RecordField(LogRecordField::SeverityNumber) => {
+            policy_errors.push(format!(
+                "{loc}.target: non-string record_field cannot be redacted"
+            ));
+        }
+        LogTargetSelector::RecordField(
+            LogRecordField::Body | LogRecordField::SeverityText | LogRecordField::EventName,
+        ) => {}
+        LogTargetSelector::LogAttribute(p) => {
+            validate_unsupported_log_attr(&format!("{loc}.target"), p, policy_errors);
+        }
+        LogTargetSelector::BodyField(p) => {
+            validate_unsupported_body_field(&format!("{loc}.target"), p, policy_errors);
+        }
+    }
+
+    let replacement = op.effective_replacement();
+    let compiled_re = match &op.regex {
+        Some(pat) => match compile_redact_regex(pat, replacement.contains('$')) {
+            Ok(re) => Some(re),
+            Err(e) => {
+                policy_errors.push(format!("{loc}.regex: {e}"));
+                None
+            }
+        },
+        None => None,
+    };
+
+    if policy_errors.is_empty() {
+        Some(CompiledLogRedact {
+            target: op.target.clone(),
+            replacement: replacement.to_owned(),
+            regex: compiled_re,
+        })
+    } else {
+        None
+    }
+}
+
+fn validate_and_compile_transform(
+    tx: &LogTransformPolicy,
+    regex_cache: &mut AHashMap<String, Result<(Hir, MetaRegex), String>>,
+    policy_errors: &mut Vec<String>,
+) -> Vec<CompiledLogRedact> {
+    if tx.rename.is_empty() && tx.add.is_empty() && tx.remove.is_empty() && tx.redact.is_empty() {
+        policy_errors.push("transform policy must contain at least one operation".into());
+    }
+
+    for (idx, m) in tx.matches.iter().enumerate() {
+        validate_log_matcher(idx, m, regex_cache, policy_errors);
+    }
+
+    for (idx, op) in tx.rename.iter().enumerate() {
+        validate_attr_selector(&format!("rename[{idx}].from"), &op.from, policy_errors);
+        validate_attr_selector(&format!("rename[{idx}].to"), &op.to, policy_errors);
+    }
+    for (idx, op) in tx.add.iter().enumerate() {
+        validate_log_add(idx, op, policy_errors);
+    }
+    for (idx, op) in tx.remove.iter().enumerate() {
+        validate_attr_selector(&format!("remove[{idx}].target"), &op.target, policy_errors);
+    }
+
+    let mut compiled_redacts = Vec::with_capacity(tx.redact.len());
+    for (idx, op) in tx.redact.iter().enumerate() {
+        if let Some(compiled) = validate_and_compile_redact(idx, op, policy_errors) {
+            compiled_redacts.push(compiled);
+        }
+    }
+
+    compiled_redacts
+}
+
 fn register_rule_matchers(
     stage_builder: &mut StagePlanBuilder,
     matchers_in: &[LogMatcher],
@@ -476,6 +644,7 @@ fn register_rule_matchers(
 pub(crate) fn compile_policies(policies: &[Policy]) -> Result<CompiledPolicies, PolicyError> {
     let mut keep_builder = StagePlanBuilder::default();
     let mut drop_builder = StagePlanBuilder::default();
+    let mut transform_builder = StagePlanBuilder::default();
     let mut regex_cache: AHashMap<String, Result<(Hir, MetaRegex), String>> = AHashMap::new();
     let mut errors: Vec<PolicyCompileError> = Vec::new();
 
@@ -490,6 +659,8 @@ pub(crate) fn compile_policies(policies: &[Policy]) -> Result<CompiledPolicies, 
     let mut policy_ids: Vec<String> = Vec::new();
     let mut keep_rules = Vec::new();
     let mut drop_rules = Vec::new();
+    let mut validated_transforms: Vec<(String, &LogTransformPolicy, CompiledTransformPolicy)> =
+        Vec::new();
 
     for policy in policies {
         if !policy.enabled {
@@ -533,8 +704,16 @@ pub(crate) fn compile_policies(policies: &[Policy]) -> Result<CompiledPolicies, 
                     }
                 }
             }
-            PolicyDefinition::LogTransform(_) => {
-                policy_errors.push("log transform policies are not yet supported".into());
+            PolicyDefinition::LogTransform(tx) => {
+                let compiled_redacts =
+                    validate_and_compile_transform(tx, &mut regex_cache, &mut policy_errors);
+                if policy_errors.is_empty() {
+                    let compiled_tx = CompiledTransformPolicy {
+                        add: tx.add.clone(),
+                        redact: compiled_redacts,
+                    };
+                    validated_transforms.push((policy.id.clone(), tx, compiled_tx));
+                }
             }
             PolicyDefinition::MetricFilter(_) => {
                 policy_errors.push("metric filter policies are not yet supported".into());
@@ -555,15 +734,35 @@ pub(crate) fn compile_policies(policies: &[Policy]) -> Result<CompiledPolicies, 
         }
     }
 
+    // Deterministic transform stage ordering by ascending `Policy.id` (`policy.md` "Execution Order").
+    validated_transforms.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut transform_rules = Vec::with_capacity(validated_transforms.len());
+    let mut compiled_transforms = Vec::with_capacity(validated_transforms.len());
+    for (policy_id, tx, compiled_tx) in validated_transforms {
+        let matchers = register_rule_matchers(&mut transform_builder, &tx.matches, &regex_cache)?;
+        let policy_idx = policy_ids.len();
+        policy_ids.push(policy_id);
+        transform_rules.push(CompiledTransformRule {
+            policy_idx,
+            matchers,
+        });
+        compiled_transforms.push(compiled_tx);
+    }
+
     let keep_plan = keep_builder.build()?;
     let drop_plan = drop_builder.build()?;
+    let transform_plan = transform_builder.build()?;
 
     Ok(CompiledPolicies {
         policy_ids,
         keep_plan,
         drop_plan,
+        transform_plan,
         keep_rules,
         drop_rules,
+        transform_rules,
+        compiled_transforms,
         errors,
     })
 }

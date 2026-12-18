@@ -4,10 +4,12 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 `OtapArrowRecords` log batches (tracked in [issue #4726][i4726] and
 [issue #4718][i4718]).
 
-> **Work in progress:** This crate currently implements the policy data model,
-> policy compilation and validation, columnar predicate evaluation, and log
-> filter orchestration (`PolicyEngine`). 4-stage log transforms (`rename`,
-> `add`, `remove`, `redact`) are not yet implemented.
+> **Work in progress:** This crate implements the policy data model, policy
+> compilation and validation, columnar predicate evaluation, log filter
+> orchestration, and log transforms for first-class record fields
+> (`PolicyEngine`). `LogAttribute` transforms (flat and nested CBOR),
+> `body_field` transforms, Criterion benchmarks, and pipeline processor
+> integration are not yet wired up.
 
 ## Implemented
 
@@ -46,6 +48,14 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   `PolicyEngine::evaluate_filter`) with `ACTION_KEEP` overriding `ACTION_DROP`,
   compact resource/scope ID-space conjunctions, short-circuit evaluation,
   reusable `EvaluationScratch`, and exact `PolicyMatchStats` (`hit`/`miss`).
+- Masked log transforms (`Add -> Redact`) for first-class `RecordField` targets
+  (`body`, `severity_text`, `severity_number`, `event_name`), sorted globally by
+  ascending `Policy.id`, with pre-transform matcher evaluation across all log,
+  resource, scope, and structured-body fields, lazy sparse overlay editors
+  (`BodyEditor`, `RootStrEditor`, `RootSevNumEditor`) backed by `pdata`
+  adaptive dictionary-preserving builders, byte-for-byte preservation of
+  untouched CBOR `Map` / `Slice` bodies, RE2 capture-group redaction expansion
+  bounded by `MAX_REDACTION_EXPANSION_BYTES`, and fail-open runtime semantics.
 - No C/C++ dependencies added by the policy matcher itself, relying only on
   crates already in `rust/otap-dataflow/Cargo.lock` (`otel-arrow-dfe-pdata`
   transitively enables `arrow-ipc` and `tonic`'s workspace `zstd` features /
@@ -53,9 +63,12 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
 
 ## Not Yet Implemented & Limitations
 
-- **Log transforms**: 4-stage log transforms (`rename`, `add`, `remove`,
-  `redact`) are not yet implemented; `PolicyDefinition::LogTransform` policies
-  are currently rejected at compile time and kept inert.
+- **`LogAttribute` & `body_field` log transforms**: Mutating `LogAttribute`
+  entries (flat or nested CBOR) or `BodyField` targets (including `rename` and
+  `remove` operations) is not yet implemented; transform policies targeting them
+  are rejected atomically at compile time and kept inert (untouched CBOR
+  `Map`/`Slice` bodies are preserved byte-for-byte, and filter/transform
+  matchers already evaluate flat and nested attribute and `body_field` paths).
 - **Unsupported policy types**: Per `policy.md` ("Conformance"),
   `MetricFilterPolicy`, `SpanSamplingPolicy`, and `Policy.custom_policy`
   (`CustomPolicy`) are modeled for compile-time rejection rather than
