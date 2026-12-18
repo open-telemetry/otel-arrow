@@ -733,7 +733,6 @@ async fn test_assign_resource_attribute_from_metadata_null_assertion_with_ids_no
     let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
         panic!("wrong signal type")
     };
-    println!("{result:#?}");
 
     assert_eq!(result.resource_logs.len(), 1);
 
