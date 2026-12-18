@@ -1418,45 +1418,49 @@ fn try_build_unified_dict_multi<T: ArrowPrimitiveType>(
         None => None,
     };
 
+    // Build combined mask (OR of all upsert masks). Rows where mask=true are being
+    // updated/nulled; rows where mask=false are passthrough and keep their values.
+    let combined_mask = match existing_col {
+        Some(_) => Some(build_combined_mask(resolved)?),
+        None => None,
+    };
+
     // Build a bitset of "live" dict value indices -- values still referenced by at least one
     // passthrough (non-updated) row. This prevents dead values from being included in the
     // unified dictionary, which is important for data redaction scenarios.
     //
-    // The bitset covers all 65536 possible dict value indices (1024 * 64 bits = 8KB).
+    // The bitset covers all 65536 possible dict value indices (1024 * 64 bits = 8KB). It only
+    // applies to dictionary-encoded existing columns, whose value indices are bounded by the
+    // u16 dictionary key type. Plain existing columns can have more rows than there are
+    // possible dictionary indices (e.g. more than 65,536 passthrough rows), so liveness for
+    // those rows is read directly from `combined_mask` instead of this bitset.
     let mut live_values = [0u64; 1024];
     if let Some(existing_col) = existing_col {
-        let num_existing = existing_col.len();
-
-        // Build combined mask (OR of all upsert masks). Rows where mask=true are being
-        // updated/nulled; rows where mask=false are passthrough and keep their values.
-        let combined_mask = build_combined_mask(resolved)?;
-
         // Get reference to existing dict keys for lookup.
         let existing_dict_keys_ref = existing_info
             .as_ref()
             .and_then(|(_, dk)| dk.as_ref().map(|k| k.as_ref()));
 
-        // Iterate passthrough rows (gaps between true ranges in combined_mask) and mark
-        // their dict value indices as live.
-        let mut pos = 0;
-        for (start, end) in SlicesIterator::new(&combined_mask) {
-            // Gap before this true range = passthrough rows
-            for row in pos..start {
-                let value_idx = match existing_dict_keys_ref {
-                    Some(keys) => keys[row] as usize,
-                    None => row, // non-dict: row index IS value index
-                };
+        if let Some(keys) = existing_dict_keys_ref {
+            let num_existing = existing_col.len();
+            let combined_mask = combined_mask.as_ref().expect("built for existing col");
+
+            // Iterate passthrough rows (gaps between true ranges in combined_mask) and mark
+            // their dict value indices as live.
+            let mut pos = 0;
+            for (start, end) in SlicesIterator::new(combined_mask) {
+                // Gap before this true range = passthrough rows
+                for row in pos..start {
+                    let value_idx = keys[row] as usize;
+                    live_values[value_idx / 64] |= 1u64 << (value_idx % 64);
+                }
+                pos = end;
+            }
+            // Trailing passthrough rows
+            for row in pos..num_existing {
+                let value_idx = keys[row] as usize;
                 live_values[value_idx / 64] |= 1u64 << (value_idx % 64);
             }
-            pos = end;
-        }
-        // Trailing passthrough rows
-        for row in pos..num_existing {
-            let value_idx = match existing_dict_keys_ref {
-                Some(keys) => keys[row] as usize,
-                None => row,
-            };
-            live_values[value_idx / 64] |= 1u64 << (value_idx % 64);
         }
     }
 
@@ -1535,12 +1539,15 @@ fn try_build_unified_dict_multi<T: ArrowPrimitiveType>(
                     .collect()
             } else {
                 // Non-dict existing column: only add live (passthrough) rows to the unified
-                // dict, deduplicating as we go.
+                // dict, deduplicating as we go. Liveness is read from the combined mask because
+                // a plain column can have more rows than the 65,536-entry live-value bitset
+                // used for dictionary columns.
                 let n = existing_values_arr.len();
                 let mut remap: Vec<u16> = vec![0; n]; // placeholder for updated rows
+                let combined_mask = combined_mask.as_ref().expect("built for existing col");
 
                 for row in 0..n {
-                    let is_live = (live_values[row / 64] >> (row % 64)) & 1 == 1;
+                    let is_live = !combined_mask.value(row);
                     if !is_live {
                         continue; // Updated row -- skip, leave remap as 0
                     }
@@ -2276,7 +2283,7 @@ mod tests {
         let existing = Arc::new(StringArray::from_iter_values(["a", "b", "c", "c"])) as ArrayRef;
         let new_arr = Arc::new(StringArray::from_iter_values(["d", "e"])) as ArrayRef;
         let field = Field::new("str", DataType::Utf8, true);
-        let mask = BooleanArray::from(vec![true, false, false]);
+        let mask = BooleanArray::from(vec![true, false, false, false]);
 
         let (result_field, result_col) = merge_value_column_single(
             &field,
@@ -3917,5 +3924,100 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.schema().metadata(), &meta);
+    }
+
+    /// Scenario: Upsert a new string attribute into an attributes batch whose str value column is
+    /// a plain (non-dictionary) Arrow `StringArray` with more than 65,536 rows (70,000 attribute
+    /// rows across 10,000 parents, all holding the same string value).
+    /// Guarantees: The upsert succeeds without panicking, preserves all 70,000 existing attribute
+    /// rows, and appends one inserted attribute row per parent regardless of the input encoding.
+    #[test]
+    fn test_upsert_attributes_plain_str_column_above_65536_rows() {
+        const NUM_PARENTS: usize = 10_000;
+        const KEYS_PER_PARENT: usize = 7;
+        const NUM_EXISTING: usize = NUM_PARENTS * KEYS_PER_PARENT;
+        assert!(NUM_EXISTING > 65_536);
+
+        let existing_keys = ["k0", "k1", "k2", "k3", "k4", "k5", "k6"];
+        let parent_ids = UInt16Array::from_iter_values(
+            (0..NUM_EXISTING).map(|row| (row / KEYS_PER_PARENT) as u16),
+        );
+        let key_values: Vec<&str> = (0..NUM_EXISTING)
+            .map(|row| existing_keys[row % KEYS_PER_PARENT])
+            .collect();
+        let keys = dict_utf8_u16(&key_values);
+        let types = UInt8Array::from_iter_values(std::iter::repeat_n(1u8, NUM_EXISTING));
+        // Plain string column: row index is not a dictionary value index.
+        let strs: ArrayRef = Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+            "same",
+            NUM_EXISTING,
+        )));
+
+        let schema = Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_KEY, keys.data_type().clone(), true),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_STR, strs.data_type().clone(), true),
+        ]);
+        let existing = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(parent_ids) as ArrayRef,
+                keys,
+                Arc::new(types) as ArrayRef,
+                strs,
+            ],
+        )
+        .unwrap();
+
+        let mask = BooleanArray::from(vec![false; NUM_EXISTING]);
+        let upsert_parent_ids =
+            UInt16Array::from_iter_values((0..NUM_PARENTS).map(|parent| parent as u16));
+        let new_values = ColumnarValue::Scalar(ScalarValue::Utf8(Some("inserted".into())));
+
+        let result = upsert_attributes(
+            &existing,
+            &[AttributeUpsert {
+                attrs_key: "inserted",
+                existing_key_mask: mask,
+                new_values,
+                upsert_parent_ids,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(result.num_rows(), NUM_EXISTING + NUM_PARENTS);
+
+        let result_parents = result
+            .column_by_name(consts::PARENT_ID)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .unwrap();
+        let result_keys = decode_to_utf8(result.column_by_name(consts::ATTRIBUTE_KEY).unwrap());
+        let result_types = result
+            .column_by_name(consts::ATTRIBUTE_TYPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .unwrap();
+        let result_strs = decode_to_utf8(result.column_by_name(consts::ATTRIBUTE_STR).unwrap());
+
+        // All existing rows are preserved unchanged.
+        for row in 0..NUM_EXISTING {
+            assert_eq!(result_parents.value(row), (row / KEYS_PER_PARENT) as u16);
+            assert_eq!(result_keys.value(row), existing_keys[row % KEYS_PER_PARENT]);
+            assert_eq!(result_types.value(row), 1);
+            assert_eq!(result_strs.value(row), "same");
+        }
+
+        // New rows are appended in upsert order, one per parent.
+        for parent in 0..NUM_PARENTS {
+            let row = NUM_EXISTING + parent;
+            assert_eq!(result_parents.value(row), parent as u16);
+            assert_eq!(result_keys.value(row), "inserted");
+            assert_eq!(result_types.value(row), 1);
+            assert_eq!(result_strs.value(row), "inserted");
+        }
     }
 }
