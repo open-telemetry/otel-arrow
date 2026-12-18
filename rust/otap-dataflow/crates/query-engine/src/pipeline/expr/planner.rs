@@ -805,7 +805,7 @@ impl<'a> ExprPlanner<'a> {
 
         Ok(PlannedOp {
             expr: ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::StaticScalar,
                 eval: LeafEval::BatchEval(batch_eval),
             },
             expr_type: batch_eval_func_def.logical_type().clone(),

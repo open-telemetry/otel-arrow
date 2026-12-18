@@ -720,6 +720,68 @@ async fn test_transport_header_string_value_returns_value() {
     }
 }
 
+/// Scenario: transport_header_string_value returns the string that is assigned to a resource
+/// attribute
+/// Guarantees: correctly assigns the value to this attribute
+#[tokio::test]
+async fn test_assign_transport_header_value_to_resource_attr() {
+    let header_name = "foo";
+    let header_val = "my-header-value";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
+    let pipeline_options = PipelineOptions {
+        node_bindings: context.node_bindings(),
+        ..Default::default()
+    };
+
+    let metadata = context.with_text(&[header_val]);
+
+    let query =
+        "signals | set resource.attributes[\"hdr_val\"] = transport_header_string_value(\"foo\")";
+
+    let result = execute_pipeline(
+        query,
+        pipeline_options.clone(),
+        create_single_row_log_batch(Default::default()),
+        metadata.clone(),
+    )
+    .await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("wrong signal type")
+    };
+    let attr = &result.resource_logs[0]
+        .resource
+        .as_ref()
+        .unwrap()
+        .attributes[0];
+    assert_eq!(
+        attr,
+        &KeyValue::new("hdr_val", AnyValue::new_string("my-header-value"))
+    );
+
+    // test it also works when the batch has multiple rows
+    let result = execute_pipeline(
+        query,
+        pipeline_options.clone(),
+        create_multi_row_log_batch(3),
+        metadata.clone(),
+    )
+    .await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("wrong signal type")
+    };
+    assert_eq!(result.resource_logs.len(), 1);
+
+    for resource_log in result.resource_logs {
+        let attr = &resource_log.resource.as_ref().unwrap().attributes[0];
+        assert_eq!(
+            attr,
+            &KeyValue::new("hdr_val", AnyValue::new_string("my-header-value"))
+        );
+    }
+}
+
 /// Scenario: transport_header_string_value returns null when the header is absent
 /// Guarantees: missing headers produce null, which filters out the batch
 #[tokio::test]
