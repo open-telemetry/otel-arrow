@@ -304,11 +304,15 @@ impl<I: ReaderIo> Scheduler<I> {
         if reader.key != key
             || reader.read_state != super::ReadState::Running
             || reader.failures != 0
-            || !self.deadlines.iter().any(|(_, entry)| *entry == id)
         {
             return None;
         }
-        reader.disappearance.eof_recheck_deadline(rotation)
+        // Check O(1) rotation eligibility before scanning `deadlines` so idle non-rotating readers stay O(1).
+        let deadline = reader.disappearance.eof_recheck_deadline(rotation)?;
+        self.deadlines
+            .iter()
+            .any(|(_, entry)| *entry == id)
+            .then_some(deadline)
     }
 
     /// Sample after forwarding discovery callbacks, with source turns paused.
