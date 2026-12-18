@@ -86,7 +86,12 @@ rustix = { workspace = true, features = ["process"] }
 [features]
 # Compatibility default: existing consumers continue to compile every core node.
 # Minimal consumers should use `default-features = false` and select exact nodes.
-default = ["core-nodes"]
+default = ["core-nodes", "crypto-default"]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
 
 # Keep these umbrella lists exhaustive. Features can appear in both directional
 # categories when they intentionally include source and destination nodes.
