@@ -18,10 +18,18 @@ def metric_sample(
     advice: list[dict] | None = None,
     data_points: list[dict] | None = None,
 ) -> dict:
+    default_dp = [
+        {
+            "live_check_result": {
+                "highest_advice_level": None,
+                "all_advice": [],
+            }
+        }
+    ]
     return {
         "metric": {
             "name": name,
-            "data_points": data_points if data_points is not None else [],
+            "data_points": data_points if data_points is not None else default_dp,
             "live_check_result": {
                 "highest_advice_level": highest,
                 "all_advice": advice if advice is not None else [],
@@ -95,8 +103,8 @@ class CheckWeaverMetricsLiveCheckTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, errors.getvalue())
         self.assertEqual(errors.getvalue(), "")
-        self.assertIn("| `engine.cpu.utilization` | 1 | improvement |", summary.getvalue())
-        self.assertIn("| `channel.sender.messages` | 1 | improvement |", summary.getvalue())
+        self.assertIn("| `engine.cpu.utilization` | 1 | 1 | improvement |", summary.getvalue())
+        self.assertIn("| `channel.sender.messages` | 1 | 1 | improvement |", summary.getvalue())
         self.assertNotIn("unused.metric", summary.getvalue())
 
     def test_fails_on_undeclared_emitted_metric(self):
@@ -119,7 +127,7 @@ class CheckWeaverMetricsLiveCheckTest(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("Emitted metric `surprise.metric`", errors.getvalue())
-        self.assertIn("| `surprise.metric` | 1 | undeclared |", summary.getvalue())
+        self.assertIn("| `surprise.metric` | 1 | 1 | undeclared |", summary.getvalue())
 
     def test_fails_on_missing_required_prefix(self):
         report = self.write_report(
@@ -195,6 +203,43 @@ class CheckWeaverMetricsLiveCheckTest(unittest.TestCase):
         out = errors.getvalue()
         self.assertIn("[missing_attribute] 100%25 bad attr", out)
         self.assertIn("[type_mismatch] wrong type", out)
+
+    def test_fails_when_required_prefix_only_has_empty_data_points(self):
+        report = self.write_report(
+            {
+                "samples": [
+                    metric_sample(
+                        "engine.cpu.utilization",
+                        highest="violation",
+                        advice=[
+                            {
+                                "id": "bad_unit",
+                                "level": "violation",
+                                "message": "wrong unit",
+                            }
+                        ],
+                        data_points=[],
+                    ),
+                    metric_sample("surprise.empty", data_points=[]),
+                ]
+            }
+        )
+        summary = io.StringIO()
+        errors = io.StringIO()
+        code = checker.validate_report(
+            report,
+            ["engine.cpu.utilization"],
+            ["engine.cpu."],
+            summary_stream=summary,
+            error_stream=errors,
+        )
+        self.assertEqual(code, 1)
+        out = errors.getvalue()
+        self.assertIn("prefix `engine.cpu.` and at least one datapoint", out)
+        self.assertIn("[bad_unit] wrong unit", out)
+        self.assertIn("Emitted metric `surprise.empty`", out)
+        self.assertIn("| `engine.cpu.utilization` | 1 | 0 | violation |", summary.getvalue())
+        self.assertIn("| `surprise.empty` | 1 | 0 | undeclared |", summary.getvalue())
 
     def test_fails_on_malformed_report_or_missing_live_check_result(self):
         report = self.write_report(
