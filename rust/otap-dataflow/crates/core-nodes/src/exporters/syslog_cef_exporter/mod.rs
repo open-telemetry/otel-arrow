@@ -722,30 +722,40 @@ fn validate_stream_framing(framing: StreamFraming, message: &[u8]) -> Result<(),
     Ok(())
 }
 
+fn format_octet_prefix(buf: &mut [u8; 24], len: usize) -> &[u8] {
+    buf[buf.len() - 1] = b' ';
+    let mut pos = buf.len() - 1;
+    let mut n = len;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[pos..]
+}
+
 async fn write_framed_message<S: AsyncWrite + Unpin>(
     stream: &mut S,
     framing: StreamFraming,
     message: &[u8],
     io_duration: Duration,
 ) -> io::Result<()> {
-    io_timeout(
-        async {
-            match framing {
-                StreamFraming::Newline => {
-                    stream.write_all(message).await?;
-                    stream.write_all(b"\n").await?;
-                }
-                StreamFraming::OctetCounting => {
-                    let prefix = format!("{} ", message.len());
-                    stream.write_all(prefix.as_bytes()).await?;
-                    stream.write_all(message).await?;
-                }
-            }
-            Ok(())
-        },
-        io_duration,
-    )
-    .await
+    match framing {
+        StreamFraming::Newline => {
+            io_timeout(stream.write_all(message), io_duration).await?;
+            io_timeout(stream.write_all(b"\n"), io_duration).await?;
+        }
+        StreamFraming::OctetCounting => {
+            let mut buf = [0u8; 24];
+            let prefix = format_octet_prefix(&mut buf, message.len());
+            io_timeout(stream.write_all(prefix), io_duration).await?;
+            io_timeout(stream.write_all(message), io_duration).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2312,19 +2322,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let socket_path = dir.path().join("syslog.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let exporter = create_exporter_from_factory(
             &SYSLOG_CEF_EXPORTER,
             json!({"protocol": {"unix_stream": {"path": &socket_path}}}),
         )
         .unwrap();
-
-        let receiver = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut bytes = Vec::new();
-            let _ = io::Read::read_to_end(&mut conn, &mut bytes).unwrap();
-            bytes
-        });
 
         TestRuntime::new()
             .set_exporter(exporter)
@@ -2342,7 +2345,10 @@ mod tests {
             .run_validation(move |mut ctx, result| async move {
                 result.unwrap();
                 assert_ack(&mut ctx).await;
-                let bytes = receiver.join().unwrap();
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_nonblocking(true).unwrap();
+                let mut bytes = Vec::new();
+                let _ = io::Read::read_to_end(&mut conn, &mut bytes).unwrap();
                 assert_eq!(bytes, b"<13>first\nCEF:0|second\n");
             });
     }
