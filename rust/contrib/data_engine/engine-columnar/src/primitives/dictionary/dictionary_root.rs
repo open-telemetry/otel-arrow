@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arrow::{array::*, buffer::*, datatypes::*};
 use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
@@ -989,6 +989,7 @@ fn collect_update_values<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>
     (Rc::new(outcome.output.0), outcome.output.1)
 }
 
+/// Reports distinct referenced conversion failures without materializing discarded source values.
 fn report_overwritten_source_failures<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     keys: &DictionaryKeyArray,
@@ -997,8 +998,36 @@ fn report_overwritten_source_failures<'a, TDiagnostics: ColumnarEngineDiagnostic
     if diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
         && matches!(&values, DictionaryValueArray::Array(values) if values.is_fallible_conversion())
     {
-        collect_update_values(diagnostic_receiver, keys, values);
+        report_distinct_source_conversion_failures(diagnostic_receiver, keys, &values);
     }
+}
+
+// Keep diagnostics-only state out of the full-replacement kernel's stack frame.
+#[inline(never)]
+fn report_distinct_source_conversion_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: &DictionaryKeyArray,
+    values: &DictionaryValueArray<'a>,
+) {
+    let key_count = if matches!(keys, DictionaryKeyArray::SingleValue { .. }) {
+        keys.len().min(1)
+    } else {
+        keys.len()
+    };
+    let deduplicate = !matches!(
+        keys,
+        DictionaryKeyArray::UniqueValues(_) | DictionaryKeyArray::SingleValue { .. }
+    );
+    let mut referenced = AHashSet::new();
+    let failures = (0..key_count)
+        .filter_map(|row| keys.get_value_index_for_key_index(row))
+        .filter(|index| !deduplicate || referenced.insert(*index))
+        .filter_map(|index| values.get_value_at(index).err())
+        .map(DictionaryComparisonFailure::Conversion);
+    report_comparison_failures::<_, ExpressionError>(diagnostic_receiver, failures);
 }
 
 #[inline]
@@ -2719,6 +2748,167 @@ mod tests {
                     );
                 } else {
                     assert!(diagnostics.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Scenario: Full overwrites discard sliced fallible Arrow tables addressed by repeated, implicit, scalar, Boolean, or null keys.
+    /// Guarantees: Warnings count distinct referenced failing slots, not rows or equal payloads, and exclude unused slots and empty inputs.
+    #[test]
+    fn full_replacement_diagnostics_count_distinct_referenced_slots() {
+        let expression = NullScalarExpression::new(QueryLocation::new_fake());
+        for (keys, expected_failures) in [
+            (
+                Int32Array::from(vec![
+                    Some(9),
+                    Some(3),
+                    Some(1),
+                    Some(3),
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(4),
+                    Some(9),
+                ])
+                .slice(1, 7)
+                .into(),
+                2,
+            ),
+            (
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int32, 2),
+                1,
+            ),
+            (
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int32,
+                    length: 7,
+                    value_index: Some(3),
+                },
+                1,
+            ),
+            (
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int32,
+                    length: 7,
+                    value_index: None,
+                },
+                0,
+            ),
+            (Int32Array::from(vec![None; 7]).into(), 0),
+            (
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int32,
+                    values: BooleanArray::from(vec![
+                        Some(true),
+                        Some(false),
+                        None,
+                        Some(false),
+                        Some(true),
+                        Some(false),
+                        Some(true),
+                        None,
+                    ])
+                    .slice(1, 7),
+                },
+                1,
+            ),
+            (
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int32,
+                    length: 0,
+                    value_index: Some(3),
+                },
+                0,
+            ),
+        ] {
+            let value_count = if matches!(keys, DictionaryKeyArray::BooleanArray { .. }) {
+                2
+            } else {
+                5
+            };
+            let timestamps = vec![
+                Some(0),
+                Some(i64::MAX),
+                Some(7),
+                Some(i64::MAX),
+                Some(i64::MAX),
+                None,
+            ];
+            for (values, message) in [
+                (
+                    UInt64Array::from(vec![
+                        Some(0),
+                        Some(u64::MAX),
+                        Some(7),
+                        Some(u64::MAX),
+                        Some(u64::MAX),
+                        None,
+                    ])
+                    .slice(1, value_count)
+                    .into(),
+                    "UInt64 value(s) which could not be converted into 'Integer'",
+                ),
+                (
+                    TimestampSecondArray::from(timestamps.clone())
+                        .slice(1, value_count)
+                        .into(),
+                    "Timestamp value(s) which could not be converted into 'DateTime'",
+                ),
+                (
+                    TimestampMillisecondArray::from(timestamps.clone())
+                        .slice(1, value_count)
+                        .into(),
+                    "Timestamp value(s) which could not be converted into 'DateTime'",
+                ),
+                (
+                    TimestampMicrosecondArray::from(timestamps)
+                        .slice(1, value_count)
+                        .into(),
+                    "Timestamp value(s) which could not be converted into 'DateTime'",
+                ),
+            ] {
+                let source = Dictionary::new(keys.clone(), values).unwrap();
+                let replacement = Dictionary::new_unique_values(
+                    DictionaryKeyType::Int32,
+                    vec![ValueOrRef::Integer(7); keys.len()].into(),
+                );
+                let filter = (0..keys.len())
+                    .map(|row| u32::try_from(row).unwrap())
+                    .collect::<RoaringBitmap>();
+                for filtered in [false, true] {
+                    for level in [
+                        ColumnarEngineDiagnosticLevel::Warn,
+                        ColumnarEngineDiagnosticLevel::Error,
+                    ] {
+                        let diagnostics = RefCell::new(vec![]);
+                        let receiver =
+                            ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                        let output = source.clone().with_values(
+                            &receiver.bind(&expression),
+                            filtered.then_some(&filter),
+                            &replacement,
+                        );
+                        assert_eq!(output.len(), source.len());
+                        assert_eq!(output.keys().data_type(), source.keys().data_type());
+                        for row in 0..output.len() {
+                            assert_eq!(output.get_value(row), Ok(ValueOrRef::Integer(7)));
+                        }
+                        let diagnostics = diagnostics.borrow();
+                        if level == ColumnarEngineDiagnosticLevel::Warn && expected_failures > 0 {
+                            assert_eq!(diagnostics.len(), 1);
+                            assert_eq!(
+                                diagnostics[0].get_message(),
+                                format!("Encountered {expected_failures} {message}"),
+                            );
+                            assert!(std::ptr::addr_eq(
+                                diagnostics[0].get_expression(),
+                                &expression as &dyn Expression,
+                            ));
+                        } else {
+                            assert!(diagnostics.is_empty());
+                        }
+                    }
                 }
             }
         }

@@ -707,6 +707,116 @@ fn bench_source_failures(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_overwrite_source_diagnostics(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let mut group = c.benchmark_group("mutate/overwrite_source_diagnostics");
+    for (name, rows, referenced, stride) in [
+        ("sparse", common::SLICE_ROWS, 8, 2),
+        ("sparse_tail", common::SLICE_ROWS, 8, 2),
+        ("dense", common::ROWS, common::ROWS, 2),
+        ("dense_valid", common::ROWS, common::ROWS, 0),
+        ("dense_invalid", common::ROWS, common::ROWS, 1),
+        ("repeated", common::ROWS, 8, 2),
+        ("implicit_prefix", common::SLICE_ROWS, common::SLICE_ROWS, 2),
+        ("implicit_dense", common::ROWS, common::ROWS, 2),
+        ("scalar", common::ROWS, 1, 2),
+        ("all_null", common::SLICE_ROWS, 0, 2),
+    ] {
+        let replacement = common::indexed(
+            rows,
+            DictionaryValueArray::Set(
+                [ValueOrRef::Integer(7)]
+                    .into_iter()
+                    .collect::<ValueOrRefSet<'_>>()
+                    .into(),
+            ),
+            1,
+            0,
+        );
+        group.throughput(Throughput::Elements(rows as u64));
+        for (value_name, values, message) in [
+            (
+                "uint64",
+                common::unsigned(common::ROWS, stride),
+                "UInt64 value(s) which could not be converted into 'Integer'",
+            ),
+            (
+                "timestamp",
+                common::timestamps(common::ROWS, stride),
+                "Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+        ] {
+            let source = match name {
+                "implicit_prefix" | "implicit_dense" => common::implicit(rows, values),
+                "scalar" | "all_null" => Dictionary::new(
+                    DictionaryKeyArray::SingleValue {
+                        data_type: DictionaryKeyType::Int32,
+                        length: rows,
+                        value_index: (referenced > 0).then_some(0),
+                    },
+                    values,
+                )
+                .expect("valid scalar fixture"),
+                "sparse_tail" => Dictionary::new(
+                    Int32Array::from(
+                        (0..rows)
+                            .map(|row| {
+                                i32::try_from(common::ROWS - referenced + row % referenced)
+                                    .expect("fixture key fits i32")
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .into(),
+                    values,
+                )
+                .expect("valid sparse fixture"),
+                _ => common::indexed(rows, values, referenced, 0),
+            };
+            for (level_name, level) in [
+                ("warn", ColumnarEngineDiagnosticLevel::Warn),
+                ("error", ColumnarEngineDiagnosticLevel::Error),
+            ] {
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let receiver = receiver.bind(&expression);
+                assert_output(
+                    source.clone().with_values(&receiver, None, &replacement),
+                    &source,
+                    |_| ValueOrRef::Integer(7),
+                );
+                let failures = if stride == 0 {
+                    0
+                } else {
+                    referenced.div_ceil(stride)
+                };
+                let warnings = if failures > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
+                    vec![format!("Encountered {failures} {message}")]
+                } else {
+                    vec![]
+                };
+                common::assert_diagnostics(&diagnostics, &warnings);
+                group.bench_function(
+                    BenchmarkId::new(
+                        format!("{value_name}/{name}/{level_name}"),
+                        format!("rows_{rows}_values_{}", common::ROWS),
+                    ),
+                    |b| {
+                        b.iter(|| {
+                            black_box(black_box(source.clone()).with_values(
+                                &receiver,
+                                None,
+                                black_box(&replacement),
+                            ));
+                            diagnostics.borrow_mut().clear();
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 fn nested_scalar(target: i64) -> ValueOrRef<'static> {
     let mut children = (0..64).map(ValueOrRef::Integer).collect::<Vec<_>>();
     children[0] = map_value(0, target, 0);
@@ -1706,6 +1816,7 @@ criterion_group!(
     bench_path_updates,
     bench_filtered_scalars,
     bench_source_failures,
+    bench_overwrite_source_diagnostics,
     bench_scalar_ownership,
     bench_high_cardinality_maps,
     bench_shared_set_filters,
