@@ -3560,6 +3560,7 @@ fn idle_flush_flushes_incomplete_cri_partial_record() {
     );
     let mut sink = Sink::default();
     let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
 
     while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
     assert!(sink.frames.is_empty());
@@ -3570,6 +3571,7 @@ fn idle_flush_flushes_incomplete_cri_partial_record() {
 
     for delta_ms in [30, 60] {
         let now = t0 + Duration::from_millis(delta_ms);
+        clock.set(now);
         while !matches!(tick(&mut s, &mut sink, now).reason, Reason::Eof) {}
         assert!(sink.frames.is_empty());
     }
@@ -3577,13 +3579,16 @@ fn idle_flush_flushes_incomplete_cri_partial_record() {
         s.next_deadline(permission(), &sink),
         Some(t0 + flush_period)
     );
+    let before = t0 + Duration::from_millis(79);
+    clock.set(before);
     assert!(matches!(
-        tick(&mut s, &mut sink, t0 + Duration::from_millis(79)).reason,
+        tick(&mut s, &mut sink, before).reason,
         Reason::Idle
     ));
     assert!(sink.frames.is_empty());
 
     let t1 = t0 + flush_period;
+    clock.set(t1);
     while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
     assert_eq!(sink.frames.len(), 1);
     assert_eq!(
