@@ -622,7 +622,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         key: reader.key,
                         epoch: reader.epoch,
                         frame,
-                        guard: boundary.guard(),
+                        frontier: boundary.checkpoint_window(),
                     };
                     match sink.offer(output) {
                         Ok(next_flow) => {

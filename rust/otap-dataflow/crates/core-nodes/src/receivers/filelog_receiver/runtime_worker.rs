@@ -2071,7 +2071,6 @@ pub(super) fn run(
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
         if !failing_pending
             && let Some(sink) = delivery.builder_mut(now)
-            && sink.builder.retained().is_none()
         {
             let scheduling = Permission {
                 read: permission.read && !admission_priority,

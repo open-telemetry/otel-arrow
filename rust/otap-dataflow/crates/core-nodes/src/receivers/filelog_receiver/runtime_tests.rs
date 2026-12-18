@@ -2756,7 +2756,7 @@ fn drain_evicted_reader_after_path_replacement() {
 }
 
 /// Scenario: normal acquisition reopens the evicted reader and positively detects shrink, changed bytes, or a replacement.
-/// Guarantees: each transition stops the worker before a buffered frame can be sent or committed for the old epoch.
+/// Guarantees: shrink/change stop the worker under `on_truncate: error` before a buffered frame can be sent or committed; replacement parks the evicted reader for rotation handling and admits the replacement without publishing the old buffered frame.
 #[test]
 fn confirmed_reopen_transition_stops_before_buffered_delivery() {
     for transition in ["Shrunk", "Changed", "Replaced"] {
@@ -2780,14 +2780,22 @@ fn confirmed_reopen_transition_stops_before_buffered_delivery() {
         }
         let received = pipeline.received.clone();
         short.reply.send(true).unwrap();
-        let error = pipeline
-            .join_result()
-            .expect_err("confirmed transition must stop collection");
-        assert!(
-            error.contains(&format!("Transition({transition})")),
-            "{error}"
-        );
-        assert!(received.is_empty(), "old buffered frame was published");
+        if transition == "Replaced" {
+            assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+            pipeline.next("new occupant").reply.send(true).unwrap();
+            assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 26);
+            pipeline.shutdown();
+            pipeline.join();
+        } else {
+            let error = pipeline
+                .join_result()
+                .expect_err("confirmed transition must stop collection");
+            assert!(
+                error.contains(&format!("Transition({transition})")),
+                "{error}"
+            );
+            assert!(received.is_empty(), "old buffered frame was published");
+        }
         let store = fixture.open_store();
         assert_eq!(
             store
