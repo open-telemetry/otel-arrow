@@ -222,10 +222,16 @@ pub mod operator {
     /// Fetch and deserialize JSON operator configuration during [`OperatorLifecycle::initialize`].
     pub async fn get_config<T: serde::de::DeserializeOwned>() -> Result<T, String> {
         let raw = bindings::otel::otap_dataflow_plugin::host_services::get_config().await;
+        decode_operator_config(&raw)
+    }
+
+    pub(crate) fn decode_operator_config<T: serde::de::DeserializeOwned>(
+        raw: &str,
+    ) -> Result<T, String> {
         if raw.is_empty() {
             return Err("operator configuration fetch throttled by the host".into());
         }
-        serde_json::from_str(&raw).map_err(|e| format!("invalid operator configuration: {e}"))
+        serde_json::from_str(raw).map_err(|e| format!("invalid operator configuration: {e}"))
     }
 
     #[doc(hidden)]
@@ -373,5 +379,56 @@ mod tests {
             );
         }
         assert!(__private::validate_host_abi_version(HOST_SERVICES_ABI_VERSION).is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "operator", not(feature = "guest")))]
+#[allow(unsafe_code)]
+mod operator_tests {
+    use super::operator::*;
+    use crate::export_number_point_operator;
+    use serde::Deserialize;
+
+    struct OperatorFixture;
+
+    impl OperatorLifecycle for OperatorFixture {
+        async fn initialize() -> Result<(), InitError> {
+            Ok(())
+        }
+    }
+
+    impl NumberPointOperator for OperatorFixture {
+        async fn apply(batch: NumberPointSlice) -> NumberPointMutation {
+            NumberPointMutation {
+                row_indices: batch.row_indices,
+                keep: None,
+                start_time_unix_nano: None,
+                value_kind: None,
+                value_bits: None,
+            }
+        }
+    }
+
+    export_number_point_operator!(OperatorFixture);
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct OpCfg {
+        max_series: usize,
+    }
+
+    #[test]
+    fn operator_config_decoding_handles_valid_null_and_errors() {
+        let cfg: OpCfg = decode_operator_config(r#"{"max_series":42}"#).expect("valid config");
+        assert_eq!(cfg, OpCfg { max_series: 42 });
+
+        let none: Option<OpCfg> = decode_operator_config("null").expect("null optional config");
+        assert_eq!(none, None);
+
+        assert!(
+            decode_operator_config::<Option<OpCfg>>("")
+                .expect_err("throttled")
+                .contains("throttled")
+        );
+        assert!(decode_operator_config::<OpCfg>(r#"{"max_series":"bad"}"#).is_err());
     }
 }

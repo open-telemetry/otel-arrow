@@ -482,6 +482,17 @@ interface number-point-operator {
 }
 
 /// Capability tier for vectorized OPL User-Defined Operator (UDO) guests.
+///
+/// Resource bounds and trap semantics match `kernel-processor`: each call runs
+/// under a Wasmtime `epoch` or `fuel` budget plus wall-clock deadline, linear
+/// memory ceiling, and per-lift hostcall byte cap. A trap, timeout, or invalid
+/// mutation plan (including `row-indices` outside the projected slice) poisons
+/// the operator instance permanently.
+///
+/// Note: processor-only `host-services` functions (`get-output-info`,
+/// `register-number-point-interest`, `register-opl-selection-interest`) are
+/// unavailable or unused in `wasm-operator` because the OPL stage owns batch
+/// selection and routing.
 world wasm-operator {
     import host-services;
     export lifecycle;
