@@ -15,7 +15,7 @@ use super::{
     identity::{
         Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
         decision::{Anchor, Context, Decision},
-        lease::LeaseRegistry,
+        lease::{LeaseError, LeaseRegistry},
     },
     scheduler::{
         Permission, ReaderKey, Reason, Scheduler,
@@ -623,7 +623,7 @@ pub(super) fn run(
         store
     };
     let leases = LeaseRegistry::process().owner(
-        "filelog",
+        settings.checkpoint_id(),
         IdentityOwner::required_lease_capacity(&settings)?,
     )?;
     let mut owner = IdentityOwner::new(store, leases, &settings)?;
@@ -698,7 +698,7 @@ pub(super) fn run(
     let mut next_tracked = 0u64;
     let mut pending: Option<(Offer, Option<Admission>, Instant)> = None;
     let mut stale_admissions = 0u8;
-    let mut last_admission_warning = None;
+    let mut warnings = AdmissionWarnings::default();
     let probe_wake = Arc::new(ReaderWake(tokio::sync::Notify::new()));
     let waker = Waker::from(Arc::clone(&probe_wake));
     let mut discovery_blocked = false;
@@ -795,7 +795,7 @@ pub(super) fn run(
                             probe.before_admission();
                         }
                         let source = &offer.source;
-                        let admission = classify_admission_open(owner.prepare(
+                        let result = owner.prepare(
                             Candidate {
                                 path: &source.path,
                                 locator: source.locator,
@@ -807,8 +807,26 @@ pub(super) fn run(
                             SystemTime::now(),
                             || source.open(&mut offer.state.scanner, &cancel),
                             || cancel.is_cancelled(),
-                        ))?;
-                        pending = Some((offer, Some(admission), now));
+                        );
+                        let admission = classify_lease(
+                            classify_admission_open(result),
+                            source.locator,
+                            settings.checkpoint_id(),
+                            &mut warnings,
+                            now,
+                        )?;
+                        if let Some(admission) = admission {
+                            pending = Some((offer, Some(admission), now));
+                        } else {
+                            offer.finish(
+                                IdentityFeedback::Rejected,
+                                owner.state()?.records().len() < tracked_limit,
+                            )?;
+                            #[cfg(test)]
+                            if let Some(probe) = &probe {
+                                probe.rescan_requested();
+                            }
+                        }
                     }
                     Some(Admission::Scanning(mut scan)) if !scan.is_complete() => {
                         match owner.advance_association(&mut scan, || cancel.is_cancelled()) {
@@ -954,7 +972,7 @@ pub(super) fn run(
                                 CommittedAdmission::Reader(_) => {}
                                 CommittedAdmission::Quarantined { file_id, .. } => {
                                     warn_admission_blocked(
-                                        &mut last_admission_warning,
+                                        &mut warnings,
                                         worker_now(),
                                         file_id,
                                         "Quarantined",
@@ -981,7 +999,7 @@ pub(super) fn run(
                         let feedback = match admission {
                             Admission::Quarantined(file_id) => {
                                 warn_admission_blocked(
-                                    &mut last_admission_warning,
+                                    &mut warnings,
                                     worker_now(),
                                     file_id,
                                     "Quarantined",
@@ -990,7 +1008,7 @@ pub(super) fn run(
                             }
                             Admission::ProfileBlocked(file_id) => {
                                 warn_admission_blocked(
-                                    &mut last_admission_warning,
+                                    &mut warnings,
                                     worker_now(),
                                     file_id,
                                     "ProfileIncompatible",
@@ -1378,16 +1396,43 @@ fn commit_registration(
     }
 }
 
+#[derive(Default)]
+struct AdmissionWarnings {
+    blocked: WarningBudget,
+    lease: WarningBudget,
+}
+
+#[derive(Default)]
+struct WarningBudget {
+    last: Option<Instant>,
+    #[cfg(test)]
+    emitted: usize,
+}
+
+impl WarningBudget {
+    fn emit(&mut self, now: Instant, emit: impl FnOnce()) {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < ADMISSION_WARNING_INTERVAL)
+        {
+            return;
+        }
+        self.last = Some(now);
+        emit();
+        #[cfg(test)]
+        {
+            self.emitted += 1;
+        }
+    }
+}
+
 fn warn_admission_blocked(
-    last_warning: &mut Option<Instant>,
+    warnings: &mut AdmissionWarnings,
     now: Instant,
     file_id: FileId,
     reason: &'static str,
 ) {
-    if last_warning
-        .is_none_or(|last| now.saturating_duration_since(last) >= ADMISSION_WARNING_INTERVAL)
-    {
-        *last_warning = Some(now);
+    warnings.blocked.emit(now, || {
         let file_id = hex::encode(file_id.as_bytes());
         otel_warn!(
             "filelog_receiver.admission_blocked",
@@ -1395,6 +1440,41 @@ fn warn_admission_blocked(
             failure_reason = reason,
             message = "Filelog skipped a blocked checkpoint identity; inspect its retained quarantine or framing profile before attempting recovery"
         );
+    });
+}
+
+/// Scenario: Lease conflicts, quarantine and incompatible profiles recur during two reporting intervals.
+/// Guarantees: External conflicts and blocked identities each emit once per interval, regardless of file count.
+#[cfg(test)]
+#[test]
+fn admission_warning_budgets_are_independent() {
+    // Count calls at the worker boundary, independent of process-wide tracing filters.
+    let start = Instant::now();
+    let mut warnings = AdmissionWarnings::default();
+    for (seconds, expected) in [(0, 1), (59, 1), (60, 2)] {
+        let now = start + Duration::from_secs(seconds);
+        for inode in 1..=2 {
+            let conflict = LeaseError::Conflict {
+                owner: "other".into(),
+                same_owner: false,
+            };
+            assert!(
+                classify_lease(
+                    Err(conflict.into()),
+                    FileLocator { device: 1, inode },
+                    "node",
+                    &mut warnings,
+                    now
+                )
+                .unwrap()
+                .is_none()
+            );
+            let id = FileId::from_bytes(u128::from(inode).to_be_bytes());
+            warn_admission_blocked(&mut warnings, now, id, "Quarantined");
+            warn_admission_blocked(&mut warnings, now, id, "ProfileIncompatible");
+        }
+        assert_eq!(warnings.blocked.emitted, expected);
+        assert_eq!(warnings.lease.emitted, expected);
     }
 }
 
@@ -1414,66 +1494,143 @@ fn scanner_setup_cancelled_during_send() {
     assert!(!sent.unwrap());
 }
 
-/// Scenario: many blocked identities and both failure categories arrive within one reporting interval.
-/// Guarantees: a receiver emits at most one warning per interval, without a separate warning budget per file.
+/// Scenario: A blocked checkpoint identity and an external lease conflict both produce events.
+/// Guarantees: The actual Filelog tracing events retain their names, WARN/ERROR levels and component target.
 #[cfg(test)]
 #[test]
-fn admission_warning_budget_is_shared_across_blocked_identities() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn admission_warning_event_metadata() {
     use tracing_subscriber::prelude::*;
 
-    // A tracing subscriber requires Send + Sync; this capture is local to this test.
-    struct Count(Arc<AtomicUsize>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+    // A scoped subscriber alone still shares callsite interest with parallel tests.
+    const CHILD: &str = "OTAP_FILELOG_ADMISSION_EVENT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "receivers::filelog_receiver::runtime_worker::admission_warning_event_metadata",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated tracing test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated tracing test: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    struct Capture(flume::Sender<&'static tracing::Metadata<'static>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            assert_eq!(
-                event.metadata().name(),
-                "filelog_receiver.admission_blocked"
-            );
-            assert_eq!(event.metadata().target(), "otel.receiver.filelog");
-            assert_eq!(*event.metadata().level(), tracing::Level::WARN);
-            let _ = self.0.fetch_add(1, Ordering::Relaxed);
+            self.0.try_send(event.metadata()).expect("capture event");
         }
     }
-    let emitted = Arc::new(AtomicUsize::new(0));
-    let subscriber = tracing_subscriber::registry().with(Count(Arc::clone(&emitted)));
+
+    let (tx, rx) = flume::bounded(2);
+    let subscriber = tracing_subscriber::registry().with(Capture(tx));
     tracing::subscriber::with_default(subscriber, || {
-        let start = Instant::now();
-        let mut last = None;
-        for id in 0u128..100 {
-            warn_admission_blocked(
-                &mut last,
-                start,
-                FileId::from_bytes(id.to_be_bytes()),
-                "Quarantined",
-            );
-        }
-        let id = FileId::from_bytes([1; 16]);
+        let now = Instant::now();
+        let mut warnings = AdmissionWarnings::default();
         warn_admission_blocked(
-            &mut last,
-            start + Duration::from_secs(59),
-            id,
-            "ProfileIncompatible",
-        );
-        assert_eq!(emitted.load(Ordering::Relaxed), 1);
-        warn_admission_blocked(
-            &mut last,
-            start + Duration::from_secs(60),
-            id,
-            "ProfileIncompatible",
-        );
-        warn_admission_blocked(
-            &mut last,
-            start + Duration::from_secs(60),
-            id,
+            &mut warnings,
+            now,
+            FileId::from_bytes([1; 16]),
             "Quarantined",
         );
-        assert_eq!(emitted.load(Ordering::Relaxed), 2);
+        let conflict = LeaseError::Conflict {
+            owner: "other".into(),
+            same_owner: false,
+        };
+        let _ = classify_lease(
+            Err(conflict.into()),
+            FileLocator {
+                device: 1,
+                inode: 2,
+            },
+            "node",
+            &mut warnings,
+            now,
+        )
+        .unwrap();
     });
+    for (name, level) in [
+        ("filelog_receiver.admission_blocked", tracing::Level::WARN),
+        ("filelog.local_locator_conflict", tracing::Level::ERROR),
+    ] {
+        let event = rx.try_recv().expect("emitted event");
+        assert_eq!(event.name(), name);
+        assert_eq!(*event.level(), level);
+        assert_eq!(event.target(), "otel.receiver.filelog");
+    }
+}
+
+// None rejects only this offer: retaining its age could let persistent
+// conflicts take every slot forever. Self-conflicts still fail closed.
+fn classify_lease(
+    result: Result<Admission, IdentityError>,
+    locator: FileLocator,
+    requester: &str,
+    warnings: &mut AdmissionWarnings,
+    now: Instant,
+) -> Result<Option<Admission>, IdentityError> {
+    let Err(IdentityError::Lease(LeaseError::Conflict {
+        owner,
+        same_owner: false,
+    })) = result
+    else {
+        return result.map(Some);
+    };
+    warnings.lease.emit(now, || {
+        otel_error!(
+            "filelog.local_locator_conflict",
+            filelog_lease_owner = %owner,
+            filelog_lease_requester = %requester,
+            filelog_locator = %format_args!("{}:{}", locator.device, locator.inode),
+            message = "Filelog skipped a source leased by another reader until fresh discovery"
+        );
+    });
+    Ok(None)
+}
+
+/// Scenario: The worker encounters an external lease or its own existing logical lease.
+/// Guarantees: Only the external conflict loses its offer; the same-owner invariant failure remains terminal.
+#[cfg(test)]
+#[test]
+fn registration_lease_conflict_distinguishes_owners() {
+    let locator = FileLocator {
+        device: 1,
+        inode: 2,
+    };
+    let registry = Arc::new(LeaseRegistry::default());
+    let owner = registry.owner("node", 2).unwrap();
+    let other = registry.owner("node", 1).unwrap();
+    let _held = owner.acquire(locator).unwrap();
+    let classify = |error| {
+        classify_lease(
+            Err(IdentityError::Lease(error)),
+            locator,
+            "node",
+            &mut AdmissionWarnings::default(),
+            Instant::now(),
+        )
+    };
+    assert!(matches!(
+        classify(other.acquire(locator).unwrap_err()),
+        Ok(None)
+    ));
+    assert!(matches!(
+        classify(owner.acquire(locator).unwrap_err()),
+        Err(IdentityError::Lease(LeaseError::Conflict {
+            same_owner: true,
+            ..
+        }))
+    ));
 }
 
 fn classify_admission_open(
