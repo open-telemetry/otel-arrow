@@ -12,6 +12,7 @@ rust-version.workspace = true
 [features]
 default = ["guest"]
 guest = ["dep:serde", "dep:serde_json", "dep:wit-bindgen"]
+operator = ["dep:serde", "dep:serde_json", "dep:wit-bindgen"]
 
 [dependencies]
 serde = { workspace = true, optional = true }

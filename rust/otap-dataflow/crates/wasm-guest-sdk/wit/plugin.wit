@@ -466,3 +466,24 @@ world kernel-processor {
     export processor;
     export lifecycle;
 }
+
+/// Vectorized stateful operator export for OPL User-Defined Operators (UDOs).
+///
+/// The OPL execution engine selects matching rows natively, projects requested
+/// typed columns into `number-point-slice`, invokes `apply` once per matching
+/// batch, and applies the returned `number-point-mutation` natively on host
+/// Arrow arrays. The operator guest never holds an opaque `pdata` handle.
+interface number-point-operator {
+    use otel-kernels.{number-point-slice, number-point-mutation};
+
+    /// Transform a projected columnar slice of matching `NumberDataPoints` rows
+    /// and return a validated mutation plan.
+    apply: async func(batch: number-point-slice) -> number-point-mutation;
+}
+
+/// Capability tier for vectorized OPL User-Defined Operator (UDO) guests.
+world wasm-operator {
+    import host-services;
+    export lifecycle;
+    export number-point-operator;
+}

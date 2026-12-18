@@ -181,6 +181,102 @@ macro_rules! export_plugin {
     };
 }
 
+/// Vectorized OPL User-Defined Operator (UDO) guest SDK (`world wasm-operator`).
+///
+/// Mutually exclusive with the default `guest` (`kernel-processor`) feature
+/// because both worlds export the shared `lifecycle` WIT interface.
+#[cfg(all(feature = "operator", not(feature = "guest")))]
+pub mod operator {
+    /// Generated bindings for the `wasm-operator` WIT world.
+    #[doc(hidden)]
+    pub mod bindings {
+        wit_bindgen::generate!({
+            world: "wasm-operator",
+            path: "wit",
+            async: true,
+            std_feature,
+            pub_export_macro: true,
+            export_macro_name: "__export_wasm_operator",
+        });
+    }
+
+    pub use bindings::{
+        exports::otel::otap_dataflow_plugin::lifecycle::InitError,
+        otel::otap_dataflow_plugin::otel_kernels::{NumberPointMutation, NumberPointSlice},
+    };
+
+    /// One-time initialization behavior implemented by an OPL WASM operator.
+    #[allow(async_fn_in_trait)]
+    pub trait OperatorLifecycle {
+        /// Initialize operator state after the SDK confirms [`crate::HOST_SERVICES_ABI_VERSION`].
+        async fn initialize() -> Result<(), InitError>;
+    }
+
+    /// Vectorized `NumberDataPoints` operator behavior implemented by an OPL UDO guest.
+    #[allow(async_fn_in_trait)]
+    pub trait NumberPointOperator {
+        /// Transform a projected columnar slice of matching datapoints and return a mutation plan.
+        async fn apply(batch: NumberPointSlice) -> NumberPointMutation;
+    }
+
+    /// Fetch and deserialize JSON operator configuration during [`OperatorLifecycle::initialize`].
+    pub async fn get_config<T: serde::de::DeserializeOwned>() -> Result<T, String> {
+        let raw = bindings::otel::otap_dataflow_plugin::host_services::get_config().await;
+        if raw.is_empty() {
+            return Err("operator configuration fetch throttled by the host".into());
+        }
+        serde_json::from_str(&raw).map_err(|e| format!("invalid operator configuration: {e}"))
+    }
+
+    #[doc(hidden)]
+    pub async fn initialize_operator<T: OperatorLifecycle>(
+        host_abi_version: u32,
+    ) -> Result<(), InitError> {
+        if host_abi_version != crate::HOST_SERVICES_ABI_VERSION {
+            return Err(InitError {
+                message: format!(
+                    "unsupported host-services ABI version {host_abi_version} (expected {})",
+                    crate::HOST_SERVICES_ABI_VERSION
+                ),
+            });
+        }
+        T::initialize().await
+    }
+}
+
+/// Implement the `wasm-operator` WIT exports for a type implementing
+/// [`operator::NumberPointOperator`] and [`operator::OperatorLifecycle`].
+#[macro_export]
+#[cfg(all(feature = "operator", not(feature = "guest")))]
+macro_rules! export_number_point_operator {
+    ($op:ident) => {
+        impl $crate::operator::bindings::exports::otel::otap_dataflow_plugin::number_point_operator::Guest
+            for $op
+        {
+            async fn apply(
+                batch: $crate::operator::NumberPointSlice,
+            ) -> $crate::operator::NumberPointMutation {
+                <$op as $crate::operator::NumberPointOperator>::apply(batch).await
+            }
+        }
+
+        impl $crate::operator::bindings::exports::otel::otap_dataflow_plugin::lifecycle::Guest
+            for $op
+        {
+            async fn initialize() -> Result<(), $crate::operator::InitError> {
+                let host_abi_version =
+                    $crate::operator::bindings::otel::otap_dataflow_plugin::host_services::host_abi_version()
+                        .await;
+                $crate::operator::initialize_operator::<$op>(host_abi_version).await
+            }
+        }
+
+        $crate::operator::bindings::__export_wasm_operator!(
+            $op with_types_in $crate::operator::bindings
+        );
+    };
+}
+
 #[cfg(all(test, feature = "guest"))]
 #[allow(unsafe_code)]
 mod tests {
