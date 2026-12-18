@@ -767,6 +767,14 @@ fn validate_tls_settings(settings: &HttpAdminClientSettings) -> Result<(), Error
         return Ok(());
     };
 
+    if tls.config.strict_identity_validation {
+        return Err(Error::ClientConfig {
+            details:
+                "tls.strict_identity_validation=true is not supported by the admin HTTP client"
+                    .to_string(),
+        });
+    }
+
     if settings.endpoint.scheme == AdminScheme::Http {
         let tls_enabled = tls.ca_file.is_some()
             || tls
@@ -2026,6 +2034,22 @@ mod tests {
             .build();
 
         assert!(matches!(result, Err(Error::ClientConfig { .. })));
+    }
+
+    /// Scenario: the independent admin HTTP TLS builder receives the new shared opt-in.
+    /// Guarantees: unsupported strict validation is rejected explicitly instead of silently ignored.
+    #[test]
+    fn client_build_rejects_unsupported_strict_identity_validation() {
+        let settings = HttpAdminClientSettings::new(AdminEndpoint::https("localhost", 8443))
+            .with_tls(TlsClientConfig {
+                config: TlsConfig {
+                    strict_identity_validation: true,
+                    ..TlsConfig::default()
+                },
+                ..TlsClientConfig::default()
+            });
+        let error = validate_tls_settings(&settings).expect_err("Unsupported TLS policy");
+        assert!(error.to_string().contains("strict_identity_validation"));
     }
 
     #[tokio::test]

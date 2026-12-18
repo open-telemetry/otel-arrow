@@ -1139,6 +1139,28 @@ events:
         sources:
         - crates/otap/src/tls_utils.rs
         availability: []
+- name: tls.client_identity.validation_failed
+  brief: Emitted by OTAP Dataflow as `tls.client_identity.validation_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - warn
+        sources:
+        - crates/otap/src/tls_utils.rs
+        availability: []
 - name: tls.client_key_file.read_error
   brief: The tls.client_key_file.read_error internal telemetry event occurred.
   stability: development
