@@ -520,13 +520,17 @@ impl<
                     let owner = &deployment.work_coordinators;
                     Some((Arc::downgrade(owner), owner.failure.get()?.clone()))
                 });
-            // Claim a failed deployment's sender while registering it, just as the
-            // failure callback claims already-registered senders under this lock.
-            let global_deadline = (active && state.global_shutdown_requested).then(|| {
-                state
-                    .global_shutdown_deadline
-                    .expect("global shutdown established a deadline")
-            });
+            // Until the second phase claims its senders, leave observability available
+            // for producers and the controller. Registration after that claim inherits
+            // the same deadline, never the producer deadline.
+            let global_deadline = if !active || !state.global_shutdown_requested {
+                None
+            } else if is_observability_instance(&launched.pipeline_key) {
+                state.observability_shutdown_deadline
+            } else {
+                state.global_shutdown_deadline
+            };
+            // Claim the sender here or in the corresponding shutdown callback, never both.
             if scoped_failure.is_some() || global_deadline.is_some() {
                 instance.control_sender = None;
             }
@@ -2080,7 +2084,7 @@ impl<
         }
     }
 
-    /// Waits for a global-shutdown producer to exit, including instances whose
+    /// Waits for a global-shutdown instance to exit, including instances whose
     /// terminal record was immediately compacted because no tracked per-pipeline
     /// operation retained it.
     fn wait_for_global_shutdown_exit(
@@ -2115,13 +2119,13 @@ impl<
 
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "timed out waiting for pipeline {} to shut down before system observability shutdown",
+                    "timed out waiting for pipeline {} to shut down",
                     deployed_instance_label(deployed_key)
                 ));
             }
             #[cfg(test)]
             if let Some(started) = state.shutdown_exit_wait_started.take() {
-                let _ = started.send(deployed_key.clone());
+                let _ = started.send((deployed_key.clone(), deadline));
             }
             state = self.wait_for_shutdown_progress(state, deadline, &mut next_retry);
         }
@@ -2185,22 +2189,22 @@ impl<
                 }
                 RuntimeInstanceLifecycle::Active => {}
             }
-            let observability = key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
-                && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
-            if !observability
-                && matches!(error, EngineError::ChannelSendError { closed: false, .. })
-            {
-                _ = state.producer_shutdown_retries.insert(key.clone(), sender);
+            if matches!(error, EngineError::ChannelSendError { closed: false, .. }) {
+                _ = state.shutdown_retries.insert(key.clone(), sender);
                 self.state_changed.notify_all();
             } else {
                 instance.control_sender = Some(sender);
             }
+        } else {
+            // Shutdown closed admission. A snapshotted instance that disappeared
+            // during the send has exited and its terminal record was compacted.
+            return Ok(());
         }
         Err(error.to_string())
     }
 
     /// Capacity changes do not wake the controller condvar. While any queue is full,
-    /// retry all such producers, not just the producer or recovery worker being awaited.
+    /// retry all such instances, not just the instance or recovery worker being awaited.
     fn wait_for_shutdown_progress<'a>(
         &'a self,
         mut state: MutexGuard<'a, ControllerRuntimeState>,
@@ -2209,12 +2213,22 @@ impl<
     ) -> MutexGuard<'a, ControllerRuntimeState> {
         let now = Instant::now();
         let mut wake = completion_deadline;
-        if !state.producer_shutdown_retries.is_empty()
-            && let Some(drain) = state.global_shutdown_deadline
+        // A timed-out producer must not borrow the observability drain budget.
+        let observability = state.observability_shutdown_deadline.is_some();
+        if state
+            .shutdown_retries
+            .keys()
+            .any(|key| is_observability_instance(key) == observability)
+            && let Some(drain) = state
+                .observability_shutdown_deadline
+                .or(state.global_shutdown_deadline)
             && now < drain
         {
             if now >= *next_retry {
-                let retries = std::mem::take(&mut state.producer_shutdown_retries);
+                let retries: Vec<_> = state
+                    .shutdown_retries
+                    .extract_if(|key, _| is_observability_instance(key) == observability)
+                    .collect();
                 drop(state);
                 for (key, sender) in retries {
                     let _ = self.send_global_shutdown(&key, sender, drain, "global shutdown");
@@ -2237,8 +2251,8 @@ impl<
     /// dispatch boundary: instances that already accepted shutdown have released
     /// their retained control sender and are skipped by later calls. When the
     /// system observability pipeline is active, producer pipelines are signaled
-    /// and awaited first so their final telemetry reaches the internal receiver
-    /// before that receiver is shut down.
+    /// and awaited through their completion grace. On timeout the controller
+    /// reports failure but still flushes telemetry already received.
     pub(super) fn request_shutdown_all(
         self: &Arc<Self>,
         timeout_secs: u64,
@@ -2254,7 +2268,7 @@ impl<
         let (
             mut producer_keys,
             mut producer_senders,
-            mut observability_senders,
+            mut observability_keys,
             coordinator_reserved,
             deadline,
         ) = {
@@ -2263,31 +2277,17 @@ impl<
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let coordinator_active = state.global_shutdown_coordinators > 0;
-            let mut producer_senders: Vec<_> = state.producer_shutdown_retries.drain().collect();
-            let mut observability_senders = Vec::new();
-
-            for (deployed_key, instance) in &mut state.runtime_instances {
-                if !matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active) {
-                    continue;
-                }
-
-                let is_observability = deployed_key.pipeline_group_id.as_ref()
-                    == SYSTEM_PIPELINE_GROUP_ID
-                    && deployed_key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
-                if is_observability {
-                    if !coordinator_active && let Some(sender) = instance.control_sender.take() {
-                        // Taking the sender is the idempotence marker for the
-                        // asynchronous observability-shutdown coordinator.
-                        observability_senders.push((deployed_key.clone(), sender));
-                    }
-                } else if let Some(sender) = instance.control_sender.take() {
-                    producer_senders.push((deployed_key.clone(), sender));
-                }
-            }
-            let producer_keys: Vec<_> = state.active_producer_keys().cloned().collect();
+            let (observability_keys, producer_keys): (Vec<_>, Vec<_>) = state
+                .active_instance_keys()
+                .cloned()
+                .partition(is_observability_instance);
+            let producer_senders: Vec<_> = producer_keys
+                .iter()
+                .filter_map(|key| Some((key.clone(), state.take_shutdown_sender(key)?)))
+                .collect();
 
             let coordinator_reserved = !coordinator_active
-                && (!producer_keys.is_empty() || !observability_senders.is_empty());
+                && (!producer_keys.is_empty() || !observability_keys.is_empty());
             state.global_shutdown_requested = true;
             state.deferred_runtime_recoveries.clear();
             let deadline = *state
@@ -2307,7 +2307,7 @@ impl<
             (
                 producer_keys,
                 producer_senders,
-                observability_senders,
+                observability_keys,
                 coordinator_reserved,
                 deadline,
             )
@@ -2324,7 +2324,7 @@ impl<
         };
         producer_keys.sort_by_key(&sort_key);
         producer_senders.sort_by_key(|(deployed_key, _)| sort_key(deployed_key));
-        observability_senders.sort_by_key(|(deployed_key, _)| sort_key(deployed_key));
+        observability_keys.sort_by_key(&sort_key);
 
         let mut failures: HashMap<DeployedPipelineKey, String> = HashMap::new();
         for (key, sender) in producer_senders {
@@ -2336,7 +2336,6 @@ impl<
         self.wait_for_cancelled_recoveries(pipeline_shutdown_completion_deadline(deadline));
 
         if coordinator_reserved {
-            let restore_senders = observability_senders.clone();
             let runtime = Arc::clone(self);
             if let Err(error) = thread::Builder::new()
                 .name("global-observability-shutdown".to_owned())
@@ -2344,24 +2343,27 @@ impl<
                     let completion = catch_unwind(AssertUnwindSafe(|| {
                         runtime.complete_global_observability_shutdown(
                             producer_keys,
-                            observability_senders,
+                            observability_keys,
                             deadline,
                             shutdown_timeout,
                         );
                     }));
+                    if completion.is_err() {
+                        runtime.record_async_global_shutdown_failure(
+                            "global shutdown coordinator panicked".to_owned(),
+                        );
+                    }
                     runtime.finish_global_shutdown_coordinator();
                     if let Err(payload) = completion {
                         std::panic::resume_unwind(payload);
                     }
                 })
             {
-                self.restore_observability_senders(&restore_senders);
+                let message =
+                    format!("failed to start global observability shutdown coordinator: {error}");
+                self.record_async_global_shutdown_failure(message.clone());
                 self.finish_global_shutdown_coordinator();
-                return Err(ControlPlaneError::Internal {
-                    message: format!(
-                        "failed to start global observability shutdown coordinator: {error}"
-                    ),
-                });
+                return Err(ControlPlaneError::Internal { message });
             }
         }
 
@@ -2393,7 +2395,7 @@ impl<
     fn complete_global_observability_shutdown(
         &self,
         producer_keys: Vec<DeployedPipelineKey>,
-        observability_senders: Vec<(DeployedPipelineKey, Arc<dyn PipelineAdminSender>)>,
+        observability_keys: Vec<DeployedPipelineKey>,
         producer_deadline: Instant,
         shutdown_timeout: Duration,
     ) {
@@ -2441,30 +2443,15 @@ impl<
             ));
         }
 
-        let active_producers = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .active_producer_keys()
-                .map(deployed_instance_label)
-                .collect::<Vec<_>>()
-        };
-        if !active_producers.is_empty() {
-            self.restore_observability_senders(&observability_senders);
-            self.record_async_global_shutdown_failure(format!(
-                "system observability remains active because producer shutdown timed out: {}",
-                active_producers.join("; ")
-            ));
+        // A stalled producer has exhausted its grace. Still give observability
+        // a bounded final flush before its supporting services are stopped.
+        if observability_keys.is_empty() {
             return;
         }
-
         let controller_deadline =
             pipeline_shutdown_completion_deadline(Instant::now() + shutdown_timeout);
         if !self.wait_for_controller_telemetry(controller_deadline) {
             // Not a run error: the controller retries this phase after it releases the guard.
-            self.restore_observability_senders(&observability_senders);
             otel_warn!(
                 "controller.global_shutdown.controller_telemetry_timeout",
                 message = "Controller telemetry handoff missed the shutdown deadline; system observability shutdown is retried after the handoff"
@@ -2479,49 +2466,24 @@ impl<
             SYSTEM_PIPELINE_GROUP_ID.into(),
             SYSTEM_OBSERVABILITY_PIPELINE_ID.into(),
         )));
-        let observability_deadline = Instant::now() + shutdown_timeout;
-        let mut observability_keys = Vec::new();
-        for (deployed_key, sender) in observability_senders {
-            let final_error = loop {
-                match sender.try_send_shutdown(observability_deadline, "global shutdown".to_owned())
-                {
-                    Ok(()) => break None,
-                    Err(error) => match self.instance_exit(&deployed_key) {
-                        Some(RuntimeInstanceExit::Success) => break None,
-                        Some(RuntimeInstanceExit::Error(exit)) => break Some(exit.message),
-                        None if Instant::now() < observability_deadline => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        None => break Some(error.to_string()),
-                    },
-                }
-            };
-
-            if let Some(error) = final_error {
-                let restored = {
-                    let mut state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(instance) = state.runtime_instances.get_mut(&deployed_key)
-                        && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
-                        && instance.control_sender.is_none()
-                    {
-                        instance.control_sender = Some(sender);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if restored {
-                    self.record_async_global_shutdown_failure(format!(
-                        "failed to send global shutdown to {} after retrying: {error}",
-                        deployed_instance_label(&deployed_key)
-                    ));
-                }
-            } else {
-                observability_keys.push(deployed_key);
-            }
+        // Publish the deadline and claim registered senders under the same lock
+        // as registration. A reserved launch is awaited even without a sender.
+        let (observability_deadline, senders) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let deadline = *state
+                .observability_shutdown_deadline
+                .get_or_insert_with(|| Instant::now() + shutdown_timeout);
+            let senders: Vec<_> = observability_keys
+                .iter()
+                .filter_map(|key| Some((key, state.take_shutdown_sender(key)?)))
+                .collect();
+            (deadline, senders)
+        };
+        for (key, sender) in senders {
+            // As with late registrations, a full queue is retried by the exit wait.
+            // A closed channel may race a clean exit; the terminal result wins.
+            let _ =
+                self.send_global_shutdown(key, sender, observability_deadline, "global shutdown");
         }
 
         let observability_completion_deadline =
@@ -2574,52 +2536,14 @@ impl<
             .has_unfinished_instances()
     }
 
-    /// Returns whether system observability is the only runtime instance still active.
-    pub(crate) fn only_observability_active(&self) -> bool {
+    /// The controller can retry after handoff once producers exit or exhaust their grace.
+    pub(crate) fn can_retry_observability_shutdown(&self) -> bool {
         let state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.pending_instance_failures.is_empty() {
-            return false;
-        }
-        let mut observability_active = false;
-        for (key, instance) in state
-            .runtime_instances
-            .iter()
-            .chain(state.launching_instances.iter())
-        {
-            if !matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active) {
-                continue;
-            }
-            if key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
-                && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID
-            {
-                observability_active = true;
-            } else {
-                return false;
-            }
-        }
-        observability_active
-    }
-
-    /// Restores system observability senders if the coordinator could not start.
-    fn restore_observability_senders(
-        &self,
-        senders: &[(DeployedPipelineKey, Arc<dyn PipelineAdminSender>)],
-    ) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (deployed_key, sender) in senders {
-            if let Some(instance) = state.runtime_instances.get_mut(deployed_key)
-                && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
-                && instance.control_sender.is_none()
-            {
-                instance.control_sender = Some(sender.clone());
-            }
-        }
+        (state.instance_wait_released || state.active_producer_keys().next().is_none())
+            && state.active_instance_keys().any(is_observability_instance)
     }
 
     /// Records a delayed global-shutdown failure for final controller teardown.
@@ -2635,6 +2559,16 @@ impl<
         if state.first_error.is_none() {
             state.first_error = Some(message);
         }
+        // If the coordinator could not start, producers still own their
+        // remaining grace. The main thread bounds that wait itself.
+        if !state.has_pending_producer_work()
+            || state
+                .global_shutdown_deadline
+                .is_some_and(|drain| Instant::now() >= pipeline_shutdown_completion_deadline(drain))
+        {
+            state.instance_wait_released = true;
+        }
+        self.state_changed.notify_all();
     }
 
     /// Starts a tracked shutdown operation for one logical pipeline.
@@ -2775,22 +2709,45 @@ impl<
     /// instances. Standard engine mode must remain alive for live-control
     /// operations even when it starts empty or the last pipeline stops.
     pub(crate) fn wait_until_global_shutdown_drains_or_released(&self) {
+        let _ = self.wait_for_producer_drain(true);
+    }
+
+    /// Returns whether a fatal release interrupted the drain with producers still pending.
+    fn wait_for_producer_drain(&self, require_shutdown: bool) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next_retry = Instant::now();
         while !state.instance_wait_released
-            && (!state.global_shutdown_requested || state.has_pending_producer_work())
+            && ((require_shutdown && !state.global_shutdown_requested)
+                || state.has_pending_producer_work())
         {
             #[cfg(test)]
             if let Some(started) = state.producer_drain_wait_started.take() {
                 let _ = started.send(());
             }
-            state = self
-                .state_changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // If the coordinator failed to start or panicked, no worker remains
+            // to retry full queues or wake us at the original completion deadline.
+            if state.global_shutdown_requested
+                && state.global_shutdown_coordinators == 0
+                && let Some(drain) = state.global_shutdown_deadline
+            {
+                let deadline = pipeline_shutdown_completion_deadline(drain);
+                if Instant::now() >= deadline {
+                    state.instance_wait_released = true;
+                    self.state_changed.notify_all();
+                    break;
+                }
+                state = self.wait_for_shutdown_progress(state, deadline, &mut next_retry);
+            } else {
+                state = self
+                    .state_changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
+        state.has_pending_producer_work()
     }
 
     /// Releases [`wait_until_all_instances_exit`](Self::wait_until_all_instances_exit)
@@ -2817,23 +2774,8 @@ impl<
     /// The system observability pipeline is deliberately excluded because it
     /// must remain alive to consume terminal telemetry from those producers.
     pub(crate) fn wait_until_all_producer_instances_exit(self: &Arc<Self>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.has_pending_producer_work() && !state.instance_wait_released {
-            #[cfg(test)]
-            if let Some(started) = state.producer_drain_wait_started.take() {
-                let _ = started.send(());
-            }
-            state = self
-                .state_changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        if state.has_pending_producer_work() {
+        if self.wait_for_producer_drain(false) {
             // A full control queue may have rejected the initial fatal shutdown.
-            drop(state);
             let _ = self.request_shutdown_all(10);
             let state = self
                 .state
