@@ -5534,3 +5534,72 @@ fn truncate_read_new_preserves_open_descriptor_across_concurrent_rotation() {
     pipeline.shutdown();
     pipeline.join();
 }
+
+/// Scenario: with `app.log*`, an evicted `app.log.1` rotates to `app.log.2` while already-tracked `app.log` rotates to `app.log.1`.
+/// Guarantees: `resolve_rebound()` clears the resident-replacement rebound so binding updates unblock and the evicted reader reopens `app.log.2` to drain unread bytes.
+#[test]
+fn chained_in_include_rotation_resolves_resident_rebound_and_drains_evicted_reader() {
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"cur-1\n");
+    let log1 = fixture.temp.path().join("app.log.1");
+    let log2 = fixture.temp.path().join("app.log.2");
+    std::fs::write(&log1, b"old-1\n").unwrap();
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("app.log*")]);
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let mut initial = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("initial record");
+        initial.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    initial.sort();
+    assert_eq!(initial, vec!["cur-1", "old-1"]);
+
+    pipeline.send_worker_command(super::runtime_worker::Command::EvictPath(log1.clone()));
+    let _ = pipeline.files_snapshot();
+
+    std::fs::rename(&log1, &log2).unwrap();
+    std::fs::rename(&fixture.path, &log1).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log2)
+        .unwrap()
+        .write_all(b"old-2\n")
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log1)
+        .unwrap()
+        .write_all(b"cur-2\n")
+        .unwrap();
+
+    let mut after = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("post-rotation record after rebound resolution");
+        after.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    after.sort();
+    assert_eq!(after, vec!["cur-2", "old-2"]);
+
+    pipeline.shutdown();
+    pipeline.join();
+}

@@ -2657,6 +2657,7 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                     Some(pass.generation),
                     self.pending_reconcile_updates,
                 )?;
+                self.resolve_resident_rebounds(&mut pass.state.reconcile, pass.generation)?;
                 self.try_publish_rebinds(&mut pass.state, pass.generation, now)?;
                 if !self.delivery.is_draining() {
                     pass.state.reconcile.set_identity_capacity_available(
@@ -2741,6 +2742,26 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                 probe.disappearance_confirmed(entry.file_id);
             }
         }
+    }
+
+    fn resolve_resident_rebounds(
+        &self,
+        reconcile: &mut Reconciler,
+        generation: u64,
+    ) -> Result<(), Failure> {
+        let rebounds: Vec<_> = reconcile.rebounds().collect();
+        for rebound in rebounds {
+            // Rebounds whose replacement is already tracked as a resident reader produce no
+            // candidate offer; resolve them each pass so binding publication is not blocked.
+            if self
+                .reader_entries
+                .values()
+                .any(|entry| entry.locator == rebound.replacement)
+            {
+                reconcile.resolve_rebound(generation, rebound.predecessor, rebound.replacement)?;
+            }
+        }
+        Ok(())
     }
 
     fn try_publish_rebinds(
