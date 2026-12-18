@@ -10,13 +10,18 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use arrow_array::builder::{Int32Builder, StringBuilder};
-use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StructArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{
+    Array, ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StructArray,
+};
+use arrow_schema::{Field, Schema};
 use otel_arrow_dfe_pdata::arrays::{
     MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
 };
 use otel_arrow_dfe_pdata::cbor::CBOR_NULL;
+use otel_arrow_dfe_pdata::encode::record::array::{
+    ArrayAppend, ArrayAppendNulls, ArrayAppendStr, ArrayOptions, Int32ArrayBuilder,
+    StringArrayBuilder, dictionary::DictionaryOptions,
+};
 use otel_arrow_dfe_pdata::encode::record::logs::LogsBodyBuilder;
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
@@ -378,27 +383,27 @@ impl<'a> RootStrEditor<'a> {
         self.dirty = true;
     }
 
-    fn any_present(&self) -> bool {
-        (0..self.num_rows).any(|r| self.is_present(r))
-    }
-
-    fn build_array(&self) -> ArrayRef {
-        let mut builder = StringBuilder::with_capacity(self.num_rows, self.num_rows * 8);
+    fn build_array(&self) -> Option<ArrayRef> {
+        let mut builder = StringArrayBuilder::new(ArrayOptions {
+            optional: true,
+            dictionary_options: Some(DictionaryOptions::dict8()),
+            ..Default::default()
+        });
         for r in 0..self.num_rows {
             if let Some(ov) = self.overrides.get(&r) {
                 match ov {
-                    Some(s) => builder.append_value(s),
+                    Some(s) => builder.append_str(s),
                     None => builder.append_null(),
                 }
             } else if let Some(s) = self.orig.as_ref().and_then(|a| a.str_at(r))
                 && !s.is_empty()
             {
-                builder.append_value(s);
+                builder.append_str(s);
             } else {
                 builder.append_null();
             }
         }
-        Arc::new(builder.finish())
+        builder.finish()
     }
 }
 
@@ -480,20 +485,19 @@ impl<'a> RootSevNumEditor<'a> {
         self.dirty = true;
     }
 
-    fn any_present(&self) -> bool {
-        !self.overrides.is_empty()
-            || (0..self.num_rows).any(|r| self.orig.get_non_zero(r).is_some())
-    }
-
-    fn build_array(&self) -> ArrayRef {
-        let mut builder = Int32Builder::with_capacity(self.num_rows);
+    fn build_array(&self) -> Option<ArrayRef> {
+        let mut builder = Int32ArrayBuilder::new(ArrayOptions {
+            optional: true,
+            dictionary_options: Some(DictionaryOptions::dict8()),
+            ..Default::default()
+        });
         for r in 0..self.num_rows {
             match self.get(r) {
-                Some(v) => builder.append_value(v),
+                Some(v) => builder.append_value(&v),
                 None => builder.append_null(),
             }
         }
-        Arc::new(builder.finish())
+        builder.finish()
     }
 }
 
@@ -687,48 +691,46 @@ impl<'a> TransformState<'a> {
 
     /// Rebuilds the root `Logs` `RecordBatch` in a single pass if any root column changed.
     fn rebuild_root_batch(&self, root: &RecordBatch) -> Result<Option<RecordBatch>, PolicyError> {
+        enum ColumnUpdate {
+            Replace(Arc<Field>, ArrayRef),
+            Remove,
+        }
+
         let schema = root.schema();
-        let mut updates: Vec<(&'static str, Arc<Field>, ArrayRef)> = Vec::new();
+        let mut updates: Vec<(&'static str, ColumnUpdate)> = Vec::new();
+        let mut record_update = |col_name: &'static str, opt_arr: Option<ArrayRef>| {
+            if let Some(arr) = opt_arr {
+                updates.push((
+                    col_name,
+                    ColumnUpdate::Replace(
+                        Arc::new(Field::new(col_name, arr.data_type().clone(), true)),
+                        arr,
+                    ),
+                ));
+            } else if schema.index_of(col_name).is_ok() {
+                updates.push((col_name, ColumnUpdate::Remove));
+            }
+        };
 
         if let Some(ref ed) = self.body_editor
             && ed.dirty
-            && let Some(arr) = ed.build_struct_array()?
         {
-            updates.push((
-                consts::BODY,
-                Arc::new(Field::new(consts::BODY, arr.data_type().clone(), true)),
-                arr,
-            ));
+            record_update(consts::BODY, ed.build_struct_array()?);
         }
         if let Some(ref ed) = self.sev_text_editor
             && ed.dirty
-            && (schema.index_of(consts::SEVERITY_TEXT).is_ok() || ed.any_present())
         {
-            updates.push((
-                consts::SEVERITY_TEXT,
-                Arc::new(Field::new(consts::SEVERITY_TEXT, DataType::Utf8, true)),
-                ed.build_array(),
-            ));
+            record_update(consts::SEVERITY_TEXT, ed.build_array());
         }
         if let Some(ref ed) = self.sev_num_editor
             && ed.dirty
-            && (schema.index_of(consts::SEVERITY_NUMBER).is_ok() || ed.any_present())
         {
-            updates.push((
-                consts::SEVERITY_NUMBER,
-                Arc::new(Field::new(consts::SEVERITY_NUMBER, DataType::Int32, true)),
-                ed.build_array(),
-            ));
+            record_update(consts::SEVERITY_NUMBER, ed.build_array());
         }
         if let Some(ref ed) = self.event_name_editor
             && ed.dirty
-            && (schema.index_of(consts::EVENT_NAME).is_ok() || ed.any_present())
         {
-            updates.push((
-                consts::EVENT_NAME,
-                Arc::new(Field::new(consts::EVENT_NAME, DataType::Utf8, true)),
-                ed.build_array(),
-            ));
+            record_update(consts::EVENT_NAME, ed.build_array());
         }
 
         if updates.is_empty() {
@@ -743,29 +745,34 @@ impl<'a> TransformState<'a> {
         for (idx, field) in schema.fields().iter().enumerate() {
             if let Some(pos) = updates
                 .iter()
-                .position(|(name, _, _)| *name == field.name().as_str())
+                .position(|(name, _)| *name == field.name().as_str())
             {
                 consumed[pos] = true;
-                new_fields.push(updates[pos].1.clone());
-                new_cols.push(updates[pos].2.clone());
+                if let ColumnUpdate::Replace(ref new_field, ref new_arr) = updates[pos].1 {
+                    new_fields.push(new_field.clone());
+                    new_cols.push(new_arr.clone());
+                }
             } else {
                 new_fields.push(field.clone());
                 new_cols.push(root.column(idx).clone());
             }
         }
-        for ((_, field, arr), was_consumed) in updates.into_iter().zip(consumed) {
-            if !was_consumed {
+        for ((_, update), was_consumed) in updates.into_iter().zip(consumed) {
+            if !was_consumed
+                && let ColumnUpdate::Replace(field, arr) = update
+            {
                 new_fields.push(field);
                 new_cols.push(arr);
             }
         }
 
-        let new_root = RecordBatch::try_new(
+        let new_root = RecordBatch::try_new_with_options(
             Arc::new(Schema::new_with_metadata(
                 new_fields,
                 schema.metadata().clone(),
             )),
             new_cols,
+            &RecordBatchOptions::new().with_row_count(Some(root.num_rows())),
         )
         .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
         Ok(Some(new_root))

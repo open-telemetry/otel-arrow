@@ -370,6 +370,22 @@ fn test_all_record_field_targets_scalar_variants_and_cbor_preservation() {
     assert_str(&out, SeverityText, 0, "FATAL");
     assert_str(&out, EventName, 0, "audit");
 
+    let out_root = out.get(ArrowPayloadType::Logs).unwrap();
+    assert_eq!(
+        out_root
+            .column_by_name(consts::SEVERITY_NUMBER)
+            .unwrap()
+            .data_type(),
+        &DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Int32))
+    );
+    for col_name in [consts::SEVERITY_TEXT, consts::EVENT_NAME] {
+        assert_eq!(
+            out_root.column_by_name(col_name).unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+            "expected dictionary encoding for logs.{col_name}"
+        );
+    }
+
     // Untouched CBOR Map (row 5) and Slice (row 6) bodies are preserved byte-for-byte,
     // and `LogsBodyBuilder` / `AnyValuesRecordsBuilder` preserves dictionary encoding.
     let out_body = out
@@ -1139,4 +1155,68 @@ fn test_cbor_fail_open_redaction_overflow_and_schema_errors() {
     )
     .unwrap();
     assert!(validate_root_editors_for_test(&int64_sev_num, false, false, true).is_ok());
+}
+
+/// Scenario: Clear all values of an existing root string column via `Redact(replacement="")` (including on a single-column synthetic batch) and transform a high-cardinality (`>256` distinct values) root string column.
+/// Guarantees: An all-null optional root column is omitted from the rebuilt `RecordBatch` without losing `num_rows()`, and `StringArrayBuilder` automatically upgrades dictionary index width from `UInt8` to `UInt16` when cardinality exceeds 256.
+#[test]
+fn test_root_str_builder_omits_all_null_column_and_upgrades_dict_width() {
+    use LogRecordField::EventName;
+
+    // Clearing the only column in a batch omits it while preserving `num_rows()`.
+    let single_col_batch = logs_from_rb(
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                consts::EVENT_NAME,
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![Some("a"), Some("b")]))],
+        )
+        .unwrap(),
+    );
+    let clear_eng = compile_engine(&[tx(
+        "clear_events",
+        vec![],
+        vec![],
+        vec![redact_rec(EventName, None, Some(""))],
+    )]);
+    let cleared = eval_ok(&clear_eng, &single_col_batch);
+    let cleared_root = cleared.get(ArrowPayloadType::Logs).unwrap();
+    assert_eq!(cleared_root.num_rows(), 2);
+    assert!(cleared_root.column_by_name(consts::EVENT_NAME).is_none());
+    assert_none(&cleared, EventName, 0);
+    assert_none(&cleared, EventName, 1);
+
+    // High-cardinality (>256 distinct values) root string column upgrades to UInt16 dictionary.
+    let events: Vec<String> = (0..300).map(|i| format!("evt_{i}")).collect();
+    let hi_card_batch = logs_from_rb(
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                consts::EVENT_NAME,
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(events))],
+        )
+        .unwrap(),
+    );
+    let redact_one = compile_engine(&[tx(
+        "redact_one",
+        vec![],
+        vec![],
+        vec![redact_rec(EventName, Some("^evt_0$"), Some("REDACTED"))],
+    )]);
+    let hi_out = eval_ok(&redact_one, &hi_card_batch);
+    assert_eq!(
+        hi_out
+            .get(ArrowPayloadType::Logs)
+            .unwrap()
+            .column_by_name(consts::EVENT_NAME)
+            .unwrap()
+            .data_type(),
+        &DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Utf8))
+    );
+    assert_str(&hi_out, EventName, 0, "REDACTED");
+    assert_str(&hi_out, EventName, 299, "evt_299");
 }
