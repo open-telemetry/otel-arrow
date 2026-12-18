@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797605163349,
+  "lastUpdate": 1797617719669,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -114141,6 +114141,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-text-size",
             "value": 79.04,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.65,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.61,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.87,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.71,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "5c1f37e4df32fe0dd875da3e3b97a0a18d71b7f0",
+          "message": "perf(pdata-codec): reuse OTLP encode scratch buffer and avoid oversized detached Bytes (#5023)\n\nWhen exporting typical 1,000-2,000 log batches (~500-600 KiB OTLP\nprotobuf) asynchronously via `encode_owned()`, `OtlpEncoder` currently\nresets its scratch `ProtoBuffer` to `MAX_RETAINED_BUFFER_CAPACITY` (256\nKiB) after every batch. Each encode doubles `256 KiB -> 512 KiB -> 1\nMiB` (two reallocations + full copies), and `EncodeOutput::into_bytes()`\ndetaches that entire 1 MiB `Vec` into `Bytes` -- pinning ~450 KiB of\nunused slack per in-flight RPC across concurrent exports -- then\nimmediately allocates a fresh 256 KiB `Vec` for the next batch.\n\nThis change:\n- Raises `OtlpEncoder`'s `MAX_RETAINED_BUFFER_CAPACITY` from 256 KiB to\n2 MiB and shares one lazy scratch `ProtoBuffer` across logs, metrics,\nand traces on `OtlpEncoder` so standard batches avoid per-batch `Vec`\nreallocations while capping worst-case idle scratch at 2 MiB total per\nencoder (instead of 6 MiB across 3 signals).\n- Updates `EncodeOutput::into_bytes()` to detach zero-copy when\nnon-empty and either the buffer already exceeds `max_retained_capacity`\n(so it would be dropped on return anyway) or unused slack is `<= 12.5%`\n(`capacity - len <= capacity / 8`), and otherwise copy into exact-sized\n`Bytes` while keeping the warm scratch `ProtoBuffer` attached in place.\n\nThis benefits all async exporters delegating to `encode_owned()`\n(`otlp_grpc`, `otlp_http`, etc.) without changing exporter code.\n\n<details>\n<summary>Benchmarks (benchstat via benchfmt.rs with jemalloc)</summary>\n\nComparing\n[`f1fe383`](https://github.com/open-telemetry/otel-arrow/commit/f1fe383a11d7142dd6b20f2072bca329cac56f8c)\n(before) vs\n[`b9a0aa0`](https://github.com/open-telemetry/otel-arrow/commit/b9a0aa0838624e62b517aaf900303837e358ca95)\n(after) using [`benchfmt.rs`](https://github.com/bwplotka/benchfmt.rs)\nwith `CountingAlloc::with_allocator(tikv_jemallocator::Jemalloc)`\n(matching `df_engine`'s default Linux allocator, pinned via `taskset -c\n0,1`, `-benchtime 1s -count 6 -cpu 2 -benchmem`) over 16 concurrently\nheld in-flight `Bytes` per scenario (`retained-B/op` is backing `Vec`\ncapacity per in-flight `Bytes`, `slack-B/op` is unused capacity per\nin-flight `Bytes`):\n\n```text\ngoos: linux\ngoarch: amd64\npkg: otel_arrow_dfe_pdata_codec\ncpu: Intel(R) Xeon(R) CPU @ 2.20GHz\n                                                │ f1fe383.txt │            b9a0aa0.txt             │\n                                                │   sec/op    │   sec/op     vs base               │\nOtlpEncodeOwned/case=steady_1500logs-2            344.3µ ± 4%   335.0µ ± 5%        ~ (p=0.240 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2   11.75µ ± 4%   10.34µ ± 5%  -12.03% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2             566.2µ ± 1%   519.9µ ± 4%   -8.18% (p=0.002 n=6)\nOtlpEncodeOwned/case=oversized_7000logs-2         1.758m ± 4%   1.665m ± 4%   -5.28% (p=0.002 n=6)\ngeomean                                           251.9µ        234.0µ        -7.11%\n\n                                                │ f1fe383.txt  │             b9a0aa0.txt             │\n                                                │     B/s      │     B/s       vs base               │\nOtlpEncodeOwned/case=steady_1500logs-2            1.443Gi ± 4%   1.483Gi ± 5%        ~ (p=0.240 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2   295.2Mi ± 4%   335.6Mi ± 5%  +13.66% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2             1.521Gi ± 1%   1.656Gi ± 4%   +8.91% (p=0.002 n=6)\nOtlpEncodeOwned/case=oversized_7000logs-2         1.318Gi ± 4%   1.392Gi ± 4%   +5.58% (p=0.002 n=6)\ngeomean                                           978.5Mi        1.029Gi        +7.66%\n\n                                                │  f1fe383.txt   │             b9a0aa0.txt             │\n                                                │      B/op      │     B/op      vs base               │\nOtlpEncodeOwned/case=steady_1500logs-2             1792.9Ki ± 0%   521.7Ki ± 0%  -70.90% (p=0.002 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2   256.883Ki ± 0%   4.411Ki ± 0%  -98.28% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2               1.751Mi ± 0%   1.001Mi ± 0%  -42.84% (p=0.002 n=6)\nOtlpEncodeOwned/case=oversized_7000logs-2           7.751Mi ± 0%   6.001Mi ± 0%  -22.58% (p=0.002 n=6)\ngeomean                                             1.563Mi        347.0Ki       -78.31%\n\n                                                │ f1fe383.txt │            b9a0aa0.txt            │\n                                                │  allocs/op  │ allocs/op   vs base               │\nOtlpEncodeOwned/case=steady_1500logs-2             14.00 ± 0%   11.00 ± 0%  -21.43% (p=0.002 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2    12.00 ± 0%   11.00 ± 0%   -8.33% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2              14.00 ± 0%   12.00 ± 0%  -14.29% (p=0.002 n=6)\nOtlpEncodeOwned/case=oversized_7000logs-2          16.00 ± 0%   13.00 ± 0%  -18.75% (p=0.002 n=6)\ngeomean                                            13.93        11.72       -15.84%\n\n                                                │  f1fe383.txt   │              b9a0aa0.txt               │\n                                                │ retained-B/op  │ retained-B/op  vs base                 │\nOtlpEncodeOwned/case=steady_1500logs-2             1024.0Ki ± 0%    520.8Ki ± 0%  -49.14% (p=0.002 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2   256.000Ki ± 0%    3.552Ki ± 0%  -98.61% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2               1.000Mi ± 0%    1.000Mi ± 0%        ~ (p=1.000 n=6) ¹\nOtlpEncodeOwned/case=oversized_7000logs-2           4.000Mi ± 0%    4.000Mi ± 0%        ~ (p=1.000 n=6) ¹\ngeomean                                             1.000Mi         296.8Ki       -71.02%\n¹ all samples are equal\n\n                                                │ f1fe383.txt  │               b9a0aa0.txt                │\n                                                │  slack-B/op  │  slack-B/op   vs base                    │\nOtlpEncodeOwned/case=steady_1500logs-2            503.2Ki ± 0%     0.0Ki ± 0%  -100.00% (p=0.002 n=6)\nOtlpEncodeOwned/case=small_10logs_after_large-2   252.4Ki ± 0%     0.0Ki ± 0%  -100.00% (p=0.002 n=6)\nOtlpEncodeOwned/case=tight_2600logs-2             121.3Ki ± 0%   121.3Ki ± 0%         ~ (p=1.000 n=6) ¹\nOtlpEncodeOwned/case=oversized_7000logs-2         1.627Mi ± 0%   1.627Mi ± 0%         ~ (p=1.000 n=6) ¹\ngeomean                                           400.2Ki                      ?                      ² ³\n¹ all samples are equal\n² summaries must be >0 to compute geomean\n³ ratios must be >0 to compute geomean\n```\n\n</details>\n\n<details>\n<summary>Verification</summary>\n\n- `cargo test -p otel-arrow-dfe-pdata-codec --all-features` (239 + 3\npassed)\n- `cargo clippy -p otel-arrow-dfe-pdata-codec --all-targets\n--all-features -- -D warnings`\n- `cargo fmt --check -p otel-arrow-dfe-pdata-codec`, `python3\ntools/sanitycheck.py`, and `chloggen validate`\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-18T17:19:01Z",
+          "tree_id": "b3de3e5f0ac497ad6bea9a1a1b26572f0b5924e9",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/5c1f37e4df32fe0dd875da3e3b97a0a18d71b7f0"
+        },
+        "date": 1797617690062,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.6,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.06,
             "unit": "MB"
           },
           {
