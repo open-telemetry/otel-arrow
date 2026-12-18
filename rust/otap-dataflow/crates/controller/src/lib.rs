@@ -2017,6 +2017,9 @@ impl<
                     }
                 }
                 drop(controller_telemetry_guard);
+                // A concurrent shutdown may have given up on the guard but not
+                // yet released the coordinator slot needed for the final flush.
+                let _ = runtime.wait_for_global_shutdown_completion();
                 if let Err(shutdown_err) = control_plane.shutdown_all(10) {
                     otel_warn!(
                         "controller.extension_startup_shutdown_failed",
@@ -2130,7 +2133,7 @@ impl<
 
         if run_mode == RunMode::ParkMainThread {
             let global_shutdown_requested = runtime.wait_for_global_shutdown_completion();
-            if global_shutdown_requested && runtime.only_observability_active() {
+            if global_shutdown_requested && runtime.can_retry_observability_shutdown() {
                 // A coordinator that gave up waiting for the guard left observability running.
                 if let Err(error) = control_plane.shutdown_all(10) {
                     otel_warn!(

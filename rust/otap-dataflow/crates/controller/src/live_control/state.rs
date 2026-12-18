@@ -598,11 +598,12 @@ pub(super) struct ControllerRuntimeState {
     pub(super) active_instances: usize,
     /// Whether engine-wide shutdown has been accepted and closed new launch admission.
     pub(super) global_shutdown_requested: bool,
-    /// The deadline for the global shutdown, if requested.
+    /// First accepted producer drain deadline.
     pub(super) global_shutdown_deadline: Option<Instant>,
-    /// Full producer queues awaiting another shutdown send, at most one per instance.
-    pub(super) producer_shutdown_retries:
-        HashMap<DeployedPipelineKey, Arc<dyn PipelineAdminSender>>,
+    /// Published after producer drain (or timeout) and the controller's final telemetry handoff.
+    pub(super) observability_shutdown_deadline: Option<Instant>,
+    /// Full control queues awaiting another shutdown send, at most one per instance.
+    pub(super) shutdown_retries: HashMap<DeployedPipelineKey, Arc<dyn PipelineAdminSender>>,
     /// Number of phased global-shutdown coordinators still running.
     pub(super) global_shutdown_coordinators: usize,
     /// Holds observability open while the controller hands off terminal telemetry.
@@ -639,7 +640,7 @@ pub(super) struct ControllerRuntimeState {
     #[cfg(test)]
     pub(super) recovery_shutdown_wait_started: Option<std_mpsc::Sender<Instant>>,
     #[cfg(test)]
-    pub(super) shutdown_exit_wait_started: Option<std_mpsc::Sender<DeployedPipelineKey>>,
+    pub(super) shutdown_exit_wait_started: Option<std_mpsc::Sender<(DeployedPipelineKey, Instant)>>,
 }
 
 impl ControllerRuntimeState {
@@ -648,18 +649,19 @@ impl ControllerRuntimeState {
         self.active_instances > 0 || !self.pending_instance_failures.is_empty()
     }
 
-    /// Producer liveness includes launch reservations and unfinished failure processing.
-    pub(super) fn active_producer_keys(&self) -> impl Iterator<Item = &DeployedPipelineKey> {
+    /// Both shutdown phases include launch reservations and unfinished failure processing.
+    pub(super) fn active_instance_keys(&self) -> impl Iterator<Item = &DeployedPipelineKey> {
         self.runtime_instances
             .iter()
             .chain(self.launching_instances.iter())
             .filter(|(_, instance)| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
             .map(|(key, _)| key)
             .chain(self.pending_instance_failures.iter())
-            .filter(|key| {
-                !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
-                    && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
-            })
+    }
+
+    pub(super) fn active_producer_keys(&self) -> impl Iterator<Item = &DeployedPipelineKey> {
+        self.active_instance_keys()
+            .filter(|key| !is_observability_instance(key))
     }
 
     /// Claim once under the registration lock; dispatch and retry outside it.
@@ -667,7 +669,7 @@ impl ControllerRuntimeState {
         &mut self,
         key: &DeployedPipelineKey,
     ) -> Option<Arc<dyn PipelineAdminSender>> {
-        self.producer_shutdown_retries.remove(key).or_else(|| {
+        self.shutdown_retries.remove(key).or_else(|| {
             self.runtime_instances
                 .get_mut(key)
                 .filter(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
@@ -678,10 +680,10 @@ impl ControllerRuntimeState {
     /// Automatic drain must also wait for scheduled recovery, even while a rollout owns it.
     pub(super) fn has_pending_producer_work(&self) -> bool {
         self.active_producer_keys().next().is_some()
-            || self.deferred_runtime_recoveries.keys().any(|key| {
-                !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
-                    && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
-            })
+            || self
+                .deferred_runtime_recoveries
+                .keys()
+                .any(|key| !is_observability_instance(key))
             || self.runtime_recoveries.iter().any(|((key, _), recovery)| {
                 recovery.worker_id.is_some()
                     && !(key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID
