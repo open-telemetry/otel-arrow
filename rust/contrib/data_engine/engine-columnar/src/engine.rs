@@ -701,9 +701,14 @@ mod tests {
 
     fn run_records<'a>(
         engine: &'a ColumnarEngine,
-        mut records: TestRecords<'a>,
+        records: TestRecords<'a>,
     ) -> ColumnarEngineResults<'a, 2> {
         let mut batch = engine.begin_batch();
+        push_test_records(&mut batch, records);
+        batch.flush()
+    }
+
+    fn push_test_records<'a>(batch: &mut ColumnarEngineBatch<'a, 2>, mut records: TestRecords<'a>) {
         batch.push_records(
             &TestRecordsFactory {},
             records.to_batches(
@@ -714,7 +719,6 @@ mod tests {
                 .bind(batch.engine.get_pipeline()),
             ),
         );
-        batch.flush()
     }
 
     fn only_records<'a>(results: &'a ColumnarEngineResults<'_, 2>) -> &'a RecordBatch {
@@ -804,6 +808,52 @@ mod tests {
         );
     }
 
+    /// Scenario: Set replaces a nested source attribute with per-row IDs and later expressions read both map entries.
+    /// Guarantees: The nested write stays aligned with its source rows and leaves sibling attributes unchanged.
+    #[test]
+    fn test_engine_sets_nested_source_attribute() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        let map = MapScalarExpression::new(
+            QueryLocation::new_fake(),
+            HashMap::from([
+                (
+                    "id".into(),
+                    StaticScalarExpression::Integer(IntegerScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        0,
+                    )),
+                ),
+                (
+                    "kind".into(),
+                    StaticScalarExpression::String(StringScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        "event",
+                    )),
+                ),
+            ]),
+        );
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::Map(map)),
+            MutableValueExpression::Source(source(&["metadata"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Source(source(&["metadata", "id"])),
+        ));
+        for field in ["id", "kind"] {
+            pipeline.push_expression(set(
+                ScalarExpression::Source(source(&["metadata", field])),
+                MutableValueExpression::Source(source(&[field])),
+            ));
+        }
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[20, 10]);
+        let records = only_records(&results);
+
+        assert_attribute(records, "id", &[Some("20"), Some("10")]);
+        assert_attribute(records, "kind", &[Some("event"), Some("event")]);
+    }
+
     /// Scenario: A batch initializes a scalar global and assigns it to a source field.
     /// Guarantees: The initialized value is broadcast to every record without dropping any rows.
     #[test]
@@ -820,6 +870,41 @@ mod tests {
         assert_eq!(results.included_record_count, 2);
         assert_eq!(results.dropped_record_count, 0);
         assert_attribute(only_records(&results), "tag", &[Some("42"), Some("42")]);
+    }
+
+    /// Scenario: Two row-wise discard predicates read the same initialized global cutoff.
+    /// Guarantees: The cutoff remains visible after the first filter, so only IDs below it survive.
+    #[test]
+    fn test_engine_discard_sees_initialized_global_after_filtering() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_global_variable("cutoff", integer(20));
+        for predicate in [
+            LogicalExpression::GreaterThan(GreaterThanLogicalExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(source(&["ids"])),
+                ScalarExpression::Variable(variable("cutoff", &[])),
+            )),
+            LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(source(&["ids"])),
+                ScalarExpression::Variable(variable("cutoff", &[])),
+                false,
+            )),
+        ] {
+            pipeline.push_expression(DataExpression::Discard(
+                DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(predicate),
+            ));
+        }
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[30, 20, 10]);
+
+        assert_eq!(results.included_record_count, 1);
+        assert_eq!(results.dropped_record_count, 2);
+        let ids = only_records(&results)
+            .column_by_name("ids")
+            .expect("ID column remains")
+            .as_primitive::<Int64Type>();
+        assert_eq!(ids, &Int64Array::from(vec![10]));
     }
 
     /// Scenario: Set copies IDs to an attribute, discard matches one ID, and a later set reads the filtered attribute.
@@ -881,6 +966,89 @@ mod tests {
         assert_eq!(results.included_record_count, 0);
         assert_eq!(results.dropped_record_count, 2);
         assert!(results.included_batches.is_empty());
+    }
+
+    /// Scenario: One engine batch receives empty, fully retained, fully discarded, and partly retained inputs.
+    /// Guarantees: Row-wise discard preserves order, omits empty outputs, and accumulates counts across inputs.
+    #[test]
+    fn test_engine_row_wise_discard_accumulates_counts_across_batches() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let mut batch = engine.begin_batch();
+        for ids in [vec![], vec![30, 10], vec![20, 20], vec![20, 40]] {
+            push_test_records(
+                &mut batch,
+                TestRecords::new().with_ids(Int64Array::from(ids)),
+            );
+        }
+        let results = batch.flush();
+
+        assert_eq!(results.included_record_count, 3);
+        assert_eq!(results.dropped_record_count, 3);
+        let [first, second] = results.included_batches.as_slice() else {
+            panic!("expected exactly two nonempty outputs");
+        };
+        for (batches, expected) in [(first, vec![30, 10]), (second, vec![40])] {
+            let ids = batches[0]
+                .as_ref()
+                .expect("primary records")
+                .column_by_name("ids")
+                .expect("ID column remains")
+                .as_primitive::<Int64Type>();
+            assert_eq!(ids, &Int64Array::from(expected));
+        }
+    }
+
+    /// Scenario: A row-wise discard evaluates to false, null, and true with attached data present.
+    /// Guarantees: Only false rows survive, and later enrichment reads the matching attached values.
+    #[test]
+    fn test_engine_nullable_discard_keeps_attachments_aligned() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::Scalar(ScalarExpression::Source(source(&["ids"]))),
+            ),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Attached(AttachedScalarExpression::new(
+                QueryLocation::new_fake(),
+                StringScalarExpression::new(QueryLocation::new_fake(), "context"),
+                accessor(&["label"]),
+            )),
+            MutableValueExpression::Source(source(&["label"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let labels = Dictionary::new_unique_values(
+            DictionaryKeyType::UInt16,
+            StringArray::from(vec!["first", "null", "true", "last"]).into(),
+        );
+        let results = run_records(
+            &engine,
+            TestRecords::new()
+                .with_ids(Int64Array::from(vec![Some(0), None, Some(12), Some(0)]))
+                .with_attached_records(HashMap::from([(
+                    "context".into(),
+                    TestRecords::new().with_values(HashMap::from([("label".into(), labels)])),
+                )])),
+        );
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 2);
+        assert_attribute(
+            only_records(&results),
+            "label",
+            &[Some("first"), Some("last")],
+        );
     }
 
     /// Scenario: A discard predicate is always false, always true, or absent.
