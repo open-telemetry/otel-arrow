@@ -69,6 +69,7 @@ pub(super) enum AdmissionStage {
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveryEvent {
     Pass,
+    PassFinished,
     DeliveryPaused,
 }
 
@@ -125,6 +126,7 @@ pub(super) struct Probe {
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
     open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
+    cutoff_gate: Option<(Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     publication_drain: flume::Sender<()>,
     paused: tokio::sync::watch::Sender<bool>,
@@ -198,6 +200,15 @@ impl Probe {
             wait.recv_timeout(LIMIT).expect("allow first open");
         }
     }
+    pub(super) fn before_finalization_cutoff(&self) {
+        if let Some((fired, gate)) = &self.cutoff_gate
+            && !fired.swap(true, Ordering::SeqCst)
+        {
+            let (release, wait) = flume::bounded(1);
+            gate.try_send(release).expect("publish cutoff gate");
+            wait.recv_timeout(LIMIT).expect("allow finalization cutoff");
+        }
+    }
     pub(super) fn rescan_requested(&self) {
         // A pending signal already establishes that an offer was returned.
         let _ = self.rescan.try_send(());
@@ -233,6 +244,9 @@ impl Probe {
     }
     pub(super) fn discovery_pass(&self) {
         let _ = self.discovery.try_send(DiscoveryEvent::Pass);
+    }
+    pub(super) fn discovery_pass_finished(&self) {
+        let _ = self.discovery.try_send(DiscoveryEvent::PassFinished);
     }
     pub(super) fn discovery_paused(&self) {
         let _ = self.discovery.try_send(DiscoveryEvent::DeliveryPaused);
@@ -405,6 +419,7 @@ struct Fixture {
     initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
     open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
+    cutoff_gate: Option<(Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
     checkpoint_generations: Option<flume::Sender<u64>>,
@@ -437,6 +452,7 @@ impl Fixture {
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
             open_gate: None,
+            cutoff_gate: None,
             publication_gate: None,
             sync_clock: None,
             checkpoint_generations: None,
@@ -646,6 +662,7 @@ impl Pipeline {
             completed,
             admission,
             open_gate: fixture.open_gate.clone(),
+            cutoff_gate: fixture.cutoff_gate.clone(),
             publication_gate: fixture.publication_gate.clone(),
             publication_drain,
             rescan,
@@ -5602,4 +5619,79 @@ fn chained_in_include_rotation_resolves_resident_rebound_and_drains_evicted_read
 
     pipeline.shutdown();
     pipeline.join();
+}
+
+/// Scenario: a missing file's `rotate_wait` expires and the read worker is about to halt it, while discovery observes reappearance in parallel before the cutoff rendezvous completes.
+/// Guarantees: the discovery-coordinated cutoff applies the reappearance evidence before deciding, cancels finalization instead of finalizing on stale evidence, and continues reading new bytes on the active record.
+#[test]
+fn finalization_cutoff_cancels_when_reappearance_arrives_before_cutoff() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"line-1\n");
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "200ms"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    let clock = fixture.clock();
+    let (cutoff_tx, cutoff_rx) = flume::bounded(1);
+    fixture.cutoff_gate = Some((Arc::new(AtomicBool::new(false)), cutoff_tx));
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("line-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 7);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    let _file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed after two missing passes");
+    while pipeline.discovery.try_recv().is_ok() {}
+
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    let release = cutoff_rx
+        .recv_timeout(LIMIT)
+        .expect("read worker reached finalization cutoff");
+
+    // Reappear the file while the read worker is paused before requesting the cutoff,
+    // and wait for discovery to finish a pass so reappearance evidence is queued ahead
+    // of the cutoff rendezvous.
+    std::fs::rename(&outside, &fixture.path).unwrap();
+    let mut saw_pass_start = false;
+    loop {
+        match pipeline
+            .discovery
+            .recv_timeout(LIMIT)
+            .expect("discovery event")
+        {
+            DiscoveryEvent::Pass => saw_pass_start = true,
+            DiscoveryEvent::PassFinished if saw_pass_start => break,
+            DiscoveryEvent::PassFinished | DiscoveryEvent::DeliveryPaused => {}
+        }
+    }
+    release.send(()).unwrap();
+
+    // Appending new data to the reappeared file must be delivered on the still-Active record.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap()
+        .write_all(b"line-2\n")
+        .unwrap();
+    pipeline.next("line-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    assert!(
+        pipeline.finalized.try_recv().is_err(),
+        "reappeared file must not be finalized"
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 1);
+    let rec = state.records().next().unwrap();
+    assert_eq!(rec.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(rec.committed_offset, 14);
 }

@@ -558,6 +558,62 @@ impl<I: ReaderIo> Scheduler<I> {
         Ok(())
     }
 
+    /// Recheck a resident reader's held descriptor against EOF while discovery is
+    /// synchronized at the cancellation cutoff, halting it only if disappearance
+    /// and EOF inactivity still hold and no unread bytes exist.
+    pub(crate) fn confirm_permanent_eof(
+        &mut self,
+        key: ReaderKey,
+        rotation: &super::config::Rotation,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<bool, LifecycleRefusal> {
+        if self.terminal.is_some() {
+            return Err(LifecycleRefusal::Stopped);
+        }
+        let id = usize::try_from(key.0).map_err(|_| LifecycleRefusal::UnknownReader)?;
+        let Some(reader) = self.readers.get_mut(id).and_then(Option::as_mut) else {
+            return Err(LifecycleRefusal::UnknownReader);
+        };
+        if reader.key != key {
+            return Err(LifecycleRefusal::UnknownReader);
+        }
+        if reader.read_state != ReadState::Running
+            || !reader
+                .disappearance
+                .discovery_and_eof_inactivity_met(rotation)
+        {
+            return Ok(false);
+        }
+        let Some(handle) = reader.handle.as_ref() else {
+            return Ok(false);
+        };
+        let expected_locator = reader.evidence.locator;
+        let window_end = reader.window.end;
+        let min_size = window_end.max(reader.evidence.resume_end);
+        let probe = self.io.metadata(handle, &mut cancel);
+        match probe {
+            Ok((locator, size)) if locator == expected_locator && size == window_end => {
+                self.halt_for_finalization(key)?;
+                Ok(true)
+            }
+            Ok((locator, size)) if locator == expected_locator && size > window_end => {
+                reader.disappearance.observe_growth();
+                reader.check_size = false;
+                self.wake_reader(key);
+                Ok(false)
+            }
+            Ok((locator, size)) if locator != expected_locator || size < min_size => {
+                reader.check_size = true;
+                self.wake_reader(key);
+                Ok(false)
+            }
+            Ok(_) | Err(_) => {
+                self.wake_reader(key);
+                Ok(false)
+            }
+        }
+    }
+
     /// Returns whether a live reader currently has an evicted descriptor.
     pub(crate) fn is_reader_evicted(&self, key: ReaderKey) -> bool {
         self.readers

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::{PathPolicy, TruncatePolicy, ValidatedInputs},
+    config::{PathPolicy, Rotation, TruncatePolicy, ValidatedInputs},
     delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, RetainedBatch, SendOutcome},
     discovery::{
         BindingScope, Observation, ProbeBudget, ScanCompletion, ScanLimits, ScanReason, Scanner,
@@ -39,7 +39,10 @@ use std::{
     io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Wake, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -254,10 +257,38 @@ pub(super) struct PassHandoff {
     reply: oneshot::Sender<Box<DiscoveryState>>,
 }
 
+struct DiscoveryCutoff {
+    requested: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl DiscoveryCutoff {
+    fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn request(&self) -> u64 {
+        let seq = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify.notify_one();
+        seq
+    }
+
+    fn latest(&self) -> u64 {
+        self.requested.load(Ordering::Acquire)
+    }
+}
+
 pub(super) enum DiscoveryHandoff {
     Evidence(Vec<OwnedEvidence>),
     Pass(PassHandoff),
     Offer(Box<Offer>),
+    Cutoff {
+        seq: u64,
+        release: oneshot::Sender<()>,
+    },
 }
 
 enum ReconcileUpdate {
@@ -570,6 +601,7 @@ pub(super) struct ScannerSetup {
     interval: Duration,
     jitter: u8,
     delivery_paused: tokio::sync::watch::Receiver<bool>,
+    cutoff: Arc<DiscoveryCutoff>,
     #[cfg(test)]
     probe: Option<super::runtime_tests::Probe>,
 }
@@ -579,6 +611,7 @@ impl ScannerSetup {
         scanner: Scanner<PathPolicy>,
         settings: &ValidatedInputs,
         delivery_paused: tokio::sync::watch::Receiver<bool>,
+        cutoff: Arc<DiscoveryCutoff>,
         capacity_available: bool,
         admission_limit: usize,
     ) -> Result<Self, Failure> {
@@ -611,6 +644,7 @@ impl ScannerSetup {
             interval: config.discovery.reconcile_interval,
             jitter: u8::try_from(config.discovery.reconcile_jitter_percent)?,
             delivery_paused,
+            cutoff,
             #[cfg(test)]
             probe: None,
         })
@@ -684,6 +718,36 @@ impl Intake {
     }
 }
 
+fn acknowledge_cutoff(
+    cutoff: &DiscoveryCutoff,
+    acked: &mut u64,
+    channels: &Discovery<DiscoveryHandoff>,
+    cancel: &Cancellation,
+) -> bool {
+    let latest = cutoff.latest();
+    if latest <= *acked {
+        return true;
+    }
+    let (release, done) = oneshot::channel();
+    if channels
+        .observe(DiscoveryHandoff::Cutoff {
+            seq: latest,
+            release,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    *acked = latest;
+    futures::executor::block_on(async {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = done => true,
+        }
+    })
+}
+
 pub(super) fn discover(
     setup: ScannerSetup,
     channels: Discovery<DiscoveryHandoff>,
@@ -696,9 +760,11 @@ pub(super) fn discover(
         interval,
         jitter,
         delivery_paused,
+        cutoff,
         #[cfg(test)]
         probe,
     } = setup;
+    let mut acked_cutoff = 0u64;
     let source_paused = || *intake.paused.borrow() || *delivery_paused.borrow();
     let source_cancelled = || cancel.is_cancelled() || source_paused();
     let discovery_ready = || {
@@ -941,6 +1007,10 @@ pub(super) fn discover(
                 }
             })?;
         if has_tracked {
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.discovery_pass_finished();
+            }
             let (reply, result) = oneshot::channel();
             if channels
                 .observe(DiscoveryHandoff::Pass(PassHandoff {
@@ -1056,10 +1126,39 @@ pub(super) fn discover(
                 message = "Filelog discovery could not verify or read its configured source"
             );
         }
+        if !acknowledge_cutoff(&cutoff, &mut acked_cutoff, &channels, &cancel) {
+            return Ok(());
+        }
         let delay = super::discovery::reconcile::reconcile_delay(interval, jitter, rand::random())
             .expect("validated reconciliation delay");
-        if cancel.wait(delay).is_err() {
-            return Ok(());
+        let wake_at = Instant::now() + delay;
+        loop {
+            if !acknowledge_cutoff(&cutoff, &mut acked_cutoff, &channels, &cancel) {
+                return Ok(());
+            }
+            let Some(remaining) = wake_at.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let notified = cutoff.notify.notified();
+            if cutoff.latest() > acked_cutoff {
+                continue;
+            }
+            let outcome = futures::executor::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = notified => Some(false),
+                    _ = futures_timer::Delay::new(remaining) => Some(true),
+                }
+            });
+            match outcome {
+                None => return Ok(()),
+                Some(true) => break,
+                Some(false) => continue,
+            }
         }
     }
     Ok(())
@@ -1143,6 +1242,7 @@ struct ReaderEntry {
 enum ReaderLifecycle {
     Normal,
     Truncating,
+    ConfirmingFinalization { cutoff_seq: u64 },
     Finalizing { terminal_framed: bool },
     Failing(String),
 }
@@ -1265,10 +1365,12 @@ pub(super) fn run(
     let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     let tracked_limit = usize::try_from(settings.settings().limits.max_tracked_files)?;
     let (discovery_pause, delivery_paused) = tokio::sync::watch::channel(false);
+    let cutoff = Arc::new(DiscoveryCutoff::new());
     let setup = ScannerSetup::new(
         scanner,
         &settings,
         delivery_paused,
+        Arc::clone(&cutoff),
         owner.state()?.records().len() < tracked_limit,
         owner.admission_limit(),
     )?;
@@ -1377,11 +1479,12 @@ pub(super) fn run(
                 owner: &mut owner,
                 scheduler: &mut scheduler,
                 delivery: &mut delivery,
-                reader_entries: &reader_entries,
+                reader_entries: &mut reader_entries,
                 tracked_readers: &tracked_readers,
                 sources: &sources,
                 budget: &intake.budget,
                 endpoint: &mut endpoint,
+                rotation,
                 store_backoff,
                 tracked_limit,
                 cancel: &cancel,
@@ -1539,11 +1642,12 @@ pub(super) fn run(
                                         owner: &mut owner,
                                         scheduler: &mut scheduler,
                                         delivery: &mut delivery,
-                                        reader_entries: &reader_entries,
+                                        reader_entries: &mut reader_entries,
                                         tracked_readers: &tracked_readers,
                                         sources: &sources,
                                         budget: &intake.budget,
                                         endpoint: &mut endpoint,
+                                        rotation,
                                         store_backoff,
                                         tracked_limit,
                                         cancel: &cancel,
@@ -1890,11 +1994,12 @@ pub(super) fn run(
                         owner: &mut owner,
                         scheduler: &mut scheduler,
                         delivery: &mut delivery,
-                        reader_entries: &reader_entries,
+                        reader_entries: &mut reader_entries,
                         tracked_readers: &tracked_readers,
                         sources: &sources,
                         budget: &intake.budget,
                         endpoint: &mut endpoint,
+                        rotation,
                         store_backoff,
                         tracked_limit,
                         cancel: &cancel,
@@ -2076,9 +2181,7 @@ pub(super) fn run(
         }
         let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
-        if !failing_pending
-            && let Some(sink) = delivery.builder_mut(now)
-        {
+        if !failing_pending && let Some(sink) = delivery.builder_mut(now) {
             let scheduling = Permission {
                 read: permission.read && !admission_priority,
                 process: permission.process && !admission_priority,
@@ -2127,15 +2230,17 @@ pub(super) fn run(
                     .disappearance(key)
                     .is_some_and(|d| d.discovery_and_eof_inactivity_met(rotation))
             {
-                scheduler
-                    .halt_for_finalization(key)
-                    .map_err(|e| format!("halt reader for finalization: {e:?}"))?;
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe.before_finalization_cutoff();
+                }
+                // Serialize the permanent-EOF cancellation cutoff with discovery's ordered
+                // observation stream instead of halting on potentially stale evidence.
+                let cutoff_seq = cutoff.request();
                 reader_entries
                     .get_mut(&key)
                     .expect("checked normal reader")
-                    .lifecycle = ReaderLifecycle::Finalizing {
-                    terminal_framed: false,
-                };
+                    .lifecycle = ReaderLifecycle::ConfirmingFinalization { cutoff_seq };
             }
             if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                 sink.builder.seal()?;
@@ -2401,11 +2506,12 @@ pub(super) fn run(
                     owner: &mut owner,
                     scheduler: &mut scheduler,
                     delivery: &mut delivery,
-                    reader_entries: &reader_entries,
+                    reader_entries: &mut reader_entries,
                     tracked_readers: &tracked_readers,
                     sources: &sources,
                     budget: &intake.budget,
                     endpoint: &mut endpoint,
+                    rotation,
                     store_backoff,
                     tracked_limit,
                     cancel: &cancel,
@@ -2627,11 +2733,12 @@ struct HandoffContext<'a, I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> {
     owner: &'a mut IdentityOwner,
     scheduler: &'a mut Scheduler<I>,
     delivery: &'a mut Delivery<Batcher<C>>,
-    reader_entries: &'a HashMap<ReaderKey, ReaderEntry>,
+    reader_entries: &'a mut HashMap<ReaderKey, ReaderEntry>,
     tracked_readers: &'a HashMap<TrackedId, ReaderKey>,
     sources: &'a RefCell<HashMap<ReaderKey, Source>>,
     budget: &'a ProbeBudget,
     endpoint: &'a mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
+    rotation: &'a Rotation,
     store_backoff: Duration,
     tracked_limit: usize,
     cancel: &'a Cancellation,
@@ -2670,6 +2777,45 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
             DiscoveryHandoff::Offer(offer) => {
                 *self.pending = Some(Pending::new(*offer, now));
                 Ok(true)
+            }
+            DiscoveryHandoff::Cutoff { seq, release } => {
+                // Discovery is paused at `release` after delivering all prior evidence
+                // in FIFO order. Recheck each confirming reader and halt only if both
+                // disappearance and EOF on the held descriptor still hold.
+                let confirming: Vec<ReaderKey> = self
+                    .reader_entries
+                    .iter()
+                    .filter_map(|(&key, entry)| match entry.lifecycle {
+                        ReaderLifecycle::ConfirmingFinalization { cutoff_seq }
+                            if cutoff_seq <= seq =>
+                        {
+                            Some(key)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for key in confirming {
+                    let confirmed = if self.delivery.is_draining() {
+                        false
+                    } else {
+                        self.scheduler
+                            .confirm_permanent_eof(key, self.rotation, || {
+                                self.cancel.is_cancelled()
+                            })
+                            .map_err(|e| format!("confirm permanent EOF at cutoff: {e:?}"))?
+                    };
+                    if let Some(entry) = self.reader_entries.get_mut(&key) {
+                        entry.lifecycle = if confirmed {
+                            ReaderLifecycle::Finalizing {
+                                terminal_framed: false,
+                            }
+                        } else {
+                            ReaderLifecycle::Normal
+                        };
+                    }
+                }
+                let _ = release.send(());
+                Ok(false)
             }
         }
     }
@@ -3324,7 +3470,15 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     .compile("group", "main", "logs", dir.path())
     .unwrap();
     let (_delivery_pause, delivery_paused) = tokio::sync::watch::channel(false);
-    let setup = ScannerSetup::new(scanner, settings.inputs(), delivery_paused, true, 1).unwrap();
+    let setup = ScannerSetup::new(
+        scanner,
+        settings.inputs(),
+        delivery_paused,
+        Arc::new(DiscoveryCutoff::new()),
+        true,
+        1,
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let _worker = scope.spawn(move || discover(setup, out, intake, stop).unwrap());
