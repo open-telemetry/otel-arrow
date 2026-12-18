@@ -1806,6 +1806,105 @@ fn bench_live_value_compaction(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_overflow_priority(c: &mut Criterion) {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(Vec::new());
+    let path = [ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref("x"),
+    }];
+    let filter = RoaringBitmap::from_iter(0_u32..128);
+    let replacement = Dictionary::new_unique_values(
+        DictionaryKeyType::Int16,
+        (0..128).map(ValueOrRef::Integer).collect::<Vec<_>>().into(),
+    );
+    let mut group = c.benchmark_group("mutate/overflow_priority");
+    for rows in [1_024, common::ROWS] {
+        for nested in [false, true] {
+            let wrap = |value| {
+                let value = ValueOrRef::Integer(value);
+                if nested {
+                    ValueOrRef::Map([("x".into(), value)].into())
+                } else {
+                    value
+                }
+            };
+            for (name, synthetic) in [("native_scalar", false), ("synthetic_scalar", true)] {
+                let source = if synthetic {
+                    Dictionary::new(
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: rows,
+                            value_index: Some(128),
+                        },
+                        (0..=128).map(wrap).collect::<Vec<_>>().into(),
+                    )
+                    .expect("valid synthetic scalar fixture")
+                } else {
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, rows, wrap(128))
+                };
+                for (level_name, level) in [
+                    ("warn", ColumnarEngineDiagnosticLevel::Warn),
+                    ("error", ColumnarEngineDiagnosticLevel::Error),
+                ] {
+                    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                    let update = || {
+                        if nested {
+                            source.clone().with_values_and_path(
+                                &receiver,
+                                Some(&filter),
+                                &path,
+                                &replacement,
+                            )
+                        } else {
+                            source.clone().with_values(
+                                &receiver.bind(&expression),
+                                Some(&filter),
+                                &replacement,
+                            )
+                        }
+                    };
+                    assert_output(update(), &source, |row| {
+                        if row < 127 {
+                            wrap(row as i64)
+                        } else if row == 127 {
+                            ValueOrRef::Null
+                        } else {
+                            wrap(128)
+                        }
+                    });
+                    let warnings = if level == ColumnarEngineDiagnosticLevel::Warn {
+                        vec![
+                            "Encountered 1 value(s) which could not be stored due to key overflow"
+                                .into(),
+                        ]
+                    } else {
+                        vec![]
+                    };
+                    common::assert_diagnostics(&diagnostics, &warnings);
+                    group.throughput(Throughput::Elements(rows as u64));
+                    group.bench_function(
+                        BenchmarkId::new(
+                            format!(
+                                "{}_{name}/{level_name}",
+                                if nested { "path" } else { "replace" }
+                            ),
+                            rows,
+                        ),
+                        |b| {
+                            b.iter(|| {
+                                black_box(update());
+                                diagnostics.borrow_mut().clear();
+                            });
+                        },
+                    );
+                }
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_replacements,
@@ -1830,6 +1929,7 @@ criterion_group!(
     bench_sparse_key_patches,
     bench_unique_source_updates,
     bench_container_identity,
-    bench_live_value_compaction
+    bench_live_value_compaction,
+    bench_overflow_priority
 );
 criterion_main!(benches);
