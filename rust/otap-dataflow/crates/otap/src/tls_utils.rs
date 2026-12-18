@@ -306,15 +306,16 @@ async fn pin_projected_path(
             ),
         )
     })?;
+    let root_key = tokio::fs::canonicalize(&root).await?;
 
     let generation_dir = if let Some((_, generation)) = projected_generations
         .iter()
-        .find(|(projected_root, _)| projected_root == &root)
+        .find(|(projected_root, _)| projected_root == &root_key)
     {
         generation.clone()
     } else {
-        let generation = tokio::fs::canonicalize(root.join("..data")).await?;
-        projected_generations.push((root, generation.clone()));
+        let generation = tokio::fs::canonicalize(root_key.join("..data")).await?;
+        projected_generations.push((root_key, generation.clone()));
         generation
     };
     Ok(generation_dir.join(relative))
@@ -1889,6 +1890,17 @@ async fn read_pinned_server_identity(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(PathBuf, (SystemTime, SystemTime), Vec<u8>, Vec<u8>), io::Error> {
+    read_pinned_server_identity_with_after_certificate_read(cert_path, key_path, || {}).await
+}
+
+async fn read_pinned_server_identity_with_after_certificate_read<F>(
+    cert_path: &Path,
+    key_path: &Path,
+    mut after_certificate_read: F,
+) -> Result<(PathBuf, (SystemTime, SystemTime), Vec<u8>, Vec<u8>), io::Error>
+where
+    F: FnMut(),
+{
     const ATTEMPTS: usize = 3;
     let mut attempt = 1;
     loop {
@@ -1897,6 +1909,7 @@ async fn read_pinned_server_identity(
             // Record modification times before reading, so a later replacement triggers a reload.
             let mtimes = (get_mtime(&cert)?, get_mtime(&key)?);
             let cert_pem = read_file_with_limit_async(&cert).await?;
+            after_certificate_read();
             let key_pem = read_file_with_limit_async(&key).await?;
             Ok::<_, io::Error>((cert, mtimes, cert_pem, key_pem))
         }
@@ -2287,6 +2300,15 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn replace_projected_generation(root: &Path, target: &str) {
+        use std::os::unix::fs::symlink;
+
+        let replacement = root.join("..data_tmp");
+        symlink(target, &replacement).expect("Prepare replacement generation");
+        fs::rename(replacement, root.join("..data")).expect("Swap projected generation");
+    }
+
     async fn wait_for_certificate_reload(resolver: &LazyReloadableCertResolver) {
         tokio::time::timeout(Duration::from_secs(30), async {
             while resolver.is_reloading.load(Ordering::Acquire) {
@@ -2459,6 +2481,143 @@ mod tests {
             .await
             .expect("Read replacement identity");
         assert_ne!(replacement.cert, captured.cert);
+    }
+
+    /// Scenario: certificate and key paths reach one volume through different root spellings.
+    /// Guarantees: a swap between path resolutions cannot mix projected generations.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projected_identity_paths_share_generation_across_root_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path().join("volume");
+        let alias = directory.path().join("volume-alias");
+        fs::create_dir_all(&root).expect("Create projected volume root");
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+        }
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+        symlink(&root, &alias).expect("Create root alias");
+
+        let mut projected_generations = Vec::new();
+        let captured_cert = pin_projected_path(
+            &root.join("identity/server.crt"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture certificate generation");
+
+        replace_projected_generation(&root, "..second");
+
+        let captured_key = pin_projected_path(
+            &alias.join("identity/server.key"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture key generation through alias");
+
+        assert_eq!(captured_cert, first.join("identity/server.crt"));
+        assert_eq!(captured_key, first.join("identity/server.key"));
+        assert_eq!(projected_generations.len(), 1);
+    }
+
+    /// Scenario: Kubernetes removes a generation after startup reads its certificate.
+    /// Guarantees: startup retries with replacement bytes and records their modification times.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_retries_cleanup_race_with_fresh_generation_and_mtimes() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        let modified = SystemTime::now() + Duration::from_secs(60);
+        let second_cert = second.join("identity/server.crt");
+        let second_key = second.join("identity/server.key");
+        set_pair_mtime(&second_cert, &second_key, modified);
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let mut swapped = false;
+        let (captured_cert, mtimes, cert_pem, key_pem) =
+            read_pinned_server_identity_with_after_certificate_read(
+                &root.join("identity/server.crt"),
+                &root.join("identity/server.key"),
+                || {
+                    if !swapped {
+                        replace_projected_generation(root, "..second");
+                        fs::remove_dir_all(&first).expect("Remove old Secret generation");
+                        swapped = true;
+                    }
+                },
+            )
+            .await
+            .expect("Retry startup with the replacement generation");
+
+        assert!(swapped, "The first captured generation should be removed");
+        assert_eq!(captured_cert, second_cert);
+        assert_eq!(mtimes, (modified, modified));
+        assert_eq!(
+            cert_pem,
+            fs::read(&second_cert).expect("Read replacement certificate")
+        );
+        assert_eq!(
+            key_pem,
+            fs::read(&second_key).expect("Read replacement key")
+        );
+    }
+
+    /// Scenario: Kubernetes removes each generation after startup reads its certificate.
+    /// Guarantees: startup stops after three attempts and returns the final missing-file error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_cleanup_race_stops_after_three_attempts() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let generation_names = ["..first", "..second", "..third", "..fourth"];
+        for name in generation_names {
+            let identity = root.join(name).join("identity");
+            fs::create_dir_all(&identity).expect("Create Secret generation");
+            fs::write(identity.join("server.crt"), b"certificate").expect("Write certificate");
+            fs::write(identity.join("server.key"), b"private key").expect("Write private key");
+        }
+        symlink(generation_names[0], root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let mut attempts = 0;
+        let error = read_pinned_server_identity_with_after_certificate_read(
+            &root.join("identity/server.crt"),
+            &root.join("identity/server.key"),
+            || {
+                let captured_generation = generation_names[attempts];
+                attempts += 1;
+                replace_projected_generation(root, generation_names[attempts]);
+                fs::remove_dir_all(root.join(captured_generation))
+                    .expect("Remove captured Secret generation");
+            },
+        )
+        .await
+        .expect_err("Exhausted startup retries should return an error");
+
+        assert_eq!(attempts, 3);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read_link(root.join("..data")).expect("Read current Secret generation"),
+            PathBuf::from("..fourth")
+        );
     }
 
     #[tokio::test]
