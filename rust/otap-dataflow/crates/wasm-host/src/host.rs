@@ -173,7 +173,11 @@ impl LocalOplSelection {
 impl Drop for LocalOplSelection {
     fn drop(&mut self) {
         if thread::current().id() == self.owner {
-            let _ = LOCAL_OPL_SELECTIONS.with(|map| map.borrow_mut().remove(self.key));
+            let _ = LOCAL_OPL_SELECTIONS.try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    let _ = map.remove(self.key);
+                }
+            });
         }
     }
 }
@@ -376,11 +380,17 @@ pub struct HostState {
     pub(crate) number_point_interest: Option<NumberPointFilter>,
     /// Compiled OPL selections created via `prepare-number-point-selection`.
     pub(crate) opl_selections: Vec<PreparedOplSelection>,
+    /// Total `prepare-number-point-selection` attempts (including rejected ones)
+    /// so repeated invalid calls cannot spawn unbounded parser threads.
+    opl_prepare_attempts: usize,
     /// Optional OPL selection handle registered for host-side passthrough skip.
     pub(crate) opl_interest: Option<u32>,
-    /// Cached masks evaluated during the pre-WASM interest check for the current batch,
-    /// consumed by `select-number-points` to avoid evaluating OPL predicates twice.
-    pub(crate) cached_opl_masks: Option<(u32, MetricSelectionMasks)>,
+    /// Masks evaluated during `check_opl_interest` before `begin_process_call`
+    /// inserts the input `HostPdata` resource.
+    pending_opl_masks: Option<(u32, MetricSelectionMasks)>,
+    /// Cached masks bound to `(selection_handle, input_pdata_rep)` for the current
+    /// batch, consumed by `select-number-points` only on that exact unmutated handle.
+    pub(crate) cached_opl_masks: Option<(u32, u32, MetricSelectionMasks)>,
     /// Per-instance WASM linear memory ceiling enforced by [`wasmtime::ResourceLimiter`].
     max_memory_bytes: usize,
     /// Accumulator for total host kernel invocations during a single guest call.
@@ -487,7 +497,9 @@ impl HostState {
             columnar_scratch: ColumnarKernelScratch::default(),
             number_point_interest: None,
             opl_selections: Vec::new(),
+            opl_prepare_attempts: 0,
             opl_interest: None,
+            pending_opl_masks: None,
             cached_opl_masks: None,
             max_memory_bytes,
             kernel_calls: 0,
@@ -561,6 +573,7 @@ impl HostState {
         self.guest_copy_budget.remaining = GUEST_COPY_BYTE_BURST;
         self.native_bytes_charged = 0;
         self.native_byte_limit = MIN_NATIVE_BYTES_PER_GUEST_CALL;
+        self.cached_opl_masks = None;
     }
 
     /// Reset per-entry budgets for a `process` call and insert its input.
@@ -581,7 +594,11 @@ impl HostState {
             .saturating_mul(NATIVE_BYTES_PER_INPUT_BYTE)
             .max(MIN_NATIVE_BYTES_PER_GUEST_CALL);
         self.max_live_pdata = max_outputs_per_call.saturating_add(PDATA_HANDLE_HEADROOM);
-        self.push_pdata(HostPdata { otap_batch: input })
+        let handle = self.push_pdata(HostPdata { otap_batch: input })?;
+        if let Some((sel_handle, masks)) = self.pending_opl_masks.take() {
+            self.cached_opl_masks = Some((sel_handle, handle.rep(), masks));
+        }
+        Ok(handle)
     }
 
     /// Insert pdata into the resource table, enforcing the live-handle cap.
@@ -605,7 +622,11 @@ impl HostState {
         &mut self,
         handle: Resource<HostPdata>,
     ) -> Result<HostPdata, ResourceTableError> {
+        let rep = handle.rep();
         let pdata = self.table.delete(handle)?;
+        if matches!(self.cached_opl_masks, Some((_, cached_rep, _)) if cached_rep == rep) {
+            self.cached_opl_masks = None;
+        }
         debug_assert!(self.live_pdata > 0, "pdata inserted without push_pdata");
         self.live_pdata = self.live_pdata.saturating_sub(1);
         Ok(pdata)
@@ -875,11 +896,24 @@ impl HostState {
         &mut self,
         spec: OplNumberPointSelection,
     ) -> wasmtime::Result<Result<u32, String>> {
-        if self.opl_selections.len() >= MAX_OPL_SELECTIONS {
+        self.consume_kernel_call_budget()?;
+        let copied_bytes = spec
+            .metric_predicate
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(spec.datapoint_predicate.as_ref().map_or(0, String::len));
+        if copied_bytes > 0 {
+            self.consume_guest_copy_budget(copied_bytes)?;
+        }
+        if self.opl_prepare_attempts >= MAX_OPL_SELECTIONS
+            || self.opl_selections.len() >= MAX_OPL_SELECTIONS
+        {
             return Ok(Err(format!(
                 "exceeded max prepared OPL selections ({MAX_OPL_SELECTIONS})"
             )));
         }
+        self.opl_prepare_attempts += 1;
+
         let metric_type = spec.metric_type.map(|mt| match mt {
             WitMetricType::Gauge => PdataMetricType::Gauge,
             WitMetricType::Sum => PdataMetricType::Sum,
@@ -894,29 +928,34 @@ impl HostState {
             // once during `initialize`, so offloading the Pest parse to a
             // short-lived OS thread avoids fiber-stack exhaustion cleanly.
             let owned = expr.to_owned();
-            thread::spawn(move || {
-                OplParser::parse_logical_expr_with_options(
-                    &owned,
-                    otel_arrow_dfe_query_engine::parser::default_parser_options(),
-                )
-            })
-            .join()
-            .expect("OPL parser thread panicked")
+            let handle = thread::Builder::new()
+                .name("wasm-opl-parse".into())
+                .spawn(move || {
+                    OplParser::parse_logical_expr_with_options(
+                        &owned,
+                        otel_arrow_dfe_query_engine::parser::default_parser_options(),
+                    )
+                    .map_err(|errs| format!("{errs:?}"))
+                })
+                .map_err(|e| wasmtime::Error::msg(format!("failed to spawn OPL parser: {e}")))?;
+            handle
+                .join()
+                .map_err(|_| wasmtime::Error::msg("OPL parser thread panicked"))
         };
         let metric_pred = match spec.metric_predicate.as_deref() {
-            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr) {
+            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr)? {
                 Ok(parsed) => Some(parsed),
                 Err(errs) => {
-                    return Ok(Err(format!("invalid metric_predicate OPL: {errs:?}")));
+                    return Ok(Err(format!("invalid metric_predicate OPL: {errs}")));
                 }
             },
             _ => None,
         };
         let dp_pred = match spec.datapoint_predicate.as_deref() {
-            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr) {
+            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr)? {
                 Ok(parsed) => Some(parsed),
                 Err(errs) => {
-                    return Ok(Err(format!("invalid datapoint_predicate OPL: {errs:?}")));
+                    return Ok(Err(format!("invalid datapoint_predicate OPL: {errs}")));
                 }
             },
             _ => None,
@@ -951,6 +990,7 @@ impl HostState {
                 "invalid OPL selection handle {selection_handle}"
             )));
         }
+        let data_rep = data.rep();
 
         let mut otap_batch = {
             let entry = self
@@ -964,14 +1004,20 @@ impl HostState {
         };
 
         let cached_masks = match self.cached_opl_masks.take() {
-            Some((h, masks)) if h == selection_handle => Some(masks),
-            _ => None,
+            Some((h, rep, masks)) if h == selection_handle && rep == data_rep => Some(masks),
+            other => {
+                // Keep cached masks if a different selection or derived handle was queried.
+                self.cached_opl_masks = other;
+                None
+            }
         };
 
         let fields = self.opl_selections[idx].fields;
         let masks_res = match cached_masks {
             Some(masks) => Ok(Some(masks)),
-            None => self.opl_selections[idx].selection.evaluate(&otap_batch),
+            None => columnar_kernel::ensure_plain_ids(&mut otap_batch)
+                .map_err(|e| wasmtime::Error::msg(format!("failed to decode OTAP ids: {e}")))
+                .and_then(|()| self.opl_selections[idx].selection.evaluate(&otap_batch)),
         };
 
         let res = match masks_res {
@@ -1003,23 +1049,27 @@ impl HostState {
 
     /// Evaluate the registered OPL interest filter natively before entering WASM.
     ///
+    /// Decodes transport-optimized IDs if needed before evaluating OPL predicates.
     /// Returns `Ok(false)` when zero rows match (caller forwards without entering WASM),
-    /// or `Ok(true)` when matching rows exist (caching the masks for `select_number_points`).
+    /// or `Ok(true)` when matching rows exist (stashing the masks for `begin_process_call`).
     pub(crate) fn check_opl_interest(
         &mut self,
-        records: &OtapArrowRecords,
+        records: &mut OtapArrowRecords,
     ) -> wasmtime::Result<bool> {
+        self.pending_opl_masks = None;
         self.cached_opl_masks = None;
         let Some(handle) = self.opl_interest else {
             return Ok(true);
         };
         let idx = handle as usize;
-        let Some(entry) = self.opl_selections.get_mut(idx) else {
+        let Some(entry) = self.opl_selections.get(idx) else {
             return Ok(true);
         };
+        columnar_kernel::ensure_plain_ids(records)
+            .map_err(|e| wasmtime::Error::msg(format!("failed to decode OTAP ids: {e}")))?;
         match entry.selection.evaluate(records) {
             Ok(Some(masks)) => {
-                self.cached_opl_masks = Some((handle, masks));
+                self.pending_opl_masks = Some((handle, masks));
                 Ok(true)
             }
             Ok(None) => Ok(false),
@@ -2759,5 +2809,154 @@ mod tests {
             .expect("UInt32-key dict column should produce a mask");
         let kept: Vec<bool> = (0..mask.len()).map(|i| mask.value(i)).collect();
         assert_eq!(kept, vec![true, false, true, false]);
+    }
+
+    fn make_sum_otap(start_ts: u64, ts: u64, val: i64) -> OtapArrowRecords {
+        use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            AggregationTemporality, Metric, MetricsData, NumberDataPoint, ResourceMetrics,
+            ScopeMetrics, Sum,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
+        use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
+
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("req_total")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(start_ts)
+                                    .time_unix_nano(ts)
+                                    .value_int(val)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        otlp_to_otap(&OtlpProtoMessage::Metrics(md))
+    }
+
+    #[test]
+    fn opl_selection_prepare_errors_and_cap() {
+        let mut host = HostState::default();
+        host.begin_guest_call();
+
+        // Trailing-token invalid OPL returns result::err rather than trapping.
+        let bad = host
+            .prepare_number_point_selection(OplNumberPointSelection {
+                metric_type: Some(WitMetricType::Sum),
+                metric_predicate: Some(
+                    "is_monotonic == true && aggregation_temporality == 2".into(),
+                ),
+                datapoint_predicate: None,
+                fields: NumberPointFields::VALUE,
+            })
+            .expect("hostcall should not trap on syntax error");
+        assert!(bad.is_err());
+
+        // Invalid handles trap.
+        assert!(host.register_opl_selection_interest(99).is_err());
+
+        // Exhausting MAX_OPL_SELECTIONS attempts returns result::err.
+        for _ in 1..MAX_OPL_SELECTIONS {
+            let _ = host
+                .prepare_number_point_selection(OplNumberPointSelection {
+                    metric_type: Some(WitMetricType::Sum),
+                    metric_predicate: None,
+                    datapoint_predicate: None,
+                    fields: NumberPointFields::VALUE,
+                })
+                .expect("prepare within cap");
+        }
+        let capped = host
+            .prepare_number_point_selection(OplNumberPointSelection {
+                metric_type: Some(WitMetricType::Sum),
+                metric_predicate: None,
+                datapoint_predicate: None,
+                fields: NumberPointFields::VALUE,
+            })
+            .expect("cap returns Err variant");
+        assert!(capped.is_err());
+    }
+
+    #[test]
+    fn opl_selection_interest_cache_bound_to_input_handle() {
+        let mut host = HostState::default();
+        host.begin_guest_call();
+
+        let handle = host
+            .prepare_number_point_selection(OplNumberPointSelection {
+                metric_type: Some(WitMetricType::Sum),
+                metric_predicate: Some(
+                    "is_monotonic == true and aggregation_temporality == 2".into(),
+                ),
+                datapoint_predicate: Some(
+                    r#"start_time_unix_nano == null or start_time_unix_nano == timestamp"1970-01-01T00:00:00Z" or start_time_unix_nano == time_unix_nano"#
+                        .into(),
+                ),
+                fields: NumberPointFields::VALUE | NumberPointFields::TIME_UNIX_NANO,
+            })
+            .expect("prepare")
+            .expect("valid OPL");
+        host.register_opl_selection_interest(handle)
+            .expect("register interest");
+
+        // Passthrough batch skips WASM.
+        let mut preset = make_sum_otap(500, 1000, 10);
+        assert!(!host.check_opl_interest(&mut preset).expect("eval preset"));
+
+        // Matching batch populates pending masks, bound to input handle in begin_process_call.
+        let mut matching = make_sum_otap(0, 1000, 42);
+        assert!(host.check_opl_interest(&mut matching).expect("eval match"));
+        let input_res = host.begin_process_call(matching, 4).expect("begin process");
+        assert!(host.cached_opl_masks.is_some());
+
+        // Querying a different (derived/preset) handle does NOT consume the input's cached masks.
+        let other_res = host
+            .push_pdata(HostPdata {
+                otap_batch: make_sum_otap(500, 1000, 99),
+            })
+            .expect("push other");
+        let other_slice = host
+            .select_number_points(other_res, handle)
+            .expect("select on other");
+        assert!(other_slice.row_indices.is_empty());
+        assert!(host.cached_opl_masks.is_some());
+
+        // Querying the original input handle consumes the cached masks and projects row 0.
+        let slice = host
+            .select_number_points(input_res, handle)
+            .expect("select on input");
+        assert_eq!(slice.row_indices, vec![0]);
+        assert_eq!(slice.value_bits, vec![42]);
+        assert!(host.cached_opl_masks.is_none());
+    }
+
+    #[test]
+    fn local_opl_selection_rejects_cross_thread_eval() {
+        let sel = PreparedMetricSelection::try_new(
+            Some(PdataMetricType::Sum),
+            None,
+            None,
+            &NodeBindings::default(),
+        )
+        .expect("plan");
+        let local = LocalOplSelection::new(sel);
+        let batch = make_sum_otap(0, 1000, 1);
+        let err = thread::spawn(move || local.evaluate(&batch))
+            .join()
+            .expect("join")
+            .expect_err("cross-thread eval must fail");
+        assert!(err.to_string().contains("non-owning thread"));
     }
 }

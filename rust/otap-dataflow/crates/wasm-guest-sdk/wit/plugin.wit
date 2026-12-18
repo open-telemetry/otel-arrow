@@ -148,11 +148,19 @@ interface otel-kernels {
     }
 
     /// Compile an OPL selection once during initialization and return an opaque handle.
+    ///
+    /// At most 64 preparation attempts are permitted per plugin instance. Invalid OPL
+    /// syntax, planning errors, or exceeding the selection cap return `result::err`
+    /// rather than trapping; exhausting kernel-call or string-copy budgets traps.
     prepare-number-point-selection: async func(
         spec: opl-number-point-selection,
     ) -> result<u32, string>;
 
     /// Evaluate a previously prepared OPL selection and project matching typed column slices.
+    ///
+    /// Traps if `selection` is not a valid handle returned by
+    /// `prepare-number-point-selection`, if `data` is invalid, or if runtime OPL
+    /// evaluation fails.
     select-number-points: async func(
         data: borrow<pdata>,
         selection: u32,
@@ -359,6 +367,10 @@ interface host-services {
 
     /// Register a prepared OPL selection handle (from `prepare-number-point-selection`)
     /// as the host-side interest filter so batches with zero matching rows skip WASM.
+    ///
+    /// Traps if `selection` is not a valid handle. If both `register-number-point-interest`
+    /// and `register-opl-selection-interest` are registered, a batch must satisfy both
+    /// filters to enter WASM.
     register-opl-selection-interest: async func(selection: u32);
 }
 
