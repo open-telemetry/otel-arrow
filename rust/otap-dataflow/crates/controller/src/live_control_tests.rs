@@ -13660,3 +13660,40 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
 }
+
+/// Scenario: a producer exits cleanly and its record is compacted while shutdown sends to it.
+/// Guarantees: the closed channel does not turn a completed shutdown into a dispatch failure.
+#[test]
+fn global_shutdown_accepts_compacted_exit_during_send() {
+    struct ExitingSender {
+        runtime: std::sync::Weak<ControllerRuntime<()>>,
+        key: DeployedPipelineKey,
+    }
+    impl PipelineAdminSender for ExitingSender {
+        fn try_send_shutdown(&self, _: Instant, _: String) -> Result<(), EngineError> {
+            self.runtime
+                .upgrade()
+                .expect("controller still running")
+                .note_instance_exit(self.key.clone(), RuntimeInstanceExit::Success);
+            Err(EngineError::RuntimeMsgError {
+                error: "channel closed after exit".into(),
+            })
+        }
+    }
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        Arc::new(ExitingSender {
+            runtime: Arc::downgrade(&runtime),
+            key,
+        }),
+        RuntimeInstanceLifecycle::Active,
+    );
+    let result = runtime.request_shutdown_all(60);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    result.expect("a clean exit satisfies the shutdown request");
+    assert!(runtime.all_instances_exited());
+    assert!(runtime.take_runtime_error().is_none());
+}

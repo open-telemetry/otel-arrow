@@ -2195,6 +2195,10 @@ impl<
             } else {
                 instance.control_sender = Some(sender);
             }
+        } else {
+            // Shutdown closed admission. A snapshotted instance that disappeared
+            // during the send has exited and its terminal record was compacted.
+            return Ok(());
         }
         Err(error.to_string())
     }
@@ -2263,7 +2267,6 @@ impl<
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let coordinator_active = state.global_shutdown_coordinators > 0;
-            let mut producer_senders: Vec<_> = state.producer_shutdown_retries.drain().collect();
             let mut observability_senders = Vec::new();
 
             for (deployed_key, instance) in &mut state.runtime_instances {
@@ -2274,17 +2277,18 @@ impl<
                 let is_observability = deployed_key.pipeline_group_id.as_ref()
                     == SYSTEM_PIPELINE_GROUP_ID
                     && deployed_key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
-                if is_observability {
-                    if !coordinator_active && let Some(sender) = instance.control_sender.take() {
-                        // Taking the sender is the idempotence marker for the
-                        // asynchronous observability-shutdown coordinator.
-                        observability_senders.push((deployed_key.clone(), sender));
-                    }
-                } else if let Some(sender) = instance.control_sender.take() {
-                    producer_senders.push((deployed_key.clone(), sender));
+                if is_observability
+                    && !coordinator_active
+                    && let Some(sender) = instance.control_sender.take()
+                {
+                    observability_senders.push((deployed_key.clone(), sender));
                 }
             }
             let producer_keys: Vec<_> = state.active_producer_keys().cloned().collect();
+            let producer_senders: Vec<_> = producer_keys
+                .iter()
+                .filter_map(|key| Some((key.clone(), state.take_shutdown_sender(key)?)))
+                .collect();
 
             let coordinator_reserved = !coordinator_active
                 && (!producer_keys.is_empty() || !observability_senders.is_empty());
