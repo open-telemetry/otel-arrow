@@ -119,6 +119,15 @@ fn record_buffer_profile(profile: BufferProfile) -> Result<(), MySqlSessionError
     Ok(())
 }
 
+fn user_limit_resource(message: &str) -> Option<&str> {
+    let resource = message.rsplit('\'').nth(1)?;
+    matches!(
+        resource,
+        "max_user_connections" | "max_connections_per_hour" | "max_questions" | "max_updates"
+    )
+    .then_some(resource)
+}
+
 /// Redacted categories, never driver text, SQL, endpoint, row, or credential data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum MySqlSessionError {
@@ -213,6 +222,9 @@ impl From<mysql_async::Error> for MySqlSessionError {
                     Self::Authentication
                 }
                 1040 | 1053 | 1158..=1161 | 1203 | 3032 | 4031 => Self::Unavailable,
+                1226 if user_limit_resource(&error.message) == Some("max_user_connections") => {
+                    Self::Unavailable
+                }
                 1049 => Self::Configuration,
                 1153 => Self::Limit,
                 1317 | 3024 => Self::StatementDeadline,

@@ -335,6 +335,7 @@ fn native_errors_are_redacted_and_classified() {
         (1045, MySqlSessionError::Authentication),
         (1049, MySqlSessionError::Configuration),
         (1040, MySqlSessionError::Unavailable),
+        (1203, MySqlSessionError::Unavailable),
         (3032, MySqlSessionError::Unavailable),
         (4031, MySqlSessionError::Unavailable),
         (1153, MySqlSessionError::Limit),
@@ -350,9 +351,38 @@ fn native_errors_are_redacted_and_classified() {
         assert!(!format!("{error:?} {error}").contains("secret"));
         assert_eq!(
             error.is_transient_availability(),
-            matches!(code, 1040 | 3032 | 4031)
+            matches!(code, 1040 | 1203 | 3032 | 4031)
         );
     }
+    for (resource, expected) in [
+        ("max_user_connections", MySqlSessionError::Unavailable),
+        ("max_connections_per_hour", MySqlSessionError::Statement),
+        ("max_questions", MySqlSessionError::Statement),
+        ("max_updates", MySqlSessionError::Statement),
+    ] {
+        let error = MySqlSessionError::from(mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1226,
+            message: format!(
+                "User 'secret-user' has exceeded the '{resource}' resource (current value: 1)"
+            ),
+            state: "secret-state".into(),
+        }));
+        assert_eq!(error, expected, "{resource}");
+        assert!(!format!("{error:?} {error}").contains("secret"));
+        assert_eq!(
+            error.is_transient_availability(),
+            resource == "max_user_connections"
+        );
+    }
+    let username_only = MySqlSessionError::from(mysql_async::Error::Server(
+        mysql_async::ServerError {
+            code: 1226,
+            message: "User 'max_user_connections' has exceeded the 'max_questions' resource (current value: 1)"
+                .into(),
+            state: "secret-state".into(),
+        },
+    ));
+    assert_eq!(username_only, MySqlSessionError::Statement);
     let tls = std::io::Error::new(
         ErrorKind::InvalidData,
         rustls::Error::General("secret".into()),
