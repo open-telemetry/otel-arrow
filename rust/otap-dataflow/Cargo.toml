@@ -60,7 +60,7 @@ otel-arrow-dfe-admin-types = { version = "0.71.0", path = "crates/admin-types" }
 otel-arrow-dfe-pdata-otlp-macros = { version = "0.71.0", path = "./crates/pdata/src/otlp/macros"}
 otel-arrow-dfe-pdata-otlp-model = { version = "0.71.0", path = "./crates/pdata/src/otlp/model"}
 otel-arrow-dfe-config = { version = "0.71.0", path = "crates/config" }
-otel-arrow-dfe-contrib-extensions = { version = "0.71.0", path = "crates/contrib-extensions", default-features = false }
+otel-arrow-dfe-contrib-extensions = { version = "0.71.0", path = "crates/contrib-extensions" }
 otel-arrow-dfe-contrib-nodes = { version = "0.71.0", path = "crates/contrib-nodes" }
 otel-arrow-dfe-control-channel = { path = "crates/control-channel" }
 otel-arrow-dfe-controller = { version = "0.71.0", path = "crates/controller" }
@@ -69,7 +69,7 @@ otel-arrow-dfe-dev-nodes = { path = "crates/dev-nodes" }
 otel-arrow-dfe-engine = { version = "0.71.0", path = "crates/engine" }
 otel-arrow-dfe-expohisto = { version = "0.71.0", path = "crates/expohisto" }
 otel-arrow-dfe-filelog-checkpoint = { version = "0.71.0", path = "crates/filelog-checkpoint" }
-otel-arrow-dfe-otap = { version = "0.71.0", path = "crates/otap" }
+otel-arrow-dfe-otap = { version = "0.71.0", path = "crates/otap", default-features = false }
 otel-arrow-dfe-wasm-guest-sdk = { path = "crates/wasm-guest-sdk", default-features = false }
 otel-arrow-dfe-scraper = { version = "0.71.0", path = "crates/scraper" }
 otel-arrow-dfe-wasm-host = { path = "crates/wasm-host" }
