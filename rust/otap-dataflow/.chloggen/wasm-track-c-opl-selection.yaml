@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pipeline
+note: Add OPL-backed prepared metric selections and interest filters for WASM plugins (Position 1).
+issues: [2973, 3227]
+subtext: >-
+  Adds PreparedMetricSelection in query-engine, prepare-number-point-selection,
+  select-number-points, and register-opl-selection-interest in the experimental
+  WIT contract, plus a shared metric-start-time-core crate and WASM-calling-OPL guest plugin.

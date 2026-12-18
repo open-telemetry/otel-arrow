@@ -1,0 +1,22 @@
+[package]
+name = "metric-start-time-wasm-opl-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+metric-start-time-core = { path = "../metric-start-time-core" }
+otel-arrow-dfe-wasm-guest-sdk = { path = "../../../wasm-guest-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
