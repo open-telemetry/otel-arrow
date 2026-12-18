@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797550423905,
+  "lastUpdate": 1797553272019,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -113651,6 +113651,148 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/0822e315f280048d67d461f1f96d88a643b14639"
         },
         "date": 1797550405531,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.64,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.73,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.86,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.84,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Ekansh Gupta",
+            "username": "eKuG",
+            "email": "ekansh.gupta@dynatrace.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "7d00054a8a0e361ce59a5b9682315e098b65a811",
+          "message": "fix(go): keep resources and scopes with different attributes apart (#5082)\n\n# Change summary\n\nThe Go producer groups rows by `ResourceID` and `ScopeID`\n(`go/pkg/otel/common/otlp/ids.go`). These ids wrote attribute values as\nplain text: no value type, no escaping of the separators, nothing for an\nempty value, and the scope name and version were not delimited.\nDifferent resources or scopes could therefore get the same id; the\nproducer merged them and the attributes of the second were lost. Traces,\nlogs and metrics all use these two functions.\n\nThis change writes keys and string values (and the scope name and\nversion) with their length first, and puts a one-letter type tag before\nevery value (maps and slices keep their `{` / `[` framing). The encoding\nis now prefix-free, so two inputs that differ in any key, value, value\ntype or number of entries get different ids. Attribute order is still\nignored. The rest of the id layout is unchanged, and the existing golden\ntests (which depend on the order of resources in a batch) pass without\nedits.\n\n## Related issue\n\n* Closes #5081\n\n## Validation\n\n- New tests, all failing on `main` and passing with this change:\n- `TestIDsSeparateDifferentAttributes`: 10 pairs that used to share an\nid (string vs int, bool vs string, int vs double, string vs bytes, `\"\"`\nvs empty value, empty value vs no attribute, separators in top-level,\nnested map and slice values, map vs string that looks like a map),\nchecked for both `ResourceID` and `ScopeID`.\n- `TestScopeIDSeparatesNameAndVersion`: name `a|version:b` vs name `a` +\nversion `b|version:`.\n- `TestProducerConsumerTracesKeepsDistinctResources`: producer to\nconsumer round trip keeps two resources, each with its own span and\nattribute types.\n- `TestIDsIgnoreAttributeOrder` checks that equal attributes in a\ndifferent order (also inside a nested map) still share an id.\n- The reproduction program from #5081 now prints two resources in each\nof its four cases. In the `\"\"` vs empty-value case the encoder still\ndrops the empty-valued attribute, as before; that is separate from this\nfix.\n- The same round trip run for logs and metrics: two resources and two\nscopes each.\n- `go test ./...` in `go/` passes, except `TestWError` in `pkg/werror`,\nwhich is untouched here and fails the same way on `main` on my machine\n(macOS arm64, Go 1.27.4).\n- `make chlog-validate` passes.\n\n## User-facing changes\n\nThe Go producer (and so the Collector's `otelarrow` exporter) no longer\nmerges resources or scopes that differ only in a value type (for example\nstring `\"1\"` vs int `1`, `true` vs `\"true\"`), in an empty value, or in\nvalues containing `,` `:` `|` `{` `}`.\n\nChangelog entry:\n`go/.chloggen/fix-resource-scope-id-collisions.yaml`.",
+          "timestamp": "2026-12-17T23:15:03Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/7d00054a8a0e361ce59a5b9682315e098b65a811"
+        },
+        "date": 1797553246917,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
