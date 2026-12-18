@@ -160,6 +160,26 @@ fn wrap_staged_attrs(
     }
 }
 
+fn staged_attrs_list_bytes(attrs: &StagedAttributes) -> usize {
+    size_of::<StagedAttributes>().saturating_add(
+        attrs
+            .entries
+            .len()
+            .saturating_mul(size_of::<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>()),
+    )
+}
+
+fn charge_attr_bytes(staged_attr_bytes: &mut usize, add: usize, limit: usize) -> Result<()> {
+    let next = staged_attr_bytes.saturating_add(add);
+    if next > limit {
+        return Err(compute_err(
+            "log parser staged attributes exceed max_batch_attribute_bytes",
+        ));
+    }
+    *staged_attr_bytes = next;
+    Ok(())
+}
+
 #[derive(Clone)]
 struct CachedTemplate<'parser> {
     body: Option<CachedBody>,
@@ -480,7 +500,8 @@ impl Parser {
         drop(staged.input_strings);
         drop(staged.arena);
         if updated.timestamp {
-            let mut replacement = TimestampNanosecondBuilder::with_capacity(staged_candidates.len());
+            let mut replacement =
+                TimestampNanosecondBuilder::with_capacity(staged_candidates.len());
             for (row, candidate) in staged_candidates.iter().enumerate() {
                 budget.consume(1, size_of::<i64>()).await;
                 replacement.append_option(
@@ -595,7 +616,9 @@ impl Parser {
         };
         if updated.attributes {
             for candidate in staged_candidates {
-                budget.consume(candidate.attr_entries().len().max(1), 0).await;
+                budget
+                    .consume(candidate.attr_entries().len().max(1), 0)
+                    .await;
                 drop(candidate);
             }
         } else {
@@ -624,6 +647,9 @@ impl Parser {
         let mut updated = UpdatedFields::default();
         // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so attribute keys, repeated string values,
         // and CBOR map/slice bytes are interned once per batch without per-row allocations on hits.
+        let max_batch_attr_bytes = self.max_batch_attribute_bytes();
+        let mut staged_attr_bytes = 0usize;
+        let interned_delta = std::cell::Cell::new(0usize);
         let mut staged_strings = HashSet::<Rc<str>>::new();
         let mut intern_str = |value: &str| -> Rc<str> {
             if let Some(shared) = staged_strings.get(value) {
@@ -631,6 +657,11 @@ impl Parser {
             }
             let shared: Rc<str> = Rc::from(value);
             let _ = staged_strings.insert(Rc::clone(&shared));
+            interned_delta.set(
+                interned_delta
+                    .get()
+                    .saturating_add(value.len().saturating_add(size_of::<Rc<str>>() * 2)),
+            );
             shared
         };
         let mut staged_bytes = HashSet::<Rc<[u8]>>::new();
@@ -640,6 +671,11 @@ impl Parser {
             }
             let shared: Rc<[u8]> = Rc::from(value);
             let _ = staged_bytes.insert(Rc::clone(&shared));
+            interned_delta.set(
+                interned_delta
+                    .get()
+                    .saturating_add(value.len().saturating_add(size_of::<Rc<[u8]>>() * 2)),
+            );
             shared
         };
         let mut arena = BodyArena::default();
@@ -679,6 +715,7 @@ impl Parser {
             } else {
                 0
             };
+            let mut list_delta = 0usize;
             let outcome = match input {
                 None => Err(DataError::UnsupportedBody),
                 Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
@@ -703,7 +740,14 @@ impl Parser {
                             &mut intern_str,
                             &mut intern_bytes,
                         )
-                        .map(CachedTemplate::from_parsed)
+                        .map(|parsed| {
+                            let cached = CachedTemplate::from_parsed(parsed);
+                            if let CachedAttrs::Ready(Some(attrs)) = &cached.attributes {
+                                list_delta =
+                                    list_delta.saturating_add(staged_attrs_list_bytes(attrs));
+                            }
+                            cached
+                        })
                     });
                     template.and_then(|template| template.resolve(event_ts, observed_ts))
                 }
@@ -719,15 +763,17 @@ impl Parser {
                     .and_then(|template| {
                         let (body, timestamp, severity, fallback, attrs, explicit_attrs) =
                             template.resolve(event_ts, observed_ts)?;
-                        Ok((
-                            body,
-                            timestamp,
-                            severity,
-                            fallback,
-                            wrap_staged_attrs(attrs, explicit_attrs),
-                        ))
+                        let wrapped = wrap_staged_attrs(attrs, explicit_attrs);
+                        if let Some(attrs) = &wrapped {
+                            list_delta = list_delta.saturating_add(staged_attrs_list_bytes(attrs));
+                        }
+                        Ok((body, timestamp, severity, fallback, wrapped))
                     }),
             };
+            let attr_delta = interned_delta.replace(0).saturating_add(list_delta);
+            if attr_delta > 0 {
+                charge_attr_bytes(&mut staged_attr_bytes, attr_delta, max_batch_attr_bytes)?;
+            }
             match outcome {
                 Ok((body, timestamp, severity, fallback, attributes)) => {
                     if fallback {
@@ -3808,6 +3854,116 @@ mod tests {
         assert_eq!(
             strs.value(shared_repeats + unique_count - 1),
             format!("v{}", unique_count - 1)
+        );
+    }
+
+    /// Scenario: A batch stages wide JSON attributes both via a dictionary-shared body across 4,096 rows and via distinct native rows exceeding `max_batch_attribute_bytes`.
+    /// Guarantees: Dictionary-shared rows share one `Rc<StagedAttributes>` under a tight batch budget, while distinct rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stage_candidates_enforces_batch_attribute_memory_limit() {
+        let field_count = 512usize;
+        let obj: serde_json::Map<String, serde_json::Value> = (0..field_count)
+            .map(|i| (format!("k{i:04}"), serde_json::json!("val")))
+            .collect();
+        let wide_json = serde_json::to_string(&obj).unwrap();
+
+        let make_parser = |max_batch_attribute_bytes: usize| {
+            let config = serde_json::json!({
+                "format": "json",
+                "attributes": {"unpack_all": true},
+                "on_error": "preserve",
+                "limits": {
+                    "max_input_bytes": 65536,
+                    "max_scratch_bytes": 1048576,
+                    "max_pattern_bytes": 100,
+                    "max_compiled_regex_bytes": 1024,
+                    "max_json_depth": 4,
+                    "max_entries": 4096,
+                    "max_batch_attribute_bytes": max_batch_attribute_bytes
+                }
+            });
+            Parser::new(serde_json::from_value(config).unwrap()).unwrap()
+        };
+
+        // 4,096 dictionary-backed rows sharing one wide JSON body stage attributes once and fit in 256 KiB.
+        let dict_rows = 4096usize;
+        let dict = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0u16; dict_rows]),
+            Arc::new(StringArray::from(vec![wide_json.as_str()])),
+        )
+        .unwrap();
+        let dict_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8; dict_rows])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    dict.data_type().clone(),
+                    true,
+                )),
+                Arc::new(dict) as ArrayRef,
+            ),
+        ]);
+        let dict_times = TimestampNanosecondArray::from(vec![0; dict_rows]);
+        let parser = make_parser(256 * 1024);
+        let (staged, counts, updated) = parser
+            .stage_candidates(
+                &dict_body,
+                &dict_times,
+                &dict_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.0, [0; 7]);
+        assert!(updated.attributes);
+        let first_ptr = staged.candidates[0]
+            .attributes
+            .as_ref()
+            .map(Rc::as_ptr)
+            .unwrap();
+        assert!(
+            staged
+                .candidates
+                .iter()
+                .all(|c| c.attributes.as_ref().map(Rc::as_ptr) == Some(first_ptr)),
+            "dictionary-shared rows must share one StagedAttributes allocation"
+        );
+
+        // Distinct native rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+        let native_rows = 32usize;
+        let native_inputs: Vec<String> = (0..native_rows)
+            .map(|r| format!(r#"{{"row":"r{r}","payload":"{}"}}"#, "x".repeat(256)))
+            .collect();
+        let native_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8; native_rows])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true)),
+                Arc::new(StringArray::from(native_inputs)) as ArrayRef,
+            ),
+        ]);
+        let native_times = TimestampNanosecondArray::from(vec![0; native_rows]);
+        let tight_parser = make_parser(1024);
+        let err = tight_parser
+            .stage_candidates(
+                &native_body,
+                &native_times,
+                &native_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .err()
+            .expect("exceeding max_batch_attribute_bytes must fail staging");
+        assert!(
+            err.to_string().contains("max_batch_attribute_bytes"),
+            "unexpected error: {err}"
         );
     }
 }

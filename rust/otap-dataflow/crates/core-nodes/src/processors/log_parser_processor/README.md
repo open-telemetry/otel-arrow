@@ -235,7 +235,10 @@ a header-looking row is ordinary data and no header state survives between rows.
   instead of emitting empty data.
 
 All six positive limits are required, including limits unused by the selected
-format. `max_entries` counts JSON members and array elements or CSV fields;
+format. An optional `max_batch_attribute_bytes` limit (default `67108864`, 64 MiB)
+bounds batch-level staged attribute memory (interned attribute keys/values plus
+distinct staged attribute lists); exceeding it aborts the batch as an internal
+error without partial output. `max_entries` counts JSON members and array elements or CSV fields;
 the JSON root container has depth one. JSON configuration caps `max_json_depth`
 at 64 to bound the recursive parser stack; deeper limits fail configuration.
 Input and conservative scratch reservations

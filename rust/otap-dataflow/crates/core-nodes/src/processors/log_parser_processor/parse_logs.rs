@@ -131,6 +131,9 @@ pub(super) struct Candidate<'parser, 'input> {
     pub explicit_attrs: usize,
 }
 
+/// Default batch-level cap on staged attribute memory (64 MiB).
+pub(super) const DEFAULT_MAX_BATCH_ATTRIBUTE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Lazy DFA cache capacity for non-onepass regex patterns.
 const HYBRID_CACHE_CAPACITY: usize = 128 * 1024;
 /// Upper bound on dense DFA compilation size for small non-onepass patterns.
@@ -276,6 +279,13 @@ impl Parser {
 
     pub(super) fn format(&self) -> Format {
         self.config.format
+    }
+
+    pub(super) fn max_batch_attribute_bytes(&self) -> usize {
+        self.config
+            .limits
+            .max_batch_attribute_bytes
+            .map_or(DEFAULT_MAX_BATCH_ATTRIBUTE_BYTES, NonZeroUsize::get)
     }
 
     pub(super) fn scratch_bound(&self, input: &str) -> Result<usize, DataError> {
@@ -993,6 +1003,8 @@ pub(super) struct Limits {
     pub max_compiled_regex_bytes: NonZeroUsize,
     pub max_json_depth: NonZeroUsize,
     pub max_entries: NonZeroUsize,
+    #[serde(default)]
+    pub max_batch_attribute_bytes: Option<NonZeroUsize>,
 }
 
 impl ParseConfig {
