@@ -84,7 +84,10 @@ const GUEST_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const WASM_INSTANCE_POISONED: &str =
     "WASM plugin instance is unavailable after a previous terminal process failure";
 
-async fn with_guest_call_timeout<F: Future>(future: F, timeout: Duration) -> Result<F::Output, ()> {
+pub(crate) async fn with_guest_call_timeout<F: Future>(
+    future: F,
+    timeout: Duration,
+) -> Result<F::Output, ()> {
     // The synchronous factory blocks the pipeline runtime during initialization.
     // futures-timer's independent timer driver keeps this deadline advancing
     // without moving guest execution or store state off the pipeline thread.

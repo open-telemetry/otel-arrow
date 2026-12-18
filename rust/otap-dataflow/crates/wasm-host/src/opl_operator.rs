@@ -13,6 +13,8 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,12 +38,44 @@ use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::NumberPointFields
 use crate::columnar_kernel::{self, ColumnarKernelScratch};
 use crate::host::{HostState, add_wasi_clocks_to_linker};
 use crate::operator_bindings::WasmOperator;
-use crate::processor::ExecutionGuard;
+use crate::processor::{ExecutionGuard, with_guest_call_timeout};
 
 const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ALLOWED_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_MAX_HOSTCALL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ALLOWED_HOSTCALL_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_FUEL_PER_CALL: u64 = 200_000_000;
 const EPOCH_TICK_MS: u64 = 10;
+
+/// RAII guard that stops the background epoch-ticker thread when dropped.
+struct EpochTickerGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl EpochTickerGuard {
+    fn spawn(engine: Engine) -> QueryResult<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let _ = thread::Builder::new()
+            .name("wasm-opl-epoch-ticker".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(|e| QueryError::ExecutionError {
+                cause: format!("failed to spawn wasm epoch ticker: {e}"),
+            })?;
+        Ok(Self { stop })
+    }
+}
+
+impl Drop for EpochTickerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Configuration for [`WasmNumberPointOperatorStage`].
 #[derive(Debug, Clone)]
@@ -71,8 +105,9 @@ pub struct WasmNumberPointOperatorConfig {
 }
 
 impl WasmNumberPointOperatorConfig {
-    /// Build a default configuration for a `wasm-operator` component targeting
-    /// cumulative monotonic `Sum` datapoints with missing start times.
+    /// Build a default configuration for a `wasm-operator` component with no
+    /// predicates (`metric_type`, `metric_predicate`, and `datapoint_predicate`
+    /// default to `None`) and `SERIES_HASH | TIME_UNIX_NANO | VALUE` projected.
     #[must_use]
     pub fn new(wasm_path: PathBuf) -> Self {
         Self {
@@ -91,6 +126,37 @@ impl WasmNumberPointOperatorConfig {
             call_timeout: Duration::from_secs(5),
         }
     }
+
+    /// Validate resource limits and timeout bounds.
+    pub fn validate(&self) -> QueryResult<()> {
+        if self.max_memory_bytes == 0 || self.max_memory_bytes > MAX_ALLOWED_MEMORY_BYTES {
+            return Err(QueryError::ExecutionError {
+                cause: format!(
+                    "max_memory_bytes ({}) must be in 1..={MAX_ALLOWED_MEMORY_BYTES}",
+                    self.max_memory_bytes
+                ),
+            });
+        }
+        if self.max_hostcall_bytes == 0 || self.max_hostcall_bytes > MAX_ALLOWED_HOSTCALL_BYTES {
+            return Err(QueryError::ExecutionError {
+                cause: format!(
+                    "max_hostcall_bytes ({}) must be in 1..={MAX_ALLOWED_HOSTCALL_BYTES}",
+                    self.max_hostcall_bytes
+                ),
+            });
+        }
+        if self.execution_guard == ExecutionGuard::Fuel && self.fuel_per_call == 0 {
+            return Err(QueryError::ExecutionError {
+                cause: "fuel_per_call must be > 0 when execution_guard is Fuel".into(),
+            });
+        }
+        if self.call_timeout.is_zero() {
+            return Err(QueryError::ExecutionError {
+                cause: "call_timeout must be > 0".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// [`PipelineStage`] that drives a vectorized `world wasm-operator` guest from OPL.
@@ -104,6 +170,8 @@ pub struct WasmNumberPointOperatorStage {
     execution_guard: ExecutionGuard,
     fuel_per_call: u64,
     epoch_ticks: u64,
+    call_timeout: Duration,
+    _epoch_ticker: Option<EpochTickerGuard>,
     poisoned: bool,
 }
 
@@ -111,6 +179,8 @@ impl WasmNumberPointOperatorStage {
     /// Compile the OPL selection, instantiate the `wasm-operator` component,
     /// and invoke its `initialize` lifecycle export once.
     pub fn try_new(cfg: WasmNumberPointOperatorConfig) -> QueryResult<Self> {
+        cfg.validate()?;
+
         let metric_pred = match cfg.metric_predicate.as_deref() {
             Some(expr) if !expr.trim().is_empty() => {
                 let parsed =
@@ -154,6 +224,10 @@ impl WasmNumberPointOperatorStage {
         let engine = Engine::new(&engine_cfg).map_err(|e| QueryError::ExecutionError {
             cause: format!("failed to build wasmtime engine: {e}"),
         })?;
+        let epoch_ticker = match cfg.execution_guard {
+            ExecutionGuard::Epoch => Some(EpochTickerGuard::spawn(engine.clone())?),
+            ExecutionGuard::Fuel => None,
+        };
         let component = Component::from_file(&engine, &cfg.wasm_path).map_err(|e| {
             QueryError::ExecutionError {
                 cause: format!("failed to load wasm operator {:?}: {e}", cfg.wasm_path),
@@ -192,7 +266,8 @@ impl WasmNumberPointOperatorStage {
         store.set_hostcall_fuel(cfg.max_hostcall_bytes);
         store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
 
-        let epoch_ticks = (cfg.call_timeout.as_millis() as u64)
+        let epoch_ticks = u64::try_from(cfg.call_timeout.as_millis())
+            .unwrap_or(u64::MAX)
             .div_ceil(EPOCH_TICK_MS)
             .max(1);
         Self::arm_guard(
@@ -202,9 +277,16 @@ impl WasmNumberPointOperatorStage {
             epoch_ticks,
         )?;
 
-        let instance = futures::executor::block_on(WasmOperator::instantiate_async(
-            &mut store, &component, &linker,
+        let instance = futures::executor::block_on(with_guest_call_timeout(
+            WasmOperator::instantiate_async(&mut store, &component, &linker),
+            cfg.call_timeout,
         ))
+        .map_err(|()| QueryError::ExecutionError {
+            cause: format!(
+                "wasm operator instantiation timed out after {:?}",
+                cfg.call_timeout
+            ),
+        })?
         .map_err(|e| QueryError::ExecutionError {
             cause: format!("failed to instantiate wasm operator: {e}"),
         })?;
@@ -216,12 +298,21 @@ impl WasmNumberPointOperatorStage {
             epoch_ticks,
         )?;
         store.data_mut().begin_guest_call();
-        let init_res = futures::executor::block_on(store.run_concurrent(async |accessor| {
-            instance
-                .otel_otap_dataflow_plugin_lifecycle()
-                .call_initialize(accessor)
-                .await
-        }))
+        let init_res = futures::executor::block_on(with_guest_call_timeout(
+            store.run_concurrent(async |accessor| {
+                instance
+                    .otel_otap_dataflow_plugin_lifecycle()
+                    .call_initialize(accessor)
+                    .await
+            }),
+            cfg.call_timeout,
+        ))
+        .map_err(|()| QueryError::ExecutionError {
+            cause: format!(
+                "wasm operator initialize timed out after {:?}",
+                cfg.call_timeout
+            ),
+        })?
         .map_err(|e| QueryError::ExecutionError {
             cause: format!("wasm operator initialize trapped: {e}"),
         })?
@@ -244,6 +335,8 @@ impl WasmNumberPointOperatorStage {
             execution_guard: cfg.execution_guard,
             fuel_per_call: cfg.fuel_per_call,
             epoch_ticks,
+            call_timeout: cfg.call_timeout,
+            _epoch_ticker: epoch_ticker,
             poisoned: false,
         })
     }
@@ -306,6 +399,10 @@ impl WasmNumberPointOperatorStage {
             return Ok(otap_batch);
         }
 
+        // Retain the strictly-ascending projected row indices so the guest
+        // cannot mutate or drop rows outside the OPL predicate scope.
+        let projected_rows = slice.row_indices.clone();
+
         Self::arm_guard(
             &mut self.store,
             self.execution_guard,
@@ -325,25 +422,38 @@ impl WasmNumberPointOperatorStage {
                 value_bits: slice.value_bits,
             };
 
-        let call_res = self
-            .store
-            .run_concurrent(async |accessor| {
+        // Mark poisoned before awaiting so dropping/cancelling the future
+        // leaves the instance poisoned rather than re-entering an abandoned task.
+        self.poisoned = true;
+        let call_res = with_guest_call_timeout(
+            self.store.run_concurrent(async |accessor| {
                 self.instance
                     .otel_otap_dataflow_plugin_number_point_operator()
                     .call_apply(accessor, op_slice)
                     .await
-            })
-            .await;
+            }),
+            self.call_timeout,
+        )
+        .await;
 
         let op_mutation = match call_res {
-            Ok(Ok(plan)) => plan,
-            Ok(Err(e)) | Err(e) => {
-                self.poisoned = true;
+            Ok(Ok(Ok(plan))) => plan,
+            Ok(Ok(Err(e))) | Ok(Err(e)) => {
                 return Err(QueryError::ExecutionError {
                     cause: format!("wasm operator apply trapped: {e}"),
                 });
             }
+            Err(()) => {
+                return Err(QueryError::ExecutionError {
+                    cause: format!(
+                        "wasm operator apply timed out after {:?}",
+                        self.call_timeout
+                    ),
+                });
+            }
         };
+
+        validate_mutation_scope(&projected_rows, &op_mutation.row_indices)?;
 
         let mutation =
             crate::bindings::otel::otap_dataflow_plugin::otel_kernels::NumberPointMutation {
@@ -354,11 +464,32 @@ impl WasmNumberPointOperatorStage {
                 value_bits: op_mutation.value_bits,
             };
 
-        columnar_kernel::mutate_number_points(otap_batch, &mutation, &mut self.id_bitmap_pool)
-            .map_err(|e| QueryError::ExecutionError {
-                cause: format!("failed to apply operator mutation plan: {e}"),
-            })
+        let out =
+            columnar_kernel::mutate_number_points(otap_batch, &mutation, &mut self.id_bitmap_pool)
+                .map_err(|e| QueryError::ExecutionError {
+                    cause: format!("failed to apply operator mutation plan: {e}"),
+                })?;
+
+        self.poisoned = false;
+        Ok(out)
     }
+}
+
+/// Ensure every row index returned by the UDO belongs to the projected slice.
+fn validate_mutation_scope(projected_rows: &[u32], returned_rows: &[u32]) -> QueryResult<()> {
+    if returned_rows == projected_rows {
+        return Ok(());
+    }
+    for &row in returned_rows {
+        if projected_rows.binary_search(&row).is_err() {
+            return Err(QueryError::ExecutionError {
+                cause: format!(
+                    "wasm operator attempted to mutate row {row} outside projected OPL selection"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[async_trait(?Send)]
@@ -392,5 +523,47 @@ mod tests {
             .err()
             .expect("invalid OPL predicate must fail");
         assert!(err.to_string().contains("invalid metric_predicate OPL"));
+    }
+
+    #[test]
+    fn rejects_invalid_datapoint_predicate_and_missing_wasm() {
+        let mut cfg = WasmNumberPointOperatorConfig::new(PathBuf::from("/nonexistent.wasm"));
+        cfg.datapoint_predicate = Some("time_unix_nano == 0 && true".to_string());
+        let err = WasmNumberPointOperatorStage::try_new(cfg)
+            .err()
+            .expect("invalid datapoint predicate must fail");
+        assert!(err.to_string().contains("invalid datapoint_predicate OPL"));
+
+        let missing = WasmNumberPointOperatorConfig::new(PathBuf::from("/nonexistent.wasm"));
+        let err = WasmNumberPointOperatorStage::try_new(missing)
+            .err()
+            .expect("missing wasm must fail");
+        assert!(err.to_string().contains("failed to load wasm operator"));
+    }
+
+    #[test]
+    fn validates_resource_limits() {
+        let mut cfg = WasmNumberPointOperatorConfig::new(PathBuf::from("/nonexistent.wasm"));
+        cfg.max_memory_bytes = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.max_memory_bytes = DEFAULT_MAX_MEMORY_BYTES;
+        cfg.execution_guard = ExecutionGuard::Fuel;
+        cfg.fuel_per_call = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.fuel_per_call = 100;
+        cfg.call_timeout = Duration::ZERO;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_mutation_scope_enforces_projected_rows() {
+        let projected = [2u32, 5, 9];
+        assert!(validate_mutation_scope(&projected, &[2, 5, 9]).is_ok());
+        assert!(validate_mutation_scope(&projected, &[2, 9]).is_ok());
+        let err = validate_mutation_scope(&projected, &[2, 4, 9])
+            .expect_err("row 4 outside projected selection must fail");
+        assert!(err.to_string().contains("outside projected OPL selection"));
     }
 }
