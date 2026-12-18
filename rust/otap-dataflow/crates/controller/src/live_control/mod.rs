@@ -559,7 +559,15 @@ impl<
                 return true;
             }
 
+            // Global dispatch reconciles a closed sender outside the lock. Only
+            // a clean exit may disappear before that check. Launch admission is
+            // closed, so retained failures are bounded by the shutdown snapshot.
             matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                || (state.global_shutdown_requested
+                    && matches!(
+                        instance.lifecycle,
+                        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(_))
+                    ))
         });
         true
     }

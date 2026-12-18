@@ -13660,3 +13660,67 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
 }
+
+/// Scenario: a producer exits during shutdown dispatch without a rollout retaining its record.
+/// Guarantees: a clean exit satisfies the request, but a failed exit reaches the caller without skipping other producers.
+#[test]
+fn global_shutdown_preserves_exit_outcome_during_send() {
+    struct ExitingSender {
+        runtime: std::sync::Weak<ControllerRuntime<()>>,
+        key: DeployedPipelineKey,
+        exit: RuntimeInstanceExit,
+    }
+    impl PipelineAdminSender for ExitingSender {
+        fn try_send_shutdown(&self, _: Instant, _: String) -> Result<(), EngineError> {
+            self.runtime
+                .upgrade()
+                .expect("controller still running")
+                .note_instance_exit(self.key.clone(), self.exit.clone());
+            Err(EngineError::RuntimeMsgError {
+                error: "channel closed after exit".into(),
+            })
+        }
+    }
+    for exit in [
+        RuntimeInstanceExit::Success,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    ] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        register_runtime_instance_with_sender(
+            &runtime,
+            key.clone(),
+            Arc::new(ExitingSender {
+                runtime: Arc::downgrade(&runtime),
+                key,
+                exit: exit.clone(),
+            }),
+            RuntimeInstanceLifecycle::Active,
+        );
+        let other = deployed_key("g1", "p2", 0, 0);
+        let (sender, received) = notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            other.clone(),
+            sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let result = runtime.request_shutdown_all(60);
+        runtime.note_instance_exit(other, RuntimeInstanceExit::Success);
+        assert!(runtime.wait_for_global_shutdown_completion());
+        assert_eq!(received.try_recv().as_deref(), Ok("global shutdown"));
+        assert!(runtime.all_instances_exited());
+        match exit {
+            RuntimeInstanceExit::Success => {
+                result.expect("a clean exit satisfies the shutdown request");
+                assert!(runtime.take_runtime_error().is_none());
+            }
+            RuntimeInstanceExit::Error(error) => {
+                let Err(ControlPlaneError::Internal { message }) = result else {
+                    panic!("dispatch must report the failed exit: {result:?}");
+                };
+                assert!(message.contains(&error.message), "{message}");
+            }
+        }
+    }
+}
