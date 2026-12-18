@@ -8097,6 +8097,7 @@ dependencies = [
  "pretty_assertions",
  "prost 0.14.6",
  "prost-types 0.14.6",
+ "rcgen",
  "reqwest 0.13.5",
  "rustls",
  "rustls-native-certs",

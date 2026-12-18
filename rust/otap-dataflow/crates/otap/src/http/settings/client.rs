@@ -294,7 +294,11 @@ impl HttpClientSettings {
                 // Reject a certificate/key that do not form a matching pair,
                 // so a misconfiguration fails fast at build time rather than at
                 // connect time (matches the gRPC exporter behavior).
-                crate::tls_utils::validate_client_keys_match(&cert_pem, &key_pem)?;
+                crate::tls_utils::validate_client_keys_match(
+                    &cert_pem,
+                    &key_pem,
+                    tls.config.strict_identity_validation,
+                )?;
 
                 // Combine cert and key into PEM format for Identity
                 let mut identity_pem = cert_pem;
@@ -389,6 +393,7 @@ mod tests {
                     cert_pem: Some(cert.cert_pem),
                     key_file: None,
                     key_pem: Some(other.key_pem),
+                    strict_identity_validation: false,
                     reload_interval: None,
                 },
                 ca_file: None,
