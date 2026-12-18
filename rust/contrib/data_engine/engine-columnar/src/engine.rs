@@ -5,6 +5,7 @@
 
 use std::{
     cell::RefCell,
+    collections::hash_map::Entry,
     fmt::{Debug, Display, Write},
 };
 
@@ -15,8 +16,10 @@ use otel_arrow_contrib_data_engine_expressions::*;
 use crate::{
     engine_diagnostic::{ColumnarEngineDiagnostic, ColumnarEngineDiagnosticLevel},
     execution_context::ExecutionContext,
+    logical_expressions::execute_logical_expression,
     resolved_value::*,
     scalars::execute_scalar_expression,
+    selection::capture_selector_values,
     *,
 };
 
@@ -206,9 +209,277 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
         for expression in pipeline.get_expressions() {
             match expression {
-                DataExpression::Discard(_) => todo!(),
+                DataExpression::Discard(d) => {
+                    if current_batch_record_count == 0 {
+                        execution_context.add_diagnostic_if_enabled(
+                            ColumnarEngineDiagnosticLevel::Verbose,
+                            d,
+                            || "No records to discard".into(),
+                        );
+                        continue;
+                    }
+                    if let Some(predicate) = d.get_predicate() {
+                        match execute_logical_expression(&execution_context, predicate) {
+                            ResolvedLogicalValue::Single(single) => {
+                                if let Some(true) = single {
+                                    execution_context.add_diagnostic_if_enabled(
+                                        ColumnarEngineDiagnosticLevel::Verbose,
+                                        d,
+                                        || "All records included".into(),
+                                    );
+                                    continue;
+                                }
+                            }
+                            ResolvedLogicalValue::Array {
+                                data_type: _,
+                                values,
+                            } => {
+                                let mut state =
+                                    execution_context.into_parts().expect("has records").into();
+
+                                factory.apply(
+                                    &ColumnarEngineDiagnosticReceiverImpl::new(
+                                        diagnostic_level,
+                                        &self.diagnostics,
+                                    ),
+                                    d,
+                                    &mut state,
+                                    &mut batches,
+                                );
+
+                                factory.filter(&mut state, &mut batches, &values);
+
+                                let new_records = factory.create(None, &batches);
+
+                                let dropped_count = current_batch_record_count - new_records.len();
+
+                                execution_context = ExecutionContext::new(
+                                    diagnostic_level,
+                                    &self.diagnostics,
+                                    pipeline,
+                                    &self.global_variables,
+                                    Some(new_records),
+                                );
+
+                                current_batch_record_count -= dropped_count;
+                                self.dropped_record_count += dropped_count;
+
+                                execution_context.add_diagnostic_if_enabled(
+                                    ColumnarEngineDiagnosticLevel::Info,
+                                    d,
+                                    || format!("Dropped {dropped_count} record(s)"),
+                                );
+
+                                continue;
+                            }
+                        }
+                    }
+
+                    execution_context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Info,
+                        d,
+                        || "All records dropped".into(),
+                    );
+
+                    self.dropped_record_count += current_batch_record_count;
+
+                    return;
+                }
                 DataExpression::Summary(_) => todo!(),
-                DataExpression::Transform(_) => todo!(),
+                DataExpression::Transform(t) => {
+                    match t {
+                        TransformExpression::Move(_) => todo!(),
+                        TransformExpression::ReduceMap(_) => todo!(),
+                        TransformExpression::Remove(_) => todo!(),
+                        TransformExpression::RemoveMapKeys(_) => todo!(),
+                        TransformExpression::RenameMapKeys(_) => todo!(),
+                        TransformExpression::Scale(_) => todo!(),
+                        TransformExpression::Set(s) => {
+                            let value =
+                                match execute_scalar_expression(&execution_context, s.get_source())
+                                {
+                                    ResolvedScalarValue::Single(s) => {
+                                        ResolvedSingleOrDictionaryValue::Single(s)
+                                    }
+                                    ResolvedScalarValue::Dictionary(d) => {
+                                        ResolvedSingleOrDictionaryValue::Dictionary(d)
+                                    }
+                                    ResolvedScalarValue::Table(_) => {
+                                        // In order to set a table it needs to be converted to a map per record
+                                        todo!()
+                                    }
+                                };
+
+                            match s.get_destination() {
+                                MutableValueExpression::Source(s) => {
+                                    let (key_data_type, key_count) =
+                                        match execution_context.get_records() {
+                                            Some(r) => (r.get_key_data_type(), r.len()),
+                                            None => {
+                                                execution_context.add_diagnostic_if_enabled(
+                                                    ColumnarEngineDiagnosticLevel::Warn,
+                                                    s,
+                                                    || "Source could not be found".into(),
+                                                );
+                                                continue;
+                                            }
+                                        };
+
+                                    let path = match capture_selector_values(
+                                        &execution_context,
+                                        s.get_value_accessor().get_selectors(),
+                                    ) {
+                                        Ok(p) => p,
+                                        Err(()) => {
+                                            execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Warn,
+                                                s,
+                                                || "Destination path could not be resolved".into(),
+                                            );
+                                            continue;
+                                        }
+                                    };
+
+                                    if path.is_empty() {
+                                        execution_context.add_diagnostic_if_enabled(
+                                            ColumnarEngineDiagnosticLevel::Warn,
+                                            s,
+                                            || "Source cannot be set directly".into(),
+                                        );
+                                        continue;
+                                    }
+
+                                    let root = &path[0];
+                                    let path = &path[1..];
+
+                                    let write_result = execution_context
+                                        .get_records_mut()
+                                        .expect("has records")
+                                        .set_values(
+                                            &ColumnarEngineDiagnosticReceiverImpl::new(
+                                                diagnostic_level,
+                                                &self.diagnostics,
+                                            ),
+                                            expression,
+                                            root,
+                                            path,
+                                            None,
+                                            value.into_dictionary(key_data_type, key_count),
+                                        );
+
+                                    match write_result {
+                                        ColumnarRecordsWriteResult::Success => {
+                                            execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Verbose,
+                                                s,
+                                                || "Data set on Source".into(),
+                                            );
+                                        }
+                                        ColumnarRecordsWriteResult::PartialSuccess => {
+                                            execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Info,
+                                                s,
+                                                || "Data partially set on Source".into(),
+                                            );
+                                        }
+                                        ColumnarRecordsWriteResult::NotFound => {
+                                            execution_context.add_diagnostic_if_enabled(
+                                            ColumnarEngineDiagnosticLevel::Warn,
+                                            s,
+                                            || "Data could not be set on Source because path could not be found".into(),
+                                        );
+                                        }
+                                    }
+                                }
+                                MutableValueExpression::Variable(v) => {
+                                    let variable_name = v.get_name().get_value();
+
+                                    let path = match capture_selector_values(
+                                        &execution_context,
+                                        v.get_value_accessor().get_selectors(),
+                                    ) {
+                                        Ok(p) => p,
+                                        Err(()) => {
+                                            execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Warn,
+                                                v,
+                                                || "Destination path could not be resolved".into(),
+                                            );
+                                            continue;
+                                        }
+                                    };
+
+                                    let mut variables =
+                                        execution_context.get_variables().get_local_variables_mut();
+
+                                    if path.is_empty() {
+                                        match variables.entry(variable_name.into()) {
+                                            Entry::Vacant(vacant) => {
+                                                vacant.insert(value);
+
+                                                execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Verbose,
+                                                v,
+                                                || format!("Local variable '{variable_name}' defined"));
+
+                                                continue;
+                                            }
+                                            Entry::Occupied(mut o) => {
+                                                // todo: should this respect key filter?
+                                                o.insert(value);
+                                            }
+                                        }
+                                    } else {
+                                        let variable = match variables.get_mut(variable_name) {
+                                            None => {
+                                                execution_context.add_diagnostic_if_enabled(
+                                                ColumnarEngineDiagnosticLevel::Warn,
+                                                v,
+                                                || format!("Cannot access into empty '{variable_name}' variable"),
+                                            );
+                                                continue;
+                                            }
+                                            Some(v) => v,
+                                        };
+
+                                        match variable {
+                                        ResolvedSingleOrDictionaryValue::Single(v) => {
+                                            match value {
+                                                ResolvedSingleOrDictionaryValue::Single(value) => v.with_value_and_path(
+                                                    &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
+                                                    &path,
+                                                    value
+                                                ),
+                                                ResolvedSingleOrDictionaryValue::Dictionary(value) => {
+                                                    *variable = ResolvedSingleOrDictionaryValue::Dictionary(v.clone().into_dictionary(value.keys().data_type(), value.keys().len()).with_values_and_path(
+                                                        &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
+                                                        None,
+                                                        &path,
+                                                        &value))
+                                                }
+                                            }
+                                        }
+                                        ResolvedSingleOrDictionaryValue::Dictionary(d) => {
+                                            *d = d.clone().with_values_and_path(
+                                                &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
+                                                None,
+                                                &path,
+                                                &value.into_dictionary(d.keys().data_type(), d.keys().len()))
+                                        }
+                                    };
+                                    }
+
+                                    execution_context.add_diagnostic_if_enabled(
+                                        ColumnarEngineDiagnosticLevel::Verbose,
+                                        v,
+                                        || format!("Local variable '{variable_name}' updated"),
+                                    );
+                                }
+                                MutableValueExpression::Argument(_) => todo!(),
+                            }
+                        }
+                    }
+                }
                 DataExpression::Branch(_) => todo!(),
                 DataExpression::Output(_) => todo!(),
             }
@@ -370,4 +641,378 @@ fn write_diagnostics(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow::array::{AsArray, Int64Array, StringArray};
+    use arrow::datatypes::*;
+
+    use crate::test_helpers::*;
+
+    use super::*;
+
+    fn integer(value: i64) -> ScalarExpression {
+        ScalarExpression::Static(StaticScalarExpression::Integer(
+            IntegerScalarExpression::new(QueryLocation::new_fake(), value),
+        ))
+    }
+
+    fn accessor(path: &[&str]) -> ValueAccessor {
+        ValueAccessor::new_with_selectors(
+            path.iter()
+                .map(|key| {
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), *key),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    fn source(path: &[&str]) -> SourceScalarExpression {
+        SourceScalarExpression::new(QueryLocation::new_fake(), accessor(path))
+    }
+
+    fn variable(name: &str, path: &[&str]) -> VariableScalarExpression {
+        VariableScalarExpression::new(
+            QueryLocation::new_fake(),
+            StringScalarExpression::new(QueryLocation::new_fake(), name),
+            accessor(path),
+        )
+    }
+
+    fn set(value: ScalarExpression, destination: MutableValueExpression) -> DataExpression {
+        DataExpression::Transform(TransformExpression::Set(SetTransformExpression::new(
+            QueryLocation::new_fake(),
+            value,
+            destination,
+        )))
+    }
+
+    fn run<'a>(engine: &'a ColumnarEngine, ids: &[i64]) -> ColumnarEngineResults<'a, 2> {
+        run_records(
+            engine,
+            TestRecords::new().with_ids(Int64Array::from_iter_values(ids.iter().copied())),
+        )
+    }
+
+    fn run_records<'a>(
+        engine: &'a ColumnarEngine,
+        mut records: TestRecords<'a>,
+    ) -> ColumnarEngineResults<'a, 2> {
+        let mut batch = engine.begin_batch();
+        batch.push_records(
+            &TestRecordsFactory {},
+            records.to_batches(
+                &ColumnarEngineDiagnosticReceiverImpl::new(
+                    batch.engine.diagnostic_level,
+                    &batch.diagnostics,
+                )
+                .bind(batch.engine.get_pipeline()),
+            ),
+        );
+        batch.flush()
+    }
+
+    fn only_records<'a>(results: &'a ColumnarEngineResults<'_, 2>) -> &'a RecordBatch {
+        let [batches] = results.included_batches.as_slice() else {
+            panic!("expected exactly one included batch");
+        };
+        batches[0].as_ref().expect("has records")
+    }
+
+    fn assert_attribute(records: &RecordBatch, name: &str, expected: &[Option<&str>]) {
+        let column = records
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("missing column '{name}'"))
+            .as_dictionary::<UInt16Type>()
+            .downcast_dict::<StringArray>()
+            .expect("string dictionary");
+        assert_eq!(column.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// Scenario: A single Set expression writes a string literal to a new attribute.
+    /// Guarantees: Every input row receives the same value without changing the existing IDs.
+    #[test]
+    fn test_engine_sets_scalar_attribute() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::String(StringScalarExpression::new(
+                QueryLocation::new_fake(),
+                "production",
+            ))),
+            MutableValueExpression::Source(source(&["environment"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[20, 10]);
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 0);
+        let records = only_records(&results);
+        let ids = records
+            .column_by_name("ids")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(ids.values().as_ref(), &[20, 10]);
+        assert_attribute(
+            records,
+            "environment",
+            &[Some("production"), Some("production")],
+        );
+    }
+
+    /// Scenario: Set evaluates str_len on an existing string attribute with repeated, empty, multibyte, and null values.
+    /// Guarantees: The new attribute stores per-row character counts, preserves nulls, and leaves the input attribute unchanged.
+    #[test]
+    fn test_engine_enriches_records_with_string_lengths() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Length(LengthScalarExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(source(&["message"])),
+            )),
+            MutableValueExpression::Source(source(&["message_length"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let messages = build_dictionary(
+            vec![Some(0), Some(1), None, Some(0), Some(2)],
+            ["hello", "\u{e9}", ""]
+                .into_iter()
+                .map(|value| ValueOrRef::String(StringValueOrRef::new_ref(value)))
+                .collect(),
+        );
+        let results = run_records(
+            &engine,
+            TestRecords::new().with_values(HashMap::from([("message".into(), messages)])),
+        );
+
+        assert_eq!(results.included_record_count, 5);
+        assert_eq!(results.dropped_record_count, 0);
+        let records = only_records(&results);
+        assert_attribute(
+            records,
+            "message",
+            &[Some("hello"), Some("\u{e9}"), None, Some("hello"), Some("")],
+        );
+        assert_attribute(
+            records,
+            "message_length",
+            &[Some("5"), Some("1"), None, Some("5"), Some("0")],
+        );
+    }
+
+    /// Scenario: A batch initializes a scalar global and assigns it to a source field.
+    /// Guarantees: The initialized value is broadcast to every record without dropping any rows.
+    #[test]
+    fn test_engine_with_initialization() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_global_variable("gvar1", integer(42));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("gvar1", &[])),
+            MutableValueExpression::Source(source(&["tag"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[1, 2]);
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 0);
+        assert_attribute(only_records(&results), "tag", &[Some("42"), Some("42")]);
+    }
+
+    /// Scenario: Set copies IDs to an attribute, discard matches one ID, and a later set reads the filtered attribute.
+    /// Guarantees: Only matching rows are dropped; earlier writes survive filtering in order and are visible to later expressions.
+    #[test]
+    fn test_engine_filters_rows_between_source_writes() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Source(source(&["before"])),
+        ));
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["before"])),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[30, 20, 10, 20]);
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 2);
+        let records = only_records(&results);
+        let ids = records
+            .column_by_name("ids")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(ids.values().as_ref(), &[30, 10]);
+        assert_attribute(records, "before", &[Some("30"), Some("10")]);
+        assert_attribute(records, "after", &[Some("30"), Some("10")]);
+    }
+
+    /// Scenario: A row-wise discard predicate matches every record in the batch.
+    /// Guarantees: The engine counts every record as dropped and omits the empty batch from results.
+    #[test]
+    fn test_engine_row_wise_discard_drops_all_records() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[20, 20]);
+
+        assert_eq!(results.included_record_count, 0);
+        assert_eq!(results.dropped_record_count, 2);
+        assert!(results.included_batches.is_empty());
+    }
+
+    /// Scenario: A discard predicate is always false, always true, or absent.
+    /// Guarantees: False keeps every record and permits later writes; true or absent drops all records and stops evaluation.
+    #[test]
+    fn test_engine_discard_scalar_and_unconditional() {
+        for predicate in [Some(false), Some(true), None] {
+            let mut pipeline = PipelineExpressionBuilder::new("");
+            let mut discard = DiscardDataExpression::new(QueryLocation::new_fake());
+            if let Some(value) = predicate {
+                discard = discard.with_predicate(LogicalExpression::Scalar(
+                    ScalarExpression::Static(StaticScalarExpression::Boolean(
+                        BooleanScalarExpression::new(QueryLocation::new_fake(), value),
+                    )),
+                ));
+            }
+            pipeline.push_expression(DataExpression::Discard(discard));
+            pipeline.push_expression(set(
+                integer(7),
+                MutableValueExpression::Source(source(&["after"])),
+            ));
+            let engine = ColumnarEngine::new_with_options(
+                pipeline.build().unwrap(),
+                ColumnarEngineOptions::new()
+                    .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Verbose),
+            );
+            let results = run(&engine, &[1, 2]);
+
+            if predicate == Some(false) {
+                assert_eq!(results.included_record_count, 2);
+                assert_eq!(results.dropped_record_count, 0);
+                assert_attribute(only_records(&results), "after", &[Some("7"), Some("7")]);
+            } else {
+                assert_eq!(results.included_record_count, 0);
+                assert_eq!(results.dropped_record_count, 2);
+                assert!(results.included_batches.is_empty());
+                assert!(
+                    !results
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| { diagnostic.get_message() == "Data set on Source" })
+                );
+            }
+        }
+    }
+
+    /// Scenario: A local map is updated with a scalar and then with per-row data before the variable is replaced.
+    /// Guarantees: Scalar updates broadcast, per-row updates preserve row-specific values and other fields, and replacing the variable clears its old value.
+    #[test]
+    fn test_engine_updates_and_replaces_local_variable() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
+                QueryLocation::new_fake(),
+                HashMap::new(),
+            ))),
+            MutableValueExpression::Variable(variable("local", &[])),
+        ));
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Variable(variable("local", &["flag"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("local", &["flag"])),
+            MutableValueExpression::Source(source(&["initial_flag"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Variable(variable("local", &["id"])),
+        ));
+        pipeline.push_expression(set(
+            integer(8),
+            MutableValueExpression::Variable(variable("local", &["flag"])),
+        ));
+        for name in ["id", "flag"] {
+            pipeline.push_expression(set(
+                ScalarExpression::Variable(variable("local", &[name])),
+                MutableValueExpression::Source(source(&[name])),
+            ));
+        }
+        pipeline.push_expression(set(
+            integer(9),
+            MutableValueExpression::Variable(variable("local", &[])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("local", &[])),
+            MutableValueExpression::Source(source(&["replacement"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[20, 10]);
+        let records = only_records(&results);
+
+        assert_attribute(records, "initial_flag", &[Some("7"), Some("7")]);
+        assert_attribute(records, "id", &[Some("20"), Some("10")]);
+        assert_attribute(records, "flag", &[Some("8"), Some("8")]);
+        assert_attribute(records, "replacement", &[Some("9"), Some("9")]);
+    }
+
+    /// Scenario: Set targets the source root, a missing source path, and a nested path on an undefined variable.
+    /// Guarantees: Invalid destinations warn without mutating records or preventing subsequent valid writes.
+    #[test]
+    fn test_engine_warns_and_continues_after_invalid_set_destinations() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        for destination in [
+            MutableValueExpression::Source(source(&[])),
+            MutableValueExpression::Source(source(&["missing", "key"])),
+            MutableValueExpression::Variable(variable("missing", &["key"])),
+            MutableValueExpression::Source(source(&["valid"])),
+        ] {
+            pipeline.push_expression(set(integer(7), destination));
+        }
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[1]);
+        let warnings: Vec<_> = results
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.get_diagnostic_level() == ColumnarEngineDiagnosticLevel::Warn
+            })
+            .map(|diagnostic| diagnostic.get_message())
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "Source cannot be set directly",
+                "Cannot access into empty 'missing'",
+                "Data could not be set on Source because path could not be found",
+                "Cannot access into empty 'missing' variable",
+            ],
+        );
+        let records = only_records(&results);
+        assert!(records.column_by_name("missing").is_none());
+        assert_attribute(records, "valid", &[Some("7")]);
+    }
 }
