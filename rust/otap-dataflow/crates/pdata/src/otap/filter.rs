@@ -628,7 +628,7 @@ pub fn build_uint16_id_filter(
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
         && (id_set.len() as usize) <= ID_SET_MAX_LENGTH_THRESHOLD
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt16Array::new_scalar(id as u16);
@@ -645,7 +645,9 @@ pub fn build_uint16_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
-        Ok(combined_id_filter)
+        // rows with a null id compare as null, collapse them to false so the
+        // filter can be safely negated for exclude rules
+        Ok(nulls_to_false(&combined_id_filter))
     } else {
         // convert id to something we can iterate through
         // iterate through and check if id is in the id_set if so then we append true to boolean builder if not then false
@@ -704,7 +706,7 @@ pub fn build_uint32_id_filter(
     if (id_column.len() >= ID_COLUMN_LENGTH_MIN_THRESHOLD)
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt32Array::new_scalar(id);
@@ -721,7 +723,9 @@ pub fn build_uint32_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
-        Ok(combined_id_filter)
+        // rows with a null id compare as null, collapse them to false so the
+        // filter can be safely negated for exclude rules
+        Ok(nulls_to_false(&combined_id_filter))
     } else {
         // convert id to something we can iterate through
         // iterate through and check if id is in the id_set if so then we append true to boolean builder if not then false
@@ -2696,5 +2700,49 @@ mod tests {
         let mut bitmap = bitmap_from(&[1, 2, 3]);
         bitmap.clear();
         assert_eq!(bitmap.iter().count(), 0);
+    }
+
+    /// Scenario: a large u16 id column (above ID_COLUMN_LENGTH_MIN_THRESHOLD) where
+    /// only a few ids match, so the scalar-compare path is taken; one row has a null id.
+    /// Guarantees: the filter has no nulls, non-matching rows are false, so negating
+    /// it for an exclude rule keeps them.
+    #[test]
+    fn test_build_uint16_id_filter_large_column_has_no_nulls() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let ids: Vec<Option<u16>> = (0..len)
+            .map(|i| if i == 5 { None } else { Some((i % 50) as u16) })
+            .collect();
+        let id_column: ArrayRef = Arc::new(UInt16Array::from(ids.clone()));
+        let id_set = RoaringBitmap::from_iter([1u32]);
+
+        let filter = build_uint16_id_filter(&id_column, &id_set).unwrap();
+        assert_eq!(filter.null_count(), 0);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(filter.value(i), *id == Some(1), "row {i}");
+        }
+        let excluded = arrow::compute::not(&filter).unwrap();
+        assert_eq!(excluded.true_count(), len - filter.true_count());
+    }
+
+    /// Scenario: a large u32 id column (above ID_COLUMN_LENGTH_MIN_THRESHOLD) where
+    /// only a few ids match, so the scalar-compare path is taken; one row has a null id.
+    /// Guarantees: the filter has no nulls, non-matching rows are false, so negating
+    /// it for an exclude rule keeps them.
+    #[test]
+    fn test_build_uint32_id_filter_large_column_has_no_nulls() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let ids: Vec<Option<u32>> = (0..len)
+            .map(|i| if i == 5 { None } else { Some((i % 50) as u32) })
+            .collect();
+        let id_column: ArrayRef = Arc::new(UInt32Array::from(ids.clone()));
+        let id_set = RoaringBitmap::from_iter([1u32]);
+
+        let filter = build_uint32_id_filter(&id_column, &id_set).unwrap();
+        assert_eq!(filter.null_count(), 0);
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(filter.value(i), *id == Some(1), "row {i}");
+        }
+        let excluded = arrow::compute::not(&filter).unwrap();
+        assert_eq!(excluded.true_count(), len - filter.true_count());
     }
 }
