@@ -1,0 +1,6 @@
+change_type: breaking
+component: otap
+note: Reject non-regular files when loading TLS and credential material.
+issues: [5168]
+subtext: |
+  Migration: Replace FIFO or pipe-backed `/dev/fd/N` certificate, key, or credential paths with regular files. Symlinks remain supported when their target is a regular file.
