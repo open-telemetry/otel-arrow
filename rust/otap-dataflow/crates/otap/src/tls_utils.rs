@@ -8,6 +8,7 @@ use notify::{Event, RecursiveMode, Watcher};
 use otel_arrow_dfe_config::tls::TlsClientConfig;
 use otel_arrow_dfe_config::tls::TlsServerConfig;
 use otel_arrow_dfe_telemetry::{otel_debug, otel_error, otel_info, otel_warn};
+use parking_lot::Mutex;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -19,7 +20,7 @@ use rustls::{
 };
 use rustls_native_certs::load_native_certs;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{PrivateKeyDer, UnixTime};
+use rustls_pki_types::{PrivateKeyDer, SubjectPublicKeyInfoDer, UnixTime};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io;
@@ -32,6 +33,8 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::OnceCell;
 use tonic::transport::{Certificate, ClientTlsConfig};
 use tonic::transport::{Identity, ServerTlsConfig};
+use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::x509::X509Version;
 
 /// Maximum allowed size for TLS certificate and key files (4MB).
 /// This limit is chosen to be generous enough for typical certificate chains (which are usually < 10KB)
@@ -279,22 +282,22 @@ impl ClientTlsFilePaths {
         };
 
         let mut projected_generations = Vec::new();
-        pin_projected_path(&mut paths.ca, &mut projected_generations).await?;
-        pin_projected_path(&mut paths.cert, &mut projected_generations).await?;
-        pin_projected_path(&mut paths.key, &mut projected_generations).await?;
+        for path in [&mut paths.ca, &mut paths.cert, &mut paths.key]
+            .into_iter()
+            .flatten()
+        {
+            *path = pin_projected_path(path, &mut projected_generations).await?;
+        }
         Ok(paths)
     }
 }
 
 async fn pin_projected_path(
-    path: &mut Option<PathBuf>,
+    configured_path: &Path,
     projected_generations: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<(), io::Error> {
-    let Some(configured_path) = path.as_ref() else {
-        return Ok(());
-    };
+) -> Result<PathBuf, io::Error> {
     let Some(root) = projected_volume_root(configured_path).await? else {
-        return Ok(());
+        return Ok(configured_path.to_path_buf());
     };
     let relative = safe_relative_path(configured_path, &root).ok_or_else(|| {
         io::Error::new(
@@ -316,8 +319,7 @@ async fn pin_projected_path(
         projected_generations.push((root, generation.clone()));
         generation
     };
-    *path = Some(generation_dir.join(relative));
-    Ok(())
+    Ok(generation_dir.join(relative))
 }
 
 /// Finds the projected-volume root whose top-level entry points through
@@ -750,23 +752,72 @@ pub(crate) fn validate_client_keys_match(cert_pem: &[u8], key_pem: &[u8]) -> Res
         .load_private_key(key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let leaf = certs
+    let certified_key = CertifiedKey::new(certs, signing_key);
+    validate_certified_key_match(&certified_key, provider, "client", false)
+}
+
+/// Checks that the leaf certificate and signing key match.
+///
+/// With `tolerate_legacy_leaf`, X.509 v1/v2 leaves that WebPKI cannot parse are
+/// still checked against their independently parsed public key.
+fn validate_certified_key_match(
+    certified_key: &CertifiedKey,
+    provider: &rustls::crypto::CryptoProvider,
+    context: &str,
+    tolerate_legacy_leaf: bool,
+) -> Result<(), io::Error> {
+    let leaf = certified_key
+        .cert
         .first()
-        .expect("collect_pem_certificate_chain rejects empty chains")
-        .clone();
-    let certified_key = CertifiedKey::new(certs, Arc::clone(&signing_key));
+        .expect("collect_pem_certificate_chain rejects empty chains");
     match certified_key.keys_match() {
         Ok(()) => return Ok(()),
         Err(RustlsError::InconsistentKeys(InconsistentKeys::KeyMismatch)) => {
-            return Err(client_key_mismatch_error());
+            return Err(key_mismatch_error(context));
         }
         Err(RustlsError::InconsistentKeys(InconsistentKeys::Unknown)) => {}
         Err(error) => {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            let Some(leaf_spki) = legacy_leaf_public_key(leaf, tolerate_legacy_leaf) else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            };
+            if certified_key
+                .key
+                .public_key()
+                .is_some_and(|key_spki| key_spki.as_ref() == leaf_spki.as_ref())
+            {
+                return Ok(());
+            }
+            // Differently encoded but equivalent keys are resolved by the signature probe.
         }
     }
 
-    validate_client_key_with_probe(&leaf, signing_key.as_ref(), provider)
+    validate_key_with_probe(
+        leaf,
+        certified_key.key.as_ref(),
+        provider,
+        context,
+        tolerate_legacy_leaf,
+    )
+}
+
+/// Returns the public key of an X.509 v1/v2 leaf when legacy leaves are tolerated.
+fn legacy_leaf_public_key<'a>(
+    leaf: &'a CertificateDer<'_>,
+    tolerate_legacy_leaf: bool,
+) -> Option<SubjectPublicKeyInfoDer<'a>> {
+    if !tolerate_legacy_leaf {
+        return None;
+    }
+    match X509Certificate::from_der(leaf.as_ref()) {
+        Ok((remaining, certificate))
+            if remaining.is_empty() && certificate.version() != X509Version::V3 =>
+        {
+            Some(SubjectPublicKeyInfoDer::from(
+                certificate.tbs_certificate.subject_pki.raw,
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn collect_pem_certificate_chain(
@@ -805,15 +856,23 @@ fn validate_client_certificate_chain(certs: &[CertificateDer<'static>]) -> Resul
     Ok(())
 }
 
-fn validate_client_key_with_probe(
+enum ProbeVerifier<'a> {
+    EndEntity(Box<webpki::EndEntityCert<'a>>),
+    RawPublicKey(webpki::RawPublicKeyEntity<'a>),
+}
+
+fn validate_key_with_probe(
     leaf: &CertificateDer<'_>,
     signing_key: &dyn SigningKey,
     provider: &rustls::crypto::CryptoProvider,
+    context: &str,
+    tolerate_legacy_leaf: bool,
 ) -> Result<(), io::Error> {
     let algorithms = &provider.signature_verification_algorithms;
     let Some(signer) = signing_key.choose_scheme(&algorithms.supported_schemes()) else {
         otel_debug!(
-            "tls.client_keys_match.skipped",
+            "tls.keys_match.skipped",
+            context,
             message =
                 "private key has no verifiable signature scheme; skipping cert/key match check"
         );
@@ -825,15 +884,24 @@ fn validate_client_key_with_probe(
         .sign(PROBE)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let cert = match webpki::EndEntityCert::try_from(leaf) {
-        Ok(cert) => cert,
+    let legacy_spki;
+    let verifier = match webpki::EndEntityCert::try_from(leaf) {
+        Ok(cert) => ProbeVerifier::EndEntity(Box::new(cert)),
         Err(error) => {
-            otel_debug!(
-                "tls.client_keys_match.skipped",
-                error = ?error,
-                message = "WebPKI could not parse client certificate; skipping match check"
-            );
-            return Ok(());
+            legacy_spki = legacy_leaf_public_key(leaf, tolerate_legacy_leaf);
+            let raw_key = legacy_spki
+                .as_ref()
+                .and_then(|spki| webpki::RawPublicKeyEntity::try_from(spki).ok());
+            let Some(raw_key) = raw_key else {
+                otel_debug!(
+                    "tls.keys_match.skipped",
+                    context,
+                    error = ?error,
+                    message = "WebPKI could not parse certificate; skipping match check"
+                );
+                return Ok(());
+            };
+            ProbeVerifier::RawPublicKey(raw_key)
         }
     };
     let matching_algorithms = algorithms
@@ -844,26 +912,31 @@ fn validate_client_key_with_probe(
     let mut attempted_verification = false;
     for algorithm in matching_algorithms {
         attempted_verification = true;
-        if cert.verify_signature(*algorithm, PROBE, &signature).is_ok() {
+        let verified = match &verifier {
+            ProbeVerifier::EndEntity(cert) => cert.verify_signature(*algorithm, PROBE, &signature),
+            ProbeVerifier::RawPublicKey(key) => key.verify_signature(*algorithm, PROBE, &signature),
+        };
+        if verified.is_ok() {
             return Ok(());
         }
     }
 
     if !attempted_verification {
         otel_debug!(
-            "tls.client_keys_match.skipped",
+            "tls.keys_match.skipped",
+            context,
             message = "provider has no verification algorithm for the probe; skipping cert/key match check"
         );
         return Ok(());
     }
 
-    Err(client_key_mismatch_error())
+    Err(key_mismatch_error(context))
 }
 
-fn client_key_mismatch_error() -> io::Error {
+fn key_mismatch_error(context: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "TLS configuration error: client certificate and private key do not match",
+        format!("TLS configuration error: {context} certificate and private key do not match"),
     )
 }
 
@@ -1009,9 +1082,8 @@ pub struct LazyReloadableCertResolver {
     cert_path: PathBuf,
     key_path: PathBuf,
 
-    /// Last known modification times (Arc for sharing with async reload tasks)
-    cert_mtime: Arc<AtomicU64>,
-    key_mtime: Arc<AtomicU64>,
+    /// Last accepted file modification times, retaining native timestamp precision.
+    mtimes: Arc<Mutex<(SystemTime, SystemTime)>>,
 
     /// Last time we checked mtime (unix timestamp in seconds)
     last_check_time: AtomicU64,
@@ -1025,6 +1097,9 @@ pub struct LazyReloadableCertResolver {
 
 impl LazyReloadableCertResolver {
     /// Creates a new LazyReloadableCertResolver
+    ///
+    /// Reads the configured paths directly. [`build_reloadable_server_config`] instead
+    /// reads the initial certificate and key from one Kubernetes projected-volume generation.
     pub fn new(
         cert_path: PathBuf,
         key_path: PathBuf,
@@ -1033,20 +1108,54 @@ impl LazyReloadableCertResolver {
         let cert_key = load_certified_key_sync(&cert_path, &key_path)?;
         let cert_mtime = get_mtime(&cert_path)?;
         let key_mtime = get_mtime(&key_path)?;
+        Ok(Self::with_initial_identity(
+            cert_path,
+            key_path,
+            check_interval,
+            cert_key,
+            (cert_mtime, key_mtime),
+        ))
+    }
+
+    /// Creates a resolver whose initial certificate and key come from one projected generation.
+    async fn new_pinned(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        check_interval: Option<Duration>,
+    ) -> Result<Self, io::Error> {
+        let (pinned_cert, mtimes, cert_pem, key_pem) =
+            read_pinned_server_identity(&cert_path, &key_path).await?;
+        let cert_key =
+            parse_certified_key(&cert_pem, &key_pem, &pinned_cert, IdentityLoad::Startup)?;
+        Ok(Self::with_initial_identity(
+            cert_path,
+            key_path,
+            check_interval,
+            cert_key,
+            mtimes,
+        ))
+    }
+
+    fn with_initial_identity(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        check_interval: Option<Duration>,
+        cert_key: CertifiedKey,
+        mtimes: (SystemTime, SystemTime),
+    ) -> Self {
         let now = current_timestamp();
 
-        Ok(Self {
+        Self {
             cert_key: Arc::new(ArcSwap::from_pointee(cert_key)),
             cert_path,
             key_path,
-            cert_mtime: Arc::new(AtomicU64::new(cert_mtime)),
-            key_mtime: Arc::new(AtomicU64::new(key_mtime)),
+            mtimes: Arc::new(Mutex::new(mtimes)),
             last_check_time: AtomicU64::new(now),
             check_interval_secs: check_interval
                 .map(|d| d.as_secs())
                 .unwrap_or(DEFAULT_RELOAD_INTERVAL_SECS), // Default: 5 minutes
             is_reloading: Arc::new(AtomicBool::new(false)),
-        })
+        }
     }
 
     /// Check if enough time has passed, then check mtime and reload if needed.
@@ -1094,8 +1203,7 @@ impl LazyReloadableCertResolver {
         };
 
         // Compare with cached mtimes
-        let last_cert_mtime = self.cert_mtime.load(Ordering::Relaxed);
-        let last_key_mtime = self.key_mtime.load(Ordering::Relaxed);
+        let (last_cert_mtime, last_key_mtime) = *self.mtimes.lock();
 
         if current_cert_mtime == last_cert_mtime && current_key_mtime == last_key_mtime {
             return false; // No change
@@ -1114,8 +1222,7 @@ impl LazyReloadableCertResolver {
         let cert_path = self.cert_path.clone();
         let key_path = self.key_path.clone();
         let cert_key = Arc::clone(&self.cert_key);
-        let cert_mtime = Arc::clone(&self.cert_mtime);
-        let key_mtime = Arc::clone(&self.key_mtime);
+        let mtimes = Arc::clone(&self.mtimes);
         let is_reloading = Arc::clone(&self.is_reloading);
 
         // Spawn async reload - doesn't block the current handshake
@@ -1125,8 +1232,7 @@ impl LazyReloadableCertResolver {
             match load_certified_key_async(&cert_path, &key_path).await {
                 Ok(new_cert) => {
                     cert_key.store(Arc::new(new_cert));
-                    cert_mtime.store(current_cert_mtime, Ordering::Relaxed);
-                    key_mtime.store(current_key_mtime, Ordering::Relaxed);
+                    *mtimes.lock() = (current_cert_mtime, current_key_mtime);
                     otel_info!(
                         "tls.cert_reloaded",
                         cert = ?cert_path,
@@ -1795,12 +1901,8 @@ fn current_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn get_mtime(path: &Path) -> Result<u64, io::Error> {
-    std::fs::metadata(path)?
-        .modified()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(io::Error::other)
+fn get_mtime(path: &Path) -> Result<SystemTime, io::Error> {
+    std::fs::metadata(path)?.modified()
 }
 
 /// Parses a certified key from PEM-encoded certificate and key bytes.
@@ -1808,6 +1910,7 @@ fn parse_certified_key(
     cert_pem: &[u8],
     key_pem: &[u8],
     cert_path_debug: &Path,
+    load: IdentityLoad,
 ) -> Result<CertifiedKey, io::Error> {
     use std::io::BufReader;
 
@@ -1827,7 +1930,28 @@ fn parse_certified_key(
         .load_private_key(key.clone_key())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    Ok(CertifiedKey::new(certs, signing_key))
+    let certified_key = CertifiedKey::new(certs, signing_key);
+    // File-backed servers accepted legacy leaves before key matching was added.
+    if let Err(error) = validate_certified_key_match(&certified_key, provider, "server", true) {
+        // Startup keeps the original acceptance. A reload never replaces the active
+        // identity with a pair proven not to match (`key_mismatch_error`).
+        if error.kind() == io::ErrorKind::InvalidInput && load == IdentityLoad::Reload {
+            return Err(error);
+        }
+        otel_warn!(
+            "tls.server_keys_match.failed",
+            error = ?error,
+            message = "Accepting a TLS server certificate/key pair that failed the match check; handshakes may fail"
+        );
+    }
+    Ok(certified_key)
+}
+
+/// Whether a server identity is loaded at startup or replaces an active identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityLoad {
+    Startup,
+    Reload,
 }
 
 /// Async version for background reloads - doesn't block handshakes
@@ -1835,11 +1959,51 @@ async fn load_certified_key_async(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<CertifiedKey, io::Error> {
+    let (cert_path, key_path) = resolve_server_identity_paths(cert_path, key_path).await?;
     // Use async file I/O - doesn't block
-    let cert_pem = read_file_with_limit_async(cert_path).await?;
-    let key_pem = read_file_with_limit_async(key_path).await?;
+    let cert_pem = read_file_with_limit_async(&cert_path).await?;
+    let key_pem = read_file_with_limit_async(&key_path).await?;
 
-    parse_certified_key(&cert_pem, &key_pem, cert_path)
+    parse_certified_key(&cert_pem, &key_pem, &cert_path, IdentityLoad::Reload)
+}
+
+async fn resolve_server_identity_paths(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, PathBuf), io::Error> {
+    let mut projected_generations = Vec::new();
+    let cert_path = pin_projected_path(cert_path, &mut projected_generations).await?;
+    let key_path = pin_projected_path(key_path, &mut projected_generations).await?;
+    Ok((cert_path, key_path))
+}
+
+/// Reads a server identity from one projected-volume generation.
+///
+/// Kubernetes removes the previous generation right after publishing a new one, so a
+/// read that races the swap is retried against the new generation.
+async fn read_pinned_server_identity(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, (SystemTime, SystemTime), Vec<u8>, Vec<u8>), io::Error> {
+    const ATTEMPTS: usize = 3;
+    let mut attempt = 1;
+    loop {
+        let result = async {
+            let (cert, key) = resolve_server_identity_paths(cert_path, key_path).await?;
+            // Record modification times before reading, so a later replacement triggers a reload.
+            let mtimes = (get_mtime(&cert)?, get_mtime(&key)?);
+            let cert_pem = read_file_with_limit_async(&cert).await?;
+            let key_pem = read_file_with_limit_async(&key).await?;
+            Ok::<_, io::Error>((cert, mtimes, cert_pem, key_pem))
+        }
+        .await;
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && attempt < ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Sync version for initial load in constructor
@@ -1847,7 +2011,7 @@ fn load_certified_key_sync(cert_path: &Path, key_path: &Path) -> Result<Certifie
     let cert_pem = read_file_with_limit_sync(cert_path)?;
     let key_pem = read_file_with_limit_sync(key_path)?;
 
-    parse_certified_key(&cert_pem, &key_pem, cert_path)
+    parse_certified_key(&cert_pem, &key_pem, cert_path, IdentityLoad::Startup)
 }
 
 /// Builds a reloadable server config from the given configuration.
@@ -1890,11 +2054,14 @@ pub async fn build_reloadable_server_config(
         (&config.config.cert_file, &config.config.key_file)
     {
         // File-based: use lazy reloader
-        let cert_resolver = Arc::new(LazyReloadableCertResolver::new(
-            cert_path.clone(),
-            key_path.clone(),
-            check_interval,
-        )?);
+        let cert_resolver = Arc::new(
+            LazyReloadableCertResolver::new_pinned(
+                cert_path.clone(),
+                key_path.clone(),
+                check_interval,
+            )
+            .await?,
+        );
         builder.with_cert_resolver(cert_resolver)
     } else if let (Some(cert_pem), Some(key_pem)) =
         (&config.config.cert_pem, &config.config.key_pem)
@@ -2198,7 +2365,238 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    fn set_pair_mtime(cert_path: &Path, key_path: &Path, modified: SystemTime) {
+        for path in [cert_path, key_path] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("Open TLS file to set its modification time")
+                .set_modified(modified)
+                .expect("Set TLS file modification time");
+            assert_eq!(
+                fs::metadata(path)
+                    .expect("Read TLS file metadata")
+                    .modified()
+                    .expect("Read TLS file modification time"),
+                modified
+            );
+        }
+    }
+
+    async fn wait_for_certificate_reload(resolver: &LazyReloadableCertResolver) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while resolver.is_reloading.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Certificate reload should finish and release its reload lock");
+    }
+
+    /// Scenario: a file-backed server loads matching and mismatched X.509 v1 identities.
+    /// Guarantees: matching legacy identities are kept, a mismatched pair starts as before,
+    /// and a mismatched reload is rejected.
+    #[test]
+    fn legacy_x509_server_identity_match() {
+        crate::crypto::ensure_crypto_provider();
+        let legacy = tls_certs::generate_self_signed_x509_v1_cert("localhost");
+        let der = CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER");
+        let (_, parsed) = X509Certificate::from_der(der.as_ref()).expect("Parse legacy DER");
+        assert_eq!(parsed.version(), X509Version::V1);
+        assert!(matches!(
+            webpki::EndEntityCert::try_from(&der),
+            Err(webpki::Error::UnsupportedCertVersion)
+        ));
+
+        let path = Path::new("identity.crt");
+        for load in [IdentityLoad::Startup, IdentityLoad::Reload] {
+            let _certified_key = parse_certified_key(
+                legacy.cert_pem.as_bytes(),
+                legacy.key_pem.as_bytes(),
+                path,
+                load,
+            )
+            .expect("A matching legacy server identity must be kept");
+        }
+        let other = tls_certs::generate_self_signed_x509_v1_cert("other");
+        let _certified_key = parse_certified_key(
+            legacy.cert_pem.as_bytes(),
+            other.key_pem.as_bytes(),
+            path,
+            IdentityLoad::Startup,
+        )
+        .expect("Startup must keep accepting a mismatched pair");
+        let error = parse_certified_key(
+            legacy.cert_pem.as_bytes(),
+            other.key_pem.as_bytes(),
+            path,
+            IdentityLoad::Reload,
+        )
+        .expect_err("A mismatched legacy server reload must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Scenario: a server rotates to a legacy X.509 v1 identity, then to a legacy
+    /// certificate with the wrong key.
+    /// Guarantees: matching legacy rotation activates, and mismatched rotation keeps the prior
+    /// identity.
+    #[tokio::test]
+    async fn legacy_x509_server_identity_reload() {
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Identity directory");
+        let initial = tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+        initial.write_to_dir(directory.path(), "identity");
+        let cert_path = directory.path().join("identity.crt");
+        let key_path = directory.path().join("identity.key");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_pair_mtime(&cert_path, &key_path, modified);
+        let resolver = LazyReloadableCertResolver::new(
+            cert_path.clone(),
+            key_path.clone(),
+            Some(Duration::ZERO),
+        )
+        .expect("Load initial identity");
+
+        let legacy = tls_certs::generate_self_signed_x509_v1_cert("localhost");
+        legacy.write_to_dir(directory.path(), "identity");
+        let accepted_mtime = modified + Duration::from_secs(1);
+        set_pair_mtime(&cert_path, &key_path, accepted_mtime);
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        let accepted = resolver.current_cert_key();
+        assert_eq!(
+            accepted.cert[0],
+            CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER")
+        );
+
+        let mismatched = tls_certs::GeneratedCert {
+            cert_pem: tls_certs::generate_self_signed_x509_v1_cert("other").cert_pem,
+            key_pem: legacy.key_pem.clone(),
+        };
+        mismatched.write_to_dir(directory.path(), "identity");
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            accepted_mtime + Duration::from_secs(1),
+        );
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        assert!(Arc::ptr_eq(&accepted, &resolver.current_cert_key()));
+        assert_eq!(*resolver.mtimes.lock(), (accepted_mtime, accepted_mtime));
+    }
+
+    #[derive(Debug)]
+    struct LegacyServerIdentityVerifier(rustls::crypto::WebPkiSupportedAlgorithms);
+
+    impl rustls::client::danger::ServerCertVerifier for LegacyServerIdentityVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &rustls_pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, RustlsError> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+            Err(RustlsError::General(
+                "test client offers only TLS 1.3".into(),
+            ))
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, RustlsError> {
+            let (_, certificate) = X509Certificate::from_der(cert.as_ref())
+                .map_err(|error| RustlsError::General(error.to_string()))?;
+            let spki = SubjectPublicKeyInfoDer::from(certificate.tbs_certificate.subject_pki.raw);
+            rustls::crypto::verify_tls13_signature_with_raw_key(message, &spki, dss, &self.0)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_schemes()
+        }
+    }
+
+    /// Scenario: a default-policy file-backed server presents an X.509 v1 identity to a
+    /// peer that accepts legacy certificates and verifies the handshake signature.
+    /// Guarantees: the legacy server identity still completes a TLS handshake and carries data.
+    #[tokio::test]
+    async fn legacy_x509_server_identity_preserves_default_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Identity directory");
+        let legacy = tls_certs::generate_self_signed_x509_v1_cert("localhost");
+        legacy.write_to_dir(directory.path(), "identity");
+        let server = build_reloadable_server_config(&TlsServerConfig {
+            config: TlsConfig {
+                cert_file: Some(directory.path().join("identity.crt")),
+                key_file: Some(directory.path().join("identity.key")),
+                reload_interval: None,
+                ..TlsConfig::default()
+            },
+            include_system_ca_certs_pool: Some(false),
+            ..TlsServerConfig::default()
+        })
+        .await
+        .expect("Default policy must load a legacy server identity");
+
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("crypto provider must be installed");
+        let client =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(LegacyServerIdentityVerifier(
+                    provider.signature_verification_algorithms,
+                )))
+                .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client, server) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                connector.connect(
+                    rustls_pki_types::ServerName::try_from("localhost").expect("Server name"),
+                    client_io,
+                ),
+                acceptor.accept(server_io),
+            )
+        })
+        .await
+        .expect("TLS handshake completes");
+        let mut client = client.expect("Client handshake");
+        let mut server = server.expect("Server handshake");
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .peer_certificates()
+                .expect("Server certificate")[0],
+            CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER")
+        );
+        client.write_all(b"ok").await.expect("Write over TLS");
+        let mut received = [0; 2];
+        let _ = tokio::time::timeout(Duration::from_secs(30), server.read_exact(&mut received))
+            .await
+            .expect("TLS application data arrives")
+            .expect("Read over TLS");
+        assert_eq!(&received, b"ok");
+    }
+
+    /// Scenario: replace a valid server identity within the same timestamp second.
+    /// Guarantees: the resolver observes subsecond changes and installs the new pair.
+    #[tokio::test]
     async fn test_lazy_reload_resolver() {
         crate::crypto::ensure_crypto_provider();
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2210,50 +2608,221 @@ mod tests {
         generate_cert(path, "cert1", "localhost");
         let _ = fs::copy(path.join("cert1.crt"), &cert_path).expect("Copy cert1.crt");
         let _ = fs::copy(path.join("cert1.key"), &key_path).expect("Copy cert1.key");
+        let timestamp_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_millis(100),
+        );
 
-        // 2. Create resolver with short interval
         let resolver = LazyReloadableCertResolver::new(
             cert_path.clone(),
             key_path.clone(),
-            Some(Duration::from_millis(500)),
+            Some(Duration::ZERO),
         )
         .expect("Failed to create resolver");
 
         let initial_cert = resolver.current_cert_key();
         assert!(!initial_cert.cert.is_empty());
 
-        // 3. Wait for interval to expire
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        // 4. Update cert file (ensure mtime changes)
-        // Sleep a bit to ensure FS mtime granularity (some systems are 1s)
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-
         generate_cert(path, "cert2", "otherhost");
         let _ = fs::copy(path.join("cert2.crt"), &cert_path).expect("Copy cert2.crt");
         let _ = fs::copy(path.join("cert2.key"), &key_path).expect("Copy cert2.key");
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_millis(900),
+        );
 
-        // 5. Trigger reload (async - returns false immediately)
         let reloaded = resolver.check_and_reload_if_interval_expired();
         assert!(!reloaded, "Async reload returns false immediately");
+        wait_for_certificate_reload(&resolver).await;
+        assert_ne!(initial_cert.cert, resolver.current_cert_key().cert);
 
-        // 6. Poll for async reload to complete (avoids flaky fixed-duration sleep)
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let new_cert = resolver.current_cert_key();
-            if initial_cert.cert != new_cert.cert {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Cert should have changed within 5s timeout"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        // 7. Trigger again immediately - should not reload (interval not expired)
         let reloaded_again = resolver.check_and_reload_if_interval_expired();
-        assert!(!reloaded_again, "Should not reload again immediately");
+        assert!(!reloaded_again, "Async reload returns false immediately");
+        assert!(
+            !resolver.is_reloading.load(Ordering::Acquire),
+            "Unchanged files should not start another reload"
+        );
+    }
+
+    /// Scenario: start a file-backed server with a certificate and unrelated key.
+    /// Guarantees: startup keeps accepting the pair, as before key matching existed.
+    #[test]
+    fn test_lazy_reload_resolver_initial_mismatch_is_accepted() {
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create TLS fixture directory");
+        let certificate = tls_certs::generate_self_signed_cert("server-a", Some("server-a"), false);
+        let other = tls_certs::generate_self_signed_cert("server-b", Some("server-b"), false);
+        let cert_path = directory.path().join("server.crt");
+        let key_path = directory.path().join("server.key");
+        fs::write(&cert_path, certificate.cert_pem).expect("Write server certificate");
+        fs::write(&key_path, other.key_pem).expect("Write unrelated private key");
+
+        let _resolver = LazyReloadableCertResolver::new(cert_path, key_path, None)
+            .expect("Startup must keep accepting a mismatched pair");
+    }
+
+    /// Scenario: a server starts from a projected Secret that later changes generation.
+    /// Guarantees: startup reads one generation and records its file times, and the next
+    /// reload activates the replacement generation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_reload_resolver_pins_projected_generation_at_startup() {
+        use std::os::unix::fs::symlink;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        let modified = SystemTime::now() + Duration::from_secs(60);
+        set_pair_mtime(
+            &second.join("identity/server.crt"),
+            &second.join("identity/server.key"),
+            modified,
+        );
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let resolver = LazyReloadableCertResolver::new_pinned(
+            root.join("identity/server.crt"),
+            root.join("identity/server.key"),
+            Some(Duration::ZERO),
+        )
+        .await
+        .expect("Load projected server identity");
+        let first_cert = first.join("identity/server.crt");
+        let first_key = first.join("identity/server.key");
+        let original =
+            load_certified_key_sync(&first_cert, &first_key).expect("Read first generation");
+        assert_eq!(resolver.current_cert_key().cert, original.cert);
+        assert_eq!(
+            *resolver.mtimes.lock(),
+            (
+                get_mtime(&first_cert).expect("First certificate time"),
+                get_mtime(&first_key).expect("First key time")
+            )
+        );
+
+        symlink("..second", root.join("..data_tmp")).expect("Prepare replacement generation");
+        fs::rename(root.join("..data_tmp"), root.join("..data"))
+            .expect("Swap projected generation");
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        let replacement = load_certified_key_sync(
+            &second.join("identity/server.crt"),
+            &second.join("identity/server.key"),
+        )
+        .expect("Read second generation");
+        assert_eq!(resolver.current_cert_key().cert, replacement.cert);
+        assert_eq!(*resolver.mtimes.lock(), (modified, modified));
+    }
+
+    /// Scenario: replace a server key before its matching certificate, then correct it.
+    /// Guarantees: a failed reload retains the accepted pair and later recovers.
+    #[tokio::test]
+    async fn test_lazy_reload_resolver_retains_mismatched_update() {
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create TLS fixture directory");
+        let certificate = tls_certs::generate_self_signed_cert("server-a", Some("server-a"), false);
+        let replacement = tls_certs::generate_self_signed_cert("server-b", Some("server-b"), false);
+        let cert_path = directory.path().join("server.crt");
+        let key_path = directory.path().join("server.key");
+        certificate.write_to_dir(directory.path(), "server");
+        let timestamp_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_millis(100),
+        );
+        let resolver = LazyReloadableCertResolver::new(
+            cert_path.clone(),
+            key_path.clone(),
+            Some(Duration::ZERO),
+        )
+        .expect("Load initial matching server pair");
+        let accepted = resolver.current_cert_key();
+
+        fs::write(&key_path, &replacement.key_pem).expect("Write replacement key first");
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_secs(1),
+        );
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        assert!(
+            Arc::ptr_eq(&accepted, &resolver.current_cert_key()),
+            "Mismatched candidate must not replace the accepted identity"
+        );
+
+        fs::write(&cert_path, &replacement.cert_pem).expect("Complete replacement pair");
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_secs(2),
+        );
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        assert_ne!(accepted.cert, resolver.current_cert_key().cert);
+    }
+
+    /// Scenario: a projected Secret changes generation after server paths are captured.
+    /// Guarantees: a capture keeps one identity generation and the next reload uses the new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_identity_paths_pin_projected_generation_across_swap() {
+        use std::os::unix::fs::symlink;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+        let cert_path = root.join("identity/server.crt");
+        let key_path = root.join("identity/server.key");
+        let (captured_cert, captured_key) = resolve_server_identity_paths(&cert_path, &key_path)
+            .await
+            .expect("Capture server identity paths");
+
+        symlink("..second", root.join("..data_tmp")).expect("Prepare replacement generation");
+        fs::rename(root.join("..data_tmp"), root.join("..data"))
+            .expect("Swap projected generation");
+        let cert_pem = read_file_with_limit_async(&captured_cert)
+            .await
+            .expect("Read captured certificate");
+        let key_pem = read_file_with_limit_async(&captured_key)
+            .await
+            .expect("Read captured key");
+        let captured =
+            parse_certified_key(&cert_pem, &key_pem, &captured_cert, IdentityLoad::Reload)
+                .expect("Captured identity remains coherent");
+        let original = load_certified_key_sync(
+            &first.join("identity/server.crt"),
+            &first.join("identity/server.key"),
+        )
+        .expect("Read original identity");
+        assert_eq!(captured.cert, original.cert);
+        let replacement = load_certified_key_async(&cert_path, &key_path)
+            .await
+            .expect("Read replacement identity");
+        assert_ne!(replacement.cert, captured.cert);
     }
 
     #[tokio::test]
@@ -3072,7 +3641,7 @@ mod tests {
     /// Guarantees: an inconclusive WebPKI parse does not reject client TLS
     /// material that the configured transport provider may support.
     #[test]
-    fn validate_client_key_with_probe_accepts_inconclusive_webpki_parse() {
+    fn validate_key_with_probe_accepts_inconclusive_webpki_parse() {
         use std::io::BufReader;
 
         crate::crypto::ensure_crypto_provider();
@@ -3095,8 +3664,47 @@ mod tests {
             .load_private_key(key)
             .expect("private key must load");
 
-        validate_client_key_with_probe(&cert, signing_key.as_ref(), provider)
+        for tolerate_legacy_leaf in [false, true] {
+            validate_key_with_probe(
+                &cert,
+                signing_key.as_ref(),
+                provider,
+                "client",
+                tolerate_legacy_leaf,
+            )
             .expect("inconclusive WebPKI parsing must preserve prior behavior");
+        }
+    }
+
+    /// Scenario: the signature probe checks X.509 v1 leaves with matching and mismatched keys,
+    /// as it does for providers whose signing keys do not expose a public key.
+    /// Guarantees: a tolerated legacy leaf still rejects a mismatched key, and an untolerated
+    /// legacy leaf keeps the prior inconclusive-parse behavior.
+    #[test]
+    fn validate_key_with_probe_checks_tolerated_legacy_leaf() {
+        crate::crypto::ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("crypto provider must be installed");
+        let load_key = |identity: &tls_certs::GeneratedCert| {
+            let key = PrivateKeyDer::from_pem_slice(identity.key_pem.as_bytes())
+                .expect("private key PEM must parse");
+            provider
+                .key_provider
+                .load_private_key(key)
+                .expect("private key must load")
+        };
+        let legacy = tls_certs::generate_self_signed_x509_v1_cert("server");
+        let other = tls_certs::generate_self_signed_x509_v1_cert("other");
+        let cert = CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER");
+        let (matching, mismatched) = (load_key(&legacy), load_key(&other));
+
+        validate_key_with_probe(&cert, matching.as_ref(), provider, "server", true)
+            .expect("A matching legacy key must be accepted");
+        let error = validate_key_with_probe(&cert, mismatched.as_ref(), provider, "server", true)
+            .expect_err("A mismatched legacy key must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        validate_key_with_probe(&cert, mismatched.as_ref(), provider, "client", false)
+            .expect("An untolerated legacy leaf must keep the inconclusive-parse behavior");
     }
 
     /// Scenario: load client TLS material whose cert and key do not match.
