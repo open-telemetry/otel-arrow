@@ -662,6 +662,19 @@ impl ControllerRuntimeState {
             })
     }
 
+    /// Claim once under the registration lock; dispatch and retry outside it.
+    pub(super) fn take_shutdown_sender(
+        &mut self,
+        key: &DeployedPipelineKey,
+    ) -> Option<Arc<dyn PipelineAdminSender>> {
+        self.producer_shutdown_retries.remove(key).or_else(|| {
+            self.runtime_instances
+                .get_mut(key)
+                .filter(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
+                .and_then(|instance| instance.control_sender.take())
+        })
+    }
+
     /// Automatic drain must also wait for scheduled recovery, even while a rollout owns it.
     pub(super) fn has_pending_producer_work(&self) -> bool {
         self.active_producer_keys().next().is_some()
