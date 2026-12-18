@@ -686,6 +686,21 @@ fn test_compile_validation_unsupported_targets_and_runtime_guards() {
     ] {
         assert!(err_ids.contains(&bad), "missing compile error for {bad}");
     }
+    let err_msgs: HashMap<&str, &str> = compiled
+        .errors
+        .iter()
+        .map(|e| (e.policy_id.as_str(), e.message.as_str()))
+        .collect();
+    assert!(
+        err_msgs["redact_sev_num"].contains("non-string record_field cannot be redacted"),
+        "unexpected redact_sev_num error: {}",
+        err_msgs["redact_sev_num"]
+    );
+    assert!(
+        err_msgs["redact_trace"].contains("read-only record_field cannot be redacted"),
+        "unexpected redact_trace error: {}",
+        err_msgs["redact_trace"]
+    );
     assert_eq!(compiled.engine.policy_ids(), &["valid_tx"]);
     let out = eval_ok(
         &compiled.engine,

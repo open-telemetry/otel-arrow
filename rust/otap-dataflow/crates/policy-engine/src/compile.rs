@@ -546,11 +546,14 @@ fn validate_and_compile_redact(
         LogTargetSelector::RecordField(LogRecordField::Unspecified) => {
             policy_errors.push(format!("{loc}.target: record_field is unspecified"));
         }
-        LogTargetSelector::RecordField(
-            LogRecordField::SeverityNumber | LogRecordField::TraceId | LogRecordField::SpanId,
-        ) => {
+        LogTargetSelector::RecordField(LogRecordField::TraceId | LogRecordField::SpanId) => {
             policy_errors.push(format!(
-                "{loc}.target: non-string or read-only record_field cannot be redacted"
+                "{loc}.target: read-only record_field cannot be redacted"
+            ));
+        }
+        LogTargetSelector::RecordField(LogRecordField::SeverityNumber) => {
+            policy_errors.push(format!(
+                "{loc}.target: non-string record_field cannot be redacted"
             ));
         }
         LogTargetSelector::RecordField(
