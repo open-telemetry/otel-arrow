@@ -40,6 +40,7 @@ struct Harness {
     _directory: tempfile::TempDir,
     server: Server,
     connector: TlsConnector,
+    other_connector: TlsConnector,
     client: GeneratedCert,
     handler: receiver::EffectHandler<OtapPdata>,
     output: Receiver<OtapPdata>,
@@ -61,7 +62,21 @@ async fn harness(advertise: bool) -> Harness {
         Some(ExtendedKeyUsage::ClientAuth),
     );
     let connector = connector(&server_ca.cert_pem, Some(&client));
-    let server = Server::bind(config, "wef").await.unwrap();
+    let other = client_ca.issue_leaf(
+        "other",
+        Some("other.example.com"),
+        Some(ExtendedKeyUsage::ClientAuth),
+    );
+    let other_connector = super::super::tls::tests::connector(&server_ca.cert_pem, Some(&other));
+    config.auth.allowed_sources.push("other.example.com".into());
+    let context = otel_arrow_dfe_engine::testing::exporter::create_test_pipeline_context()
+        .with_node_context(
+            "wef".into(),
+            "urn:otel:receiver:windows_event_forwarding".into(),
+            otel_arrow_dfe_config::node::NodeKind::Receiver,
+            Default::default(),
+        );
+    let server = Server::bind(config, "wef", &context).await.unwrap();
     let (sender, output) = Channel::new(1);
     let (runtime, runtime_rx) = runtime_ctrl_msg_channel(8);
     let (_, reporter) = MetricsReporter::create_new_and_receiver(1);
@@ -77,6 +92,7 @@ async fn harness(advertise: bool) -> Harness {
         _directory: directory,
         server,
         connector,
+        other_connector,
         client,
         handler,
         output,
@@ -94,8 +110,8 @@ fn path(h: &Harness) -> String {
 
 /// Build action-specific SOAP fixtures, including one event and cursor for Events.
 ///
-/// SubscriptionEnd intentionally has an empty payload: the transport must reject
-/// this deferred action rather than acknowledge an unvalidated termination report.
+/// SubscriptionEnd identifies the source's subscription manager, independently
+/// of the collector Identifier in the header.
 fn soap(h: &Harness, action: Action, path: &str) -> String {
     let id = h.server.transport.subscription_id;
     let (headers, body) = match action {
@@ -112,7 +128,7 @@ fn soap(h: &Harness, action: Action, path: &str) -> String {
             match action {
                 Action::Events => r#"<w:Events><w:Event Action="http://schemas.dmtf.org/wbem/wsman/1/wsman/Event"><![CDATA[<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Example"/><EventID>42</EventID><TimeCreated SystemTime="2026-09-22T19:28:11Z"/></System></Event>]]></w:Event></w:Events>"#.to_owned(),
                 Action::Heartbeat => "<w:Events/>".to_owned(),
-                _ => "<e:SubscriptionEnd/>".to_owned(),
+                _ => "<e:SubscriptionEnd><e:SubscriptionManager><a:Address>https://source.example/wsman</a:Address></e:SubscriptionManager><e:Status>http://schemas.xmlsoap.org/ws/2004/08/eventing/SourceShuttingDown</e:Status></e:SubscriptionEnd>".to_owned(),
             },
         ),
     };
@@ -136,6 +152,14 @@ fn http(path: &str, body: &[u8], charset: &str) -> Vec<u8> {
 /// lifecycle tests instead drive their own client/server futures to control those
 /// transitions. The outer timeout is a failure guard, not a synchronization delay.
 async fn exchange(h: &Harness, request: &[u8]) -> (io::Result<()>, Vec<u8>) {
+    exchange_as(h, &h.connector, request).await
+}
+
+async fn exchange_as(
+    h: &Harness,
+    connector: &TlsConnector,
+    request: &[u8],
+) -> (io::Result<()>, Vec<u8>) {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let (_signal, drain) = oneshot::channel();
     let draining = Cell::new(false);
@@ -147,8 +171,7 @@ async fn exchange(h: &Harness, request: &[u8]) -> (io::Result<()>, Vec<u8>) {
         drain.shared(),
     );
     let client = async {
-        let mut stream = h
-            .connector
+        let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), client_io)
             .await
             .unwrap();
@@ -216,7 +239,7 @@ async fn serves_control_actions_and_encodings() {
                     match action {
                         Action::Heartbeat => 200,
                         Action::End => 204,
-                        _ => 501,
+                        _ => 200,
                     }
                 };
                 assert!(
@@ -365,7 +388,7 @@ async fn accept_errors_back_off_without_cancelling_delivery() {
     tokio::time::pause();
     let (mut stream, pdata) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = &mut run => panic!("server stopped before delivery: {result:?}"),
+            result = &mut run => panic!("server stopped before delivery: {:?}", result.err()),
             ready = async {
                 let mut stream = h.connector.connect(
                     ServerName::try_from("localhost").unwrap(), client_io,
@@ -411,7 +434,7 @@ async fn accept_errors_back_off_without_cancelling_delivery() {
         .unwrap();
     let bytes = tokio::time::timeout(ACCEPT_RETRY_DELAY / 4, async {
         tokio::select! {
-            result = &mut run => panic!("accept backoff cancelled delivery: {result:?}"),
+            result = &mut run => panic!("accept backoff cancelled delivery: {:?}", result.err()),
             bytes = async {
                 let mut bytes = Vec::new();
                 let _ = stream.read_to_end(&mut bytes).await.unwrap();
@@ -474,7 +497,7 @@ async fn accept_errors_back_off_without_cancelling_delivery() {
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, client) })
             .await
             .expect("accepting resumes after backoff");
-    result.unwrap();
+    let _terminal = result.unwrap();
     assert_eq!(attempts.get(), 4);
 }
 
@@ -508,7 +531,7 @@ async fn lifecycle_interrupts_accept_backoff() {
                 .unwrap();
             tokio::time::timeout(ACCEPT_RETRY_DELAY / 2, async {
                 tokio::select! {
-                    result = &mut run => panic!("server stopped during drain: {result:?}"),
+                    result = &mut run => panic!("server stopped during drain: {:?}", result.err()),
                     message = h.runtime.recv() => assert!(matches!(
                         message.unwrap(), RuntimeControlMsg::ReceiverDrained { .. }
                     )),
@@ -523,7 +546,7 @@ async fn lifecycle_interrupts_accept_backoff() {
                 reason: "test".into(),
             })
             .unwrap();
-        tokio::time::timeout(ACCEPT_RETRY_DELAY / 2, run)
+        let _terminal = tokio::time::timeout(ACCEPT_RETRY_DELAY / 2, run)
             .await
             .expect("shutdown must interrupt accept backoff")
             .unwrap();
@@ -532,8 +555,8 @@ async fn lifecycle_interrupts_accept_backoff() {
         tokio::time::resume();
     }
 }
-/// Scenario: An Events request reaches downstream but its feedback is withheld.
-/// Guarantees: No HTTP response or bookmark commit occurs before Ack, and the complete response follows commit.
+/// Scenario: discovery and termination overlap a delivery awaiting downstream feedback.
+/// Guarantees: notices preserve pending work; enumeration advertises only committed, source-scoped progress, including after Nack.
 #[tokio::test]
 async fn events_wait_for_ack_and_commit() {
     let h = harness(true).await;
@@ -569,6 +592,30 @@ async fn events_wait_for_ack_and_commit() {
             "must not Ack before feedback"
         );
         assert!(h.server.transport.delivery.bookmark(&source).is_none());
+        {
+            let manager = "/wsman/SubscriptionManager/WEC";
+            let enumerate = http(
+                manager,
+                soap(&h, Action::Enumerate, manager).as_bytes(),
+                "utf-8",
+            );
+            let (result, bytes) = exchange(&h, &enumerate).await;
+            result.unwrap();
+            assert!(!response_xml(&bytes).contains(">cursor<"));
+            let termination = http(
+                &path,
+                soap(&h, Action::SubscriptionEnd, &path).as_bytes(),
+                "utf-8",
+            );
+            let (result, bytes) = exchange(&h, &termination).await;
+            result.unwrap();
+            assert_status(&bytes, 200);
+            assert_eq!(h.server.transport.delivery.counts(), (1, 1));
+            assert_eq!(
+                request_count(&h.server.transport, Action::Events, RequestOutcome::Success),
+                0
+            );
+        }
         let ack = next_ack(AckMsg::new(pdata)).unwrap().1;
         assert!(h.server.transport.delivery.handle_ack(ack).unwrap());
         let _ = reading.await.unwrap();
@@ -590,6 +637,167 @@ async fn events_wait_for_ack_and_commit() {
     .await
     .unwrap();
     result.unwrap();
+    assert_eq!(
+        request_count(&h.server.transport, Action::Events, RequestOutcome::Success),
+        1
+    );
+    let manager = "/wsman/SubscriptionManager/WEC";
+    let enumerate = http(
+        manager,
+        soap(&h, Action::Enumerate, manager).as_bytes(),
+        "utf-8",
+    );
+    let (result, bytes) = exchange(&h, &enumerate).await;
+    result.unwrap();
+    assert!(response_xml(&bytes).contains(">cursor<"));
+    let (result, bytes) = exchange_as(&h, &h.other_connector, &enumerate).await;
+    result.unwrap();
+    assert!(!response_xml(&bytes).contains(">cursor<"));
+
+    let rejected = http(
+        &path,
+        soap(&h, Action::Events, &path)
+            .replace(">cursor<", ">uncommitted<")
+            .as_bytes(),
+        "utf-8",
+    );
+    let feedback = async {
+        let pdata = h.output.recv().await.unwrap();
+        let (result, bytes) = exchange(&h, &enumerate).await;
+        result.unwrap();
+        let xml = response_xml(&bytes);
+        assert!(xml.contains(">cursor<") && !xml.contains(">uncommitted<"));
+        let nack = otel_arrow_dfe_otap::testing::next_nack(
+            otel_arrow_dfe_engine::control::NackMsg::new("rejected", pdata),
+        )
+        .unwrap()
+        .1;
+        assert!(h.server.transport.delivery.handle_nack(nack).unwrap());
+    };
+    let ((result, bytes), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(exchange(&h, &rejected), feedback)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_status(&bytes, 503);
+    assert_eq!(
+        request_count(
+            &h.server.transport,
+            Action::Events,
+            RequestOutcome::Rejected
+        ),
+        1
+    );
+    let (result, bytes) = exchange(&h, &enumerate).await;
+    result.unwrap();
+    assert!(response_xml(&bytes).contains(">cursor<"));
+}
+
+fn request_count(transport: &Transport, action: Action, outcome: RequestOutcome) -> u64 {
+    transport
+        .metrics
+        .requests
+        .borrow()
+        .get(super::super::metrics::RequestAttributes {
+            action: action.into(),
+            outcome,
+        })
+        .requests
+        .get()
+}
+
+/// Scenario: the engine collects telemetry while a delivery awaits Ack and after its response.
+/// Guarantees: live gauges reflect admission, success is counted only after commit, and reports do not duplicate deltas.
+#[tokio::test]
+async fn reports_live_delivery_state_and_request_outcomes() {
+    use otel_arrow_dfe_telemetry::metrics::MetricValue;
+    let h = harness(true).await;
+    let path = path(&h);
+    let request = http(&path, soap(&h, Action::Events, &path).as_bytes(), "utf-8");
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let incoming = futures::stream::iter([Ok((server_io, "127.0.0.1:1234".parse().unwrap()))])
+        .chain(futures::stream::pending());
+    let (control_tx, control_rx) = Channel::new(8);
+    let control =
+        receiver::ControlChannel::new(EngineReceiver::Local(LocalReceiver::mpsc(control_rx)));
+    let (snapshots, reporter) = MetricsReporter::create_new_and_receiver(32);
+    let run = h.server.transport.run(incoming, control, h.handler);
+    let client = async {
+        let mut stream = h
+            .connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        stream.write_all(&request).await.unwrap();
+        let pdata = h.output.recv().await.unwrap();
+        control_tx
+            .send(NodeControlMsg::CollectTelemetry {
+                metrics_reporter: reporter.clone(),
+            })
+            .unwrap();
+        let state = snapshots.recv_async().await.unwrap();
+        let value =
+            |name: &str, snapshot: &otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot| {
+                let index = snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|metric| metric.name == name)
+                    .unwrap();
+                snapshot.get_metrics()[index].clone()
+            };
+        assert_eq!(value("active.connections", &state), MetricValue::U64(1));
+        assert_eq!(value("retained.sources", &state), MetricValue::U64(1));
+        assert_eq!(value("in.flight.batches", &state), MetricValue::U64(1));
+        control_tx
+            .send(NodeControlMsg::Ack(next_ack(AckMsg::new(pdata)).unwrap().1))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes).await.unwrap();
+        assert_status(&bytes, 200);
+        control_tx
+            .send(NodeControlMsg::CollectTelemetry {
+                metrics_reporter: reporter.clone(),
+            })
+            .unwrap();
+        let state = snapshots.recv_async().await.unwrap();
+        assert_eq!(value("in.flight.batches", &state), MetricValue::U64(0));
+        let requests = snapshots.recv_async().await.unwrap();
+        assert_eq!(
+            requests.measurement_attribute_value("wef.action"),
+            Some("events")
+        );
+        assert_eq!(
+            requests.measurement_attribute_value("wef.outcome"),
+            Some("success")
+        );
+        assert_eq!(value("requests", &requests), MetricValue::U64(1));
+        control_tx
+            .send(NodeControlMsg::CollectTelemetry {
+                metrics_reporter: reporter,
+            })
+            .unwrap();
+        control_tx
+            .send(NodeControlMsg::Shutdown {
+                deadline: Instant::now().into_std(),
+                reason: "test".into(),
+            })
+            .unwrap();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(run, client) })
+            .await
+            .expect("telemetry collection and server shutdown must complete");
+    let terminal = result.unwrap();
+    assert_eq!(
+        terminal.metrics().len(),
+        1,
+        "reported deltas are not repeated at shutdown"
+    );
+    let remaining: Vec<_> = snapshots.try_iter().collect();
+    assert_eq!(remaining.len(), 1, "only the final state snapshot remains");
+    assert_eq!(remaining[0].measurement_attributes().count(), 0);
 }
 
 /// Scenario: A real loopback TLS delivery is draining while downstream Ack is pending.
@@ -645,7 +853,7 @@ async fn drains_admitted_delivery_with_live_feedback() {
         tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(run, client) })
             .await
             .unwrap();
-    result.unwrap();
+    let _terminal = result.unwrap();
 }
 
 /// Scenario: Ingress has closed and drain completion is polled while a delivered batch still awaits Ack.
@@ -671,7 +879,7 @@ async fn withholds_drained_notification_until_ack() {
     tokio::time::pause();
     let setup = async {
         tokio::select! {
-            result = &mut run => panic!("server stopped before delivery: {result:?}"),
+            result = &mut run => panic!("server stopped before delivery: {:?}", result.err()),
             ready = async {
             let mut stream = h
                 .connector
@@ -695,7 +903,7 @@ async fn withholds_drained_notification_until_ack() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = &mut run => panic!("server stopped during drain: {result:?}"),
+            result = &mut run => panic!("server stopped during drain: {:?}", result.err()),
             closed = ingress_closed => assert!(closed.is_err(), "drain must drop ingress"),
         }
     })
@@ -731,7 +939,7 @@ async fn withholds_drained_notification_until_ack() {
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, finish) })
             .await
             .expect("Ack must complete response and drain");
-    result.unwrap();
+    let _terminal = result.unwrap();
 }
 
 /// Scenario: An authenticated client stalls in HTTP headers or body using in-memory TLS I/O.
@@ -978,7 +1186,7 @@ async fn bounds_connections_including_handshakes() {
             reason: "test".into(),
         })
         .unwrap();
-    run.await.unwrap();
+    let _terminal = run.await.unwrap();
 }
 
 /// Scenario: Drain expires or immediate shutdown arrives while a forwarded delivery awaits Ack.
@@ -1046,9 +1254,24 @@ async fn forced_stop_rejects_pending_delivery() {
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, client) })
                 .await
                 .unwrap();
-        result.unwrap();
+        let terminal = result.unwrap();
         assert!(!h.server.transport.delivery.handle_ack(ack).unwrap());
         assert!(h.server.transport.delivery.bookmark(&source).is_none());
+        assert_eq!(h.server.transport.delivery.counts(), (1, 0));
+        let requests: Vec<_> = terminal
+            .metrics()
+            .iter()
+            .filter(|snapshot| snapshot.measurement_attribute_value("wef.action") == Some("events"))
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].measurement_attribute_value("wef.outcome"),
+            Some("cancelled")
+        );
+        assert_eq!(
+            requests[0].get_metrics(),
+            &[otel_arrow_dfe_telemetry::metrics::MetricValue::U64(1)]
+        );
         tokio::time::resume();
     }
 }

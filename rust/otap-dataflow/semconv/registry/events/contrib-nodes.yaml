@@ -3627,6 +3627,29 @@ events:
         - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
         availability:
         - feature = "windows-event-forwarding"
+- name: wef.subscription.ended
+  brief: A validated source termination notice was accepted without changing committed or pending progress. Status is a bounded classification; source reason text is not logged.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: status
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/receivers/windows_event_forwarding_receiver/server.rs
+        availability:
+        - feature = "windows-event-forwarding"
 - name: windows_perf_counters_receiver.batch.dropped
   brief: Emitted by OTAP Dataflow as `windows_perf_counters_receiver.batch.dropped`.
   stability: development
