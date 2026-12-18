@@ -307,6 +307,38 @@ copies of these dimensions are emitted.
 The receiver uses a `protocols` structure to configure gRPC and/or HTTP endpoints.
 At least one protocol must be configured.
 
+### Local TLS Identity Validation
+
+Set `strict_identity_validation: true` inside a protocol's `tls` block to check
+the local leaf certificate's validity dates, signing key usage, and server
+authentication extended key usage before activation. Strict validation also
+rejects legacy X.509 v1/v2 certificates, which cannot carry these usage
+extensions, and certificates whose private key does not match:
+
+```yaml
+tls:
+  cert_file: /certs/server.crt
+  key_file: /certs/server.key
+  strict_identity_validation: true
+```
+
+The option defaults to `false` to preserve existing certificate acceptance. It
+works with file-backed and inline PEM identities, without requiring Kubernetes,
+a particular operator, or a certificate provider. Invalid initial identities
+fail startup; rejected reload candidates leave the accepted identity in place
+and can be retried. Active identities are not disabled automatically when they
+expire.
+
+The shared exporter TLS configuration supports the same option, checking client
+authentication usage instead. OpAMP, OAuth2 token clients, and HTTPS proxy TLS
+also honor the opt-in. The independent admin HTTP client rejects it as
+unsupported. Peer certificate chain/trust verification is unchanged.
+
+With the option disabled (the default), leaf certificates that strict validation
+would reject for their dates, usage, or X.509 version are still accepted, and a
+warning is logged. OpAMP, OAuth2 token clients, and HTTPS proxy TLS check each
+distinct certificate/key pair once and log any problem as a warning.
+
 ### Minimal Configuration (gRPC only)
 
 ```yaml
@@ -551,6 +583,16 @@ config:
 
 You can use TLS on one protocol while keeping the other plaintext, or use
 different certificates for each protocol.
+
+File-backed certificates and keys are checked for changes during TLS handshakes,
+at most once per `reload_interval`, and reloaded when either file's modification
+time changes, including updates within the same second. When both files are
+mounted from the same Kubernetes Secret or ConfigMap volume, the certificate and
+key are always read from one version of that volume, at startup and on reload.
+
+A reload never replaces the active identity with a certificate and private key
+that do not match; the current pair stays active and the reload is retried. A
+mismatched pair at startup is still accepted as before, and a warning is logged.
 
 ## Wait-for-Result Mode
 

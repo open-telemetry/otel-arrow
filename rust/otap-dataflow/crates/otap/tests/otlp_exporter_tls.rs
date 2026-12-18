@@ -96,6 +96,7 @@ async fn otlp_exporter_connects_with_mtls() {
                 cert_pem: Some(client_cert_pem),
                 key_file: None,
                 key_pem: Some(client_key_pem),
+                strict_identity_validation: false,
                 reload_interval: None,
             },
             ca_file: None,
