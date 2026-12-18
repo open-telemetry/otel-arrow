@@ -33,6 +33,36 @@ impl Dictionary<'_> {
         self.keys.is_empty()
     }
 
+    /// Returns true if there are no rows or every row is null.
+    /// Checks stored validity without allocating a row bitmap or converting values.
+    pub fn is_null(&self) -> bool {
+        if self.keys.is_empty() || self.keys.is_null() {
+            return true;
+        }
+
+        let rows = if matches!(self.keys, DictionaryKeyArray::SingleValue { .. }) {
+            1
+        } else {
+            self.len()
+        };
+        let mut indexes = (0..rows).filter_map(|row| self.get_value_index(row));
+        match &self.values {
+            DictionaryValueArray::Array(values) => {
+                let null_count = values.null_count();
+                null_count == values.len()
+                    || (null_count != 0 && indexes.all(|i| values.is_null(i)))
+            }
+            DictionaryValueArray::Vec(values) => {
+                indexes.all(|i| matches!(values[i], ValueOrRef::Null))
+            }
+            DictionaryValueArray::Set(values) => {
+                values.contains(&ValueOrRef::Null)
+                    && indexes.all(|i| matches!(values.get_index(i), Some(ValueOrRef::Null)))
+            }
+            DictionaryValueArray::Boolean => false,
+        }
+    }
+
     /// Recognizes canonical null storage, not every all-null representation.
     #[cfg(test)]
     fn is_null_variant(&self) -> bool {
@@ -5924,6 +5954,63 @@ mod tests {
         assert_eq!(dictionary.get_value(1), Ok(ValueOrRef::Null));
         assert_eq!(dictionary.get_value(2), Ok(ValueOrRef::Null));
         assert_eq!(dictionary.get_value(4), Ok(ValueOrRef::Null));
+    }
+
+    /// Scenario: Nullable, implicit, and scalar keys reference only null slots or include a valid slot.
+    /// Guarantees: Unreferenced valid slots do not make a dictionary non-null, and a referenced valid slot does.
+    #[test]
+    fn dictionary_is_null_checks_referenced_slots() {
+        let null = ValueOrRef::Null;
+        let valid = ValueOrRef::Integer(7);
+        let cases = [
+            (
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 0),
+                true,
+            ),
+            (
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 1),
+                true,
+            ),
+            (
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 2),
+                false,
+            ),
+            (Int8Array::from(vec![None, Some(0), Some(0)]).into(), true),
+            (Int8Array::from(vec![None, Some(0), Some(1)]).into(), false),
+            (
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(vec![None, Some(false)]),
+                },
+                true,
+            ),
+            (
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(vec![None, Some(true)]),
+                },
+                false,
+            ),
+            (
+                DictionaryKeyArray::SingleValue {
+                    data_type: DictionaryKeyType::Int8,
+                    length: 10,
+                    value_index: Some(0),
+                },
+                true,
+            ),
+        ];
+        let value_arrays: [DictionaryValueArray<'_>; 3] = [
+            Int64Array::from(vec![None, Some(7)]).into(),
+            vec![null.clone(), valid.clone()].into(),
+            ValueOrRefSet::from_iter([null, valid]).into(),
+        ];
+        for values in value_arrays {
+            for (keys, expected) in &cases {
+                let dictionary = Dictionary::new(keys.clone(), values.clone()).unwrap();
+                assert_eq!(dictionary.is_null(), *expected, "{dictionary:?}");
+            }
+        }
     }
 
     /// Scenario: A non-byte-aligned slice of nullable keys references one valid and one null dictionary value.
