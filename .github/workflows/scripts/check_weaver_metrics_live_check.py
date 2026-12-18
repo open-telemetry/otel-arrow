@@ -44,7 +44,7 @@ def validate_report(
 
     Returns 0 when all observed metrics are declared in the registry, have zero
     violation findings across metric/datapoint/attribute/exemplar nodes, and
-    cover every required prefix. Returns 1 otherwise.
+    cover every required prefix with at least one datapoint. Returns 1 otherwise.
     """
     err_out = error_stream if error_stream is not None else sys.stdout
     fail = 0
@@ -75,6 +75,7 @@ def validate_report(
     expected_metrics = sorted(set(declared_metrics))
     expected_set = set(expected_metrics)
     counts: dict[str, int] = defaultdict(int)
+    datapoint_counts: dict[str, int] = defaultdict(int)
     worst_rank: dict[str, int] = defaultdict(int)
     violations: dict[str, list[tuple[str, str]]] = defaultdict(list)
     seen_violations: dict[str, set[tuple[str, str]]] = defaultdict(set)
@@ -155,6 +156,7 @@ def validate_report(
             if not isinstance(dp, dict):
                 emit_error(f"metric `{name}` has non-object entry in `data_points`")
                 continue
+            datapoint_counts[name] += 1
             record_result(name, dp.get("live_check_result"))
             for attr in expect_list(name, dp, "attributes"):
                 if not isinstance(attr, dict):
@@ -175,13 +177,17 @@ def validate_report(
                     record_result(name, f_attr.get("live_check_result"))
 
     observed_declared: list[str] = []
+    observed_with_datapoints: list[str] = []
     summary_lines: list[str] = []
 
     for name in expected_metrics:
         count = counts.get(name, 0)
         if count == 0:
             continue
+        dp_count = datapoint_counts.get(name, 0)
         observed_declared.append(name)
+        if dp_count > 0:
+            observed_with_datapoints.append(name)
         worst = RANK_LABEL[worst_rank.get(name, 0)]
         if worst == "violation":
             details = "; ".join(
@@ -189,28 +195,32 @@ def validate_report(
             )
             suffix = f": {details}" if details else ""
             emit_error(f"metric `{name}` has live-check violations{suffix}")
-        summary_lines.append(f"| `{name}` | {count} | {worst} |\n")
+        summary_lines.append(f"| `{name}` | {count} | {dp_count} | {worst} |\n")
 
     for name in sorted(counts):
         if name not in expected_set:
             emit_error(
                 f"Emitted metric `{name}` ({counts[name]} samples) is not declared in semconv/registry/metrics/"
             )
-            summary_lines.append(f"| `{name}` | {counts[name]} | undeclared |\n")
+            summary_lines.append(
+                f"| `{name}` | {counts[name]} | {datapoint_counts.get(name, 0)} | undeclared |\n"
+            )
 
     if summary_stream is not None:
         summary_stream.write("\n## df_engine metrics live-check\n\n")
-        summary_stream.write("| Metric | Samples | Worst metric/datapoint advice |\n")
-        summary_stream.write("| --- | ---: | --- |\n")
+        summary_stream.write(
+            "| Metric | Samples | Datapoints | Worst metric/datapoint advice |\n"
+        )
+        summary_stream.write("| --- | ---: | ---: | --- |\n")
         summary_stream.writelines(summary_lines)
 
     if not observed_declared:
         emit_error("Zero declared metrics were observed in the live-check report")
     else:
         for prefix in required_prefixes:
-            if not any(name.startswith(prefix) for name in observed_declared):
+            if not any(name.startswith(prefix) for name in observed_with_datapoints):
                 emit_error(
-                    f"No declared metrics with prefix `{prefix}` were observed in the live-check report"
+                    f"No declared metrics with prefix `{prefix}` and at least one datapoint were observed in the live-check report"
                 )
 
     return fail
