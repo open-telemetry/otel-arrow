@@ -791,6 +791,53 @@ pub(crate) fn validate_client_keys_match(
     validate_certified_key_match(&certified_key, provider, "client", false)
 }
 
+/// Bounds the default-mode client identity fingerprints remembered per process.
+const MAX_CHECKED_CLIENT_IDENTITIES: usize = 32;
+
+/// Checks a client identity for transports that previously loaded it without local validation.
+///
+/// With `strict_identity_validation`, any certificate, usage, or key-match failure is
+/// returned. Otherwise the identity is always accepted, and a failure is logged as a warning. Default
+/// mode checks each distinct certificate/key pair once per process, so builders that run per
+/// connection do not repeat the work or the warning.
+pub fn check_local_client_identity(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    strict_identity_validation: bool,
+) -> Result<(), io::Error> {
+    if strict_identity_validation {
+        return validate_client_keys_match(cert_pem, key_pem, true);
+    }
+
+    static CHECKED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+    let mut hasher = Sha256::new();
+    hasher.update((cert_pem.len() as u64).to_le_bytes());
+    hasher.update(cert_pem);
+    hasher.update(key_pem);
+    let fingerprint: [u8; 32] = hasher.finalize().into();
+    {
+        let mut checked = CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if checked.contains(&fingerprint) {
+            return Ok(());
+        }
+        if checked.len() == MAX_CHECKED_CLIENT_IDENTITIES {
+            let _oldest = checked.remove(0);
+        }
+        checked.push(fingerprint);
+    }
+
+    if let Err(error) = validate_client_keys_match(cert_pem, key_pem, false) {
+        otel_warn!(
+            "tls.client_identity.validation_failed",
+            error = ?error,
+            message = "Accepting a TLS client certificate/key pair that failed local validation because strict_identity_validation is disabled; handshakes may fail"
+        );
+    }
+    Ok(())
+}
+
 /// Checks that the leaf certificate and signing key match.
 ///
 /// With `tolerate_legacy_leaf`, X.509 v1/v2 leaves that WebPKI cannot parse are
@@ -4435,6 +4482,23 @@ mod tests {
             validate_client_keys_match(cert.cert_pem.as_bytes(), other.key_pem.as_bytes(), false)
                 .expect_err("mismatched cert/key pair must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Scenario: a directly loaded client identity pairs a certificate with an unrelated key.
+    /// Guarantees: default mode keeps accepting it on every check, while strict mode rejects it.
+    #[test]
+    fn check_local_client_identity_rejects_mismatch_only_when_strict() {
+        crate::crypto::ensure_crypto_provider();
+        let cert = tls_certs::generate_self_signed_cert("client-c", Some("client-c"), false);
+        let other = tls_certs::generate_self_signed_cert("client-d", Some("client-d"), false);
+        for _ in 0..2 {
+            check_local_client_identity(cert.cert_pem.as_bytes(), other.key_pem.as_bytes(), false)
+                .expect("Default mode must accept a mismatched pair");
+        }
+        let error =
+            check_local_client_identity(cert.cert_pem.as_bytes(), other.key_pem.as_bytes(), true)
+                .expect_err("Strict mode must reject a mismatched pair");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     /// Scenario: probe a matching cert/key pair whose unknown critical extension

@@ -330,13 +330,14 @@ and can be retried. Active identities are not disabled automatically when they
 expire.
 
 The shared exporter TLS configuration supports the same option, checking client
-authentication usage instead. OpAMP, OAuth2 token clients, HTTPS proxy TLS, and
-the admin HTTP client do not use this option yet. Peer certificate chain/trust
-verification is unchanged.
+authentication usage instead. OpAMP, OAuth2 token clients, and HTTPS proxy TLS
+also honor the opt-in. The independent admin HTTP client rejects it as
+unsupported. Peer certificate chain/trust verification is unchanged.
 
 With the option disabled (the default), leaf certificates that strict validation
 would reject for their dates, usage, or X.509 version are still accepted, and a
-warning is logged.
+warning is logged. OpAMP, OAuth2 token clients, and HTTPS proxy TLS check each
+distinct certificate/key pair once and log any problem as a warning.
 
 ### Minimal Configuration (gRPC only)
 
