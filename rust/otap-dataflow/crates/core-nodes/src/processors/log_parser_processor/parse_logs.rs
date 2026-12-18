@@ -6,6 +6,8 @@
 use chrono::{DateTime, Timelike};
 use regex_automata::{Anchored, Input, PatternID, meta, nfa::thompson, util::captures::Captures};
 use serde::Deserialize;
+#[cfg(any(test, feature = "bench"))]
+use std::borrow::Cow;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
@@ -37,13 +39,92 @@ pub(super) enum AttrValue<S = String, B = Vec<u8>> {
     Slice(B),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ExtractedStr<'a> {
+    /// Byte span into the original record `input`.
+    Input { start: usize, len: usize },
+    /// Borrowed slice backed by a parser-local scratch buffer.
+    Borrowed(&'a str),
+}
+
+impl<'a> ExtractedStr<'a> {
+    pub(super) fn as_str(self, input: &'a str) -> &'a str {
+        match self {
+            Self::Input { start, len } => &input[start..start + len],
+            Self::Borrowed(value) => value,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ParsedTimestamp {
+    None,
+    ObservedFallback,
+    Value(u64),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ParsedTemplate<'parser, B, S = String, Bytes = Vec<u8>> {
+    pub body: Option<B>,
+    pub timestamp: ParsedTimestamp,
+    /// Deferred until timestamp fallback checks run so missing-timestamp errors preserve priority.
+    pub severity: Result<Option<(&'parser str, u8)>, DataError>,
+    pub attributes: Vec<(S, AttrValue<S, Bytes>)>,
+    /// Number of leading `attributes` entries produced by explicit `attributes.mapping`
+    /// rules (which overwrite existing attributes). Remaining entries come from
+    /// `attributes.unpack_all` and preserve existing attributes on key collision.
+    pub explicit_attrs: usize,
+    /// True when attribute extraction was skipped because the first cached row failed `ObservedFallback`.
+    pub attrs_deferred: bool,
+}
+
+impl<'parser, B, S, Bytes> ParsedTemplate<'parser, B, S, Bytes> {
+    pub(super) fn resolve(
+        self,
+        event: u64,
+        observed: u64,
+    ) -> Result<
+        (
+            Option<B>,
+            Option<u64>,
+            Option<(&'parser str, u8)>,
+            bool,
+            Vec<(S, AttrValue<S, Bytes>)>,
+            usize,
+        ),
+        DataError,
+    > {
+        let (timestamp, fallback) = match self.timestamp {
+            ParsedTimestamp::None => (None, false),
+            ParsedTimestamp::Value(value) => (Some(value), false),
+            ParsedTimestamp::ObservedFallback if event != 0 => (None, false),
+            ParsedTimestamp::ObservedFallback => {
+                if observed == 0 {
+                    return Err(DataError::Timestamp);
+                }
+                (Some(observed), true)
+            }
+        };
+        let severity = self.severity?;
+        Ok((
+            self.body,
+            timestamp,
+            severity,
+            fallback,
+            self.attributes,
+            self.explicit_attrs,
+        ))
+    }
+}
+
+#[cfg(any(test, feature = "bench"))]
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Candidate<S = String, B = Vec<u8>> {
-    pub body: Option<S>,
+pub(super) struct Candidate<'parser, 'input> {
+    pub body: Option<Cow<'input, str>>,
     pub timestamp: Option<u64>,
-    pub severity: Option<(S, u8)>,
+    pub severity: Option<(&'parser str, u8)>,
     pub fallback: bool,
-    pub attributes: Vec<(S, AttrValue<S, B>)>,
+    pub attributes: Vec<(String, AttrValue)>,
     /// Number of leading `attributes` entries produced by explicit `attributes.mapping`
     /// rules (which overwrite existing attributes). Remaining entries come from
     /// `attributes.unpack_all` and preserve existing attributes on key collision.
@@ -281,29 +362,46 @@ impl Parser {
     }
 
     #[cfg(any(test, feature = "bench"))]
-    pub(super) fn parse(
-        &self,
-        input: &str,
+    pub(super) fn parse<'parser, 'input>(
+        &'parser self,
+        input: &'input str,
         event: u64,
         observed: u64,
-    ) -> Result<Candidate, DataError> {
-        self.parse_with(
+    ) -> Result<Candidate<'parser, 'input>, DataError> {
+        let template = self.parse_with(
             input,
-            event,
-            observed,
+            Some((event, observed)),
+            |extracted, _| {
+                Ok(match extracted {
+                    ExtractedStr::Input { start, len } => Cow::Borrowed(&input[start..start + len]),
+                    ExtractedStr::Borrowed(value) => Cow::Owned(value.to_owned()),
+                })
+            },
+            |_| true,
             &mut str::to_owned,
             &mut <[u8]>::to_vec,
-        )
+        )?;
+        let (body, timestamp, severity, fallback, attributes, explicit_attrs) =
+            template.resolve(event, observed)?;
+        Ok(Candidate {
+            body,
+            timestamp,
+            severity,
+            fallback,
+            attributes,
+            explicit_attrs,
+        })
     }
 
-    pub(super) fn parse_with<S: Default, B>(
-        &self,
+    pub(super) fn parse_with<'parser, B, S, Bytes>(
+        &'parser self,
         input: &str,
-        event: u64,
-        observed: u64,
+        row_times: Option<(u64, u64)>,
+        store_body: impl FnOnce(ExtractedStr<'_>, ParsedTimestamp) -> Result<B, DataError>,
+        should_extract_attrs: impl FnOnce(ParsedTimestamp) -> bool,
         intern_str: &mut impl FnMut(&str) -> S,
-        intern_bytes: &mut impl FnMut(&[u8]) -> B,
-    ) -> Result<Candidate<S, B>, DataError> {
+        intern_bytes: &mut impl FnMut(&[u8]) -> Bytes,
+    ) -> Result<ParsedTemplate<'parser, B, S, Bytes>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
         }
@@ -326,21 +424,28 @@ impl Parser {
                         DataError::Extraction
                     }
                 })?;
-                let mut candidate = self.map(
-                    |index| document.lookup(&self.sources[index]),
-                    event,
-                    observed,
-                    intern_str,
+                let mut template = self.map(
+                    input,
+                    row_times,
+                    |index| document.lookup_extracted(&self.sources[index]),
+                    store_body,
                 )?;
-                if !self.json_attr_mappings.is_empty() || self.json_unpack_all {
-                    self.extract_json_attributes(
-                        &document,
-                        &mut candidate,
-                        intern_str,
-                        intern_bytes,
-                    );
+                if template.severity.is_ok()
+                    && (!self.json_attr_mappings.is_empty() || self.json_unpack_all)
+                {
+                    if should_extract_attrs(template.timestamp) {
+                        self.extract_json_attributes(
+                            &document,
+                            &mut template.attributes,
+                            &mut template.explicit_attrs,
+                            intern_str,
+                            intern_bytes,
+                        );
+                    } else {
+                        template.attrs_deferred = true;
+                    }
                 }
-                Ok(candidate)
+                Ok(template)
             }
             Format::Regex => {
                 let regex = self.regex.as_ref().ok_or(DataError::Extraction)?;
@@ -355,33 +460,40 @@ impl Parser {
                 if !captures.is_match() {
                     return Err(DataError::Extraction);
                 }
-                let mut candidate = self.map(
+                let mut template = self.map(
+                    input,
+                    row_times,
                     |index| {
                         Ok(captures
                             .get_group_by_name(&self.sources[index][0])
-                            .map(|span| &input[span.start..span.end]))
+                            .map(|span| ExtractedStr::Input {
+                                start: span.start,
+                                len: span.end - span.start,
+                            }))
                     },
-                    event,
-                    observed,
-                    intern_str,
+                    store_body,
                 )?;
-                if !self.regex_attr_groups.is_empty() {
-                    candidate.attributes.reserve(self.regex_attr_groups.len());
-                    for (idx, (group_index, target_key)) in
-                        self.regex_attr_groups.iter().enumerate()
-                    {
-                        if let Some(span) = captures.get_group(*group_index) {
-                            candidate.attributes.push((
-                                intern_str(target_key.as_str()),
-                                AttrValue::Str(intern_str(&input[span.start..span.end])),
-                            ));
-                            if idx < self.regex_explicit_attr_count {
-                                candidate.explicit_attrs += 1;
+                if template.severity.is_ok() && !self.regex_attr_groups.is_empty() {
+                    if should_extract_attrs(template.timestamp) {
+                        template.attributes.reserve(self.regex_attr_groups.len());
+                        for (idx, (group_index, target_key)) in
+                            self.regex_attr_groups.iter().enumerate()
+                        {
+                            if let Some(span) = captures.get_group(*group_index) {
+                                template.attributes.push((
+                                    intern_str(target_key.as_str()),
+                                    AttrValue::Str(intern_str(&input[span.start..span.end])),
+                                ));
+                                if idx < self.regex_explicit_attr_count {
+                                    template.explicit_attrs += 1;
+                                }
                             }
                         }
+                    } else {
+                        template.attrs_deferred = true;
                     }
                 }
-                Ok(candidate)
+                Ok(template)
             }
             Format::Csv => {
                 let columns = self.config.columns.as_ref().ok_or(DataError::Extraction)?;
@@ -392,7 +504,12 @@ impl Parser {
                     .ok_or(DataError::Extraction)?
                     .as_bytes()[0];
                 if input.is_empty() && columns.len() == 1 {
-                    return self.map(|_| Ok(Some("")), event, observed, intern_str);
+                    return self.map(
+                        input,
+                        row_times,
+                        |_| Ok(Some(ExtractedStr::Input { start: 0, len: 0 })),
+                        store_body,
+                    );
                 }
                 let fields = validate_csv(input, delimiter)?;
                 if fields > self.config.limits.max_entries.get() {
@@ -434,39 +551,31 @@ impl Parser {
                 let text =
                     std::str::from_utf8(&output[..written]).map_err(|_| DataError::Extraction)?;
                 self.map(
+                    input,
+                    row_times,
                     |index| {
                         let column = columns
                             .iter()
                             .position(|column| column == &self.sources[index][0])
                             .ok_or(())?;
                         let start = if column == 0 { 0 } else { ends[column - 1] };
-                        Ok(Some(&text[start..ends[column]]))
+                        Ok(Some(ExtractedStr::Borrowed(&text[start..ends[column]])))
                     },
-                    event,
-                    observed,
-                    intern_str,
+                    store_body,
                 )
             }
         }
     }
 
-    fn map<'input, S: Default, B>(
-        &self,
-        mut lookup: impl FnMut(usize) -> Result<Option<&'input str>, ()>,
-        event: u64,
-        observed: u64,
-        intern: &mut impl FnMut(&str) -> S,
-    ) -> Result<Candidate<S, B>, DataError> {
-        let mut result = Candidate {
-            body: None,
-            timestamp: None,
-            severity: None,
-            fallback: false,
-            attributes: Vec::new(),
-            explicit_attrs: 0,
-        };
+    fn map<'parser, 'tmp, B, S, Bytes>(
+        &'parser self,
+        input: &str,
+        row_times: Option<(u64, u64)>,
+        mut lookup: impl FnMut(usize) -> Result<Option<ExtractedStr<'tmp>>, ()>,
+        store_body: impl FnOnce(ExtractedStr<'tmp>, ParsedTimestamp) -> Result<B, DataError>,
+    ) -> Result<ParsedTemplate<'parser, B, S, Bytes>, DataError> {
         let mut index = 0;
-        let body = if self.config.body.is_some() {
+        let raw_body = if self.config.body.is_some() {
             let value = lookup(index)
                 .map_err(|_| DataError::Body)?
                 .ok_or(DataError::Body)?;
@@ -475,46 +584,85 @@ impl Parser {
         } else {
             None
         };
-        if let Some(mapping) = &self.config.timestamp {
+        let timestamp = if let Some(mapping) = &self.config.timestamp {
             let TimestampFormat::Rfc3339 = mapping.format;
-            match lookup(index).map_err(|_| DataError::Timestamp)? {
-                Some(value) => {
-                    result.timestamp = Some(parse_timestamp(value).ok_or(DataError::Timestamp)?)
-                }
-                None if event != 0 => (),
+            let timestamp = match lookup(index).map_err(|_| DataError::Timestamp)? {
+                Some(value) => ParsedTimestamp::Value(
+                    parse_timestamp(value.as_str(input)).ok_or(DataError::Timestamp)?,
+                ),
                 None => match mapping.on_missing {
-                    MissingTimestamp::Preserve => (),
+                    MissingTimestamp::Preserve => ParsedTimestamp::None,
                     MissingTimestamp::Observed => {
-                        if observed == 0 {
+                        if let Some((0, 0)) = row_times {
                             return Err(DataError::Timestamp);
                         }
-                        result.timestamp = Some(observed);
-                        result.fallback = true;
+                        ParsedTimestamp::ObservedFallback
                     }
                 },
-            }
+            };
             index += 1;
+            timestamp
+        } else {
+            ParsedTimestamp::None
+        };
+        let severity = if let Some(mapping) = &self.config.severity {
+            // Defer lookup/mapping failures until `resolve()` so dictionary-cached records still
+            // report missing-timestamp (`ObservedFallback`) errors ahead of severity errors.
+            lookup(index)
+                .map_err(|_| DataError::Severity)
+                .and_then(|value| value.ok_or(DataError::Severity))
+                .and_then(|value| {
+                    // Borrow the configured severity key directly to avoid per-record allocations.
+                    mapping
+                        .mapping
+                        .get_key_value(value.as_str(input))
+                        .map(|(key, &number)| Some((key.as_str(), number)))
+                        .ok_or(DataError::Severity)
+                })
+        } else {
+            Ok(None)
+        };
+        if row_times.is_some() {
+            let severity = severity?;
+            let body = raw_body
+                .map(|raw_body| store_body(raw_body, timestamp))
+                .transpose()?;
+            return Ok(ParsedTemplate {
+                body,
+                timestamp,
+                severity: Ok(severity),
+                attributes: Vec::new(),
+                explicit_attrs: 0,
+                attrs_deferred: false,
+            });
         }
-        if let Some(mapping) = &self.config.severity {
-            let text = lookup(index)
-                .map_err(|_| DataError::Severity)?
-                .ok_or(DataError::Severity)?;
-            let number = mapping.mapping.get(text).ok_or(DataError::Severity)?;
-            result.severity = Some((intern(text), *number));
-        }
-        // Intern body only after timestamp and severity succeed so failed rows do not pin copies in the batch interner.
-        result.body = body.map(intern);
-        Ok(result)
+        // Only stage body bytes when severity succeeded; otherwise every row fails atomically.
+        let body = if severity.is_ok() {
+            raw_body
+                .map(|raw_body| store_body(raw_body, timestamp))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(ParsedTemplate {
+            body,
+            timestamp,
+            severity,
+            attributes: Vec::new(),
+            explicit_attrs: 0,
+            attrs_deferred: false,
+        })
     }
 
     fn extract_json_attributes<S, B>(
         &self,
-        document: &json::Document,
-        candidate: &mut Candidate<S, B>,
+        document: &json::Document<'_>,
+        attributes: &mut Vec<(S, AttrValue<S, B>)>,
+        explicit_attrs: &mut usize,
         intern_str: &mut impl FnMut(&str) -> S,
         intern_bytes: &mut impl FnMut(&[u8]) -> B,
     ) {
-        candidate.attributes.reserve(
+        attributes.reserve(
             self.json_attr_mappings.len()
                 + document.top_level_count * usize::from(self.json_unpack_all),
         );
@@ -523,12 +671,10 @@ impl Parser {
             if let Some(value) =
                 document.lookup_attr_with(tokens, &mut scratch_buf, intern_str, intern_bytes)
             {
-                candidate
-                    .attributes
-                    .push((intern_str(target_key.as_str()), value));
+                attributes.push((intern_str(target_key.as_str()), value));
             }
         }
-        candidate.explicit_attrs = candidate.attributes.len();
+        *explicit_attrs = attributes.len();
         if self.json_unpack_all {
             for (key, node_index) in document.top_level_entries() {
                 if key.is_empty() || self.json_skip_keys.contains(key) {
@@ -540,7 +686,7 @@ impl Parser {
                     intern_str,
                     intern_bytes,
                 ) {
-                    candidate.attributes.push((intern_str(key), value));
+                    attributes.push((intern_str(key), value));
                 }
             }
         }
@@ -1088,7 +1234,7 @@ mod tests {
                 Ok(Candidate {
                     body: Some(body.into()),
                     timestamp: Some(2_000_000_000),
-                    severity: Some((severity.0.into(), severity.1)),
+                    severity: Some(severity),
                     fallback: false,
                     attributes: Vec::new(),
                     explicit_attrs: 0,
@@ -1457,7 +1603,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(parsed.body.as_deref(), Some("failed\n  detail"));
-        assert_eq!(parsed.severity, Some(("E".into(), 17)));
+        assert_eq!(parsed.severity, Some(("E", 17)));
         assert_eq!(
             glog_parser.parse("2026-04-12T10:15:30Z stdout F not glog", 0, 0),
             Err(DataError::Extraction)
@@ -1533,7 +1679,7 @@ mod tests {
             .parse("I0412 10:15:30.123456 7 main.cc:1] ok", 0, 0)
             .unwrap();
         assert_eq!(parsed.body.as_deref(), Some("ok"));
-        assert_eq!(parsed.severity, Some(("I".into(), 9)));
+        assert_eq!(parsed.severity, Some(("I", 9)));
         // Strictly reject limits too small for even the forward NFA.
         let mut tiny = glog;
         tiny["limits"]["max_compiled_regex_bytes"] = 64.into();
@@ -1746,14 +1892,19 @@ mod tests {
             r#"{"message":"drop-me-ts","ts":"bad","sev":"INFO"}"#,
             r#"{"message":"drop-me-sev","ts":"1970-01-01T00:00:02Z","sev":"UNKNOWN"}"#,
         ] {
+            let mut staged_body = 0usize;
             let mut interned_str = 0usize;
             let mut interned_bytes = 0usize;
             assert!(
                 parser
                     .parse_with(
                         input,
-                        0,
-                        0,
+                        Some((0, 0)),
+                        |extracted, _| {
+                            staged_body += 1;
+                            Ok(extracted.as_str(input).to_owned())
+                        },
+                        |_| true,
                         &mut |s| {
                             interned_str += 1;
                             s.to_owned()
@@ -1765,7 +1916,7 @@ mod tests {
                     )
                     .is_err()
             );
-            assert_eq!(interned_str + interned_bytes, 0, "{input}");
+            assert_eq!(staged_body + interned_str + interned_bytes, 0, "{input}");
         }
     }
 }

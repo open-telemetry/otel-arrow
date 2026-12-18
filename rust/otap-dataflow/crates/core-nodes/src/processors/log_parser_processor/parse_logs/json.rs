@@ -3,6 +3,7 @@
 
 //! Bounded JSON storage and duplicate-aware extraction.
 
+use super::ExtractedStr;
 use hashbrown::HashTable;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use smallvec::SmallVec;
@@ -17,6 +18,7 @@ enum Value {
     Int(i64),
     UInt(u64),
     Float(f64),
+    BorrowedString(Range<usize>),
     String(Range<usize>),
     Object,
     Array,
@@ -34,7 +36,8 @@ struct KeyIndexEntry {
     node_index: usize,
 }
 
-pub(super) struct Document {
+pub(super) struct Document<'input> {
+    input: &'input str,
     nodes: Vec<Node>,
     text: String,
     keys: HashTable<KeyIndexEntry>,
@@ -46,7 +49,7 @@ pub(super) struct Document {
     limit_hit: bool,
 }
 
-impl Document {
+impl Document<'_> {
     fn key_index_bound(entries: usize) -> Option<usize> {
         const MAX_BUCKETS_PER_ENTRY: usize = 4;
         const CONTROL_ALIGNMENT_ALLOWANCE: usize = 64;
@@ -64,10 +67,17 @@ impl Document {
             .checked_add(Self::key_index_bound(entries)?)?
             .checked_add(512)
     }
+}
 
-    pub(super) fn parse(input: &str, max_entries: usize, max_depth: usize) -> Result<Self, bool> {
+impl<'input> Document<'input> {
+    pub(super) fn parse(
+        input: &'input str,
+        max_entries: usize,
+        max_depth: usize,
+    ) -> Result<Self, bool> {
         let capacity = max_entries.min(input.len()).saturating_add(1);
         let mut document = Self {
+            input,
             nodes: Vec::with_capacity(capacity),
             text: String::with_capacity(input.len()),
             keys: HashTable::new(),
@@ -188,15 +198,29 @@ impl Document {
         Some(current)
     }
 
-    pub(super) fn lookup(&self, tokens: &[String]) -> Result<Option<&str>, ()> {
+    pub(super) fn lookup_extracted(
+        &self,
+        tokens: &[String],
+    ) -> Result<Option<ExtractedStr<'_>>, ()> {
         let Some(current) = self.lookup_index(tokens) else {
             return Ok(None);
         };
         match &self.nodes[current].value {
             Value::Null => Ok(None),
-            Value::String(range) => Ok(Some(&self.text[range.clone()])),
+            Value::BorrowedString(range) => Ok(Some(ExtractedStr::Input {
+                start: range.start,
+                len: range.end - range.start,
+            })),
+            Value::String(range) => Ok(Some(ExtractedStr::Borrowed(&self.text[range.clone()]))),
             _ => Err(()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lookup(&self, tokens: &[String]) -> Result<Option<&str>, ()> {
+        Ok(self
+            .lookup_extracted(tokens)?
+            .map(|value| value.as_str(self.input)))
     }
 
     pub(super) fn lookup_attr_with<S, B>(
@@ -238,6 +262,9 @@ impl Document {
                 ))
             })),
             Value::Float(v) => Some(AttrValue::Double(*v)),
+            Value::BorrowedString(range) => {
+                Some(AttrValue::Str(intern_str(&self.input[range.clone()])))
+            }
             Value::String(range) => Some(AttrValue::Str(intern_str(&self.text[range.clone()]))),
             Value::Object => {
                 scratch_buf.clear();
@@ -287,6 +314,7 @@ impl Document {
                 out.push(0xfb);
                 out.extend_from_slice(&v.to_be_bytes());
             }
+            Value::BorrowedString(range) => write_cbor_text(out, &self.input[range.clone()]),
             Value::String(range) => write_cbor_text(out, &self.text[range.clone()]),
             Value::Object | Value::Array => {
                 let is_obj = matches!(self.nodes[index].value, Value::Object);
@@ -330,14 +358,14 @@ fn write_cbor_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-struct Seed<'document> {
-    document: &'document mut Document,
+struct Seed<'document, 'input> {
+    document: &'document mut Document<'input>,
     parent: usize,
     key: Range<usize>,
     depth: usize,
 }
 
-impl<'de> DeserializeSeed<'de> for Seed<'_> {
+impl<'de> DeserializeSeed<'de> for Seed<'_, 'de> {
     type Value = ();
 
     fn deserialize<Deserializer: de::Deserializer<'de>>(
@@ -362,13 +390,13 @@ impl<'de> DeserializeSeed<'de> for Seed<'_> {
     }
 }
 
-struct ValueVisitor<'document> {
-    document: &'document mut Document,
+struct ValueVisitor<'document, 'input> {
+    document: &'document mut Document<'input>,
     index: usize,
     depth: usize,
 }
 
-impl ValueVisitor<'_> {
+impl ValueVisitor<'_, '_> {
     fn check_depth<Error: de::Error>(&mut self) -> Result<(), Error> {
         if self.depth > self.document.max_depth {
             self.document.limit_hit = true;
@@ -378,7 +406,7 @@ impl ValueVisitor<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ValueVisitor<'_> {
+impl<'de> Visitor<'de> for ValueVisitor<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -406,6 +434,28 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     fn visit_f64<Error: de::Error>(self, value: f64) -> Result<(), Error> {
         self.document.nodes[self.index].value = Value::Float(value);
+        Ok(())
+    }
+
+    fn visit_borrowed_str<Error: de::Error>(self, value: &'de str) -> Result<(), Error> {
+        if value.is_empty() {
+            self.document.nodes[self.index].value = Value::BorrowedString(0..0);
+            return Ok(());
+        }
+        // Record byte offsets into `input` when serde_json returns an unescaped slice so
+        // callers can stage the body without copying into a separate buffer.
+        let input_start = self.document.input.as_ptr() as usize;
+        let value_start = value.as_ptr() as usize;
+        if value_start >= input_start
+            && value_start.saturating_add(value.len()) <= input_start + self.document.input.len()
+        {
+            let start = value_start - input_start;
+            self.document.nodes[self.index].value =
+                Value::BorrowedString(start..start + value.len());
+        } else {
+            let range = self.document.store(value);
+            self.document.nodes[self.index].value = Value::String(range);
+        }
         Ok(())
     }
 
@@ -462,9 +512,9 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
 }
 
-struct KeySeed<'document>(&'document mut Document);
+struct KeySeed<'document, 'input>(&'document mut Document<'input>);
 
-impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
+impl<'de> DeserializeSeed<'de> for KeySeed<'_, 'de> {
     type Value = Range<usize>;
 
     fn deserialize<Deserializer: de::Deserializer<'de>>(
@@ -475,7 +525,7 @@ impl<'de> DeserializeSeed<'de> for KeySeed<'_> {
     }
 }
 
-impl Visitor<'_> for KeySeed<'_> {
+impl Visitor<'_> for KeySeed<'_, '_> {
     type Value = Range<usize>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

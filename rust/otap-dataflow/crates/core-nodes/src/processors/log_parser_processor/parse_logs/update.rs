@@ -3,7 +3,7 @@
 
 //! Staged native OTAP field updates.
 
-use super::{AttrValue, Candidate, DataError, Parser};
+use super::{AttrValue, DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser};
 use arrow::{
     array::{
         Array, ArrayRef, BinaryBuilder, BooleanArray, BooleanBuilder, DictionaryArray,
@@ -14,10 +14,11 @@ use arrow::{
     compute::cast,
     datatypes::{ArrowDictionaryKeyType, DataType, Field, Schema, TimeUnit, UInt8Type, UInt16Type},
 };
+use hashbrown::HashTable;
 use otel_arrow_dfe_pdata::{
     OtapArrowRecords,
     arrays::{
-        ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
+        ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
         sanitize::CooperativeBudget,
     },
     error::Result,
@@ -26,7 +27,11 @@ use otel_arrow_dfe_pdata::{
     schema::{FieldExt, consts},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{
+        HashMap, HashSet,
+        hash_map::{Entry, RandomState},
+    },
+    hash::BuildHasher,
     rc::Rc,
     sync::Arc,
 };
@@ -34,7 +39,345 @@ use std::{
 #[derive(Default)]
 pub(in super::super) struct Counts([u64; 7]);
 
-type StagedCandidate = Candidate<Rc<str>, Rc<[u8]>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedBody {
+    /// Byte span into the row's input string (zero-copy).
+    Input { start: u32, len: u32 },
+    /// Byte span into the batch's contiguous staging arena.
+    Arena { start: u32, len: u32 },
+}
+
+#[derive(Default)]
+struct StagedAttributes {
+    entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+    explicit_attrs: usize,
+}
+
+#[derive(Default, Clone)]
+struct StagedCandidate<'parser> {
+    body: Option<StagedBody>,
+    timestamp: Option<u64>,
+    severity: Option<(&'parser str, u8)>,
+    attributes: Option<Rc<StagedAttributes>>,
+}
+
+impl StagedCandidate<'_> {
+    fn attr_entries(&self) -> &[(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)] {
+        self.attributes
+            .as_deref()
+            .map_or(&[], |attrs| attrs.entries.as_slice())
+    }
+
+    fn explicit_attrs(&self) -> usize {
+        self.attributes
+            .as_deref()
+            .map_or(0, |attrs| attrs.explicit_attrs)
+    }
+
+    fn has_attributes(&self) -> bool {
+        !self.attr_entries().is_empty()
+    }
+}
+
+fn dict_len(strings: &StringArrayAccessor<'_>) -> Option<usize> {
+    match strings {
+        StringArrayAccessor::Native(_) => None,
+        StringArrayAccessor::Dictionary8(dict) => {
+            Some(dict.values().len().min(usize::from(u8::MAX) + 1))
+        }
+        StringArrayAccessor::Dictionary16(dict) => {
+            Some(dict.values().len().min(usize::from(u16::MAX) + 1))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedBody {
+    /// Byte span into the row's input string (zero-copy).
+    Input { start: u32, len: u32 },
+    /// Byte span into the batch's contiguous staging arena.
+    Arena { start: u32, len: u32 },
+    /// Non-empty decoded body skipped because the first cached row failed `ObservedFallback`.
+    /// Staged on demand if a later row for the same key has a valid event or observed timestamp.
+    Deferred,
+}
+
+impl CachedBody {
+    fn from_staged(body: StagedBody) -> Self {
+        match body {
+            StagedBody::Input { start, len } => Self::Input { start, len },
+            StagedBody::Arena { start, len } => Self::Arena { start, len },
+        }
+    }
+
+    fn into_staged(self) -> StagedBody {
+        match self {
+            Self::Input { start, len } => StagedBody::Input { start, len },
+            Self::Arena { start, len } => StagedBody::Arena { start, len },
+            Self::Deferred => unreachable!("deferred body only occurs on failed fallback"),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CachedAttrs {
+    Ready(Option<Rc<StagedAttributes>>),
+    Deferred,
+}
+
+impl CachedAttrs {
+    fn from_vec(
+        entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+        explicit_attrs: usize,
+        deferred: bool,
+    ) -> Self {
+        if deferred {
+            Self::Deferred
+        } else {
+            Self::Ready(wrap_staged_attrs(entries, explicit_attrs))
+        }
+    }
+
+    fn into_staged(self) -> Option<Rc<StagedAttributes>> {
+        match self {
+            Self::Ready(attrs) => attrs,
+            Self::Deferred => unreachable!("deferred attributes only occur on failed fallback"),
+        }
+    }
+}
+
+fn wrap_staged_attrs(
+    entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+    explicit_attrs: usize,
+) -> Option<Rc<StagedAttributes>> {
+    if entries.is_empty() {
+        None
+    } else {
+        Some(Rc::new(StagedAttributes {
+            entries,
+            explicit_attrs,
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct CachedTemplate<'parser> {
+    body: Option<CachedBody>,
+    timestamp: ParsedTimestamp,
+    severity: std::result::Result<Option<(&'parser str, u8)>, DataError>,
+    attributes: CachedAttrs,
+}
+
+impl<'parser> CachedTemplate<'parser> {
+    fn from_parsed(template: ParsedTemplate<'parser, CachedBody, Rc<str>, Rc<[u8]>>) -> Self {
+        Self {
+            body: template.body,
+            timestamp: template.timestamp,
+            severity: template.severity,
+            attributes: CachedAttrs::from_vec(
+                template.attributes,
+                template.explicit_attrs,
+                template.attrs_deferred,
+            ),
+        }
+    }
+
+    fn resolve(
+        self,
+        event: u64,
+        observed: u64,
+    ) -> std::result::Result<
+        (
+            Option<StagedBody>,
+            Option<u64>,
+            Option<(&'parser str, u8)>,
+            bool,
+            Option<Rc<StagedAttributes>>,
+        ),
+        DataError,
+    > {
+        let (timestamp, fallback) = match self.timestamp {
+            ParsedTimestamp::None => (None, false),
+            ParsedTimestamp::Value(value) => (Some(value), false),
+            ParsedTimestamp::ObservedFallback if event != 0 => (None, false),
+            ParsedTimestamp::ObservedFallback => {
+                if observed == 0 {
+                    return Err(DataError::Timestamp);
+                }
+                (Some(observed), true)
+            }
+        };
+        let severity = self.severity?;
+        Ok((
+            self.body.map(CachedBody::into_staged),
+            timestamp,
+            severity,
+            fallback,
+            self.attributes.into_staged(),
+        ))
+    }
+}
+
+type DictCacheEntry<'parser> = std::result::Result<CachedTemplate<'parser>, DataError>;
+
+enum DictCache<'parser> {
+    Disabled,
+    Dense(Vec<Option<DictCacheEntry<'parser>>>),
+    Sparse(HashMap<usize, DictCacheEntry<'parser>>),
+}
+
+impl<'parser> DictCache<'parser> {
+    async fn new(
+        dict_len: Option<usize>,
+        rows: usize,
+        has_types: bool,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some(len) = dict_len.filter(|&len| has_types && rows > 1 && len > 0) else {
+            return Self::Disabled;
+        };
+        if len <= rows {
+            budget
+                .consume(len, len * size_of::<Option<DictCacheEntry<'parser>>>())
+                .await;
+            Self::Dense(vec![None; len])
+        } else {
+            Self::Sparse(HashMap::new())
+        }
+    }
+
+    fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    fn get_or_stage(
+        &mut self,
+        key: usize,
+        can_fallback: bool,
+        parse: impl FnOnce() -> DictCacheEntry<'parser>,
+    ) -> DictCacheEntry<'parser> {
+        let needs_stage = |entry: &DictCacheEntry<'parser>| {
+            can_fallback
+                && matches!(
+                    entry,
+                    Ok(CachedTemplate {
+                        body: Some(CachedBody::Deferred),
+                        ..
+                    }) | Ok(CachedTemplate {
+                        attributes: CachedAttrs::Deferred,
+                        ..
+                    })
+                )
+        };
+        match self {
+            Self::Disabled => parse(),
+            Self::Dense(slots) => match &mut slots[key] {
+                Some(entry) if !needs_stage(entry) => entry.clone(),
+                slot => slot.insert(parse()).clone(),
+            },
+            Self::Sparse(map) => match map.entry(key) {
+                Entry::Occupied(mut occupied) => {
+                    if needs_stage(occupied.get()) {
+                        let _ = occupied.insert(parse());
+                    }
+                    occupied.get().clone()
+                }
+                Entry::Vacant(vacant) => vacant.insert(parse()).clone(),
+            },
+        }
+    }
+}
+
+struct StagedCandidates<'parser, 'batch> {
+    candidates: Vec<StagedCandidate<'parser>>,
+    arena: String,
+    input_strings: Option<StringArrayAccessor<'batch>>,
+}
+
+impl<'parser, 'batch> StagedCandidates<'parser, 'batch> {
+    fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    fn body_str(&self, row: usize) -> Option<&str> {
+        match self.candidates[row].body? {
+            StagedBody::Input { start, len } => {
+                let input = self
+                    .input_strings
+                    .as_ref()
+                    .and_then(|strings| strings.str_at(row))
+                    .expect("input slice requires valid row string");
+                Some(&input[start as usize..start as usize + len as usize])
+            }
+            StagedBody::Arena { start, len } => {
+                Some(&self.arena[start as usize..start as usize + len as usize])
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArenaSpanEntry {
+    hash: u64,
+    start: u32,
+    len: u32,
+}
+
+/// Contiguous staging buffer for decoded bodies (escaped JSON, CSV) with per-batch
+/// content deduplication. Zero-copy input spans bypass both the buffer and index.
+#[derive(Default)]
+struct BodyArena {
+    buf: String,
+    index: HashTable<ArenaSpanEntry>,
+    hasher: RandomState,
+}
+
+impl BodyArena {
+    fn stage(&mut self, extracted: ExtractedStr<'_>) -> std::result::Result<StagedBody, DataError> {
+        match extracted {
+            ExtractedStr::Input { start, len } => Ok(StagedBody::Input {
+                start: u32::try_from(start).map_err(|_| DataError::Limit)?,
+                len: u32::try_from(len).map_err(|_| DataError::Limit)?,
+            }),
+            ExtractedStr::Borrowed("") => Ok(StagedBody::Arena { start: 0, len: 0 }),
+            ExtractedStr::Borrowed(value) => {
+                let hash = self.hasher.hash_one(value);
+                self.stage_borrowed_with_hash(value, hash)
+            }
+        }
+    }
+
+    fn stage_borrowed_with_hash(
+        &mut self,
+        value: &str,
+        hash: u64,
+    ) -> std::result::Result<StagedBody, DataError> {
+        if let Some(entry) = self.index.find(hash, |entry| {
+            entry.hash == hash
+                && &self.buf[entry.start as usize..entry.start as usize + entry.len as usize]
+                    == value
+        }) {
+            return Ok(StagedBody::Arena {
+                start: entry.start,
+                len: entry.len,
+            });
+        }
+        let start = u32::try_from(self.buf.len()).map_err(|_| DataError::Limit)?;
+        let len = u32::try_from(value.len()).map_err(|_| DataError::Limit)?;
+        let _ = start.checked_add(len).ok_or(DataError::Limit)?;
+        self.buf.push_str(value);
+        let _ = self
+            .index
+            .insert_unique(hash, ArenaSpanEntry { hash, start, len }, |entry| {
+                entry.hash
+            });
+        Ok(StagedBody::Arena { start, len })
+    }
+
+    fn into_string(self) -> String {
+        self.buf
+    }
+}
 
 #[derive(Default)]
 struct UpdatedFields {
@@ -109,14 +452,14 @@ impl Parser {
             .downcast_ref::<TimestampNanosecondArray>()
             .expect("timestamp cast");
         let mut budget = CooperativeBudget::default();
-        let (candidates, counts, updated) = self
+        let (staged, counts, updated) = self
             .stage_candidates(body, event, observed, fail_after, &mut budget)
             .await?;
         let mut output = root.clone();
         if updated.body {
             let replacement = update_strings(
                 body.column_by_name(consts::ATTRIBUTE_STR),
-                candidates.iter().map(|candidate| candidate.body.as_deref()),
+                (0..staged.len()).map(|row| staged.body_str(row)),
                 &mut budget,
             )
             .await?;
@@ -132,9 +475,13 @@ impl Parser {
                 .map_err(arrow_error)?;
             output = replace(&output, consts::BODY, Arc::new(replacement))?;
         }
+        // Release `staged.input_strings` (which borrows `batch`) before mutating `batch`.
+        let staged_candidates = staged.candidates;
+        drop(staged.input_strings);
+        drop(staged.arena);
         if updated.timestamp {
-            let mut replacement = TimestampNanosecondBuilder::with_capacity(candidates.len());
-            for (row, candidate) in candidates.iter().enumerate() {
+            let mut replacement = TimestampNanosecondBuilder::with_capacity(staged_candidates.len());
+            for (row, candidate) in staged_candidates.iter().enumerate() {
                 budget.consume(1, size_of::<i64>()).await;
                 replacement.append_option(
                     candidate
@@ -156,20 +503,19 @@ impl Parser {
                 .transpose()?;
             let texts = update_strings(
                 root.column_by_name(consts::SEVERITY_TEXT),
-                candidates
+                staged_candidates
                     .iter()
-                    .map(|candidate| candidate.severity.as_ref().map(|(text, _)| text.as_ref())),
+                    .map(|candidate| candidate.severity.map(|(text, _)| text)),
                 &mut budget,
             )
             .await?;
-            let mut replacement = Int32Builder::with_capacity(candidates.len());
-            for (row, candidate) in candidates.iter().enumerate() {
+            let mut replacement = Int32Builder::with_capacity(staged_candidates.len());
+            for (row, candidate) in staged_candidates.iter().enumerate() {
                 budget.consume(1, size_of::<i32>()).await;
                 replacement.append_option(
                     candidate
                         .severity
-                        .as_ref()
-                        .map(|(_, number)| i32::from(*number))
+                        .map(|(_, number)| i32::from(number))
                         .or_else(|| numbers.as_ref().and_then(|numbers| numbers.value_at(row))),
                 );
             }
@@ -181,7 +527,7 @@ impl Parser {
             output = replace(&output, consts::SEVERITY_TEXT, texts)?;
         }
         let out_batches = if updated.attributes {
-            if needs_split_for_u16_ids(&output, &candidates, &mut budget).await? {
+            if needs_split_for_u16_ids(&output, &staged_candidates, &mut budget).await? {
                 let existing_res = batch.get(ArrowPayloadType::ResourceAttrs);
                 let existing_scope = batch.get(ArrowPayloadType::ScopeAttrs);
                 let existing_log_attrs = batch.get(ArrowPayloadType::LogAttrs);
@@ -190,7 +536,7 @@ impl Parser {
                 for start in (0..num_rows).step_by(MAX_U16_ROWS) {
                     let len = (num_rows - start).min(MAX_U16_ROWS);
                     let chunk_logs = output.slice(start, len);
-                    let chunk_candidates = &candidates[start..start + len];
+                    let chunk_candidates = &staged_candidates[start..start + len];
                     let (chunk_logs, chunk_log_attrs) = update_log_attributes(
                         &chunk_logs,
                         existing_log_attrs,
@@ -231,7 +577,7 @@ impl Parser {
                 let (new_output, new_log_attrs) = update_log_attributes(
                     &output,
                     batch.get(ArrowPayloadType::LogAttrs),
-                    &candidates,
+                    &staged_candidates,
                     false,
                     &mut budget,
                 )
@@ -247,33 +593,37 @@ impl Parser {
             batch.set(batch.root_payload_type(), output)?;
             vec![batch]
         };
-        for candidate in candidates {
-            budget.consume(candidate.attributes.len().max(1), 0).await;
-            drop(candidate);
+        if updated.attributes {
+            for candidate in staged_candidates {
+                budget.consume(candidate.attr_entries().len().max(1), 0).await;
+                drop(candidate);
+            }
+        } else {
+            drop(staged_candidates);
         }
         Ok((out_batches, counts))
     }
 
-    async fn stage_candidates(
-        &self,
-        body: &StructArray,
+    async fn stage_candidates<'parser, 'batch>(
+        &'parser self,
+        body: &'batch StructArray,
         event: &TimestampNanosecondArray,
         observed: &TimestampNanosecondArray,
         fail_after: Option<usize>,
         budget: &mut CooperativeBudget,
-    ) -> Result<(Vec<StagedCandidate>, Counts, UpdatedFields)> {
+    ) -> Result<(StagedCandidates<'parser, 'batch>, Counts, UpdatedFields)> {
         let types = body
             .column_by_name(consts::ATTRIBUTE_TYPE)
             .map(MaybeDictArrayAccessor::<UInt8Array>::try_new)
             .transpose()?;
         let strings = body
             .column_by_name(consts::ATTRIBUTE_STR)
-            .map(MaybeDictArrayAccessor::<StringArray>::try_new)
+            .map(StringArrayAccessor::try_new)
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
-        // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so lookups probe by borrowed slice without
-        // per-row allocations on cache hits.
+        // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so attribute keys, repeated string values,
+        // and CBOR map/slice bytes are interned once per batch without per-row allocations on hits.
         let mut staged_strings = HashSet::<Rc<str>>::new();
         let mut intern_str = |value: &str| -> Rc<str> {
             if let Some(shared) = staged_strings.get(value) {
@@ -292,6 +642,18 @@ impl Parser {
             let _ = staged_bytes.insert(Rc::clone(&shared));
             shared
         };
+        let mut arena = BodyArena::default();
+        // Cache parsed templates per dictionary key so repeated dictionary values are parsed
+        // at most once per distinct key, while bounding cache memory to O(min(rows, distinct_keys))
+        // on sliced or unsanitized dictionaries. `BodyArena` deduplicates decoded bodies across
+        // distinct dictionary keys and native rows.
+        let mut dict_cache = DictCache::new(
+            strings.as_ref().and_then(dict_len),
+            body.len(),
+            types.is_some(),
+            budget,
+        )
+        .await;
         let mut candidates = Vec::with_capacity(body.len());
         for row in 0..body.len() {
             if fail_after == Some(row) {
@@ -299,48 +661,98 @@ impl Parser {
                     "injected staging failure".into(),
                 )));
             }
-            let string = types
+            let input = types
                 .as_ref()
                 .zip(strings.as_ref())
                 .filter(|(types, _)| body.is_valid(row) && types.value_at(row) == Some(1))
-                .and_then(|(_, strings)| strings.str_at(row));
-            budget.consume(1, string.map_or(0, str::len)).await;
-            let candidate = match string {
-                None => Err(DataError::UnsupportedBody),
-                Some(input) => self.parse_with(
-                    input,
-                    if event.is_valid(row) {
-                        event.value(row) as u64
-                    } else {
-                        0
-                    },
-                    if observed.is_valid(row) {
-                        observed.value(row) as u64
-                    } else {
-                        0
-                    },
-                    &mut intern_str,
-                    &mut intern_bytes,
-                ),
+                .and_then(|(_, strings)| strings.key_and_str_at(row));
+            budget
+                .consume(1, input.map_or(0, |(_, value)| value.len()))
+                .await;
+            let event_ts = if event.is_valid(row) {
+                event.value(row) as u64
+            } else {
+                0
             };
-            match candidate {
-                Ok(candidate) => {
-                    if candidate.fallback {
+            let observed_ts = if observed.is_valid(row) {
+                observed.value(row) as u64
+            } else {
+                0
+            };
+            let outcome = match input {
+                None => Err(DataError::UnsupportedBody),
+                Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
+                    let can_fallback = event_ts != 0 || observed_ts != 0;
+                    let template = dict_cache.get_or_stage(dict_key, can_fallback, || {
+                        self.parse_with(
+                            text,
+                            None,
+                            |extracted, timestamp| {
+                                if !can_fallback
+                                    && matches!(timestamp, ParsedTimestamp::ObservedFallback)
+                                    && matches!(extracted, ExtractedStr::Borrowed(value) if !value.is_empty())
+                                {
+                                    return Ok(CachedBody::Deferred);
+                                }
+                                arena.stage(extracted).map(CachedBody::from_staged)
+                            },
+                            |timestamp| {
+                                can_fallback
+                                    || !matches!(timestamp, ParsedTimestamp::ObservedFallback)
+                            },
+                            &mut intern_str,
+                            &mut intern_bytes,
+                        )
+                        .map(CachedTemplate::from_parsed)
+                    });
+                    template.and_then(|template| template.resolve(event_ts, observed_ts))
+                }
+                Some((_, text)) => self
+                    .parse_with(
+                        text,
+                        Some((event_ts, observed_ts)),
+                        |extracted, _| arena.stage(extracted),
+                        |_| true,
+                        &mut intern_str,
+                        &mut intern_bytes,
+                    )
+                    .and_then(|template| {
+                        let (body, timestamp, severity, fallback, attrs, explicit_attrs) =
+                            template.resolve(event_ts, observed_ts)?;
+                        Ok((
+                            body,
+                            timestamp,
+                            severity,
+                            fallback,
+                            wrap_staged_attrs(attrs, explicit_attrs),
+                        ))
+                    }),
+            };
+            match outcome {
+                Ok((body, timestamp, severity, fallback, attributes)) => {
+                    if fallback {
                         counts.record(DataError::ObservedFallback);
                     }
-                    updated.body |= candidate.body.is_some();
-                    updated.timestamp |= candidate.timestamp.is_some();
-                    updated.severity |= candidate.severity.is_some();
-                    updated.attributes |= !candidate.attributes.is_empty();
-                    for (key, value) in &candidate.attributes {
-                        let val_bytes = match value {
-                            AttrValue::Str(s) => s.len(),
-                            AttrValue::Map(b) | AttrValue::Slice(b) => b.len(),
-                            _ => 0,
-                        };
-                        budget.consume(1, key.len() + val_bytes).await;
+                    updated.body |= body.is_some();
+                    updated.timestamp |= timestamp.is_some();
+                    updated.severity |= severity.is_some();
+                    if let Some(attrs) = &attributes {
+                        updated.attributes = true;
+                        for (key, value) in &attrs.entries {
+                            let val_bytes = match value {
+                                AttrValue::Str(s) => s.len(),
+                                AttrValue::Map(b) | AttrValue::Slice(b) => b.len(),
+                                _ => 0,
+                            };
+                            budget.consume(1, key.len() + val_bytes).await;
+                        }
                     }
-                    candidates.push(candidate);
+                    candidates.push(StagedCandidate {
+                        body,
+                        timestamp,
+                        severity,
+                        attributes,
+                    });
                 }
                 Err(reason) => {
                     counts.record(reason);
@@ -356,7 +768,15 @@ impl Parser {
             budget.consume(1, 0).await;
             drop(shared);
         }
-        Ok((candidates, counts, updated))
+        Ok((
+            StagedCandidates {
+                candidates,
+                arena: arena.into_string(),
+                input_strings: strings,
+            },
+            counts,
+            updated,
+        ))
     }
 }
 
@@ -552,7 +972,7 @@ fn replace_with_field(batch: &RecordBatch, field: Field, array: ArrayRef) -> Res
 
 async fn needs_split_for_u16_ids(
     output: &RecordBatch,
-    candidates: &[StagedCandidate],
+    candidates: &[StagedCandidate<'_>],
     budget: &mut CooperativeBudget,
 ) -> Result<bool> {
     if output.num_rows() <= MAX_U16_ROWS {
@@ -564,7 +984,7 @@ async fn needs_split_for_u16_ids(
     let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
     for (row, candidate) in candidates.iter().enumerate() {
         budget.consume(1, size_of::<u16>()).await;
-        if !candidate.attributes.is_empty() && accessor.value_at(row).is_none() {
+        if candidate.has_attributes() && accessor.value_at(row).is_none() {
             return Ok(true);
         }
     }
@@ -629,12 +1049,12 @@ async fn filter_parent_attrs_for_chunk(
 
 async fn resolve_log_ids(
     output: &RecordBatch,
-    candidates: &[StagedCandidate],
+    candidates: &[StagedCandidate<'_>],
     restrict_existing: bool,
     budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Vec<Option<u16>>, Option<HashMap<u16, u16>>)> {
     let num_rows = output.num_rows();
-    let has_extracted = candidates.iter().any(|c| !c.attributes.is_empty());
+    let has_extracted = candidates.iter().any(StagedCandidate::has_attributes);
     let (mut row_ids, needs_fill) = match output.column_by_name(consts::ID) {
         Some(id_col) => {
             let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
@@ -643,7 +1063,7 @@ async fn resolve_log_ids(
             for (row, candidate) in candidates.iter().enumerate() {
                 budget.consume(1, size_of::<u16>()).await;
                 let id = accessor.value_at(row);
-                needs_fill |= id.is_none() && !candidate.attributes.is_empty();
+                needs_fill |= id.is_none() && candidate.has_attributes();
                 row_ids.push(id);
             }
             (row_ids, needs_fill)
@@ -716,7 +1136,7 @@ impl<'a> ByteColPlan<'a> {
             let _ = checked_string_bytes(self.total_bytes, 0)?;
             return Ok(());
         };
-        if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(value) {
+        if let Entry::Vacant(slot) = indices.entry(value) {
             if values.len() > usize::from(u16::MAX) {
                 self.dict = None;
                 let _ = checked_string_bytes(self.total_bytes, 0)?;
@@ -749,7 +1169,7 @@ impl IntColPlan {
         let Some((indices, values)) = &mut self.dict else {
             return;
         };
-        if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(value) {
+        if let Entry::Vacant(slot) = indices.entry(value) {
             if values.len() > usize::from(u16::MAX) {
                 self.dict = None;
                 return;
@@ -1207,7 +1627,7 @@ impl<'a> CooperativeLogAttrsBuilder<'a> {
 async fn update_log_attributes<'a>(
     output: &RecordBatch,
     existing_attrs: Option<&'a RecordBatch>,
-    candidates: &'a [StagedCandidate],
+    candidates: &'a [StagedCandidate<'_>],
     restrict_existing: bool,
     budget: &mut CooperativeBudget,
 ) -> Result<(RecordBatch, Option<RecordBatch>)> {
@@ -1227,21 +1647,23 @@ async fn update_log_attributes<'a>(
     let mut unpacked_keys: HashSet<(u16, &'a str)> = HashSet::new();
     let mut preserved_existing: HashSet<(u16, &'a str)> = HashSet::new();
     if existing.is_some() {
-        let explicit_cap: usize = candidates.iter().map(|c| c.explicit_attrs).sum();
+        let explicit_cap: usize = candidates.iter().map(StagedCandidate::explicit_attrs).sum();
         let unpacked_cap: usize = candidates
             .iter()
-            .map(|c| c.attributes.len() - c.explicit_attrs)
+            .map(|c| c.attr_entries().len() - c.explicit_attrs())
             .sum();
         overridden.reserve(explicit_cap);
         unpacked_keys.reserve(unpacked_cap);
         for (row, candidate) in candidates.iter().enumerate() {
-            if candidate.attributes.is_empty() {
+            let attrs = candidate.attr_entries();
+            if attrs.is_empty() {
                 continue;
             }
             let parent_id = row_ids[row].expect("assigned parent id");
-            for (idx, (key, _)) in candidate.attributes.iter().enumerate() {
+            let explicit = candidate.explicit_attrs();
+            for (idx, (key, _)) in attrs.iter().enumerate() {
                 budget.consume(1, 0).await;
-                if idx < candidate.explicit_attrs {
+                if idx < explicit {
                     let _ = overridden.insert((parent_id, key.as_ref()));
                 } else {
                     let _ = unpacked_keys.insert((parent_id, key.as_ref()));
@@ -1332,14 +1754,14 @@ async fn update_log_attributes<'a>(
     }
 
     for (row, candidate) in candidates.iter().enumerate() {
-        if candidate.attributes.is_empty() {
+        let attrs = candidate.attr_entries();
+        if attrs.is_empty() {
             continue;
         }
         let parent_id = row_ids[row].expect("assigned parent id");
-        for (idx, (key, value)) in candidate.attributes.iter().enumerate() {
-            if idx >= candidate.explicit_attrs
-                && preserved_existing.contains(&(parent_id, key.as_ref()))
-            {
+        let explicit = candidate.explicit_attrs();
+        for (idx, (key, value)) in attrs.iter().enumerate() {
+            if idx >= explicit && preserved_existing.contains(&(parent_id, key.as_ref())) {
                 budget.consume(1, 0).await;
                 continue;
             }
@@ -1484,14 +1906,14 @@ async fn update_log_attributes<'a>(
     }
 
     for (row, candidate) in candidates.iter().enumerate() {
-        if candidate.attributes.is_empty() {
+        let attrs = candidate.attr_entries();
+        if attrs.is_empty() {
             continue;
         }
         let parent_id = row_ids[row].expect("assigned parent id");
-        for (idx, (key, value)) in candidate.attributes.iter().enumerate() {
-            if idx >= candidate.explicit_attrs
-                && preserved_existing.contains(&(parent_id, key.as_ref()))
-            {
+        let explicit = candidate.explicit_attrs();
+        for (idx, (key, value)) in attrs.iter().enumerate() {
+            if idx >= explicit && preserved_existing.contains(&(parent_id, key.as_ref())) {
                 budget.consume(1, 0).await;
                 continue;
             }
@@ -1526,65 +1948,78 @@ mod tests {
         proto::opentelemetry::{common::v1::AnyValue, logs::v1::LogRecord},
         testing::round_trip::to_otap_logs,
     };
+    use std::collections::HashSet;
 
-    /// Scenario: Many rows reference one valid dictionary body with large mapped strings.
-    /// Guarantees: Staging retains one allocation per distinct mapped string, not per row.
+    /// Scenario: Many rows reference one valid dictionary body with large unescaped or escaped strings.
+    /// Guarantees: Staging borrows unescaped bodies zero-copy, borrows severity from config, and
+    /// retains at most one arena copy per distinct dictionary value for escaped bodies.
     #[tokio::test(flavor = "current_thread")]
     async fn candidate_staging_shares_repeated_strings() {
-        let text = "x".repeat(16 * 1024);
-        let input = serde_json::json!({"body": text, "sev": text}).to_string();
         let rows = 128;
-        let strings = DictionaryArray::<UInt16Type>::try_new(
-            UInt16Array::from(vec![0; rows]),
-            Arc::new(StringArray::from(vec![input.as_str()])),
-        )
-        .unwrap();
-        let body = StructArray::from(vec![
-            (
-                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
-                Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
-            ),
-            (
-                Arc::new(Field::new(
-                    consts::ATTRIBUTE_STR,
-                    strings.data_type().clone(),
-                    true,
-                )),
-                Arc::new(strings) as ArrayRef,
-            ),
-        ]);
-        let config = serde_json::json!({"format":"json", "body":{"source":"/body"},
-            "severity":{"source":"/sev", "mapping":{text.clone():9}}, "on_error":"preserve",
-            "limits":{"max_input_bytes":65536,"max_scratch_bytes":1048576,"max_pattern_bytes":100,
-                "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
-        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let times = TimestampNanosecondArray::from(vec![0; rows]);
-        let (candidates, counts, _) = parser
-            .stage_candidates(
-                &body,
-                &times,
-                &times,
-                None,
-                &mut CooperativeBudget::default(),
+        for (escaped, text) in [
+            (false, "x".repeat(16 * 1024)),
+            (true, format!("x\n{}", "x".repeat(16 * 1024))),
+        ] {
+            let input = serde_json::json!({"body": text, "sev": text}).to_string();
+            let strings = DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0; rows]),
+                Arc::new(StringArray::from(vec![input.as_str()])),
             )
-            .await
             .unwrap();
-        assert_eq!(counts.0, [0; 7]);
-        let mut allocations = HashSet::new();
-        for candidate in &candidates {
-            let body = candidate.body.as_deref().unwrap();
-            let (severity, number) = candidate.severity.as_ref().unwrap();
-            assert_eq!(body, text);
-            assert_eq!(severity.as_ref(), text);
-            assert_eq!(*number, 9);
-            let _ = allocations.insert(body.as_ptr());
-            let _ = allocations.insert(severity.as_ptr());
+            let body = StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(
+                        consts::ATTRIBUTE_STR,
+                        strings.data_type().clone(),
+                        true,
+                    )),
+                    Arc::new(strings) as ArrayRef,
+                ),
+            ]);
+            let config = serde_json::json!({"format":"json", "body":{"source":"/body"},
+                "severity":{"source":"/sev", "mapping":{text.clone():9}}, "on_error":"preserve",
+                "limits":{"max_input_bytes":65536,"max_scratch_bytes":1048576,"max_pattern_bytes":100,
+                    "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
+            let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+            let times = TimestampNanosecondArray::from(vec![0; rows]);
+            let (staged, counts, _) = parser
+                .stage_candidates(
+                    &body,
+                    &times,
+                    &times,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0; 7]);
+            assert_eq!(staged.arena.len(), if escaped { text.len() } else { 0 });
+            let mut body_allocations = HashSet::new();
+            let mut severity_allocations = HashSet::new();
+            for row in 0..staged.len() {
+                let body = staged.body_str(row).unwrap();
+                let (severity, number) = staged.candidates[row].severity.unwrap();
+                assert_eq!(body, text);
+                assert_eq!(severity, text);
+                assert_eq!(number, 9);
+                let _ = body_allocations.insert(body.as_ptr());
+                let _ = severity_allocations.insert(severity.as_ptr());
+            }
+            assert_eq!(
+                body_allocations.len(),
+                1,
+                "staged body strings must share one backing slice"
+            );
+            assert_eq!(
+                severity_allocations.len(),
+                1,
+                "staged severity strings must borrow one configured key"
+            );
         }
-        assert_eq!(
-            allocations.len(),
-            1,
-            "staged strings must share their allocation"
-        );
     }
 
     /// Scenario: Shared bodies have distinct timestamps, a missing fallback, and unsupported rows.
@@ -1618,9 +2053,17 @@ mod tests {
             "limits":{"max_input_bytes":1024,"max_scratch_bytes":8192,"max_pattern_bytes":100,
                 "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let event = TimestampNanosecondArray::from(vec![11, 0, 0, 0, 0, 0]);
-        let observed = TimestampNanosecondArray::from(vec![101, 202, 0, 404, 505, 606]);
-        let (candidates, counts, _) = parser
+        let event =
+            TimestampNanosecondArray::from(vec![Some(11), None, None, Some(0), Some(0), Some(0)]);
+        let observed = TimestampNanosecondArray::from(vec![
+            Some(101),
+            Some(202),
+            None,
+            Some(404),
+            Some(505),
+            Some(606),
+        ]);
+        let (staged, counts, _) = parser
             .stage_candidates(
                 &body,
                 &event,
@@ -1631,24 +2074,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counts.0, [0, 0, 0, 1, 0, 2, 2]);
-        assert_eq!(candidates[0].timestamp, None);
-        assert_eq!(candidates[1].timestamp, Some(202));
-        assert_eq!(candidates[3].timestamp, Some(404));
+        assert!(staged.arena.is_empty());
+        assert_eq!(staged.candidates[0].timestamp, None);
+        assert_eq!(staged.candidates[1].timestamp, Some(202));
+        assert_eq!(staged.candidates[3].timestamp, Some(404));
+        let first_body = staged.body_str(0).unwrap();
+        let first_severity = staged.candidates[0].severity.unwrap().0;
         for row in [0, 1, 3] {
-            let candidate = &candidates[row];
-            let text = candidate.body.as_ref().unwrap();
-            assert_eq!(text.as_ref(), "changed");
-            assert!(Rc::ptr_eq(text, candidates[0].body.as_ref().unwrap()));
-            let (severity, number) = candidate.severity.as_ref().unwrap();
-            assert_eq!(severity.as_ref(), "INFO");
-            assert_eq!(*number, 9);
-            assert!(Rc::ptr_eq(
-                severity,
-                &candidates[0].severity.as_ref().unwrap().0
-            ));
+            let text = staged.body_str(row).unwrap();
+            assert_eq!(text, "changed");
+            assert!(std::ptr::eq(text, first_body));
+            let (severity, number) = staged.candidates[row].severity.unwrap();
+            assert_eq!(severity, "INFO");
+            assert_eq!(number, 9);
+            assert!(std::ptr::eq(severity, first_severity));
         }
         for row in [2, 4, 5] {
-            let candidate = &candidates[row];
+            let candidate = &staged.candidates[row];
             assert!(candidate.body.is_none());
             assert!(candidate.timestamp.is_none());
             assert!(candidate.severity.is_none());
@@ -2023,10 +2465,9 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
-    fn cand(k: &str, v: AttrValue<Rc<str>, Rc<[u8]>>) -> StagedCandidate {
+    fn cand(k: &str, v: AttrValue<Rc<str>, Rc<[u8]>>) -> StagedCandidate<'static> {
         StagedCandidate {
-            attributes: vec![(Rc::from(k), v)],
-            explicit_attrs: 1,
+            attributes: wrap_staged_attrs(vec![(Rc::from(k), v)], 1),
             ..StagedCandidate::default()
         }
     }
@@ -2379,7 +2820,7 @@ mod tests {
         });
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
         let times = TimestampNanosecondArray::from(vec![0; rows]);
-        let (candidates, _, updated) = parser
+        let (staged, _, updated) = parser
             .stage_candidates(
                 &body,
                 &times,
@@ -2393,9 +2834,9 @@ mod tests {
         let mut key_ptrs = HashSet::new();
         let mut str_ptrs = HashSet::new();
         let mut bytes_ptrs = HashSet::new();
-        for candidate in &candidates {
-            assert_eq!(candidate.attributes.len(), 3);
-            for (k, v) in &candidate.attributes {
+        for candidate in &staged.candidates {
+            assert_eq!(candidate.attr_entries().len(), 3);
+            for (k, v) in candidate.attr_entries() {
                 let _ = key_ptrs.insert(k.as_ptr());
                 match v {
                     AttrValue::Str(s) => {
@@ -2411,6 +2852,827 @@ mod tests {
         assert_eq!(key_ptrs.len(), 3);
         assert_eq!(str_ptrs.len(), 1);
         assert_eq!(bytes_ptrs.len(), 2);
+    }
+
+    /// Scenario: A 2048-row high-entropy StringArray batch is staged across regex, unescaped JSON,
+    /// escaped JSON, and CSV formats.
+    /// Guarantees: Regex and unescaped JSON stage zero arena bytes with slices pointing into the
+    /// input buffer; escaped JSON and CSV stage into one contiguous arena; severity always borrows
+    /// configured keys; and full `apply()` produces exact bodies, timestamps, and severities.
+    #[tokio::test(flavor = "current_thread")]
+    async fn high_entropy_staging_avoids_per_row_allocations() {
+        let rows = 2048_usize;
+        let limits = serde_json::json!({
+            "max_input_bytes": 4096,
+            "max_scratch_bytes": 65536,
+            "max_pattern_bytes": 1024,
+            "max_compiled_regex_bytes": 65536,
+            "max_json_depth": 8,
+            "max_entries": 16
+        });
+        for mode in ["regex", "json_unescaped", "json_escaped", "csv"] {
+            let mut inputs = Vec::with_capacity(rows);
+            let mut expected_bodies = Vec::with_capacity(rows);
+            for row in 0..rows {
+                let sev = if row % 2 == 0 { "INFO" } else { "ERROR" };
+                let (input, expected) = match mode {
+                    "regex" => {
+                        let msg = format!("request-{row:04}-payload-unique");
+                        (format!("1970-01-01T00:00:02Z {sev} {msg}"), msg)
+                    }
+                    "json_unescaped" => {
+                        let msg = format!("request-{row:04}-payload-unique");
+                        (
+                            format!(
+                                r#"{{"ts":"1970-01-01T00:00:02Z","sev":"{sev}","body":"{msg}"}}"#
+                            ),
+                            msg,
+                        )
+                    }
+                    "json_escaped" => {
+                        let msg = format!("request-{row:04}\n\"escaped\"");
+                        let input = serde_json::json!({
+                            "ts": "1970-01-01T00:00:02Z",
+                            "sev": sev,
+                            "body": msg,
+                        })
+                        .to_string();
+                        (input, msg)
+                    }
+                    _ => {
+                        let msg = format!("request-{row:04}, \"quoted\"");
+                        (
+                            format!(
+                                "1970-01-01T00:00:02Z,{sev},\"request-{row:04}, \"\"quoted\"\"\""
+                            ),
+                            msg,
+                        )
+                    }
+                };
+                inputs.push(input);
+                expected_bodies.push(expected);
+            }
+            let format = match mode {
+                "regex" => "regex",
+                "csv" => "csv",
+                _ => "json",
+            };
+            let prefix = if format == "json" { "/" } else { "" };
+            let mut config = serde_json::json!({
+                "format": format,
+                "on_error": "preserve",
+                "limits": limits,
+                "body": {"source": format!("{prefix}body")},
+                "timestamp": {"source": format!("{prefix}ts"), "format": "rfc3339", "on_missing": "observed"},
+                "severity": {"source": format!("{prefix}sev"), "mapping": {"INFO": 9, "ERROR": 17}}
+            });
+            if format == "regex" {
+                config["pattern"] = r"(?s)(?P<ts>\S+) (?P<sev>\S+) (?P<body>.*)".into();
+            } else if format == "csv" {
+                config["columns"] = serde_json::json!(["ts", "sev", "body"]);
+                config["delimiter"] = ",".into();
+                config["header"] = "none".into();
+            }
+            let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+            let input_array = StringArray::from(inputs.clone());
+            let input_buf = input_array.value_data();
+            let input_start = input_buf.as_ptr() as usize;
+            let input_end = input_start + input_buf.len();
+            let body = StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true)),
+                    Arc::new(input_array) as ArrayRef,
+                ),
+            ]);
+            let times = TimestampNanosecondArray::from(vec![0; rows]);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &times,
+                    &times,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0; 7], "{mode}");
+            assert!(updated.body && updated.timestamp && updated.severity);
+
+            let zero_copy = matches!(mode, "regex" | "json_unescaped");
+            if zero_copy {
+                assert_eq!(staged.arena.capacity(), 0, "{mode} must not allocate arena");
+            } else {
+                let expected_bytes: usize = expected_bodies.iter().map(String::len).sum();
+                assert_eq!(staged.arena.len(), expected_bytes, "{mode}");
+            }
+            let arena_start = staged.arena.as_ptr() as usize;
+            let arena_end = arena_start + staged.arena.len();
+            let mut severity_ptrs = HashSet::new();
+            for (row, expected_body) in expected_bodies.iter().enumerate() {
+                let actual = staged.body_str(row).unwrap();
+                assert_eq!(actual, expected_body.as_str(), "{mode} row {row}");
+                let ptr = actual.as_ptr() as usize;
+                if zero_copy {
+                    assert!(
+                        ptr >= input_start && ptr + actual.len() <= input_end,
+                        "{mode} row {row} body must borrow from input StringArray buffer"
+                    );
+                } else {
+                    assert!(
+                        ptr >= arena_start && ptr + actual.len() <= arena_end,
+                        "{mode} row {row} body must live in the contiguous staging arena"
+                    );
+                }
+                assert_eq!(
+                    staged.candidates[row].timestamp,
+                    Some(2_000_000_000),
+                    "{mode} row {row}"
+                );
+                let (sev_text, sev_num) = staged.candidates[row].severity.unwrap();
+                let expected_sev = if row % 2 == 0 {
+                    ("INFO", 9)
+                } else {
+                    ("ERROR", 17)
+                };
+                assert_eq!((sev_text, sev_num), expected_sev);
+                let _ = severity_ptrs.insert(sev_text.as_ptr());
+            }
+            assert_eq!(
+                severity_ptrs.len(),
+                2,
+                "{mode}: severity strings must borrow configured keys"
+            );
+
+            // Verify end-to-end batch transformation on the same high-entropy records.
+            let batch = to_otap_logs(
+                inputs
+                    .iter()
+                    .map(|input| {
+                        LogRecord::build()
+                            .body(AnyValue::new_string(input))
+                            .finish()
+                    })
+                    .collect(),
+            );
+            let (outputs, apply_counts) = parser.apply(batch).await.unwrap();
+            assert_eq!(outputs.len(), 1, "{mode}");
+            assert_eq!(apply_counts.0, [0; 7], "{mode}");
+            let root = outputs[0].root_record_batch().unwrap();
+            let out_body = root
+                .column_by_name(consts::BODY)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let out_strings = MaybeDictArrayAccessor::<StringArray>::try_new(
+                out_body.column_by_name(consts::ATTRIBUTE_STR).unwrap(),
+            )
+            .unwrap();
+            let out_times = root
+                .column_by_name(consts::TIME_UNIX_NANO)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
+            let out_sev_text = MaybeDictArrayAccessor::<StringArray>::try_new(
+                root.column_by_name(consts::SEVERITY_TEXT).unwrap(),
+            )
+            .unwrap();
+            let out_sev_num = MaybeDictArrayAccessor::<Int32Array>::try_new(
+                root.column_by_name(consts::SEVERITY_NUMBER).unwrap(),
+            )
+            .unwrap();
+            for (row, expected_body) in expected_bodies.iter().enumerate() {
+                let (expected_sev, expected_num) = if row % 2 == 0 {
+                    ("INFO", 9)
+                } else {
+                    ("ERROR", 17)
+                };
+                assert_eq!(out_strings.str_at(row), Some(expected_body.as_str()));
+                assert_eq!(out_times.value(row), 2_000_000_000);
+                assert_eq!(out_sev_text.str_at(row), Some(expected_sev));
+                assert_eq!(out_sev_num.value_at(row), Some(expected_num));
+            }
+        }
+    }
+
+    /// Scenario: Cached dictionary entries have a missing timestamp (observed fallback) with an
+    /// escaped body and either failing severity (unmapped, missing, null, non-string) or valid
+    /// severity where the first row lacks both timestamps.
+    /// Guarantees: Failing severity rows with zero/null times report `Timestamp` before `Severity`
+    /// with zero arena writes and zero fallback counts; a valid dictionary key whose first row
+    /// fails `Timestamp` still succeeds on later rows with one shared arena entry.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dictionary_cache_preserves_error_priority_without_arena_writes() {
+        let config = serde_json::json!({
+            "format": "json",
+            "body": {"source": "/body"},
+            "timestamp": {"source": "/ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 1024, "max_scratch_bytes": 8192, "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024, "max_json_depth": 4, "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let event = TimestampNanosecondArray::from(vec![Some(0), None, Some(50)]);
+        let observed = TimestampNanosecondArray::from(vec![None, Some(100), Some(0)]);
+        for bad_record in [
+            r#"{"body":"escaped\nline","sev":"UNKNOWN"}"#,
+            r#"{"body":"escaped\nline"}"#,
+            r#"{"body":"escaped\nline","sev":null}"#,
+            r#"{"body":"escaped\nline","sev":42}"#,
+        ] {
+            let strings = DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 0]),
+                Arc::new(StringArray::from(vec![bad_record])),
+            )
+            .unwrap();
+            let body = StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1, 1, 1])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(
+                        consts::ATTRIBUTE_STR,
+                        strings.data_type().clone(),
+                        true,
+                    )),
+                    Arc::new(strings) as ArrayRef,
+                ),
+            ]);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &event,
+                    &observed,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 1, 2, 0, 0], "{bad_record}");
+            assert!(!updated.body && !updated.timestamp && !updated.severity);
+            assert_eq!(staged.arena.capacity(), 0, "{bad_record}");
+        }
+
+        // First row fails `ObservedFallback` `(0, 0)`, second and third succeed on the same key.
+        let strings = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0, 0, 0]),
+            Arc::new(StringArray::from(vec![
+                r#"{"body":"escaped\nline","sev":"INFO"}"#,
+            ])),
+        )
+        .unwrap();
+        let body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1, 1, 1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    strings.data_type().clone(),
+                    true,
+                )),
+                Arc::new(strings) as ArrayRef,
+            ),
+        ]);
+        let (staged, counts, updated) = parser
+            .stage_candidates(
+                &body,
+                &event,
+                &observed,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.0, [0, 0, 0, 1, 0, 0, 1]);
+        assert!(updated.body && updated.timestamp && updated.severity);
+        assert!(staged.body_str(0).is_none());
+        assert_eq!(staged.candidates[1].timestamp, Some(100));
+        assert_eq!(staged.candidates[2].timestamp, None);
+        let row1 = staged.body_str(1).unwrap();
+        let row2 = staged.body_str(2).unwrap();
+        assert_eq!(row1, "escaped\nline");
+        assert!(std::ptr::eq(row1, row2));
+        assert_eq!(staged.arena.len(), "escaped\nline".len());
+    }
+
+    /// Scenario: Sliced UInt8 dictionaries contain repeated CSV rows, null keys, null dictionary
+    /// values, and more dictionary entries than batch rows (plus a single-row dictionary batch).
+    /// Guarantees: Dict8 slicing, null handling, sparse/disabled dictionary caches, and single-copy
+    /// CSV arena staging all produce exact staged bodies and error counts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sliced_dict8_csv_staging_handles_nulls_and_sparse_cache() {
+        // 5 dictionary values > 4 sliced rows -> exercises DictCache::Sparse and Dict8.
+        let values = Arc::new(StringArray::from(vec![
+            Some("1970-01-01T00:00:02Z,INFO,\"unused\""),
+            Some("1970-01-01T00:00:02Z,INFO,\"hello, \"\"world\"\"\""),
+            None,
+            Some("1970-01-01T00:00:02Z,ERROR,\"other\""),
+            Some("1970-01-01T00:00:02Z,INFO,\"extra\""),
+        ]));
+        let full_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![Some(0), Some(1), None, Some(2), Some(1)]),
+            values,
+        )
+        .unwrap();
+        let sliced: ArrayRef = Arc::new(full_dict.slice(1, 4));
+        let body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1, 1, 1, 1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    sliced.data_type().clone(),
+                    true,
+                )),
+                sliced,
+            ),
+        ]);
+        let config = serde_json::json!({
+            "format": "csv",
+            "columns": ["ts", "sev", "body"],
+            "delimiter": ",",
+            "header": "none",
+            "body": {"source": "body"},
+            "timestamp": {"source": "ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "sev", "mapping": {"INFO": 9, "ERROR": 17}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 1024, "max_scratch_bytes": 8192, "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024, "max_json_depth": 4, "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let times = TimestampNanosecondArray::from(vec![0; 4]);
+        let (staged, counts, updated) = parser
+            .stage_candidates(
+                &body,
+                &times,
+                &times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.0, [0, 0, 0, 0, 0, 2, 0]);
+        assert!(updated.body && updated.timestamp && updated.severity);
+        let expected_body = "hello, \"world\"";
+        assert_eq!(staged.arena.len(), expected_body.len());
+        let first = staged.body_str(0).unwrap();
+        let last = staged.body_str(3).unwrap();
+        assert_eq!(first, expected_body);
+        assert!(std::ptr::eq(first, last));
+        assert!(staged.body_str(1).is_none());
+        assert!(staged.body_str(2).is_none());
+
+        // Single-row Dict8 batch exercises DictCache::Disabled without arena allocation on failure.
+        let single_dict: ArrayRef = Arc::new(full_dict.slice(1, 1));
+        let single_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    single_dict.data_type().clone(),
+                    true,
+                )),
+                single_dict,
+            ),
+        ]);
+        let single_time = TimestampNanosecondArray::from(vec![0]);
+        let (single_staged, single_counts, _) = parser
+            .stage_candidates(
+                &single_body,
+                &single_time,
+                &single_time,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_counts.0, [0; 7]);
+        assert_eq!(single_staged.body_str(0), Some(expected_body));
+    }
+
+    /// Scenario: `BodyArena::stage` receives input spans whose start or length exceeds `u32::MAX`.
+    /// Guarantees: Overflowing spans fail with `DataError::Limit` without allocating the buffer or index.
+    #[test]
+    fn stage_body_rejects_u32_span_overflow() {
+        let mut arena = BodyArena::default();
+        assert_eq!(
+            arena.stage(ExtractedStr::Input {
+                start: (u32::MAX as usize) + 1,
+                len: 0,
+            }),
+            Err(DataError::Limit)
+        );
+        assert_eq!(
+            arena.stage(ExtractedStr::Input {
+                start: 0,
+                len: (u32::MAX as usize) + 1,
+            }),
+            Err(DataError::Limit)
+        );
+        assert_eq!(arena.buf.capacity(), 0);
+        assert_eq!(arena.index.capacity(), 0);
+    }
+
+    /// Scenario: `BodyArena` stages empty strings and distinct strings that collide on hash.
+    /// Guarantees: Empty borrowed strings do not allocate, colliding distinct strings never alias,
+    /// and repeated strings reuse the original span without growing the arena.
+    #[test]
+    fn body_arena_resolves_hash_collisions_and_empty_strings() {
+        let mut arena = BodyArena::default();
+        assert_eq!(
+            arena.stage(ExtractedStr::Borrowed("")),
+            Ok(StagedBody::Arena { start: 0, len: 0 })
+        );
+        assert_eq!(arena.buf.capacity(), 0);
+        assert_eq!(arena.index.capacity(), 0);
+
+        let first = arena.stage_borrowed_with_hash("alpha", 0).unwrap();
+        let second = arena.stage_borrowed_with_hash("beta", 0).unwrap();
+        let repeat_first = arena.stage_borrowed_with_hash("alpha", 0).unwrap();
+        let repeat_second = arena.stage_borrowed_with_hash("beta", 0).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first, repeat_first);
+        assert_eq!(second, repeat_second);
+        assert_eq!(arena.buf, "alphabeta");
+    }
+
+    /// Scenario: Distinct dictionary keys and native rows differ only in ignored fields (such as
+    /// request IDs) while extracting the same large escaped JSON or CSV body.
+    /// Guarantees: Staging retains a single decoded copy in the arena shared across all rows, and
+    /// dictionary batch output emits one shared body value.
+    #[tokio::test(flavor = "current_thread")]
+    async fn arena_deduplicates_shared_bodies_across_distinct_records() {
+        let rows = 128_usize;
+        let limits = serde_json::json!({
+            "max_input_bytes": 65536,
+            "max_scratch_bytes": 1048576,
+            "max_pattern_bytes": 100,
+            "max_compiled_regex_bytes": 1024,
+            "max_json_depth": 4,
+            "max_entries": 10
+        });
+        let json_body = format!("line1\n\"escaped\"\n{}", "x".repeat(16 * 1024));
+        let csv_body = format!("hello, \"quoted\", {}", "x".repeat(16 * 1024));
+        let csv_escaped = csv_body.replace('"', "\"\"");
+
+        for (format, expected_body, inputs, config) in [
+            (
+                "json",
+                json_body.as_str(),
+                (0..rows)
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": format!("req-{row:04}"),
+                            "sev": "INFO",
+                            "body": json_body,
+                        })
+                        .to_string()
+                    })
+                    .collect::<Vec<_>>(),
+                serde_json::json!({
+                    "format": "json",
+                    "body": {"source": "/body"},
+                    "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+                    "on_error": "preserve",
+                    "limits": limits,
+                }),
+            ),
+            (
+                "csv",
+                csv_body.as_str(),
+                (0..rows)
+                    .map(|row| format!("req-{row:04},INFO,\"{csv_escaped}\""))
+                    .collect::<Vec<_>>(),
+                serde_json::json!({
+                    "format": "csv",
+                    "columns": ["id", "sev", "body"],
+                    "delimiter": ",",
+                    "header": "none",
+                    "body": {"source": "body"},
+                    "severity": {"source": "sev", "mapping": {"INFO": 9}},
+                    "on_error": "preserve",
+                    "limits": limits,
+                }),
+            ),
+        ] {
+            let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+            let native: ArrayRef = Arc::new(StringArray::from(inputs.clone()));
+            let dict: ArrayRef = Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(
+                    UInt16Array::from_iter_values(0..rows as u16),
+                    Arc::new(StringArray::from(inputs.clone())),
+                )
+                .unwrap(),
+            );
+            for (encoding, strings) in [("dict", dict.clone()), ("native", native)] {
+                let body = StructArray::from(vec![
+                    (
+                        Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                        Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                    ),
+                    (
+                        Arc::new(Field::new(
+                            consts::ATTRIBUTE_STR,
+                            strings.data_type().clone(),
+                            true,
+                        )),
+                        strings,
+                    ),
+                ]);
+                let times = TimestampNanosecondArray::from(vec![0; rows]);
+                let (staged, counts, updated) = parser
+                    .stage_candidates(
+                        &body,
+                        &times,
+                        &times,
+                        None,
+                        &mut CooperativeBudget::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(counts.0, [0; 7], "{format}/{encoding}");
+                assert!(updated.body && updated.severity, "{format}/{encoding}");
+                assert_eq!(
+                    staged.arena.len(),
+                    expected_body.len(),
+                    "{format}/{encoding}: distinct inputs sharing one decoded body must keep a single arena copy"
+                );
+                let mut body_ptrs = HashSet::new();
+                for row in 0..rows {
+                    let actual = staged.body_str(row).unwrap();
+                    assert_eq!(actual, expected_body, "{format}/{encoding} row {row}");
+                    let _ = body_ptrs.insert(actual.as_ptr());
+                }
+                assert_eq!(
+                    body_ptrs.len(),
+                    1,
+                    "{format}/{encoding}: all staged rows must point to one shared arena slice"
+                );
+            }
+
+            // Also verify end-to-end dictionary batch output collapses to a single body entry.
+            let mut batch = to_otap_logs(vec![
+                LogRecord::build()
+                    .body(AnyValue::new_string("placeholder"))
+                    .finish();
+                rows
+            ]);
+            let root = batch.root_record_batch().unwrap();
+            let body = root
+                .column_by_name(consts::BODY)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let mut fields = body.fields().to_vec();
+            let mut columns = body.columns().to_vec();
+            upsert(&mut fields, &mut columns, consts::ATTRIBUTE_STR, dict);
+            let body = StructArray::try_new(fields.into(), columns, body.nulls().cloned()).unwrap();
+            let root = replace(root, consts::BODY, Arc::new(body)).unwrap();
+            batch.set(batch.root_payload_type(), root).unwrap();
+            let (outputs, counts) = parser.apply(batch).await.unwrap();
+            assert_eq!(outputs.len(), 1, "{format}");
+            assert_eq!(counts.0, [0; 7], "{format}");
+            let out_body = outputs[0]
+                .root_record_batch()
+                .unwrap()
+                .column_by_name(consts::BODY)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let out_dict = out_body
+                .column_by_name(consts::ATTRIBUTE_STR)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt16Type>>()
+                .unwrap();
+            let out_values = out_dict
+                .values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(out_values.len(), 1, "{format}");
+            assert_eq!(out_values.value(0), expected_body, "{format}");
+        }
+    }
+
+    /// Scenario: Escaped JSON records missing timestamps (absent or `null`, `on_missing: observed`)
+    /// hit failed timestamp fallback (`event = 0`, `observed = 0`) across dense dictionary, sparse
+    /// dictionary, and native encodings, both when all rows fail and when a later row succeeds.
+    /// Guarantees: Failed timestamp fallback writes zero bytes into `BodyArena`, while keys with
+    /// a later valid event or observed timestamp stage once on demand and share that arena slice.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_timestamp_fallback_does_not_retain_decoded_bodies_in_arena() {
+        let config = serde_json::json!({
+            "format": "json",
+            "body": {"source": "/body"},
+            "timestamp": {"source": "/ts", "format": "rfc3339", "on_missing": "observed"},
+            "severity": {"source": "/sev", "mapping": {"INFO": 9}},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 65536,
+                "max_scratch_bytes": 1048576,
+                "max_pattern_bytes": 100,
+                "max_compiled_regex_bytes": 1024,
+                "max_json_depth": 4,
+                "max_entries": 10
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let large_a = format!("failed-only\n\"quoted\"\n{}", "a".repeat(8 * 1024));
+        let large_b = format!("recovered\n\"quoted\"\n{}", "b".repeat(8 * 1024));
+        let rec_a = serde_json::json!({"body": large_a, "sev": "INFO"}).to_string();
+        let rec_b = serde_json::json!({"body": large_b, "ts": null, "sev": "INFO"}).to_string();
+
+        let make_body = |strings: ArrayRef| {
+            let rows = strings.len();
+            StructArray::from(vec![
+                (
+                    Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                    Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new(
+                        consts::ATTRIBUTE_STR,
+                        strings.data_type().clone(),
+                        true,
+                    )),
+                    strings,
+                ),
+            ])
+        };
+
+        // 1. All-failing batches across dense dict, sparse dict, and native encodings leave the
+        // arena completely unallocated.
+        let dense_all_fail: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 1, 1]),
+                Arc::new(StringArray::from(vec![rec_a.as_str(), rec_b.as_str()])),
+            )
+            .unwrap(),
+        );
+        let sparse_all_fail: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0, 0, 1, 1]),
+                Arc::new(StringArray::from(vec![
+                    rec_a.as_str(),
+                    rec_b.as_str(),
+                    "unused2",
+                    "unused3",
+                    "unused4",
+                    "unused5",
+                ])),
+            )
+            .unwrap(),
+        );
+        let native_all_fail: ArrayRef = Arc::new(StringArray::from(vec![
+            rec_a.as_str(),
+            rec_a.as_str(),
+            rec_b.as_str(),
+            rec_b.as_str(),
+        ]));
+        let event_zero = TimestampNanosecondArray::from(vec![Some(0), None, Some(0), None]);
+        let observed_zero = TimestampNanosecondArray::from(vec![None, Some(0), Some(0), None]);
+
+        for (mode, strings) in [
+            ("dense_all_fail", dense_all_fail),
+            ("sparse_all_fail", sparse_all_fail),
+            ("native_all_fail", native_all_fail),
+        ] {
+            let body = make_body(strings);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &event_zero,
+                    &observed_zero,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 4, 0, 0, 0], "{mode}");
+            assert!(
+                !updated.body && !updated.timestamp && !updated.severity,
+                "{mode}"
+            );
+            assert_eq!(
+                staged.arena.capacity(),
+                0,
+                "{mode}: failed timestamp fallback must not allocate or retain arena bytes"
+            );
+        }
+
+        // 2. Mixed batch: key 0 fails every row (never enters arena); key 1 fails twice, then
+        // recovers on observed fallback and event timestamp, then fails again.
+        let mixed_keys = vec![0u16, 0, 1, 1, 1, 1, 1];
+        let mixed_event = TimestampNanosecondArray::from(vec![
+            Some(0),
+            None,
+            Some(0),
+            None,
+            None,
+            Some(50),
+            Some(0),
+        ]);
+        let mixed_observed = TimestampNanosecondArray::from(vec![
+            None,
+            Some(0),
+            None,
+            Some(0),
+            Some(100),
+            Some(0),
+            None,
+        ]);
+        let dense_mixed: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(mixed_keys.clone()),
+                Arc::new(StringArray::from(vec![rec_a.as_str(), rec_b.as_str()])),
+            )
+            .unwrap(),
+        );
+        let sparse_mixed: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(mixed_keys),
+                Arc::new(StringArray::from(vec![
+                    rec_a.as_str(),
+                    rec_b.as_str(),
+                    "u2",
+                    "u3",
+                    "u4",
+                    "u5",
+                    "u6",
+                    "u7",
+                    "u8",
+                    "u9",
+                ])),
+            )
+            .unwrap(),
+        );
+
+        for (mode, strings) in [("dense_mixed", dense_mixed), ("sparse_mixed", sparse_mixed)] {
+            let body = make_body(strings);
+            let (staged, counts, updated) = parser
+                .stage_candidates(
+                    &body,
+                    &mixed_event,
+                    &mixed_observed,
+                    None,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(counts.0, [0, 0, 0, 5, 0, 0, 1], "{mode}");
+            assert!(
+                updated.body && updated.timestamp && updated.severity,
+                "{mode}"
+            );
+            assert_eq!(
+                staged.arena.len(),
+                large_b.len(),
+                "{mode}: only the recovered key's decoded body may live in the arena"
+            );
+            for failed_row in [0, 1, 2, 3, 6] {
+                assert!(
+                    staged.body_str(failed_row).is_none(),
+                    "{mode} row {failed_row}"
+                );
+                assert!(
+                    staged.candidates[failed_row].timestamp.is_none(),
+                    "{mode} row {failed_row}"
+                );
+                assert!(
+                    staged.candidates[failed_row].severity.is_none(),
+                    "{mode} row {failed_row}"
+                );
+            }
+            let row4 = staged.body_str(4).unwrap();
+            let row5 = staged.body_str(5).unwrap();
+            assert_eq!(row4, large_b.as_str(), "{mode}");
+            assert!(std::ptr::eq(row4, row5), "{mode}");
+            assert_eq!(staged.candidates[4].timestamp, Some(100), "{mode}");
+            assert_eq!(staged.candidates[5].timestamp, None, "{mode}");
+            assert_eq!(staged.candidates[4].severity, Some(("INFO", 9)), "{mode}");
+            assert_eq!(staged.candidates[5].severity, Some(("INFO", 9)), "{mode}");
+        }
     }
 
     /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16 dictionary cardinality.
@@ -2489,19 +3751,21 @@ mod tests {
                 (0..shared_repeats).map(|i| i as u16),
             )),
         )]);
-        let mut candidates: Vec<StagedCandidate> = (0..shared_repeats)
+        let mut candidates: Vec<StagedCandidate<'_>> = (0..shared_repeats)
             .map(|_| StagedCandidate::default())
             .collect();
         let attr_key: Rc<str> = Rc::from("uniq");
-        candidates[0].attributes = (0..unique_count)
-            .map(|i| {
-                (
-                    Rc::clone(&attr_key),
-                    AttrValue::Str(Rc::from(format!("v{i}"))),
-                )
-            })
-            .collect();
-        candidates[0].explicit_attrs = unique_count;
+        candidates[0].attributes = wrap_staged_attrs(
+            (0..unique_count)
+                .map(|i| {
+                    (
+                        Rc::clone(&attr_key),
+                        AttrValue::Str(Rc::from(format!("v{i}"))),
+                    )
+                })
+                .collect(),
+            unique_count,
+        );
 
         let done = Rc::new(Cell::new(false));
         let progress = Rc::new(Cell::new(0u64));

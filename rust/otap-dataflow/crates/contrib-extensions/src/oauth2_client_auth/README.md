@@ -82,13 +82,12 @@ cargo build --release --features oauth2-client-auth
 ```
 
 The extension reaches the token endpoint over TLS through a `reqwest`/`rustls`
-client, which requires a process-wide `rustls` crypto provider. The deployed
-binary **must** enable exactly one `crypto-*` feature (`crypto-ring`,
-`crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`, forwarded to
-`otel-arrow-dfe-otap`); the workspace binary's default build includes `crypto-ring`. A
-build that enables `oauth2-client-auth` without any `crypto-*` feature
+client, which requires a process-wide `rustls` crypto provider.
+A build that enables `oauth2-client-auth` without any `crypto-*` feature
 installs no provider, and token acquisition panics at runtime with "No provider
 set".
+Find [more information](../../../../docs/crypto.md) for build related to
+crypto features.
 
 Verify registration with `./target/release/df_engine --help`;
 `urn:otel:extension:oauth2_client_auth` appears in the Extensions list.
@@ -238,14 +237,13 @@ Config validation rejects:
 
 ## Telemetry
 
-Metric set: `extension.oauth2_client_auth`.
+Metric set: `extension.auth` (shared, with
+`extension.type="urn:otel:extension:oauth2_client_auth"`).
 
-| Metric | Type | Unit | Description |
-| --- | --- | --- | --- |
-| `auth_successes` | Counter | `{acquisition}` | Successful token acquisitions. |
-| `auth_failures` | Counter | `{acquisition}` | Failed token acquisitions. |
-| `auth_token_publish` | Counter | `{token}` | Tokens published to consumers. |
-| `auth_success_latency` | Mmsc | `ms` | Latency of successful acquisitions (min/max/sum/count). |
+| Metric | Metric set | Type | Unit | Description |
+| --- | --- | --- | --- | --- |
+| `acquisitions` | `extension.auth` | Counter | `{acquisition}` | Token acquisitions partitioned by `outcome` (`success`, `failure`). |
+| `duration` | `extension.auth` | Mmsc | `s` | Acquisition duration in seconds partitioned by `outcome` (min/max/sum/count). |
 
 Events:
 
@@ -261,8 +259,18 @@ Events:
 | Panic at runtime with "No provider set" | The binary was built without a `crypto-*` feature. See [Building](#building). |
 | Startup aborts with a readiness timeout | The first token was not acquired within `startup_timeout`. Check `token_url` reachability, credentials, and the `oauth2_client_auth.token_refresh_failed` event. |
 | Config rejected at startup | See [Validation rules](#validation-rules); the error names the offending field. |
-| Exporter stops accepting data mid-run | Refresh is failing and the cached token lapsed. Check `auth_failures` and the refresh-failure event. |
+| Exporter stops accepting data mid-run | Refresh is failing and the cached token lapsed. Check `acquisitions` (with `outcome="failure"`) and the refresh-failure event. |
 | Signing key errors on `jwt-bearer` | The build has no JWT signing backend, or the key is not a supported PEM RSA key. |
+
+## Metrics
+
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:oauth2_client_auth"`):
+
+- `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
+  unit `{acquisition}`.
+- `duration`: Acquisition duration in seconds partitioned by `outcome`
+  (`s`, min/max/sum/count).
 
 ## Related Docs
 

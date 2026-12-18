@@ -1008,9 +1008,27 @@ impl<
             .iter()
             .map(|core| core.core_id.id)
             .collect::<Vec<_>>();
-        self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
         let current_core_set: HashSet<_> = current_assigned_cores.iter().copied().collect();
         let target_core_set: HashSet<_> = target_assigned_cores.iter().copied().collect();
+        let has_coordinators = |pipeline: &PipelineConfig| {
+            self.pipeline_factory
+                .work_coordinator_declarations(pipeline)
+                .map(|roles| !roles.is_empty())
+                .map_err(|e| ControlPlaneError::InvalidRequest {
+                    message: e.to_string(),
+                })
+        };
+        let coordinated_update = if let Some(current) = &current_deployment {
+            has_coordinators(&current.resolved.pipeline)?
+                || has_coordinators(&resolved_pipeline.pipeline)?
+        } else {
+            false
+        };
+        // Ordinary pipelines cancel recovery before classifying the serving fleet.
+        // A Basic fleet cannot recover individual cores or mutate during planning.
+        if !coordinated_update {
+            self.cancel_runtime_recoveries_for_pipeline(&pipeline_key);
+        }
         let active_runtime_state = current_deployment
             .as_ref()
             .map(|record| self.active_runtime_core_state(&pipeline_key, record.baseline_generation))
@@ -1081,6 +1099,11 @@ impl<
         } else {
             RolloutAction::Create
         };
+        if coordinated_update && action != RolloutAction::NoOp {
+            return Err(ControlPlaneError::InvalidRequest {
+                message: "Basic work coordination requires stop/delete and create for configuration or fleet changes".into(),
+            });
+        }
         let (resize_start_cores, resize_stop_cores) = match action {
             RolloutAction::Resize => (resize_start_cores, resize_stop_cores),
             RolloutAction::Create | RolloutAction::NoOp | RolloutAction::Replace => {
@@ -1165,13 +1188,22 @@ impl<
         } else {
             context_bindings
         };
-        let target_deployment = LogicalPipelineDeployment::new(
+        let mut target_deployment = LogicalPipelineDeployment::new(
             resolved_pipeline,
             target_context_bindings,
             target_generation,
             target_pipeline_placement,
             target_listener_group_snapshot,
         );
+
+        if matches!(action, RolloutAction::NoOp) {
+            target_deployment.work_coordinators = Arc::clone(
+                &current_deployment
+                    .as_ref()
+                    .expect("no-op deployment")
+                    .work_coordinators,
+            );
+        }
 
         let rollout_core_ids = match action {
             RolloutAction::NoOp => Vec::new(),
@@ -1302,6 +1334,18 @@ impl<
             {
                 return Err(ControlPlaneError::RolloutConflict);
             }
+            // A failed create has no committed record. Its workers can outlive
+            // rollback and the provider join, so also check their actual exits.
+            if matches!(rollout.action, RolloutAction::Create)
+                && state.runtime_instances.iter().any(|(key, instance)| {
+                    key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                        && key.pipeline_id == *pipeline_key.pipeline_id()
+                        && instance.coordinator_owner.is_some()
+                        && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+                })
+            {
+                return Err(ControlPlaneError::RolloutConflict);
+            }
             if Self::conflicts_with_reserved_placement_locked(&state, pipeline_key, &rollout) {
                 return Err(ControlPlaneError::RolloutConflict);
             }
@@ -1417,12 +1461,36 @@ impl<
     }
 
     /// Commits the winning logical pipeline deployment into runtime state.
-    pub(super) fn commit_pipeline_deployment(&self, plan: &CandidateRolloutPlan) {
+    pub(super) fn commit_pipeline_deployment(
+        &self,
+        plan: &CandidateRolloutPlan,
+    ) -> Result<(), String> {
         {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(error) = plan.target_deployment.work_coordinators.failure.get() {
+                return Err(error.clone());
+            }
+            // A worker can record its terminal exit under this mutex just
+            // before its failure callback runs. Do not commit in that gap.
+            if matches!(plan.action, RolloutAction::Create) {
+                let owner = Arc::downgrade(&plan.target_deployment.work_coordinators);
+                for instance in state.runtime_instances.values() {
+                    if let Some(candidate) = &instance.coordinator_owner
+                        && candidate.ptr_eq(&owner)
+                        && let RuntimeInstanceLifecycle::Exited(exit) = &instance.lifecycle
+                    {
+                        return Err(match exit {
+                            RuntimeInstanceExit::Error(error) => error.message.clone(),
+                            RuntimeInstanceExit::Success => {
+                                "coordinated candidate exited before commit".to_owned()
+                            }
+                        });
+                    }
+                }
+            }
             _ = state
                 .live_config
                 .groups
@@ -1461,6 +1529,7 @@ impl<
             plan.pipeline_key.clone(),
             plan.target_deployment.baseline_generation,
         );
+        Ok(())
     }
 
     /// Selects the active instances targeted by a per-pipeline shutdown request.
@@ -1651,6 +1720,7 @@ impl<
                     deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
                         || deployed_key.pipeline_id != *pipeline_key.pipeline_id()
                 });
+                self.state_changed.notify_all();
                 true
             } else {
                 false
@@ -1986,6 +2056,33 @@ impl<
         expected_config_revision: u64,
         candidate_context_bindings: Arc<CompiledContextBindings>,
     ) -> Result<(), ControlPlaneError> {
+        // Join support hosts outside the controller state lock. Failed provider
+        // cleanup retains the stopped deployment rather than permitting reuse.
+        let hosts = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active = state.runtime_instances.iter().any(|(key, instance)| {
+                key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                    && key.pipeline_id == *pipeline_key.pipeline_id()
+                    && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
+            });
+            if active {
+                None
+            } else {
+                state
+                    .logical_pipelines
+                    .get(pipeline_key)
+                    .and_then(|deployment| deployment.work_coordinators.hosts.get())
+                    .and_then(|result| result.as_ref().ok())
+                    .cloned()
+            }
+        };
+        if let Some(hosts) = hosts {
+            hosts
+                .shutdown_for_delete()
+                .map_err(|error| ControlPlaneError::Internal {
+                    message: error.to_string(),
+                })?;
+        }
         {
             let mut state = self
                 .state
@@ -1997,8 +2094,18 @@ impl<
             if state.config_revision != expected_config_revision {
                 return Err(ControlPlaneError::RolloutConflict);
             }
+            // Removing the generation counter would let a recreated pipeline reuse a key
+            // still owned by an unregistered thread or by failure bookkeeping.
             if state.active_rollouts.contains_key(pipeline_key)
                 || state.active_shutdowns.contains_key(pipeline_key)
+                || state
+                    .launching_instances
+                    .keys()
+                    .chain(&state.pending_instance_failures)
+                    .any(|key| {
+                        key.pipeline_group_id == *pipeline_key.pipeline_group_id()
+                            && key.pipeline_id == *pipeline_key.pipeline_id()
+                    })
             {
                 return Err(ControlPlaneError::RolloutConflict);
             }
@@ -2044,6 +2151,7 @@ impl<
                 deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
                     || deployed_key.pipeline_id != *pipeline_key.pipeline_id()
             });
+            self.state_changed.notify_all();
             let _ = state.pipeline_operation_reservations.remove(pipeline_key);
             state.runtime_instances.retain(|deployed_key, _| {
                 deployed_key.pipeline_group_id != *pipeline_key.pipeline_group_id()
@@ -2313,7 +2421,7 @@ impl<
         };
         let candidate_context_bindings =
             self.compile_context_bindings(&candidate_config.resolve())?;
-        let (has_active_runtime, candidate_context_bindings) = {
+        let (needs_shutdown, candidate_context_bindings) = {
             let state = self
                 .state
                 .lock()
@@ -2345,9 +2453,14 @@ impl<
                             && deployed_key.pipeline_id == pipeline_id
                             && matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
                     });
-            (has_active_runtime, candidate_context_bindings)
+            // Cancellation joins the worker even if its candidate has not registered yet.
+            let recovering = state
+                .runtime_recoveries
+                .iter()
+                .any(|((key, _), recovery)| key == &pipeline_key && recovery.worker_id.is_some());
+            (has_active_runtime || recovering, candidate_context_bindings)
         };
-        let shutdown = if has_active_runtime {
+        let shutdown = if needs_shutdown {
             match self.request_shutdown_pipeline_for_engine_operation(
                 &pipeline_group_id,
                 &pipeline_id,
@@ -2377,9 +2490,7 @@ impl<
                     }
                     Some(terminal_shutdown)
                 }
-                // The pipeline may have stopped between the has_active_runtime
-                // check and the shutdown request. Treat this as already-stopped
-                // and proceed directly to record removal.
+                // Cancelling recovery or a concurrent exit can leave nothing to drain.
                 Err(ControlPlaneError::InvalidRequest { ref message })
                     if message.contains("already stopped") =>
                 {
@@ -2777,10 +2888,14 @@ impl<
                 .then_some(plan.base_config_revision),
         )?;
         if matches!(plan.action, RolloutAction::NoOp) {
-            self.commit_pipeline_deployment(&plan);
+            let result = self.commit_pipeline_deployment(&plan);
             self.update_rollout(&pipeline_key, &rollout_id, |rollout| {
-                rollout.state = RolloutLifecycleState::Succeeded;
-                rollout.failure_reason = None;
+                rollout.state = if result.is_ok() {
+                    RolloutLifecycleState::Succeeded
+                } else {
+                    RolloutLifecycleState::Failed
+                };
+                rollout.failure_reason = result.err();
             });
             self.finish_rollout(&pipeline_key, &rollout_id);
             let status = self.rollout_status_snapshot(&rollout_id).ok_or_else(|| {
