@@ -414,21 +414,21 @@ fn encode_payload(
                 .map_err(|error| EncodeFailure::View(error.to_string()))?;
             let records = &records;
             match records.signal_type() {
-            SignalType::Logs => {
-                let view = OtapLogsView::try_from(records)
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_logs(&view, frame, max_frame_bytes)?;
-            }
-            SignalType::Metrics => {
-                let view = OtapMetricsView::try_from(records)
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_metrics(&view, frame, max_frame_bytes)?;
-            }
-            SignalType::Traces => {
-                let view = OtapTracesView::try_from(records)
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_traces(&view, frame, max_frame_bytes)?;
-            }
+                SignalType::Logs => {
+                    let view = OtapLogsView::try_from(records)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_logs(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Metrics => {
+                    let view = OtapMetricsView::try_from(records)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_metrics(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Traces => {
+                    let view = OtapTracesView::try_from(records)
+                        .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                    encode_traces(&view, frame, max_frame_bytes)?;
+                }
             }
         }
     }
@@ -593,6 +593,63 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
             assert!(value.get(expected_field).is_some());
         }
+    }
+
+    /// Scenario: Seven metrics, each with one metadata attribute, arrive with delta-encoded metric
+    /// ids and quasi-delta encoded `METRIC_ATTRS` parent ids.
+    /// Guarantees: The exporter decodes the ids on a copy, so each metric keeps exactly its own
+    /// metadata entry and the borrowed input batch is left encoded.
+    #[test]
+    fn encode_payload_decodes_transport_ids_before_joining_metric_attrs() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
+            AnyValue, KeyValue, any_value,
+        };
+        let metrics = (0..7)
+            .map(|i| Metric {
+                name: format!("metric_{i}"),
+                metadata: vec![KeyValue {
+                    key: format!("key_{i}"),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(format!("value_{i}"))),
+                    }),
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let bytes = encoded(&request);
+        let view = RawMetricsData::try_new(&bytes).unwrap();
+        let mut records = encode_metrics_otap_batch(&view).unwrap();
+        records.encode_transport_optimized().unwrap();
+        let before = records.clone();
+
+        let mut frame = Vec::new();
+        encode_payload(
+            PdataView::Native(std::borrow::Cow::Borrowed(&records)),
+            &mut frame,
+            1 << 20,
+        )
+        .unwrap();
+
+        let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        let exported = value["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .unwrap();
+        assert_eq!(exported.len(), 7);
+        for (i, metric) in exported.iter().enumerate() {
+            let metadata = metric["metadata"].as_array().unwrap();
+            assert_eq!(metadata.len(), 1, "metric_{i}: {metadata:?}");
+            assert_eq!(metadata[0]["key"], format!("key_{i}"));
+        }
+        assert_eq!(records, before, "the borrowed input must stay encoded");
     }
 
     /// Scenario: A malformed non-empty OTLP protobuf payload reaches view validation.
