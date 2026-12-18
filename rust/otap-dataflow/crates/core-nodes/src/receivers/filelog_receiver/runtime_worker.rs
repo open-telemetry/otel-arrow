@@ -1006,6 +1006,8 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
+        // Refresh after checkpoint sync/apply so slow fsync does not carry pre-I/O time into this turn.
+        let now = worker_now();
         let admission_needs_empty_window =
             pending.as_ref().is_some_and(Pending::needs_empty_window);
         set_discovery_blocked(
@@ -1143,8 +1145,6 @@ pub(super) fn run(
                 }
             }
         }
-        // Refresh after checkpoint sync and admission so scheduler turns do not inherit pre-I/O time.
-        let now = worker_now();
         let mut deadline = None;
         let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
