@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797553272019,
+  "lastUpdate": 1797579901622,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -113913,6 +113913,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 110.84,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "135988800+SyedMuqeem03@users.noreply.github.com",
+            "name": "Syed Muqeem Ahmed",
+            "username": "SyedMuqeem03"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "73659e6a44b20957efa153f5d2b2fa09b1e24b77",
+          "message": "perf(filelog): defer checkpoint frontier guard hashing (#5089)\n\n## Summary\n\nRetain the exact bounded frontier window for each file as records enter\na batch, replacing it with the newest boundary as that file advances.\nHash the final window once per represented file when the batch is\nsealed, then write the same durable guard into checkpoint progress. The\npersisted checkpoint format and recovery behavior remain unchanged.\n\nA regression assertion verifies that the batch computes no guards before\nsealing and computes one per represented file at seal. The frontier\nwindow is fixed-size inline storage; the existing allocation test\nconfirms batch staging still has no per-record allocations.\n\n## Related issue\n\n* Closes #5050\n\n## Validation\n\n* `cargo fmt --all` — passed.\n* `cargo test -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog --lib receivers::filelog_receiver` — 203 passed.\n* `cargo test --offline -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog --test filelog_batch_allocations` — passed.\n* `cargo clippy --offline -p otel-arrow-dfe-core-nodes --features\nexperimental-filelog --all-targets` — passed.\n* Pinned chloggen validation — passed.\n* Release microbenchmark, 32,768 records, 32 batches of 1,024, five\nrounds: one file went from 163,840 guard computations / 15.2 ms to 160 /\n3.3 ms; four interleaved files went from 163,840 / 15.5 ms to 640 / 3.2\nms. This measures the frontier copy/hash loop, not end-to-end receiver\nthroughput.\n* `cargo xtask check` stopped at the project-structure audit, which\nreported 1,728 semantic-convention and wire-event drift findings before\nlater workspace checks ran.",
+          "timestamp": "2026-12-18T06:58:56Z",
+          "tree_id": "95228bd09fce216398408c2cad289a20255d15f7",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/73659e6a44b20957efa153f5d2b2fa09b1e24b77"
+        },
+        "date": 1797579875954,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.08,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.6,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.48,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.02,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_expr",
+            "value": 2.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.04,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.65,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.61,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_expr",
+            "value": 2.17,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 124.87,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 110.71,
             "unit": "MB"
           }
         ]
