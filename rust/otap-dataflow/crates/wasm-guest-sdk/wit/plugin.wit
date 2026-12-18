@@ -63,6 +63,79 @@ interface otel-kernels {
         key: string,
         value: string,
     ) -> pdata;
+
+    /// OTel metric instrument kind (matches OTAP UnivariateMetrics metric_type).
+    enum metric-type {
+        gauge,
+        sum,
+        histogram,
+        exponential-histogram,
+        summary,
+    }
+
+    /// OTel metric aggregation temporality.
+    enum aggregation-temporality {
+        unspecified,
+        delta,
+        cumulative,
+    }
+
+    /// OTel-semantic predicate over NumberDataPoints rows.
+    /// Evaluated natively on host Arrow columns before copying any data to the guest.
+    record number-point-filter {
+        metric-type: option<metric-type>,
+        temporality: option<aggregation-temporality>,
+        is-monotonic: option<bool>,
+        /// When true, match only points whose start_time_unix_nano is absent/0 or equals time_unix_nano.
+        missing-start-time: bool,
+    }
+
+    /// Bitmask of typed fields to project from matching NumberDataPoints rows.
+    /// Only requested fields are copied across the WASM boundary.
+    flags number-point-fields {
+        series-hash,
+        time-unix-nano,
+        start-time-unix-nano,
+        value,
+    }
+
+    /// Projected typed column slices for matching NumberDataPoints rows.
+    /// All populated lists have length equal to `row-indices.len()`.
+    /// Unrequested fields are empty lists.
+    record number-point-slice {
+        row-indices: list<u32>,
+        series-hash-lo: list<u64>,
+        series-hash-hi: list<u64>,
+        time-unix-nano: list<s64>,
+        start-time-unix-nano: list<s64>,
+        /// 0 = i64 (signed integer bits in value-bits), 1 = f64 (IEEE-754 bits in value-bits).
+        value-kind: list<u8>,
+        value-bits: list<u64>,
+    }
+
+    /// Composable OTel-semantic mutation plan applied atomically to NumberDataPoints.
+    /// Host enforces column types, preserves Arrow timestamp timezones, shares unchanged
+    /// columns via Arc::clone, and cascades row drops to child tables via IdBitmapPool.
+    record number-point-mutation {
+        row-indices: list<u32>,
+        keep: option<list<bool>>,
+        start-time-unix-nano: option<list<s64>>,
+        value-kind: option<list<u8>>,
+        value-bits: option<list<u64>>,
+    }
+
+    /// Read matching NumberDataPoints rows, projecting only the requested typed fields.
+    read-number-points: async func(
+        data: borrow<pdata>,
+        filter: number-point-filter,
+        fields: number-point-fields,
+    ) -> number-point-slice;
+
+    /// Apply a composable mutation plan to NumberDataPoints, consuming and returning pdata.
+    mutate-number-points: async func(
+        data: pdata,
+        plan: number-point-mutation,
+    ) -> pdata;
 }
 
 /// Processor plugin export.
@@ -138,6 +211,8 @@ interface processor {
 /// breaking change as this contract grows. Treat them as provisional and
 /// gate on `host-abi-version` rather than assuming they are settled.
 interface host-services {
+    use otel-kernels.{number-point-filter};
+
     /// Read-only snapshot of connected outputs.
     record output-info {
         /// Connected output names in lexicographic order, not merely declared ports.
@@ -254,6 +329,12 @@ interface host-services {
     /// per call, so a plugin that counts once per batch does not put a log
     /// record on the pdata hot path.
     counter-add: async func(name: string, value: u64);
+
+    /// Register a declarative host-side interest filter for NumberDataPoints.
+    /// Call once during `initialize`. When set, the host runs a fast native scan
+    /// before invoking `process`; batches with zero matching rows are forwarded
+    /// directly without entering the WASM guest.
+    register-number-point-interest: async func(filter: number-point-filter);
 }
 
 /// Plugin initialization, exported by every plugin so the host can drive

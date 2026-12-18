@@ -8502,8 +8502,10 @@ dependencies = [
  "arrow-cast",
  "arrow-select",
  "async-trait",
+ "criterion",
  "futures",
  "futures-timer",
+ "hashbrown 0.17.2",
  "linkme",
  "otel-arrow-dfe-channel",
  "otel-arrow-dfe-config",
@@ -8524,6 +8526,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wat",
+ "xxhash-rust",
 ]
 
 [[package]]

@@ -17,7 +17,10 @@ use wasmtime_wasi::cli::{WasiCliCtx, WasiCliCtxView, WasiCliView};
 use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types as clock_types};
 
 use crate::bindings::otel::otap_dataflow_plugin::host_services::{self, LogLevel};
-use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{self, AttrScope};
+use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{
+    self, AttrScope, NumberPointFields, NumberPointFilter, NumberPointMutation, NumberPointSlice,
+};
+use crate::columnar_kernel::{self, ColumnarKernelScratch};
 use crate::processor::WASM_PROCESSOR_URN;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
@@ -75,7 +78,7 @@ const GUEST_COPY_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
 /// TODO: Like `GUEST_FUEL_PER_CALL` in `processor.rs`, this is a placeholder
 /// rather than a profiled budget, and is not yet configurable per
 /// plugin/pipeline. Revisit as part of the limits-and-cache follow-on work.
-const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_GUEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of core-Wasm linear memories a guest component may create.
 ///
 /// Keeping this at one makes [`MAX_GUEST_MEMORY_BYTES`] an aggregate
@@ -294,6 +297,12 @@ pub struct HostState {
     wasi_monotonic_origin: std::time::Instant,
     /// Reusable bitmap pool for OTAP child-batch filtering propagation.
     pub id_bitmap_pool: IdBitmapPool,
+    /// Reusable scratch state for composable columnar number-point kernels.
+    columnar_scratch: ColumnarKernelScratch,
+    /// Optional host-side declarative interest filter registered during `initialize`.
+    pub(crate) number_point_interest: Option<NumberPointFilter>,
+    /// Per-instance WASM linear memory ceiling enforced by [`wasmtime::ResourceLimiter`].
+    max_memory_bytes: usize,
     /// Accumulator for total host kernel invocations during a single guest call.
     /// Drained and added to telemetry counters after each `run_guest` return.
     pub kernel_calls: u64,
@@ -378,6 +387,16 @@ impl HostState {
     /// and attributes guest telemetry to the pipeline node named `node_name`.
     #[must_use]
     pub fn with_config_for_node(config: String, node_name: String) -> Self {
+        Self::with_config_and_limits(config, node_name, MAX_GUEST_MEMORY_BYTES)
+    }
+
+    /// Create host state with an explicit WASM linear-memory ceiling.
+    #[must_use]
+    pub fn with_config_and_limits(
+        config: String,
+        node_name: String,
+        max_memory_bytes: usize,
+    ) -> Self {
         let mut table = ResourceTable::new();
         table.set_max_capacity(MAX_GUEST_TABLE_ELEMENTS);
         Self {
@@ -385,6 +404,9 @@ impl HostState {
             wasi_cli: WasiCliCtx::default(),
             wasi_monotonic_origin: std::time::Instant::now(),
             id_bitmap_pool: IdBitmapPool::new(),
+            columnar_scratch: ColumnarKernelScratch::default(),
+            number_point_interest: None,
+            max_memory_bytes,
             kernel_calls: 0,
             live_pdata: 0,
             max_live_pdata: MAX_GUEST_TABLE_ELEMENTS,
@@ -716,7 +738,7 @@ impl wasmtime::ResourceLimiter for HostState {
         // Returning `Ok(false)` makes `memory.grow` return -1 to the guest
         // (a normal allocation failure it can observe) rather than trapping
         // the store outright.
-        Ok(desired <= MAX_GUEST_MEMORY_BYTES)
+        Ok(desired <= self.max_memory_bytes)
     }
 
     fn table_growing(
@@ -748,6 +770,58 @@ impl otel_kernels::Host for HostState {}
 impl host_services::Host for HostState {}
 
 impl HostState {
+    fn register_number_point_interest(
+        &mut self,
+        filter: NumberPointFilter,
+    ) -> wasmtime::Result<()> {
+        self.number_point_interest = Some(filter);
+        Ok(())
+    }
+
+    fn read_number_points(
+        &mut self,
+        data: Resource<HostPdata>,
+        filter: NumberPointFilter,
+        fields: NumberPointFields,
+    ) -> wasmtime::Result<NumberPointSlice> {
+        self.consume_kernel_call_budget()?;
+        let mut otap_batch = {
+            let entry = self
+                .table
+                .get_mut(&data)
+                .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?;
+            std::mem::replace(
+                &mut entry.otap_batch,
+                OtapArrowRecords::Metrics(Default::default()),
+            )
+        };
+        let res = columnar_kernel::read_number_points(
+            &mut otap_batch,
+            filter,
+            fields,
+            &mut self.columnar_scratch,
+        );
+        if let Ok(entry) = self.table.get_mut(&data) {
+            entry.otap_batch = otap_batch;
+        }
+        res.map_err(|e| wasmtime::Error::msg(format!("read-number-points failed: {e}")))
+    }
+
+    fn mutate_number_points(
+        &mut self,
+        data: Resource<HostPdata>,
+        plan: NumberPointMutation,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        self.consume_kernel_call_budget()?;
+        let input = self
+            .delete_pdata(data)
+            .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?
+            .otap_batch;
+        let result = columnar_kernel::mutate_number_points(input, &plan, &mut self.id_bitmap_pool)
+            .map_err(|e| wasmtime::Error::msg(format!("mutate-number-points failed: {e}")))?;
+        self.push_pdata(HostPdata { otap_batch: result })
+    }
+
     fn clone_pdata(&mut self, data: Resource<HostPdata>) -> wasmtime::Result<Resource<HostPdata>> {
         self.consume_kernel_call_budget()?;
         // A clone shares every Arrow buffer, so it costs a live-handle slot
@@ -977,6 +1051,23 @@ impl otel_kernels::HostWithStore<HostState> for HasSelf<HostState> {
     ) -> wasmtime::Result<Resource<HostPdata>> {
         accessor.with(|mut access| access.get().filter_by_attribute_eq(data, scope, key, value))
     }
+
+    async fn read_number_points(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+        filter: NumberPointFilter,
+        fields: NumberPointFields,
+    ) -> wasmtime::Result<NumberPointSlice> {
+        accessor.with(|mut access| access.get().read_number_points(data, filter, fields))
+    }
+
+    async fn mutate_number_points(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+        plan: NumberPointMutation,
+    ) -> wasmtime::Result<Resource<HostPdata>> {
+        accessor.with(|mut access| access.get().mutate_number_points(data, plan))
+    }
 }
 
 impl host_services::HostWithStore<HostState> for HasSelf<HostState> {
@@ -1008,6 +1099,13 @@ impl host_services::HostWithStore<HostState> for HasSelf<HostState> {
         value: u64,
     ) -> wasmtime::Result<()> {
         accessor.with(|mut access| access.get().counter_add(name, value))
+    }
+
+    async fn register_number_point_interest(
+        accessor: &Accessor<HostState, Self>,
+        filter: NumberPointFilter,
+    ) -> wasmtime::Result<()> {
+        accessor.with(|mut access| access.get().register_number_point_interest(filter))
     }
 }
 

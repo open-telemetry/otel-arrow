@@ -42,8 +42,11 @@ linkme.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slotmap.workspace = true
+hashbrown.workspace = true
+xxhash-rust.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 otel-arrow-dfe-channel.workspace = true
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
 otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
@@ -59,6 +62,11 @@ tempfile.workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+required-features = ["wasm"]
+
+[[bench]]
+name = "columnar_shootout"
+harness = false
 required-features = ["wasm"]
 
 [lints]

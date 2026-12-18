@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pipeline
+note: Add Track C composable OTel-semantic columnar WIT ABI, host-side passthrough skip, and epoch interruption guard.
+issues: [2973, 3227]
+subtext: >-
+  Adds read-number-points, mutate-number-points, and register-number-point-interest
+  to the experimental plugin WIT contract, configurable epoch interruption guard in
+  wasm-host, and a metric_start_time guest plugin plus Criterion shootout benchmark.

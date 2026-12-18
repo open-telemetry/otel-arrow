@@ -31,6 +31,10 @@
 //! [#3227]: https://github.com/open-telemetry/otel-arrow/issues/3227
 
 #[cfg(feature = "wasm")]
+mod attr_hash;
+#[cfg(feature = "wasm")]
+mod columnar_kernel;
+#[cfg(feature = "wasm")]
 mod host;
 #[cfg(feature = "wasm")]
 mod metrics;
@@ -66,5 +70,5 @@ mod bindings {
 
 #[cfg(feature = "wasm")]
 pub use processor::{
-    WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmProcessor, WasmProcessorConfig,
+    ExecutionGuard, WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmProcessor, WasmProcessorConfig,
 };
