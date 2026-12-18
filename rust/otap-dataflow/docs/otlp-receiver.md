@@ -552,6 +552,12 @@ config:
 You can use TLS on one protocol while keeping the other plaintext, or use
 different certificates for each protocol.
 
+File-backed certificates and keys are checked for changes during TLS handshakes,
+at most once per `reload_interval`, and reloaded when either file's modification
+time changes, including updates within the same second. When both files are
+mounted from the same Kubernetes Secret or ConfigMap volume, the certificate and
+key are always read from one version of that volume, at startup and on reload.
+
 ## Wait-for-Result Mode
 
 When `wait_for_result: true`, the receiver waits for a downstream-derived
