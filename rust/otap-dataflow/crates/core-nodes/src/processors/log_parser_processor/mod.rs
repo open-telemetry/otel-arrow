@@ -223,19 +223,31 @@ impl LogParserProcessor {
                             cause: NackCause::Unspecified,
                         },
                     );
-                    contexts.set_outbound_all_transient_errors(outbound_key, false);
+                    if index > 0 {
+                        // Earlier chunks were already sent downstream, so retrying the full
+                        // inbound batch upstream would duplicate them.
+                        contexts.set_outbound_all_transient_errors(outbound_key, false);
+                    }
                     let mut completed = contexts.clear_outbound(outbound_key);
                     for remaining in keys {
                         completed = completed.or_else(|| contexts.clear_outbound(remaining));
                     }
                     if let Some(inbound) = completed {
-                        let _ = effect_handler
-                            .notify_nack(NackMsg::new_permanent_with_cause(
+                        let pdata = inbound.delivery.into_pdata();
+                        let nack = if inbound.outbound_all_transient_errors {
+                            NackMsg::new_with_cause(
                                 error.to_string(),
-                                inbound.delivery.into_pdata(),
+                                pdata,
                                 NackCause::Unspecified,
-                            ))
-                            .await;
+                            )
+                        } else {
+                            NackMsg::new_permanent_with_cause(
+                                error.to_string(),
+                                pdata,
+                                NackCause::Unspecified,
+                            )
+                        };
+                        let _ = effect_handler.notify_nack(nack).await;
                     }
                 }
                 return Err((ParserErrorType::OutputSend, error.into()));

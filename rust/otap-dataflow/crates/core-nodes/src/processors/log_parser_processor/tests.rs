@@ -2919,3 +2919,62 @@ fn test_oversized_batch_split_preserves_delivery_ownership() {
             .validate(|_ctx| async {});
     }
 }
+
+/// Scenario: Sending the first chunk of a split oversized batch fails because the output channel is closed.
+/// Guarantees: Because no chunk was delivered downstream, the processor emits a transient Nack allowing upstream retry.
+#[test]
+fn test_oversized_batch_split_first_chunk_send_failure_is_transient() {
+    use otel_arrow_dfe_engine::control::PipelineCompletionMsg;
+
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let controller = ControllerContext::new(runtime.metrics_registry());
+    let pipeline = controller.pipeline_context_with("group".into(), "pipeline".into(), 0, 1, 0);
+    let mut node = NodeUserConfig::new_processor_config(LOG_PARSER_PROCESSOR_URN);
+    node.config = json_msg_config(json!({"unpack_all": true}));
+    node.default_output = Some("closed".into());
+    let mut processor = create_log_parser_processor(
+        pipeline,
+        test_node("log-parser-processor"),
+        Arc::new(node),
+        runtime.config(),
+        &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+    )
+    .unwrap();
+    let receiver = set_pdata_sender("closed", &mut processor);
+    drop(receiver);
+
+    let split_boundary = usize::from(u16::MAX) + 1;
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            let (completion_tx, mut completion_rx) = pipeline_completion_msg_channel(2);
+            ctx.set_pipeline_completion_sender(completion_tx);
+            let batch = build_oversized_logs_batch(
+                split_boundary + 1,
+                &[(split_boundary, r#"{"msg":"tail","sparse":"hit"}"#)],
+                None,
+                &[],
+            );
+            let pdata = create_pdata_with_subscriber(
+                batch,
+                Interests::ACKS | Interests::NACKS | Interests::RETURN_DATA,
+                88,
+                999,
+            );
+            assert!(ctx.process(Message::PData(pdata)).await.is_err());
+            match completion_rx.try_recv().unwrap() {
+                PipelineCompletionMsg::DeliverNack { nack } => {
+                    let (node_id, mut nack) = next_nack(nack).unwrap();
+                    assert_eq!(node_id, 999);
+                    assert!(
+                        !nack.permanent,
+                        "first-chunk send failure must remain transient so upstream can retry"
+                    );
+                    assert_eq!(nack.refused.num_items(), split_boundary + 1);
+                }
+                other => panic!("expected DeliverNack, got {other:?}"),
+            }
+            assert!(completion_rx.try_recv().is_err());
+        })
+        .validate(|_ctx| async {});
+}
