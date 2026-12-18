@@ -534,7 +534,7 @@ impl WasmProcessor {
     /// return the resulting outputs (empty when the guest dropped it).
     async fn run_guest(
         &mut self,
-        otap_batch: OtapArrowRecords,
+        mut otap_batch: OtapArrowRecords,
     ) -> wasmtime::Result<Vec<NativeOutput>> {
         if self.poisoned {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
@@ -550,7 +550,7 @@ impl WasmProcessor {
                 records: otap_batch,
             }]);
         }
-        if !self.store.data_mut().check_opl_interest(&otap_batch)? {
+        if !self.store.data_mut().check_opl_interest(&mut otap_batch)? {
             return Ok(vec![NativeOutput {
                 port: None,
                 records: otap_batch,

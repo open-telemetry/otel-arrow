@@ -291,6 +291,14 @@ pub(crate) fn read_number_points(
     )
 }
 
+/// Decode transport-optimized IDs only when any batch still uses delta/quasi-delta encoding.
+pub(crate) fn ensure_plain_ids(records: &mut OtapArrowRecords) -> Result<(), PdataError> {
+    if !all_ids_already_plain(records) {
+        records.decode_transport_optimized_ids()?;
+    }
+    Ok(())
+}
+
 /// Project `NumberDataPoints` rows matching pre-evaluated metric and datapoint
 /// boolean masks (used by OPL-backed selections and OPL WASM operators).
 pub(crate) fn read_number_points_with_masks(
@@ -300,10 +308,33 @@ pub(crate) fn read_number_points_with_masks(
     fields: NumberPointFields,
     scratch: &mut ColumnarKernelScratch,
 ) -> Result<NumberPointSlice, PdataError> {
-    if records.get(ArrowPayloadType::UnivariateMetrics).is_none()
-        || records.get(ArrowPayloadType::NumberDataPoints).is_none()
-    {
+    let Some(metrics_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
         return Ok(empty_slice());
+    };
+    let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
+        return Ok(empty_slice());
+    };
+    if let Some(m) = metric_mask
+        && m.len() != metrics_rb.num_rows()
+    {
+        return Err(PdataError::ColumnLengthMismatch {
+            source: arrow::error::ArrowError::InvalidArgumentError(format!(
+                "metric_mask length {} does not match UnivariateMetrics rows {}",
+                m.len(),
+                metrics_rb.num_rows()
+            )),
+        });
+    }
+    if let Some(m) = dp_mask
+        && m.len() != dp_rb.num_rows()
+    {
+        return Err(PdataError::ColumnLengthMismatch {
+            source: arrow::error::ArrowError::InvalidArgumentError(format!(
+                "dp_mask length {} does not match NumberDataPoints rows {}",
+                m.len(),
+                dp_rb.num_rows()
+            )),
+        });
     }
     if metric_mask.is_some_and(|m| m.true_count() == 0)
         || dp_mask.is_some_and(|m| m.true_count() == 0)
@@ -311,9 +342,7 @@ pub(crate) fn read_number_points_with_masks(
         return Ok(empty_slice());
     }
 
-    if !all_ids_already_plain(records) {
-        records.decode_transport_optimized_ids()?;
-    }
+    ensure_plain_ids(records)?;
 
     project_number_points(
         records,
