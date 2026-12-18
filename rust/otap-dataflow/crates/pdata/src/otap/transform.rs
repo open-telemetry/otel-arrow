@@ -540,7 +540,7 @@ where
     let mut eq_next: Option<BooleanArray> = None;
     for column_name in equality_column_names {
         if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
+            let eq_next_column = create_next_exemplar_equality_array(column)?;
             eq_next = Some(match eq_next {
                 Some(eq_next) => and(&eq_next_column, &eq_next)
                     .expect("can 'and' arrays together of same length"),
@@ -696,6 +696,29 @@ fn replace_materialized_parent_id_column(
     RecordBatch::try_new(Arc::new(schema), columns).map_err(|e| Error::UnexpectedRecordBatchState {
         reason: format!("could not replace parent id {e}"),
     })
+}
+
+/// Like [`create_next_element_equality_array`], but with the null semantics of the OTAP
+/// quasi-delta scheme: two adjacent nulls are equal (an exemplar without that value), a null
+/// next to a value is not, and the value bits behind null slots are never consulted. The latter
+/// matters for dictionary columns, where the key stored under a null slot is arbitrary (a plain
+/// integer null slot only happens to hold 0, which would also compare equal to a real 0).
+pub(crate) fn create_next_exemplar_equality_array(arr: &ArrayRef) -> Result<BooleanArray> {
+    let base = create_next_element_equality_array(arr)?;
+    let nulls = arr.logical_nulls();
+    Ok((0..base.len())
+        .map(|i| {
+            let (curr_null, next_null) = match &nulls {
+                Some(n) => (n.is_null(i), n.is_null(i + 1)),
+                None => (false, false),
+            };
+            Some(if curr_null || next_null {
+                curr_null && next_null
+            } else {
+                base.value(i)
+            })
+        })
+        .collect())
 }
 
 // Creates a boolean array where an element having value true means that the
@@ -4640,6 +4663,57 @@ mod test {
         let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
 
         let expected = UInt32Array::from_iter_values(test_data.iter().map(|d| d.3));
+        assert_eq!(result_parent_ids, &expected);
+    }
+
+    #[test]
+    fn test_materialize_parent_id_for_exemplar_null_vs_zero() {
+        // A null int_value next to a real 0 is a value change, even though the (arbitrary)
+        // bits behind the null slot are 0. Adjacent nulls remain equal.
+        let parent_ids = UInt32Array::from_iter_values([1, 1, 1, 1]);
+        let int_values = Int64Array::from(vec![Some(0), None, None, Some(0)]);
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(consts::INT_VALUE, DataType::Int64, true),
+            ])),
+            vec![Arc::new(parent_ids), Arc::new(int_values)],
+        )
+        .unwrap();
+
+        let result = materialize_parent_id_for_exemplars::<u32>(&record_batch).unwrap();
+        let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
+        let expected = UInt32Array::from_iter_values([1, 1, 2, 1]);
+        assert_eq!(result_parent_ids, &expected);
+    }
+
+    #[test]
+    fn test_materialize_parent_id_for_exemplar_dict_int_value_null_keys() {
+        // Dictionary-encoded int_value whose null slots hold arbitrary, differing keys: the
+        // keys behind nulls must not decide equality.
+        let parent_ids = UInt32Array::from_iter_values([1, 1, 1, 1]);
+        let keys = UInt8Array::new(
+            vec![0u8, 1, 2, 0].into(),
+            Some(NullBuffer::from(vec![true, false, false, true])),
+        );
+        let values = Int64Array::from(vec![10, 20, 30]);
+        let int_values = DictionaryArray::<UInt8Type>::try_new(keys, Arc::new(values)).unwrap();
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(
+                    consts::INT_VALUE,
+                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Int64)),
+                    true,
+                ),
+            ])),
+            vec![Arc::new(parent_ids), Arc::new(int_values)],
+        )
+        .unwrap();
+
+        let result = materialize_parent_id_for_exemplars::<u32>(&record_batch).unwrap();
+        let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
+        let expected = UInt32Array::from_iter_values([1, 1, 2, 1]);
         assert_eq!(result_parent_ids, &expected);
     }
 
