@@ -1,0 +1,4 @@
+change_type: enhancement
+component: pipeline
+note: Reduce repeated filelog checkpoint frontier hashing within batches.
+issues: [5050]

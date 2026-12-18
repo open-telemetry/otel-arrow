@@ -130,6 +130,9 @@ impl Window {
     fn guard(&self) -> CommittedFrontierGuard {
         CommittedFrontierGuard::compute(self.end, self.bytes()).expect("exact frontier window")
     }
+    fn checkpoint_window(&self) -> cp::CommittedFrontierWindow {
+        cp::CommittedFrontierWindow::new(self.end, self.bytes()).expect("exact frontier window")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,7 +210,7 @@ pub(crate) struct Scheduler<I: ReaderIo> {
     // prefixes. No reader is serviced until this bounded walk completes.
     selecting: Option<(usize, Option<(u64, usize)>)>,
     open_retry: Option<(Instant, u8)>,
-    source_reads_closed: bool,
+    drain_cursor: Option<usize>,
     sink_stopped: bool,
     rejected: Option<Output>,
     terminal: Option<Fault>,
@@ -582,7 +585,7 @@ impl<I: ReaderIo> Scheduler<I> {
             fingerprint_offset: 0,
             selecting: None,
             open_retry: None,
-            source_reads_closed: false,
+            drain_cursor: None,
             sink_stopped: false,
             rejected: None,
             terminal: None,
@@ -594,7 +597,10 @@ impl<I: ReaderIo> Scheduler<I> {
     /// Freeze each reader at its current read frontier. Existing framer input can
     /// still produce complete records while the worker drains an accepted batch.
     pub(crate) fn stop_source_reads(&mut self) {
-        self.source_reads_closed = true;
+        if self.drain_cursor.is_none() {
+            self.drain_cursor = Some(0);
+            self.clear_probe(None);
+        }
     }
 
     /// Explicit composition notification after batch resolution. Independent
@@ -632,7 +638,7 @@ impl<I: ReaderIo> Scheduler<I> {
         if self.terminal.is_some() {
             return None;
         }
-        let reader = if !permission.allowed() || self.sink_stopped {
+        let reader = if !permission.allowed() || self.sink_stopped || self.drain_cursor.is_some() {
             None
         } else {
             self.deadlines.first().map(|(at, _)| *at)
@@ -721,6 +727,47 @@ impl<I: ReaderIo> Scheduler<I> {
             self.clear_probe(None);
             self.resources_changed();
             turn.reason = Reason::Paused;
+            return turn;
+        }
+        if let Some(mut id) = self.drain_cursor {
+            // Future I/O readiness says nothing about bytes already retained.
+            // Visit each live slot without reopening its pathname or reviving
+            // readers parked by a lifecycle decision.
+            while id < self.readers.len() && turn.steps < self.limits.steps {
+                turn.steps += 1;
+                if self.readers[id].as_ref().is_some_and(|r| {
+                    r.read_state == ReadState::Running && r.partial.is_some() && !r.needs_input
+                }) {
+                    let mut reader = self.readers[id].take().expect("buffered reader");
+                    turn.key = Some(reader.key);
+                    let result =
+                        self.process_input(id, &mut reader, now, sink, &mut cancel, &mut turn);
+                    turn.reason = match result {
+                        Ok(_) if sink.failed() => Reason::Terminal(Fault::SinkRejected),
+                        Ok(reason) => reason,
+                        Err(fault) => Reason::Terminal(fault),
+                    };
+                    match turn.reason {
+                        Reason::Terminal(fault) => self.terminal = Some(fault),
+                        Reason::Paused => self.sink_stopped = true,
+                        Reason::Framing(_) => {
+                            reader.read_state = ReadState::Halted;
+                            if reader.partial.as_ref().is_none_or(|p| !p.unfinished()) {
+                                self.release_slot(id, &mut reader);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.readers[id] = Some(reader);
+                    self.drain_cursor = Some(id + usize::from(matches!(turn.reason, Reason::Idle)));
+                    return turn;
+                }
+                id += 1;
+            }
+            self.drain_cursor = Some(id);
+            if id < self.readers.len() {
+                turn.reason = Reason::Progress;
+            }
             return turn;
         }
         while turn.steps < self.limits.steps && self.selecting.is_none() && !self.probe_ready {
@@ -882,15 +929,6 @@ impl<I: ReaderIo> Scheduler<I> {
         cancel: &mut dyn FnMut() -> bool,
         turn: &mut Turn,
     ) -> Result<Reason, Fault> {
-        if self.source_reads_closed
-            && (reader.needs_input
-                || reader.partial.is_none()
-                || reader.handle.is_none()
-                || reader.validation.is_some()
-                || reader.check_size)
-        {
-            return Ok(Reason::Idle);
-        }
         if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
             return Ok(Reason::Paused);
         }
@@ -1142,6 +1180,18 @@ impl<I: ReaderIo> Scheduler<I> {
             reader.needs_input = true;
         }
         self.touch(id, reader)?;
+        self.process_input(id, reader, now, sink, cancel, turn)
+    }
+
+    fn process_input(
+        &mut self,
+        id: usize,
+        reader: &mut Reader<I::Handle>,
+        now: Instant,
+        sink: &mut impl BatchSink,
+        cancel: &mut dyn FnMut() -> bool,
+        turn: &mut Turn,
+    ) -> Result<Reason, Fault> {
         // Process owned remainder first. Moving the Vec avoids copying it or
         // borrowing reader storage across a frame/slot transfer.
         let mut owned = std::mem::take(&mut reader.partial.as_mut().expect("slot").input);
@@ -1200,7 +1250,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         key: reader.key,
                         epoch: reader.epoch,
                         frame,
-                        guard: boundary.guard(),
+                        frontier: boundary.checkpoint_window(),
                     };
                     let offered = sink.offer(output);
                     let flow = match offered {
@@ -1214,7 +1264,8 @@ impl<I: ReaderIo> Scheduler<I> {
                             break Err(Fault::SinkRejected);
                         }
                     };
-                    if complete
+                    if self.drain_cursor.is_none()
+                        && complete
                         && reader.service >= self.limits.read_bytes as u64
                         && !self.waiting.is_empty()
                     {
@@ -1242,7 +1293,7 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
                 reader.needs_input = true;
             }
-            if self.source_reads_closed {
+            if self.drain_cursor.is_some() {
                 break Ok(Reason::Idle);
             }
             if read_once || turn.bytes == self.limits.read_bytes {
