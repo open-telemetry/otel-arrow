@@ -265,9 +265,85 @@ pub(crate) fn read_number_points(
     let metrics_rb = records
         .get(ArrowPayloadType::UnivariateMetrics)
         .expect("checked above");
-    let dp_rb = records
-        .get(ArrowPayloadType::NumberDataPoints)
-        .expect("checked above");
+    let m_types = get_required_array(metrics_rb, consts::METRIC_TYPE)?
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+            name: consts::METRIC_TYPE.into(),
+            actual: DataType::Null,
+            expect: DataType::UInt8,
+        })?;
+    let temp = metrics_rb
+        .column_by_name(consts::AGGREGATION_TEMPORALITY)
+        .map(MaybeDictArrayAccessor::<Int32Array>::try_new)
+        .transpose()?;
+    let is_monotonic = metrics_rb
+        .column_by_name(consts::IS_MONOTONIC)
+        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
+
+    project_number_points(
+        records,
+        fields,
+        scratch,
+        |row| metric_row_matches(row, filter, m_types, temp.as_ref(), is_monotonic),
+        |_row, t, s| !filter.missing_start_time || s == 0 || s == t,
+        filter.missing_start_time,
+    )
+}
+
+/// Project `NumberDataPoints` rows matching pre-evaluated metric and datapoint
+/// boolean masks (used by OPL-backed selections and OPL WASM operators).
+#[allow(dead_code)]
+pub(crate) fn read_number_points_with_masks(
+    records: &mut OtapArrowRecords,
+    metric_mask: Option<&BooleanArray>,
+    dp_mask: Option<&BooleanArray>,
+    fields: NumberPointFields,
+    scratch: &mut ColumnarKernelScratch,
+) -> Result<NumberPointSlice, PdataError> {
+    if records.get(ArrowPayloadType::UnivariateMetrics).is_none()
+        || records.get(ArrowPayloadType::NumberDataPoints).is_none()
+    {
+        return Ok(empty_slice());
+    }
+    if metric_mask.is_some_and(|m| m.true_count() == 0)
+        || dp_mask.is_some_and(|m| m.true_count() == 0)
+    {
+        return Ok(empty_slice());
+    }
+
+    if !all_ids_already_plain(records) {
+        records.decode_transport_optimized_ids()?;
+    }
+
+    project_number_points(
+        records,
+        fields,
+        scratch,
+        |row| metric_mask.is_none_or(|m| m.is_valid(row) && m.value(row)),
+        |row, _t, _s| dp_mask.is_none_or(|m| m.is_valid(row) && m.value(row)),
+        false,
+    )
+}
+
+fn project_number_points<Fm, Fd>(
+    records: &OtapArrowRecords,
+    fields: NumberPointFields,
+    scratch: &mut ColumnarKernelScratch,
+    metric_matches: Fm,
+    dp_matches: Fd,
+    need_timestamps_for_filter: bool,
+) -> Result<NumberPointSlice, PdataError>
+where
+    Fm: Fn(usize) -> bool,
+    Fd: Fn(usize, i64, i64) -> bool,
+{
+    let Some(metrics_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
+        return Ok(empty_slice());
+    };
+    let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
+        return Ok(empty_slice());
+    };
 
     let want_hash = fields.contains(NumberPointFields::SERIES_HASH);
     let want_time = fields.contains(NumberPointFields::TIME_UNIX_NANO);
@@ -289,21 +365,6 @@ pub(crate) fn read_number_points(
             actual: DataType::Null,
             expect: DataType::UInt16,
         })?;
-    let m_types = get_required_array(metrics_rb, consts::METRIC_TYPE)?
-        .as_any()
-        .downcast_ref::<UInt8Array>()
-        .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
-            name: consts::METRIC_TYPE.into(),
-            actual: DataType::Null,
-            expect: DataType::UInt8,
-        })?;
-    let temp = metrics_rb
-        .column_by_name(consts::AGGREGATION_TEMPORALITY)
-        .map(MaybeDictArrayAccessor::<Int32Array>::try_new)
-        .transpose()?;
-    let is_monotonic = metrics_rb
-        .column_by_name(consts::IS_MONOTONIC)
-        .and_then(|c| c.as_any().downcast_ref::<BooleanArray>());
     let m_names = want_hash
         .then(|| {
             get_required_array(metrics_rb, consts::NAME)
@@ -322,9 +383,7 @@ pub(crate) fn read_number_points(
         .and_then(|c| c.as_any().downcast_ref::<UInt16Array>());
 
     for row in 0..metrics_rb.num_rows() {
-        if !metric_row_matches(row, filter, m_types, temp.as_ref(), is_monotonic)
-            || !m_ids.is_valid(row)
-        {
+        if !metric_matches(row) || !m_ids.is_valid(row) {
             continue;
         }
         let metric_id = m_ids.value(row);
@@ -354,6 +413,10 @@ pub(crate) fn read_number_points(
         scratch.populated_ids.push(metric_id);
     }
 
+    if scratch.populated_ids.is_empty() {
+        return Ok(empty_slice());
+    }
+
     if want_hash {
         scratch
             .dp_attr_hasher
@@ -376,7 +439,7 @@ pub(crate) fn read_number_points(
                 .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
         })
         .flatten();
-    let time_col = (want_time || filter.missing_start_time)
+    let time_col = (want_time || need_timestamps_for_filter)
         .then(|| {
             get_required_array(dp_rb, consts::TIME_UNIX_NANO)?
                 .as_any()
@@ -388,7 +451,7 @@ pub(crate) fn read_number_points(
                 })
         })
         .transpose()?;
-    let start_col = (want_start || filter.missing_start_time)
+    let start_col = (want_start || need_timestamps_for_filter)
         .then(|| {
             dp_rb
                 .column_by_name(consts::START_TIME_UNIX_NANO)
@@ -432,7 +495,7 @@ pub(crate) fn read_number_points(
         let s = start_col
             .filter(|c| c.is_valid(row))
             .map_or(0, |c| c.value(row));
-        if filter.missing_start_time && s != 0 && s != t {
+        if !dp_matches(row, t, s) {
             continue;
         }
 
