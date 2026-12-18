@@ -1984,6 +1984,41 @@ mod tests {
         }
     }
 
+    /// Scenario: An id column long enough to take the per-id scalar comparison
+    /// fast path contains a null id, and is matched against an empty set and a
+    /// single-id set, for both the u16 and u32 builders.
+    /// Guarantees: The null id compares as null but is normalized to false, so the
+    /// selection has no nulls; only the matching id's row is true.
+    #[test]
+    fn test_build_id_filter_fast_path_null_id_is_false() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        const NULL_ROW: usize = 3;
+        const MATCH_ID: u32 = 7;
+        let u16_col: ArrayRef = Arc::new(UInt16Array::from_iter(
+            (0..len).map(|i| (i != NULL_ROW).then_some(i as u16)),
+        ));
+        let u32_col: ArrayRef = Arc::new(UInt32Array::from_iter(
+            (0..len).map(|i| (i != NULL_ROW).then_some(i as u32)),
+        ));
+        assert_eq!(u16_col.null_count(), 1);
+        assert_eq!(u32_col.null_count(), 1);
+
+        for ids in [RoaringBitmap::new(), RoaringBitmap::from_iter([MATCH_ID])] {
+            for out in [
+                build_uint16_id_filter(&u16_col, &ids).unwrap(),
+                build_uint32_id_filter(&u32_col, &ids).unwrap(),
+            ] {
+                assert_eq!(out.len(), len);
+                assert_eq!(out.null_count(), 0, "ids={ids:?}");
+                assert!(!out.value(NULL_ROW), "ids={ids:?}");
+                assert_eq!(out.true_count() as u64, ids.len(), "ids={ids:?}");
+                if !ids.is_empty() {
+                    assert!(out.value(MATCH_ID as usize), "ids={ids:?}");
+                }
+            }
+        }
+    }
+
     /// Scenario: a regex Pattern matched against a Utf8 array containing a null.
     /// Guarantees: non-null values report their match result and null inputs stay
     /// null (the caller is responsible for resolving nulls).
