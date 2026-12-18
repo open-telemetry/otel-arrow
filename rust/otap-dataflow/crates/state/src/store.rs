@@ -485,55 +485,27 @@ impl ObservedStateStore {
         cs.apply_event(observed_event)
     }
 
-    fn drain_remaining(&self, engine_closed: &mut bool, log_closed: &mut bool) {
-        loop {
-            let mut made_progress = false;
-
-            if !*engine_closed {
-                loop {
-                    match self.engine_receiver.try_recv() {
-                        Ok(engine_event) => {
-                            made_progress = true;
-                            if let Err(e) = self.report_engine(engine_event) {
-                                otel_error!("state.report_failed", error = ?e);
-                            }
-                        }
-                        Err(flume::TryRecvError::Empty) => break,
-                        Err(flume::TryRecvError::Disconnected) => {
-                            *engine_closed = true;
-                            break;
-                        }
-                    }
-                }
+    fn drain_remaining(&self) {
+        // Snapshot both queues before reporting either: a timed-out producer
+        // or a diagnostic emitted by report_engine can still enqueue events.
+        let engine_events = self.engine_receiver.drain();
+        let observed_events = self.receiver.drain();
+        for event in engine_events {
+            if let Err(e) = self.report_engine(event) {
+                otel_error!("state.report_failed", error = ?e);
             }
-
-            if !*log_closed {
-                loop {
-                    match self.receiver.try_recv() {
-                        Ok(event) => {
-                            made_progress = true;
-                            if let Err(e) = self.report(event) {
-                                otel_error!("state.report_failed", error = ?e);
-                            }
-                        }
-                        Err(flume::TryRecvError::Empty) => break,
-                        Err(flume::TryRecvError::Disconnected) => {
-                            *log_closed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if !made_progress {
-                break;
+        }
+        for event in observed_events {
+            if let Err(e) = self.report(event) {
+                otel_error!("state.report_failed", error = ?e);
             }
         }
     }
 
     /// Runs the collection loop, receiving observed events and updating the observed store.
     /// This function runs indefinitely until the channel is closed or the cancellation token is
-    /// triggered.
+    /// triggered. On cancellation it processes the backlog already queued on
+    /// each channel without waiting for later arrivals.
     ///
     /// Engine lifecycle events are received from a dedicated unbounded channel
     /// and are prioritized over log events so log traffic cannot delay
@@ -551,7 +523,7 @@ impl ObservedStateStore {
                 biased;
 
                 _ = cancel.cancelled() => {
-                    self.drain_remaining(&mut engine_closed, &mut log_closed);
+                    self.drain_remaining();
                     break;
                 },
 
@@ -1063,6 +1035,56 @@ mod tests {
         cancel.cancel();
         consumer.await.expect("join").expect("run succeeds");
         panic!("log was not retained via console_async path");
+    }
+
+    /// Scenario: processing a queued start request synchronously refills both queues during cancellation.
+    /// Guarantees: shutdown applies all previously queued events in priority order but not the refills.
+    #[tokio::test]
+    async fn cancel_drains_only_the_initial_backlog() {
+        struct Refill {
+            engine: ObservedEventReporter,
+            fallback: ObservedEventReporter,
+        }
+
+        impl<S: Subscriber> Layer<S> for Refill {
+            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+                if event.metadata().name() != "state.observed_event" {
+                    return;
+                }
+                self.engine.report(EngineEvent::admitted(make_key(1), None));
+                self.fallback
+                    .report(EngineEvent::admitted(make_key(2), None));
+            }
+        }
+
+        let config = ObservedStateSettings::default();
+        let store = ObservedStateStore::new(&config, TelemetryRegistryHandle::new());
+        let engine = store.engine_reporter(config.engine_events);
+        let fallback = store.reporter(config.logging_events);
+        engine.report(EngineEvent::start_requested(make_key(0), None));
+        engine.report(EngineEvent::admitted(make_key(0), None));
+        fallback.report(EngineEvent::ready(make_key(0), None));
+
+        // The start request emits a diagnostic from the consumer itself, so
+        // the sends happen inside the drain without scheduling a racing task.
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Refill { engine, fallback }),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        store.clone().run(cancel).await.expect("run succeeds");
+
+        let key = PipelineKey::new(Cow::Borrowed("group"), Cow::Borrowed("pipeline"));
+        let status = store
+            .handle()
+            .pipeline_status(&key)
+            .expect("queued lifecycle applied");
+        assert_eq!(status.running_cores(), 1);
+        assert_eq!(status.total_cores(), 1);
+        assert!(matches!(store.engine_receiver.try_recv(), Ok(event) if event.key.core_id == 1));
+        assert!(
+            matches!(store.receiver.try_recv(), Ok(ObservedEvent::Engine(event)) if event.key.core_id == 2)
+        );
     }
 
     #[tokio::test]
