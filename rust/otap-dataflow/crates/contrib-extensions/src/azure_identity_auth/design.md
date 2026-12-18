@@ -592,11 +592,11 @@ registration takes effect.
   uncoordinated loops from realigning after startup, scheduled refreshes carry
   negative jitter and failed acquisitions use bounded exponential backoff with
   jitter, so steady-state refreshes and outage retries stay spread across cores
-  rather than firing on a shared cadence. A future move to a broader scope
-  (group/engine) would let a single instance be shared across cores without code
-  changes (see
+  rather than firing on a shared cadence. Declare the extension at group or
+  engine scope to share one cache and refresh loop across cores (see
   [Extension Scopes](../../../../docs/extension-requirements.md#extension-scopes)).
-- **Runtime discipline.** The refresh loop runs on the per-core async runtime;
+- **Runtime discipline.** At pipeline scope, the refresh loop runs on the
+  per-core async runtime;
   all I/O is async (`reqwest` via the Azure SDK), so it never blocks other
   futures on the core.
 
@@ -657,10 +657,6 @@ Additional scenario coverage:
 - **`AuthMethod` enum refactor.** Promote the flat config struct to an
   `AuthMethod` enum so required per-method fields validate structurally (see
   [Open Questions](#open-questions)).
-- **Broader extension scope.** Hoist the extension to group/engine scope for
-  genuine cross-core token-cache sharing, so a single token cache and
-  refresh loop serve every core (see
-  [Extension Scopes](../../../../docs/extension-requirements.md#extension-scopes)).
 
 ## References
 

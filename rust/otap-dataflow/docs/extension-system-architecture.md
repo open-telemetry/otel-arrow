@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the proposed Phase 1 architecture
+This document describes the architecture
 for the extension system in the OTAP dataflow engine,
 building on the [extension system proposal](
 extension-requirements.md) which establishes the vision, goals, and
@@ -15,19 +15,19 @@ A working proof of concept is available on the
 
 The proposal defines *what* the extension system should do
 and *why*. This document describes *how* each requirement
-is addressed in the Phase 1 implementation:
+is addressed in the implementation:
 
-| Proposal Requirement | Phase 1 Approach |
+| Proposal Requirement | Approach |
 | --- | --- |
 | Capability-based access | `#[capability]` proc macro generates typed traits; consumers resolve via `require_local()` / `require_shared()` |
 | Multiple implementations of same capability | `CapabilityRegistry` keyed by `(extension_name, TypeId)` -- different extensions can provide the same capability |
 | Multiple configured instances | `extensions:` section in YAML, each with a unique name; nodes bind by name in `capabilities:` |
-| Existing config model integration | Extensions are siblings to `nodes` in the pipeline config hierarchy |
-| Preserve performance model (thread-per-core) | Local extensions use `Rc<RefCell<T>>` for shared state (no locks); shared extensions use `Clone + Send` with `Arc`-wrapped state. Both are still instantiated per pipeline instance (per core) at pipeline scope -- see *Pipeline-scoped extensions are per-core* below. |
+| Existing config model integration | Declare extensions at the root, in a group, or alongside pipeline `nodes` |
+| Preserve performance model (thread-per-core) | Pipeline extensions remain per core. Only shared capabilities cross pipeline threads. |
 | Background tasks | Active extensions get their own event loop via `Extension::start()` |
 | Explicit capability binding | Nodes declare `capabilities: { name: extension_instance }` -- no implicit discovery |
 | No hot-path registry lookup | Capabilities resolved once at factory time; nodes hold typed handles for their lifetime |
-| Future hierarchical scopes | `CapabilityRegistry` and `resolve_bindings()` are scope-agnostic by design |
+| Hierarchical scopes | The nearest declaration shadows the entire extension id: pipeline, then group, then engine |
 
 Beyond the proposal's requirements, the design rests on
 four additional principles:
@@ -40,12 +40,9 @@ four additional principles:
   cross-core sharing. This follows a consistent principle:
   **an extension's sharing boundary is determined by the
   scope it is declared in**, not by its execution model.
-  Pipeline is the only scope in Phase 1; broader scopes
-  (group, engine) and narrower scopes (node-set, node) are
-  future work and will each define their own sharing
-  boundary. The execution model (local vs shared)
-  determines only the type constraints imposed on the
-  implementation.
+  At group or engine scope, one shared provider serves
+  all regular pipelines in that scope. See
+  [Extension Scopes](extension-requirements.md#extension-scopes).
 - **Active/Passive lifecycle distinction.** Not every
   extension needs a background task. Extensions that only
   provide capabilities are marked *Passive* -- no task is
@@ -122,14 +119,17 @@ struct MyExtension {
 
 ## What Are Extensions?
 
-Extensions are standalone pipeline components that provide
+Extensions are standalone components that provide
 **shared, cross-cutting capabilities** -- such as
 authentication, storage etc. -- to
 data-path nodes (receivers, processors, exporters). They
-are configured as siblings to `nodes`, not as nodes
-themselves, and they never touch pipeline data directly.
+are not nodes themselves and never touch pipeline data directly.
 
 ## Architecture Overview
+
+Each pipeline instance resolves bindings at build time using its own
+extensions and the visible shared capabilities inherited from its group
+and the engine. The diagram shows the pipeline-local case.
 
 ```text
 +----------------------------------------------------------+
@@ -166,36 +166,21 @@ themselves, and they never touch pipeline data directly.
 
 ## Key Design Decisions
 
-1. **Extensions start first, shut down last.** Active
-   extensions are spawned before data-path nodes. At
-   shutdown, extensions terminate only after all data-path
-   nodes have drained. Passive extensions (no lifecycle)
-   skip spawning entirely.
+1. **Extensions start before their consumers.** Engine extensions start
+   before group extensions, and both start before regular pipelines.
+   Within a pipeline, active extensions start before data-path nodes.
+   Passive extensions have no task to spawn.
 
-   *Scope of the guarantee.* This orders **lifecycle
-   calls**, not init completion. `start()` is async, so
-   invoking it merely enqueues a future; the extension's
-   init body runs concurrently with the data path once
-   polling begins. Capability *construction* happens at
-   build time (before any spawn), so structural wiring is
-   always in place. However, if an extension performs
-   deferred async init in `start()` (opening a
-   connection, loading config, warming a cache),
-   capability consumers may observe the pre-init state
-   until that work completes. Today, extensions handle
-   this themselves -- e.g., produce final state at
-   capability construction time, or have the capability
-   surface a not-ready error/default until init has
-   progressed.
+   *Readiness.* Startup waits for extensions that opt into readiness to
+   signal ready before proceeding to the next stage. A readiness timeout
+   fails startup. Without a probe, spawning a task does not guarantee that
+   its asynchronous initialization has finished.
 
-   *Future consideration.* If an extension genuinely
-   needs an init-complete guarantee before the data path
-   runs, the framework can later add an opt-in readiness
-   probe so participating extensions can block data-path
-   spawn until they signal ready, while non-participating
-   extensions keep today's behavior unchanged.
+   *Graceful shutdown.* Data-path nodes drain before their pipeline
+   extensions stop. Regular pipelines drain before group extensions stop,
+   followed by engine extensions. System observability stops last.
 
-   *Runtime cost.* `start()` runs on the same per-core
+   *Runtime cost.* Pipeline-scoped `start()` runs on the same per-core
    async runtime as the data path -- the runtime that
    drives every node, channel, and extension on this
    core. Blocking calls (synchronous I/O, lock
@@ -209,9 +194,8 @@ themselves, and they never touch pipeline data directly.
    must move it off the per-core runtime: a bounded
    `tokio::task::spawn_blocking` for blocking I/O, a
    dedicated worker thread for sustained CPU work, or
-   a Rayon pool for parallel compute. The same
-   guidance applies to background extensions, whose
-   `start()` body shares the same runtime.
+   a Rayon pool for parallel compute. Shared providers must also keep
+   capability calls on the pipeline runtime nonblocking.
 
 2. **PData-free.** Extensions are completely decoupled from
    the pipeline data type. They use `ExtensionControlMsg`

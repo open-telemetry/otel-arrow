@@ -163,6 +163,7 @@ At startup, the engine runtime accepts a single root configuration file format
 - `policies`: optional top-level defaults
 - `codecs`: optional codec bindings and named configurations inherited by pipelines
 - `topics`: optional top-level topic declarations
+- `extensions`: optional engine-scoped extensions for regular pipelines
 - `engine`: optional engine-wide settings
 - `groups`: pipeline groups map
 
@@ -202,12 +203,13 @@ Live reconfiguration is intentionally narrower than root-file loading:
 
 - The startup YAML file is not rewritten.
 - The target pipeline group must already exist.
-- Pipeline topology, node configuration, and pipeline-level policy changes are
-  supported for the target pipeline.
+- Pipeline topology, node configuration, pipeline extensions, and pipeline-level
+  policy changes are supported for the target pipeline.
 - Scale-only changes use the same pipeline update path when the effective
   runtime change is `policies.resources.core_allocation`.
-- Group-level, engine-level, and topic-broker mutation are out of scope for the
-  current live reconfiguration API.
+- Per-pipeline updates cannot change group, engine, or topic-broker settings.
+  Changes to root or group extension declarations require a restart even
+  with full-config reconciliation.
 
 For the API flow, rollout behavior, rollback handling, and current limits, see
 [admin/live-reconfiguration.md](admin/live-reconfiguration.md).
@@ -253,8 +255,10 @@ The runtime model is hierarchical:
 
 - top-level configuration (root)
 - top-level `topics` (optional global topic declarations)
+- top-level `extensions` (optional engine-scoped extensions)
 - `groups` (map of pipeline groups)
 - group-local `topics` (optional topic declarations inside a group)
+- group-local `extensions` (optional extensions shared within a group)
 - `pipelines` (map of pipelines inside each group)
 
 A **pipeline group** is a logical container for related pipelines.
@@ -312,6 +316,18 @@ Topic declaration precedence for a pipeline in a given group:
 - `groups.<group>.topics.<topic>`
 - `topics.<topic>`
 
+Extension lookup for a regular pipeline stops at the first matching id:
+
+1. `groups.<group>.pipelines.<pipeline>.extensions.<id>`
+2. `groups.<group>.extensions.<id>`
+3. `extensions.<id>`
+
+Declarations do not merge. Root and group extensions expose shared capabilities
+across cores. Pipeline extensions remain per core. The observability pipeline
+sees only its own declarations. See [Extension Scopes](configuration.md#extension-scopes)
+for an example. These bindings are separate from
+[controller extensions](#controller-extensions).
+
 ## Pipeline Structure
 
 At pipeline level:
@@ -329,7 +345,7 @@ At node level:
 - `config`: node-specific payload
 - `outputs` (optional): named output ports for multi-output nodes
 - `default_output` (optional): explicit default output port for implicit sends
-- `capabilities` (optional): capability bindings to pipeline extensions
+- `capabilities` (optional): capability bindings to visible extensions
 - `entity` (optional): node entity enrichment metadata
 - `header_capture` (optional): receiver-only transport header capture override
 - `header_propagation` (optional): exporter-only transport header propagation

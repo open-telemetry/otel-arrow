@@ -101,6 +101,7 @@ impl OtelDataflowSpec {
             policies: Policies::default(),
             codecs: None,
             topics: HashMap::new(),
+            extensions: Default::default(),
             engine,
             groups,
         };
