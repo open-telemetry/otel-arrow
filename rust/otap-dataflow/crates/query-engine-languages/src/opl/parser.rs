@@ -104,6 +104,19 @@ impl OplParser {
 
         let mut state = ParserState::new_with_options(expr, options);
         let pipeline_builder = RootPipelineBuilder::new(&mut state);
+        let end = rule.as_span().end();
+        let trailing = &expr[end..];
+        if !trailing.trim().is_empty() {
+            let query_location =
+                QueryLocation::new(end, expr.len(), 1, end + 1).expect("valid query location");
+            return Err(vec![ParserError::SyntaxError(
+                query_location,
+                format!(
+                    "Unexpected trailing tokens in expression: '{}'",
+                    trailing.trim()
+                ),
+            )]);
+        }
         let result = parse_expression(rule, &pipeline_builder).map_err(|e| vec![e])?;
         let pipeline = state.build()?;
 
@@ -137,6 +150,19 @@ impl OplParser {
 
         let mut state = ParserState::new_with_options(expr, options);
         let pipeline_builder = RootPipelineBuilder::new(&mut state);
+        let end = rule.as_span().end();
+        let trailing = &expr[end..];
+        if !trailing.trim().is_empty() {
+            let query_location =
+                QueryLocation::new(end, expr.len(), 1, end + 1).expect("valid query location");
+            return Err(vec![ParserError::SyntaxError(
+                query_location,
+                format!(
+                    "Unexpected trailing tokens in expression: '{}'",
+                    trailing.trim()
+                ),
+            )]);
+        }
         let result = parse_expression(rule, &pipeline_builder).map_err(|e| vec![e])?;
         let pipeline = state.build()?;
 
@@ -208,6 +234,21 @@ mod test {
                 .to_string()
                 .contains("supplied in query is not supported")
         );
+    }
+
+    #[test]
+    fn test_parse_logical_expr_rejects_trailing_tokens() {
+        let ok = OplParser::parse_logical_expr_with_options(
+            "is_monotonic == true and aggregation_temporality == 2",
+            super::ParserOptions::default(),
+        );
+        assert!(ok.is_ok());
+
+        let err = OplParser::parse_logical_expr_with_options(
+            "is_monotonic == true && aggregation_temporality == 2",
+            super::ParserOptions::default(),
+        );
+        assert!(err.is_err(), "trailing '&& ...' must be rejected");
     }
 
     #[test]
