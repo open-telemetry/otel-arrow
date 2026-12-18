@@ -558,6 +558,10 @@ time changes, including updates within the same second. When both files are
 mounted from the same Kubernetes Secret or ConfigMap volume, the certificate and
 key are always read from one version of that volume, at startup and on reload.
 
+A reload never replaces the active identity with a certificate and private key
+that do not match; the current pair stays active and the reload is retried. A
+mismatched pair at startup is still accepted as before, and a warning is logged.
+
 ## Wait-for-Result Mode
 
 When `wait_for_result: true`, the receiver waits for a downstream-derived
