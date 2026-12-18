@@ -613,7 +613,7 @@ fn multiline_lookahead_yield_replays_only_later_work() {
     assert_eq!(body(first), b"H1\nbody");
     assert_eq!(first.frame.range().end, 8);
     assert_eq!(
-        first.guard,
+        first.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(8, b"H1\nbody\n").unwrap()
     );
     assert!(sink.frames.iter().any(|f| f.key == ReaderKey(1, 0)));
@@ -1369,7 +1369,7 @@ fn nonzero_start_and_short_reads_preserve_both_frontiers() {
     assert_eq!(output.frame.range().start, 100);
     assert_eq!(output.frame.range().end, 151);
     assert_eq!(
-        output.guard,
+        output.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(151, &source[87..151]).unwrap()
     );
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 100);
@@ -1706,7 +1706,7 @@ fn committed_reader_seed_and_applied_evidence_integrate_with_scheduler() {
                 expected_committed_offset: 0,
                 expected_file_epoch: epoch,
                 new_committed_offset: 7,
-                new_committed_frontier_guard: sink.frames[0].guard,
+                new_committed_frontier_guard: sink.frames[0].frontier.guard().unwrap(),
                 new_framing_resume: cp::FramingResume::Clean,
                 new_last_seen_time_unix_nano: 1,
                 finalize: false,
@@ -2669,6 +2669,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     assert_eq!(sink.builder.retained().unwrap().record_count, 1);
     let applied = sink.builder.retained().unwrap().progress.clone();
     assert_eq!(applied[0].new_committed_offset, 11);
+    assert_eq!(
+        applied[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(11, &source[..11]).unwrap()
+    );
     let reads = s.io.reads;
     let provisional = s.readers[0].as_ref().unwrap().window.end;
     s.io.files[0].bytes.clear();
@@ -2686,6 +2690,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     let records = sink.builder.retained().unwrap();
     assert_eq!(records.progress[0].expected_committed_offset, 11);
     assert_eq!(records.progress[0].new_committed_offset, 140);
+    assert_eq!(
+        records.progress[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(140, &source[76..140]).unwrap()
+    );
     assert_eq!(
         records.provenance[0].body_range,
         super::super::decoder::SourceRange {
@@ -2883,7 +2891,7 @@ fn bulk_utf8_byte_budget_yields_to_ready_reader() {
     assert_eq!(output.frame.range().end, hot.len() as u64);
     let window =
         cp::CommittedFrontierWindow::new(hot.len() as u64, &hot[hot.len() - 64..]).unwrap();
-    assert_eq!(output.guard, window.guard().unwrap());
+    assert_eq!(output.frontier.guard().unwrap(), window.guard().unwrap());
 }
 
 /// Scenario: A buffered long line remains unfinished when cancellation and an open-batch deadline arrive.
