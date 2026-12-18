@@ -452,6 +452,43 @@ fn reopen_validates_locator_size_and_provisional_guard() {
     }
 }
 
+/// Scenario: an evicted reader still owns a complete record when its next reopen fails temporarily.
+/// Guarantees: drain visits the reader during backoff, emits only its retained bytes, and never retries the open.
+#[test]
+fn drain_evicted_reader_during_reopen_backoff() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"one\ntwo\npart"],
+        64,
+        16,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    sink.blocked = false;
+    s.resume_sink();
+    s.io.open_error = Some(libc::EACCES);
+    let turn = tick(&mut s, &mut sink, now);
+    assert!(matches!(turn.reason, Reason::Retry(e) if e.raw_os_error() == Some(libc::EACCES)));
+    s.io.open_error = Some(libc::EACCES);
+    let calls = (s.io.reads, s.io.metadata_calls);
+    s.io.files[0].bytes.clear();
+    s.stop_source_reads();
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    let done = tick(&mut s, &mut sink, now);
+    assert!(done.key.is_none() && matches!(done.reason, Reason::Idle));
+    assert_eq!(s.io.open_error, Some(libc::EACCES));
+    assert_eq!((s.io.reads, s.io.metadata_calls), calls);
+}
+
 /// Scenario: Open descriptors are unavailable at the OS level.
 /// Guarantees: EMFILE backs off new opens globally, retains slots and never quarantines identities.
 #[test]
@@ -576,7 +613,7 @@ fn multiline_lookahead_yield_replays_only_later_work() {
     assert_eq!(body(first), b"H1\nbody");
     assert_eq!(first.frame.range().end, 8);
     assert_eq!(
-        first.guard,
+        first.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(8, b"H1\nbody\n").unwrap()
     );
     assert!(sink.frames.iter().any(|f| f.key == ReaderKey(1, 0)));
@@ -756,6 +793,90 @@ fn unexpected_sink_failure_preserves_output_and_accounting() {
     ));
     assert_eq!(s.io.reads, read);
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 0);
+}
+
+/// Scenario: The sink rejects a buffered multiline record during drain after descriptor eviction.
+/// Guarantees: Resume cannot clear the terminal fault, replace the rejected output, or advance I/O or applied progress.
+#[test]
+fn drain_sink_rejection_is_sticky() {
+    let config = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 10,
+            mode: GroupingMode::End,
+        },
+        BoundaryPattern::compile("^END$", PatternMode::Text).unwrap(),
+    );
+    let mut s = scheduler(&[b"a\nEND\nb\nEND\nc\nEND\n"], 32, 64, 1, 1, config);
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    s.io.open_error = Some(libc::EACCES);
+    let io = (s.io.reads, s.io.metadata_calls);
+    s.stop_source_reads();
+    sink.blocked = false;
+    sink.reject = true;
+    s.resume_sink();
+
+    for _ in 0..2 {
+        let t = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(matches!(t.reason, Reason::Terminal(Fault::SinkRejected)));
+        assert!(s.sink_stopped);
+        let rejected = s.rejected.as_ref().unwrap();
+        assert_eq!(body(rejected), b"b\nEND");
+        let range = rejected.frame.range();
+        assert_eq!(range.start..range.end, 6..12);
+        let reader = s.readers[0].as_ref().unwrap();
+        let partial = reader.partial.as_ref().unwrap();
+        assert_eq!(s.slots, 1);
+        assert!(partial.used() + rejected.frame.retained_capacity() <= s.slot_bytes);
+        assert_eq!(reader.evidence.applied_offset, 0);
+        assert_eq!(sink.frames.len(), 1);
+        assert_eq!((s.io.reads, s.io.metadata_calls), io);
+        assert_eq!(s.io.open_error, Some(libc::EACCES));
+        sink.reject = false;
+        s.resume_sink();
+    }
+}
+
+/// Scenario: Draining buffered input encounters malformed UTF-8 before the end of the reader's retained bytes.
+/// Guarantees: The reader halts with its unfinished slot still charged, and no later record is emitted.
+#[test]
+fn drain_framing_failure_halts_reader() {
+    let mut config = line();
+    config.on_decode_error = OnDecodeError::Fail;
+    let mut s = scheduler(
+        &[b"ok\nbad\xff\nlater\n"],
+        32,
+        64,
+        1,
+        1,
+        FramingConfig::Line(config),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    s.stop_source_reads();
+    sink.blocked = false;
+    s.resume_sink();
+    assert!(matches!(
+        tick(&mut s, &mut sink, now).reason,
+        Reason::Framing(_)
+    ));
+    let reader = s.readers[0].as_ref().unwrap();
+    assert!(reader.read_state == ReadState::Halted);
+    assert!(reader.partial.as_ref().unwrap().unfinished());
+    assert_eq!(s.slots, 1);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+    assert_eq!(sink.frames.len(), 1);
 }
 
 /// Scenario: The least-recently-served handle owns unresolved batch progress.
@@ -1248,7 +1369,7 @@ fn nonzero_start_and_short_reads_preserve_both_frontiers() {
     assert_eq!(output.frame.range().start, 100);
     assert_eq!(output.frame.range().end, 151);
     assert_eq!(
-        output.guard,
+        output.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(151, &source[87..151]).unwrap()
     );
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 100);
@@ -1585,7 +1706,7 @@ fn committed_reader_seed_and_applied_evidence_integrate_with_scheduler() {
                 expected_committed_offset: 0,
                 expected_file_epoch: epoch,
                 new_committed_offset: 7,
-                new_committed_frontier_guard: sink.frames[0].guard,
+                new_committed_frontier_guard: sink.frames[0].frontier.guard().unwrap(),
                 new_framing_resume: cp::FramingResume::Clean,
                 new_last_seen_time_unix_nano: 1,
                 finalize: false,
@@ -2548,6 +2669,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     assert_eq!(sink.builder.retained().unwrap().record_count, 1);
     let applied = sink.builder.retained().unwrap().progress.clone();
     assert_eq!(applied[0].new_committed_offset, 11);
+    assert_eq!(
+        applied[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(11, &source[..11]).unwrap()
+    );
     let reads = s.io.reads;
     let provisional = s.readers[0].as_ref().unwrap().window.end;
     s.io.files[0].bytes.clear();
@@ -2565,6 +2690,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     let records = sink.builder.retained().unwrap();
     assert_eq!(records.progress[0].expected_committed_offset, 11);
     assert_eq!(records.progress[0].new_committed_offset, 140);
+    assert_eq!(
+        records.progress[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(140, &source[76..140]).unwrap()
+    );
     assert_eq!(
         records.provenance[0].body_range,
         super::super::decoder::SourceRange {
@@ -2762,7 +2891,7 @@ fn bulk_utf8_byte_budget_yields_to_ready_reader() {
     assert_eq!(output.frame.range().end, hot.len() as u64);
     let window =
         cp::CommittedFrontierWindow::new(hot.len() as u64, &hot[hot.len() - 64..]).unwrap();
-    assert_eq!(output.guard, window.guard().unwrap());
+    assert_eq!(output.frontier.guard().unwrap(), window.guard().unwrap());
 }
 
 /// Scenario: A buffered long line remains unfinished when cancellation and an open-batch deadline arrive.
@@ -2806,4 +2935,83 @@ fn bulk_utf8_partial_respects_cancel_and_batch_deadline() {
     let batch = sink.builder.retained().unwrap();
     assert_eq!(batch.record_count, 1);
     assert_eq!(batch.progress[0].new_committed_offset, 6);
+}
+
+/// Scenario: Scanning slots spends the last step on the only buffered reader.
+/// Guarantees: Drain resumes the same reader with its full input on the next turn.
+#[test]
+fn drain_step_budget_resumes_at_last_buffered_slot() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"", b"", b"", b"one\ntwo\n"],
+        128,
+        32,
+        4,
+        4,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 4;
+    s.stop_source_reads();
+    let first = tick(&mut s, &mut sink, now);
+    assert_eq!(first.steps, 4);
+    assert_eq!(first.key, Some(ReaderKey(3, 0)));
+    assert!(matches!(first.reason, Reason::Progress));
+    assert_eq!(s.drain_cursor, Some(3));
+    assert_eq!(sink.frames.len(), 1);
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    assert_eq!(s.io.reads, reads);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+}
+
+/// Scenario: A buffered line is larger than several complete drain step budgets.
+/// Guarantees: Bounded turns deliver the entire line once without reading the trailing partial.
+#[test]
+fn drain_step_budget_delivers_large_buffered_line_across_turns() {
+    let now = Instant::now();
+    let long = "x".repeat(8193);
+    let input = format!("one\n{long}\npartial");
+    let mut cfg = line();
+    cfg.max_line_bytes = 16384;
+    cfg.max_record_bytes = 16384;
+    let mut s = scheduler(
+        &[input.as_bytes()],
+        16384,
+        32,
+        1,
+        1,
+        FramingConfig::Line(cfg),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 2;
+    s.stop_source_reads();
+    let mut turns = 0;
+    loop {
+        let t = tick(&mut s, &mut sink, now);
+        assert_eq!(t.bytes, 0);
+        turns += 1;
+        assert!(turns < 100);
+        if matches!(t.reason, Reason::Idle) && t.key.is_none() {
+            break;
+        }
+    }
+    assert!(turns > 16);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), long.as_bytes());
+    assert_eq!(s.io.reads, reads);
 }

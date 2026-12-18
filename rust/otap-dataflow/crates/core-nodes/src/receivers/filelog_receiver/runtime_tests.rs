@@ -872,6 +872,136 @@ fn append_file(path: &std::path::Path, bytes: &[u8]) {
         .expect("append fixture bytes");
 }
 
+/// Scenario: Another receiver owns a singleton's locator until after the first offer.
+/// Guarantees: The receiver defers without progress and reads the file exactly once after release.
+#[test]
+fn registration_lease_conflict_recovers_on_rescan() {
+    let fixture = Fixture::new(b"later\n");
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("other", 1)
+        .unwrap();
+    let held = blocker
+        .acquire(super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&fixture.path).unwrap(),
+        ))
+        .unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("blocked locator deferred");
+    assert!(pipeline.files_snapshot().0.is_empty());
+    held.release().unwrap();
+    pipeline.next("later").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 6);
+    assert_eq!(fixture.open_store().synced_sequence(), 2);
+}
+
+/// Scenario: A persistently leased file consumes the only offer before a second file appears.
+/// Guarantees: The second file is read before lease release, then the first resumes discovery without duplicate progress.
+#[test]
+fn registration_lease_conflict_one_of_one() {
+    check_lease_fairness(1, 1);
+}
+
+/// Scenario: Eight external leases fill all eight offers, without overflowing the pending table.
+/// Guarantees: An unrelated late file is collected while all leases remain held, then each released locator is collected once.
+#[test]
+fn registration_lease_conflict_all_offers() {
+    check_lease_fairness(8, 8);
+}
+
+/// Scenario: Seven persistent lease conflicts leave one offer available for a later file.
+/// Guarantees: The free offer still admits the healthy file and all seven peers retain their own progress after release.
+#[test]
+fn registration_lease_conflict_one_free_offer() {
+    check_lease_fairness(7, 8);
+}
+
+fn check_lease_fairness(conflicts: usize, offers: usize) {
+    use std::collections::BTreeMap;
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({
+        "max_open_files": offers,
+        "max_pending_candidates": offers + 2,
+    });
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("external", conflicts)
+        .expect("external reader");
+    let mut leases = Vec::new();
+    let mut expected = BTreeMap::new();
+    for i in 0..conflicts {
+        let path = if i == 0 {
+            fixture.path.clone()
+        } else {
+            fixture.temp.path().join(format!("held-{i}.log"))
+        };
+        let body = format!("held-{i}-{}", "x".repeat(i));
+        std::fs::write(&path, format!("{body}\n")).expect("held source");
+        let locator = super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&path).expect("held locator"),
+        );
+        leases.push(blocker.acquire(locator).expect("hold locator"));
+        let _ = expected.insert(path.to_str().expect("fixture path").to_owned(), body);
+    }
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("only leased files in first scan");
+    let late = fixture.temp.path().join("late.log");
+    std::fs::write(&late, b"healthy\n").expect("late source");
+    let path = late.to_str().expect("late path").to_owned();
+    let mut offsets = BTreeMap::from([(path.clone(), 8)]);
+    pipeline.check_and_shutdown(|pipeline| {
+        let healthy = pipeline.next("healthy");
+        assert_eq!(healthy.rows[0].1, path);
+        healthy.reply.send(true).expect("Ack healthy file");
+        assert_eq!(
+            pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("healthy progress"),
+            8
+        );
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+
+        drop(leases);
+        for _ in 0..conflicts {
+            let batch = pipeline
+                .received
+                .recv_timeout(LIMIT)
+                .expect("released peer");
+            assert_eq!(batch.rows.len(), 1);
+            let (body, path) = &batch.rows[0];
+            assert_eq!(expected.remove(path).as_ref(), Some(body));
+            let offset = body.len() as u64 + 1;
+            let _ = offsets.insert(path.clone(), offset);
+            batch.reply.send(true).expect("Ack released file");
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).expect("peer progress"),
+                offset
+            );
+        }
+        assert!(expected.is_empty());
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+    });
+    assert_eq!(fixture.saved_offsets(), offsets);
+    assert_eq!(
+        fixture
+            .open_store()
+            .state()
+            .expect("recovered state")
+            .records()
+            .len(),
+        conflicts + 1
+    );
+}
+
 /// Scenario: Startup is cancelled or either handoff receiver closes before the worker runs.
 /// Guarantees: Cancellation skips setup and readiness, while unexpected closure identifies the failed peer.
 #[test]
@@ -2255,11 +2385,7 @@ fn assert_buffered_pair(
 fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     let mut fixture = buffered_drain_fixture(1);
     let clock = fixture.clock();
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let short = pipeline.next("b");
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
     pipeline.shutdown();
     pipeline.expect_drain_event(DrainEvent::IntakeStopped);
     fixture.append(&utf16_bytes("after-drain\n"));
@@ -2267,6 +2393,99 @@ fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     short.reply.send(true).unwrap();
     let rows = collect_drained_rows(pipeline, short.rows);
     assert_buffered_pair(&fixture, &peer, rows, None);
+}
+
+fn held_short_batch(
+    fixture: &Fixture,
+    clock: &tokio::sync::watch::Sender<Instant>,
+) -> (Pipeline, std::path::PathBuf, Received) {
+    let (pipeline, peer) = start_empty_drain_pair(fixture, None);
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let short = pipeline.next("b");
+    (pipeline, peer, short)
+}
+
+fn locator(path: &std::path::Path) -> otel_arrow_dfe_filelog_checkpoint::Locator {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).expect("fixture source metadata");
+    otel_arrow_dfe_filelog_checkpoint::Locator::PosixDevIno {
+        dev: m.dev(),
+        ino: m.ino(),
+    }
+}
+
+/// Scenario: the short reader evicts a peer with a complete UTF-16 line buffered; its pathname is replaced before drain.
+/// Guarantees: the old bytes are delivered and Acked for the original file without reopening or reading its replacement.
+#[test]
+fn drain_evicted_reader_after_path_replacement() {
+    let mut fixture = buffered_drain_fixture(1);
+    fixture.config["limits"]["max_open_files"] = 1.into();
+    let clock = fixture.clock();
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
+    let original = locator(&fixture.path);
+    let replacement = fixture.temp.path().join("replacement");
+    std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+    std::fs::rename(replacement, &fixture.path).unwrap();
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    short.reply.send(true).unwrap();
+    let rows = collect_drained_rows(pipeline, short.rows);
+    assert_buffered_pair(&fixture, &peer, rows, None);
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(
+        state.get_by_locator(&original).unwrap().committed_offset,
+        8194
+    );
+    assert!(state.get_by_locator(&locator(&fixture.path)).is_none());
+}
+
+/// Scenario: normal acquisition reopens the evicted reader and positively detects shrink, changed bytes, or a replacement.
+/// Guarantees: each transition stops the worker before a buffered frame can be sent or committed for the old epoch.
+#[test]
+fn confirmed_reopen_transition_stops_before_buffered_delivery() {
+    for transition in ["Shrunk", "Changed", "Replaced"] {
+        let mut fixture = buffered_drain_fixture(1);
+        fixture.config["limits"]["max_open_files"] = 1.into();
+        let clock = fixture.clock();
+        let (pipeline, _, short) = held_short_batch(&fixture, &clock);
+        let original = locator(&fixture.path);
+        match transition {
+            "Shrunk" => std::fs::write(&fixture.path, []).unwrap(),
+            "Changed" => std::fs::write(
+                &fixture.path,
+                utf16_bytes(&format!("{}\n", "z".repeat(4096))),
+            )
+            .unwrap(),
+            _ => {
+                let replacement = fixture.temp.path().join("replacement");
+                std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+                std::fs::rename(replacement, &fixture.path).unwrap();
+            }
+        }
+        let received = pipeline.received.clone();
+        short.reply.send(true).unwrap();
+        let error = pipeline
+            .join_result()
+            .expect_err("confirmed transition must stop collection");
+        assert!(
+            error.contains(&format!("Transition({transition})")),
+            "{error}"
+        );
+        assert!(received.is_empty(), "old buffered frame was published");
+        let store = fixture.open_store();
+        assert_eq!(
+            store
+                .state()
+                .unwrap()
+                .get_by_locator(&original)
+                .unwrap()
+                .committed_offset,
+            0
+        );
+    }
 }
 
 /// Scenario: publication is gated with a Ready admission while two admitted readers already own source bytes.
