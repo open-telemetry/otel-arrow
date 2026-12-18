@@ -43,6 +43,7 @@ impl<'a> Dictionary<'a> {
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
     /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
+    /// Newly inserted null replacements rejected by key overflow are not retained.
     /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
     pub(crate) fn evaluate_into_any<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
@@ -745,9 +746,8 @@ where
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
                     ),
                     v => {
-                        let (value_index, _) = transformed_values.insert_full(v);
-                        if let Ok(typed_value_index) =
-                            DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index)
+                        if let Some(typed_value_index) =
+                            try_intern_null_replacement::<K>(&mut transformed_values, v)
                         {
                             (true, typed_value_index)
                         } else {
@@ -892,9 +892,8 @@ where
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
                     ),
                     v => {
-                        let (value_index, _) = transformed_values.insert_full(v);
-                        if let Ok(typed_value_index) =
-                            DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index)
+                        if let Some(typed_value_index) =
+                            try_intern_null_replacement::<K>(&mut transformed_values, v)
                         {
                             (true, typed_value_index)
                         } else {
@@ -932,6 +931,22 @@ where
     }
 
     unsafe { Dictionary::new_unvalidated(key_builder.finish().into(), transformed_values.into()) }
+}
+
+// Keep null-value interning and rollback out of the row kernels' stack frames.
+#[inline(never)]
+fn try_intern_null_replacement<'a, K: ArrowDictionaryKeyType>(
+    values: &mut ValueOrRefSet<'a>,
+    value: ValueOrRef<'a>,
+) -> Option<K::Native> {
+    let (value_index, inserted) = values.insert_full(value);
+    let typed_value_index =
+        DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index).ok();
+    // Only a newly appended entry is ours to roll back.
+    if typed_value_index.is_none() && inserted {
+        values.pop();
+    }
+    typed_value_index
 }
 
 fn transform_unique_values_into_any<
@@ -3800,6 +3815,7 @@ mod tests {
                             assert_eq!(added.get_value_index(0), Some(capacity - 1));
                             assert_eq!(added.get_value_index(1), None);
                             assert_eq!(added.get_value_index(2), None);
+                            assert_eq!(added.values().len(), capacity);
                         } else {
                             assert_rows(
                                 &added,
@@ -3829,6 +3845,141 @@ mod tests {
         check::<UInt8Type>(256);
         check::<Int16Type>(32_768);
         check::<UInt16Type>(65_536);
+    }
+
+    /// Scenario: Repeated transforms replace nulls with fresh maps at Int8/UInt8 capacity, including sliced keys and deduplicated sources.
+    /// Guarantees: Rejected maps are released, stored-value counts stay bounded, and rows and cached-overflow diagnostics remain unchanged.
+    #[test]
+    fn transform_into_any_releases_overflowing_null_replacements() {
+        fn check<K: ArrowDictionaryKeyType>(capacity: usize)
+        where
+            DictionaryKeyArray: From<PrimitiveArray<K>>,
+        {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                for (interned, duplicate) in [(false, false), (true, false), (false, true)] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let wrap = |value| {
+                                ValueOrRef::Map([("x".into(), ValueOrRef::Integer(value))].into())
+                            };
+                            let mut values = (0..capacity)
+                                .map(|index| wrap(index as i64))
+                                .collect::<Vec<_>>();
+                            if duplicate {
+                                values.push(values[0].clone());
+                            }
+                            let values = if interned {
+                                values.into_iter().collect::<ValueOrRefSet<'_>>().into()
+                            } else {
+                                values.into()
+                            };
+                            let keys = PrimitiveArray::<K>::from_iter(
+                                [Some(K::Native::from_usize(0).expect("zero fits")), None]
+                                    .into_iter()
+                                    .chain((0..capacity).map(K::Native::from_usize))
+                                    .chain([None]),
+                            )
+                            .slice(1, capacity + 2);
+                            let mut dictionary = Dictionary::new(keys.into(), values)
+                                .expect("valid capacity fixture");
+                            let key_type = dictionary.keys().data_type();
+                            let expected = [ValueOrRef::Null]
+                                .into_iter()
+                                .chain((0..capacity).map(|index| wrap(index as i64)))
+                                .chain([ValueOrRef::Null])
+                                .collect::<Vec<_>>();
+                            for generation in 1..=4 {
+                                let mut rejected = None;
+                                let mut null_calls = 0;
+                                dictionary = dictionary.transform_into_any(receiver, |value| {
+                                    if matches!(value, ValueOrRef::Null) {
+                                        null_calls += 1;
+                                        let value = wrap(-generation);
+                                        let ValueOrRef::Map(MapValueOrRef::Owned(map)) = &value
+                                        else {
+                                            panic!("fixture must own its map");
+                                        };
+                                        rejected = Some(std::rc::Rc::downgrade(map));
+                                        value
+                                    } else {
+                                        value.clone()
+                                    }
+                                });
+                                assert_eq!(null_calls, 1);
+                                assert!(
+                                    rejected
+                                        .expect("null replacement evaluated")
+                                        .upgrade()
+                                        .is_none()
+                                );
+                                assert_eq!(dictionary.values().len(), capacity);
+                                assert_eq!(dictionary.keys().data_type(), key_type);
+                                assert_rows(&dictionary, &expected);
+                            }
+                        },
+                        |diagnostics| {
+                            if level == ColumnarEngineDiagnosticLevel::Warn {
+                                assert_eq!(diagnostics.len(), 4);
+                                for diagnostic in diagnostics {
+                                    assert_warning(
+                                        std::slice::from_ref(diagnostic),
+                                        "Encountered 1 value(s) which could not be stored due to key overflow",
+                                    );
+                                }
+                            } else {
+                                assert!(diagnostics.is_empty());
+                            }
+                        },
+                    );
+                }
+            }
+        }
+
+        check::<Int8Type>(128);
+        check::<UInt8Type>(256);
+    }
+
+    /// Scenario: A null replacement already exists beyond Int8 key capacity in an oversized source table.
+    /// Guarantees: Rejecting its key does not remove that existing value or a different trailing entry.
+    #[test]
+    fn transform_into_any_preserves_existing_values_on_null_replacement_overflow() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let keys = Int8Array::from(vec![Some(0), None, None]);
+                let dictionary = Dictionary::new(
+                    keys.clone().into(),
+                    (0..130)
+                        .map(ValueOrRef::Integer)
+                        .collect::<ValueOrRefSet<'_>>()
+                        .into(),
+                )
+                .expect("valid oversized table");
+                let transformed = dictionary.transform_into_any(receiver, |value| match value {
+                    ValueOrRef::Null => ValueOrRef::Integer(128),
+                    value => value.clone(),
+                });
+                assert_eq!(transformed.keys(), &DictionaryKeyArray::from(keys));
+                assert_eq!(transformed.values().len(), 130);
+                assert_eq!(
+                    transformed.values().get_value_at(128),
+                    Ok(ValueOrRef::Integer(128)),
+                );
+                assert_eq!(
+                    transformed.values().get_value_at(129),
+                    Ok(ValueOrRef::Integer(129)),
+                );
+            },
+            |diagnostics| {
+                assert_warning(
+                    diagnostics,
+                    "Encountered 1 value(s) which could not be stored due to key overflow",
+                );
+            },
+        );
     }
 
     /// Scenario: Unique-value columns of every key type transform 300 distinct values without changing indexes.

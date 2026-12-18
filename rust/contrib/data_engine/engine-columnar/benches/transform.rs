@@ -431,6 +431,103 @@ fn bench_transform(c: &mut Criterion) {
     }
 }
 
+fn bench_null_replacements(c: &mut Criterion) {
+    fn transform<'a>(value: &ValueOrRef<'a>, replacement: i64) -> ValueOrRef<'a> {
+        match value {
+            ValueOrRef::Null => ValueOrRef::Integer(replacement),
+            value => value.clone(),
+        }
+    }
+
+    let diagnostics = RefCell::new(Vec::new());
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let mut group = c.benchmark_group("transform/null_replacement");
+    for rows in [common::SLICE_ROWS, common::ROWS] {
+        for (name, value_count, replacement) in [
+            ("primitive_fit", 127, -1),
+            ("primitive_overflow", 128, -1),
+            ("primitive_existing", 128, 0),
+            ("boolean_fit", 2, -1),
+        ] {
+            let keys = if name == "boolean_fit" {
+                DictionaryKeyArray::BooleanArray {
+                    data_type: DictionaryKeyType::Int8,
+                    values: BooleanArray::from(
+                        (0..rows)
+                            .map(|row| (row % 4 != 0).then_some(row % 2 != 0))
+                            .collect::<Vec<_>>(),
+                    ),
+                }
+            } else {
+                Int8Array::from(
+                    (0..rows)
+                        .map(|row| (row % 4 != 0).then_some((row % value_count) as i8))
+                        .collect::<Vec<_>>(),
+                )
+                .into()
+            };
+            let dictionary = Dictionary::new(
+                keys,
+                (0..value_count)
+                    .map(|value| ValueOrRef::Integer(value as i64))
+                    .collect::<ValueOrRefSet<'_>>()
+                    .into(),
+            )
+            .expect("valid null-replacement fixture");
+            for (level_name, level) in [
+                ("warn", ColumnarEngineDiagnosticLevel::Warn),
+                ("error", ColumnarEngineDiagnosticLevel::Error),
+            ] {
+                let receiver = ColumnarEngineDiagnosticReceiverImpl::new(level, &diagnostics);
+                let receiver = receiver.bind(&expression);
+                let actual = dictionary
+                    .clone()
+                    .transform_into_any(&receiver, |value| transform(value, replacement));
+                assert_eq!(actual.len(), rows);
+                assert_eq!(actual.keys().data_type(), DictionaryKeyType::Int8);
+                for row in 0..rows {
+                    let original = dictionary.get_value(row).expect("valid source row");
+                    assert_eq!(
+                        actual.get_value(row),
+                        Ok(if name == "primitive_overflow" {
+                            original
+                        } else {
+                            transform(&original, replacement)
+                        }),
+                    );
+                }
+                let expected = if name == "primitive_overflow"
+                    && level == ColumnarEngineDiagnosticLevel::Warn
+                {
+                    vec![
+                        "Encountered 1 value(s) which could not be stored due to key overflow"
+                            .into(),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                common::assert_diagnostics(&diagnostics, &expected);
+                group.throughput(Throughput::Elements(rows as u64));
+                group.bench_function(
+                    BenchmarkId::new(format!("{name}_{level_name}"), rows),
+                    |b| {
+                        b.iter(|| {
+                            black_box(
+                                black_box(dictionary.clone())
+                                    .transform_into_any(&receiver, |value| {
+                                        transform(value, black_box(replacement))
+                                    }),
+                            );
+                            diagnostics.borrow_mut().clear();
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+}
+
 fn bench_null_output_transform(c: &mut Criterion) {
     let diagnostics = RefCell::new(Vec::new());
     let expression = NullScalarExpression::new(QueryLocation::new_fake());
@@ -859,7 +956,7 @@ mod benches {
         config = Criterion::default();
         targets = bench_transform, bench_null_output_transform, bench_fallible_transform,
             bench_length_transform, bench_callback_failures, bench_warning_filtering, bench_key_builder,
-            bench_key_builder_overflow
+            bench_key_builder_overflow, bench_null_replacements
     );
 }
 
