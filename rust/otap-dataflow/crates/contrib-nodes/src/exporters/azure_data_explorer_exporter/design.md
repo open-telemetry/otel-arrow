@@ -256,7 +256,9 @@ routes may exceed the normal source-message admission limit during forced
 draining, but only retain already-admitted pipeline work, not new ingress.
 They remain subject to the shutdown deadline. A partial batch behind empty,
 still-open upstream input flushes on its normal timer or final shutdown, not
-on an early shutdown-start notification.
+on an early shutdown-start notification. If final shutdown arrives at or after
+its deadline, buffered batches are canceled without starting new compression
+or HTTP work.
 
 All bounds are per exporter instance. Process-wide capacity scales with the
 number of pipeline instances.

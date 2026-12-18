@@ -18,4 +18,4 @@ issues: [4159, 4560]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Coalescing preserves source ACKs and retries after token changes. Malformed or oversized inputs are permanently refused. Shutdown retryably NACKs overflow; blocked NACK routes may exceed normal admission limits. Partial batches behind empty, open upstream flush on their timer or final shutdown.
+subtext: Coalescing preserves source ACKs and retries after token changes. Malformed or oversized inputs are permanently refused. Shutdown NACKs overflow; blocked routes may exceed admission limits. Partial batches flush on their timer or final shutdown; expired final shutdown cancels them.

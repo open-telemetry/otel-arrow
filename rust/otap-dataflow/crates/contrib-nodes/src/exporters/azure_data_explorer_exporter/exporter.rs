@@ -816,12 +816,18 @@ impl AzureDataExplorerExporter {
             }
             Ok::<(), EngineError>(())
         };
-        let expired = match tokio::time::timeout_at(deadline, drain).await {
-            Ok(result) => {
-                result?;
-                false
+        // Tokio polls the drain future before checking its timeout.
+        let expired = if Instant::now() >= deadline {
+            drop(drain);
+            true
+        } else {
+            match tokio::time::timeout_at(deadline, drain).await {
+                Ok(result) => {
+                    result?;
+                    false
+                }
+                Err(_) => true,
             }
-            Err(_) => true,
         };
         if expired {
             otel_warn!(
@@ -2873,6 +2879,80 @@ mod tests {
             ));
         })
         .await;
+    }
+
+    /// Scenario: empty, open upstream delays final shutdown until its deadline while a partial batch is buffered.
+    /// Guarantees: final shutdown at or after the deadline discards the batch without starting compression or HTTP work.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_at_expired_deadline_does_not_dispatch_partial_batch() {
+        for late_by in [Duration::ZERO, Duration::from_secs(1)] {
+            let mut cfg = config("http://localhost:4319");
+            cfg.network_requests.coalesce = true;
+            let (mut exporter, tokens) = exporter(cfg);
+            tokens
+                .send(BearerToken::without_expiry("token".to_string()))
+                .await
+                .expect("token");
+            poll_fn(|cx| exporter.auth.poll_refresh(cx, &AUTH_EVENTS)).await;
+            let (_metrics_rx, reporter) = MetricsReporter::create_new_and_receiver(8);
+            let handler =
+                EffectHandler::new(test_node("adx"), reporter, test_pipeline_runtime_services());
+            let (control_tx, control_rx) = create_not_send_channel(8);
+            let (_data_tx, data_rx) = create_not_send_channel::<OtapPdata>(8);
+            let mut inbox = ExporterInbox::new(
+                Receiver::Local(LocalReceiver::mpsc(control_rx)),
+                Receiver::Local(LocalReceiver::mpsc(data_rx)),
+                0,
+                INTERESTS,
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut batches = VecDeque::from([batch(SignalType::Logs, b"{}")]);
+            batches[0].flush_at = deadline + Duration::from_secs(60);
+            control_tx
+                .send_async(NodeControlMsg::Shutdown {
+                    deadline: deadline.into_std(),
+                    reason: "partial batch with open upstream".to_string(),
+                })
+                .await
+                .expect("shutdown");
+            let mut receive = Box::pin(inbox.recv());
+            assert!(futures::poll!(&mut receive).is_pending());
+            tokio::time::advance(Duration::from_secs(30) + late_by).await;
+            let Message::Control(NodeControlMsg::Shutdown {
+                deadline: observed, ..
+            }) = receive.await.expect("final shutdown")
+            else {
+                panic!("deadline must release final shutdown");
+            };
+            assert_eq!(observed, deadline.into_std());
+            exporter
+                .shutdown(
+                    &mut Vec::new(),
+                    &mut Resolutions::new(),
+                    &mut batches,
+                    &mut None,
+                    &handler,
+                    Instant::from_std(observed),
+                )
+                .await
+                .expect("expired shutdown");
+            assert_eq!(
+                exporter.compression_budget.started.get(),
+                0,
+                "expired shutdown must not start buffered exports",
+            );
+            assert!(batches.is_empty());
+            assert_eq!(
+                measurement(
+                    &exporter.metrics.borrow_mut().terminal_snapshots(),
+                    "exporter.azure_data_explorer",
+                    "logs",
+                    "failure",
+                    "batches",
+                ),
+                1
+            );
+        }
     }
 
     // Wakers require Send + Sync even though this test polls a core-local

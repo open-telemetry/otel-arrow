@@ -219,7 +219,9 @@ shutdown and enforce its deadline. Unresolved requests and completion routes
 are canceled and recorded when the deadline expires.
 
 Partial batches flush when forced input reveals shutdown, when upstream closes
-and final shutdown is delivered, or when their normal flush timer expires.
+and final shutdown is delivered before its deadline, or when their normal flush
+timer expires. If final shutdown arrives at or after its deadline, buffered
+batches are canceled without starting new compression or HTTP work.
 An empty but still-open upstream channel does not itself notify the exporter
 that shutdown has started. Pending shutdown NACK routes can exceed the normal
 source-message admission limit if completion routing is blocked; they retain
