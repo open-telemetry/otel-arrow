@@ -211,8 +211,9 @@ impl CanonicalGuid {
     /// byte-swapping the three numeric fields into big-endian display order.
     ///
     /// Both [`one_collect::Guid`] and the Windows `EVENT_RECORD` activity GUID
-    /// share this field layout, so this is the single conversion point for the
-    /// provider and activity IDs alike.
+    /// share this field layout, as do GUID fields in an event payload, so this
+    /// is the single conversion point for provider, activity, and payload
+    /// GUIDs alike.
     fn from_guid_parts(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
         let mut bytes = [0u8; 16];
         bytes[0..4].copy_from_slice(&data1.to_be_bytes());
@@ -826,10 +827,12 @@ const FILETIME_TICKS_TO_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 /// (text), `pointer` (4 or 8 bytes), `filetime` (8 bytes), `guid` (16),
 /// `systemtime` (16), `binary` (SID / opaque), and `unsupported`.
 ///
-/// Genuinely opaque types (`guid`, `systemtime`, `binary`, `unsupported`) and
-/// any length mismatch fall back to [`EtwAttributeValue::Bytes`], which the
-/// encoder renders as a hex string.  Numeric conversions use the host byte
-/// order, matching the live same-host capture model.
+/// A 16-byte `guid` becomes the standard dashed GUID string (see
+/// [`CanonicalGuid`]).  Genuinely opaque types (`systemtime`, `binary`,
+/// `unsupported`), a `guid` of any other length, and any length mismatch fall
+/// back to [`EtwAttributeValue::Bytes`], which the encoder renders as a hex
+/// string.  Numeric conversions use the host byte order, matching the live
+/// same-host capture model.
 fn interpret_field_value(type_name: &str, data: &[u8]) -> EtwAttributeValue {
     match (type_name, data.len()) {
         // Signed integers (HEXINT32/64 are surfaced by one_collect as s32/s64).
@@ -913,11 +916,32 @@ fn interpret_field_value(type_name: &str, data: &[u8]) -> EtwAttributeValue {
         // UTF-16LE strings, trim null terminator.
         ("wstring", _) if data.len() >= 2 => EtwAttributeValue::Str(decode_utf16le(data)),
 
+        // GUID (TraceLogging and manifest events alike): the payload holds a
+        // Windows `GUID` struct whose Data1/Data2/Data3 fields are host-order
+        // integers.  Convert to canonical byte order and render the standard
+        // dashed form (e.g. "fb66daf4-b995-48fe-b7da-1a7d724a3036"), so the
+        // value matches what the producer logged and can be searched for.
+        ("guid", 16) => {
+            use std::fmt::Write as _;
+
+            let guid = CanonicalGuid::from_guid_parts(
+                u32::from_ne_bytes(data[0..4].try_into().expect("matched len==16")),
+                u16::from_ne_bytes(data[4..6].try_into().expect("matched len==16")),
+                u16::from_ne_bytes(data[6..8].try_into().expect("matched len==16")),
+                data[8..16].try_into().expect("matched len==16"),
+            );
+            // Pre-size for the 36-char form so rendering allocates once.
+            let mut text = String::with_capacity(36);
+            write!(text, "{guid}").expect("writing to a String cannot fail");
+            EtwAttributeValue::Str(text)
+        }
+
         // Opaque fixed/variable-length types that have no scalar
-        // representation: GUID, SYSTEMTIME, SID/BINARY, and the decoder's
-        // "unsupported" sentinel.  Preserved as raw bytes (hex downstream)
-        // rather than dropped.  Listed explicitly so the intent is documented
-        // and the catch-all below only ever sees truly unknown names.
+        // representation: SYSTEMTIME, SID/BINARY, the decoder's "unsupported"
+        // sentinel, and a GUID that is not 16 bytes (e.g. a truncated
+        // payload).  Preserved as raw bytes (hex downstream) rather than
+        // dropped.  Listed explicitly so the intent is documented and the
+        // catch-all below only ever sees truly unknown names.
         ("guid" | "systemtime" | "binary" | "unsupported", _) => {
             EtwAttributeValue::Bytes(data.to_vec())
         }
@@ -2841,11 +2865,30 @@ mod tests {
         );
     }
 
+    /// Scenario: A `guid` payload field holds the 16 in-memory bytes of
+    /// `fb66daf4-b995-48fe-b7da-1a7d724a3036` (Data1/Data2/Data3
+    /// little-endian), the exact bytes of a correlation ID that was previously
+    /// emitted as the undashed hex string `f4da66fb95b9fe48b7da1a7d724a3036`.
+    /// Guarantees: The field decodes to the GUID string the producer logged,
+    /// with the first three groups in display order and dashes included, so a
+    /// search for the logged GUID matches the attribute value.
+    #[test]
+    fn interpret_guid_renders_canonical_string() {
+        let incident_bytes = [
+            0xf4, 0xda, 0x66, 0xfb, 0x95, 0xb9, 0xfe, 0x48, 0xb7, 0xda, 0x1a, 0x7d, 0x72, 0x4a,
+            0x30, 0x36,
+        ];
+        assert_eq!(
+            interpret_field_value("guid", &incident_bytes),
+            EtwAttributeValue::Str("fb66daf4-b995-48fe-b7da-1a7d724a3036".to_string())
+        );
+    }
+
     #[test]
     fn interpret_opaque_types_fall_back_to_bytes() {
-        // GUID, systemtime, binary, and the decoder's "unsupported" sentinel
-        // are preserved as raw bytes (rendered as hex downstream) rather than
-        // silently dropped.
+        // A GUID that is not 16 bytes, systemtime, binary, and the decoder's
+        // "unsupported" sentinel are preserved as raw bytes (rendered as hex
+        // downstream) rather than silently dropped.
         let data = vec![0xDE, 0xAD, 0xBE, 0xEF];
         for type_name in ["guid", "systemtime", "binary", "unsupported"] {
             assert_eq!(
