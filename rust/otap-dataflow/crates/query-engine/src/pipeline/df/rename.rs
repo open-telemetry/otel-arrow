@@ -19,8 +19,8 @@ use otel_arrow_contrib_data_engine_expressions::{
 /// within the map identified by the target path.
 ///
 /// # Arguments
-/// * `target_path` — The attribute target path, e.g. `["attributes"]` or `["resource", "attributes"]`
-/// * `pairs` — Pairs of (old_key, new_key) strings to rename
+/// * `target_path` - The attribute target path, e.g. `["attributes"]` or `["resource", "attributes"]`
+/// * `pairs` - Pairs of (old_key, new_key) strings to rename
 pub fn keys(target_path: &[&str], pairs: Vec<(&str, &str)>) -> DataExpression {
     let mut keys = Vec::with_capacity(pairs.len());
 

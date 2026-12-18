@@ -29,7 +29,7 @@ pub struct BranchDef {
 /// The first branch whose condition evaluates to true is executed.
 ///
 /// # Arguments
-/// * `branches` — A sequence of branch definitions. The last branch may have
+/// * `branches` - A sequence of branch definitions. The last branch may have
 ///   `condition = None` to act as an `else` fallback.
 pub fn if_else(branches: Vec<BranchDef>) -> DataExpression {
     let mut branch_expr = BranchDataExpression::new(QueryLocation::new_fake(), true);
@@ -54,7 +54,7 @@ pub fn if_else(branches: Vec<BranchDef>) -> DataExpression {
 /// The outputs of all branches are concatenated.
 ///
 /// # Arguments
-/// * `branches` — A sequence of expression lists, one per fork branch.
+/// * `branches` - A sequence of expression lists, one per fork branch.
 pub fn fork(branches: Vec<Vec<DataExpression>>) -> DataExpression {
     let mut branch_expr = BranchDataExpression::new(QueryLocation::new_fake(), false);
 

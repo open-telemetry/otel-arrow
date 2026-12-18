@@ -10,19 +10,14 @@
 //! # Example
 //!
 //! ```no_run
-//! use otel_arrow_dfe_query_engine::pipeline::df::Query;
-//! use otel_arrow_contrib_data_engine_expressions::DataExpression;
+//! use otel_arrow_dfe_query_engine::pipeline::df::{
+//!     eq, field, string, Query,
+//! };
 //!
 //! let query = Query::new()
 //!     .source_signal("logs")
-//!     .where_(
-//!         otel_arrow_dfe_query_engine::pipeline::df::logical::eq(
-//!             otel_arrow_dfe_query_engine::pipeline::df::scalar::SourceExpr::field("severity_text"),
-//!             otel_arrow_dfe_query_engine::pipeline::df::scalar::ScalarExpr::string("ERROR"),
-//!             true,
-//!         )
-//!     )
-//!     .set("name", otel_arrow_dfe_query_engine::pipeline::df::scalar::ScalarExpr::string("mylog"));
+//!     .where_(eq(field("severity_text"), string("ERROR"), true))
+//!     .set("name", string("mylog"));
 //!
 //! let pipeline_expr = query.build().unwrap();
 //! // let pipeline = otel_arrow_dfe_query_engine::pipeline::Pipeline::try_new(pipeline_expr)?;

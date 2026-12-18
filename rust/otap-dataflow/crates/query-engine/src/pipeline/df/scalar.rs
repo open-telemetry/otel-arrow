@@ -201,5 +201,41 @@ impl SourceExpr {
     }
 }
 
+/// Create a static string value.
+#[must_use]
+pub fn string(value: &str) -> ScalarExpr {
+    ScalarExpr::string(value)
+}
+
+/// Create a static integer value.
+#[must_use]
+pub fn integer(value: i64) -> ScalarExpr {
+    ScalarExpr::integer(value)
+}
+
+/// Create a static double value.
+#[must_use]
+pub fn double(value: f64) -> ScalarExpr {
+    ScalarExpr::double(value)
+}
+
+/// Create a static boolean value.
+#[must_use]
+pub fn boolean(value: bool) -> ScalarExpr {
+    ScalarExpr::boolean(value)
+}
+
+/// Create a null value.
+#[must_use]
+pub fn null() -> ScalarExpr {
+    ScalarExpr::null()
+}
+
+/// Create a source accessor from a single field name.
+#[must_use]
+pub fn field(field: &str) -> SourceExpr {
+    SourceExpr::field(field)
+}
+
 // Re-export the QueryLocation we use throughout.
 pub use otel_arrow_contrib_data_engine_expressions::QueryLocation;

@@ -15,8 +15,8 @@ use otel_arrow_contrib_data_engine_expressions::{ScaleTransformExpression, Trans
 /// by the given multiplier, optionally with a unit conversion string.
 ///
 /// # Arguments
-/// * `multiplier` — The multiplier factor (must be finite and greater than zero)
-/// * `unit` — Optional unit string (e.g. `"ms"`, `"s"`)
+/// * `multiplier` - The multiplier factor (must be finite and greater than zero)
+/// * `unit` - Optional unit string (e.g. `"ms"`, `"s"`)
 pub fn metric(multiplier: f64, unit: Option<&str>) -> DataExpression {
     DataExpression::Transform(TransformExpression::Scale(ScaleTransformExpression::new(
         QueryLocation::new_fake(),

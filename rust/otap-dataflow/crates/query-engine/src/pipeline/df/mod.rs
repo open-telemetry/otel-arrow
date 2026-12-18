@@ -67,7 +67,8 @@ pub mod set;
 
 // Re-export key types at the module level for ergonomic access.
 pub use discard::where_;
-pub use scalar::{ScalarExpr, SourceExpr};
+pub use logical::eq;
+pub use scalar::{ScalarExpr, SourceExpr, boolean, double, field, integer, null, string};
 
 // Re-export DataExpression and PipelineExpression for convenience.
 pub use otel_arrow_contrib_data_engine_expressions::{
