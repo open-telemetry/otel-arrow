@@ -285,12 +285,15 @@ mod tests {
 
     const RECEIVE_TIME: u64 = 1_700_000_000_000_000_000;
 
-    fn assert_mapping_matches_protobuf(bytes: &[u8]) {
+    async fn assert_mapping_matches_protobuf(bytes: &[u8]) {
         let decoded = MetricsData::decode(bytes).expect("fixture should be valid protobuf");
         let config = mapping_config();
-        let expected =
-            map_metrics(&decoded, &config, RECEIVE_TIME).expect("canonical input should map");
-        let actual = map_otlp_bytes(bytes, &config, RECEIVE_TIME).expect("split input should map");
+        let expected = map_metrics(&decoded, &config, RECEIVE_TIME)
+            .await
+            .expect("canonical input should map");
+        let actual = map_otlp_bytes(bytes, &config, RECEIVE_TIME)
+            .await
+            .expect("split input should map");
         assert_eq!(actual, expected);
     }
 
@@ -309,8 +312,8 @@ mod tests {
 
     /// Scenario: A metric repeats its name around one or two gauge fragments, ending with a nonempty or explicitly empty name.
     /// Guarantees: All points use the last name, or are rejected for a final empty name, exactly as with protobuf decoding.
-    #[test]
-    fn preserves_last_metric_name_like_protobuf() {
+    #[tokio::test]
+    async fn preserves_last_metric_name_like_protobuf() {
         for repeat_data in [false, true] {
             for name in ["new", ""] {
                 let mut metric = Metric {
@@ -338,15 +341,15 @@ mod tests {
                     .encode(&mut metric)
                     .expect("second gauge should encode");
                 }
-                assert_mapping_matches_protobuf(&wrap_metric(metric));
+                assert_mapping_matches_protobuf(&wrap_metric(metric)).await;
             }
         }
     }
 
     /// Scenario: A metric contains an invalid UTF-8 first or intermediate name followed by a valid final name and gauge data.
     /// Guarantees: The input is rejected for invalid UTF-8, matching protobuf decoding even when the malformed name is superseded.
-    #[test]
-    fn rejects_invalid_utf8_in_superseded_metric_name() {
+    #[tokio::test]
+    async fn rejects_invalid_utf8_in_superseded_metric_name() {
         for initial_name in [None, Some("earlier-valid-name")] {
             let mut metric = Vec::new();
             if let Some(name) = initial_name {
@@ -376,6 +379,7 @@ mod tests {
             );
 
             let error = map_otlp_bytes(&bytes, &mapping_config(), RECEIVE_TIME)
+                .await
                 .expect_err("invalid UTF-8 in a superseded metric name must reject the input");
             assert!(matches!(error, MappingError::InvalidUtf8(_)));
         }
@@ -383,8 +387,8 @@ mod tests {
 
     /// Scenario: Every metric kind contains two data messages with distinct point timestamps and scalar updates.
     /// Guarantees: Geneva output and rejected-point counts match canonical protobuf decoding without runtime object decoding.
-    #[test]
-    fn merges_all_metric_kinds_like_protobuf() {
+    #[tokio::test]
+    async fn merges_all_metric_kinds_like_protobuf() {
         let fragments = |offset: u64| {
             let time = RECEIVE_TIME + offset * 1_000_000_000;
             let point = NumberDataPoint {
@@ -429,14 +433,14 @@ mod tests {
             ]
         };
         for (first, second) in fragments(1).into_iter().zip(fragments(2)) {
-            assert_mapping_matches_protobuf(&fragmented_request([first, second]));
+            assert_mapping_matches_protobuf(&fragmented_request([first, second])).await;
         }
     }
 
     /// Scenario: A metric changes data kinds and later returns to a previous kind, including an empty replacement.
     /// Guarantees: Discarded kinds cannot leak points or scalar state into the final Geneva result.
-    #[test]
-    fn replaces_oneof_data_without_resurrecting_old_state() {
+    #[tokio::test]
+    async fn replaces_oneof_data_without_resurrecting_old_state() {
         let gauge = Data::Gauge(Gauge {
             data_points: vec![gauge_point(Vec::new(), 0)],
         });
@@ -450,14 +454,14 @@ mod tests {
             vec![sum, gauge.clone(), Data::Sum(Sum::default())],
             vec![gauge, Data::Summary(Summary::default())],
         ] {
-            assert_mapping_matches_protobuf(&fragmented_request(fragments));
+            assert_mapping_matches_protobuf(&fragmented_request(fragments)).await;
         }
     }
 
     /// Scenario: Later sum messages omit scalar fields or explicitly reset temporality and monotonicity to zero.
     /// Guarantees: Absent scalars retain earlier values, while explicit defaults override them before Geneva mapping.
-    #[test]
-    fn preserves_scalar_presence_and_explicit_defaults() {
+    #[tokio::test]
+    async fn preserves_scalar_presence_and_explicit_defaults() {
         let mut metric = Metric {
             name: "temperature".into(),
             data: Some(Data::Sum(Sum {
@@ -474,29 +478,29 @@ mod tests {
         }
         .encode(&mut metric)
         .expect("empty sum should encode");
-        assert_mapping_matches_protobuf(&wrap_metric(metric.clone()));
+        assert_mapping_matches_protobuf(&wrap_metric(metric.clone())).await;
         // Metric.sum with explicitly encoded zero temporality and false monotonicity.
         metric.extend_from_slice(&[0x3a, 0x04, 0x10, 0x00, 0x18, 0x00]);
-        assert_mapping_matches_protobuf(&wrap_metric(metric));
+        assert_mapping_matches_protobuf(&wrap_metric(metric)).await;
     }
 
     /// Scenario: Many empty gauge fragments separate two points and make all three enclosing lengths shrink below 128 bytes.
     /// Guarantees: Rewritten length prefixes remain valid and neither point is lost at an integer-width boundary.
-    #[test]
-    fn rewrites_lengths_across_encoding_width_boundaries() {
+    #[tokio::test]
+    async fn rewrites_lengths_across_encoding_width_boundaries() {
         let gauge = Data::Gauge(Gauge {
             data_points: vec![gauge_point(Vec::new(), 0)],
         });
         let fragments = std::iter::once(gauge.clone())
             .chain(std::iter::repeat_n(Data::Gauge(Gauge::default()), 128))
             .chain(std::iter::once(gauge));
-        assert_mapping_matches_protobuf(&fragmented_request(fragments));
+        assert_mapping_matches_protobuf(&fragmented_request(fragments)).await;
     }
 
     /// Scenario: Coalescing requires a buffer that exceeds the budget, or fits but leaves too little budget for mapping.
     /// Guarantees: Normalization and point mapping consume one shared limit rather than each obtaining a fresh allowance.
-    #[test]
-    fn shares_normalization_and_mapping_budget() {
+    #[tokio::test]
+    async fn shares_normalization_and_mapping_budget() {
         let mut metric = Metric {
             name: "temperature".into(),
             description: "x".repeat(4096),
@@ -523,9 +527,9 @@ mod tests {
         let mut config = mapping_config();
         config.max_mapping_bytes = charge + 1;
         let decoded = MetricsData::decode(bytes.as_slice()).expect("fixture should decode");
-        assert!(map_metrics(&decoded, &config, RECEIVE_TIME).is_ok());
+        assert!(map_metrics(&decoded, &config, RECEIVE_TIME).await.is_ok());
         assert!(matches!(
-            map_otlp_bytes(&bytes, &config, RECEIVE_TIME),
+            map_otlp_bytes(&bytes, &config, RECEIVE_TIME).await,
             Err(MappingError::MemoryLimit { .. })
         ));
     }

@@ -40,6 +40,8 @@ impl CachedPublication {
 
 #[derive(Deserialize)]
 struct PublicationTokenClaims {
+    // TODO: Accept decimal-string expiry like ME; these tokens currently bypass
+    // caching, requiring source auth and another exchange for every packet.
     exp: u64,
 }
 

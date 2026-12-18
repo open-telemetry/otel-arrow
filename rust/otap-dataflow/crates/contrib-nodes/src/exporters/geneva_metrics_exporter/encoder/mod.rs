@@ -11,8 +11,8 @@ mod packet;
 mod writer;
 
 pub use model::*;
-pub(crate) use packet::partition_bounded;
 pub use packet::{encode, validate_metric};
+pub(crate) use packet::{metric_work_bytes, partition_bounded};
 
 #[cfg(test)]
 mod test_support;

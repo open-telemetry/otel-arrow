@@ -66,11 +66,13 @@ where
     })
 }
 
+/// Resolves a point's namespace and dimensions, and returns the attribute bytes scanned so a
+/// rejected point still advances the cooperative budget.
 pub(super) fn point_context<A>(
     attributes: impl IntoIterator<Item = A>,
     scope: &ScopeContext<'_>,
     metric_name: Option<&str>,
-) -> Result<(Option<PointContext>, Option<CardinalityOverflow>), MappingError>
+) -> Result<(Option<PointContext>, Option<CardinalityOverflow>, usize), MappingError>
 where
     A: AttributeView,
 {
@@ -78,10 +80,15 @@ where
     let mut point_dimensions = Vec::new();
     let mut dimensions_valid = metric_name.is_some();
     let mut cardinality_overflow = false;
+    let mut input_bytes = 0_usize;
     for attribute in attributes {
-        match str::from_utf8(attribute.key())? {
+        let key = str::from_utf8(attribute.key())?;
+        input_bytes = input_bytes.saturating_add(key.len());
+        match key {
             NAMESPACE_ATTRIBUTE => {
-                namespace = Some(routing_value(&attribute, scope.memory)?);
+                let value = routing_value(&attribute, scope.memory)?;
+                input_bytes = input_bytes.saturating_add(value.len());
+                namespace = Some(value);
             }
             CARDINALITY_OVERFLOW_ATTRIBUTE => {
                 cardinality_overflow = attribute
@@ -89,17 +96,13 @@ where
                     .and_then(|value| value.as_bool())
                     .unwrap_or(false);
             }
-            _ if dimensions_valid
-                && !add_dimension(
-                    &mut point_dimensions,
-                    &attribute,
-                    false,
-                    true,
-                    scope.memory,
-                )? =>
-            {
-                dimensions_valid = false;
-                point_dimensions.clear();
+            _ if dimensions_valid => {
+                let dimension = attribute_dimension(&attribute, false, scope.memory)?;
+                input_bytes = input_bytes.saturating_add(dimension.value.len());
+                if !set_dimension(&mut point_dimensions, dimension, true, scope.memory)? {
+                    dimensions_valid = false;
+                    point_dimensions.clear();
+                }
             }
             _ => {}
         }
@@ -122,7 +125,7 @@ where
         None
     };
     if dimensions.is_none() && !cardinality_overflow {
-        return Ok((None, None));
+        return Ok((None, None, input_bytes));
     }
 
     let namespace = namespace.unwrap_or_else(|| Rc::clone(scope.namespace));
@@ -136,11 +139,13 @@ where
                 dimensions,
             }),
             overflow,
+            input_bytes,
         ));
     }
     Ok((
         None,
         Some(overflow_diagnostic(scope, namespace, metric_name)?),
+        input_bytes,
     ))
 }
 
@@ -168,20 +173,6 @@ fn overflow_diagnostic(
         namespace,
         metric_name: metric_name.unwrap_or_default().to_string(),
     })
-}
-
-fn add_dimension<A>(
-    dimensions: &mut Vec<Dimension>,
-    attribute: &A,
-    string_only: bool,
-    overwrite_duplicate: bool,
-    memory: &MappingMemory,
-) -> Result<bool, MappingError>
-where
-    A: AttributeView,
-{
-    let dimension = attribute_dimension(attribute, string_only, memory)?;
-    set_dimension(dimensions, dimension, overwrite_duplicate, memory)
 }
 
 fn attribute_dimension<A>(

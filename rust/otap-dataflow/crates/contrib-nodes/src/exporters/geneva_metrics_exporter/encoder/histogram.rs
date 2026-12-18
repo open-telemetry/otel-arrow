@@ -554,8 +554,8 @@ mod tests {
 
     /// Scenario: A delta explicit histogram contains one double boundary and one count.
     /// Guarantees: Scalar values, histogram prefix, boundary encoding, dictionaries, and CRC match the C++ packet.
-    #[test]
-    fn matches_explicit_histogram_fixture() {
+    #[tokio::test]
+    async fn matches_explicit_histogram_fixture() {
         let values = MetricValues::Double(NumericValues {
             min: Some(12.34),
             max: Some(12.34),
@@ -580,13 +580,14 @@ mod tests {
         assert_fixture(
             packet,
             include_bytes!("fixtures/MinMaxHistoExplicitMetricDouble.bin"),
-        );
+        )
+        .await;
     }
 
     /// Scenario: A delta exponential histogram contains one positive bucket.
     /// Guarantees: Scale, distribution flags, sparse bucket encoding, scalar values, and packet framing match C++.
-    #[test]
-    fn matches_exponential_histogram_fixture() {
+    #[tokio::test]
+    async fn matches_exponential_histogram_fixture() {
         let values = MetricValues::Double(NumericValues {
             min: Some(12.34),
             max: Some(12.34),
@@ -616,6 +617,7 @@ mod tests {
         assert_fixture(
             packet,
             include_bytes!("fixtures/MinMaxHistoExponentialMetricDouble.bin"),
-        );
+        )
+        .await;
     }
 }

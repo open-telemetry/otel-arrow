@@ -51,8 +51,11 @@ pub(super) fn standard_metric(values: MetricValues, sampling_type: u32) -> Metri
     }
 }
 
-pub(super) fn assert_fixture(packet: Packet, expected: &[u8]) {
-    assert_eq!(encode(&packet).expect("packet should encode"), expected);
+pub(super) async fn assert_fixture(packet: Packet, expected: &[u8]) {
+    assert_eq!(
+        encode(&packet).await.expect("packet should encode"),
+        expected
+    );
 }
 
 pub(super) fn read_unsigned_base128(bytes: &[u8]) -> u64 {

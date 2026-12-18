@@ -255,8 +255,8 @@ mod tests {
 
     /// Scenario: An aggregated double metric carries two trace-correlated exemplars.
     /// Guarantees: Exemplar lengths, flags, values, timestamps, identifiers, labels, and surrounding metric packet match C++.
-    #[test]
-    fn matches_exemplar_fixture() {
+    #[tokio::test]
+    async fn matches_exemplar_fixture() {
         let trace_id = [
             0x5b, 0x8a, 0xa5, 0xa2, 0xd2, 0xc8, 0x72, 0xe8, 0x32, 0x1c, 0xf3, 0x73, 0x08, 0xd6,
             0x9d, 0xf2,
@@ -311,7 +311,8 @@ mod tests {
         assert_fixture(
             packet,
             include_bytes!("fixtures/DeserializeWithExemplar.bin"),
-        );
+        )
+        .await;
     }
 
     /// Scenario: An exemplar supplies zero timestamp, trace ID, and span ID values.
@@ -343,8 +344,8 @@ mod tests {
 
     /// Scenario: An exemplar contains more filtered attributes than its one-byte count can represent.
     /// Guarantees: Encoding reports the exact label-count limit instead of truncating attributes.
-    #[test]
-    fn rejects_exemplar_label_count_overflow() {
+    #[tokio::test]
+    async fn rejects_exemplar_label_count_overflow() {
         let mut metric = standard_metric(unsigned_values(1, 1), SUM | COUNT | EXEMPLAR);
         metric.exemplars.push(MetricExemplar {
             value: 1.0,
@@ -361,7 +362,8 @@ mod tests {
             encode(&Packet {
                 current_time_bucket: DEFAULT_TIME_BUCKET,
                 metrics: vec![metric],
-            }),
+            })
+            .await,
             Err(EncodeError::LengthOverflow {
                 field: "exemplar label count",
                 length: usize::from(u8::MAX) + 1,
