@@ -27,11 +27,12 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use otel_arrow_dfe_telemetry::otel_warn;
 use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::runtime::LocalRuntime;
 use tokio::sync::mpsc;
-use tokio::task::{self, JoinError, JoinHandle};
+use tokio::task::{self, JoinError, JoinHandle, JoinSet};
 
 /// Cleanup window granted to extensions after the data path has drained.
 pub(crate) const EXTENSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -50,6 +51,48 @@ pub(crate) enum LifecycleEvent {
 pub(crate) enum LifecyclePhase {
     Running,
     ShuttingDown { deadline: Instant },
+}
+
+pub(crate) enum ExtensionTaskHost<'a> {
+    Pipeline(&'a LocalRuntime),
+    Scope(&'a ScopeTerminalReports),
+}
+
+/// Each hosted provider can enqueue one final report. The provider's own
+/// join handle must signal termination before a blocked collector can delay
+/// either startup barrier or runtime failure notification.
+#[derive(Clone, Default)]
+pub(crate) struct ScopeTerminalReports(std::rc::Rc<RefCell<JoinSet<()>>>);
+
+impl ScopeTerminalReports {
+    /// Once all providers have joined, no more reports can be enqueued.
+    pub(crate) async fn finish_until(&self, deadline: Instant) -> Option<Error> {
+        let mut reports = self.0.take();
+        let mut first_error = None;
+        let drain = async {
+            while let Some(result) = reports.join_next().await {
+                if let Err(error) = result {
+                    let _ = first_error.get_or_insert_with(|| join_error(error));
+                }
+            }
+        };
+        if clock::timeout_at(deadline + EXTENSION_SHUTDOWN_DRAIN_SLACK, drain)
+            .await
+            .is_err()
+        {
+            otel_warn!("extension.metrics.drain.timeout", remaining = reports.len());
+            reports.shutdown().await;
+        }
+        first_error
+    }
+}
+
+fn join_error(error: JoinError) -> Error {
+    Error::JoinTaskError {
+        is_canceled: error.is_cancelled(),
+        is_panic: error.is_panic(),
+        error: error.to_string(),
+    }
 }
 
 pub(crate) struct ExtensionLifecycle {
@@ -73,6 +116,26 @@ impl ExtensionLifecycle {
     pub fn spawn(
         extensions: Vec<(ExtensionWrapper, EntityKey)>,
         local_runtime: &LocalRuntime,
+        metrics_reporter: MetricsReporter,
+        terminal_metrics_deadline: TerminalMetricsDeadline,
+        ext_ctx: &ExtensionContext,
+        monitor: ExtensionMetricsMonitor,
+    ) -> Self {
+        Self::spawn_on(
+            extensions,
+            ExtensionTaskHost::Pipeline(local_runtime),
+            metrics_reporter,
+            terminal_metrics_deadline,
+            ext_ctx,
+            monitor,
+        )
+    }
+
+    /// Pipelines spawn before entering their runtime. Scope hosts spawn from
+    /// inside a local executor and use its current task context instead.
+    pub(crate) fn spawn_on(
+        extensions: Vec<(ExtensionWrapper, EntityKey)>,
+        host: ExtensionTaskHost<'_>,
         metrics_reporter: MetricsReporter,
         terminal_metrics_deadline: TerminalMetricsDeadline,
         ext_ctx: &ExtensionContext,
@@ -110,42 +173,56 @@ impl ExtensionLifecycle {
             let ext_terminal_metrics_deadline = terminal_metrics_deadline.clone();
             let task_key = key.clone();
             let started_tx = started_tx.clone();
+            let reports = match host {
+                ExtensionTaskHost::Pipeline(_) => None,
+                ExtensionTaskHost::Scope(reports) => Some(reports.clone()),
+            };
             let fut = async move {
                 let _ = started_tx.send(task_key.clone());
-                let res = match ext_wrapper.start(ext_metrics_reporter.clone()).await {
-                    Ok(terminal_state) => {
+                let (terminal_state, res) =
+                    match ext_wrapper.start(ext_metrics_reporter.clone()).await {
+                        Ok(state) => (Some(state), Ok(())),
+                        Err(error) => (None, Err(error)),
+                    };
+                let report = async move {
+                    if let Some(terminal_state) = terminal_state {
                         crate::runtime_pipeline::report_terminal_metrics(
                             &ext_metrics_reporter,
                             terminal_state,
                             &ext_terminal_metrics_deadline,
                         )
                         .await;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        if let Err(flush_error) = ext_metrics_reporter
-                            .flush_until(ext_terminal_metrics_deadline.get())
-                            .await
-                        {
-                            otel_warn!(
-                                "extension.metrics.flush.fail",
-                                extension = task_key.id.as_ref(),
-                                error = flush_error.to_string(),
-                            );
-                        }
+                    } else if let Err(flush_error) = ext_metrics_reporter
+                        .flush_until(ext_terminal_metrics_deadline.get())
+                        .await
+                    {
                         otel_warn!(
-                            "extension.task.error",
-                            extension = task_key.id.as_ref(),
-                            error = format!("{e}"),
+                            "extension.metrics.flush.fail",
+                            extension = ext_id.as_ref(),
+                            error = flush_error.to_string(),
                         );
-                        Err(e)
                     }
+                    drop(telemetry_guard);
+                    drop(control_sender);
                 };
-                drop(telemetry_guard);
-                drop(control_sender);
+                if let Some(reports) = reports {
+                    let _ = reports.0.borrow_mut().spawn_local(report);
+                } else {
+                    report.await;
+                }
+                if let Err(error) = &res {
+                    otel_warn!(
+                        "extension.task.error",
+                        extension = task_key.id.as_ref(),
+                        error = error.to_string(),
+                    );
+                }
                 (task_key, res)
             };
-            let handle = local_runtime.spawn_local(fut);
+            let handle = match host {
+                ExtensionTaskHost::Pipeline(runtime) => runtime.spawn_local(fut),
+                ExtensionTaskHost::Scope(_) => task::spawn_local(fut),
+            };
             let _ = task_id_to_key.insert(handle.id(), key.clone());
             futures.push(handle);
             let _ = pending_starts.insert(key);
@@ -452,6 +529,11 @@ impl ExtensionLifecycle {
     /// Broadcasts `Shutdown` to every active+background extension via its
     /// priority oneshot channel. Single-shot: subsequent calls are no-ops.
     pub fn initiate_shutdown(&mut self, reason: Option<&str>) {
+        self.initiate_shutdown_until(reason, clock::now() + EXTENSION_SHUTDOWN_GRACE);
+    }
+
+    /// Uses the host's phase deadline for both extension shutdown and draining.
+    pub(crate) fn initiate_shutdown_until(&mut self, reason: Option<&str>, deadline: Instant) {
         if matches!(self.phase, LifecyclePhase::ShuttingDown { .. }) {
             return;
         }
@@ -459,7 +541,6 @@ impl ExtensionLifecycle {
             return;
         }
 
-        let deadline = clock::now() + EXTENSION_SHUTDOWN_GRACE;
         self.phase = LifecyclePhase::ShuttingDown { deadline };
 
         let reason = reason.unwrap_or(DEFAULT_SHUTDOWN_REASON).to_string();
@@ -485,8 +566,12 @@ impl ExtensionLifecycle {
 
     /// Drains remaining extension tasks, bounded by the shutdown deadline.
     pub async fn drain_until_deadline(&mut self) {
+        let _ = self.drain_with_errors().await;
+    }
+
+    async fn drain_with_errors(&mut self) -> Option<Error> {
         if self.futures.is_empty() {
-            return;
+            return None;
         }
         let deadline = match self.phase {
             LifecyclePhase::ShuttingDown { deadline } => deadline,
@@ -502,46 +587,32 @@ impl ExtensionLifecycle {
         let task_id_to_key = &mut self.task_id_to_key;
         let shutdown_channels = &mut self.shutdown_channels;
         let monitor = &mut self.monitor;
+        let mut first_error = None;
         let drain = async {
             while let Some(result) = futures.next().await {
-                match result {
-                    Ok((key, Ok(()))) => {
-                        task_id_to_key.retain(|_, k| k != &key);
-                        shutdown_channels.retain(|(k, _)| k != &key);
-                        monitor.apply_event(ExtensionLifecycleEvent::Completed {
-                            key,
-                            outcome: ExtensionOutcome::Ok,
-                        });
-                    }
-                    Ok((key, Err(e))) => {
-                        task_id_to_key.retain(|_, k| k != &key);
-                        shutdown_channels.retain(|(k, _)| k != &key);
+                let error = match Self::route_joined(
+                    monitor,
+                    task_id_to_key,
+                    shutdown_channels,
+                    true,
+                    result,
+                ) {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => {
                         otel_warn!("extension.shutdown.task.error", error = format!("{e}"));
-                        monitor.apply_event(ExtensionLifecycleEvent::Completed {
-                            key,
-                            outcome: ExtensionOutcome::Err(e.to_string()),
-                        });
+                        e
                     }
                     Err(e) => {
-                        let task_id = e.id();
                         otel_warn!(
                             "extension.shutdown.task.join_error",
                             is_canceled = e.is_cancelled(),
                             is_panic = e.is_panic(),
                             error = e.to_string()
                         );
-                        if let Some(key) = task_id_to_key.remove(&task_id) {
-                            shutdown_channels.retain(|(k, _)| k != &key);
-                            let outcome = if e.is_cancelled() {
-                                ExtensionOutcome::JoinCancelled
-                            } else {
-                                ExtensionOutcome::JoinPanic
-                            };
-                            monitor
-                                .apply_event(ExtensionLifecycleEvent::Completed { key, outcome });
-                        }
+                        join_error(e)
                     }
-                }
+                };
+                let _ = first_error.get_or_insert(error);
             }
         };
 
@@ -553,6 +624,33 @@ impl ExtensionLifecycle {
             );
             self.monitor.mark_stragglers_as_timeout();
         }
+        first_error
+    }
+
+    /// Unlike a pipeline, each scope shares a runtime with other scopes. Join
+    /// its stragglers before tearing down providers in the next shutdown phase.
+    pub(crate) async fn drain_and_abort_until_deadline(&mut self) -> (usize, Option<Error>) {
+        let first_error = self.drain_with_errors().await;
+        let timed_out = self.futures.len();
+        if timed_out > 0 {
+            for handle in self.futures.iter() {
+                handle.abort();
+            }
+            while let Some(result) = self.futures.next().await {
+                if let Err(error) = result
+                    && !error.is_cancelled()
+                {
+                    otel_warn!(
+                        "extension.shutdown.forced_abort_join_error",
+                        is_panic = error.is_panic(),
+                        error = error.to_string()
+                    );
+                }
+            }
+            self.task_id_to_key.clear();
+            self.shutdown_channels.clear();
+        }
+        (timed_out, first_error)
     }
 }
 

@@ -35,6 +35,38 @@ impl<T, E> ThreadLocalTaskHandle<T, E> {
         self.shutdown_and_join_internal()
     }
 
+    /// Bound the controller's wait even if a provider blocks its local executor.
+    pub(crate) fn shutdown_and_join_for(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<T, crate::error::Error>
+    where
+        E: Into<crate::error::Error>,
+    {
+        self.shutdown();
+        let deadline = std::time::Instant::now() + timeout;
+        while !self
+            .join_handle
+            .as_ref()
+            .expect("join handle missing")
+            .is_finished()
+        {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                // Detach instead of joining again from Drop.
+                drop(self.join_handle.take());
+                return Err(crate::error::Error::PipelineRuntimeError {
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out stopping {}", self.name),
+                    )
+                    .into(),
+                });
+            };
+            thread::park_timeout(remaining.min(std::time::Duration::from_millis(10)));
+        }
+        self.shutdown_and_join_internal()
+    }
+
     fn shutdown_and_join_internal(mut self) -> Result<T, crate::error::Error>
     where
         E: Into<crate::error::Error>,

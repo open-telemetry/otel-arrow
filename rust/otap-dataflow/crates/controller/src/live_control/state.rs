@@ -501,6 +501,8 @@ pub(super) struct DeploymentCoordinators {
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
     pub(super) resolved: ResolvedPipelineConfig,
+    /// Inherited provider snapshot captured when this logical config was committed.
+    pub(super) inherited_extensions: InheritedExtensionRegistrations,
     /// Compiled context bindings for this deployment generation.
     pub(super) context_bindings: Arc<CompiledContextBindings>,
     /// Generation established when this logical deployment was created or replaced.
@@ -515,6 +517,7 @@ pub(crate) struct LogicalPipelineDeployment {
 impl LogicalPipelineDeployment {
     pub(crate) fn new(
         resolved: ResolvedPipelineConfig,
+        inherited_extensions: InheritedExtensionRegistrations,
         context_bindings: Arc<CompiledContextBindings>,
         baseline_generation: u64,
         placement: PipelinePlacement,
@@ -522,6 +525,7 @@ impl LogicalPipelineDeployment {
     ) -> Self {
         Self {
             resolved,
+            inherited_extensions,
             context_bindings,
             baseline_generation,
             placement,

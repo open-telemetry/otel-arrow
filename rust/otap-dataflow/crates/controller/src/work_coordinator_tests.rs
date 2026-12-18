@@ -640,6 +640,7 @@ groups: {{}}
     };
     let deployment = LogicalPipelineDeployment::new(
         resolved,
+        InheritedExtensionRegistrations::default(),
         runtime
             .state
             .lock()
