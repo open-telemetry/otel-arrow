@@ -3,24 +3,21 @@
 
 //! Masked `LogTransformPolicy` execution (`Add -> Redact`) over OTAP `OtapArrowRecords` for
 //! first-class log record fields (`body`, `severity_text`, `severity_number`, `event_name`),
-//! using sparse overlay editors and lazy direct Arrow builders while preserving untouched CBOR
+//! using sparse overlay editors and `pdata` adaptive builders while preserving untouched CBOR
 //! `Map` / `Slice` body payloads byte-for-byte.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
-    UInt8Builder,
-};
+use arrow_array::builder::{Int32Builder, StringBuilder};
 use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StructArray};
-use arrow_buffer::NullBufferBuilder;
 use arrow_schema::{DataType, Field, Schema};
 use otel_arrow_dfe_pdata::arrays::{
     MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
 };
 use otel_arrow_dfe_pdata::cbor::CBOR_NULL;
+use otel_arrow_dfe_pdata::encode::record::logs::LogsBodyBuilder;
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::common::AnyValueArrays;
@@ -111,295 +108,8 @@ impl WriteMode {
 }
 
 // ============================================================================
-// Lazy direct Arrow AnyValue column builders & zero-copy editors
+// Zero-copy sparse overlay editors backed by pdata adaptive builders
 // ============================================================================
-
-/// Lazy Arrow builders for OTAP `AnyValue` columns. Value-type builders are only allocated and
-/// emitted in the resulting schema when at least one non-null value of that type is appended.
-struct AnyValBuilders {
-    len: usize,
-    cap: usize,
-    types: UInt8Builder,
-    strs: Option<StringBuilder>,
-    ints: Option<Int64Builder>,
-    doubles: Option<Float64Builder>,
-    bools: Option<BooleanBuilder>,
-    bytes: Option<BinaryBuilder>,
-    ser: Option<BinaryBuilder>,
-}
-
-impl AnyValBuilders {
-    fn with_capacity(rows: usize) -> Self {
-        Self {
-            len: 0,
-            cap: rows,
-            types: UInt8Builder::with_capacity(rows),
-            strs: None,
-            ints: None,
-            doubles: None,
-            bools: None,
-            bytes: None,
-            ser: None,
-        }
-    }
-
-    #[inline]
-    fn append_nulls_except(&mut self, active: u8) {
-        if active != 1
-            && let Some(b) = &mut self.strs
-        {
-            b.append_null();
-        }
-        if active != 2
-            && let Some(b) = &mut self.ints
-        {
-            b.append_null();
-        }
-        if active != 3
-            && let Some(b) = &mut self.doubles
-        {
-            b.append_null();
-        }
-        if active != 4
-            && let Some(b) = &mut self.bools
-        {
-            b.append_null();
-        }
-        if active != 5
-            && let Some(b) = &mut self.bytes
-        {
-            b.append_null();
-        }
-        if active != 6
-            && let Some(b) = &mut self.ser
-        {
-            b.append_null();
-        }
-        self.len += 1;
-    }
-
-    #[inline]
-    fn append_empty(&mut self) {
-        self.types.append_value(AttributeValueType::Empty as u8);
-        self.append_nulls_except(0);
-    }
-
-    #[inline]
-    fn append_str(&mut self, s: &str) {
-        self.types.append_value(AttributeValueType::Str as u8);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.strs.get_or_insert_with(|| {
-            let mut sb = StringBuilder::with_capacity(cap, cap * 8);
-            sb.append_nulls(len);
-            sb
-        });
-        b.append_value(s);
-        self.append_nulls_except(1);
-    }
-
-    #[inline]
-    fn append_int(&mut self, i: i64) {
-        self.types.append_value(AttributeValueType::Int as u8);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.ints.get_or_insert_with(|| {
-            let mut ib = Int64Builder::with_capacity(cap);
-            ib.append_nulls(len);
-            ib
-        });
-        b.append_value(i);
-        self.append_nulls_except(2);
-    }
-
-    #[inline]
-    fn append_double(&mut self, d: f64) {
-        self.types.append_value(AttributeValueType::Double as u8);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.doubles.get_or_insert_with(|| {
-            let mut db = Float64Builder::with_capacity(cap);
-            db.append_nulls(len);
-            db
-        });
-        b.append_value(d);
-        self.append_nulls_except(3);
-    }
-
-    #[inline]
-    fn append_bool(&mut self, val: bool) {
-        self.types.append_value(AttributeValueType::Bool as u8);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.bools.get_or_insert_with(|| {
-            let mut bb = BooleanBuilder::with_capacity(cap);
-            bb.append_nulls(len);
-            bb
-        });
-        b.append_value(val);
-        self.append_nulls_except(4);
-    }
-
-    #[inline]
-    fn append_bytes(&mut self, raw: &[u8]) {
-        self.types.append_value(AttributeValueType::Bytes as u8);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.bytes.get_or_insert_with(|| {
-            let mut bb = BinaryBuilder::with_capacity(cap, 0);
-            bb.append_nulls(len);
-            bb
-        });
-        b.append_value(raw);
-        self.append_nulls_except(5);
-    }
-
-    #[inline]
-    fn append_cbor(&mut self, vtype: u8, raw: &[u8]) {
-        self.types.append_value(vtype);
-        let len = self.len;
-        let cap = self.cap;
-        let b = self.ser.get_or_insert_with(|| {
-            let mut sb = BinaryBuilder::with_capacity(cap, 0);
-            sb.append_nulls(len);
-            sb
-        });
-        b.append_value(raw);
-        self.append_nulls_except(6);
-    }
-
-    fn append_scalar(&mut self, val: &ScalarValue) {
-        match val {
-            ScalarValue::String(s) => self.append_str(s),
-            ScalarValue::Int(i) => self.append_int(*i),
-            ScalarValue::Double(d) => self.append_double(*d),
-            ScalarValue::Bool(b) => self.append_bool(*b),
-            ScalarValue::Bytes(b) => self.append_bytes(b),
-        }
-    }
-
-    /// Streams an unmodified row directly from borrowed `AnyValueArrays` with zero intermediate
-    /// `String` or `Vec<u8>` allocations, preserving `Empty` and CBOR `Map` / `Slice` payloads.
-    fn append_from_arrays(&mut self, arrays: &AnyValueArrays<'_>, row: usize) {
-        if !arrays.attr_type.is_valid(row) {
-            self.append_empty();
-            return;
-        }
-        match AttributeValueType::try_from(arrays.attr_type.value(row)) {
-            Ok(AttributeValueType::Str) => {
-                let s = arrays
-                    .attr_str
-                    .as_ref()
-                    .and_then(|c| c.str_at(row))
-                    .unwrap_or("");
-                self.append_str(s);
-            }
-            Ok(AttributeValueType::Int) => {
-                let i = arrays
-                    .attr_int
-                    .as_ref()
-                    .and_then(|c| c.value_at(row))
-                    .unwrap_or(0);
-                self.append_int(i);
-            }
-            Ok(AttributeValueType::Double) => {
-                let d = arrays
-                    .attr_double
-                    .and_then(|da| da.is_valid(row).then(|| da.value(row)))
-                    .unwrap_or(0.0);
-                self.append_double(d);
-            }
-            Ok(AttributeValueType::Bool) => {
-                if let Some(ba) = arrays.attr_bool
-                    && ba.is_valid(row)
-                {
-                    self.append_bool(ba.value(row));
-                } else {
-                    self.append_empty();
-                }
-            }
-            Ok(AttributeValueType::Bytes) => {
-                let b = arrays
-                    .attr_bytes
-                    .as_ref()
-                    .and_then(|c| c.slice_at(row))
-                    .unwrap_or(&[]);
-                self.append_bytes(b);
-            }
-            Ok(vtype @ (AttributeValueType::Map | AttributeValueType::Slice)) => {
-                if let Some(raw) = arrays.attr_ser.as_ref().and_then(|c| c.slice_at(row)) {
-                    self.append_cbor(vtype as u8, raw);
-                } else {
-                    self.append_empty();
-                }
-            }
-            Ok(AttributeValueType::Empty) | Err(_) => self.append_empty(),
-        }
-    }
-
-    fn finish_fields_and_arrays(mut self) -> (Vec<Arc<Field>>, Vec<ArrayRef>) {
-        let mut fields = Vec::with_capacity(7);
-        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(7);
-
-        fields.push(Arc::new(Field::new(
-            consts::ATTRIBUTE_TYPE,
-            DataType::UInt8,
-            false,
-        )));
-        arrays.push(Arc::new(self.types.finish()));
-
-        if let Some(mut b) = self.strs {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_STR,
-                DataType::Utf8,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-        if let Some(mut b) = self.ints {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_INT,
-                DataType::Int64,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-        if let Some(mut b) = self.doubles {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_DOUBLE,
-                DataType::Float64,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-        if let Some(mut b) = self.bools {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_BOOL,
-                DataType::Boolean,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-        if let Some(mut b) = self.bytes {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_BYTES,
-                DataType::Binary,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-        if let Some(mut b) = self.ser {
-            fields.push(Arc::new(Field::new(
-                consts::ATTRIBUTE_SER,
-                DataType::Binary,
-                true,
-            )));
-            arrays.push(Arc::new(b.finish()));
-        }
-
-        (fields, arrays)
-    }
-}
 
 enum OrigBody<'a> {
     Absent,
@@ -516,73 +226,104 @@ impl<'a> BodyEditor<'a> {
         self.dirty = true;
     }
 
-    fn build_struct_array(&self) -> ArrayRef {
-        let mut builders = AnyValBuilders::with_capacity(self.num_rows);
-        let mut validity = NullBufferBuilder::new(self.num_rows);
+    fn build_struct_array(&self) -> Result<Option<ArrayRef>, PolicyError> {
+        let mut builder = LogsBodyBuilder::new();
 
         for r in 0..self.num_rows {
             if let Some(val) = self.overrides.get(&r) {
-                validity.append_non_null();
-                builders.append_scalar(val);
+                match val {
+                    ScalarValue::String(s) => builder.append_str(s.as_bytes()),
+                    ScalarValue::Int(i) => builder.append_int(*i),
+                    ScalarValue::Double(d) => builder.append_double(*d),
+                    ScalarValue::Bool(b) => builder.append_bool(*b),
+                    ScalarValue::Bytes(b) => builder.append_bytes(b),
+                }
                 continue;
             }
             match &self.orig {
-                OrigBody::Absent => {
-                    validity.append_null();
-                    builders.append_empty();
-                }
+                OrigBody::Absent => builder.append_null(),
                 OrigBody::Struct { sa, arrays } => {
-                    if !sa.is_valid(r) {
-                        validity.append_null();
-                        builders.append_empty();
+                    if !sa.is_valid(r) || !arrays.attr_type.is_valid(r) {
+                        builder.append_null();
                     } else {
-                        let valid_type = arrays
-                            .attr_type
-                            .is_valid(r)
-                            .then(|| AttributeValueType::try_from(arrays.attr_type.value(r)).ok())
-                            .flatten();
-                        match valid_type {
-                            None | Some(AttributeValueType::Empty) => {
-                                validity.append_null();
-                                builders.append_empty();
+                        match AttributeValueType::try_from(arrays.attr_type.value(r)) {
+                            Ok(AttributeValueType::Str) => {
+                                let s = arrays
+                                    .attr_str
+                                    .as_ref()
+                                    .and_then(|c| c.str_at(r))
+                                    .unwrap_or("");
+                                builder.append_str(s.as_bytes());
                             }
-                            Some(AttributeValueType::Map | AttributeValueType::Slice)
-                                if arrays
-                                    .attr_ser
+                            Ok(AttributeValueType::Int) => {
+                                let i = arrays
+                                    .attr_int
+                                    .as_ref()
+                                    .and_then(|c| c.value_at(r))
+                                    .unwrap_or(0);
+                                builder.append_int(i);
+                            }
+                            Ok(AttributeValueType::Double) => {
+                                let d = arrays
+                                    .attr_double
+                                    .and_then(|da| da.is_valid(r).then(|| da.value(r)))
+                                    .unwrap_or(0.0);
+                                builder.append_double(d);
+                            }
+                            Ok(AttributeValueType::Bool) => {
+                                if let Some(ba) = arrays.attr_bool
+                                    && ba.is_valid(r)
+                                {
+                                    builder.append_bool(ba.value(r));
+                                } else {
+                                    builder.append_null();
+                                }
+                            }
+                            Ok(AttributeValueType::Bytes) => {
+                                let b = arrays
+                                    .attr_bytes
                                     .as_ref()
                                     .and_then(|c| c.slice_at(r))
-                                    .is_none() =>
-                            {
-                                validity.append_null();
-                                builders.append_empty();
+                                    .unwrap_or(&[]);
+                                builder.append_bytes(b);
                             }
-                            Some(AttributeValueType::Bool)
-                                if !arrays.attr_bool.is_some_and(|ba| ba.is_valid(r)) =>
-                            {
-                                validity.append_null();
-                                builders.append_empty();
+                            Ok(AttributeValueType::Map) => {
+                                if let Some(raw) =
+                                    arrays.attr_ser.as_ref().and_then(|c| c.slice_at(r))
+                                {
+                                    builder.append_map(raw);
+                                } else {
+                                    builder.append_null();
+                                }
                             }
-                            Some(_) => {
-                                validity.append_non_null();
-                                builders.append_from_arrays(arrays, r);
+                            Ok(AttributeValueType::Slice) => {
+                                if let Some(raw) =
+                                    arrays.attr_ser.as_ref().and_then(|c| c.slice_at(r))
+                                {
+                                    builder.append_slice(raw);
+                                } else {
+                                    builder.append_null();
+                                }
                             }
+                            Ok(AttributeValueType::Empty) | Err(_) => builder.append_null(),
                         }
                     }
                 }
                 OrigBody::StrCol(acc) => {
                     if let Some(s) = acc.str_at(r) {
-                        validity.append_non_null();
-                        builders.append_str(s);
+                        builder.append_str(s.as_bytes());
                     } else {
-                        validity.append_null();
-                        builders.append_empty();
+                        builder.append_null();
                     }
                 }
             }
         }
 
-        let (fields, arrays) = builders.finish_fields_and_arrays();
-        Arc::new(StructArray::new(fields.into(), arrays, validity.finish()))
+        builder
+            .finish()
+            .transpose()
+            .map_err(|e| PolicyError::Evaluation(e.to_string()))
+            .map(|opt| opt.map(|sa| Arc::new(sa) as ArrayRef))
     }
 }
 
@@ -951,8 +692,8 @@ impl<'a> TransformState<'a> {
 
         if let Some(ref ed) = self.body_editor
             && ed.dirty
+            && let Some(arr) = ed.build_struct_array()?
         {
-            let arr = ed.build_struct_array();
             updates.push((
                 consts::BODY,
                 Arc::new(Field::new(consts::BODY, arr.data_type().clone(), true)),

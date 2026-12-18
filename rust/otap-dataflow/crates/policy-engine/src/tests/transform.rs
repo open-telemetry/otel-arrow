@@ -12,6 +12,7 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
+use otel_arrow_dfe_pdata::arrays::ByteArrayAccessor;
 use otel_arrow_dfe_pdata::cbor::CBOR_NULL;
 use otel_arrow_dfe_pdata::otap::{Logs, OtapArrowRecords};
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
@@ -369,7 +370,8 @@ fn test_all_record_field_targets_scalar_variants_and_cbor_preservation() {
     assert_str(&out, SeverityText, 0, "FATAL");
     assert_str(&out, EventName, 0, "audit");
 
-    // Untouched CBOR Map (row 5) and Slice (row 6) bodies are preserved byte-for-byte.
+    // Untouched CBOR Map (row 5) and Slice (row 6) bodies are preserved byte-for-byte,
+    // and `LogsBodyBuilder` / `AnyValuesRecordsBuilder` preserves dictionary encoding.
     let out_body = out
         .get(ArrowPayloadType::Logs)
         .unwrap()
@@ -378,14 +380,22 @@ fn test_all_record_field_targets_scalar_variants_and_cbor_preservation() {
         .as_any()
         .downcast_ref::<StructArray>()
         .unwrap();
-    let ser = out_body
-        .column_by_name(consts::ATTRIBUTE_SER)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<BinaryArray>()
+    for (col_name, expected_val_ty) in [
+        (consts::ATTRIBUTE_STR, DataType::Utf8),
+        (consts::ATTRIBUTE_INT, DataType::Int64),
+        (consts::ATTRIBUTE_BYTES, DataType::Binary),
+        (consts::ATTRIBUTE_SER, DataType::Binary),
+    ] {
+        assert_eq!(
+            out_body.column_by_name(col_name).unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt16), Box::new(expected_val_ty)),
+            "expected dictionary encoding for logs.body.{col_name}"
+        );
+    }
+    let ser = ByteArrayAccessor::try_new(out_body.column_by_name(consts::ATTRIBUTE_SER).unwrap())
         .unwrap();
-    assert_eq!(ser.value(5), map_bytes.as_slice());
-    assert_eq!(ser.value(6), slice_bytes.as_slice());
+    assert_eq!(ser.slice_at(5), Some(map_bytes.as_slice()));
+    assert_eq!(ser.slice_at(6), Some(slice_bytes.as_slice()));
 
     // Remaining scalar variants on Body (`Int`, `Double`, `Bool`, `String`) via upsert=true.
     for (val, expected) in [

@@ -52,10 +52,10 @@ Pure-Rust columnar telemetry policy evaluation engine for OTAP
   (`body`, `severity_text`, `severity_number`, `event_name`), sorted globally by
   ascending `Policy.id`, with pre-transform matcher evaluation across all log,
   resource, scope, and structured-body fields, lazy sparse overlay editors
-  (`BodyEditor`, `RootStrEditor`, `RootSevNumEditor`), lazy direct Arrow
-  `AnyValue` builders, byte-for-byte preservation of untouched CBOR `Map` /
-  `Slice` bodies, RE2 capture-group redaction expansion bounded by
-  `MAX_REDACTION_EXPANSION_BYTES`, and fail-open runtime semantics.
+  (`BodyEditor`, `RootStrEditor`, `RootSevNumEditor`) backed by `pdata`
+  adaptive dictionary-preserving builders, byte-for-byte preservation of
+  untouched CBOR `Map` / `Slice` bodies, RE2 capture-group redaction expansion
+  bounded by `MAX_REDACTION_EXPANSION_BYTES`, and fail-open runtime semantics.
 - No C/C++ dependencies added by the policy matcher itself, relying only on
   crates already in `rust/otap-dataflow/Cargo.lock` (`otel-arrow-dfe-pdata`
   transitively enables `arrow-ipc` and `tonic`'s workspace `zstd` features /
