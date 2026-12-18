@@ -124,6 +124,7 @@ pub(super) struct Probe {
     completed: flume::Sender<(Vec<u64>, bool)>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
+    open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     publication_drain: flume::Sender<()>,
     paused: tokio::sync::watch::Sender<bool>,
@@ -185,6 +186,16 @@ impl Probe {
             let (release, wait) = flume::bounded(1);
             gate.try_send(release).expect("publish observed candidate");
             wait.recv_timeout(LIMIT).expect("allow admission");
+        }
+    }
+    pub(super) fn before_open(&self, path: &std::path::Path) {
+        if let Some((target, fired, gate)) = &self.open_gate
+            && path == target
+            && !fired.swap(true, Ordering::SeqCst)
+        {
+            let (release, wait) = flume::bounded(1);
+            gate.try_send(release).expect("publish pre-open gate");
+            wait.recv_timeout(LIMIT).expect("allow first open");
         }
     }
     pub(super) fn rescan_requested(&self) {
@@ -393,6 +404,7 @@ impl Exporter<OtapPdata> for Controlled {
 struct Fixture {
     initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
+    open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
     checkpoint_generations: Option<flume::Sender<u64>>,
@@ -424,6 +436,7 @@ impl Fixture {
         Self {
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
+            open_gate: None,
             publication_gate: None,
             sync_clock: None,
             checkpoint_generations: None,
@@ -632,6 +645,7 @@ impl Pipeline {
             stale_plans: fixture.stale_plans.clone(),
             completed,
             admission,
+            open_gate: fixture.open_gate.clone(),
             publication_gate: fixture.publication_gate.clone(),
             publication_drain,
             rescan,
@@ -5416,4 +5430,107 @@ fn append_durable_resolves_pending_write_on_rotation_finalize() {
         cp::LifecycleState::RotatedFinalized
     );
     assert_eq!(finalized.committed_offset, 6);
+}
+
+/// Scenario: a newly admitted file is renamed in-include and replaced at its original path before its first open.
+/// Guarantees: `Transition::Replaced` on an unvalidated reader does not stop the receiver; discovery re-admits the renamed file and admits the replacement.
+#[test]
+fn file_rotated_before_first_open_handled_by_discovery() {
+    let mut fixture = Fixture::new(b"first-1\n");
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("app.log*")]);
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    fixture.open_gate = Some((
+        fixture.path.clone(),
+        Arc::new(AtomicBool::new(false)),
+        gate_tx,
+    ));
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let release = gate_rx
+        .recv_timeout(LIMIT)
+        .expect("pause before first open");
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"second-1\n").unwrap();
+    release.send(()).unwrap();
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("receive record");
+        seen.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["first-1", "second-1"]);
+
+    pipeline.shutdown();
+    pipeline.join();
+}
+
+/// Scenario: a file is truncated in place under `on_truncate: read_new` and concurrently renamed out of include with a new file created at the original path.
+/// Guarantees: preserving the open descriptor across the truncate reset drains post-truncate bytes from the rotated inode while discovery admits the replacement.
+#[test]
+fn truncate_read_new_preserves_open_descriptor_across_concurrent_rotation() {
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "50ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&fixture.path)
+            .unwrap();
+        f.write_all(b"after-trunc\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\n").unwrap();
+
+    assert_eq!(pipeline.truncated_reset.recv_timeout(LIMIT).unwrap(), 2);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("receive record");
+        seen.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["after-trunc", "replacement-1"]);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("rotated truncated file finalized after rotate_wait");
+
+    pipeline.shutdown();
+    pipeline.join();
 }

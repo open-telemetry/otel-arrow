@@ -291,6 +291,18 @@ impl<I: ReaderIo> Scheduler<I> {
     /// a replacement identity. No source open or checkpoint write occurs here.
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit(&mut self, seed: ReaderSeed) -> Result<ReaderKey, RejectedSeed> {
+        self.admit_with_handle(seed, None)
+    }
+
+    /// Consume a committed admission capability, optionally preserving an already
+    /// validated open descriptor (for example across an `on_truncate: read_new`
+    /// reset so the reader does not reopen a path that may have rotated).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn admit_with_handle(
+        &mut self,
+        seed: ReaderSeed,
+        handle: Option<I::Handle>,
+    ) -> Result<ReaderKey, RejectedSeed> {
         use super::identity::decision::{Anchor, Decision};
         let decision_ok = match seed.decision {
             Decision::Resume(id) => id == seed.file_id,
@@ -318,11 +330,12 @@ impl<I: ReaderIo> Scheduler<I> {
             key
         });
         let id = key.0 as usize;
+        let locator = seed.lease.locator();
         let mut window = Window::empty();
         window.end = seed.offset;
         window.data[..seed.frontier.bytes().len()].copy_from_slice(seed.frontier.bytes());
         let evidence = Evidence {
-            locator: seed.lease.locator(),
+            locator,
             fingerprint: seed.fingerprint,
             fingerprint_offset: self.fingerprint_offset,
             applied_offset: seed.offset,
@@ -334,14 +347,25 @@ impl<I: ReaderIo> Scheduler<I> {
             },
             applied_guard: window.guard(),
         };
+        // Only retain the preserved handle when a descriptor slot and clock tick are available.
+        let preserved = handle
+            .filter(|_| self.resident.len() < self.limits.descriptors && self.clock < u64::MAX);
+        let mut disappearance = Disappearance::default();
+        let mut last_service = 0;
+        if preserved.is_some() {
+            disappearance.validated_locator = Some(locator);
+            self.clock += 1;
+            last_service = self.clock;
+            let _ = self.resident.insert((last_service, id));
+        }
         self.readers[id] = Some(Reader {
             key,
             file_id: seed.file_id,
             epoch: seed.epoch,
             resume: seed.resume,
             evidence,
-            handle: None,
-            disappearance: Disappearance::default(),
+            handle: preserved,
+            disappearance,
             validation: None,
             partial: None,
             window,
@@ -351,7 +375,7 @@ impl<I: ReaderIo> Scheduler<I> {
             service: 0,
             record_start: seed.offset,
             failures: 0,
-            last_service: 0,
+            last_service,
             pinned: false,
             read_state: ReadState::Running,
             awaiting_slot_after_open: false,
@@ -540,6 +564,16 @@ impl<I: ReaderIo> Scheduler<I> {
             .get(key.0 as usize)
             .and_then(Option::as_ref)
             .is_some_and(|reader| reader.key == key && reader.disappearance.is_evicted())
+    }
+
+    /// Returns whether a reader has never completed its first validated open.
+    pub(crate) fn is_reader_unvalidated(&self, key: ReaderKey) -> bool {
+        self.readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reader| {
+                reader.key == key && reader.disappearance.validated_locator.is_none()
+            })
     }
 
     /// Override the monotonic clock used to timestamp first EOF observations in tests.

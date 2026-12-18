@@ -1152,6 +1152,7 @@ struct PendingTruncateProbe {
     tracked_id: TrackedId,
     locator: FileLocator,
     source: Source,
+    handle: Option<SourceFile>,
     lease: LeaseGuard,
     old_epoch: u32,
     next_epoch: u32,
@@ -1236,6 +1237,10 @@ pub(super) fn run(
     let open = |key| {
         let sources = sources.borrow();
         let source = sources.get(&key).ok_or(FileAccessError::InvalidName)?;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.before_open(&source.path);
+        }
         source.open(&mut validator.borrow_mut(), &cancel)
     };
     let io = LinuxIo(|key, _: &mut dyn FnMut() -> bool| open(key).map_err(Into::into));
@@ -1597,7 +1602,7 @@ pub(super) fn run(
         }
         let mut truncate_cancelled = false;
         if !failing_pending && !draining {
-            let mut ready_probes: Vec<(PendingTruncateProbe, Option<SourceFile>)> = Vec::new();
+            let mut ready_probes: Vec<PendingTruncateProbe> = Vec::new();
             let truncating_keys: Vec<ReaderKey> = reader_entries
                 .iter()
                 .filter_map(|(&key, entry)| {
@@ -1642,21 +1647,19 @@ pub(super) fn run(
                         let (lease, handle) = scheduler
                             .discard_for_reset(key, sink, applied_resume)
                             .map_err(|e| format!("truncate reset retire: {e:?}"))?;
-                        ready_probes.push((
-                            PendingTruncateProbe {
-                                file_id: entry.file_id,
-                                tracked_id: entry.tracked_id,
-                                locator: entry.locator,
-                                source,
-                                lease,
-                                old_epoch,
-                                next_epoch,
-                                advisory_path,
-                                retry_at: now,
-                                attempts: 0,
-                            },
+                        ready_probes.push(PendingTruncateProbe {
+                            file_id: entry.file_id,
+                            tracked_id: entry.tracked_id,
+                            locator: entry.locator,
+                            source,
                             handle,
-                        ));
+                            lease,
+                            old_epoch,
+                            next_epoch,
+                            advisory_path,
+                            retry_at: now,
+                            attempts: 0,
+                        });
                     }
                 }
             }
@@ -1666,20 +1669,20 @@ pub(super) fn run(
                 let mut idx = 0;
                 while idx < pending_truncates.len() {
                     if pending_truncates[idx].retry_at <= now {
-                        ready_probes.push((pending_truncates.swap_remove(idx), None));
+                        ready_probes.push(pending_truncates.swap_remove(idx));
                     } else {
                         idx += 1;
                     }
                 }
             }
-            for (mut pending_probe, handle) in ready_probes {
+            for mut pending_probe in ready_probes {
                 if delivery.is_draining() {
                     pending_probe.lease.release()?;
                     continue;
                 }
-                let probed = match handle {
+                let probed = match pending_probe.handle.as_ref() {
                     Some(file) => Some(probe_truncated_stream(
-                        &file,
+                        file,
                         pending_probe.locator,
                         ignored_header_bytes,
                         fingerprint_bytes,
@@ -1690,13 +1693,17 @@ pub(super) fn run(
                             .source
                             .open(&mut validator.borrow_mut(), &cancel)
                             .and_then(|file| {
-                                probe_truncated_stream(
+                                let result = probe_truncated_stream(
                                     &file,
                                     pending_probe.locator,
                                     ignored_header_bytes,
                                     fingerprint_bytes,
                                     &cancel,
-                                )
+                                );
+                                if result.is_ok() {
+                                    pending_probe.handle = Some(file);
+                                }
+                                result
                             })
                     }),
                 };
@@ -1773,7 +1780,7 @@ pub(super) fn run(
                             lease: pending_probe.lease,
                         };
                         let new_key = scheduler
-                            .admit(seed)
+                            .admit_with_handle(seed, pending_probe.handle.take())
                             .map_err(|_| "reader re-admission after truncate failed")?;
                         delivery
                             .builder_mut(now)
@@ -2194,6 +2201,36 @@ pub(super) fn run(
                     {
                         // Scheduler already parked this evicted reader in AwaitingDiscovery;
                         // discovery will either publish a rebind or record closed-handle absence.
+                        Some(now)
+                    } else if scheduler.is_reader_unvalidated(key)
+                        && sources
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(Source::parent_unchanged)
+                    {
+                        // The file rotated before its first validated open, so scheduler halted
+                        // it with no unresolved progress. Retire it and hand it back to discovery
+                        // as active/non-resident without stopping the receiver.
+                        let entry = reader_entries
+                            .remove(&key)
+                            .ok_or("missing unvalidated transition reader entry")?;
+                        let applied_resume = owner
+                            .state()?
+                            .get(&entry.file_id)
+                            .map_or(cp::FramingResume::Clean, |r| r.framing_resume);
+                        let (lease, _handle) = scheduler
+                            .discard_for_reset(key, sink, applied_resume)
+                            .map_err(|e| format!("retire pre-open replaced reader: {e:?}"))?;
+                        lease.release()?;
+                        let _ = readers.remove(&entry.file_id);
+                        let _ = tracked_readers.remove(&entry.tracked_id);
+                        let _ = sources.borrow_mut().remove(&key);
+                        pending_reconcile_updates.push(ReconcileUpdate::SetState {
+                            id: entry.tracked_id,
+                            active: true,
+                            resident: false,
+                        });
+                        scheduler.resume_sink();
                         Some(now)
                     } else {
                         let entry = reader_entries
