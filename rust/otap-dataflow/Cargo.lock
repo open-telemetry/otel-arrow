@@ -8513,6 +8513,8 @@ dependencies = [
  "otel-arrow-dfe-otap",
  "otel-arrow-dfe-pdata",
  "otel-arrow-dfe-pdata-codec",
+ "otel-arrow-dfe-query-engine",
+ "otel-arrow-dfe-query-engine-languages",
  "otel-arrow-dfe-telemetry",
  "otel-arrow-dfe-telemetry-macros",
  "otel-arrow-dfe-wasm-guest-sdk",

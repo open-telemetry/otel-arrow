@@ -7,7 +7,7 @@ use std::vec;
 
 use ::pest::{Parser as _, iterators::Pair};
 use otel_arrow_contrib_data_engine_expressions::{
-    PipelineFunction, QueryLocation, ScalarExpression,
+    LogicalExpression, PipelineFunction, QueryLocation, ScalarExpression,
 };
 use otel_arrow_contrib_data_engine_parser_abstractions::{
     Parser, ParserError, ParserOptions, ParserResult, ParserState, to_query_location,
@@ -95,6 +95,39 @@ impl OplParser {
                 let query_location =
                     QueryLocation::new(0, expr.len(), 1, 1).expect("valid query location");
 
+                return Err(vec![ParserError::SyntaxError(
+                    query_location,
+                    "Unable to parse: no rules".into(),
+                )]);
+            }
+        };
+
+        let mut state = ParserState::new_with_options(expr, options);
+        let pipeline_builder = RootPipelineBuilder::new(&mut state);
+        let result = parse_expression(rule, &pipeline_builder).map_err(|e| vec![e])?;
+        let pipeline = state.build()?;
+
+        Ok((result.into(), pipeline.get_functions().to_vec()))
+    }
+
+    /// Parse a boolean OPL predicate into a [`LogicalExpression`] and any
+    /// referenced function definitions.
+    pub fn parse_logical_expr_with_options(
+        expr: &str,
+        options: ParserOptions,
+    ) -> Result<(LogicalExpression, Vec<PipelineFunction>), Vec<ParserError>> {
+        let mut parse_result = match pest::OplPestParser::parse(Rule::expression, expr) {
+            Ok(rules) => rules,
+            Err(pest_error) => {
+                return Err(vec![ParserError::from_pest_error(expr, pest_error)]);
+            }
+        };
+
+        let rule = match parse_result.next() {
+            Some(rule) => rule,
+            None => {
+                let query_location =
+                    QueryLocation::new(0, expr.len(), 1, 1).expect("valid query location");
                 return Err(vec![ParserError::SyntaxError(
                     query_location,
                     "Unable to parse: no rules".into(),

@@ -49,6 +49,7 @@ mod scale_metric;
 
 pub mod partition;
 pub mod routing;
+pub mod selection;
 pub mod state;
 
 // Re-export planner types that callers need for configuring pipeline options.

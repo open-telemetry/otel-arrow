@@ -550,6 +550,12 @@ impl WasmProcessor {
                 records: otap_batch,
             }]);
         }
+        if !self.store.data_mut().check_opl_interest(&otap_batch)? {
+            return Ok(vec![NativeOutput {
+                port: None,
+                records: otap_batch,
+            }]);
+        }
         match self.execution_guard {
             ExecutionGuard::Fuel => {
                 self.store.set_fuel(self.fuel_per_call)?;

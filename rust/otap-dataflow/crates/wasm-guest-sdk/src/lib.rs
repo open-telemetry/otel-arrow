@@ -30,11 +30,13 @@ pub use bindings::{
     otel::otap_dataflow_plugin::{
         host_services::{
             LogLevel, OutputInfo, OutputInfoError, get_output_info, register_number_point_interest,
+            register_opl_selection_interest,
         },
         otel_kernels::{
             AggregationTemporality, AttrScope, MetricType, NumberPointFields, NumberPointFilter,
-            NumberPointMutation, NumberPointSlice, Pdata, clone_pdata, filter_by_attribute_eq,
-            mutate_number_points, pdata_num_rows, read_number_points,
+            NumberPointMutation, NumberPointSlice, OplNumberPointSelection, Pdata, clone_pdata,
+            filter_by_attribute_eq, mutate_number_points, pdata_num_rows,
+            prepare_number_point_selection, read_number_points, select_number_points,
         },
     },
 };

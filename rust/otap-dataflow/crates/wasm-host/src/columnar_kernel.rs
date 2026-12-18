@@ -293,7 +293,6 @@ pub(crate) fn read_number_points(
 
 /// Project `NumberDataPoints` rows matching pre-evaluated metric and datapoint
 /// boolean masks (used by OPL-backed selections and OPL WASM operators).
-#[allow(dead_code)]
 pub(crate) fn read_number_points_with_masks(
     records: &mut OtapArrowRecords,
     metric_mask: Option<&BooleanArray>,

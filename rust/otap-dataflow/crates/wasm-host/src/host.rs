@@ -7,6 +7,9 @@
 //! wasmtime's [`ResourceTable`]. Guests receive only that resource handle and
 //! orchestrate kernels that execute natively here.
 
+use std::cell::RefCell;
+use std::thread::{self, ThreadId};
+
 use arrow::array::{Array, AsArray, BooleanArray, DictionaryArray, StringArray};
 use arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -18,13 +21,20 @@ use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types a
 
 use crate::bindings::otel::otap_dataflow_plugin::host_services::{self, LogLevel};
 use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{
-    self, AttrScope, NumberPointFields, NumberPointFilter, NumberPointMutation, NumberPointSlice,
+    self, AttrScope, MetricType as WitMetricType, NumberPointFields, NumberPointFilter,
+    NumberPointMutation, NumberPointSlice, OplNumberPointSelection,
 };
 use crate::columnar_kernel::{self, ColumnarKernelScratch};
 use crate::processor::WASM_PROCESSOR_URN;
+use otel_arrow_dfe_engine::pdata_context::NodeBindings;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
 use otel_arrow_dfe_pdata::otap::memory::{CountedAllocations, record_batch_pinned_bytes};
+use otel_arrow_dfe_pdata::otlp::metrics::MetricType as PdataMetricType;
+use otel_arrow_dfe_query_engine::pipeline::selection::{
+    MetricSelectionMasks, PreparedMetricSelection,
+};
+use otel_arrow_dfe_query_engine_languages::opl::parser::OplParser;
 use otel_arrow_dfe_telemetry::Level;
 use otel_arrow_dfe_wasm_guest_sdk::HOST_SERVICES_ABI_VERSION;
 
@@ -111,6 +121,69 @@ const MAX_GUEST_CORE_TABLE_ELEMENTS: usize = MAX_GUEST_TABLE_ELEMENTS / MAX_GUES
 /// accounting, and cooperative execution as needed. This cap does not
 /// guarantee pipeline responsiveness.
 const MAX_KERNEL_CALLS_PER_GUEST_CALL: u64 = 100_000;
+/// Maximum number of compiled OPL selections a single plugin instance may hold.
+const MAX_OPL_SELECTIONS: usize = 64;
+
+thread_local! {
+    static LOCAL_OPL_SELECTIONS: RefCell<slotmap::SlotMap<slotmap::DefaultKey, PreparedMetricSelection>> =
+        RefCell::new(slotmap::SlotMap::new());
+}
+
+/// Safe `Send` handle to a thread-local [`PreparedMetricSelection`].
+///
+/// `otel-arrow-dfe-query-engine` plans `!Send` expressions for OTAP's
+/// thread-per-core execution model, whereas `wasmtime::Store::run_concurrent`
+/// requires `HostState: Send + 'static`. Storing the compiled selection in a
+/// thread-local `SlotMap` keeps `HostState` `Send` with zero `unsafe` while
+/// verifying thread affinity at runtime and releasing entries on `Drop`.
+pub(crate) struct LocalOplSelection {
+    key: slotmap::DefaultKey,
+    owner: ThreadId,
+}
+
+impl LocalOplSelection {
+    fn new(selection: PreparedMetricSelection) -> Self {
+        let key = LOCAL_OPL_SELECTIONS.with(|map| map.borrow_mut().insert(selection));
+        Self {
+            key,
+            owner: thread::current().id(),
+        }
+    }
+
+    fn evaluate(
+        &self,
+        records: &OtapArrowRecords,
+    ) -> wasmtime::Result<Option<MetricSelectionMasks>> {
+        if thread::current().id() != self.owner {
+            return Err(wasmtime::Error::msg(
+                "OPL selection evaluated from non-owning thread",
+            ));
+        }
+        LOCAL_OPL_SELECTIONS.with(|map| {
+            let mut map = map.borrow_mut();
+            let sel = map
+                .get_mut(self.key)
+                .ok_or_else(|| wasmtime::Error::msg("missing thread-local OPL selection"))?;
+            sel.evaluate(records)
+                .map_err(|e| wasmtime::Error::msg(format!("OPL selection evaluation failed: {e}")))
+        })
+    }
+}
+
+impl Drop for LocalOplSelection {
+    fn drop(&mut self) {
+        if thread::current().id() == self.owner {
+            let _ = LOCAL_OPL_SELECTIONS.with(|map| map.borrow_mut().remove(self.key));
+        }
+    }
+}
+
+/// Compiled OPL selection entry owned by [`HostState`].
+pub(crate) struct PreparedOplSelection {
+    pub(crate) selection: LocalOplSelection,
+    pub(crate) fields: NumberPointFields,
+}
+
 /// Live pdata handles a `process` call may hold beyond `max_outputs_per_call`.
 ///
 /// The headroom covers the input handle plus one temporary clone, so a guest
@@ -301,6 +374,13 @@ pub struct HostState {
     columnar_scratch: ColumnarKernelScratch,
     /// Optional host-side declarative interest filter registered during `initialize`.
     pub(crate) number_point_interest: Option<NumberPointFilter>,
+    /// Compiled OPL selections created via `prepare-number-point-selection`.
+    pub(crate) opl_selections: Vec<PreparedOplSelection>,
+    /// Optional OPL selection handle registered for host-side passthrough skip.
+    pub(crate) opl_interest: Option<u32>,
+    /// Cached masks evaluated during the pre-WASM interest check for the current batch,
+    /// consumed by `select-number-points` to avoid evaluating OPL predicates twice.
+    pub(crate) cached_opl_masks: Option<(u32, MetricSelectionMasks)>,
     /// Per-instance WASM linear memory ceiling enforced by [`wasmtime::ResourceLimiter`].
     max_memory_bytes: usize,
     /// Accumulator for total host kernel invocations during a single guest call.
@@ -406,6 +486,9 @@ impl HostState {
             id_bitmap_pool: IdBitmapPool::new(),
             columnar_scratch: ColumnarKernelScratch::default(),
             number_point_interest: None,
+            opl_selections: Vec::new(),
+            opl_interest: None,
+            cached_opl_masks: None,
             max_memory_bytes,
             kernel_calls: 0,
             live_pdata: 0,
@@ -778,6 +861,172 @@ impl HostState {
         Ok(())
     }
 
+    fn register_opl_selection_interest(&mut self, selection: u32) -> wasmtime::Result<()> {
+        if (selection as usize) >= self.opl_selections.len() {
+            return Err(wasmtime::Error::msg(format!(
+                "invalid OPL selection handle {selection}"
+            )));
+        }
+        self.opl_interest = Some(selection);
+        Ok(())
+    }
+
+    fn prepare_number_point_selection(
+        &mut self,
+        spec: OplNumberPointSelection,
+    ) -> wasmtime::Result<Result<u32, String>> {
+        if self.opl_selections.len() >= MAX_OPL_SELECTIONS {
+            return Ok(Err(format!(
+                "exceeded max prepared OPL selections ({MAX_OPL_SELECTIONS})"
+            )));
+        }
+        let metric_type = spec.metric_type.map(|mt| match mt {
+            WitMetricType::Gauge => PdataMetricType::Gauge,
+            WitMetricType::Sum => PdataMetricType::Sum,
+            WitMetricType::Histogram => PdataMetricType::Histogram,
+            WitMetricType::ExponentialHistogram => PdataMetricType::ExponentialHistogram,
+            WitMetricType::Summary => PdataMetricType::Summary,
+        });
+        let parse_opl_on_os_thread = |expr: &str| {
+            // `prepare-number-point-selection` runs inside a Wasmtime P3 fiber
+            // whose stack is much smaller than a normal OS thread stack, which
+            // can trip `pest_stack_guard` during OPL parsing. Parsing runs only
+            // once during `initialize`, so offloading the Pest parse to a
+            // short-lived OS thread avoids fiber-stack exhaustion cleanly.
+            let owned = expr.to_owned();
+            thread::spawn(move || {
+                OplParser::parse_logical_expr_with_options(
+                    &owned,
+                    otel_arrow_dfe_query_engine::parser::default_parser_options(),
+                )
+            })
+            .join()
+            .expect("OPL parser thread panicked")
+        };
+        let metric_pred = match spec.metric_predicate.as_deref() {
+            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr) {
+                Ok(parsed) => Some(parsed),
+                Err(errs) => {
+                    return Ok(Err(format!("invalid metric_predicate OPL: {errs:?}")));
+                }
+            },
+            _ => None,
+        };
+        let dp_pred = match spec.datapoint_predicate.as_deref() {
+            Some(expr) if !expr.trim().is_empty() => match parse_opl_on_os_thread(expr) {
+                Ok(parsed) => Some(parsed),
+                Err(errs) => {
+                    return Ok(Err(format!("invalid datapoint_predicate OPL: {errs:?}")));
+                }
+            },
+            _ => None,
+        };
+        let node_bindings = NodeBindings::default();
+        let selection = match PreparedMetricSelection::try_new(
+            metric_type,
+            metric_pred,
+            dp_pred,
+            &node_bindings,
+        ) {
+            Ok(sel) => sel,
+            Err(err) => return Ok(Err(format!("failed to plan OPL selection: {err}"))),
+        };
+        let handle = self.opl_selections.len() as u32;
+        self.opl_selections.push(PreparedOplSelection {
+            selection: LocalOplSelection::new(selection),
+            fields: spec.fields,
+        });
+        Ok(Ok(handle))
+    }
+
+    fn select_number_points(
+        &mut self,
+        data: Resource<HostPdata>,
+        selection_handle: u32,
+    ) -> wasmtime::Result<NumberPointSlice> {
+        self.consume_kernel_call_budget()?;
+        let idx = selection_handle as usize;
+        if idx >= self.opl_selections.len() {
+            return Err(wasmtime::Error::msg(format!(
+                "invalid OPL selection handle {selection_handle}"
+            )));
+        }
+
+        let mut otap_batch = {
+            let entry = self
+                .table
+                .get_mut(&data)
+                .map_err(|e| wasmtime::Error::msg(format!("invalid pdata resource handle: {e}")))?;
+            std::mem::replace(
+                &mut entry.otap_batch,
+                OtapArrowRecords::Metrics(Default::default()),
+            )
+        };
+
+        let cached_masks = match self.cached_opl_masks.take() {
+            Some((h, masks)) if h == selection_handle => Some(masks),
+            _ => None,
+        };
+
+        let fields = self.opl_selections[idx].fields;
+        let masks_res = match cached_masks {
+            Some(masks) => Ok(Some(masks)),
+            None => self.opl_selections[idx].selection.evaluate(&otap_batch),
+        };
+
+        let res = match masks_res {
+            Ok(Some(masks)) => columnar_kernel::read_number_points_with_masks(
+                &mut otap_batch,
+                masks.metric_mask.as_ref(),
+                masks.dp_mask.as_ref(),
+                fields,
+                &mut self.columnar_scratch,
+            )
+            .map_err(|e| wasmtime::Error::msg(format!("select-number-points failed: {e}"))),
+            Ok(None) => Ok(NumberPointSlice {
+                row_indices: Vec::new(),
+                series_hash_lo: Vec::new(),
+                series_hash_hi: Vec::new(),
+                time_unix_nano: Vec::new(),
+                start_time_unix_nano: Vec::new(),
+                value_kind: Vec::new(),
+                value_bits: Vec::new(),
+            }),
+            Err(e) => Err(e),
+        };
+
+        if let Ok(entry) = self.table.get_mut(&data) {
+            entry.otap_batch = otap_batch;
+        }
+        res
+    }
+
+    /// Evaluate the registered OPL interest filter natively before entering WASM.
+    ///
+    /// Returns `Ok(false)` when zero rows match (caller forwards without entering WASM),
+    /// or `Ok(true)` when matching rows exist (caching the masks for `select_number_points`).
+    pub(crate) fn check_opl_interest(
+        &mut self,
+        records: &OtapArrowRecords,
+    ) -> wasmtime::Result<bool> {
+        self.cached_opl_masks = None;
+        let Some(handle) = self.opl_interest else {
+            return Ok(true);
+        };
+        let idx = handle as usize;
+        let Some(entry) = self.opl_selections.get_mut(idx) else {
+            return Ok(true);
+        };
+        match entry.selection.evaluate(records) {
+            Ok(Some(masks)) => {
+                self.cached_opl_masks = Some((handle, masks));
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn read_number_points(
         &mut self,
         data: Resource<HostPdata>,
@@ -1068,6 +1317,21 @@ impl otel_kernels::HostWithStore<HostState> for HasSelf<HostState> {
     ) -> wasmtime::Result<Resource<HostPdata>> {
         accessor.with(|mut access| access.get().mutate_number_points(data, plan))
     }
+
+    async fn prepare_number_point_selection(
+        accessor: &Accessor<HostState, Self>,
+        spec: OplNumberPointSelection,
+    ) -> wasmtime::Result<Result<u32, String>> {
+        accessor.with(|mut access| access.get().prepare_number_point_selection(spec))
+    }
+
+    async fn select_number_points(
+        accessor: &Accessor<HostState, Self>,
+        data: Resource<HostPdata>,
+        selection: u32,
+    ) -> wasmtime::Result<NumberPointSlice> {
+        accessor.with(|mut access| access.get().select_number_points(data, selection))
+    }
 }
 
 impl host_services::HostWithStore<HostState> for HasSelf<HostState> {
@@ -1106,6 +1370,13 @@ impl host_services::HostWithStore<HostState> for HasSelf<HostState> {
         filter: NumberPointFilter,
     ) -> wasmtime::Result<()> {
         accessor.with(|mut access| access.get().register_number_point_interest(filter))
+    }
+
+    async fn register_opl_selection_interest(
+        accessor: &Accessor<HostState, Self>,
+        selection: u32,
+    ) -> wasmtime::Result<()> {
+        accessor.with(|mut access| access.get().register_opl_selection_interest(selection))
     }
 }
 

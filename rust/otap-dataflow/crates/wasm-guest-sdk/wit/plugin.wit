@@ -136,6 +136,27 @@ interface otel-kernels {
         data: pdata,
         plan: number-point-mutation,
     ) -> pdata;
+
+    /// Declarative OPL selection specification over `UnivariateMetrics` and `NumberDataPoints`.
+    /// Compiled once during `initialize` via `prepare-number-point-selection` and executed
+    /// natively on host Arrow batches via `select-number-points`.
+    record opl-number-point-selection {
+        metric-type: option<metric-type>,
+        metric-predicate: option<string>,
+        datapoint-predicate: option<string>,
+        fields: number-point-fields,
+    }
+
+    /// Compile an OPL selection once during initialization and return an opaque handle.
+    prepare-number-point-selection: async func(
+        spec: opl-number-point-selection,
+    ) -> result<u32, string>;
+
+    /// Evaluate a previously prepared OPL selection and project matching typed column slices.
+    select-number-points: async func(
+        data: borrow<pdata>,
+        selection: u32,
+    ) -> number-point-slice;
 }
 
 /// Processor plugin export.
@@ -335,6 +356,10 @@ interface host-services {
     /// before invoking `process`; batches with zero matching rows are forwarded
     /// directly without entering the WASM guest.
     register-number-point-interest: async func(filter: number-point-filter);
+
+    /// Register a prepared OPL selection handle (from `prepare-number-point-selection`)
+    /// as the host-side interest filter so batches with zero matching rows skip WASM.
+    register-opl-selection-interest: async func(selection: u32);
 }
 
 /// Plugin initialization, exported by every plugin so the host can drive
