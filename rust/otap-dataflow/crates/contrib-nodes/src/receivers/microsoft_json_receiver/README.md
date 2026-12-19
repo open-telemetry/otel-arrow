@@ -123,9 +123,12 @@ runtime policy.
 | Cumulative emitted data and final intermediate JSON size | 3 MiB |
 | Distinct resource plus log attributes per event | 8,192 |
 
-Work accounting includes inspected bytes, rule/path comparisons and emitted
-data. Fan-out and overwritten destinations consume the cumulative output
-budget too. The output budget is deliberately conservative: an event can be
+Work accounting includes inspected bytes, rule/path comparisons, every configured
+header probe (including missing headers) and emitted data. Fan-out and overwritten
+destinations consume the cumulative output budget too. Severity destinations
+reserve both number and text; combined scope destinations conservatively reserve
+space for both strings, including an empty version.
+The output budget is deliberately conservative: an event can be
 refused before its final representation reaches 3 MiB. The configured
 `max_event_size` additionally caps the compact source JSON representation.
 When omitted, it does not impose an input cap equal to the output budget;

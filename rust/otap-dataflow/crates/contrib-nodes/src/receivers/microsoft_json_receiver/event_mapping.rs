@@ -233,6 +233,7 @@ impl CompiledEndpoint {
         }
         for mapping in &self.config.header_mappings {
             let header = &mapping.header;
+            state.budget.charge(header.len().saturating_add(1))?;
             if let Some(value) = context.headers.get(header) {
                 let replacement;
                 let value = if header == "apikey"
@@ -724,7 +725,8 @@ impl Mapper<'_> {
                 let (number, text) = map
                     .get(&key)
                     .map_or((0, "UNSPECIFIED"), |e| (e.number, e.text.as_str()));
-                self.reserve_output_bytes(json_size(&text, self.remaining)?)?;
+                let bytes = json_size(&number, self.remaining)? + json_size(&text, self.remaining)?;
+                self.reserve_output_bytes(bytes)?;
                 self.output.severity_number = Some(number);
                 self.output.severity_text = Some(text.to_owned());
             }
@@ -737,6 +739,8 @@ impl Mapper<'_> {
                     ScopeField::Name => self.output.scope_name = Some(raw.to_owned()),
                     ScopeField::Version => self.output.scope_version = Some(raw.to_owned()),
                     ScopeField::NameVersion => {
+                        // Splitting adds a second pair of JSON quotes, even for an empty version.
+                        self.reserve_output_bytes(2)?;
                         let (name, version) = match split {
                             Some(ScopeSplit::LastChar(separator)) => {
                                 raw.rsplit_once(separator.as_str()).unwrap_or((raw, ""))

@@ -3047,6 +3047,147 @@ fn cumulative_output_budget_has_an_exact_boundary() {
     }
 }
 
+/// Scenario: configured headers are absent from an otherwise empty request.
+/// Guarantees: every missing-header probe consumes per-event work, independently of the field-rule limit.
+#[test]
+fn missing_header_probes_consume_work_budget() {
+    let event = json!({});
+    let mut baseline = endpoint("{}");
+    baseline.limits.work = 512;
+    assert!(matches!(
+        baseline.map_event(&event, &MappingContext::default()),
+        Ok(MappingOutcome::Accepted(_))
+    ));
+
+    let config = serde_json::from_value(json!({
+        "header_mappings": (0..1024).map(|index| json!({
+            "header": format!("missing-{index}"),
+            "target": {"kind": "attribute", "key": "unused"}
+        })).collect::<Vec<_>>()
+    }))
+    .expect("config");
+    let mut ep = CompiledEndpoint::with_limits(
+        &config,
+        None,
+        &no_environment,
+        Limits {
+            rules: 1,
+            ..Limits::default()
+        },
+    )
+    .expect("compile");
+    ep.limits.work = 512;
+    assert_eq!(
+        ep.map_event(&event, &MappingContext::default()),
+        Err(MappingError::Limit("traversal work"))
+    );
+    ep.limits.work = Limits::default().work;
+    assert!(accepted(&ep, event).attributes.is_empty());
+}
+
+/// Scenario: repeated configured or fallback severity writes overwrite one small final record.
+/// Guarantees: every write reserves both the number and text, accepting the exact cumulative boundary and rejecting one byte less.
+#[test]
+fn severity_output_budget_includes_number_and_text() {
+    let writes = 64;
+    let target = json!({
+        "kind": "severity",
+        "map": {"9": {"number": 24, "text": "INFO"}}
+    });
+    let config = serde_json::from_value(json!({
+        "rules": [{
+            "path": "value",
+            "target": target,
+            "also": (1..writes).map(|_| json!({"target": target})).collect::<Vec<_>>()
+        }]
+    }))
+    .expect("config");
+    let empty = json_size(&MappedLog::default(), usize::MAX).expect("empty size");
+    for (value, number, text) in [(json!(9), 24, "INFO"), (json!("unknown"), 0, "UNSPECIFIED")] {
+        let emitted = json_size(&number, usize::MAX).expect("number size")
+            + json_size(&text, usize::MAX).expect("text size");
+        let boundary = empty + writes * emitted;
+        for limit in [boundary, boundary - 1] {
+            let ep = CompiledEndpoint::with_limits(
+                &config,
+                None,
+                &no_environment,
+                Limits {
+                    output_bytes: limit,
+                    ..Limits::default()
+                },
+            )
+            .expect("compile");
+            let outcome = ep.map_event(&json!({"value": value}), &MappingContext::default());
+            if limit == boundary {
+                let MappingOutcome::Accepted(log) = outcome.expect("exact boundary") else {
+                    panic!("expected acceptance");
+                };
+                assert_eq!(log.severity_number, Some(number));
+                assert_eq!(log.severity_text.as_deref(), Some(text));
+                assert!(json_size(&log, usize::MAX).expect("final size") < boundary - 1);
+            } else {
+                assert_eq!(outcome, Err(MappingError::Limit("output bytes")));
+            }
+        }
+    }
+}
+
+/// Scenario: repeated scope writes emit one string or an unsplit name with an empty version.
+/// Guarantees: combined destinations reserve both JSON strings, while name-only and version-only accounting remains unchanged.
+#[test]
+fn scope_output_budget_includes_both_strings() {
+    let writes = 64;
+    let empty = json_size(&MappedLog::default(), usize::MAX).expect("empty size");
+    for (field, name, version) in [
+        ("name", Some("SDK"), None),
+        ("version", None, Some("SDK")),
+        ("name_version", Some("SDK"), Some("")),
+    ] {
+        let target = json!({"kind": "scope", "field": field});
+        let config = serde_json::from_value(json!({
+            "rules": [{
+                "path": "value",
+                "target": target,
+                "also": (1..writes).map(|_| json!({"target": target})).collect::<Vec<_>>()
+            }]
+        }))
+        .expect("config");
+        let emitted = name
+            .into_iter()
+            .chain(version)
+            .map(|value| json_size(&value, usize::MAX).expect("scope size"))
+            .sum::<usize>();
+        let boundary = empty + writes * emitted;
+        for limit in [boundary, boundary - 1] {
+            let ep = CompiledEndpoint::with_limits(
+                &config,
+                None,
+                &no_environment,
+                Limits {
+                    output_bytes: limit,
+                    ..Limits::default()
+                },
+            )
+            .expect("compile");
+            let outcome = ep.map_event(&json!({"value": "SDK"}), &MappingContext::default());
+            if limit == boundary {
+                let MappingOutcome::Accepted(log) = outcome.expect("exact boundary") else {
+                    panic!("expected acceptance");
+                };
+                assert_eq!(log.scope_name.as_deref(), name);
+                assert_eq!(log.scope_version.as_deref(), version);
+                assert!(json_size(&log, usize::MAX).expect("final size") < boundary - 1);
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(MappingError::Limit("output bytes" | "serialized bytes"))
+                ));
+            }
+        }
+    }
+}
+
 /// Scenario: individually valid required defaults together exceed the logical event's node budget.
 /// Guarantees: expansion fails during injection instead of constructing all defaults and checking only after mapping.
 #[test]
