@@ -363,7 +363,13 @@ impl Request<'_, '_> {
         {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(response_id, false, None)
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
+            response_id,
+            false,
+            None,
+        )
     }
 
     /// Encode an empty, completed optimized enumeration without advertising event delivery.
@@ -375,7 +381,13 @@ impl Request<'_, '_> {
         if self.action != Action::Enumerate {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(response_id, true, None)
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
+            response_id,
+            true,
+            None,
+        )
     }
 
     /// Encode the configured subscription for an authenticated, authorized source.
@@ -399,7 +411,9 @@ impl Request<'_, '_> {
         if self.action != Action::Enumerate {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
             response_id,
             true,
             Some((advertisement, issuer_thumbprint, subscribe_id, bookmark)),
@@ -407,7 +421,8 @@ impl Request<'_, '_> {
     }
 
     fn encode_response(
-        &self,
+        message_id: &str,
+        max_response_bytes: usize,
         response_id: Uuid,
         enumeration: bool,
         subscription: Option<(&Advertisement, &[u8; 20], Uuid, Option<&bookmark::Bookmark>)>,
@@ -417,9 +432,7 @@ impl Request<'_, '_> {
         // the response byte limit, then check the exact wire size.
         let mut writer = Writer::new(BoundedXml {
             bytes: Vec::new(),
-            limit: self
-                .max_response_bytes
-                .saturating_add(self.max_response_bytes / 2),
+            limit: max_response_bytes.saturating_add(max_response_bytes / 2),
         });
         let result = (|| -> io::Result<()> {
             let mut envelope = BytesStart::new("s:Envelope");
@@ -434,7 +447,7 @@ impl Request<'_, '_> {
                 ),
                 ("a:MessageID", &format!("uuid:{response_id}")),
                 ("a:To", ANONYMOUS),
-                ("a:RelatesTo", self.message_id()),
+                ("a:RelatesTo", message_id),
             ] {
                 writer.write_event(Event::Start(BytesStart::new(name)))?;
                 write_escaped_text(writer.get_mut(), value)?;
@@ -479,7 +492,7 @@ impl Request<'_, '_> {
             .checked_mul(2)
             .and_then(|size| size.checked_add(2))
             .ok_or(Error::TooLarge)?;
-        if size > self.max_response_bytes {
+        if size > max_response_bytes {
             return Err(Error::TooLarge);
         }
         let mut body = Vec::with_capacity(size);

@@ -16,7 +16,7 @@
 //! activation remains separate from serialization.
 
 use super::{
-    ADDRESSING, ANONYMOUS, BoundedXml, EVENTING, SOAP, WSMAN, bookmark::Bookmark,
+    ADDRESSING, ANONYMOUS, BoundedXml, EVENTING, Error, Request, SOAP, WSMAN, bookmark::Bookmark,
     write_escaped_text,
 };
 use crate::receivers::windows_event_forwarding_receiver::config::{
@@ -99,6 +99,27 @@ impl Advertisement {
     #[must_use]
     pub fn public_origin(&self) -> &url::Origin {
         &self.public_origin
+    }
+
+    /// Check that a candidate can be resumed within the configured server response limit.
+    ///
+    /// Reserve a UUID URN for future enumeration correlation. Longer MessageIDs
+    /// or a smaller peer MaxEnvelopeSize can still reject an individual request.
+    /// Use the real encoder to include namespace expansion, subscription settings,
+    /// UTF-16 encoding, and the BOM. UUID and issuer values have fixed wire widths.
+    pub(crate) fn validate_bookmark(
+        &self,
+        bookmark: &Bookmark,
+        max_response_bytes: usize,
+    ) -> Result<(), Error> {
+        Request::encode_response(
+            "urn:uuid:00000000-0000-0000-0000-000000000000",
+            max_response_bytes,
+            Uuid::nil(),
+            true,
+            Some((self, &[0; 20], Uuid::nil(), Some(bookmark))),
+        )
+        .map(|_| ())
     }
 
     pub(super) fn write(
@@ -351,7 +372,7 @@ mod tests {
     }
 
     /// Scenario: a committed opaque bookmark is advertised under both initial-read policies.
-    /// Guarantees: namespace-complete markup overrides initial policy and obeys the exact UTF-16/BOM limit.
+    /// Guarantees: admission preflight and advertisement agree at the exact UTF-16/BOM limit under both policies.
     #[test]
     fn advertises_bounded_resume_bookmarks() {
         let bookmark_xml = format!(
@@ -362,7 +383,10 @@ mod tests {
             Bookmark::from_node(document.root_element().first_element_child().unwrap(), 4096)
                 .unwrap();
         let mut config = config();
-        let xml = enumerate_xml();
+        let xml = enumerate_xml().replace(
+            "uuid:request&amp;&#13;",
+            "urn:uuid:00000000-0000-0000-0000-000000000000",
+        );
         let envelope = Envelope::parse(&xml, 8192, 128).unwrap();
         for mode in [InitialRead::NewEvents, InitialRead::AllExistingEvents] {
             config.subscriptions[0].initial_read = mode;
@@ -382,6 +406,13 @@ mod tests {
             let bytes = encode(32768).unwrap();
             assert_eq!(encode(bytes.len()).unwrap(), bytes);
             assert!(matches!(encode(bytes.len() - 1), Err(Error::TooLarge)));
+            advertisement
+                .validate_bookmark(&bookmark, bytes.len())
+                .unwrap();
+            assert!(matches!(
+                advertisement.validate_bookmark(&bookmark, bytes.len() - 1),
+                Err(Error::TooLarge)
+            ));
             let xml = decode_body(&bytes, Encoding::Utf16Le, 32768).unwrap();
             let document = crate::common::xml::Document::parse(&xml).unwrap();
             let bookmarks: Vec<_> = document
