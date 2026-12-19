@@ -45,6 +45,11 @@ const fn default_max_segment_open_duration() -> Duration {
     Duration::from_secs(1)
 }
 
+/// Default WAL sync interval (25 milliseconds).
+const fn default_wal_flush_interval() -> Duration {
+    Duration::from_millis(25)
+}
+
 /// Default initial retry interval (1 second).
 const fn default_initial_retry_interval() -> Duration {
     Duration::from_secs(1)
@@ -152,6 +157,12 @@ pub struct DurableBufferConfig {
     )]
     pub max_segment_open_duration: Duration,
 
+    /// How often appending a bundle triggers a write-ahead log sync (default: 25ms).
+    /// Set `0s` to sync on every append before acknowledging the bundle. With a
+    /// nonzero interval, a bundle can be acknowledged before it is synced.
+    #[serde(with = "humantime_serde", default = "default_wal_flush_interval")]
+    pub wal_flush_interval: Duration,
+
     // --- Retry Configuration ------------------------------------------------
     /// Initial retry delay after first NACK (default: 1s).
     ///
@@ -251,6 +262,33 @@ mod tests {
         assert_eq!(config.max_retry_interval, Duration::from_secs(30));
         assert!((config.retry_multiplier - 2.0).abs() < f64::EPSILON);
         assert_eq!(config.max_in_flight, 1000);
+    }
+
+    /// Scenario: The WAL interval is omitted, zero, a nonzero duration, or malformed.
+    /// Guarantees: Omitting the interval keeps Quiver's default, explicit values reach the storage engine, and an invalid interval is rejected.
+    #[test]
+    fn wal_flush_interval_reaches_quiver() {
+        for (interval, expected) in [
+            (
+                None,
+                otel_arrow_dfe_quiver::QuiverConfig::default()
+                    .wal
+                    .flush_interval,
+            ),
+            (Some("0s"), Duration::ZERO),
+            (Some("100ms"), Duration::from_millis(100)),
+        ] {
+            let mut json = serde_json::json!({"path": "/tmp/test"});
+            if let Some(value) = interval {
+                json["wal_flush_interval"] = value.into();
+            }
+            let config = serde_json::from_value(json).unwrap();
+            let quiver = super::super::DurableBuffer::build_quiver_config(&config);
+            assert_eq!(quiver.wal.flush_interval, expected);
+        }
+
+        let json = r#"{"path": "/tmp/test", "wal_flush_interval": "invalid"}"#;
+        assert!(serde_json::from_str::<DurableBufferConfig>(json).is_err());
     }
 
     #[test]
