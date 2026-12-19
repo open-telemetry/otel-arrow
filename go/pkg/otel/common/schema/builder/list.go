@@ -67,6 +67,14 @@ func (lb *ListBuilder) Reserve(numItems int) {
 	if numItems > 0 && lb.updateRequest != nil {
 		lb.transformNode.RemoveOptional()
 		lb.updateRequest.Inc(&update.NewFieldEvent{FieldName: lb.transformNode.Path()})
+
+		// The element field is about to receive numItems values, regardless
+		// of what those values are (e.g. an all-zero bucket_counts list), so
+		// it must be promoted along with the list itself.
+		elemNode := lb.transformNode.Children[0]
+		elemNode.RemoveOptional()
+		lb.updateRequest.Inc(&update.NewFieldEvent{FieldName: elemNode.Path()})
+
 		lb.updateRequest = nil // No need to report this again.
 	}
 }
