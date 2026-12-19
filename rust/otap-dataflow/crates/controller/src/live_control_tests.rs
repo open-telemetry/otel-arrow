@@ -13815,3 +13815,124 @@ async fn global_shutdown_retries_late_observability_with_its_phase_deadline() {
     assert_eq!(Some(actual), deadline);
     assert!(runtime.take_runtime_error().is_none());
 }
+
+/// Scenario: a producer is still active when its global shutdown completion grace expires.
+/// Guarantees: both run modes wake with an error and flush observability despite the stalled producer.
+#[test]
+fn global_shutdown_releases_stalled_producer_waits() {
+    for parked in [true, false] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        let (sender, _rx) = notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            key.clone(),
+            sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let guard = runtime.hold_controller_telemetry();
+        let obs_key = deployed_key(
+            SYSTEM_PIPELINE_GROUP_ID,
+            SYSTEM_OBSERVABILITY_PIPELINE_ID,
+            1,
+            0,
+        );
+        let (obs_sender, obs_rx) = deadline_notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            obs_key.clone(),
+            obs_sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        {
+            let mut state = runtime.state.lock().expect("state");
+            state.producer_drain_wait_started = Some(started_tx);
+            state.global_shutdown_deadline =
+                Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+        }
+        let (started, released, retry, handoff, flush, still_active) = thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                if parked {
+                    runtime.wait_until_global_shutdown_drains_or_released();
+                } else {
+                    runtime.wait_until_all_producer_instances_exit();
+                }
+                let _ = done_tx.send(());
+            });
+            let started = started_rx.recv_timeout(Duration::from_secs(30));
+            runtime.request_shutdown_all(60).expect("dispatch shutdown");
+            let released = done_rx.recv_timeout(Duration::from_secs(30));
+            let retry = runtime.can_retry_observability_shutdown();
+            let handoff = Instant::now();
+            drop(guard);
+            let flush = obs_rx.recv_timeout(Duration::from_secs(30));
+            runtime.note_instance_exit(obs_key, RuntimeInstanceExit::Success);
+            let still_active = !runtime.all_instances_exited();
+            runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+            waiter.join().expect("controller waiter");
+            (started, released, retry, handoff, flush, still_active)
+        });
+        assert!(runtime.wait_for_global_shutdown_completion());
+        started.expect("controller entered the producer wait");
+        released.expect("completion timeout must wake the controller");
+        assert!(retry, "a stalled producer must not prevent a handoff retry");
+        assert!(flush.expect("observability must flush").1 >= handoff + Duration::from_secs(60));
+        assert!(still_active);
+        assert!(
+            runtime
+                .take_runtime_error()
+                .expect("timeout error")
+                .to_string()
+                .contains("timed out")
+        );
+    }
+}
+
+/// Scenario: observability's full queue rejects shutdown until after its completion grace.
+/// Guarantees: the final wait is released and a retry reuses the expired deadline without replacing the first error.
+#[test]
+fn global_shutdown_bounds_stalled_observability_and_preserves_first_error() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key(
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        0,
+        0,
+    );
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill queue");
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        Arc::new(sender),
+        RuntimeInstanceLifecycle::Active,
+    );
+    let deadline = Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE;
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.observability_shutdown_deadline = Some(deadline);
+        state.first_error = Some("initiating failure".into());
+    }
+    runtime.request_shutdown_all(60).expect("shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+    assert!(runtime.state.lock().expect("state").instance_wait_released);
+    runtime.request_shutdown_all(120).expect("repeat shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::Shutdown { deadline: actual, .. }) if actual == deadline
+    ));
+    let state = runtime.state.lock().expect("state");
+    assert_eq!(state.observability_shutdown_deadline, Some(deadline));
+    assert_eq!(state.first_error.as_deref(), Some("initiating failure"));
+    drop(state);
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+}

@@ -2251,8 +2251,8 @@ impl<
     /// dispatch boundary: instances that already accepted shutdown have released
     /// their retained control sender and are skipped by later calls. When the
     /// system observability pipeline is active, producer pipelines are signaled
-    /// and awaited first so their final telemetry reaches the internal receiver
-    /// before that receiver is shut down.
+    /// and awaited through their completion grace. On timeout the controller
+    /// reports failure but still flushes telemetry already received.
     pub(super) fn request_shutdown_all(
         self: &Arc<Self>,
         timeout_secs: u64,
@@ -2348,6 +2348,11 @@ impl<
                             shutdown_timeout,
                         );
                     }));
+                    if completion.is_err() {
+                        runtime.record_async_global_shutdown_failure(
+                            "global shutdown coordinator panicked".to_owned(),
+                        );
+                    }
                     runtime.finish_global_shutdown_coordinator();
                     if let Err(payload) = completion {
                         std::panic::resume_unwind(payload);
@@ -2438,23 +2443,8 @@ impl<
             ));
         }
 
-        let active_producers = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .active_producer_keys()
-                .map(deployed_instance_label)
-                .collect::<Vec<_>>()
-        };
-        if !active_producers.is_empty() {
-            self.record_async_global_shutdown_failure(format!(
-                "system observability remains active because producer shutdown timed out: {}",
-                active_producers.join("; ")
-            ));
-            return;
-        }
+        // A stalled producer has exhausted its grace. Still give observability
+        // a bounded final flush before its supporting services are stopped.
         if observability_keys.is_empty() {
             return;
         }
@@ -2569,6 +2559,16 @@ impl<
         if state.first_error.is_none() {
             state.first_error = Some(message);
         }
+        // If the coordinator could not start, producers still own their
+        // remaining grace. The main thread bounds that wait itself.
+        if !state.has_pending_producer_work()
+            || state
+                .global_shutdown_deadline
+                .is_some_and(|drain| Instant::now() >= pipeline_shutdown_completion_deadline(drain))
+        {
+            state.instance_wait_released = true;
+        }
+        self.state_changed.notify_all();
     }
 
     /// Starts a tracked shutdown operation for one logical pipeline.
@@ -2709,22 +2709,45 @@ impl<
     /// instances. Standard engine mode must remain alive for live-control
     /// operations even when it starts empty or the last pipeline stops.
     pub(crate) fn wait_until_global_shutdown_drains_or_released(&self) {
+        let _ = self.wait_for_producer_drain(true);
+    }
+
+    /// Returns whether a fatal release interrupted the drain with producers still pending.
+    fn wait_for_producer_drain(&self, require_shutdown: bool) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next_retry = Instant::now();
         while !state.instance_wait_released
-            && (!state.global_shutdown_requested || state.has_pending_producer_work())
+            && ((require_shutdown && !state.global_shutdown_requested)
+                || state.has_pending_producer_work())
         {
             #[cfg(test)]
             if let Some(started) = state.producer_drain_wait_started.take() {
                 let _ = started.send(());
             }
-            state = self
-                .state_changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // If the coordinator failed to start or panicked, no worker remains
+            // to retry full queues or wake us at the original completion deadline.
+            if state.global_shutdown_requested
+                && state.global_shutdown_coordinators == 0
+                && let Some(drain) = state.global_shutdown_deadline
+            {
+                let deadline = pipeline_shutdown_completion_deadline(drain);
+                if Instant::now() >= deadline {
+                    state.instance_wait_released = true;
+                    self.state_changed.notify_all();
+                    break;
+                }
+                state = self.wait_for_shutdown_progress(state, deadline, &mut next_retry);
+            } else {
+                state = self
+                    .state_changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
+        state.has_pending_producer_work()
     }
 
     /// Releases [`wait_until_all_instances_exit`](Self::wait_until_all_instances_exit)
@@ -2751,23 +2774,8 @@ impl<
     /// The system observability pipeline is deliberately excluded because it
     /// must remain alive to consume terminal telemetry from those producers.
     pub(crate) fn wait_until_all_producer_instances_exit(self: &Arc<Self>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while state.has_pending_producer_work() && !state.instance_wait_released {
-            #[cfg(test)]
-            if let Some(started) = state.producer_drain_wait_started.take() {
-                let _ = started.send(());
-            }
-            state = self
-                .state_changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        if state.has_pending_producer_work() {
+        if self.wait_for_producer_drain(false) {
             // A full control queue may have rejected the initial fatal shutdown.
-            drop(state);
             let _ = self.request_shutdown_all(10);
             let state = self
                 .state
