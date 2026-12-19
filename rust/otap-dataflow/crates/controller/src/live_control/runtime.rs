@@ -259,6 +259,7 @@ impl<
         let codecs_config = deployment.resolved.codecs.clone();
         let rate_limiter_policies = deployment.resolved.policies.rate_limiters.clone();
         let rate_limiter_scope = deployment.resolved.policies.rate_limiter_scope.clone();
+        let inherited_extensions = deployment.inherited_extensions.clone();
         let pipeline_config = deployment.resolved.pipeline.clone();
         let (runtime_ctrl_msg_tx, runtime_ctrl_msg_rx) =
             runtime_ctrl_msg_channel(channel_capacity_policy.control.pipeline);
@@ -332,6 +333,7 @@ impl<
                         codecs_config,
                         rate_limiter_policies,
                         rate_limiter_scope,
+                        inherited_extensions,
                         telemetry_reporting_interval,
                         pipeline_factory,
                         pipeline_ctx,

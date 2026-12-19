@@ -601,10 +601,11 @@ effect.
   (`fetch_lock`) bounds the startup thundering herd to N concurrent acquisitions
   (one per core) but does not eliminate it; the per-core jitter and backoff (see
   [Refresh Loop](#refresh-loop)) keep those uncoordinated loops from realigning.
-  A future move to group/engine scope would share one instance across cores
-  without code changes (see
+  Declare the extension at group or engine scope to share one cache and
+  refresh loop across cores (see
   [Extension Scopes](../../../../docs/extension-requirements.md#extension-scopes)).
-- **Runtime discipline.** The refresh loop runs on the per-core async runtime;
+- **Runtime discipline.** At pipeline scope, the refresh loop runs on the
+  per-core async runtime;
   all token I/O is async (`reqwest` HTTP), so it never blocks other futures on
   the core. TLS handshakes and JWT signing for the `jwt-bearer` grant happen only
   on the background loop or slow path, never on the data-path hot path.
@@ -646,12 +647,6 @@ OAuth-specific coverage:
 3. **Identity/scope hot-swap.** Should `ExtensionControlMsg::Config` rebuild
    `Auth` in place (new client / scopes) instead of requiring an extension
    restart?
-
-## Future Work
-
-- **Broader extension scope.** Hoist to group/engine scope for genuine
-  cross-core token-cache sharing (see
-  [Extension Scopes](../../../../docs/extension-requirements.md#extension-scopes)).
 
 ## References
 

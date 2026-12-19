@@ -261,16 +261,27 @@ mod tests {
         assert_eq!(decoded, config);
     }
 
-    /// Scenario: a node config contains credential header values.
-    /// Guarantees: `show_config` redacts them so the raw credential never
-    /// appears in the response body.
+    /// Scenario: engine extensions, group extensions, and nodes carry authorization headers.
+    /// Guarantees: `show_config` preserves each header key but never returns its raw value.
     #[tokio::test]
     async fn show_config_redacts_credential_header_values() {
         let yaml = r#"
 version: otel_dataflow/v1
 engine: {}
+extensions:
+  auth:
+    type: "urn:test:extension:auth"
+    config:
+      headers:
+        authorization: "Bearer engine-secret"
 groups:
   default:
+    extensions:
+      auth:
+        type: "urn:test:extension:auth"
+        config:
+          headers:
+            authorization: "Bearer group-secret"
     pipelines:
       main:
         nodes:
@@ -298,15 +309,29 @@ groups:
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body should collect");
-        let text = String::from_utf8(body.to_vec()).expect("config body is utf-8");
-        assert!(
-            !text.contains("Bearer super-secret-token"),
-            "raw credential must not appear in the config response: {text}"
-        );
-        assert!(
-            text.contains("[REDACTED]"),
-            "redacted placeholder should appear in the config response: {text}"
-        );
+        let text = std::str::from_utf8(&body).expect("config body is utf-8");
+        for credential in [
+            "Bearer super-secret-token",
+            "Bearer engine-secret",
+            "Bearer group-secret",
+        ] {
+            assert!(
+                !text.contains(credential),
+                "credential leaked in config response"
+            );
+        }
+        let snapshot: serde_json::Value = serde_json::from_str(text).expect("config body is JSON");
+        let group = &snapshot["groups"]["default"];
+        for component in [
+            &snapshot["extensions"]["auth"],
+            &group["extensions"]["auth"],
+            &group["pipelines"]["main"]["nodes"]["exporter"],
+        ] {
+            assert_eq!(
+                component["config"]["headers"]["authorization"],
+                "[REDACTED]"
+            );
+        }
     }
 
     /// Scenario: the active control plane does not support full config

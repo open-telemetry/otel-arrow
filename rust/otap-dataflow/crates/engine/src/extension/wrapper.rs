@@ -185,10 +185,8 @@ pub enum ExtensionVariant {
     /// `!Send` variant scheduled onto the host `LocalRuntime`.
     Local,
     /// `Send` variant runnable on multi-threaded executors.
-    /// Whether an extension is shared between pipelines or not
-    /// is a separate concern that will be handled by the scope
-    /// that the extension is declared in. Currently only pipeline
-    /// scope is supported.
+    /// Engine and group declarations share this variant with descendants;
+    /// pipeline declarations remain per pipeline instance.
     Shared,
 }
 
@@ -573,6 +571,27 @@ impl ExtensionWrapper {
         })
     }
 
+    /// Inspect the probe without consuming it before the host starts.
+    pub(crate) fn readiness_timeout(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Local {
+                lifecycle:
+                    ExtensionLifecycle::Active {
+                        readiness_probe, ..
+                    },
+                ..
+            }
+            | Self::Shared {
+                lifecycle:
+                    ExtensionLifecycle::Active {
+                        readiness_probe, ..
+                    },
+                ..
+            } => readiness_probe.as_ref().map(|probe| probe.timeout()),
+            _ => None,
+        }
+    }
+
     /// Takes the readiness probe placed on this variant when its
     /// extension opted in. Single-use; returns `None` for passive
     /// extensions and for variants that did not opt in.
@@ -835,7 +854,7 @@ impl ExtensionBundle {
     }
 }
 
-fn wire_variant_telemetry(
+pub(super) fn wire_variant_telemetry(
     mut w: ExtensionWrapper,
     extension_id: ExtensionId,
     variant: ExtensionVariant,

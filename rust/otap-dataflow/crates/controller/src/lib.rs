@@ -80,6 +80,9 @@ use otel_arrow_dfe_engine::entity_context::{
     node_entity_key, pipeline_entity_key, set_pipeline_entity_key,
 };
 use otel_arrow_dfe_engine::error::Error as EngineError;
+use otel_arrow_dfe_engine::extension::scope::{
+    ExtensionScopeRegistry, InheritedExtensionRegistrations,
+};
 use otel_arrow_dfe_engine::listener_group::ListenerGroupSnapshot;
 use otel_arrow_dfe_engine::memory_limiter::{
     EffectiveMemoryLimiter, MemoryLimiterTick, MemoryPressureBehaviorConfig, MemoryPressureChanged,
@@ -1753,6 +1756,7 @@ impl<
         };
         let observability_deployment = LogicalPipelineDeployment::new(
             observability_pipeline,
+            InheritedExtensionRegistrations::default(),
             Arc::clone(&context.bindings),
             0,
             observability_placement,
@@ -1766,6 +1770,7 @@ impl<
             obs_state_handle.clone(),
             engine_evt_reporter.clone(),
             metrics_reporter.clone(),
+            ExtensionScopeRegistry::default(),
             declared_topics,
             context.runtime_requirements,
             Arc::clone(&context.bindings),
@@ -1841,6 +1846,11 @@ impl<
             move |cancellation_token| obs_state_store_runtime.run(cancellation_token),
         )?;
 
+        runtime.register_launched_instance(observability_pipeline_handle);
+        // Declare this guard before the metrics task so early returns join that
+        // task and hand off its final sample before observability can stop.
+        let mut extension_scopes = runtime.extension_scopes(controller_telemetry_guard);
+
         // Start the engine-wide metrics collection task.
         // This samples engine-level metrics (e.g. RSS) on a fixed interval and
         // reports them once per engine, rather than duplicating across pipelines.
@@ -1894,13 +1904,17 @@ impl<
             },
         )?;
 
-        runtime.register_launched_instance(observability_pipeline_handle);
+        extension_scopes.start(&engine_config)?;
 
         'bootstrap: for (pipeline_entry, pipeline_placement) in
             pipelines.iter().zip(placement_snapshot.pipelines.iter())
         {
             let deployment = LogicalPipelineDeployment::new(
                 pipeline_entry.clone(),
+                runtime.inherited_extensions_for_pipeline(
+                    &pipeline_entry.pipeline_group_id,
+                    &pipeline_entry.pipeline,
+                ),
                 Arc::clone(&context.bindings),
                 0,
                 pipeline_placement.clone(),
@@ -1999,6 +2013,7 @@ impl<
         let controller_extension_handles = match extension_start {
             Ok(handles) => handles,
             Err(err) => {
+                extension_scopes.drain_consumers();
                 if let Some(handle) = memory_limiter_handle
                     && let Err(stop_err) = handle.shutdown_and_join()
                 {
@@ -2016,7 +2031,8 @@ impl<
                         );
                     }
                 }
-                drop(controller_telemetry_guard);
+                // Preserve the controller extension's startup error.
+                let _ = extension_scopes.shutdown();
                 // A concurrent shutdown may have given up on the guard but not
                 // yet released the coordinator slot needed for the final flush.
                 let _ = runtime.wait_for_global_shutdown_completion();
@@ -2085,6 +2101,9 @@ impl<
         if run_mode == RunMode::ParkMainThread {
             runtime.wait_until_global_shutdown_drains_or_released();
         }
+        // A provider failure releases the parked controller before dispatch.
+        // Do not spend the producer deadline joining controller extensions.
+        extension_scopes.drain_consumers();
         // A failure that initiated shutdown takes precedence over errors from teardown.
         let initiating_pipeline_error = runtime.take_runtime_error();
 
@@ -2112,7 +2131,7 @@ impl<
                 );
             }
         }
-        drop(controller_telemetry_guard);
+        let scope_error = extension_scopes.shutdown().err();
 
         let mut shutdown_error = None;
         if run_mode == RunMode::ShutdownWhenDone {
@@ -2170,6 +2189,7 @@ impl<
             .transpose();
 
         if let Some(err) = initiating_pipeline_error
+            .or(scope_error)
             .or(shutdown_error)
             .or(memory_limiter_error)
         {
@@ -2894,6 +2914,7 @@ impl<
         codecs_config: ResolvedCodecsConfig,
         rate_limiter_policies: BTreeMap<String, RateLimiterPolicy>,
         rate_limiter_scope: Option<otel_arrow_dfe_config::policy::RateLimiterDeclarationScope>,
+        inherited_extensions: InheritedExtensionRegistrations,
         telemetry_reporting_interval: Duration,
         pipeline_factory: &'static PipelineFactory<PData>,
         pipeline_context: PipelineContext,
@@ -2951,7 +2972,7 @@ impl<
                 .map(|(settings, _)| settings)
                 .cloned();
             let mut runtime_pipeline = pipeline_factory
-                .build(
+                .build_with_inherited_extensions(
                     pipeline_context.clone(),
                     pipeline_config.clone(),
                     channel_capacity_policy,
@@ -2960,6 +2981,7 @@ impl<
                     rate_limiter_policies,
                     rate_limiter_scope,
                     internal_telemetry_settings,
+                    inherited_extensions,
                 )
                 .map_err(|e| {
                     if let Some((_, startup_tx)) = internal_telemetry.as_ref() {

@@ -2265,7 +2265,7 @@ struct EntitySpec {
 
 enum ScopeRelation {
     Root,
-    Parent(&'static str),
+    Parents(&'static [&'static str]),
     VariantOf(&'static str),
 }
 
@@ -2297,31 +2297,31 @@ const ENTITY_SPECS: &[EntitySpec] = &[
     EntitySpec {
         r#type: "otap.controller",
         descriptor: "controller.attrs",
-        relation: ScopeRelation::Parent("otap.engine"),
+        relation: ScopeRelation::Parents(&["otap.engine"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.pipeline",
         descriptor: "pipeline.attrs",
-        relation: ScopeRelation::Parent("otap.controller"),
+        relation: ScopeRelation::Parents(&["otap.controller"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.extension.scope",
         descriptor: "extension.scope.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
+        relation: ScopeRelation::Parents(&["otap.engine", "otap.pipeline"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.extension",
         descriptor: "extension.attrs",
-        relation: ScopeRelation::Parent("otap.extension.scope"),
+        relation: ScopeRelation::Parents(&["otap.extension.scope"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.node",
         descriptor: "node.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
+        relation: ScopeRelation::Parents(&["otap.pipeline"]),
         dynamic_identity: false,
     },
     EntitySpec {
@@ -2345,25 +2345,25 @@ const ENTITY_SPECS: &[EntitySpec] = &[
     EntitySpec {
         r#type: "otap.node.channel",
         descriptor: "node.channel.attrs",
-        relation: ScopeRelation::Parent("otap.node"),
+        relation: ScopeRelation::Parents(&["otap.node"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.extension.channel",
         descriptor: "extension.channel.attrs",
-        relation: ScopeRelation::Parent("otap.extension"),
+        relation: ScopeRelation::Parents(&["otap.extension"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.flow",
         descriptor: "flow.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
+        relation: ScopeRelation::Parents(&["otap.pipeline"]),
         dynamic_identity: false,
     },
     EntitySpec {
         r#type: "otap.controller.monitor",
         descriptor: "controller.monitor.attrs",
-        relation: ScopeRelation::Parent("otap.engine"),
+        relation: ScopeRelation::Parents(&["otap.engine"]),
         dynamic_identity: false,
     },
 ];
@@ -2520,7 +2520,9 @@ impl Registry {
             );
             let (expected_parents, expected_variant) = match spec.relation {
                 ScopeRelation::Root => (vec![], None),
-                ScopeRelation::Parent(parent) => (vec![parent.to_owned()], None),
+                ScopeRelation::Parents(parents) => {
+                    (parents.iter().map(|s| (*s).to_owned()).collect(), None)
+                }
                 ScopeRelation::VariantOf(base) => (vec![], Some(base)),
             };
             check_equal(
@@ -3215,6 +3217,8 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
             &["otap.flow"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
             &["otap.node.topic", "otap.node.custom.topic"]
+        } else if name.starts_with("extension_scope.") {
+            &["otap.extension.scope"]
         } else if name.starts_with("extension.")
             || name.starts_with("opamp.controller_extension.")
             || event
@@ -3613,8 +3617,8 @@ mod tests {
         );
     }
 
-    /// Scenario: Both the controller and an extension report failures about extensions.
-    /// Guarantees: Only extension emitters use extension scope; the registry agrees.
+    /// Scenario: The controller, a scope host and an extension report extension failures.
+    /// Guarantees: The registry associates each event with its emitter, not its subject.
     #[test]
     fn event_scope_distinguishes_extension_emitter_from_subject() {
         let registry = registry_fixture();
@@ -3629,6 +3633,10 @@ mod tests {
                 "otap.extension",
             ),
             ("extension.start.local", "otap.extension"),
+            (
+                "extension_scope.host.additional_failure",
+                "otap.extension.scope",
+            ),
         ] {
             let event = EventDefinition {
                 name: name.into(),

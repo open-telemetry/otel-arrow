@@ -51,9 +51,8 @@ Live control separates three related concepts:
 
 - A logical pipeline is identified by `(pipeline_group_id, pipeline_id)` and
   points at the committed deployment plus its create-or-replace generation.
-- A pipeline group is the config hierarchy that contains related pipelines,
-  group-local topics, and group-level policies. Current live-control operations
-  target one logical pipeline inside that group.
+- A pipeline group contains related pipelines, group-local topics, extensions,
+  and group-level policies.
 - A deployed runtime instance is identified by `(pipeline_group_id,
   pipeline_id, core_id, deployment_generation)` and tracks whether that thread
   is still active or has exited.
@@ -69,14 +68,17 @@ Rollouts are classified before execution:
   previous generation.
 
 Shutdown targets the currently active deployed instances for one logical
-pipeline. Global shutdown bypasses operation history and broadcasts shutdown to
-all active instances.
+pipeline. Global shutdown bypasses operation history. Regular pipelines drain
+before group extensions, then engine extensions, then system observability.
 
 ## Design Decisions
 
 - The controller is the authority for when old generations can be retired.
   Observed-state compaction is invoked only after active rollout/shutdown work
   no longer needs generation-specific entries.
+- Rollout and recovery rebuild pipeline-local extensions for each new instance
+  but reuse the running group and engine extensions. Changing those shared
+  declarations requires a restart.
 - The current consistency scope is one logical pipeline. Planning validates a
   candidate against a cloned full config snapshot, but commit patches only that
   pipeline into the latest live config. This intentionally does not provide

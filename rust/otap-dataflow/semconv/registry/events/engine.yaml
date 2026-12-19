@@ -274,6 +274,27 @@ events:
         sources:
         - crates/engine/src/extension_monitor.rs
         availability: []
+- name: extension.metrics.drain.timeout
+  brief: The extension host aborted pending terminal metric reports after the shutdown deadline and drain grace elapsed.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: remaining
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension_lifecycle.rs
+        availability: []
 - name: extension.metrics.flush.fail
   brief: The extension.metrics.flush.fail internal telemetry event occurred.
   stability: development
@@ -321,6 +342,29 @@ events:
         - info
         sources:
         - crates/engine/src/extension/builder.rs
+        availability: []
+- name: extension.shutdown.forced_abort_join_error
+  brief: An extension task failed to join for a reason other than cancellation after the host requested a forced abort.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: is_panic
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension_lifecycle.rs
         availability: []
 - name: extension.shutdown.receiver_dropped
   brief: The extension.shutdown.receiver_dropped internal telemetry event occurred.
@@ -555,6 +599,94 @@ events:
         - warn
         sources:
         - crates/engine/src/lib.rs
+        availability: []
+- name: extension_scope.channel_metrics.reporting_failed
+  brief: An extension scope host could not report its control channel metrics.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension.scope
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension/scope/host.rs
+        availability: []
+- name: extension_scope.host.additional_failure
+  brief: Another extension failed in a scope whose host had already reported a failure.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: scope
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension.scope
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension/scope/host.rs
+        availability: []
+- name: extension_scope.host.secondary_failure
+  brief: The extension supervisor observed a scope host failure after notifying the controller of the first failure.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: scope
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension.scope
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension/scope/supervisor.rs
+        availability: []
+- name: extension_scope.metrics.final_reporting_failed
+  brief: An extension scope host could not finish reporting lifecycle metrics during shutdown.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.extension.scope
+      wire:
+        scope_names:
+        - otel-arrow-dfe-engine
+        severity_levels:
+        - warn
+        sources:
+        - crates/engine/src/extension/scope/host.rs
         availability: []
 - name: metrics.collection.flush.fail
   brief: The metrics.collection.flush.fail internal telemetry event occurred.

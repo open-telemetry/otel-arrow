@@ -313,13 +313,12 @@ pub(crate) async fn report_terminal_metrics(
     terminal_state: TerminalState,
     terminal_metrics_deadline: &TerminalMetricsDeadline,
 ) {
-    let deadline = terminal_state.deadline();
-    terminal_metrics_deadline.record(deadline);
+    let deadline = terminal_metrics_deadline.for_report(terminal_state.deadline());
     report_metric_snapshots(
         metrics_reporter,
         terminal_state.into_metrics(),
         "terminal",
-        terminal_metrics_deadline.get(),
+        deadline,
     )
     .await;
 }
@@ -328,7 +327,7 @@ pub(crate) async fn report_terminal_metrics(
 ///
 /// Reporting continues after individual failures, but every operation shares
 /// one absolute `deadline` so a long sequence cannot extend shutdown.
-async fn report_metric_snapshots(
+pub(crate) async fn report_metric_snapshots(
     metrics_reporter: &MetricsReporter,
     snapshots: impl IntoIterator<Item = MetricSetSnapshot>,
     phase: &'static str,
@@ -1555,6 +1554,31 @@ mod tests {
                 .expect_err("collector task should be cancelled")
                 .is_cancelled()
         );
+    }
+
+    /// Scenario: a provider returns an expired terminal deadline while its host still has grace and the collector is blocked.
+    /// Guarantees: only that report stops waiting; the host phase deadline remains unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn host_terminal_reporting_honors_the_individual_deadline() {
+        let metrics_system = InternalTelemetrySystem::default();
+        let reporter = metrics_system.reporter();
+        let _collection_loop = metrics_system.collector().run_collection_loop();
+        let deadline = TerminalMetricsDeadline::host_owned();
+        let now = tokio::time::Instant::now();
+        let phase_deadline = now.into_std() + Duration::from_secs(5);
+        deadline.record(phase_deadline);
+
+        report_terminal_metrics(
+            &reporter,
+            TerminalState::new(
+                now.into_std() - Duration::from_secs(1),
+                std::iter::empty::<MetricSetSnapshot>(),
+            ),
+            &deadline,
+        )
+        .await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert_eq!(deadline.get(), phase_deadline);
     }
 
     /// Scenario: A fatal receiver hands off zero, one, or two snapshots to a blocked one-slot collector.
