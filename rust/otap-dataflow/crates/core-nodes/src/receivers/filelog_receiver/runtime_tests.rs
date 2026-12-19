@@ -5834,3 +5834,208 @@ fn truncate_read_new_on_rotating_file_preserves_pin_under_single_descriptor_limi
     assert_eq!(new_rec.lifecycle_state, cp::LifecycleState::Active);
     assert_eq!(new_rec.committed_offset, 14);
 }
+
+/// Scenario: Under `batch.max_in_flight: 2`, a busy sibling file has queued records while another file enters `Truncating` and later `Finalizing`.
+/// Guarantees: Lifecycle barriers quiesce normal source work while draining the retained delivery window so the busy sibling cannot refill the window and starve truncate reset or rotation finalization.
+#[test]
+fn multi_in_flight_lifecycle_barriers_quiesce_busy_sibling() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"target-initial-long-record\n");
+    fixture.multifile();
+    let clock = fixture.clock();
+    fixture.config["batch"]["max_records"] = 1.into();
+    fixture.config["batch"]["max_in_flight"] = 2.into();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "10s"});
+    let busy = fixture.temp.path().join("busy.log");
+    std::fs::write(&busy, b"b0\n").unwrap();
+    let target_meta = std::fs::metadata(&fixture.path).unwrap();
+    let target_loc = cp::Locator::PosixDevIno {
+        dev: target_meta.dev(),
+        ino: target_meta.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    // Deliver and commit initial lines from both files.
+    let mut initial = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        initial.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    initial.sort();
+    assert_eq!(initial, vec!["b0", "target-initial-long-record"]);
+    pipeline.wait_for_file_eofs(2);
+
+    // Phase 1: Truncating barrier with busy sibling under max_in_flight=2.
+    // Fill the 2-slot delivery window from busy.log first so target.log is guaranteed
+    // to detect truncation while the window is non-empty and busy.log still has queued lines.
+    append_file(&busy, b"b1\nb2\nb3\nb4\nb5\nb6\n");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    let rx1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let rx2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(rx1.body, "b1");
+    assert_eq!(rx2.body, "b2");
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 1]);
+
+    // Truncate target.log while the delivery window is full, then advance the EOF reprobe clock.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&fixture.path)
+            .unwrap();
+        f.write_all(b"t1\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+
+    // Ack one batch at a time while holding the second slot. At most one extra busy batch can
+    // slip in before target.log takes its scheduler turn and latches Truncating; after that,
+    // quiescing keeps retained_item_counts at [1] instead of letting busy.log refill slot 2.
+    let mut held = std::collections::VecDeque::from([rx1, rx2]);
+    let mut seen_phase1 = Vec::new();
+    let mut quiesced_at_one = false;
+    for _ in 0..3 {
+        let front = held.pop_front().expect("held batch");
+        seen_phase1.push(front.body);
+        front.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+        // Synchronize with the worker loop: if busy.log were not quiesced, it would immediately
+        // refill the freed second in-flight slot before answering InspectRetained.
+        let retained = pipeline.retained_item_counts();
+        if retained == vec![1] && pipeline.received.is_empty() {
+            quiesced_at_one = true;
+            break;
+        }
+        held.push_back(pipeline.received.recv_timeout(LIMIT).unwrap());
+    }
+    assert!(
+        quiesced_at_one,
+        "Truncating barrier must quiesce busy sibling before draining all queued busy lines"
+    );
+
+    // Release the single held batch so the window empties and truncate reset completes.
+    let last_held = held.pop_front().expect("single held batch");
+    seen_phase1.push(last_held.body);
+    last_held.reply.send(true).unwrap();
+    let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset completes under busy sibling"),
+        2
+    );
+    while seen_phase1.len() < 7 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        seen_phase1.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    seen_phase1.sort();
+    assert_eq!(seen_phase1, vec!["b1", "b2", "b3", "b4", "b5", "b6", "t1"]);
+
+    // Phase 2: Finalizing barrier with busy sibling under max_in_flight=2.
+    while pipeline.file_eof.try_recv().is_ok() {}
+    let outside = fixture.temp.path().join("outside.bak");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    let target_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("target disappearance confirmed");
+
+    // Append an unterminated tail to the rotated file and wait specifically for the rotated
+    // reader's EOF after reading the tail (not busy.log's EOF) before advancing rotate_wait.
+    let _ = pipeline.registered_files();
+    while pipeline.file_eof.try_recv().is_ok() {}
+    append_file(&outside, b"tail-final");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    loop {
+        let path = pipeline
+            .file_eof
+            .recv_timeout(LIMIT)
+            .expect("rotated file EOF after tail");
+        if path == fixture.path {
+            break;
+        }
+    }
+
+    // Fill the 2-slot window from busy.log while queuing more busy lines behind it.
+    append_file(&busy, b"c1\nc2\nc3\nc4\nc5\nc6\n");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    let cx1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let cx2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(cx1.body, "c1");
+    assert_eq!(cx2.body, "c2");
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 1]);
+
+    // Advance past rotate_wait while the window is full, then drain one batch at a time
+    // until target.log reaches Finalizing and quiesces busy.log at [1].
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    let mut held2 = std::collections::VecDeque::from([cx1, cx2]);
+    let mut seen_phase2 = Vec::new();
+    let mut quiesced_finalizing = false;
+    for _ in 0..4 {
+        let front = held2.pop_front().expect("held batch");
+        seen_phase2.push(front.body);
+        front.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+        let retained = pipeline.retained_item_counts();
+        if retained == vec![1] && pipeline.received.is_empty() {
+            quiesced_finalizing = true;
+            break;
+        }
+        held2.push_back(pipeline.received.recv_timeout(LIMIT).unwrap());
+    }
+    assert!(
+        quiesced_finalizing,
+        "Finalizing barrier must quiesce busy sibling before draining all queued busy lines"
+    );
+
+    // Release the held batch; target.log must flush its unterminated tail and finalize cleanly.
+    let last_held2 = held2.pop_front().expect("single held batch");
+    seen_phase2.push(last_held2.body);
+    last_held2.reply.send(true).unwrap();
+    let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+
+    while seen_phase2.len() < 7 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        seen_phase2.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("rotated file finalized under busy sibling"),
+        target_id
+    );
+    seen_phase2.sort();
+    assert_eq!(
+        seen_phase2,
+        vec!["c1", "c2", "c3", "c4", "c5", "c6", "tail-final"]
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let finalized = state
+        .records()
+        .find(|r| r.locator == target_loc)
+        .expect("finalized target record");
+    assert_eq!(
+        finalized.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(finalized.file_epoch, 2);
+    assert_eq!(finalized.committed_offset, 13);
+}

@@ -2270,10 +2270,23 @@ pub(super) fn run(
         }
         let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
+        let truncate_probe_due =
+            !draining && pending_truncates.iter().any(|probe| probe.retry_at <= now);
+        // Quiesce normal source turns while a lifecycle barrier is waiting for the
+        // retained delivery window to drain; with `batch.max_in_flight > 1`, a busy
+        // sibling could otherwise refill the window indefinitely and starve resets or
+        // rotation finalization.
+        let lifecycle_priority = !lifecycle.finalizing.is_empty()
+            || (!draining
+                && (!lifecycle.truncating.is_empty()
+                    || truncate_probe_due
+                    || !lifecycle.absent_evicted.is_empty()
+                    || !lifecycle.confirming_finalization.is_empty()));
+        let quiesce_source = admission_priority || lifecycle_priority;
         if !failing_pending && let Some(sink) = delivery.builder_mut(now) {
             let scheduling = Permission {
-                read: permission.read && !admission_priority,
-                process: permission.process && !admission_priority,
+                read: permission.read && !quiesce_source,
+                process: permission.process && !quiesce_source,
                 // Intake is already closed during drain. Complete owned data
                 // within its existing reservations even under hard pressure.
                 memory: permission.memory || draining,
@@ -2446,6 +2459,8 @@ pub(super) fn run(
         }
         let admission_waiting_on_window =
             admission_priority && delivery.builder().builder.retained().is_some();
+        let lifecycle_waiting_on_window =
+            lifecycle_priority && delivery.builder().builder.retained().is_some();
         set_discovery_blocked(
             delivery.is_draining()
                 || delivery.builder_mut(now).is_none()
@@ -2520,14 +2535,15 @@ pub(super) fn run(
                     && !admission_waiting_on_window
             })
             .map(|group| group.at);
-        let truncate_deadline = (intake_allowed && delivery.builder_mut(now).is_some())
-            .then(|| pending_truncates.iter().map(|p| p.retry_at).min())
-            .flatten();
+        let truncate_deadline =
+            (intake_allowed && delivery.builder_mut(now).is_some() && !lifecycle_waiting_on_window)
+                .then(|| pending_truncates.iter().map(|p| p.retry_at).min())
+                .flatten();
         let recheck_deadline = (intake_allowed
             && !failing_pending
+            && !quiesce_source
             && !lifecycle.confirmed_missing.is_empty()
-            && delivery.builder_mut(now).is_some()
-            && delivery.builder().builder.retained().is_none())
+            && delivery.builder_mut(now).is_some())
         .then(|| {
             lifecycle
                 .confirmed_missing
