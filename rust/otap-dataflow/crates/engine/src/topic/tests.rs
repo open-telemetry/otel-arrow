@@ -3658,6 +3658,30 @@ fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
     assert!(ring.commit_slot(seq1, env(1)));
     assert_eq!(ring.metrics_snapshot().retained_messages, 2);
     assert_eq!(ring.unread_messages_from(1), 2);
+
+    // Fill remaining ring capacity (3, 4), then reserve wrapping seq 5 without committing.
+    ring.publish(env(3));
+    ring.publish(env(4));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 4);
+    assert_eq!(ring.unread_messages_from(1), 4);
+
+    let seq5 = ring.reserve_seq();
+    assert_eq!(seq5, 5);
+    // `try_read(1)` already lags past seq 1; only 2..=4 remain readable.
+    assert_eq!(ring.unread_messages_from(1), 3);
+
+    // Reserving an entire window ahead of committed_seq must return 0 without underflow.
+    let seq6 = ring.reserve_seq();
+    let seq7 = ring.reserve_seq();
+    let seq8 = ring.reserve_seq();
+    assert_eq!(ring.unread_messages_from(1), 0);
+
+    assert!(ring.commit_slot(seq5, env(5)));
+    assert_eq!(ring.unread_messages_from(1), 1);
+    assert!(ring.commit_slot(seq6, env(6)));
+    assert!(ring.commit_slot(seq7, env(7)));
+    assert!(ring.commit_slot(seq8, env(8)));
+    assert_eq!(ring.unread_messages_from(1), 4);
 }
 
 #[tokio::test]

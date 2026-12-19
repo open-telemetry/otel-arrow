@@ -1475,7 +1475,11 @@ mod tests {
                 })
                 .await
                 .expect("shutdown should send");
-            let _ = receiver_task.await;
+            let receiver_result = tokio::time::timeout(Duration::from_secs(2), receiver_task)
+                .await
+                .expect("receiver should stop promptly after shutdown")
+                .expect("receiver task should join");
+            assert!(receiver_result.is_ok(), "receiver should stop cleanly");
         });
     }
 

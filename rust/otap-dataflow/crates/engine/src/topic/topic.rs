@@ -280,9 +280,15 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         if committed_seq == 0 || next_unread_seq > committed_seq {
             return 0;
         }
+        // Match `try_read`'s retained lower bound (`write_seq - cap + 1`) so
+        // reserved wrapping writes immediately exclude slots that already lag.
+        let write_seq = self.current_seq();
         let cap = self.capacity as u64;
-        let oldest_retained = committed_seq.saturating_sub(cap) + 1;
+        let oldest_retained = write_seq.saturating_sub(cap) + 1;
         let effective_read = next_unread_seq.max(oldest_retained);
+        if effective_read > committed_seq {
+            return 0;
+        }
         if completed == committed_seq {
             return committed_seq - effective_read + 1;
         }
