@@ -8099,6 +8099,7 @@ dependencies = [
  "pretty_assertions",
  "prost 0.14.6",
  "prost-types 0.14.6",
+ "rcgen",
  "reqwest 0.13.5",
  "rustls",
  "rustls-native-certs",
@@ -8125,6 +8126,7 @@ dependencies = [
  "tower",
  "url",
  "wiremock",
+ "x509-parser",
  "zstd 0.14.4",
 ]
 
@@ -8441,6 +8443,7 @@ version = "0.70.0"
 name = "otel-arrow-dfe-test-tls-certs"
 version = "0.70.0"
 dependencies = [
+ "base64 0.23.1",
  "rcgen",
 ]
 

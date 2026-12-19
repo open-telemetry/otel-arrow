@@ -672,6 +672,16 @@ async fn build_proxy_tls_connector(
                 }
             };
 
+            if cfg.config.strict_identity_validation {
+                crate::tls_utils::validate_client_keys_match(&cert_pem, &key_pem, true).map_err(
+                    |e| {
+                        ProxyError::InvalidProxyUrl(format!(
+                            "invalid local proxy.tls client identity: {e}"
+                        ))
+                    },
+                )?;
+            }
+
             let cert_chain: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| {
@@ -983,6 +993,38 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Scenario: HTTPS proxy TLS has a matching client identity restricted to server authentication.
+    /// Guarantees: the proxy builder enforces the new policy only when explicitly enabled.
+    #[tokio::test]
+    async fn strict_identity_validation_is_opt_in() {
+        crate::crypto::ensure_crypto_provider();
+        let ca = otel_arrow_dfe_test_tls_certs::generate_ca("Proxy test CA");
+        let identity = ca.issue_leaf(
+            "client",
+            Some("client"),
+            Some(otel_arrow_dfe_test_tls_certs::ExtendedKeyUsage::ServerAuth),
+        );
+        for strict in [false, true] {
+            let config = TlsClientConfig {
+                config: otel_arrow_dfe_config::tls::TlsConfig {
+                    cert_pem: Some(identity.cert_pem.clone()),
+                    key_pem: Some(identity.key_pem.clone()),
+                    strict_identity_validation: strict,
+                    ..Default::default()
+                },
+                ca_pem: Some(ca.cert_pem.clone()),
+                include_system_ca_certs_pool: Some(false),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_proxy_tls_connector("localhost", Some(&config))
+                    .await
+                    .is_err(),
+                strict
+            );
+        }
+    }
 
     async fn tunnel_with_mock_proxy_response(response: Vec<u8>) -> Result<(), ProxyError> {
         let (client, mut server) = tokio::io::duplex(32 * 1024);

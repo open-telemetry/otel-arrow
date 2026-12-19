@@ -630,10 +630,16 @@ fn build_reqwest_client(config: &Config) -> Result<reqwest::Client, Error> {
             }
             let mut identity_pem =
                 read_pem(tls.config.cert_file.as_ref(), tls.config.cert_pem.as_ref())?;
-            identity_pem.extend_from_slice(&read_pem(
-                tls.config.key_file.as_ref(),
-                tls.config.key_pem.as_ref(),
-            )?);
+            let key_pem = read_pem(tls.config.key_file.as_ref(), tls.config.key_pem.as_ref())?;
+            if tls.config.strict_identity_validation {
+                otel_arrow_dfe_otap::tls_utils::validate_client_keys_match(
+                    &identity_pem,
+                    &key_pem,
+                    true,
+                )
+                .map_err(build_err)?;
+            }
+            identity_pem.extend_from_slice(&key_pem);
             builder = builder.identity(Identity::from_pem(&identity_pem).map_err(build_err)?);
         }
     }
@@ -661,5 +667,37 @@ fn read_pem(file: Option<&PathBuf>, inline: Option<&String>) -> Result<Vec<u8>, 
 fn build_err(error: impl std::fmt::Display) -> Error {
     Error::BuildHttpClient {
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tls_validation_tests {
+    use super::*;
+
+    /// Scenario: an OAuth2 token client has a matching server-only TLS identity.
+    /// Guarantees: existing configuration loads, while strict local validation rejects wrong usage.
+    #[test]
+    fn strict_identity_validation_is_opt_in() {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+        let ca = otel_arrow_dfe_test_tls_certs::generate_ca("OAuth2 test CA");
+        let identity = ca.issue_leaf(
+            "client",
+            Some("client"),
+            Some(otel_arrow_dfe_test_tls_certs::ExtendedKeyUsage::ServerAuth),
+        );
+        for strict in [false, true] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "token_url": "https://localhost/token",
+                "tls": {
+                    "cert_pem": identity.cert_pem,
+                    "key_pem": identity.key_pem,
+                    "ca_pem": ca.cert_pem,
+                    "include_system_ca_certs_pool": false,
+                    "strict_identity_validation": strict
+                }
+            }))
+            .expect("OAuth2 config");
+            assert_eq!(build_reqwest_client(&config).is_err(), strict);
+        }
     }
 }

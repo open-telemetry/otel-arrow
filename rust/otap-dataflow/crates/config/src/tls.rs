@@ -53,6 +53,14 @@ pub struct TlsConfig {
 
     /// In memory PEM encoded TLS key to use for TLS required connections.
     pub key_pem: Option<String>,
+
+    /// Validate local leaf certificate dates and TLS key/extended-key usage
+    /// before startup or reload activation, and reject X.509 v1/v2 leaves.
+    /// Defaults to false for compatibility.
+    /// Does not change peer verification or disable active identities at expiry.
+    /// The separate admin HTTP client rejects this option when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_identity_validation: bool,
     // TODO: Implement these fields
     // /// MinVersion sets the minimum TLS version that is acceptable.
     // /// If not set, TLS 1.2 will be used.
