@@ -970,7 +970,7 @@ attributes:
 - key: extension.variant
   type: string
   stability: development
-  brief: Physical variant of the extension (`"local"` or `"shared"`).
+  brief: Physical variant of the extension (`"local"` or `"shared"`). Engine and group hosts run only the shared variant.
 - key: extension_id
   type: string
   stability: development
@@ -2270,7 +2270,7 @@ attributes:
 - key: scope.kind
   type: string
   stability: development
-  brief: Scope kind discriminator. Always paired with the populated payload field that matches it.
+  brief: Declaration scope of the extension (`"engine"`, `"group"`, or `"pipeline"`), independent of which pipelines use it.
 - key: segment
   type: int
   stability: development

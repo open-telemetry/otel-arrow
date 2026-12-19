@@ -49,7 +49,7 @@ entities:
       parent_entities:
       - otap.controller
 - type: otap.extension.scope
-  brief: An OTAP Dataflow extension scope telemetry entity.
+  brief: The extension host. Engine hosts use default pipeline attributes, group hosts set only `pipeline.group.id`, and pipeline hosts set the full pipeline identity.
   stability: development
   requirement_level: recommended
   identity:
@@ -67,6 +67,7 @@ entities:
         type: ExtensionScopeAttributeSet
         source: crates/engine/src/attributes.rs
       parent_entities:
+      - otap.engine
       - otap.pipeline
 - type: otap.extension
   brief: An OTAP Dataflow extension telemetry entity.
