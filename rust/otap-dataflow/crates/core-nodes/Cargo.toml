@@ -86,7 +86,12 @@ rustix = { workspace = true, features = ["process"] }
 [features]
 # Compatibility default: existing consumers continue to compile every core node.
 # Minimal consumers should use `default-features = false` and select exact nodes.
-default = ["core-nodes"]
+default = ["core-nodes", "crypto-default"]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
 
 # Keep these umbrella lists exhaustive. Features can appear in both directional
 # categories when they intentionally include source and destination nodes.
@@ -164,7 +169,7 @@ fluke-hpack.workspace = true
 flume.workspace = true
 otel-arrow-dfe-channel = { workspace = true }
 otel-arrow-dfe-engine = { workspace = true, features = ["bench", "test-utils"] }
-otel-arrow-dfe-otap = { workspace = true, features = ["test-utils", "crypto-ring"] }
+otel-arrow-dfe-otap = { workspace = true, features = ["test-utils", "crypto-default"] }
 otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
 otel-arrow-dfe-pdata-codec = { workspace = true, features = ["test-codecs"] }
 otel-arrow-dfe-telemetry = { workspace = true }

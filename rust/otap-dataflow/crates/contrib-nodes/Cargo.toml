@@ -120,6 +120,13 @@ one_collect = { workspace = true, optional = true }
 tracepoint_decode = { workspace = true, optional = true }
 
 [features]
+default = ["crypto-default"]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "otel-arrow-dfe-scraper?/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "otel-arrow-dfe-scraper?/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "otel-arrow-dfe-scraper?/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt", "otel-arrow-dfe-scraper?/crypto-symcrypt"]
+
 # Keep these umbrella lists exhaustive except for explicitly opt-in integrations.
 # Features can appear in both directional categories when they intentionally
 # include source and destination nodes.
