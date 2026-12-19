@@ -109,6 +109,30 @@ Keep at most `admission_limit()` scans/plans outstanding, including plans waitin
 for commit or pending-write resolution. Discovery may retain more offers; prepare
 one group at a time. Ordinary progress on other files may continue.
 
+The stable-file worker transfers up to eight currently available offers
+with one exclusive scanner/reconciler and waits for one reply. It never waits
+to fill a group. The reconciler already excludes duplicate locators and
+conflicting paths. The worker prepares one candidate or scan step per turn.
+Only unrelated new registrations can share a transaction. Compare **fresh**
+prefixes, including the shorter of two unequal lengths. On a possible match,
+an exhausted comparison budget, or an identity-dependent decision, commit the
+independent prefix first and prepare the dependent candidate again. This also
+applies to an age-filtered candidate: an earlier registration could turn it
+into an association. Resumes, supersession and quarantine run alone.
+
+Deferred candidates keep their original retained discovery time; they do not
+hold up ready peers. A stale plan discards the entire speculative prefix.
+Drain drops uncommitted work. During pending-write resolution, drain still
+settles the original transaction but does not start its readers.
+
+With `batch.max_in_flight` above one, preparation and bounded association
+can proceed alongside outstanding batches while delivery permits intake.
+Before registration, or after repeated stale plans, the worker seals the
+open batch and waits for the retained window to empty. An out-of-order Ack
+releases payload memory but does not free a slot until all earlier progress
+is applied. While waiting, admission contributes no wakeup deadline; the
+worker continues to service delivery, sync and shutdown.
+
 1. Call `select_batch` before discovery preflight. It counts the group's net
    increase in durable records. Resume and same-locator replacement need no
    extra slot. Report capacity feedback for rejected plans and drop them on
@@ -393,6 +417,71 @@ a compact exact-record stamp, at most three checkpoint operations and bounded
 evidence copies. The stamp does not copy the checkpoint's retained fingerprint.
 Receiver memory accounting must include these copies, channels, checkpoint
 staging, the ID map and temporary leases.
+
+### Stable-file handoff budget
+
+Let `G = min(8, admission_limit())`, `O = max_open_files`, `L = 4096`
+native path bytes, `P = 4140` encoded path bytes and `F = fingerprint_bytes`.
+`G <= O`. The following are allocation payload bounds for one group on
+64-bit Linux, not an allocator or RSS guarantee. Layouts were measured with
+the pinned Rust toolchain. The phases overlap only as noted:
+
+- The offer is 152 bytes inline, including one member. A spill reserves
+  `G * 128` bytes for members (source metadata and token), plus at most
+  `G * (2*L + F)` for lexical paths, resolved parents and prefixes. At eight
+  this totals 74,712 bytes for `F = 1000`, or 590,992 for `F = 65535`,
+  respectively 65,376 and 517,121 more than the old singleton. Count the
+  moved discovery state and reply once. A future WorkCoordinator
+  `CONNECT_BYTES` estimate must include the spill and nested buffers, not
+  just `size_of::<Offer>()`.
+- Worker state is 408 bytes **including** the offer and one inline scan.
+  The one scan can own `L + P + F` bytes. It replaces one prepared member.
+  Plan storage is `376*G`; each populated plan owns up to three 264-byte
+  operation slots, two prefixes and one stored advisory path. At eight the
+  plans including buffers cost at most 58,112 bytes by default or 1,090,672
+  at maximum `F`. Selection reuses the vector; rejected slots can transiently
+  cost another `8 * 376` bytes without copying their buffers.
+- At most `G` temporary leases occupy the existing registry reserve. Each
+  32-byte guard moves with its seed; registry entries share the owner name.
+  Each lease adds a 16-byte key and 24-byte value (320 bytes for eight).
+  Charge 1 KiB per slot including B-tree slack against the existing open
+  allowance, not per candidate. This is a population charge, not a bound
+  on the allocator cost of an individual node split.
+  No descriptor or probe permit is retained by a plan.
+- Discovery preflight uses the existing `O * (L + 1024)` allowance for
+  bindings, changes and indexes. Commit moves operations and seeds rather
+  than cloning them. The merged operation vector needs at most eight
+  264-byte slots for new files. Allow `G * (216 + F)` for pending completions
+  including prefixes and `208*G` for returned outcomes; the prefixes move.
+  An independent group has one register operation per member. Its V1 frame
+  fits `W = 40 + G * (F + P + 192)` bytes. The encoder builds one operation
+  at a time and then a body and frame; only the frame survives an ambiguous
+  append.
+  Replay stages the decoded records after dropping the input transaction.
+
+For a conservative overlap check, start each phase with
+`H = 408 + G * (128 + 2*L + F + 1024 + F + 256)`. This includes the moved
+offer, lease allowance and room for queued fingerprint growth. The remaining
+`O - G` growth slots keep their own open-file allowances. Charge preflight
+separately as above; it stays live through the durable callback.
+
+| Concurrent payload including H, G = 8 | F = 1000 | F = 65535 |
+| --- | ---: | ---: |
+| Plans, rejected slots and one finishing scan | 163,564 | 2,293,219 |
+| Encoding: `H + G*(216 + 2*F + L) + 8*264 + 4*W` | 316,600 | 4,446,840 |
+| Pending append: `H + G*(216 + F + 208) + 2*W` | 189,992 | 2,771,392 |
+| Existing reserve `G * (10*F + 10*P + 4096)` | 443,968 | 5,606,768 |
+
+The encoding allowance includes vector capacity for the body and output
+or the body and one operation's payload/frame. It also covers moving plans
+into the operation array before encoding. Pending compaction holds the
+operations instead of encoded bytes. During recovery the original pending
+frame and leases coexist with the [separate checkpoint recovery model][budget]
+for rebuilding state and replaying the WAL. Do not charge another group or
+another discovery table for recovery. These component budgets do not claim
+a combined process memory ceiling.
+
+[budget]: ../../../../../../docs/filelog-receiver-phase1-conformance.md
 
 ### Leases
 
