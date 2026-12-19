@@ -1580,6 +1580,7 @@ pub(super) fn run(
                             match outcome {
                                 CommittedAdmission::Reader(seed) => {
                                     let id = seed.file_id;
+                                    let decision = seed.decision;
                                     let locator = seed.lease.locator();
                                     let record =
                                         owner.state()?.get(&id).ok_or("missing registered file")?;
@@ -1600,7 +1601,12 @@ pub(super) fn run(
                                         )?;
                                     let _ = readers.insert(id, key);
                                     let _ = tracked_readers.insert(tracked_id, key);
-                                    let _ = file_tracked_ids.insert(id, tracked_id);
+                                    record_file_tracked_id(
+                                        &mut file_tracked_ids,
+                                        id,
+                                        tracked_id,
+                                        decision,
+                                    );
                                     let _ = reader_entries.insert(
                                         key,
                                         ReaderEntry {
@@ -1614,8 +1620,15 @@ pub(super) fn run(
                                     member.source.fingerprint = Vec::new();
                                     let _ = sources.borrow_mut().insert(key, member.source);
                                 }
-                                CommittedAdmission::Quarantined { file_id, .. } => {
-                                    let _ = file_tracked_ids.insert(file_id, tracked_id);
+                                CommittedAdmission::Quarantined {
+                                    decision, file_id, ..
+                                } => {
+                                    record_file_tracked_id(
+                                        &mut file_tracked_ids,
+                                        file_id,
+                                        tracked_id,
+                                        decision,
+                                    );
                                     warn_admission_blocked(
                                         &mut warnings,
                                         worker_now(),
@@ -3125,6 +3138,24 @@ fn commit_registration(
     validate_registration(result?, count, owner.is_stopped())
 }
 
+/// Update the worker-local `FileId -> TrackedId` map on committed admission,
+/// removing any superseded `FileId` so repeated same-locator replacements stay bounded.
+fn record_file_tracked_id(
+    file_tracked_ids: &mut HashMap<FileId, TrackedId>,
+    file_id: FileId,
+    tracked_id: TrackedId,
+    decision: Decision,
+) {
+    if let Decision::Register {
+        superseded: Some(old_file_id),
+        ..
+    } = decision
+    {
+        let _ = file_tracked_ids.remove(&old_file_id);
+    }
+    let _ = file_tracked_ids.insert(file_id, tracked_id);
+}
+
 fn validate_registration(
     mut outcomes: Vec<CommittedAdmission>,
     count: usize,
@@ -3165,6 +3196,60 @@ fn grouped_registration_preserves_quarantine_release_error() {
     ));
     assert!(validate_registration(vec![quarantine(None)], 1, true).is_err());
     assert!(validate_registration(vec![quarantine(None)], 2, false).is_err());
+}
+
+/// Scenario: Same-locator supersession replaces an older FileId with a new reader and later a quarantined record.
+/// Guarantees: Superseded FileIds are removed from `file_tracked_ids` so repeated replacements cannot grow the map unboundedly.
+#[cfg(test)]
+#[test]
+fn superseded_file_id_is_removed_from_file_tracked_ids() {
+    let mut map = HashMap::new();
+    let id1 = FileId::from_bytes([1; 16]);
+    let id2 = FileId::from_bytes([2; 16]);
+    let id3 = FileId::from_bytes([3; 16]);
+
+    record_file_tracked_id(
+        &mut map,
+        id1,
+        TrackedId(1),
+        Decision::Register {
+            anchor: Anchor::Beginning,
+            superseded: None,
+            reset: false,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&id1), Some(&TrackedId(1)));
+
+    // Same-locator reader supersession removes id1 and inserts id2.
+    record_file_tracked_id(
+        &mut map,
+        id2,
+        TrackedId(2),
+        Decision::Register {
+            anchor: Anchor::Beginning,
+            superseded: Some(id1),
+            reset: true,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert!(!map.contains_key(&id1));
+    assert_eq!(map.get(&id2), Some(&TrackedId(2)));
+
+    // Same-locator quarantine supersession removes id2 and inserts id3.
+    record_file_tracked_id(
+        &mut map,
+        id3,
+        TrackedId(3),
+        Decision::Register {
+            anchor: Anchor::Quarantine,
+            superseded: Some(id2),
+            reset: true,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert!(!map.contains_key(&id2));
+    assert_eq!(map.get(&id3), Some(&TrackedId(3)));
 }
 
 #[derive(Default)]
