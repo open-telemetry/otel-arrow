@@ -1,5 +1,24 @@
 file_format: definition/2
 events:
+- name: attributes_processor.reconfigure_error
+  brief: The attributes processor rejected a configuration update and retained its current configuration.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.attribute
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/processors/attributes_processor/mod.rs
+        availability: []
 - name: batch.config.forwards_everything
   brief: Emitted by OTAP Dataflow as `batch.config.forwards_everything`.
   stability: development
