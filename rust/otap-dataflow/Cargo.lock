@@ -5743,6 +5743,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7959,6 +7968,7 @@ name = "otel-arrow-dfe-dev-nodes"
 version = "0.70.0"
 dependencies = [
  "async-trait",
+ "glob",
  "humantime-serde",
  "linkme",
  "otel-arrow-dfe-channel",
@@ -7973,6 +7983,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "weaver_common",
@@ -8142,7 +8153,7 @@ dependencies = [
  "datafusion",
  "dhat",
  "hex",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libtest-mimic",
  "nix 0.32.0",
  "num_enum",
