@@ -12,6 +12,9 @@ use otel_arrow_dfe_engine::shared::extension;
 use otel_arrow_dfe_engine::testing::capability::no_op_stateless::{
     NoOpStateless, SharedNoOpStateless,
 };
+use otel_arrow_dfe_engine::work_coordinator::{
+    CoordinatorDeclaration, CoordinatorError, CoordinatorRuntime, WorkCoordinator, WorkProtocol,
+};
 use otel_arrow_dfe_engine::{ExtensionFactory, extension_capabilities};
 use std::cell::RefCell;
 
@@ -20,6 +23,35 @@ use std::cell::RefCell;
 thread_local! {
     static STARTED: RefCell<Vec<Provider>> = const { RefCell::new(Vec::new()) };
     static STOPPED: RefCell<Vec<ExtensionId>> = const { RefCell::new(Vec::new()) };
+    // Only the launch thread can supply a gate to its coordinator factory.
+    static LAUNCH_GATE: RefCell<Option<LaunchGate>> = const { RefCell::new(None) };
+}
+
+struct GateProtocol;
+
+impl WorkProtocol for GateProtocol {
+    type Work = ();
+    type ParticipantRequest = ();
+    type CoordinatorNotice = ();
+}
+
+struct LaunchGate {
+    entered: std_mpsc::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[async_trait(?Send)]
+impl WorkCoordinator<GateProtocol> for LaunchGate {
+    async fn run(
+        self: Box<Self>,
+        mut runtime: CoordinatorRuntime<GateProtocol>,
+    ) -> Result<(), CoordinatorError> {
+        self.entered.send(()).expect("report coordinator startup");
+        self.release.await.expect("release coordinator readiness");
+        runtime.ready()?;
+        runtime.shutdown_requested().await;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -29,6 +61,7 @@ struct Provider {
     // from that provider can record bindings across pipeline threads.
     generations: Arc<Mutex<Vec<u64>>>,
     fail_receiver: Arc<tokio::sync::Notify>,
+    fail_on_bind: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait]
@@ -42,6 +75,9 @@ impl SharedNoOpStateless for Provider {
             .lock()
             .expect("binding history")
             .push(value);
+        if let Some(failure) = &self.fail_on_bind {
+            failure.notify_one();
+        }
         value
     }
 
@@ -64,6 +100,12 @@ impl extension::Extension for Provider {
     ) -> Result<TerminalState, EngineError> {
         STARTED.with_borrow_mut(|started| started.push((*self).clone()));
         effects.signal_ready();
+        if let Some(failure) = &self.fail_on_bind {
+            failure.notified().await;
+            return Err(EngineError::InternalError {
+                message: "injected provider failure".into(),
+            });
+        }
         while let Ok(message) = control.recv().await {
             if matches!(message, ExtensionControlMsg::Shutdown { .. }) {
                 STOPPED.with_borrow_mut(|stopped| stopped.push(self.id.clone()));
@@ -82,6 +124,7 @@ fn provider_create(
     config: Arc<ExtensionUserConfig>,
     runtime: &ExtensionConfig,
 ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
+    let fail_on_bind = (config.config["fail_on_bind"] == true).then(Arc::default);
     Ok(ExtensionWrapper::builder(id.clone(), config, runtime)
         .active()
         .with_readiness_probe()
@@ -89,6 +132,7 @@ fn provider_create(
             id,
             generations: Arc::default(),
             fail_receiver: Arc::default(),
+            fail_on_bind,
         })
         .build()
         .expect("shared provider should build"))
@@ -150,7 +194,17 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
         ReceiverFactory {
             name: "urn:test:receiver:consumer",
             create: consumer_create,
-            work_coordinators: None,
+            work_coordinators: Some(|_| {
+                Ok(LAUNCH_GATE
+                    .take()
+                    .map(|gate| {
+                        CoordinatorDeclaration::new::<GateProtocol, _>("gate", move || {
+                            Box::new(gate)
+                        })
+                    })
+                    .into_iter()
+                    .collect())
+            }),
             context_declarations: None,
             wiring_contract: WiringContract::UNRESTRICTED,
             validate_config: test_validate_config,
@@ -460,6 +514,131 @@ fn bootstrap_error_drains_extension_scopes_and_observability() {
         assert!(runtime.all_instances_exited());
         assert!(runtime.take_runtime_error().is_none());
     }
+}
+
+fn hosted_consumer_config() -> OtelDataflowSpec {
+    let mut config = hosted_config();
+    _ = config
+        .groups
+        .get_mut("g1")
+        .expect("group")
+        .pipelines
+        .insert("p1".into(), consumer_pipeline("p1", 0, 0, "initial"));
+    config
+}
+
+/// Scenario: coordinator startup outlasts producer drain and the shared providers stop.
+/// Guarantees: a reserved launch unwinds without constructing consumers or leaking liveness.
+#[tokio::test(flavor = "current_thread")]
+async fn reserved_launch_cancels_after_provider_shutdown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let config = hosted_consumer_config();
+            let runtime = test_runtime_with_factory(&config, &FACTORY);
+            let _runner = ObservedStateRunner::start(&runtime);
+            let hosts = FACTORY
+                .prepare_extension_scope_hosts(
+                    &config,
+                    &runtime.controller_context,
+                    runtime.metrics_reporter.clone(),
+                    runtime.extension_scope_registry.clone(),
+                )
+                .expect("prepare providers")
+                .start()
+                .await
+                .expect("start providers");
+            let providers = STARTED.take();
+            register_existing_pipeline(&runtime, &config);
+            let deployment = runtime.state.lock().expect("state").logical_pipelines
+                [&PipelineKey::new("g1".into(), "p1".into())]
+                .clone();
+            let (entered, waiting) = std_mpsc::channel();
+            let (release, gate) = tokio::sync::oneshot::channel();
+            let launcher = Arc::clone(&runtime);
+            let launch = thread::spawn(move || {
+                LAUNCH_GATE.set(Some(LaunchGate {
+                    entered,
+                    release: gate,
+                }));
+                launcher.launch_regular_pipeline_instance(&deployment, 0, 0)
+            });
+            waiting
+                .recv_timeout(Duration::from_secs(30))
+                .expect("coordinator running before readiness");
+            runtime
+                .state
+                .lock()
+                .expect("state")
+                .global_shutdown_deadline =
+                Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+            runtime.request_shutdown_all(10).expect("shutdown");
+            runtime.wait_until_all_producer_instances_exit();
+            hosts.shutdown().await.expect("stop providers");
+            release.send(()).expect("allow coordinator to start");
+            let result = launch.join().expect("launch thread");
+            assert!(runtime.wait_for_global_shutdown_completion());
+            assert!(runtime.wait_until_all_instances_exit_for(Duration::from_secs(30)));
+            runtime
+                .shutdown_work_coordinators()
+                .expect("join coordinator");
+            assert_eq!(STOPPED.take().len(), 2);
+            for provider in providers {
+                assert!(
+                    provider.generations.lock().expect("bindings").is_empty(),
+                    "constructed a consumer of stopped provider {}",
+                    provider.name()
+                );
+            }
+            assert!(matches!(result, Err(Error::PipelineLaunchCancelled)));
+        })
+        .await;
+}
+
+/// Scenario: a shared provider fails on first use while bootstrap cannot drive teardown.
+/// Guarantees: a running peer receives the original shutdown deadline before bootstrap resumes.
+#[test]
+fn provider_failure_dispatches_without_bootstrap_progress() {
+    let mut config = hosted_consumer_config();
+    config.extensions = serde_json::from_value(serde_json::json!({
+        "root": {"type": "urn:test:extension:provider", "config": {"fail_on_bind": true}}
+    }))
+    .expect("failing provider");
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    let _runner = ObservedStateRunner::start(&runtime);
+    let mut scopes = runtime.extension_scopes(runtime.hold_controller_telemetry());
+    scopes.start(&config).expect("start providers");
+    register_existing_pipeline(&runtime, &config);
+    let peer = deployed_key("g1", "peer", 1, 0);
+    let (sender, received) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        peer.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let deployment = runtime.state.lock().expect("state").logical_pipelines
+        [&PipelineKey::new("g1".into(), "p1".into())]
+        .clone();
+    let _ = runtime
+        .launch_regular_pipeline_instance(&deployment, 0, 0)
+        .expect("launch consumer");
+    // No controller-side shutdown request until the supervisor has dispatched.
+    let dispatch = received.recv_timeout(Duration::from_secs(30));
+    let deadline = runtime
+        .state
+        .lock()
+        .expect("state")
+        .global_shutdown_deadline;
+    runtime.note_instance_exit(peer, RuntimeInstanceExit::Success);
+    scopes.drain_consumers();
+    let error = scopes.shutdown().expect_err("provider failed");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(
+        error.to_string().contains("injected provider failure"),
+        "{error}"
+    );
+    let (_, sent_deadline) = dispatch.expect("peer signaled independently of bootstrap");
+    assert_eq!(deadline, Some(sent_deadline));
 }
 
 /// Scenario: a full or partial reconcile edits an existing engine or group provider.

@@ -283,7 +283,7 @@ impl<
         let runtime_key = pipeline_key.clone();
         let thread_startup_ready = Arc::clone(&startup_ready);
         let runtime_thread_name = thread_name.clone();
-        // The thread upgrades this only after it exits, when it reports the terminal result.
+        // Do not retain the controller while running user code.
         let runtime = Arc::downgrade(self);
         let pipeline_factory = self.pipeline_factory;
         let engine_event_reporter = self.engine_event_reporter.clone();
@@ -310,25 +310,35 @@ impl<
         let coordinator_owner = coordinators
             .has_hosts()
             .then(|| Arc::downgrade(&deployment.work_coordinators));
-        if coordinator_owner.is_some() {
+        {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Coordinator startup can outlast the entire producer drain. A
+            // reservation accounts for that wait; it does not authorize a late
+            // launch against providers the controller may already have stopped.
+            if state.global_shutdown_requested {
+                drop(state);
+                coordinators.bindings.begin_shutdown();
+                return Err(Error::PipelineLaunchCancelled);
+            }
             // An early participant exit must already know which deployment owns its failure.
             state
                 .launching_instances
                 .get_mut(&pipeline_key)
                 .expect("reserved launch")
                 .coordinator_owner = coordinator_owner.clone();
-            let quiesce = state.global_shutdown_requested && internal_telemetry.is_none();
-            drop(state);
-            if quiesce {
-                // The shutdown snapshot may have preceded coordinator readiness.
-                coordinators.bindings.begin_shutdown();
-            }
         }
         let _ = thread::Builder::new()
             .name(thread_name.clone())
             .spawn(move || {
                 let exit = match catch_unwind(AssertUnwindSafe(|| {
+                    // The new thread may first be scheduled after provider teardown.
+                    if !inherited_extensions.is_empty()
+                        && runtime
+                            .upgrade()
+                            .is_none_or(|runtime| runtime.global_shutdown_requested())
+                    {
+                        return Ok(Vec::new());
+                    }
                     Controller::<PData>::run_pipeline_thread(
                         run_key,
                         CoreId { id: core_id },

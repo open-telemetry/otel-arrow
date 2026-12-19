@@ -46,17 +46,27 @@ impl<
         }
     }
 
-    fn fail_extension_scope(&self, message: String) {
-        // Fence new launches and wake the controller to dispatch shutdown. Waiting
-        // for recovery here would block healthy providers on the same runtime.
+    fn fail_extension_scope(self: &Arc<Self>, message: String) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let _ = state.first_error.get_or_insert(message);
+        let dispatch = !state.global_shutdown_requested;
         state.global_shutdown_requested = true;
         let _ = state
             .global_shutdown_deadline
             .get_or_insert_with(|| Instant::now() + Duration::from_secs(10));
         state.instance_wait_released = true;
         self.state_changed.notify_all();
+        drop(state);
+
+        // Bootstrap can still be waiting for coordinator readiness. Dispatch on
+        // the first failure without making healthy providers on this executor
+        // wait for cancelled recovery workers. The runtime owns the blocking task.
+        if dispatch {
+            let runtime = Arc::clone(self);
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = runtime.request_shutdown_all(10);
+            }));
+        }
     }
 }
 
