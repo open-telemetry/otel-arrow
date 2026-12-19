@@ -5705,3 +5705,132 @@ fn finalization_cutoff_cancels_when_reappearance_arrives_before_cutoff() {
     assert_eq!(rec.lifecycle_state, cp::LifecycleState::Active);
     assert_eq!(rec.committed_offset, 14);
 }
+
+/// Scenario: an already-rotating file with a waiting replacement is truncated in place during `rotate_wait` under `limits.max_open_files: 1`, leaving an unterminated post-truncate tail.
+/// Guarantees: the truncate reset carries disappearance evidence and the rotation descriptor pin into epoch 2, preventing eviction by the replacement reader, flushing the unterminated tail at fresh permanent EOF, finalizing epoch 2, and then delivering the replacement file.
+#[test]
+fn truncate_read_new_on_rotating_file_preserves_pin_under_single_descriptor_limit() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"before-01234567890123456789\n");
+    let clock = fixture.clock();
+    fixture.config["limits"] = serde_json::json!({"max_open_files": 1});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "10s"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .next("before-01234567890123456789")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 28);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    // Rename out of include and create replacement while max_open_files is 1.
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    // Wait until disappearance is confirmed and the rotated file holds the only pinned slot,
+    // while the replacement is admitted and waiting on descriptor capacity.
+    let old_file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed on rotating file");
+    let deadline = Instant::now() + LIMIT;
+    while pipeline.registered_files().0.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replacement admission"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        pipeline.received.is_empty(),
+        "pinned rotated descriptor must block replacement under max_open_files=1"
+    );
+
+    // Drain stale EOF notifications before truncating the rotated inode below its committed offset
+    // with an unterminated post-truncate tail.
+    while pipeline.file_eof.try_recv().is_ok() {}
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&outside)
+            .unwrap();
+        f.write_all(b"post-trunc").unwrap();
+        f.sync_all().unwrap();
+    }
+    // Advance the synthetic clock past the 20ms EOF reprobe interval (still well under 10s rotate_wait).
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset on rotating file"),
+        2
+    );
+    // Wait until epoch 2 reads the post-truncate tail and reaches a fresh EOF before advancing clock.
+    let _ = pipeline
+        .file_eof
+        .recv_timeout(LIMIT)
+        .expect("fresh EOF on post-truncate epoch");
+    // The old EOF interval was cleared, so rotate_wait must not have fired immediately.
+    assert!(
+        pipeline.finalized.try_recv().is_err(),
+        "reset generation must observe a fresh rotate_wait interval"
+    );
+
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    pipeline.next("post-trunc").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 10);
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("rotating file finalized after flushing post-truncate tail"),
+        old_file_id
+    );
+
+    // Once the rotated handle retires and releases its pin, the waiting replacement runs.
+    pipeline.next("replacement-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old_rec = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized old record");
+    assert_eq!(
+        old_rec.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(old_rec.file_epoch, 2);
+    assert_eq!(old_rec.committed_offset, 10);
+    let new_rec = state
+        .records()
+        .find(|r| r.locator == loc2)
+        .expect("active replacement record");
+    assert_eq!(new_rec.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(new_rec.committed_offset, 14);
+}

@@ -33,6 +33,14 @@ use io::{Evidence, Validation};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub(crate) struct ReaderKey(u64, u64);
 
+/// Retired reader state returned by `Scheduler::discard_for_reset` so the worker can
+/// probe the replacement stream and carry disappearance evidence into the reset generation.
+pub(crate) struct DiscardedReader<H> {
+    pub lease: LeaseGuard,
+    pub handle: Option<H>,
+    pub disappearance: Disappearance,
+}
+
 /// Independent authority from composition. Clearing one cause cannot clear others.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Permission {
@@ -291,17 +299,20 @@ impl<I: ReaderIo> Scheduler<I> {
     /// a replacement identity. No source open or checkpoint write occurs here.
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit(&mut self, seed: ReaderSeed) -> Result<ReaderKey, RejectedSeed> {
-        self.admit_with_handle(seed, None)
+        self.admit_with_handle(seed, None, None, false)
     }
 
     /// Consume a committed admission capability, optionally preserving an already
-    /// validated open descriptor (for example across an `on_truncate: read_new`
-    /// reset so the reader does not reopen a path that may have rotated).
+    /// validated open descriptor along with its disappearance evidence and rotation pin
+    /// (for example across an `on_truncate: read_new` reset so the reader keeps its
+    /// open rotated handle and cannot be evicted before finalization).
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit_with_handle(
         &mut self,
         seed: ReaderSeed,
         handle: Option<I::Handle>,
+        disappearance: Option<Disappearance>,
+        pinned: bool,
     ) -> Result<ReaderKey, RejectedSeed> {
         use super::identity::decision::{Anchor, Decision};
         let decision_ok = match seed.decision {
@@ -350,14 +361,23 @@ impl<I: ReaderIo> Scheduler<I> {
         // Only retain the preserved handle when a descriptor slot and clock tick are available.
         let preserved = handle
             .filter(|_| self.resident.len() < self.limits.descriptors && self.clock < u64::MAX);
-        let mut disappearance = Disappearance::default();
+        let disappearance = match disappearance {
+            Some(carried) => carried.into_reset_generation(preserved.as_ref().map(|_| locator)),
+            None => {
+                let mut fresh = Disappearance::default();
+                if preserved.is_some() {
+                    fresh.validated_locator = Some(locator);
+                }
+                fresh
+            }
+        };
         let mut last_service = 0;
         if preserved.is_some() {
-            disappearance.validated_locator = Some(locator);
             self.clock += 1;
             last_service = self.clock;
             let _ = self.resident.insert((last_service, id));
         }
+        let pinned = preserved.is_some() && (pinned || disappearance.is_missing());
         self.readers[id] = Some(Reader {
             key,
             file_id: seed.file_id,
@@ -376,7 +396,7 @@ impl<I: ReaderIo> Scheduler<I> {
             record_start: seed.offset,
             failures: 0,
             last_service,
-            pinned: false,
+            pinned,
             read_state: ReadState::Running,
             awaiting_slot_after_open: false,
             lease: seed.lease,
@@ -423,6 +443,14 @@ impl<I: ReaderIo> Scheduler<I> {
         r.evidence.applied_offset = record.committed_offset;
         r.evidence.applied_guard = record.committed_frontier_guard;
         Ok(())
+    }
+
+    /// Returns whether a live reader's descriptor is currently lifecycle-pinned.
+    pub(crate) fn is_pinned(&self, key: ReaderKey) -> bool {
+        self.readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reader| reader.key == key && reader.pinned)
     }
 
     /// Protect a validated descriptor from eviction; this does not stop reads.
@@ -496,7 +524,7 @@ impl<I: ReaderIo> Scheduler<I> {
         key: ReaderKey,
         sink: &mut batch::Batcher<C>,
         applied_resume: cp::FramingResume,
-    ) -> Result<(LeaseGuard, Option<I::Handle>), LifecycleRefusal> {
+    ) -> Result<DiscardedReader<I::Handle>, LifecycleRefusal> {
         let _ = self.removable_reader(key)?;
         self.remove_reader_with_handle(key, sink, applied_resume)
     }
@@ -775,9 +803,8 @@ impl<I: ReaderIo> Scheduler<I> {
         sink: &mut batch::Batcher<C>,
         applied_resume: cp::FramingResume,
     ) -> Result<LeaseGuard, LifecycleRefusal> {
-        let (lease, handle) = self.remove_reader_with_handle(key, sink, applied_resume)?;
-        drop(handle);
-        Ok(lease)
+        let discarded = self.remove_reader_with_handle(key, sink, applied_resume)?;
+        Ok(discarded.lease)
     }
 
     fn remove_reader_with_handle<C: Fn() -> Instant>(
@@ -785,7 +812,7 @@ impl<I: ReaderIo> Scheduler<I> {
         key: ReaderKey,
         sink: &mut batch::Batcher<C>,
         applied_resume: cp::FramingResume,
-    ) -> Result<(LeaseGuard, Option<I::Handle>), LifecycleRefusal> {
+    ) -> Result<DiscardedReader<I::Handle>, LifecycleRefusal> {
         // Both callers checked the key and lifecycle preconditions on this worker.
         // Unregister is the last fallible step and checks all accepted batch work.
         let reader = self.readers[key.0 as usize]
@@ -831,7 +858,11 @@ impl<I: ReaderIo> Scheduler<I> {
             self.free.push(ReaderKey(key.0, generation));
         }
         self.resources_changed();
-        Ok((reader.lease, handle))
+        Ok(DiscardedReader {
+            lease: reader.lease,
+            handle,
+            disappearance: reader.disappearance,
+        })
     }
 
     fn new(

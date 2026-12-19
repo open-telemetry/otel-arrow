@@ -19,7 +19,8 @@ use super::{
         lease::{LeaseError, LeaseGuard, LeaseRegistry},
     },
     scheduler::{
-        BatchSink, LifecycleRefusal, Permission, ReaderKey, Reason, Scheduler, Transition,
+        BatchSink, Disappearance, LifecycleRefusal, Permission, ReaderKey, Reason, Scheduler,
+        Transition,
         batch::Batcher,
         io::{LinuxIo, ReaderIo},
     },
@@ -1253,6 +1254,8 @@ struct PendingTruncateProbe {
     locator: FileLocator,
     source: Source,
     handle: Option<SourceFile>,
+    disappearance: Disappearance,
+    pinned: bool,
     lease: LeaseGuard,
     old_epoch: u32,
     next_epoch: u32,
@@ -1481,6 +1484,7 @@ pub(super) fn run(
                 delivery: &mut delivery,
                 reader_entries: &mut reader_entries,
                 tracked_readers: &tracked_readers,
+                pending_truncates: &mut pending_truncates,
                 sources: &sources,
                 budget: &intake.budget,
                 endpoint: &mut endpoint,
@@ -1657,6 +1661,7 @@ pub(super) fn run(
                                         delivery: &mut delivery,
                                         reader_entries: &mut reader_entries,
                                         tracked_readers: &tracked_readers,
+                                        pending_truncates: &mut pending_truncates,
                                         sources: &sources,
                                         budget: &intake.budget,
                                         endpoint: &mut endpoint,
@@ -1760,8 +1765,9 @@ pub(super) fn run(
                         let next_epoch = old_epoch
                             .checked_add(1)
                             .ok_or("file epoch exhausted during truncate reset")?;
+                        let was_pinned = scheduler.is_pinned(key);
                         let _ = scheduler.unpin(key);
-                        let (lease, handle) = scheduler
+                        let discarded = scheduler
                             .discard_for_reset(key, sink, applied_resume)
                             .map_err(|e| format!("truncate reset retire: {e:?}"))?;
                         ready_probes.push(PendingTruncateProbe {
@@ -1769,8 +1775,10 @@ pub(super) fn run(
                             tracked_id: entry.tracked_id,
                             locator: entry.locator,
                             source,
-                            handle,
-                            lease,
+                            handle: discarded.handle,
+                            disappearance: discarded.disappearance,
+                            pinned: was_pinned,
+                            lease: discarded.lease,
                             old_epoch,
                             next_epoch,
                             advisory_path,
@@ -1897,7 +1905,12 @@ pub(super) fn run(
                             lease: pending_probe.lease,
                         };
                         let new_key = scheduler
-                            .admit_with_handle(seed, pending_probe.handle.take())
+                            .admit_with_handle(
+                                seed,
+                                pending_probe.handle.take(),
+                                Some(pending_probe.disappearance),
+                                pending_probe.pinned,
+                            )
                             .map_err(|_| "reader re-admission after truncate failed")?;
                         delivery
                             .builder_mut(now)
@@ -2009,6 +2022,7 @@ pub(super) fn run(
                         delivery: &mut delivery,
                         reader_entries: &mut reader_entries,
                         tracked_readers: &tracked_readers,
+                        pending_truncates: &mut pending_truncates,
                         sources: &sources,
                         budget: &intake.budget,
                         endpoint: &mut endpoint,
@@ -2336,10 +2350,10 @@ pub(super) fn run(
                             .state()?
                             .get(&entry.file_id)
                             .map_or(cp::FramingResume::Clean, |r| r.framing_resume);
-                        let (lease, _handle) = scheduler
+                        let discarded = scheduler
                             .discard_for_reset(key, sink, applied_resume)
                             .map_err(|e| format!("retire pre-open replaced reader: {e:?}"))?;
-                        lease.release()?;
+                        discarded.lease.release()?;
                         let _ = readers.remove(&entry.file_id);
                         let _ = tracked_readers.remove(&entry.tracked_id);
                         let _ = sources.borrow_mut().remove(&key);
@@ -2521,6 +2535,7 @@ pub(super) fn run(
                     delivery: &mut delivery,
                     reader_entries: &mut reader_entries,
                     tracked_readers: &tracked_readers,
+                    pending_truncates: &mut pending_truncates,
                     sources: &sources,
                     budget: &intake.budget,
                     endpoint: &mut endpoint,
@@ -2748,6 +2763,7 @@ struct HandoffContext<'a, I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> {
     delivery: &'a mut Delivery<Batcher<C>>,
     reader_entries: &'a mut HashMap<ReaderKey, ReaderEntry>,
     tracked_readers: &'a HashMap<TrackedId, ReaderKey>,
+    pending_truncates: &'a mut Vec<PendingTruncateProbe>,
     sources: &'a RefCell<HashMap<ReaderKey, Source>>,
     budget: &'a ProbeBudget,
     endpoint: &'a mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
@@ -2854,6 +2870,16 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
             } else {
                 for (&id, &key) in self.tracked_readers {
                     self.apply_one_evidence(key, id, &evidence, &sources);
+                }
+            }
+            for pending_probe in self.pending_truncates.iter_mut() {
+                if targeted.is_none() || targeted == Some(pending_probe.tracked_id) {
+                    pending_probe
+                        .disappearance
+                        .observe(pending_probe.tracked_id, &evidence);
+                    if !pending_probe.disappearance.is_missing() {
+                        pending_probe.pinned = false;
+                    }
                 }
             }
         }
