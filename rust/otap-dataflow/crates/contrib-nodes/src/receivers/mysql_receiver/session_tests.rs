@@ -1405,7 +1405,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep1 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep1[1..],
-                b"SELECT @@version, @@version_comment, @@license, @@session.sql_mode"
+                b"SELECT @@version, @@version_comment, @@license, @@session.sql_mode LIMIT 1"
             );
             packet(&mut stream, 1, &[0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0]).await;
             for seq in 2..=5 {

@@ -654,9 +654,10 @@ async fn initialize(
     expected_database: &str,
     timeout: Duration,
 ) -> Result<(), MySqlSessionError> {
+    // Override an inherited sql_select_limit = 0 before we can reset the session.
     let row = one_row(
         conn,
-        "SELECT @@version, @@version_comment, @@license, @@session.sql_mode",
+        "SELECT @@version, @@version_comment, @@license, @@session.sql_mode LIMIT 1",
     )
     .await?;
     let (version, comment, license, modes): (String, String, String, String) =

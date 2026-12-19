@@ -83,6 +83,35 @@ async fn wait_for_state(observer: &mut MySqlSession, id: u32, present: bool) {
     .expect("observed server query/session transition");
 }
 
+/// Scenario: The session inherits sql_select_limit = 0 before the identity query.
+/// Guarantees: Initialization succeeds and restores unlimited reads for subsequent polls.
+#[tokio::test]
+#[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
+async fn mysql_native_session_zero_select_limit() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let metadata = Metadata::load();
+    let mut session = Owned::new(LIMIT);
+    session
+        .connect(&operation(), &metadata.config(), &metadata.credentials())
+        .await
+        .expect("verified production setup");
+    session
+        .run::<_, MySqlSessionError>(&operation(), move |conn| {
+            Box::pin(async move {
+                conn.query_drop("SET SESSION sql_select_limit = 0").await?;
+                initialize(conn, &metadata.database, LIMIT).await?;
+                let limit: Option<u64> = conn
+                    .query_first("SELECT @@session.sql_select_limit")
+                    .await?;
+                assert_eq!(limit, Some(u64::MAX));
+                Ok(())
+            })
+        })
+        .await
+        .expect("initialize with zero select limit");
+    session.shutdown().await.expect("session owner joined");
+}
+
 /// Scenario: An official Oracle MySQL 8.4 TLS fixture supplies a restricted caching_sha2_password account.
 /// Guarantees: Production setup, verified trust/name, binary rows, native timeout, retirement, and fresh reconnect work on the real server.
 #[tokio::test]
