@@ -35,8 +35,18 @@ pub struct PipelineGroupConfig {
     pub extensions: PipelineExtensions,
 
     /// All pipelines belonging to this pipeline group, keyed by pipeline ID.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_pipelines"
+    )]
     pub pipelines: HashMap<PipelineId, PipelineConfig>,
+}
+
+fn deserialize_pipelines<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<PipelineId, PipelineConfig>, D::Error> {
+    crate::engine::deserialize_unique_ids(deserializer, "pipeline")
 }
 
 impl PipelineGroupConfig {

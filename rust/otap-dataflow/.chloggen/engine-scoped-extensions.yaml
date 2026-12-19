@@ -21,4 +21,5 @@ issues: [5114]
 subtext: |
   The nearest declaration wins: pipeline, then group, then root. Pipeline
   extensions remain per core. Restart the engine to add, remove, or change
-  root or group extensions.
+  root or group extensions. Duplicate group or pipeline IDs and incompatible
+  capability bindings are rejected during validation.

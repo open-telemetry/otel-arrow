@@ -25,7 +25,8 @@
 use crate::{CONTROLLER_EXTENSION_FACTORIES, ControllerExtensionRegistry};
 use otel_arrow_dfe_config::codecs::{CodecsConfig, ResolvedCodecsConfig};
 use otel_arrow_dfe_config::engine::{
-    HttpAdminSettings, OtelDataflowSpec, ResolvedOtelDataflowSpec,
+    HttpAdminSettings, OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineConfig,
+    ResolvedPipelineRole,
 };
 use otel_arrow_dfe_config::extension::ExtensionDeclarationScope;
 use otel_arrow_dfe_config::node::NodeKind;
@@ -295,13 +296,73 @@ fn validate_extension_scope_declarations<PData: 'static + Clone + Debug>(
     Ok(())
 }
 
+fn validate_capability_bindings<PData: 'static + Clone + Debug>(
+    engine: &OtelDataflowSpec,
+    resolved: &ResolvedPipelineConfig,
+    factory: &PipelineFactory<PData>,
+) -> Result<(), std::io::Error> {
+    let pipeline = &resolved.pipeline;
+    if !pipeline
+        .node_iter()
+        .any(|(_, node)| !node.capabilities.is_empty())
+    {
+        return Ok(());
+    }
+
+    // Build resolves bindings after pruning. Preserve the original rollout snapshot.
+    let mut active = pipeline.clone();
+    let _ = active.remove_unconnected_nodes();
+    let group_id = &resolved.pipeline_group_id;
+    let pipeline_id = &resolved.pipeline_id;
+    let group = match resolved.role {
+        ResolvedPipelineRole::Regular => engine.groups.get(group_id),
+        ResolvedPipelineRole::ObservabilityInternal => None,
+    };
+    for (node_id, node) in active.node_iter() {
+        for (capability, extension_id) in &node.capabilities {
+            // Resolve the declaration first. An incompatible provider still shadows
+            // the entire outer declaration, not just the capabilities it advertises.
+            let local = pipeline.extensions().get(extension_id);
+            let provider = local.or_else(|| {
+                let group = group?;
+                group
+                    .extensions
+                    .get(extension_id)
+                    .or_else(|| engine.extensions.get(extension_id))
+            });
+            let Some(provider) = provider else {
+                return Err(std::io::Error::other(format!(
+                    "No extension `{extension_id}` visible for capability `{capability}` in pipeline_group={group_id} pipeline={pipeline_id} node={node_id}"
+                )));
+            };
+            let urn = provider.r#type.as_str();
+            let supported = factory
+                .get_extension_factory_map()
+                .get(urn)
+                .and_then(|factory| factory.capabilities.as_ref())
+                .is_some_and(|caps| {
+                    caps.shared.contains(&capability.as_ref())
+                        || (local.is_some() && caps.local.contains(&capability.as_ref()))
+                });
+            if !supported {
+                let variant = if local.is_some() { "" } else { "shared " };
+                return Err(std::io::Error::other(format!(
+                    "Extension `{extension_id}` ({urn}) does not provide {variant}capability `{capability}` in pipeline_group={group_id} pipeline={pipeline_id} node={node_id}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates that every node and extension references a component URN
 /// registered in the given [`PipelineFactory`], including engine and
 /// pipeline-group declarations without consumers.
 ///
 /// This is the top-level validation entry point that iterates over all
 /// pipeline groups, all pipelines within each group, and the observability
-/// pipeline. It also validates visible codec declarations, including unused
+/// pipeline. It checks active capability bindings against the nearest provider's
+/// advertised variants. It also validates visible codec declarations, including unused
 /// named definitions, without creating mutable codec instances.
 pub fn validate_engine_components<PData: 'static + Clone + Debug>(
     engine_cfg: &OtelDataflowSpec,
@@ -371,6 +432,7 @@ pub(crate) fn resolve_and_validate_engine_components<PData: 'static + Clone + De
             &resolved.pipeline,
             factory,
         )?;
+        validate_capability_bindings(engine_cfg, resolved, factory)?;
         validate_rate_limiter_bindings(
             &resolved.pipeline_group_id,
             &resolved.pipeline_id,
@@ -730,15 +792,25 @@ mod tests {
         }
     }
 
-    fn test_scope_factory(capabilities: Option<ExtensionCapabilities>) -> PipelineFactory<()> {
-        let extensions = Box::leak(Box::new([ExtensionFactory {
-            name: SCOPE_EXTENSION_URN,
+    fn test_extension_factory(
+        name: &'static str,
+        capabilities: Option<ExtensionCapabilities>,
+    ) -> ExtensionFactory {
+        ExtensionFactory {
+            name,
             description: "static scope validation fixture",
             documentation_url: "",
             capabilities,
             create: test_extension_create,
             validate_config: otel_arrow_dfe_config::validation::no_config,
-        }]));
+        }
+    }
+
+    fn test_scope_factory(capabilities: Option<ExtensionCapabilities>) -> PipelineFactory<()> {
+        let extensions = Box::leak(Box::new([test_extension_factory(
+            SCOPE_EXTENSION_URN,
+            capabilities,
+        )]));
         test_factory_with_extensions(extensions)
     }
 
@@ -1106,6 +1178,138 @@ extensions:
             validate_engine_components(&cfg, &factory)
                 .expect("pipeline-scoped extensions do not need a shared variant");
         }
+    }
+
+    fn binding_spec() -> serde_json::Value {
+        let mut spec: serde_json::Value = serde_yaml::from_str(minimal_engine_yaml()).unwrap();
+        spec["extensions"]["auth"] = serde_json::json!({"type": SCOPE_EXTENSION_URN});
+        spec["groups"]["default"]["pipelines"]["main"]["nodes"]["exporter"]["capabilities"] =
+            serde_json::json!({"api_key_provider": "auth"});
+        spec
+    }
+
+    /// Scenario: a group provider shadows an engine provider of the requested capability.
+    /// Guarantees: common preflight rejects the group mismatch without falling back to the root.
+    #[test]
+    fn scope_preflight_checks_nearest_shared_provider() {
+        const GROUP_URN: &str = "urn:test:extension:oauth";
+        let factory = test_factory_with_extensions(Box::leak(Box::new([
+            test_extension_factory(
+                SCOPE_EXTENSION_URN,
+                Some(test_scope_capabilities(&["api_key_provider"], &[])),
+            ),
+            test_extension_factory(
+                GROUP_URN,
+                Some(test_scope_capabilities(
+                    &["bearer_token_provider"],
+                    &["api_key_provider"],
+                )),
+            ),
+        ])));
+        let mut spec = binding_spec();
+        let cfg = OtelDataflowSpec::from_json(&spec.to_string()).unwrap();
+        validate_engine_components(&cfg, &factory)
+            .expect("engine advertises the requested capability");
+
+        spec["groups"]["default"]["extensions"]["auth"] = serde_json::json!({"type": GROUP_URN});
+        let cfg = OtelDataflowSpec::from_json(&spec.to_string()).unwrap();
+        let error = resolve_and_validate_engine_components(&cfg, &factory)
+            .expect_err("only the group provider's shared capabilities are available");
+        let message = error.to_string();
+        for expected in [
+            "default",
+            "main",
+            "exporter",
+            "api_key_provider",
+            "auth",
+            GROUP_URN,
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+
+        let pipeline = &mut spec["groups"]["default"]["pipelines"]["main"];
+        pipeline["extensions"]["auth"] = serde_json::json!({"type": GROUP_URN});
+        let cfg = OtelDataflowSpec::from_json(&spec.to_string()).unwrap();
+        validate_engine_components(&cfg, &factory).expect("pipeline may use the local variant");
+    }
+
+    /// Scenario: a pipeline binds to a background extension or an unrelated shared capability.
+    /// Guarantees: common preflight checks the engine provider even without a group declaration.
+    #[test]
+    fn scope_preflight_rejects_unsupported_engine_binding() {
+        let cfg = OtelDataflowSpec::from_json(&binding_spec().to_string()).unwrap();
+        for capabilities in [
+            None,
+            Some(test_scope_capabilities(&["bearer_token_provider"], &[])),
+        ] {
+            let error = validate_engine_components(&cfg, &test_scope_factory(capabilities))
+                .expect_err("engine provider cannot supply the binding");
+            assert!(error.to_string().contains("api_key_provider"), "{error}");
+        }
+    }
+
+    /// Scenario: a local-only provider shadows a shared provider and a disconnected node has a bad binding.
+    /// Guarantees: local capabilities remain valid and preflight skips runtime-pruned nodes without altering the snapshot.
+    #[test]
+    fn scope_preflight_preserves_local_bindings_and_disconnected_nodes() {
+        const LOCAL_URN: &str = "urn:test:extension:local";
+        let factory = test_factory_with_extensions(Box::leak(Box::new([
+            test_extension_factory(
+                SCOPE_EXTENSION_URN,
+                Some(test_scope_capabilities(&["bearer_token_provider"], &[])),
+            ),
+            test_extension_factory(
+                LOCAL_URN,
+                Some(test_scope_capabilities(&[], &["api_key_provider"])),
+            ),
+        ])));
+        let mut spec = binding_spec();
+        let pipeline = &mut spec["groups"]["default"]["pipelines"]["main"];
+        pipeline["extensions"]["auth"] = serde_json::json!({"type": LOCAL_URN});
+        pipeline["nodes"]["unused"] = serde_json::json!({
+            "type": "urn:test:exporter:example",
+            "capabilities": {"bearer_token_provider": "auth"}
+        });
+        let cfg = OtelDataflowSpec::from_json(&spec.to_string()).unwrap();
+        let resolved = resolve_and_validate_engine_components(&cfg, &factory).unwrap();
+        assert!(
+            resolved
+                .pipelines
+                .iter()
+                .any(|p| p.pipeline.nodes().contains_key("unused"))
+        );
+    }
+
+    /// Scenario: an observability binding names a local provider that lacks the root's capability.
+    /// Guarantees: preflight cannot satisfy an internal pipeline binding from an engine provider.
+    #[test]
+    fn scope_preflight_keeps_observability_bindings_local() {
+        let factory = test_factory_with_extensions(Box::leak(Box::new([
+            test_extension_factory(
+                SCOPE_EXTENSION_URN,
+                Some(test_scope_capabilities(&["api_key_provider"], &[])),
+            ),
+            test_extension_factory(
+                "urn:test:extension:local",
+                Some(test_scope_capabilities(&[], &["bearer_token_provider"])),
+            ),
+        ])));
+        let mut spec = binding_spec();
+        spec["engine"]["observability"]["pipeline"] = serde_json::json!({
+            "extensions": {"auth": {"type": "urn:test:extension:local"}},
+            "nodes": {
+                "receiver": {"type": "urn:otel:receiver:internal_telemetry"},
+                "sink": {
+                    "type": "urn:test:exporter:example",
+                    "capabilities": {"api_key_provider": "auth"}
+                }
+            },
+            "connections": [{"from": "receiver", "to": "sink"}]
+        });
+        let cfg = OtelDataflowSpec::from_json(&spec.to_string()).unwrap();
+        let error = validate_engine_components(&cfg, &factory)
+            .expect_err("internal bindings cannot use engine capabilities");
+        assert!(error.to_string().contains("sink"), "{error}");
     }
 
     /// Scenario: a custom receiver is registered while a rate limiter is configured.

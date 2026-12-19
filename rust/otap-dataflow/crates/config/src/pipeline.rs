@@ -3164,10 +3164,49 @@ connections:
             yaml,
         )
         .expect("inherited extension bindings should parse for full-spec validation");
+        let json = serde_json::to_string(&serde_yaml::from_str::<serde_json::Value>(yaml).unwrap())
+            .unwrap();
+        assert!(super::PipelineConfig::from_json("g".into(), "p".into(), &json).is_err());
+        let from_json = super::PipelineConfig::from_json_allowing_inherited_extensions(
+            "g".into(),
+            "p".into(),
+            &json,
+        )
+        .expect("JSON reconfiguration preserves the same inherited binding as YAML");
+        assert_eq!(parsed, from_json);
         assert!(
             parsed.validate(&"g".into(), &"p".into()).is_err(),
             "the full lexical owner must still validate the inherited binding"
         );
+    }
+
+    /// Scenario: an isolated replacement document contains a malformed node map.
+    /// Guarantees: deferring inherited binding resolution still reports the source format and pipeline.
+    #[test]
+    fn inherited_binding_parsers_reject_malformed_documents() {
+        for (format, result) in [
+            (
+                "JSON",
+                super::PipelineConfig::from_json_allowing_inherited_extensions(
+                    "workers".into(),
+                    "ingest".into(),
+                    r#"{"nodes":false}"#,
+                ),
+            ),
+            (
+                "YAML",
+                super::PipelineConfig::from_yaml_allowing_inherited_extensions(
+                    "workers".into(),
+                    "ingest".into(),
+                    "nodes: false",
+                ),
+            ),
+        ] {
+            let error = result.unwrap_err().to_string();
+            for expected in [format, "workers", "ingest"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
     }
 
     #[test]

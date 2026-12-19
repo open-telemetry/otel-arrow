@@ -641,6 +641,42 @@ fn provider_failure_dispatches_without_bootstrap_progress() {
     assert_eq!(deadline, Some(sent_deadline));
 }
 
+/// Scenario: a live replacement or reconcile binds to an incompatible inherited provider.
+/// Guarantees: planning rejects the whole request before starting any rollout or committing sibling changes.
+#[test]
+fn incompatible_inherited_binding_rejected_before_rollout() {
+    let config = hosted_consumer_config();
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let mut desired = config.clone();
+    let group = desired.groups.get_mut("g1").unwrap();
+    let mut candidate = serde_json::to_value(&group.pipelines["p1"]).unwrap();
+    candidate["nodes"]["group_input"]["capabilities"] =
+        serde_json::json!({"api_key_provider": "scoped"});
+    let pipeline: PipelineConfig = serde_json::from_value(candidate).unwrap();
+    let request = ReconfigureRequest {
+        pipeline: pipeline.clone(),
+        step_timeout_secs: 10,
+        drain_timeout_secs: 10,
+    };
+    assert!(matches!(
+        runtime.prepare_rollout_plan("g1", "p1", &request),
+        Err(ControlPlaneError::InvalidRequest { message }) if message.contains("api_key_provider")
+    ));
+    _ = group.pipelines.insert("p1".into(), pipeline);
+    _ = group
+        .pipelines
+        .insert("another".into(), consumer_pipeline("another", 0, 0, "new"));
+    for delete_missing in [true, false] {
+        assert!(matches!(
+            runtime.reconcile_engine_config(reconcile_request(desired.clone(), delete_missing)),
+            Err(ControlPlaneError::InvalidRequest { message }) if message.contains("api_key_provider")
+        ));
+        assert_eq!(runtime.engine_config_snapshot(), config);
+        assert!(runtime.state.lock().unwrap().rollouts.is_empty());
+    }
+}
+
 /// Scenario: a full or partial reconcile edits an existing engine or group provider.
 /// Guarantees: restart-required edits are rejected without publishing either declaration.
 #[test]
@@ -706,6 +742,32 @@ fn hosted_group_cannot_be_created_or_deleted_live() {
         .expect("partial reconcile retains omitted groups");
     assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
     assert_eq!(existing.engine_config_snapshot(), config);
+}
+
+/// Scenario: a reconcile disables metrics for a running root provider without consumers.
+/// Guarantees: the host's effective policy cannot diverge from the committed engine configuration.
+#[test]
+fn reconcile_rejects_engine_host_policy_change_without_consumers() {
+    let config = hosted_config();
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    let mut desired = config.clone();
+    desired.policies =
+        serde_json::from_value(serde_json::json!({"telemetry": {"pipeline_metrics": false}}))
+            .unwrap();
+    for delete_missing in [false, true] {
+        let error = runtime
+            .reconcile_engine_config(reconcile_request(desired.clone(), delete_missing))
+            .expect_err("changing engine provider telemetry requires a restart");
+        assert!(
+            matches!(
+                &error,
+                ControlPlaneError::UnsupportedMutation { message }
+                    if message.contains("hosted engine extensions")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(runtime.engine_config_snapshot(), config);
+    }
 }
 
 /// Scenario: reconciliation changes telemetry policies for an empty group hosting a provider.

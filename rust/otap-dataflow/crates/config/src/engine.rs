@@ -25,6 +25,7 @@ use crate::topic::{TopicImplSelectionPolicy, TopicSpec};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -68,8 +69,64 @@ pub struct OtelDataflowSpec {
     pub engine: EngineConfig,
 
     /// All groups managed by this engine, keyed by group ID.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "HashMap::is_empty",
+        deserialize_with = "deserialize_groups"
+    )]
     pub groups: HashMap<PipelineGroupId, PipelineGroupConfig>,
+}
+
+fn deserialize_groups<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<PipelineGroupId, PipelineGroupConfig>, D::Error> {
+    deserialize_unique_ids(deserializer, "group")
+}
+
+// Reject duplicate scope IDs while the parser can still see both declarations.
+// Deserializing through a HashMap or JSON value first would discard the earlier one.
+pub(crate) fn deserialize_unique_ids<'de, D, V>(
+    deserializer: D,
+    kind: &'static str,
+) -> Result<HashMap<Cow<'static, str>, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor};
+    use std::collections::hash_map::Entry;
+    use std::marker::PhantomData;
+
+    struct UniqueIds<V>(&'static str, PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueIds<V> {
+        type Value = HashMap<Cow<'static, str>, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a map of {} IDs with no duplicate keys", self.0)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = HashMap::new();
+            while let Some(key) = map.next_key()? {
+                match result.entry(key) {
+                    Entry::Vacant(entry) => {
+                        let _ = entry.insert(map.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate {} key '{}'",
+                            self.0,
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(result)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueIds(kind, PhantomData))
 }
 
 impl OtelDataflowSpec {
@@ -282,46 +339,12 @@ impl EngineControllerConfig {
 #[serde(transparent)]
 pub struct ControllerExtensions(HashMap<ExtensionId, Arc<ExtensionUserConfig>>);
 
-// Keep a custom deserializer instead of deriving `Deserialize` so YAML/JSON
-// bootstrap configs get the same duplicate-key protection as pipeline-level
-// extension maps. The inner storage uses `Arc<ExtensionUserConfig>` so
-// controller extensions can share the parsed config envelope without cloning
-// potentially large opaque payloads.
 impl<'de> Deserialize<'de> for ControllerExtensions {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::{MapAccess, Visitor};
-        use std::fmt;
-
-        struct NoDupExtensionVisitor;
-
-        impl<'de> Visitor<'de> for NoDupExtensionVisitor {
-            type Value = ControllerExtensions;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map of extension IDs to extension configs with no duplicate keys")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut result: HashMap<ExtensionId, Arc<ExtensionUserConfig>> = HashMap::new();
-                while let Some((key, value)) =
-                    map.next_entry::<ExtensionId, ExtensionUserConfig>()?
-                {
-                    if result.contains_key(&key) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate extension key '{}'",
-                            key.as_ref()
-                        )));
-                    }
-                    let _ = result.insert(key, Arc::new(value));
-                }
-                Ok(ControllerExtensions(result))
-            }
-        }
-
-        deserializer.deserialize_map(NoDupExtensionVisitor)
+        deserialize_unique_ids(deserializer, "extension").map(Self)
     }
 }
 
@@ -783,6 +806,70 @@ groups:
         let original_json = serde_json::to_string(&spec).expect("spec serializes");
         assert!(original_json.contains("root-secret-value"));
         assert!(original_json.contains("group-secret-value"));
+    }
+
+    /// Scenario: raw JSON or YAML repeats a group ID, replacing a group with an extension.
+    /// Guarantees: parsing rejects the duplicate rather than silently dropping the provider.
+    #[test]
+    fn scope_preflight_rejects_duplicate_group_keys() {
+        let json = r#"{
+            "version": "otel_dataflow/v1",
+            "groups": {
+                "workers": {"extensions": {"auth": {"type": "urn:test:extension:auth"}}},
+                "workers": {}
+            }
+        }"#;
+        let yaml = r#"
+version: otel_dataflow/v1
+groups:
+  workers:
+    extensions:
+      auth: {type: "urn:test:extension:auth"}
+  workers: {}
+"#;
+        for result in [
+            OtelDataflowSpec::from_json(json),
+            OtelDataflowSpec::from_yaml(yaml),
+        ] {
+            let error = result.expect_err("duplicate group should fail deserialization");
+            assert!(
+                error.to_string().contains("duplicate group key 'workers'"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Scenario: raw JSON or YAML repeats a pipeline ID within one group.
+    /// Guarantees: parsing rejects the duplicate before a local extension can be overwritten.
+    #[test]
+    fn scope_preflight_rejects_duplicate_pipeline_keys() {
+        let json = r#"{
+            "version": "otel_dataflow/v1",
+            "groups": {"workers": {"pipelines": {
+                "main": {"extensions": {"auth": {"type": "urn:test:extension:auth"}}},
+                "main": {}
+            }}}
+        }"#;
+        let yaml = r#"
+version: otel_dataflow/v1
+groups:
+  workers:
+    pipelines:
+      main:
+        extensions:
+          auth: {type: "urn:test:extension:auth"}
+      main: {}
+"#;
+        for result in [
+            OtelDataflowSpec::from_json(json),
+            OtelDataflowSpec::from_yaml(yaml),
+        ] {
+            let error = result.expect_err("duplicate pipeline should fail deserialization");
+            assert!(
+                error.to_string().contains("duplicate pipeline key 'main'"),
+                "{error}"
+            );
+        }
     }
 
     /// Scenario: a pipeline binds capabilities to engine and containing-group extensions.

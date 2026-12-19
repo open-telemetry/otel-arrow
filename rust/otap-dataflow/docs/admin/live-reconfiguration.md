@@ -342,8 +342,10 @@ growth.
 - Global shutdown dispatch: `POST /groups/shutdown` snapshots active instances
   and attempts shutdown delivery to all of them. One failed send does not
   prevent later instances from receiving shutdown. Dispatch is idempotent for
-  instances that already accepted shutdown. During graceful shutdown, regular
-  pipelines drain first, then group extensions stop, followed by root extensions.
+  instances that already accepted shutdown. A pipeline already draining for
+  a rollout keeps its deadline, even if the global timeout is shorter. During
+  graceful shutdown, regular pipelines drain first, then group extensions stop,
+  followed by root extensions.
   The system observability pipeline stops last.
 - Observed-state compaction: after active controller work no longer needs old
   generations, the controller compacts retained instance status to the selected
