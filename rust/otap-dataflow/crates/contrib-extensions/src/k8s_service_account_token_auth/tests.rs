@@ -419,6 +419,58 @@ fn make_core(allowed: Option<Vec<&str>>) -> Core {
     )
 }
 
+/// Scenario: the first pipeline to initialize a shared reviewer shuts down.
+/// Guarantees: a replacement pipeline can still issue TokenReviews through
+/// the original client while the extension host is running.
+#[test]
+fn shared_reviewer_survives_first_consumer_shutdown() {
+    use tokio::runtime::Builder;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let host = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (core, server) = host.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(path("/apis/authentication.k8s.io/v1/tokenreviews"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": { "authenticated": false }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        (make_core(None), server)
+    });
+    let consumer = || Builder::new_current_thread().enable_all().build().unwrap();
+    let first = consumer();
+    let reviewer = first.block_on(async {
+        let reviewer = core
+            .reviewer(async || Ok(kube::Config::new(server.uri().parse().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.decide("first").await.unwrap(),
+            AuthzDecision::deny(DenyReason::InvalidCredential)
+        );
+        reviewer
+    });
+    drop(first);
+
+    consumer().block_on(async {
+        let reused = core
+            .reviewer(async || panic!("client rebuilt"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&reviewer, &reused));
+        assert_eq!(
+            core.decide("replacement").await.unwrap(),
+            AuthzDecision::deny(DenyReason::InvalidCredential)
+        );
+    });
+}
+
 /// Scenario: admit an authenticated identity when no allow-list is configured.
 /// Guarantees: the request is allowed and the returned identity carries the
 /// authenticated subject and the matched audience.

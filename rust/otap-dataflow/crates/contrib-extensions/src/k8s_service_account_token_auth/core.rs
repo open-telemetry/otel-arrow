@@ -18,6 +18,7 @@ use otel_arrow_dfe_engine::capability::auth::{
 };
 use otel_arrow_dfe_engine::capability::{CapabilityError, CapabilityErrorSource};
 use otel_arrow_dfe_telemetry::otel_debug;
+use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
 #[cfg(test)]
@@ -67,6 +68,9 @@ pub(crate) struct Core {
     /// The Kubernetes reviewer, built on first use. A failed build leaves the
     /// cell empty so the next request retries.
     reviewer: OnceCell<Arc<Reviewer>>,
+    /// Engine and group declarations have a long-lived host. Pipeline wiring
+    /// outside Tokio falls back to the pipeline runtime on first use.
+    host_runtime: Option<Handle>,
     /// Maximum duration of each Kubernetes review request.
     review_timeout: Duration,
     /// Pre-tagged capability error builder.
@@ -101,6 +105,7 @@ impl Core {
             audiences: requested_audiences,
             admission_by_audience,
             reviewer: OnceCell::new(),
+            host_runtime: Handle::try_current().ok(),
             review_timeout,
             cap_err: CapabilityErrorSource::new(name.to_owned().into()),
         }
@@ -120,7 +125,7 @@ impl Core {
     pub(crate) async fn decide(&self, token: &str) -> Result<AuthzDecision, Error> {
         // Lazily build the Kubernetes client on first use; a build failure is
         // undetermined, so fail closed and let the next request retry.
-        let reviewer = self.reviewer().await?;
+        let reviewer = self.reviewer(kube::Config::infer).await?;
         self.decide_with(reviewer.as_ref(), token).await
     }
 
@@ -257,12 +262,17 @@ impl Core {
     /// Returns the lazily-built reviewer, constructing the Kubernetes client on
     /// first use. A construction failure is undetermined (fail closed) and
     /// leaves the cell empty so the next call retries.
-    async fn reviewer(&self) -> Result<Arc<Reviewer>, Error> {
+    pub(super) async fn reviewer(
+        &self,
+        infer_config: impl AsyncFnOnce() -> Result<kube::Config, kube::config::InferConfigError>,
+    ) -> Result<Arc<Reviewer>, Error> {
         self.reviewer
             .get_or_try_init(|| async {
-                Reviewer::try_new(self.audiences.clone(), self.review_timeout)
-                    .await
-                    .map(Arc::new)
+                let config = infer_config().await;
+                // kube spawns its Tower worker during synchronous client construction.
+                // Bind it to the host so replacing the first consumer cannot kill it.
+                let _guard = self.host_runtime.as_ref().map(Handle::enter);
+                Reviewer::try_new(self.audiences.clone(), self.review_timeout, config).map(Arc::new)
             })
             .await
             .map(Arc::clone)
