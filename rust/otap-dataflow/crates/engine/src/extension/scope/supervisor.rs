@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task;
 
+fn scope_failure(scope: &ExtensionDeclarationScope, error: Error) -> Error {
+    Error::ExtensionScopeFailure {
+        declaration_scope: scope.clone(),
+        source: Box::new(error),
+    }
+}
+
 /// Prepared controller-owned extension scopes.
 ///
 /// Construction is synchronous and does not spawn tasks. Call [`start`](Self::start)
@@ -205,8 +212,8 @@ impl RunningExtensionScopeSupervisor {
                     match event {
                         Some(ScopeEvent::Failed { scope, error }) => {
                             Self::observe_failure(
-                                scope,
-                                error,
+                                scope.clone(),
+                                scope_failure(&scope, error),
                                 &mut first_error,
                                 &mut notify_failure,
                             );
@@ -367,7 +374,9 @@ impl ScopeTaskSupervisor {
                                 });
                             }
                         }
-                        Some(ScopeEvent::Failed { error, .. }) => return Err(error),
+                        Some(ScopeEvent::Failed { scope, error }) => {
+                            return Err(scope_failure(&scope, error));
+                        }
                         None => {
                             return Err(Error::InternalError {
                                 message: "extension scope event channel closed during startup".to_owned(),
@@ -413,10 +422,10 @@ impl ScopeTaskSupervisor {
         }
 
         while let Ok(event) = self.events_rx.try_recv() {
-            if let ScopeEvent::Failed { error, .. } = event
+            if let ScopeEvent::Failed { scope, error } = event
                 && first_error.is_none()
             {
-                *first_error = Some(error);
+                *first_error = Some(scope_failure(&scope, error));
             }
         }
     }
@@ -437,8 +446,8 @@ impl ScopeTaskSupervisor {
                 biased;
                 event = self.events_rx.recv(), if events_open => {
                     match event {
-                        Some(ScopeEvent::Failed { error, .. }) if first_error.is_none() => {
-                            *first_error = Some(error);
+                        Some(ScopeEvent::Failed { scope, error }) if first_error.is_none() => {
+                            *first_error = Some(scope_failure(&scope, error));
                         }
                         Some(_) => {}
                         None => events_open = false,
@@ -481,7 +490,7 @@ impl ScopeTaskSupervisor {
                     Ok(()) => Some(Error::InternalError {
                         message: format!("{scope} exited before host shutdown"),
                     }),
-                    Err(error) => Some(error),
+                    Err(error) => Some(scope_failure(&scope, error)),
                 };
                 (Some(scope), error)
             }
@@ -491,14 +500,16 @@ impl ScopeTaskSupervisor {
                     let _ = self.completed.insert(scope.clone());
                     let _ = self.shutdown_senders.remove(scope);
                 }
-                (
-                    scope,
-                    Some(Error::JoinTaskError {
-                        is_canceled: error.is_cancelled(),
-                        is_panic: error.is_panic(),
-                        error: error.to_string(),
-                    }),
-                )
+                let error = Error::JoinTaskError {
+                    is_canceled: error.is_cancelled(),
+                    is_panic: error.is_panic(),
+                    error: error.to_string(),
+                };
+                let error = match &scope {
+                    Some(scope) => scope_failure(scope, error),
+                    None => error,
+                };
+                (scope, Some(error))
             }
         }
     }

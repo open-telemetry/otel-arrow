@@ -171,7 +171,7 @@ impl RunningExtensionScopeHost {
         self.lifecycle
             .initiate_shutdown_until(Some("extension scope host shutdown"), deadline);
         let (timed_out, provider_error) = self.lifecycle.drain_and_abort_until_deadline().await;
-        let report_error = self.terminal_reports.finish_until(deadline).await;
+        let (report_error, telemetry_guards) = self.terminal_reports.finish_until(deadline).await;
 
         let reporter = self.metrics_reporter.clone();
         if let Err(error) = self
@@ -193,6 +193,7 @@ impl RunningExtensionScopeHost {
             deadline,
         )
         .await;
+        drop(telemetry_guards);
         if let Some(error) = provider_error {
             return Err(error);
         }
@@ -329,14 +330,14 @@ impl RunningExtensionScopeHost {
 mod tests {
     use super::*;
     use crate::channel_metrics::{
-        ChannelReceiverMetricSets, ChannelReceiverMetricsState, ChannelSendErrorType,
-        ChannelSenderMetricSets, ChannelSenderMetricsState, ControlChannelReceiverMetricSets,
-        ControlChannelSenderMetricSets, LocalChannelQueueDepth,
+        ChannelMetricsRegistry, ChannelReceiverMetricSets, ChannelReceiverMetricsState,
+        ChannelSendErrorType, ChannelSenderMetricSets, ChannelSenderMetricsState,
+        ControlChannelReceiverMetricSets, ControlChannelSenderMetricSets, LocalChannelQueueDepth,
     };
     use crate::config::ExtensionConfig;
     use crate::context::ControllerContext;
     use crate::control::ExtensionControlMsg;
-    use crate::extension::wrapper::ExtensionVariant;
+    use crate::extension::wrapper::{ExtensionVariant, wire_variant_telemetry};
     use crate::extension::{EffectHandler, ExtensionWrapper};
     use crate::shared::extension as shared_ext;
     use crate::terminal_state::TerminalState;
@@ -370,6 +371,7 @@ mod tests {
         ExitNow,
         FailNow,
         ReadyThenFail(async_channel::Receiver<()>),
+        ConfigBeforeReady,
         ShutdownError,
         ShutdownPanic,
         ShutdownAck(mpsc::Sender<()>),
@@ -391,6 +393,12 @@ mod tests {
                     effects.signal_ready();
                     return Err(Error::EmptyPipeline);
                 }
+                Self::ConfigBeforeReady => {
+                    assert!(matches!(
+                        control.recv().await?,
+                        ExtensionControlMsg::Config { .. }
+                    ));
+                }
                 _ => {}
             }
             effects.signal_ready();
@@ -399,6 +407,7 @@ mod tests {
                 ExtensionControlMsg::Shutdown { .. }
             ));
             match *self {
+                Self::ConfigBeforeReady => Ok(TerminalState::default()),
                 Self::ShutdownError => Err(Error::InternalError {
                     message: "provider shutdown failed".to_owned(),
                 }),
@@ -553,6 +562,93 @@ mod tests {
                         ));
                     }
                 }
+            })
+            .await;
+    }
+
+    /// Scenario: a guarded active provider processes a control message before any periodic export.
+    /// Guarantees: at zero unregister grace, both channel counters and the final capacity survive shutdown exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_exports_guarded_channel_metrics_before_unregister() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let telemetry = InternalTelemetrySystem::default();
+                let registry = telemetry.registry();
+                let context = ControllerContext::new(registry.clone()).engine_extension_context();
+                let mut bundle = ExtensionWrapper::builder(
+                    "provider".into(),
+                    Arc::new(ExtensionUserConfig::with_type(
+                        "urn:test:extension:provider",
+                    )),
+                    &ExtensionConfig::with_control_channel_capacity("provider", 2),
+                )
+                .active()
+                .with_readiness_probe()
+                .shared(TestProvider::ConfigBeforeReady)
+                .build()
+                .expect("active provider builds");
+                let mut channels = ChannelMetricsRegistry::default();
+                let extension = wire_variant_telemetry(
+                    bundle.take_shared().expect("shared provider"),
+                    "provider".into(),
+                    ExtensionVariant::Shared,
+                    &context,
+                    &mut channels,
+                    true,
+                );
+                extension
+                    .0
+                    .extension_control_sender()
+                    .expect("active control channel")
+                    .send(ExtensionControlMsg::Config {
+                        config: serde_json::Value::Null,
+                    })
+                    .await
+                    .expect("queue configuration");
+                let mut host = PreparedExtensionScopeHost {
+                    context,
+                    extensions: vec![extension],
+                    channel_metrics: channels.into_handles(),
+                    runtime_policy: ExtensionHostRuntimePolicy {
+                        control_node_capacity: 2,
+                        pipeline_metrics: false,
+                        channel_metrics_enabled: true,
+                    },
+                }
+                .start(&telemetry.reporter());
+                let collector =
+                    tokio::task::spawn_local(telemetry.collector().run_collection_loop());
+                host.wait_ready()
+                    .await
+                    .expect("provider received configuration");
+                assert!(registry.drain_metric_export_batch().is_empty());
+                host.shutdown(&ExtensionDeclarationScope::Engine)
+                    .await
+                    .expect("host drains");
+                collector.abort();
+                assert!(
+                    collector
+                        .await
+                        .expect_err("collector stopped")
+                        .is_cancelled()
+                );
+
+                let batch = registry.drain_metric_export_batch();
+                let value = |set, field| {
+                    batch
+                        .metric_sets
+                        .iter()
+                        .filter(|metrics| metrics.descriptor.name == set)
+                        .flat_map(|metrics| metrics.descriptor.metrics.iter().zip(&metrics.values))
+                        .filter(|(descriptor, _)| descriptor.name == field)
+                        .map(|(_, value)| value.to_u64_lossy())
+                        .sum::<u64>()
+                };
+                assert_eq!(value("channel.sender", "messages"), 1);
+                assert_eq!(value("channel.receiver", "messages"), 1);
+                assert_eq!(value("channel.receiver", "capacity"), 2);
+                assert_eq!(registry.metric_set_count(), 0);
+                assert_eq!(registry.entity_count(), 0);
             })
             .await;
     }
@@ -761,6 +857,34 @@ mod tests {
                         .expect_err("collector should run until stopped")
                         .is_cancelled()
                 );
+            })
+            .await;
+    }
+
+    /// Scenario: the supervisor disappears before a host can report a provider's readiness failure.
+    /// Guarantees: the original error reaches the joiner and healthy peers drain without a shutdown signal.
+    #[tokio::test(start_paused = true)]
+    async fn lost_failure_observer_preserves_error_and_drains_peers() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let telemetry = InternalTelemetrySystem::default();
+                let (ack, mut observed) = mpsc::channel(1);
+                let host = host_with_providers(
+                    &telemetry,
+                    [
+                        ("healthy", TestProvider::ShutdownAck(ack)),
+                        ("failed", TestProvider::FailNow),
+                    ],
+                );
+                let (events_tx, events_rx) = mpsc::unbounded_channel();
+                drop(events_rx);
+                let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+                let result = host
+                    .run(ExtensionDeclarationScope::Engine, events_tx, shutdown_rx)
+                    .await;
+                assert!(matches!(result, Err(Error::EmptyPipeline)), "{result:?}");
+                observed.try_recv().expect("healthy peer drained");
+                assert_eq!(telemetry.registry().entity_count(), 0);
             })
             .await;
     }

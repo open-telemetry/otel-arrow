@@ -16,6 +16,7 @@
 use crate::clock;
 use crate::context::ExtensionContext;
 use crate::control::{ExtensionShutdownChannel, ShutdownPayload};
+use crate::entity_context::EntityTelemetryGuard;
 use crate::error::Error;
 use crate::extension::ExtensionWrapper;
 use crate::extension_monitor::{
@@ -62,15 +63,25 @@ pub(crate) enum ExtensionTaskHost<'a> {
 /// join handle must signal termination before a blocked collector can delay
 /// either startup barrier or runtime failure notification.
 #[derive(Clone, Default)]
-pub(crate) struct ScopeTerminalReports(std::rc::Rc<RefCell<JoinSet<()>>>);
+pub(crate) struct ScopeTerminalReports(std::rc::Rc<RefCell<ScopeReports>>);
+
+#[derive(Default)]
+struct ScopeReports {
+    tasks: JoinSet<()>,
+    guards: Vec<EntityTelemetryGuard>,
+}
 
 impl ScopeTerminalReports {
     /// Once all providers have joined, no more reports can be enqueued.
-    pub(crate) async fn finish_until(&self, deadline: Instant) -> Option<Error> {
-        let mut reports = self.0.take();
+    /// The host still needs their registrations for the final channel flush.
+    pub(crate) async fn finish_until(
+        &self,
+        deadline: Instant,
+    ) -> (Option<Error>, Vec<EntityTelemetryGuard>) {
+        let ScopeReports { mut tasks, guards } = self.0.take();
         let mut first_error = None;
         let drain = async {
-            while let Some(result) = reports.join_next().await {
+            while let Some(result) = tasks.join_next().await {
                 if let Err(error) = result {
                     let _ = first_error.get_or_insert_with(|| join_error(error));
                 }
@@ -80,10 +91,10 @@ impl ScopeTerminalReports {
             .await
             .is_err()
         {
-            otel_warn!("extension.metrics.drain.timeout", remaining = reports.len());
-            reports.shutdown().await;
+            otel_warn!("extension.metrics.drain.timeout", remaining = tasks.len());
+            tasks.shutdown().await;
         }
-        first_error
+        (first_error, guards)
     }
 }
 
@@ -161,7 +172,7 @@ impl ExtensionLifecycle {
             let control_sender = ext_wrapper.extension_control_sender();
             let shutdown_channel = ext_wrapper.take_shutdown_sender();
             let readiness_probe = ext_wrapper.take_readiness_probe();
-            let telemetry_guard = ext_wrapper.take_telemetry_guard();
+            let mut telemetry_guard = ext_wrapper.take_telemetry_guard();
             monitor.register(ext_ctx, key.clone(), entity_key, control_sender.as_ref());
             if let Some(channel) = shutdown_channel {
                 shutdown_channels.push((key.clone(), channel));
@@ -175,7 +186,11 @@ impl ExtensionLifecycle {
             let started_tx = started_tx.clone();
             let reports = match host {
                 ExtensionTaskHost::Pipeline(_) => None,
-                ExtensionTaskHost::Scope(reports) => Some(reports.clone()),
+                ExtensionTaskHost::Scope(reports) => {
+                    // Scope channel metrics outlive the provider, even if it panics or is aborted.
+                    reports.0.borrow_mut().guards.extend(telemetry_guard.take());
+                    Some(reports.clone())
+                }
             };
             let fut = async move {
                 let _ = started_tx.send(task_key.clone());
@@ -206,7 +221,7 @@ impl ExtensionLifecycle {
                     drop(control_sender);
                 };
                 if let Some(reports) = reports {
-                    let _ = reports.0.borrow_mut().spawn_local(report);
+                    let _ = reports.0.borrow_mut().tasks.spawn_local(report);
                 } else {
                     report.await;
                 }

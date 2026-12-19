@@ -371,6 +371,19 @@ impl Driver {
     }
 }
 
+fn scope_cause(error: Error, expected: ExtensionDeclarationScope) -> Error {
+    assert!(error.to_string().contains(&expected.to_string()), "{error}");
+    let Error::ExtensionScopeFailure {
+        declaration_scope,
+        source,
+    } = error
+    else {
+        panic!("expected a scoped failure, got {error}");
+    };
+    assert_eq!(declaration_scope, expected);
+    *source
+}
+
 fn abort_scope_host(
     running: &RunningExtensionScopeSupervisor,
     scope: &ExtensionDeclarationScope,
@@ -408,6 +421,15 @@ fn prepared_scopes(
     with_engine: bool,
     groups: &[(&'static str, bool)],
 ) -> (PreparedExtensionScopeSupervisor, Driver) {
+    prepared_scopes_with_ids(telemetry, with_engine, groups, |name| name)
+}
+
+fn prepared_scopes_with_ids(
+    telemetry: &InternalTelemetrySystem,
+    with_engine: bool,
+    groups: &[(&'static str, bool)],
+    extension_id: impl Fn(&'static str) -> &'static str,
+) -> (PreparedExtensionScopeSupervisor, Driver) {
     let registry = ExtensionScopeRegistry::default();
     let controller = ControllerContext::new(telemetry.registry());
     let (events_tx, events_rx) = mpsc::channel(32);
@@ -434,10 +456,11 @@ fn prepared_scopes(
         let context = context_for(&controller, &scope);
         let (command_tx, command_rx) = async_channel::bounded(4);
         let _ = commands.insert(name, command_tx);
+        let id = extension_id(name);
         let mut bundle = ExtensionWrapper::builder(
-            name.into(),
+            id.into(),
             Arc::new(ExtensionUserConfig::with_type(SHARED_BACKGROUND_URN)),
-            &ExtensionConfig::new(name),
+            &ExtensionConfig::new(id),
         )
         .background()
         .with_readiness_probe_timeout_override(TEST_READINESS_TIMEOUT)
@@ -452,7 +475,7 @@ fn prepared_scopes(
         let shared = bundle.take_shared().expect("shared wrapper");
         let (shared, entity_key) = wire_variant_telemetry(
             shared,
-            name.into(),
+            id.into(),
             ExtensionVariant::Shared,
             &context,
             &mut ChannelMetricsRegistry::default(),
@@ -468,7 +491,7 @@ fn prepared_scopes(
             runtime_policy: ExtensionHostRuntimePolicy::from_resolved(&policies),
         };
         let catalog = ScopeCatalog {
-            known_extensions: HashSet::from([name.into()]),
+            known_extensions: HashSet::from([id.into()]),
             registrations: Vec::new(),
         };
         match scope {
@@ -790,13 +813,14 @@ async fn cancellation_during_group_barrier_waits_for_peer_draining() {
     }
 }
 
-/// Scenario: an engine or group host never signals readiness before its probe expires.
-/// Guarantees: the named timeout survives cleanup, only started hosts drain in reverse scope order, and publication is skipped.
+/// Scenario: same-ID engine and group providers time out at different readiness barriers.
+/// Guarantees: the timeout identifies the failing scope, only started hosts drain in reverse order, and publication is skipped.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn readiness_failure_drains_started_scopes_without_publication() {
     for failing in ["engine", "group"] {
         with_runtime(|telemetry| async move {
-            let (prepared, mut driver) = prepared_scopes(&telemetry, true, &[("group", false)]);
+            let (prepared, mut driver) =
+                prepared_scopes_with_ids(&telemetry, true, &[("group", false)], |_| "provider");
             let startup = task::spawn_local(prepared.start());
             driver.expect(Event::Started("engine")).await;
             if failing == "group" {
@@ -810,10 +834,16 @@ async fn readiness_failure_drains_started_scopes_without_publication() {
                 .expect("startup task")
                 .err()
                 .expect("readiness timeout");
+            let scope = if failing == "group" {
+                ExtensionDeclarationScope::PipelineGroup("group".into())
+            } else {
+                ExtensionDeclarationScope::Engine
+            };
+            assert!(!error.to_string().contains("pipeline startup"), "{error}");
             assert!(matches!(
-                error,
+                scope_cause(error, scope),
                 Error::ExtensionReadinessTimeout { extension, variant, timeout }
-                    if extension == failing
+                    if extension == "provider"
                         && variant == "shared"
                         && timeout == TEST_READINESS_TIMEOUT
             ));
@@ -878,13 +908,14 @@ async fn catalog_installation_failure_drains_hosts_and_preserves_original() {
     .await;
 }
 
-/// Scenario: a ready group extension exits cleanly, returns an error, or panics while its engine provider is live.
-/// Guarantees: each completion notifies failure without panicking the host or stopping survivors before descendant shutdown.
+/// Scenario: a ready group extension exits, fails, or panics while a same-ID engine provider is live.
+/// Guarantees: both failure reports identify the group and cause without stopping survivors before descendant shutdown.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn runtime_failures_notify_before_surviving_scopes_shutdown() {
     for completion in [Command::Exit, Command::Fail, Command::Panic] {
         with_runtime(|telemetry| async move {
-            let (prepared, mut driver) = prepared_scopes(&telemetry, true, &[("group", false)]);
+            let (prepared, mut driver) =
+                prepared_scopes_with_ids(&telemetry, true, &[("group", false)], |_| "provider");
             driver.send("engine", Command::Ready);
             driver.send("group", Command::Ready);
             let running = prepared.start().await.expect("scope startup");
@@ -913,7 +944,7 @@ async fn runtime_failures_notify_before_surviving_scopes_shutdown() {
             );
             assert_eq!(
                 driver.known_extensions("group"),
-                HashSet::from(["engine".into(), "group".into()])
+                HashSet::from(["provider".into()])
             );
             shutdown_tx.send(()).expect("descendants have drained");
             let error = task
@@ -921,10 +952,14 @@ async fn runtime_failures_notify_before_surviving_scopes_shutdown() {
                 .expect("host supervisor must not panic")
                 .expect_err("host failure");
             assert_eq!(notification, error.to_string());
+            let error = scope_cause(
+                error,
+                ExtensionDeclarationScope::PipelineGroup("group".into()),
+            );
             match completion {
                 Command::Exit => assert!(matches!(
                     error,
-                    Error::ExtensionExitedBeforeShutdown { extension } if extension == "group"
+                    Error::ExtensionExitedBeforeShutdown { extension } if extension == "provider"
                 )),
                 Command::Fail => assert!(matches!(
                     error,
@@ -996,7 +1031,7 @@ async fn cancelled_host_task_is_routed_without_stopping_surviving_scopes() {
             .expect_err("host cancellation is a runtime failure");
         assert_eq!(notification, error.to_string());
         assert!(matches!(
-            error,
+            scope_cause(error, ExtensionDeclarationScope::PipelineGroup("group".into())),
             Error::JoinTaskError {
                 is_canceled: true,
                 is_panic: false,
@@ -1235,8 +1270,10 @@ async fn many_group_completions_are_removed_by_task_id() {
             )
             .await
             .expect("all groups drain");
-            assert!(matches!(error, Some(Error::InternalError { message })
-            if message == "engine failed while groups drain"));
+            assert!(matches!(
+                scope_cause(error.expect("engine failure"), ExtensionDeclarationScope::Engine),
+                Error::InternalError { message } if message == "engine failed while groups drain"
+            ));
             assert_eq!(supervisor.completed.len(), 1025);
             assert!(supervisor.task_ids.is_empty());
             assert!(supervisor.shutdown_senders.is_empty());
