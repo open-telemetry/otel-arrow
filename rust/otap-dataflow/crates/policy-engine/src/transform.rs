@@ -758,9 +758,7 @@ impl<'a> TransformState<'a> {
             }
         }
         for ((_, update), was_consumed) in updates.into_iter().zip(consumed) {
-            if !was_consumed
-                && let ColumnUpdate::Replace(field, arr) = update
-            {
+            if !was_consumed && let ColumnUpdate::Replace(field, arr) = update {
                 new_fields.push(field);
                 new_cols.push(arr);
             }
