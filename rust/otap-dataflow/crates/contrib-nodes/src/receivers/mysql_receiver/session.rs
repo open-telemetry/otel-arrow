@@ -654,49 +654,46 @@ struct SessionState {
 }
 
 impl SessionState {
-    const READ_BACK_QUERY: &str = "SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode";
+    const READ_BACK_QUERY: &str = "SELECT
+        DATABASE() AS database_name,
+        @@lower_case_table_names AS lower_case_table_names,
+        @@session.time_zone AS time_zone,
+        @@session.character_set_client AS character_set_client,
+        @@session.character_set_connection AS character_set_connection,
+        @@session.character_set_results AS character_set_results,
+        @@session.transaction_isolation AS transaction_isolation,
+        @@session.transaction_read_only AS transaction_read_only,
+        @@session.autocommit AS autocommit,
+        @@session.sql_select_limit AS sql_select_limit,
+        @@session.max_execution_time AS max_execution_time,
+        @@session.sql_mode AS sql_mode";
 
-    fn decode(row: Row) -> Result<Self, MySqlSessionError> {
-        let (
-            database,
-            lower_case_table_names,
-            time_zone,
-            character_set_client,
-            character_set_connection,
-            character_set_results,
-            transaction_isolation,
-            transaction_read_only,
-            autocommit,
-            sql_select_limit,
-            max_execution_time,
-            sql_mode,
-        ): (
-            Option<String>,
-            u64,
-            String,
-            String,
-            String,
-            String,
-            String,
-            u64,
-            u64,
-            u64,
-            u64,
-            String,
-        ) = mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
+    fn decode(mut row: Row) -> Result<Self, MySqlSessionError> {
+        fn field<T: mysql_async::prelude::FromValue>(
+            row: &mut Row,
+            name: &str,
+        ) -> Result<T, MySqlSessionError> {
+            row.take_opt(name)
+                .ok_or(MySqlSessionError::Protocol)?
+                .map_err(|_| MySqlSessionError::Protocol)
+        }
+
+        if row.len() != 12 {
+            return Err(MySqlSessionError::Protocol);
+        }
         Ok(Self {
-            database,
-            lower_case_table_names,
-            time_zone,
-            character_set_client,
-            character_set_connection,
-            character_set_results,
-            transaction_isolation,
-            transaction_read_only,
-            autocommit,
-            sql_select_limit,
-            max_execution_time,
-            sql_mode,
+            database: field(&mut row, "database_name")?,
+            lower_case_table_names: field(&mut row, "lower_case_table_names")?,
+            time_zone: field(&mut row, "time_zone")?,
+            character_set_client: field(&mut row, "character_set_client")?,
+            character_set_connection: field(&mut row, "character_set_connection")?,
+            character_set_results: field(&mut row, "character_set_results")?,
+            transaction_isolation: field(&mut row, "transaction_isolation")?,
+            transaction_read_only: field(&mut row, "transaction_read_only")?,
+            autocommit: field(&mut row, "autocommit")?,
+            sql_select_limit: field(&mut row, "sql_select_limit")?,
+            max_execution_time: field(&mut row, "max_execution_time")?,
+            sql_mode: field(&mut row, "sql_mode")?,
         })
     }
 

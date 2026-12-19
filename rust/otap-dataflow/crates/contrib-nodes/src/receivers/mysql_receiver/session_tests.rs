@@ -1304,16 +1304,16 @@ fn sql_mode_preserves_compatible_inheritance() {
 }
 
 /// Scenario: Session initialization runs against a scripted MySQL 8.4 server with case-sensitive or case-insensitive database-name rules and matching or unsafe session state.
-/// Guarantees: Setup follows lower_case_table_names, verifies READ-COMMITTED and unlimited sql_select_limit, and rejects missing/mismatched databases or unsafe session state.
+/// Guarantees: Reordered fields validate by name; missing aliases, wrong databases and unsafe settings fail closed.
 #[tokio::test]
 async fn session_initialization_verifies_database_select_limit_and_rollback_clauses() {
     use super::super::worker::tests::{EOF, Fixture, OK, closed, listen, packet, read_packet};
 
-    fn column_def(col_type: u8, charset: u8, flags: u8) -> Vec<u8> {
-        vec![
-            3, b'd', b'e', b'f', 0, 0, 0, 1, b'c', 0, 12, charset, 0, 64, 0, 0, 0, col_type, flags,
-            0, 0, 0, 0,
-        ]
+    fn column_def(name: &str, col_type: u8, charset: u8, flags: u8) -> Vec<u8> {
+        let mut def = vec![3, b'd', b'e', b'f', 0, 0, 0];
+        push_str(&mut def, name);
+        def.extend_from_slice(&[0, 12, charset, 0, 64, 0, 0, 0, col_type, flags, 0, 0, 0, 0]);
+        def
     }
 
     fn push_str(buf: &mut Vec<u8>, value: &str) {
@@ -1333,15 +1333,17 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
         }
     }
 
-    let varchar_col = column_def(0xfd, 45, 0);
-    let u64_col = column_def(0x08, 63, 0x20);
+    let varchar = |name: &str| column_def(name, 0xfd, 45, 0);
+    let unsigned = |name: &str| column_def(name, 0x08, 63, 0x20);
+    let varchar_col = varchar("c");
+    let u64_col = unsigned("c");
 
     for (
         expected_database,
         reported_db,
         lower_case_table_names,
         reported_isolation,
-        reported_limit,
+        (limit_alias, reported_limit),
         expected,
     ) in [
         (
@@ -1349,7 +1351,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             0_u64,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Ok(()),
         ),
         (
@@ -1357,7 +1359,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             1_u64,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Ok(()),
         ),
         (
@@ -1365,7 +1367,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("Fixture"),
             2_u64,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Ok(()),
         ),
         (
@@ -1373,7 +1375,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             0,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
         (
@@ -1381,7 +1383,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("hijacked_by_init_connect"),
             0,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
         (
@@ -1389,15 +1391,15 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             None,
             0,
             "READ-COMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
         (
-            "Fixture",
+            "fixture",
             Some("fixture"),
             0,
             "READ-COMMITTED",
-            u64::MAX,
+            ("unexpected_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
         (
@@ -1405,7 +1407,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             3,
             "READ-COMMITTED",
-            1,
+            ("sql_select_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
         (
@@ -1413,7 +1415,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             0,
             "READ-COMMITTED",
-            u64::MAX - 1,
+            ("sql_select_limit", u64::MAX - 1),
             Err(MySqlSessionError::Protocol),
         ),
         (
@@ -1421,7 +1423,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             Some("fixture"),
             0,
             "READ-UNCOMMITTED",
-            u64::MAX,
+            ("sql_select_limit", u64::MAX),
             Err(MySqlSessionError::Protocol),
         ),
     ] {
@@ -1497,23 +1499,21 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             packet(&mut stream, 1, OK).await;
 
             let prep3 = next_command(&mut stream, 0x16).await;
-            assert_eq!(
-                &prep3[1..],
-                b"SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
-            );
-            let cols: [&[u8]; 12] = [
-                &varchar_col,
-                &u64_col,
-                &varchar_col,
-                &varchar_col,
-                &varchar_col,
-                &varchar_col,
-                &varchar_col,
-                &u64_col,
-                &u64_col,
-                &u64_col,
-                &u64_col,
-                &varchar_col,
+            assert_eq!(&prep3[1..], SessionState::READ_BACK_QUERY.as_bytes());
+            // Return the deadline before the limit, unlike the SELECT list.
+            let cols = [
+                varchar("database_name"),
+                unsigned("lower_case_table_names"),
+                varchar("time_zone"),
+                varchar("character_set_client"),
+                varchar("character_set_connection"),
+                varchar("character_set_results"),
+                varchar("transaction_isolation"),
+                unsigned("transaction_read_only"),
+                unsigned("autocommit"),
+                unsigned("max_execution_time"),
+                unsigned(limit_alias),
+                varchar("sql_mode"),
             ];
             packet(&mut stream, 1, &[0, 3, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0]).await;
             for (idx, col) in cols.iter().enumerate() {
@@ -1542,7 +1542,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             ] {
                 push_str(&mut row3, text);
             }
-            for num in [1_u64, 1_u64, reported_limit, 30_000_u64] {
+            for num in [1_u64, 1_u64, 30_000_u64, reported_limit] {
                 row3.extend_from_slice(&num.to_le_bytes());
             }
             push_str(&mut row3, "STRICT_TRANS_TABLES");
