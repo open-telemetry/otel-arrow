@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use super::Claims;
+use super::materialization::SharedRandomness;
 use crate::capability::auth::ClaimValue;
 use crate::pdata_context::{
     ContextDomain, ContextError, ContextFieldLayout, ContextMaterializationPlan, ContextProjection,
@@ -31,8 +32,9 @@ use otel_arrow_dfe_config::context::transport_headers::{TransportHeaders, Transp
 ///   transport headers.
 /// - **Authorized identity**: Verified claims selected by policy and kept
 ///   separate from untrusted transport headers.
-/// - **Materialized entries**: Selected composite snapshots whose values are
-///   fixed for the message's lifetime.
+/// - **Materialized entries**: Selected composite snapshots. Their values are
+///   fixed for the message's lifetime, except that an edit re-forms the
+///   composites that read a transport header it adds.
 /// - **Peer address**: Optional socket address observed by the receiving
 ///   socket at request acceptance time. Populated by receivers that have a
 ///   real socket (OTLP gRPC/HTTP, OTAP gRPC, syslog/CEF) and left `None` by
@@ -96,6 +98,19 @@ impl Metadata {
         };
         self.materialized
             .materialize_with_stored_transport(plan, &source);
+    }
+
+    /// Re-forms the composites in `plan` after an edit changed transport
+    /// headers they read; see [`MaterializedContext::reform`].
+    pub(super) fn reform_context(
+        &mut self,
+        plan: &ContextMaterializationPlan,
+        randomness: &mut SharedRandomness,
+    ) {
+        let source = PdataContextValueSource {
+            authorized_identity: &self.authorized_identity,
+        };
+        self.materialized.reform(plan, &source, randomness);
     }
 
     /// Returns the materialized composite snapshots, if any.
