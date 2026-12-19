@@ -143,6 +143,43 @@ fn identity_is_narrow_and_versioned() {
     }
 }
 
+/// Scenario: The session read-back contains the expected database, execution deadline, and enforced policy.
+/// Guarantees: Named fields validate as a unit and a mismatched database, select limit, or character set rejects initialization.
+#[test]
+fn session_state_validates_named_read_back_fields() {
+    let mut state = SessionState {
+        database: Some("fixture".into()),
+        lower_case_table_names: 1,
+        time_zone: "+00:00".into(),
+        character_set_client: "utf8mb4".into(),
+        character_set_connection: "utf8mb4".into(),
+        character_set_results: "utf8mb4".into(),
+        transaction_isolation: "READ-COMMITTED".into(),
+        transaction_read_only: 1,
+        autocommit: 1,
+        sql_select_limit: u64::MAX,
+        max_execution_time: 30_000,
+        sql_mode: "STRICT_TRANS_TABLES".into(),
+    };
+    assert_eq!(state.validate("fixture", 30_000), Ok(()));
+
+    assert_eq!(
+        state.validate("different", 30_000),
+        Err(MySqlSessionError::Protocol)
+    );
+    state.sql_select_limit = 0;
+    assert_eq!(
+        state.validate("fixture", 30_000),
+        Err(MySqlSessionError::Protocol)
+    );
+    state.sql_select_limit = u64::MAX;
+    state.character_set_results = "latin1".into();
+    assert_eq!(
+        state.validate("fixture", 30_000),
+        Err(MySqlSessionError::Protocol)
+    );
+}
+
 /// Scenario: A local non-Send provider is slow, pre-cancelled, refreshed, or returns a near-expiry snapshot.
 /// Guarantees: One total deadline applies before submission, expiry is deterministic, and every acquisition is fresh.
 #[tokio::test(start_paused = true)]
@@ -1267,7 +1304,7 @@ fn sql_mode_preserves_compatible_inheritance() {
 }
 
 /// Scenario: Session initialization runs against a scripted MySQL 8.4 server with case-sensitive or case-insensitive database-name rules and matching or unsafe session state.
-/// Guarantees: Setup follows lower_case_table_names, verifies REPEATABLE-READ and unlimited sql_select_limit, and rejects missing/mismatched databases or unsafe session state.
+/// Guarantees: Setup follows lower_case_table_names, verifies READ-COMMITTED and unlimited sql_select_limit, and rejects missing/mismatched databases or unsafe session state.
 #[tokio::test]
 async fn session_initialization_verifies_database_select_limit_and_rollback_clauses() {
     use super::super::worker::tests::{EOF, Fixture, OK, closed, listen, packet, read_packet};
@@ -1311,7 +1348,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "fixture",
             Some("fixture"),
             0_u64,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Ok(()),
         ),
@@ -1319,7 +1356,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "Fixture",
             Some("fixture"),
             1_u64,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Ok(()),
         ),
@@ -1327,7 +1364,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "Fixture",
             Some("Fixture"),
             2_u64,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Ok(()),
         ),
@@ -1335,7 +1372,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "Fixture",
             Some("fixture"),
             0,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1343,7 +1380,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "fixture",
             Some("hijacked_by_init_connect"),
             0,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1351,7 +1388,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "fixture",
             None,
             0,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1359,7 +1396,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "Fixture",
             Some("fixture"),
             0,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1367,7 +1404,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "fixture",
             Some("fixture"),
             3,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             1,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1375,7 +1412,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             "fixture",
             Some("fixture"),
             0,
-            "REPEATABLE-READ",
+            "READ-COMMITTED",
             u64::MAX - 1,
             Err(MySqlSessionError::Protocol),
         ),
@@ -1442,7 +1479,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep2 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep2[1..],
-                b"SET SESSION time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?"
+                b"SET SESSION time_zone = '+00:00', transaction_isolation = 'READ-COMMITTED', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?"
             );
             packet(&mut stream, 1, &[0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]).await;
             packet(&mut stream, 2, &u64_col).await;

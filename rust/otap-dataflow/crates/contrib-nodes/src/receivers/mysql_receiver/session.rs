@@ -638,6 +638,96 @@ fn compatible_sql_modes(modes: &str) -> Result<String, MySqlSessionError> {
         .join(","))
 }
 
+struct SessionState {
+    database: Option<String>,
+    lower_case_table_names: u64,
+    time_zone: String,
+    character_set_client: String,
+    character_set_connection: String,
+    character_set_results: String,
+    transaction_isolation: String,
+    transaction_read_only: u64,
+    autocommit: u64,
+    sql_select_limit: u64,
+    max_execution_time: u64,
+    sql_mode: String,
+}
+
+impl SessionState {
+    const READ_BACK_QUERY: &str = "SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode";
+
+    fn decode(row: Row) -> Result<Self, MySqlSessionError> {
+        let (
+            database,
+            lower_case_table_names,
+            time_zone,
+            character_set_client,
+            character_set_connection,
+            character_set_results,
+            transaction_isolation,
+            transaction_read_only,
+            autocommit,
+            sql_select_limit,
+            max_execution_time,
+            sql_mode,
+        ): (
+            Option<String>,
+            u64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            u64,
+            u64,
+            u64,
+            u64,
+            String,
+        ) = mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
+        Ok(Self {
+            database,
+            lower_case_table_names,
+            time_zone,
+            character_set_client,
+            character_set_connection,
+            character_set_results,
+            transaction_isolation,
+            transaction_read_only,
+            autocommit,
+            sql_select_limit,
+            max_execution_time,
+            sql_mode,
+        })
+    }
+
+    fn validate(
+        &self,
+        expected_database: &str,
+        expected_execution_time: u64,
+    ) -> Result<(), MySqlSessionError> {
+        let incompatible_mode =
+            checked_sql_modes(&self.sql_mode)?.any(|mode| INCOMPATIBLE_MODES.contains(&mode));
+        if !database_matches(
+            expected_database,
+            self.database.as_deref(),
+            self.lower_case_table_names,
+        ) || self.time_zone != "+00:00"
+            || self.character_set_client != "utf8mb4"
+            || self.character_set_connection != "utf8mb4"
+            || self.character_set_results != "utf8mb4"
+            || self.transaction_isolation != "READ-COMMITTED"
+            || self.transaction_read_only != 1
+            || self.autocommit != 1
+            || self.sql_select_limit != u64::MAX
+            || self.max_execution_time != expected_execution_time
+            || incompatible_mode
+        {
+            return Err(MySqlSessionError::Protocol);
+        }
+        Ok(())
+    }
+}
+
 fn database_matches(expected: &str, actual: Option<&str>, lower_case_table_names: u64) -> bool {
     let Some(actual) = actual else {
         return false;
@@ -673,55 +763,11 @@ async fn initialize(
     conn.query_drop("ROLLBACK AND NO CHAIN NO RELEASE").await?;
     conn.query_drop("SET NAMES utf8mb4").await?;
     conn.exec_drop(
-        "SET SESSION time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?",
+        "SET SESSION time_zone = '+00:00', transaction_isolation = 'READ-COMMITTED', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?",
         (u64::MAX, modes, millis),
     ).await?;
-    let row = one_row(conn, "SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode").await?;
-    let (
-        database,
-        lower_case_table_names,
-        zone,
-        client,
-        connection,
-        results,
-        isolation,
-        read_only,
-        autocommit,
-        select_limit,
-        deadline,
-        modes,
-    ): (
-        Option<String>,
-        u64,
-        String,
-        String,
-        String,
-        String,
-        String,
-        u64,
-        u64,
-        u64,
-        u64,
-        String,
-    ) = mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
-    if !database_matches(
-        expected_database,
-        database.as_deref(),
-        lower_case_table_names,
-    ) || zone != "+00:00"
-        || client != "utf8mb4"
-        || connection != "utf8mb4"
-        || results != "utf8mb4"
-        || isolation != "REPEATABLE-READ"
-        || read_only != 1
-        || autocommit != 1
-        || select_limit != u64::MAX
-        || deadline != millis
-        || checked_sql_modes(&modes)?.any(|mode| INCOMPATIBLE_MODES.contains(&mode))
-    {
-        return Err(MySqlSessionError::Protocol);
-    }
-    Ok(())
+    let row = one_row(conn, SessionState::READ_BACK_QUERY).await?;
+    SessionState::decode(row)?.validate(expected_database, millis)
 }
 
 #[cfg(test)]

@@ -83,11 +83,11 @@ async fn wait_for_state(observer: &mut MySqlSession, id: u32, present: bool) {
     .expect("observed server query/session transition");
 }
 
-/// Scenario: The session inherits sql_select_limit = 0 before the identity query.
-/// Guarantees: Initialization succeeds and restores unlimited reads for subsequent polls.
+/// Scenario: Initialization inherits all four isolation levels, limits 0/1/2/max, and varied completion types.
+/// Guarantees: Zero-limit setup succeeds, policy and multirow reads are restored, and rollback avoids chain/release.
 #[tokio::test]
 #[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
-async fn mysql_native_session_zero_select_limit() {
+async fn mysql_native_session_inherited_limit_matrix() {
     otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
     let metadata = Metadata::load();
     let mut session = Owned::new(LIMIT);
@@ -95,20 +95,51 @@ async fn mysql_native_session_zero_select_limit() {
         .connect(&operation(), &metadata.config(), &metadata.credentials())
         .await
         .expect("verified production setup");
+    let expected_database = metadata.database.clone();
     session
         .run::<_, MySqlSessionError>(&operation(), move |conn| {
             Box::pin(async move {
-                conn.query_drop("SET SESSION sql_select_limit = 0").await?;
-                initialize(conn, &metadata.database, LIMIT).await?;
-                let limit: Option<u64> = conn
-                    .query_first("SELECT @@session.sql_select_limit")
+                let isolation_levels = [
+                    "READ-UNCOMMITTED",
+                    "READ-COMMITTED",
+                    "REPEATABLE-READ",
+                    "SERIALIZABLE",
+                ];
+                let select_limits = [0_u64, 1, 2, u64::MAX];
+                let completion_types = ["NO_CHAIN", "CHAIN", "RELEASE"];
+                for scenario in 0..16 {
+                    let isolation = isolation_levels[scenario / 4];
+                    let select_limit = select_limits[scenario % 4];
+                    let completion_type =
+                        completion_types[(scenario + scenario / 4) % completion_types.len()];
+                    conn.exec_drop(
+                        "SET SESSION transaction_read_only = 0, autocommit = 0, transaction_isolation = ?, completion_type = ?, sql_select_limit = ?",
+                        (isolation, completion_type, select_limit),
+                    )
                     .await?;
-                assert_eq!(limit, Some(u64::MAX));
+                    conn.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+                        .await?;
+
+                    initialize(conn, &expected_database, LIMIT).await?;
+                    let row = one_row(
+                        conn,
+                        "SELECT @@session.sql_select_limit, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit",
+                    )
+                    .await?;
+                    let actual: (u64, String, u64, u64) =
+                        mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
+                    assert_eq!(actual, (u64::MAX, "READ-COMMITTED".into(), 1, 1));
+                    let rows: Vec<i32> = conn
+                        .exec("SELECT row_id FROM snapshot_rows ORDER BY row_id", ())
+                        .await?;
+                    assert_eq!(rows, vec![1, 2, 3], "scenario {scenario}");
+                    conn.query_drop("SET TRANSACTION READ ONLY").await?;
+                }
                 Ok(())
             })
         })
         .await
-        .expect("initialize with zero select limit");
+        .expect("initialize all inherited-session scenarios");
     session.shutdown().await.expect("session owner joined");
 }
 
@@ -148,7 +179,7 @@ async fn mysql_native_session() {
                 .map_err(|_| MySqlSessionError::Protocol)?;
                 assert!(modes.split(',').any(|mode| mode == "STRICT_TRANS_TABLES"));
                 assert_eq!(select_limit, u64::MAX);
-                assert_eq!(isolation, "REPEATABLE-READ");
+                assert_eq!(isolation, "READ-COMMITTED");
                 // Without resetting an inherited sql_select_limit = 1, a multi-row
                 // snapshot query without an explicit LIMIT would silently return one row.
                 let snapshot: Vec<i32> = conn
