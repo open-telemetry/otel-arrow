@@ -540,7 +540,7 @@ where
     let mut eq_next: Option<BooleanArray> = None;
     for column_name in equality_column_names {
         if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
+            let eq_next_column = create_next_exemplar_equality_array(column)?;
             eq_next = Some(match eq_next {
                 Some(eq_next) => and(&eq_next_column, &eq_next)
                     .expect("can 'and' arrays together of same length"),
@@ -696,6 +696,29 @@ fn replace_materialized_parent_id_column(
     RecordBatch::try_new(Arc::new(schema), columns).map_err(|e| Error::UnexpectedRecordBatchState {
         reason: format!("could not replace parent id {e}"),
     })
+}
+
+/// Like [`create_next_element_equality_array`], but with the null semantics of the OTAP
+/// quasi-delta scheme: two adjacent nulls are equal (an exemplar without that value), a null
+/// next to a value is not, and the value bits behind null slots are never consulted. The latter
+/// matters for dictionary columns, where the key stored under a null slot is arbitrary (a plain
+/// integer null slot only happens to hold 0, which would also compare equal to a real 0).
+pub(crate) fn create_next_exemplar_equality_array(arr: &ArrayRef) -> Result<BooleanArray> {
+    let base = create_next_element_equality_array(arr)?;
+    let nulls = arr.logical_nulls();
+    Ok((0..base.len())
+        .map(|i| {
+            let (curr_null, next_null) = match &nulls {
+                Some(n) => (n.is_null(i), n.is_null(i + 1)),
+                None => (false, false),
+            };
+            Some(if curr_null || next_null {
+                curr_null && next_null
+            } else {
+                base.value(i)
+            })
+        })
+        .collect())
 }
 
 // Creates a boolean array where an element having value true means that the
