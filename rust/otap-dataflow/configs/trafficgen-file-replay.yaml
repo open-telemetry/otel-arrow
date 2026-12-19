@@ -1,0 +1,36 @@
+version: otel_dataflow/v1
+engine: {}
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          generator:
+            type: receiver:traffic_generator
+            config:
+              data_source:
+                # Replay files recorded by the OpenTelemetry Collector file exporter.
+                file_replay:
+                  logs: ["/tmp/otel-capture/logs*.json"]
+                  metrics: ["/tmp/otel-capture/metrics*.json"]
+                  traces: ["/tmp/otel-capture/traces*.json"]
+                  # Start over when the files run out (default: false).
+                  loop: true
+                  # Skip lines longer than this, not counting the newline (default: 64 MiB).
+                  # max_line_bytes: 67108864
+              traffic_config:
+                # Shared by all signals. Recorded requests are never split.
+                signals_per_second: 1000
+          debug:
+            type: processor:debug
+            config:
+              verbosity: basic
+          noop:
+            type: exporter:noop
+            config: {}
+
+        connections:
+          - from: generator
+            to: debug
+          - from: debug
+            to: noop

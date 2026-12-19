@@ -7959,6 +7959,7 @@ name = "otel-arrow-dfe-dev-nodes"
 version = "0.70.0"
 dependencies = [
  "async-trait",
+ "glob",
  "humantime-serde",
  "linkme",
  "otel-arrow-dfe-channel",
@@ -7973,6 +7974,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "weaver_common",

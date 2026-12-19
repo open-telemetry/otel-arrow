@@ -68,6 +68,11 @@ impl TrafficProducer {
                     num_data_points_per_metric: traffic_config.num_data_points_per_metric(),
                 })
             }
+            DataSource::FileReplay(_) => {
+                return Err(GenerateError::Configuration(
+                    "file_replay does not generate signals".to_owned(),
+                ));
+            }
         };
 
         // Build the production strategy.
