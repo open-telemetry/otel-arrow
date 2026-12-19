@@ -3,17 +3,20 @@
 
 //! Record and native batch parsing throughput and requested-heap qualification.
 
+use arrow::datatypes::DataType;
 use otel_arrow_dfe_core_nodes::processors::log_parser_processor::BenchLogParser;
 use otel_arrow_dfe_pdata::{
     OtapArrowRecords,
     proto::{
         OtlpProtoMessage,
         opentelemetry::{
+            arrow::v1::ArrowPayloadType,
             common::v1::{AnyValue, InstrumentationScope, KeyValue},
             logs::v1::{LogRecord, LogsData, ResourceLogs, ScopeLogs},
             resource::v1::Resource,
         },
     },
+    schema::consts,
     testing::round_trip::{otap_to_otlp, otlp_to_otap},
 };
 use serde_json::json;
@@ -34,6 +37,7 @@ fn main() {
     let limits = json!({"max_input_bytes":1048576,"max_scratch_bytes":8388608,
         "max_pattern_bytes":4096,"max_compiled_regex_bytes":1048576,"max_json_depth":32,"max_entries":4096});
     json_width_probe(&mut output, &limits);
+    attributes_scratch_probe(&mut output, &limits);
     if std::env::args().any(|argument| argument == "--json-width-only") {
         return;
     }
@@ -211,6 +215,69 @@ fn json_width_probe(output: &mut impl Write, limits: &serde_json::Value) {
     }
 }
 
+fn attributes_scratch_probe(output: &mut impl Write, limits: &serde_json::Value) {
+    let wide_json = serde_json::to_string(
+        &(0..4096)
+            .map(|i| (format!("k{i}"), json!(i)))
+            .collect::<serde_json::Map<_, _>>(),
+    )
+    .expect("serialize wide json");
+    let float_json = serde_json::to_string(&json!({"vals": vec![1e15; 1024]})).expect("floats");
+    let nested_json = json!({"a": {"b": "x".repeat(4096)}}).to_string();
+    let nested_regex = format!(
+        "{}.*{}",
+        (0..16).map(|i| format!("(?P<g{i}>")).collect::<String>(),
+        ")".repeat(16)
+    );
+    let regex_input = "a".repeat(2048);
+    let unpack = json!({"format":"json","on_error":"preserve","limits":limits,"attributes":{"unpack_all":true}});
+    let cases = [
+        ("json_wide_unpack_all", unpack.clone(), wide_json.as_str()),
+        ("json_nested_floats_unpack_all", unpack, float_json.as_str()),
+        (
+            "json_overlapping_mappings",
+            json!({"format":"json","on_error":"preserve","limits":limits,
+                "attributes":{"unpack_all":true,"mapping":{"":"root","/a":"sub_a","/a/b":"sub_b"}}}),
+            nested_json.as_str(),
+        ),
+        (
+            "regex_overlapping_captures",
+            json!({"format":"regex","pattern":nested_regex,"on_error":"preserve","limits":limits,
+                "attributes":{"unpack_all":true}}),
+            regex_input.as_str(),
+        ),
+    ];
+    for (name, mut config, input) in cases {
+        let bound = BenchLogParser::new(config.clone()).scratch_bound(input);
+        let measure = |cfg| {
+            let parser = BenchLogParser::new(cfg);
+            let profiler = dhat::Profiler::builder().testing().build();
+            let ok = parser.parse(input);
+            let peak = dhat::HeapStats::get().max_bytes;
+            drop(profiler);
+            (ok, peak)
+        };
+        config["limits"]["max_scratch_bytes"] = bound.into();
+        let (ok, peak) = measure(config.clone());
+        assert!(
+            ok && peak <= bound,
+            "{name}: ok={ok} peak={peak} bound={bound}"
+        );
+        config["limits"]["max_scratch_bytes"] = (bound - 1).into();
+        let (ok, rejected_peak) = measure(config);
+        assert!(
+            !ok && rejected_peak == 0,
+            "{name}: ok={ok} rejected_peak={rejected_peak}"
+        );
+        writeln!(
+            output,
+            "mode=attributes_scratch case={name} input_bytes={} requested_peak_bytes={peak} reserved_bytes={bound} rejected_peak_bytes={rejected_peak}",
+            input.len()
+        )
+        .expect("write attributes scratch result");
+    }
+}
+
 fn scheduling_probe(output: &mut impl Write, limits: &serde_json::Value) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -287,6 +354,93 @@ fn scheduling_probe(output: &mut impl Write, limits: &serde_json::Value) {
             ).expect("write scheduling result");
         }
     }
+    scheduling_probe_high_cardinality_attrs(&runtime, output, limits);
+}
+
+fn scheduling_probe_high_cardinality_attrs(
+    runtime: &tokio::runtime::Runtime,
+    output: &mut impl Write,
+    limits: &serde_json::Value,
+) {
+    let config = json!({
+        "format": "json",
+        "on_error": "preserve",
+        "limits": limits,
+        "body": {"source": "/body"},
+        "attributes": {"unpack_all": true}
+    });
+    let parser = BenchLogParser::new(config);
+    // 256 rows x 260 unique string attributes = 66,560 distinct values (> u16::MAX + 1)
+    // alongside a repeated 8 KiB string value per row so native fallback must cooperate.
+    let batch_rows = 256usize;
+    let unique_per_row = 260usize;
+    let shared_blob = "s".repeat(8 * 1024);
+    let mut records = Vec::with_capacity(batch_rows);
+    for row in 0..batch_rows {
+        let mut obj = serde_json::Map::with_capacity(unique_per_row + 2);
+        let _ = obj.insert("body".into(), json!("ok"));
+        let _ = obj.insert("shared".into(), json!(shared_blob.as_str()));
+        for col in 0..unique_per_row {
+            let _ = obj.insert(format!("k{col}"), json!(format!("v{row}_{col}")));
+        }
+        let body = serde_json::to_string(&obj).expect("serialize high-cardinality json");
+        records.push(LogRecord::build().body(AnyValue::new_string(body)).finish());
+    }
+    let batch = otel_arrow_dfe_pdata::testing::round_trip::to_otap_logs(records);
+    let started = Instant::now();
+    let mut longest_poll = Duration::ZERO;
+    let progress = Rc::new(Cell::new(0u64));
+    let done = Rc::new(Cell::new(false));
+    let result = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let observer = tokio::task::spawn_local({
+            let done = Rc::clone(&done);
+            let progress = Rc::clone(&progress);
+            async move {
+                while !done.get() {
+                    progress.set(progress.get() + 1);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        let mut operation = Box::pin(parser.apply_batch_cooperative(batch));
+        let measured = poll_fn(|context| {
+            let before = Instant::now();
+            let result = operation.as_mut().poll(context);
+            longest_poll = longest_poll.max(before.elapsed());
+            result
+        });
+        let result = measured.await;
+        done.set(true);
+        observer.await.expect("join scheduling observer");
+        result.expect("process high-cardinality attributes scheduling batch")
+    }));
+    let elapsed = started.elapsed();
+    assert_eq!(result.1, 0);
+    assert!(
+        progress.get() > 1,
+        "high-cardinality attribute fallback must cooperate with another ready task"
+    );
+    let log_attrs = result
+        .0
+        .get(ArrowPayloadType::LogAttrs)
+        .expect("expected LogAttrs");
+    let str_col = log_attrs
+        .column_by_name(consts::ATTRIBUTE_STR)
+        .expect("expected str column");
+    assert_eq!(
+        str_col.data_type(),
+        &DataType::Utf8,
+        "high-cardinality probe must cross dictionary cap into native Utf8"
+    );
+    writeln!(
+        output,
+        "mode=scheduling format=json_high_cardinality_attrs batch_records={batch_rows} attr_rows={} ready_task_polls={} longest_processing_poll_us={} total_batch_us={}",
+        log_attrs.num_rows(),
+        progress.get(),
+        longest_poll.as_micros(),
+        elapsed.as_micros(),
+    )
+    .expect("write high-cardinality scheduling result");
 }
 
 fn batch_fixture(
