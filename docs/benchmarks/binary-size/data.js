@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797661596656,
+  "lastUpdate": 1797664817718,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -115351,6 +115351,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 111.34,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "33842784+JakeDern@users.noreply.github.com",
+            "name": "Jake Dern",
+            "username": "JakeDern"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8ae1a974920875c661941e14a27128fd5dc5194d",
+          "message": "fix(pdata): Fix id fastpath in filter code (#5202)\n\n# Change summary\n\nIn case there are nulls present we now start from all false instead of\nan all null filter.\n\n## Related issue\n\n* Closes #5180\n\n## Validation\n\nUnit tests. Didn't see much difference in benchmarks (mostly looks like\nnoise), but the existing ones don't touch this path and the new ones\naren't comparable since the old version wasn't working properly.\n\n  #### `log_filter`\n\n  | Scenario | 32 | 1024 | 8092 |\n  |---|---|---|---|\n| `simple_field_filter` | 3.39 -> 3.41 (+1.2%) | 42.33 -> 42.44 (-0.2%)\n| 279.37 -> 281.06 (-0.1%) |\n| `simple_attrs_filter` | 4.10 -> 4.15 (+0.3%) | 58.36 -> 59.23 (+1.9%)\n| 535.40 -> 536.60 (+0.2%) |\n| `attrs_or_filter` | 4.97 -> 5.00 (+1.9%) | 67.59 -> 69.40 (+2.8%) |\n605.21 -> 599.17 (-0.8%) |\n| `attr_and_prop_filter` | 4.28 -> 4.38 (+1.7%) | 51.25 -> 50.63 (-0.8%)\n| 475.62 -> 474.73 (-0.1%) |\n\n  #### `filter_regex`\n\n  | Scenario | 8 | 128 | 1024 |\n  |---|---|---|---|\n| `filter_regex_body` | 3.17 -> 3.11 (-2.0%) | 7.51 -> 7.51 (-0.9%) |\n35.48 -> 33.74 (-2.9%) |\n| `filter_regex_attr` | 3.67 -> 3.52 (-4.4%) | 7.60 -> 7.44 (-1.9%) |\n37.76 -> 37.48 (-1.0%) |\n\n  #### `build_uint16_id_filter`\n\nMedian change per group of 8 cases (attrs per parent x transport\nsorted), by\n  number of parents and proportion of ids selected.\n\n  | Parents | 0.01 | 0.1 | 0.5 | 0.75 | 0.9 | 0.99 |\n  |---|---|---|---|---|---|---|\n  | 32 | -0.1% | -3.9% | -1.2% | -1.8% | -1.7% | -2.2% |\n  | 8192 | +4.3% | +2.2% | -2.3% | -4.3% | -3.7% | -4.4% |\n\n## User-facing changes\n\nBug fix. See changelog entry.",
+          "timestamp": "2026-12-19T06:39:09Z",
+          "tree_id": "e20f87c6e47765e153af2f0dae1fd7e1d5776009",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/8ae1a974920875c661941e14a27128fd5dc5194d"
+        },
+        "date": 1797664799228,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.82,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.55,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.67,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.35,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 125.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 111.28,
             "unit": "MB"
           }
         ]
