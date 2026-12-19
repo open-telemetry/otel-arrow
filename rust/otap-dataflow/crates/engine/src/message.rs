@@ -406,25 +406,6 @@ where
                 return Err(RecvError::Closed);
             }
 
-            // When pdata is guarded (!accept_pdata), detect a closed pdata
-            // channel eagerly so we don't block forever on control-only select.
-            // We only probe when the buffer is empty -- try_recv on an empty
-            // channel distinguishes Closed from Empty without consuming data.
-            if !accept_pdata
-                && self
-                    .pdata_rx
-                    .as_ref()
-                    .expect("pdata_rx must exist")
-                    .is_empty()
-                && let Err(RecvError::Closed) = self
-                    .pdata_rx
-                    .as_mut()
-                    .expect("pdata_rx must exist")
-                    .try_recv()
-            {
-                return Ok(self.closed_pdata_shutdown());
-            }
-
             // Draining mode: Shutdown pending
             if let Some(dl) = self.shutting_down_deadline {
                 let drain_accepts_pdata =
@@ -602,7 +583,16 @@ where
                     .try_recv()
                 {
                     Ok(pdata) => return Ok(self.pdata_message(pdata)),
-                    Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
+                    Err(RecvError::Closed) => {
+                        if self
+                            .control_rx
+                            .as_ref()
+                            .expect("control_rx must exist")
+                            .is_empty()
+                        {
+                            return Ok(self.closed_pdata_shutdown());
+                        }
+                    }
                     Err(RecvError::Empty) => {}
                 }
             }
@@ -638,6 +628,26 @@ where
                     Err(RecvError::Empty) => {}
                     Err(e) => return Err(e),
                 }
+            }
+
+            // When pdata is guarded (!accept_pdata) in normal mode and no
+            // pending Shutdown was read from control_rx, detect a closed pdata
+            // channel eagerly so we don't block forever on control-only select.
+            // We only probe when the buffer is empty -- try_recv on an empty
+            // channel distinguishes Closed from Empty without consuming data.
+            if !accept_pdata
+                && self
+                    .pdata_rx
+                    .as_ref()
+                    .expect("pdata_rx must exist")
+                    .is_empty()
+                && let Err(RecvError::Closed) = self
+                    .pdata_rx
+                    .as_mut()
+                    .expect("pdata_rx must exist")
+                    .try_recv()
+            {
+                return Ok(self.closed_pdata_shutdown());
             }
 
             if let Some(msg) = self.pop_local_due(now) {
@@ -1297,10 +1307,12 @@ mod tests {
             Interests::empty(),
         );
 
+        let requested_deadline = Instant::now() + Duration::from_secs(1);
+        let requested_reason = "shutdown";
         control_tx
             .send_async(NodeControlMsg::Shutdown {
-                deadline: Instant::now() + Duration::from_secs(1),
-                reason: "shutdown".to_owned(),
+                deadline: requested_deadline,
+                reason: requested_reason.to_owned(),
             })
             .await
             .expect("shutdown should enqueue");
@@ -1330,7 +1342,180 @@ mod tests {
             .expect("shutdown control should arrive");
         assert!(matches!(
             shutdown,
-            Message::Control(NodeControlMsg::Shutdown { .. })
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
+        ));
+    }
+
+    /// Scenario: a short Shutdown deadline (150ms) is latched while pdata batches are
+    /// queued, the node drains them via `recv_when(false)`, and upstream closes.
+    /// Guarantees: the inbox returns the original `Shutdown` with the exact
+    /// requested 150ms deadline rather than replacing it with a 1s fallback.
+    #[tokio::test]
+    async fn exporter_inbox_preserves_requested_shutdown_deadline_after_drain_and_closure() {
+        let (control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(16);
+        let (pdata_tx, pdata_rx) = mpsc::Channel::<TestMsg>::new(16);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(pdata_rx)),
+            10,
+            Interests::empty(),
+        );
+
+        pdata_tx
+            .send_async(TestMsg::new("queued-1"))
+            .await
+            .expect("first pdata should enqueue");
+        pdata_tx
+            .send_async(TestMsg::new("queued-2"))
+            .await
+            .expect("second pdata should enqueue");
+
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
+        let requested_reason = "graceful-150ms";
+        control_tx
+            .send_async(NodeControlMsg::Shutdown {
+                deadline: requested_deadline,
+                reason: requested_reason.to_owned(),
+            })
+            .await
+            .expect("shutdown should enqueue");
+
+        let first = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+            .await
+            .expect("first queued pdata should drain")
+            .expect("first pdata should arrive");
+        assert!(matches!(first, Message::PData(TestMsg(ref value)) if value == "queued-1"));
+
+        let second = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+            .await
+            .expect("second queued pdata should drain")
+            .expect("second pdata should arrive");
+        assert!(matches!(second, Message::PData(TestMsg(ref value)) if value == "queued-2"));
+
+        drop(pdata_tx);
+
+        let shutdown = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+            .await
+            .expect("shutdown should follow once upstream closes")
+            .expect("shutdown control should arrive");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
+        ));
+    }
+
+    /// Scenario: `Shutdown` is queued in `control_rx` and the upstream `pdata`
+    /// sender closes before the node calls `recv_when(false)`.
+    /// Guarantees: the queued `Shutdown` and its requested deadline are honored
+    /// rather than being bypassed by `closed_pdata_shutdown()`.
+    #[tokio::test]
+    async fn exporter_inbox_reads_queued_shutdown_when_pdata_already_closed() {
+        let (control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(16);
+        let (pdata_tx, pdata_rx) = mpsc::Channel::<TestMsg>::new(16);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(pdata_rx)),
+            11,
+            Interests::empty(),
+        );
+
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
+        let requested_reason = "queued-shutdown";
+        control_tx
+            .send_async(NodeControlMsg::Shutdown {
+                deadline: requested_deadline,
+                reason: requested_reason.to_owned(),
+            })
+            .await
+            .expect("shutdown should enqueue");
+        drop(pdata_tx);
+
+        let shutdown = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+            .await
+            .expect("shutdown should arrive")
+            .expect("shutdown control should succeed");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
+        ));
+    }
+
+    /// Scenario: `consecutive_control` reaches `CONTROL_BURST_LIMIT`, `pdata`
+    /// closes, and `accept_pdata` reopens while controls and `Shutdown` are queued.
+    /// Guarantees: queued controls and the requested `Shutdown` deadline are
+    /// delivered before synthesizing `closed_pdata_shutdown()`.
+    #[tokio::test]
+    async fn exporter_inbox_drains_queued_controls_and_shutdown_at_burst_limit() {
+        let (control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(64);
+        let (pdata_tx, pdata_rx) = mpsc::Channel::<TestMsg>::new(16);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(pdata_rx)),
+            12,
+            Interests::empty(),
+        );
+
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+
+        for i in 0..CONTROL_BURST_LIMIT {
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new(format!(
+                    "pre-{i}"
+                )))))
+                .await
+                .expect("pre-burst ack should enqueue");
+            let msg = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+                .await
+                .expect("pre-burst ack should arrive")
+                .expect("pre-burst ack should succeed");
+            assert!(matches!(msg, Message::Control(NodeControlMsg::Ack(_))));
+        }
+
+        for i in 0..3 {
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new(format!(
+                    "post-{i}"
+                )))))
+                .await
+                .expect("post-burst ack should enqueue");
+        }
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
+        let requested_reason = "burst-shutdown";
+        control_tx
+            .send_async(NodeControlMsg::Shutdown {
+                deadline: requested_deadline,
+                reason: requested_reason.to_owned(),
+            })
+            .await
+            .expect("shutdown should enqueue");
+        drop(pdata_tx);
+
+        for i in 0..3 {
+            let msg = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(true))
+                .await
+                .expect("queued ack should arrive at burst limit")
+                .expect("queued ack should succeed");
+            assert!(
+                matches!(msg, Message::Control(NodeControlMsg::Ack(ack)) if ack.accepted.0 == format!("post-{i}"))
+            );
+        }
+
+        let shutdown = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(true))
+            .await
+            .expect("queued shutdown should arrive")
+            .expect("queued shutdown should succeed");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
         ));
     }
 }
