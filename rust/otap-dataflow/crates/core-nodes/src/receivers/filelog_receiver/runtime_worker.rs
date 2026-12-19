@@ -34,7 +34,7 @@ use otel_arrow_dfe_filelog_checkpoint::{self as cp, FileId, store::Durability};
 use smallvec::SmallVec;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::CString,
     fs::File,
     io::ErrorKind,
@@ -1248,6 +1248,75 @@ enum ReaderLifecycle {
     Failing(String),
 }
 
+/// Incremental indexes of readers with active lifecycle transitions or confirmed
+/// rotation deadlines so normal bounded read turns stay O(1) instead of scanning
+/// all tracked readers.
+struct LifecycleQueues<K: Ord + Copy = ReaderKey> {
+    failing: BTreeSet<K>,
+    truncating: BTreeSet<K>,
+    absent_evicted: BTreeSet<K>,
+    confirming_finalization: BTreeSet<K>,
+    finalizing: BTreeSet<K>,
+    confirmed_missing: BTreeSet<K>,
+}
+
+impl<K: Ord + Copy> Default for LifecycleQueues<K> {
+    fn default() -> Self {
+        Self {
+            failing: BTreeSet::new(),
+            truncating: BTreeSet::new(),
+            absent_evicted: BTreeSet::new(),
+            confirming_finalization: BTreeSet::new(),
+            finalizing: BTreeSet::new(),
+            confirmed_missing: BTreeSet::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy> LifecycleQueues<K> {
+    fn remove(&mut self, key: K) {
+        let _ = self.failing.remove(&key);
+        let _ = self.truncating.remove(&key);
+        let _ = self.absent_evicted.remove(&key);
+        let _ = self.confirming_finalization.remove(&key);
+        let _ = self.finalizing.remove(&key);
+        let _ = self.confirmed_missing.remove(&key);
+    }
+
+    fn mark_failing(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.failing.insert(key);
+    }
+
+    fn mark_truncating(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.truncating.insert(key);
+    }
+
+    fn mark_confirming(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.confirming_finalization.insert(key);
+    }
+
+    fn mark_finalizing(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.finalizing.insert(key);
+    }
+
+    fn sync_disappearance(&mut self, key: K, is_normal: bool, disappearance: &Disappearance) {
+        if is_normal && disappearance.has_closed_handle_absence() {
+            let _ = self.absent_evicted.insert(key);
+        } else {
+            let _ = self.absent_evicted.remove(&key);
+        }
+        if is_normal && disappearance.is_confirmed_missing() && !disappearance.is_evicted() {
+            let _ = self.confirmed_missing.insert(key);
+        } else {
+            let _ = self.confirmed_missing.remove(&key);
+        }
+    }
+}
+
 struct PendingTruncateProbe {
     file_id: FileId,
     tracked_id: TrackedId,
@@ -1400,6 +1469,7 @@ pub(super) fn run(
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
     let mut reader_entries = HashMap::<ReaderKey, ReaderEntry>::new();
+    let mut lifecycle = LifecycleQueues::<ReaderKey>::default();
     let mut tracked_readers = HashMap::<TrackedId, ReaderKey>::new();
     let mut file_tracked_ids = HashMap::<FileId, TrackedId>::new();
     let mut pending_reconcile_updates = Vec::<ReconcileUpdate>::new();
@@ -1483,6 +1553,7 @@ pub(super) fn run(
                 scheduler: &mut scheduler,
                 delivery: &mut delivery,
                 reader_entries: &mut reader_entries,
+                lifecycle: &mut lifecycle,
                 tracked_readers: &tracked_readers,
                 pending_truncates: &mut pending_truncates,
                 sources: &sources,
@@ -1660,6 +1731,7 @@ pub(super) fn run(
                                         scheduler: &mut scheduler,
                                         delivery: &mut delivery,
                                         reader_entries: &mut reader_entries,
+                                        lifecycle: &mut lifecycle,
                                         tracked_readers: &tracked_readers,
                                         pending_truncates: &mut pending_truncates,
                                         sources: &sources,
@@ -1702,50 +1774,46 @@ pub(super) fn run(
             }
         }
         let mut failing_pending = false;
-        if let Some(sink) = delivery.builder_mut(now) {
-            let failing_key = reader_entries.iter().find_map(|(&key, entry)| {
-                matches!(entry.lifecycle, ReaderLifecycle::Failing(_)).then_some((key, entry.epoch))
-            });
-            if let Some((key, epoch)) = failing_key {
-                failing_pending = true;
-                sink.builder.seal()?;
-                if sink.builder.retained().is_none() && !sink.unresolved(key, epoch) {
-                    let reason = match &reader_entries[&key].lifecycle {
-                        ReaderLifecycle::Failing(reason) => reason.clone(),
-                        _ => unreachable!("checked failing reader"),
-                    };
-                    for pending_probe in pending_truncates.drain(..) {
-                        let _ = pending_probe.lease.release();
-                    }
-                    let _ = owner.sync_checkpoint()?;
-                    return Err(reason.into());
+        if let Some(&key) = lifecycle.failing.first()
+            && let Some(sink) = delivery.builder_mut(now)
+        {
+            let epoch = reader_entries[&key].epoch;
+            failing_pending = true;
+            sink.builder.seal()?;
+            if sink.builder.retained().is_none() && !sink.unresolved(key, epoch) {
+                let reason = match &reader_entries[&key].lifecycle {
+                    ReaderLifecycle::Failing(reason) => reason.clone(),
+                    _ => unreachable!("checked failing reader"),
+                };
+                for pending_probe in pending_truncates.drain(..) {
+                    let _ = pending_probe.lease.release();
                 }
+                let _ = owner.sync_checkpoint()?;
+                return Err(reason.into());
             }
         }
         let mut truncate_cancelled = false;
         if !failing_pending && !draining {
             let mut ready_probes: Vec<PendingTruncateProbe> = Vec::new();
-            let truncating_keys: Vec<ReaderKey> = reader_entries
-                .iter()
-                .filter_map(|(&key, entry)| {
-                    matches!(entry.lifecycle, ReaderLifecycle::Truncating).then_some(key)
-                })
-                .collect();
-            if !truncating_keys.is_empty()
+            if !lifecycle.truncating.is_empty()
                 && let Some(sink) = delivery.builder_mut(now)
             {
-                let any_unresolved = truncating_keys
+                let any_unresolved = lifecycle
+                    .truncating
                     .iter()
                     .any(|key| sink.unresolved(*key, reader_entries[key].epoch));
                 if any_unresolved {
                     sink.builder.seal()?;
                 }
                 if sink.builder.retained().is_none() {
+                    let truncating_keys: Vec<ReaderKey> =
+                        lifecycle.truncating.iter().copied().collect();
                     for key in truncating_keys {
                         let epoch = reader_entries[&key].epoch;
                         if sink.unresolved(key, epoch) {
                             continue;
                         }
+                        lifecycle.remove(key);
                         let entry = reader_entries
                             .remove(&key)
                             .expect("checked truncating entry");
@@ -1936,6 +2004,9 @@ pub(super) fn run(
                             },
                         );
                         let _ = sources.borrow_mut().insert(new_key, pending_probe.source);
+                        if let Some(d) = scheduler.disappearance(new_key) {
+                            lifecycle.sync_disappearance(new_key, true, d);
+                        }
                         scheduler.resume_sink();
                     }
                     Some(Err(error))
@@ -1983,29 +2054,18 @@ pub(super) fn run(
             break;
         }
         let draining = delivery.is_draining();
-        if !failing_pending && !draining {
-            let absent_evicted: Vec<ReaderKey> = reader_entries
-                .iter()
-                .filter_map(|(&key, entry)| {
-                    (matches!(entry.lifecycle, ReaderLifecycle::Normal)
-                        && scheduler
-                            .disappearance(key)
-                            .is_some_and(|d| d.has_closed_handle_absence()))
-                    .then_some(key)
-                })
-                .collect();
-            if !absent_evicted.is_empty()
-                && let Some(sink) = delivery.builder_mut(now)
-            {
-                let any_unresolved = absent_evicted
-                    .iter()
-                    .any(|key| sink.unresolved(*key, reader_entries[key].epoch));
+        if !failing_pending && !draining && !lifecycle.absent_evicted.is_empty() {
+            if let Some(sink) = delivery.builder_mut(now) {
+                let any_unresolved = lifecycle.absent_evicted.iter().any(|key| {
+                    reader_entries
+                        .get(key)
+                        .is_some_and(|entry| sink.unresolved(*key, entry.epoch))
+                });
                 if any_unresolved {
                     sink.builder.seal()?;
                 }
             }
-            if !absent_evicted.is_empty()
-                && delivery.builder().builder.retained().is_none()
+            if delivery.builder().builder.retained().is_none()
                 && delivery.builder_mut(now).is_some()
             {
                 // Drain queued discovery evidence before containment so any newer
@@ -2021,6 +2081,7 @@ pub(super) fn run(
                         scheduler: &mut scheduler,
                         delivery: &mut delivery,
                         reader_entries: &mut reader_entries,
+                        lifecycle: &mut lifecycle,
                         tracked_readers: &tracked_readers,
                         pending_truncates: &mut pending_truncates,
                         sources: &sources,
@@ -2043,14 +2104,18 @@ pub(super) fn run(
                     && delivery.builder().builder.retained().is_none()
                     && delivery.builder_mut(now).is_some()
                 {
+                    let absent_evicted: Vec<ReaderKey> =
+                        lifecycle.absent_evicted.iter().copied().collect();
                     for key in absent_evicted {
                         if !scheduler
                             .disappearance(key)
                             .is_some_and(|d| d.has_closed_handle_absence())
                         {
+                            let _ = lifecycle.absent_evicted.remove(&key);
                             continue;
                         }
                         let Some(epoch) = reader_entries.get(&key).map(|entry| entry.epoch) else {
+                            lifecycle.remove(key);
                             continue;
                         };
                         if delivery.builder().unresolved(key, epoch) {
@@ -2058,6 +2123,7 @@ pub(super) fn run(
                         }
                         match scheduler.contain_disappearance(key, &mut delivery, &owner, now) {
                             Ok(report) => {
+                                lifecycle.remove(key);
                                 let entry =
                                     reader_entries.remove(&key).expect("contained reader entry");
                                 let _ = readers.remove(&entry.file_id);
@@ -2095,13 +2161,8 @@ pub(super) fn run(
                 }
             }
         }
-        if !failing_pending {
-            let finalizing_keys: Vec<ReaderKey> = reader_entries
-                .iter()
-                .filter_map(|(&key, entry)| {
-                    matches!(entry.lifecycle, ReaderLifecycle::Finalizing { .. }).then_some(key)
-                })
-                .collect();
+        if !failing_pending && !lifecycle.finalizing.is_empty() {
+            let finalizing_keys: Vec<ReaderKey> = lifecycle.finalizing.iter().copied().collect();
             for key in finalizing_keys {
                 if delivery.builder().builder.retained().is_some() {
                     break;
@@ -2193,6 +2254,7 @@ pub(super) fn run(
                     .retire(key, sink)
                     .map_err(|e| format!("retire finalized reader: {e:?}"))?;
                 lease.release()?;
+                lifecycle.remove(key);
                 let _ = reader_entries.remove(&key);
                 let _ = readers.remove(&file_id);
                 let _ = tracked_readers.remove(&tracked_id);
@@ -2216,12 +2278,16 @@ pub(super) fn run(
                 // within its existing reservations even under hard pressure.
                 memory: permission.memory || draining,
             };
-            if !draining && scheduling.read && scheduling.process && scheduling.memory {
-                for (&key, entry) in &reader_entries {
-                    if matches!(entry.lifecycle, ReaderLifecycle::Normal)
-                        && scheduler
-                            .next_eof_recheck_deadline(key, rotation)
-                            .is_some_and(|at| now >= at)
+            if !draining
+                && scheduling.read
+                && scheduling.process
+                && scheduling.memory
+                && !lifecycle.confirmed_missing.is_empty()
+            {
+                for &key in &lifecycle.confirmed_missing {
+                    if scheduler
+                        .next_eof_recheck_deadline(key, rotation)
+                        .is_some_and(|at| now >= at)
                     {
                         scheduler.wake_reader(key);
                     }
@@ -2268,12 +2334,11 @@ pub(super) fn run(
                     .get_mut(&key)
                     .expect("checked normal reader")
                     .lifecycle = ReaderLifecycle::ConfirmingFinalization { cutoff_seq };
+                lifecycle.mark_confirming(key);
             }
             if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                 sink.builder.seal()?;
-                let any_finalizing = reader_entries
-                    .values()
-                    .any(|entry| matches!(entry.lifecycle, ReaderLifecycle::Finalizing { .. }));
+                let any_finalizing = !lifecycle.finalizing.is_empty();
                 if !any_finalizing
                     && turn.key.is_none()
                     && matches!(turn.reason, Reason::Idle)
@@ -2295,9 +2360,7 @@ pub(super) fn run(
                     });
                 }
             }
-            let any_finalizing = reader_entries
-                .values()
-                .any(|entry| matches!(entry.lifecycle, ReaderLifecycle::Finalizing { .. }));
+            let any_finalizing = !lifecycle.finalizing.is_empty();
             deadline = match turn.reason {
                 Reason::Progress
                 | Reason::Eof
@@ -2316,10 +2379,12 @@ pub(super) fn run(
                         .ok_or("missing transition reader entry")?;
                     if on_truncate == TruncatePolicy::ReadNew {
                         entry.lifecycle = ReaderLifecycle::Truncating;
+                        lifecycle.mark_truncating(key);
                     } else {
                         entry.lifecycle = ReaderLifecycle::Failing(format!(
                             "stable file reader stopped: Transition({change:?})"
                         ));
+                        lifecycle.mark_failing(key);
                     }
                     Some(now)
                 }
@@ -2343,6 +2408,7 @@ pub(super) fn run(
                         // The file rotated before its first validated open, so scheduler halted
                         // it with no unresolved progress. Retire it and hand it back to discovery
                         // as active/non-resident without stopping the receiver.
+                        lifecycle.remove(key);
                         let entry = reader_entries
                             .remove(&key)
                             .ok_or("missing unvalidated transition reader entry")?;
@@ -2371,6 +2437,7 @@ pub(super) fn run(
                         entry.lifecycle = ReaderLifecycle::Failing(
                             "stable file reader stopped: Transition(Replaced)".into(),
                         );
+                        lifecycle.mark_failing(key);
                         Some(now)
                     }
                 }
@@ -2458,13 +2525,14 @@ pub(super) fn run(
             .flatten();
         let recheck_deadline = (intake_allowed
             && !failing_pending
+            && !lifecycle.confirmed_missing.is_empty()
             && delivery.builder_mut(now).is_some()
             && delivery.builder().builder.retained().is_none())
         .then(|| {
-            reader_entries
+            lifecycle
+                .confirmed_missing
                 .iter()
-                .filter(|(_, entry)| matches!(entry.lifecycle, ReaderLifecycle::Normal))
-                .filter_map(|(&key, _)| scheduler.next_eof_recheck_deadline(key, rotation))
+                .filter_map(|&key| scheduler.next_eof_recheck_deadline(key, rotation))
                 .min()
         })
         .flatten();
@@ -2534,6 +2602,7 @@ pub(super) fn run(
                     scheduler: &mut scheduler,
                     delivery: &mut delivery,
                     reader_entries: &mut reader_entries,
+                    lifecycle: &mut lifecycle,
                     tracked_readers: &tracked_readers,
                     pending_truncates: &mut pending_truncates,
                     sources: &sources,
@@ -2762,6 +2831,7 @@ struct HandoffContext<'a, I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> {
     scheduler: &'a mut Scheduler<I>,
     delivery: &'a mut Delivery<Batcher<C>>,
     reader_entries: &'a mut HashMap<ReaderKey, ReaderEntry>,
+    lifecycle: &'a mut LifecycleQueues,
     tracked_readers: &'a HashMap<TrackedId, ReaderKey>,
     pending_truncates: &'a mut Vec<PendingTruncateProbe>,
     sources: &'a RefCell<HashMap<ReaderKey, Source>>,
@@ -2812,15 +2882,16 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                 // in FIFO order. Recheck each confirming reader and halt only if both
                 // disappearance and EOF on the held descriptor still hold.
                 let confirming: Vec<ReaderKey> = self
-                    .reader_entries
+                    .lifecycle
+                    .confirming_finalization
                     .iter()
-                    .filter_map(|(&key, entry)| match entry.lifecycle {
-                        ReaderLifecycle::ConfirmingFinalization { cutoff_seq }
-                            if cutoff_seq <= seq =>
-                        {
-                            Some(key)
-                        }
-                        _ => None,
+                    .copied()
+                    .filter(|key| {
+                        matches!(
+                            self.reader_entries.get(key).map(|entry| &entry.lifecycle),
+                            Some(ReaderLifecycle::ConfirmingFinalization { cutoff_seq })
+                                if *cutoff_seq <= seq
+                        )
                     })
                     .collect();
                 for key in confirming {
@@ -2834,13 +2905,20 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
                             .map_err(|e| format!("confirm permanent EOF at cutoff: {e:?}"))?
                     };
                     if let Some(entry) = self.reader_entries.get_mut(&key) {
-                        entry.lifecycle = if confirmed {
-                            ReaderLifecycle::Finalizing {
+                        if confirmed {
+                            entry.lifecycle = ReaderLifecycle::Finalizing {
                                 terminal_framed: false,
-                            }
+                            };
+                            self.lifecycle.mark_finalizing(key);
                         } else {
-                            ReaderLifecycle::Normal
-                        };
+                            entry.lifecycle = ReaderLifecycle::Normal;
+                            self.lifecycle.remove(key);
+                            if let Some(d) = self.scheduler.disappearance(key) {
+                                self.lifecycle.sync_disappearance(key, true, d);
+                            }
+                        }
+                    } else {
+                        self.lifecycle.remove(key);
                     }
                 }
                 let _ = release.send(());
@@ -2910,6 +2988,12 @@ impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F
         let now_missing = disappearance.is_missing();
         let now_confirmed = disappearance.is_confirmed_missing();
         let evicted = disappearance.is_evicted();
+        let is_normal = self
+            .reader_entries
+            .get(&key)
+            .is_some_and(|entry| matches!(entry.lifecycle, ReaderLifecycle::Normal));
+        self.lifecycle
+            .sync_disappearance(key, is_normal, disappearance);
         if !was_missing && now_missing && !evicted {
             let _ = self.scheduler.pin(key);
             // Drain trailing bytes promptly even when eof_reprobe_interval is long.
@@ -3276,6 +3360,67 @@ fn superseded_file_id_is_removed_from_file_tracked_ids() {
     assert_eq!(map.len(), 1);
     assert!(!map.contains_key(&id2));
     assert_eq!(map.get(&id3), Some(&TrackedId(3)));
+}
+
+/// Scenario: A reader transitions across disappearance confirmation, cutoff confirmation, finalization, truncation, failure, and removal.
+/// Guarantees: `LifecycleQueues` keeps each active set mutually exclusive and removes keys cleanly so normal read turns never scan idle readers.
+#[cfg(test)]
+#[test]
+fn lifecycle_queues_track_state_transitions_without_stale_keys() {
+    let mut queues = LifecycleQueues::<u64>::default();
+    let k1 = 1u64;
+    let k2 = 2u64;
+    let mut d = Disappearance::default().into_reset_generation(Some(FileLocator {
+        device: 1,
+        inode: 1,
+    }));
+    let pass1 = PassSummary {
+        generation: 1,
+        started: Duration::from_secs(1),
+        finished: Duration::from_secs(2),
+        complete: true,
+        observations: 0,
+    };
+    let pass2 = PassSummary {
+        generation: 2,
+        started: Duration::from_secs(3),
+        finished: Duration::from_secs(4),
+        complete: true,
+        observations: 0,
+    };
+    d.observe(TrackedId(1), &Evidence::Disappeared(TrackedId(1)));
+    d.observe(TrackedId(1), &Evidence::Completed(pass1));
+    queues.sync_disappearance(k1, true, &d);
+    assert!(queues.confirmed_missing.is_empty());
+
+    d.observe(TrackedId(1), &Evidence::Disappeared(TrackedId(1)));
+    d.observe(TrackedId(1), &Evidence::Completed(pass2));
+    queues.sync_disappearance(k1, true, &d);
+    assert!(queues.confirmed_missing.contains(&k1));
+    assert!(queues.absent_evicted.is_empty());
+
+    queues.mark_confirming(k1);
+    assert!(queues.confirmed_missing.is_empty());
+    assert!(queues.confirming_finalization.contains(&k1));
+
+    queues.mark_finalizing(k1);
+    assert!(queues.confirming_finalization.is_empty());
+    assert!(queues.finalizing.contains(&k1));
+
+    queues.mark_truncating(k2);
+    assert!(queues.truncating.contains(&k2));
+    queues.mark_failing(k2);
+    assert!(queues.truncating.is_empty());
+    assert!(queues.failing.contains(&k2));
+
+    queues.remove(k1);
+    queues.remove(k2);
+    assert!(queues.failing.is_empty());
+    assert!(queues.truncating.is_empty());
+    assert!(queues.absent_evicted.is_empty());
+    assert!(queues.confirming_finalization.is_empty());
+    assert!(queues.finalizing.is_empty());
+    assert!(queues.confirmed_missing.is_empty());
 }
 
 #[derive(Default)]
