@@ -261,6 +261,8 @@ impl<R> FanIn<R> {
         R: ChannelReceiver<T>,
     {
         loop {
+            // Buffered try_recv bypasses Tokio's cooperative receive budget.
+            tokio::task::consume_budget().await;
             // Avoid allocating waiters when any input is already readable.
             match self.try_recv() {
                 Err(RecvError::Empty) => {}
@@ -960,6 +962,81 @@ mod tests {
     use crate::testing::TestMsg;
     use otel_arrow_dfe_channel::mpsc;
     use std::time::Duration;
+
+    /// Scenario: a shared fan-in has buffered data but its task has spent its budget.
+    /// Guarantees: the task yields before taking the next message.
+    #[tokio::test]
+    async fn fan_in_respects_cooperative_budget() {
+        tokio::spawn(async {
+            let (tx, first) = tokio::sync::mpsc::channel(1);
+            let (_other, second) = tokio::sync::mpsc::channel(1);
+            let mut inputs =
+                FanIn([SharedReceiver::mpsc(first), SharedReceiver::mpsc(second)].into());
+            tx.try_send(42).unwrap();
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            let mut recv = std::pin::pin!(inputs.recv());
+            assert!(futures::poll!(&mut recv).is_pending());
+            assert_eq!(recv.await.unwrap(), 42);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Scenario: a dedicated input wins while a peer waits on the balanced input.
+    /// Guarantees: the peer wakes even if the balanced send races with cancellation.
+    #[tokio::test]
+    async fn fan_in_cancellation_wakes_balanced_peer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        for send_before_cancel in [false, true] {
+            let (a, dedicated) = mpsc::Channel::new(1);
+            let (b, balanced) =
+                otel_arrow_dfe_channel::mpmc::Channel::new(std::num::NonZeroUsize::new(1).unwrap());
+            let peer = balanced.clone();
+            let mut inputs = FanIn(
+                [
+                    Receiver::Local(LocalReceiver::mpsc(dedicated)),
+                    Receiver::Local(LocalReceiver::mpmc(balanced)),
+                ]
+                .into(),
+            );
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            let mut peer_recv = std::pin::pin!(peer.recv());
+            {
+                let mut recv = std::pin::pin!(inputs.recv());
+                assert!(futures::poll!(&mut recv).is_pending());
+                assert!(
+                    peer_recv
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                a.send(1).unwrap();
+                if send_before_cancel {
+                    b.send(2).unwrap();
+                }
+                assert_eq!(recv.await.unwrap(), 1);
+            }
+            if !send_before_cancel {
+                b.send(2).unwrap();
+            }
+            assert!(signal.0.load(Ordering::Relaxed));
+            assert_eq!(peer_recv.await.unwrap(), 2);
+        }
+    }
 
     fn local_processor_inbox(
         wakeup_capacity: usize,
