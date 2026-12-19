@@ -74,6 +74,26 @@ impl Disappearance {
         self.eof = None;
     }
 
+    /// Carry disappearance evidence into a reset generation (such as `on_truncate: read_new`),
+    /// clearing the old-epoch EOF interval so `rotate_wait` must elapse fresh on the new stream.
+    pub(crate) fn into_reset_generation(mut self, locator: Option<FileLocator>) -> Self {
+        self.eof = None;
+        match locator {
+            Some(locator) => {
+                self.validated_locator = Some(locator);
+                self.evicted = false;
+                self.rebound_since_open = false;
+                self.absent_since = None;
+            }
+            None => {
+                if self.validated_locator.is_some() {
+                    self.set_evicted(true);
+                }
+            }
+        }
+        self
+    }
+
     /// Feed synchronous reconciler callbacks in order. The lifecycle owner maps
     /// this reader to its lifetime-unique discovery ID and forwards global events
     /// as well as this ID's events, including those from an unfinished pass.

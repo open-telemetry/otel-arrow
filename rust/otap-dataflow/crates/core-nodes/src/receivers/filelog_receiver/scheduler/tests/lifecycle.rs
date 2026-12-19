@@ -870,13 +870,13 @@ fn discard_for_reset_discards_speculative_partial_and_returns_handle() {
         s.retire(key, &mut sink).unwrap_err(),
         LifecycleRefusal::Unfinished
     );
-    let (lease, handle) = s
+    let discarded = s
         .discard_for_reset(key, &mut sink, cp::FramingResume::Clean)
         .unwrap();
-    assert!(handle.is_some());
-    drop(handle);
+    assert!(discarded.handle.is_some());
+    drop(discarded.handle);
     assert_eq!(s.slots, 0);
-    let next_key = s.admit(seed(lease, 99)).unwrap();
+    let next_key = s.admit(seed(discarded.lease, 99)).unwrap();
     assert_ne!(next_key, key);
 }
 
@@ -1182,10 +1182,10 @@ fn discard_for_reset_supports_continuation_and_enforces_refusals() {
     s.unpin(key).unwrap();
 
     // Unpinned with resolved progress succeeds even with `Continuation` and releases slot/handle.
-    let (lease, handle) = s.discard_for_reset(key, &mut sink, applied_resume).unwrap();
-    assert!(handle.is_some());
-    drop(handle);
-    lease.release().unwrap();
+    let discarded = s.discard_for_reset(key, &mut sink, applied_resume).unwrap();
+    assert!(discarded.handle.is_some());
+    drop(discarded.handle);
+    discarded.lease.release().unwrap();
     assert_eq!(s.slots, 0);
 
     // Terminal / rejected scheduler refuses `discard_for_reset`.
