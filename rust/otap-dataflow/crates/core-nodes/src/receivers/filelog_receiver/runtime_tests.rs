@@ -70,7 +70,6 @@ pub(super) enum AdmissionStage {
 enum DiscoveryEvent {
     Pass,
     DeliveryPaused,
-    RegistrationWaiting(usize),
 }
 
 struct Received {
@@ -116,6 +115,7 @@ pub(super) struct Probe {
     file_eof: flume::Sender<std::path::PathBuf>,
     probe_waiting: flume::Sender<()>,
     discovery: flume::Sender<DiscoveryEvent>,
+    registration_waiting: tokio::sync::watch::Sender<usize>,
     saw_eof: Arc<AtomicBool>,
     commands: flume::Sender<tokio::sync::mpsc::Sender<super::runtime_worker::Command>>,
     applied: flume::Sender<u64>,
@@ -224,9 +224,7 @@ impl Probe {
         let _ = self.discovery.try_send(DiscoveryEvent::DeliveryPaused);
     }
     pub(super) fn registration_waiting(&self, plans: usize) {
-        let _ = self
-            .discovery
-            .try_send(DiscoveryEvent::RegistrationWaiting(plans));
+        let _ = self.registration_waiting.send_replace(plans);
     }
     pub(super) fn register(
         &self,
@@ -559,6 +557,7 @@ struct Pipeline {
     file_eof: flume::Receiver<std::path::PathBuf>,
     probe_waiting: flume::Receiver<()>,
     discovery: flume::Receiver<DiscoveryEvent>,
+    registration_waiting: tokio::sync::watch::Receiver<usize>,
     rescan: flume::Receiver<()>,
     retry: tokio::sync::watch::Receiver<Option<Instant>>,
     drain: tokio::sync::watch::Receiver<DrainEvent>,
@@ -588,6 +587,8 @@ impl Pipeline {
         let (file_eof, file_eof_rx) = flume::bounded(64);
         let (probe_waiting, probe_waiting_rx) = flume::bounded(1);
         let (discovery, discovery_rx) = flume::bounded(64);
+        // A worker parked behind held Acks may report this only once.
+        let (registration_waiting, registration_rx) = tokio::sync::watch::channel(0);
         let (rescan, rescan_rx) = flume::bounded(1);
         let (retry, retry_rx) = tokio::sync::watch::channel(None);
         let (commands, endpoints) = flume::bounded(1);
@@ -602,6 +603,7 @@ impl Pipeline {
             file_eof,
             probe_waiting,
             discovery,
+            registration_waiting,
             saw_eof: Arc::default(),
             commands,
             applied,
@@ -712,6 +714,7 @@ impl Pipeline {
             file_eof: file_eof_rx,
             probe_waiting: probe_waiting_rx,
             discovery: discovery_rx,
+            registration_waiting: registration_rx,
             rescan: rescan_rx,
             retry: retry_rx,
             drain: drain_rx,
@@ -3669,23 +3672,20 @@ fn check_registration_window(full: bool, compact: bool) {
     if compact {
         fixture.config["checkpoint"]["compact_after_transactions"] = 1.into();
     }
-    let pipeline = Pipeline::start(&fixture, None);
-    let wait_for = |expected| {
-        let deadline = Instant::now() + LIMIT;
-        while pipeline
-            .discovery
-            .recv_deadline(deadline)
-            .expect("discovery boundary")
-            != expected
-        {}
-    };
+    let mut pipeline = Pipeline::start(&fixture, None);
     let mut head = pipeline.next("a");
     let mut tail = pipeline.next("b");
     let mut base_offset = 0;
     if full {
         let third = pipeline.next("c");
         let fourth = pipeline.next("d");
-        wait_for(DiscoveryEvent::DeliveryPaused);
+        let deadline = Instant::now() + LIMIT;
+        while pipeline
+            .discovery
+            .recv_deadline(deadline)
+            .expect("discovery boundary")
+            != DiscoveryEvent::DeliveryPaused
+        {}
         std::fs::rename(&staged, &incoming).expect("publish both files while full");
         assert_eq!(pipeline.retained_item_counts(), [1, 1, 1, 1]);
         assert_eq!(pipeline.files_snapshot().0.len(), 1);
@@ -3703,7 +3703,13 @@ fn check_registration_window(full: bool, compact: bool) {
     } else {
         std::fs::rename(&staged, &incoming).expect("publish both files with spare capacity");
     }
-    wait_for(DiscoveryEvent::RegistrationWaiting(2));
+    futures::executor::block_on(async {
+        tokio::select! {
+            plans = pipeline.registration_waiting.wait_for(|plans| *plans == 2) =>
+                assert_eq!(*plans.expect("registration waiting on delivery"), 2),
+            _ = futures_timer::Delay::new(LIMIT) => panic!("registration wait deadline"),
+        }
+    });
     assert_eq!(pipeline.retained_item_counts(), [1, 1]);
     tail.reply.send(true).expect("out-of-order tail Ack");
     pipeline.expect_completed(&tail.route, true);
