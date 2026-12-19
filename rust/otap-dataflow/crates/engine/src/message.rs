@@ -11,6 +11,7 @@ use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::{Interests, ReceivedAtNode};
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
 use otel_arrow_dfe_channel::mpsc;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Add;
 use std::time::{Duration, Instant};
@@ -204,7 +205,7 @@ impl<T> Receiver<T> {
 /// receiver flavor, the core is generic over this minimal interface. The trait
 /// stays private because it is an implementation detail of the channel split,
 /// not part of the engine's public channel API.
-trait ChannelReceiver<T> {
+pub(crate) trait ChannelReceiver<T> {
     fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> + '_;
 
     fn try_recv(&mut self) -> Result<T, RecvError>;
@@ -247,6 +248,77 @@ impl<T> ChannelReceiver<T> for SharedReceiver<T> {
 
     fn is_closed(&self) -> bool {
         SharedReceiver::is_closed(self)
+    }
+}
+
+/// Independent bounded inputs for one destination. No forwarding task or
+/// intermediate queue: admission, backpressure and metrics stay per channel.
+pub(crate) struct FanIn<R>(pub(crate) VecDeque<R>);
+
+impl<R> FanIn<R> {
+    pub(crate) async fn recv<T>(&mut self) -> Result<T, RecvError>
+    where
+        R: ChannelReceiver<T>,
+    {
+        loop {
+            // Avoid allocating waiters when any input is already readable.
+            match self.try_recv() {
+                Err(RecvError::Empty) => {}
+                result => return result,
+            }
+            // Only the winning future consumes a message. Drop the other
+            // waiters before rotating, including when a control message wins.
+            let (result, index, _) =
+                futures::future::select_all(self.0.iter_mut().map(|rx| Box::pin(rx.recv()))).await;
+            match result {
+                Ok(value) => {
+                    self.0.rotate_left(index + 1);
+                    return Ok(value);
+                }
+                Err(RecvError::Closed) => {
+                    _ = self.0.remove(index);
+                }
+                Err(RecvError::Empty) => continue,
+            }
+        }
+    }
+
+    pub(crate) fn try_recv<T>(&mut self) -> Result<T, RecvError>
+    where
+        R: ChannelReceiver<T>,
+    {
+        for _ in 0..self.0.len() {
+            let input = self.0.front_mut().expect("one input per iteration");
+            match input.try_recv() {
+                Ok(value) => {
+                    self.0.rotate_left(1);
+                    return Ok(value);
+                }
+                Err(RecvError::Empty) => self.0.rotate_left(1),
+                Err(RecvError::Closed) => {
+                    _ = self.0.pop_front();
+                }
+            }
+        }
+        Err(if self.0.is_empty() {
+            RecvError::Closed
+        } else {
+            RecvError::Empty
+        })
+    }
+
+    pub(crate) fn is_empty<T>(&self) -> bool
+    where
+        R: ChannelReceiver<T>,
+    {
+        self.0.iter().all(ChannelReceiver::is_empty)
+    }
+
+    pub(crate) fn is_closed<T>(&self) -> bool
+    where
+        R: ChannelReceiver<T>,
+    {
+        self.0.iter().all(ChannelReceiver::is_closed)
     }
 }
 

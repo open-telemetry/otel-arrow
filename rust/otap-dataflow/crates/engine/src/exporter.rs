@@ -460,11 +460,11 @@ impl<PData> NodeWithPDataReceiver<PData> for ExporterWrapper<PData> {
     ) -> Result<(), Error> {
         match (self, receiver) {
             (ExporterWrapper::Local { pdata_receiver, .. }, receiver) => {
-                *pdata_receiver = Some(receiver);
+                LocalReceiver::add_input(pdata_receiver, receiver);
                 Ok(())
             }
             (ExporterWrapper::Shared { pdata_receiver, .. }, Receiver::Shared(receiver)) => {
-                *pdata_receiver = Some(receiver);
+                SharedReceiver::add_input(pdata_receiver, receiver);
                 Ok(())
             }
             (ExporterWrapper::Shared { .. }, _) => Err(Error::ExporterError {
@@ -486,6 +486,7 @@ mod tests {
     use crate::local::exporter as local;
     use crate::local::message::LocalReceiver;
     use crate::message::{ExporterInbox, Message, ProcessorInbox, Receiver};
+    use crate::node::NodeWithPDataReceiver;
     use crate::shared::exporter as shared;
     use crate::shared::message::SharedReceiver;
     use crate::terminal_state::TerminalState;
@@ -675,6 +676,56 @@ mod tests {
             .set_exporter(exporter)
             .run_test(scenario())
             .run_validation(validation_procedure());
+    }
+
+    /// Scenario: an exporter receives a dedicated input and a balanced input shared with a peer.
+    /// Guarantees: both senders stay connected, and closing one input does not close the other.
+    #[tokio::test]
+    async fn overlapping_exporter_inputs() {
+        let config = crate::config::ExporterConfig::new("test_exporter");
+        let node = test_node(config.name.clone());
+        let mut exporter = ExporterWrapper::local(
+            TestExporter::new(CtrlMsgCounters::new()),
+            node.clone(),
+            Arc::new(NodeUserConfig::new_exporter_config("test_exporter")),
+            &config,
+        );
+        let (a, dedicated) = mpsc::Channel::new(2);
+        let (b, balanced) =
+            otel_arrow_dfe_channel::mpmc::Channel::new(std::num::NonZeroUsize::new(2).unwrap());
+        let peer = balanced.clone();
+        exporter
+            .set_pdata_receiver(
+                node.clone(),
+                Receiver::Local(LocalReceiver::mpsc(dedicated)),
+            )
+            .unwrap();
+        exporter
+            .set_pdata_receiver(node, Receiver::Local(LocalReceiver::mpmc(balanced)))
+            .unwrap();
+        let ExporterWrapper::Local {
+            pdata_receiver: Some(mut input),
+            ..
+        } = exporter
+        else {
+            panic!("missing exporter input");
+        };
+        a.send(TestMsg("a1".into())).unwrap();
+        a.send(TestMsg("a2".into())).unwrap();
+        b.send(TestMsg("b1".into())).unwrap();
+        drop(a);
+        assert!(!input.is_empty());
+        assert_eq!(input.try_recv().unwrap().0, "a1");
+        assert_eq!(input.recv().await.unwrap().0, "b1");
+        assert_eq!(input.recv().await.unwrap().0, "a2");
+        assert!(matches!(peer.try_recv(), Err(RecvError::Empty)));
+        assert!(matches!(input.try_recv(), Err(RecvError::Empty)));
+        assert!(!input.is_closed());
+        b.send(TestMsg("b2".into())).unwrap();
+        drop(b);
+        assert_eq!(input.recv().await.unwrap().0, "b2");
+        assert!(matches!(input.recv().await, Err(RecvError::Closed)));
+        assert!(input.is_closed());
     }
 
     fn make_chan_with_capacity(
