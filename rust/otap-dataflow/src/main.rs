@@ -40,16 +40,6 @@ const LICENSE_TEXT: &str = include_str!("../LICENSE");
 /// Third-party notices, embedded at compile time from the repository root.
 const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
 
-/// Name of the allocator picked by the `cfg_select!` below. Keep the two in sync.
-fn memory_allocator_name() -> &'static str {
-    cfg_select! {
-        all(not(tarpaulin_include), feature = "dhat-heap") => { "dhat" }
-        all(not(windows), feature = "jemalloc") => { "jemalloc" }
-        feature = "mimalloc" => { "mimalloc" }
-        _ => { "system" }
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Feature guard: jemalloc + mimalloc + dhat-heap any two together should fail.
 // -----------------------------------------------------------------------------
@@ -87,6 +77,7 @@ cfg_select! {
     all(not(tarpaulin_include), feature = "dhat-heap") => {
         #[global_allocator]
         static GLOBAL: dhat::Alloc = dhat::Alloc;
+        const ALLOCATOR_NAME: &str = "dhat";
         static DHAT_PROFILER: LazyLock<Mutex<Option<Profiler>>> = LazyLock::new(|| Mutex::new(None));
 
         fn dhat_start() {
@@ -104,15 +95,19 @@ cfg_select! {
     all(not(windows), feature = "jemalloc") => {
         #[global_allocator]
         static GLOBAL: Jemalloc = Jemalloc;
+        const ALLOCATOR_NAME: &str = "jemalloc";
     }
 
     // Any platform, with `--no-default-features --features mimalloc`
     feature = "mimalloc" => {
         #[global_allocator]
         static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+        const ALLOCATOR_NAME: &str = "mimalloc";
     }
 
-    _ => {}
+    _ => {
+        const ALLOCATOR_NAME: &str = "system";
+    }
 }
 
 // Crypto provider features are mutually exclusive.
@@ -169,7 +164,7 @@ compile_error!(
     version,
     about,
     long_about = None,
-    after_help = startup::system_info(&OTAP_PIPELINE_FACTORY, memory_allocator_name()),
+    after_help = startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME),
     after_long_help = concat!(
         "EXAMPLES:\n",
         "  ", env!("CARGO_BIN_NAME"), " --config file:/etc/config.yaml\n",
@@ -317,7 +312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // record_json run must not find prose ahead of its first record.
     eprintln!(
         "{}",
-        startup::system_info(&OTAP_PIPELINE_FACTORY, memory_allocator_name())
+        startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME)
     );
 
     // Resolution precedes controller telemetry setup; keep its subscriber scoped
