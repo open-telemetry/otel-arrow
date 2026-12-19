@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797651622935,
+  "lastUpdate": 1797661596656,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -115207,6 +115207,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 111.28,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e55de340f647bdbcd62e19a9430e1461d2d35fa4",
+          "message": "  perf(filelog): batch checkpoint registrations for newly discovered files (#5170)\n\n## Change summary\n\nCurrently, Filelog registers each newly discovered file individually in\nthe checkpoint store before reading it. When many files are discovered\ntogether, this can result in a large number of disk synchronization\ncalls (`fsync`).\n\nFor example, discovering 1,000 new files can require 1,000 separate\nregistration syncs.\n\nThis PR groups up to eight independent file registrations into a single\ndurable checkpoint transaction, reducing that number to as few as 125.\n\nFilelog does not wait for a group to fill. If only one file is\navailable, it can be registered immediately.\n\nThe implementation preserves existing guarantees:\n\n- Files are registered durably before reading begins.\n- Files requiring dependent identity resolution are handled separately.\n- Checkpoint advancement remains gated by downstream acknowledgements.\n- Existing checkpoint formats and recovery behavior are preserved.\n\nNo additional threads, queues or configuration options are introduced.\n\n## Related issues\n\n- #5051\n- #2844\n\n## Performance\n\nLinux release measurements using 1,000 newly discovered files. Median of\nthree runs against upstream/main with `batch.max_in_flight: 1`.\n\n| Workload | Before | After |\n|---|---:|---:|\n| Cold registration | 7.999s | 1.288s |\n| Registration alongside 100 active files | 7.177s | 1.478s |\n| Cold CPU time | 0.410s | 0.265s |\n| Existing-file P99 latency over 10 seconds | 323ms | 337ms |\n| Registration syncs (separate traced run) | 1,000 | 125 |\n\nThe improvement comes from fewer registration syncs and fewer partially\nfilled delivery batches being flushed during registration.\n\nWith aggressive 100ms discovery intervals, faster registration also\nallows discovery to resume scanning sooner, increasing CPU usage during\nthe measured live workload. Existing-file delivery latency can also\nincrease during this period.\n\n## Validation\n\nAdded regression tests covering:\n\n- Grouped registration and checkpoint recovery.\n- File identity conflicts and fingerprint comparison limits.\n- Capacity limits and deferred candidates.\n- Pending checkpoint writes, cancellation and shutdown.\n- Multiple in-flight batches, out-of-order acknowledgements and\ncheckpoint compaction.\n\nLinux validation:\n\n- 37 focused tests passed five consecutive runs.\n- 777 Filelog tests passed, five ignored.\n- 230 checkpoint tests passed.\n- All 12 Filelog integration targets passed.\n- Clippy and `cargo xtask check` passed.\n\n## User-facing changes\n\nFilelog can start collecting large numbers of newly discovered files\nfaster while preserving checkpoint durability.\n\nNo configuration changes or checkpoint migration are required.\n\n---------\n\nSigned-off-by: Lalit Bhasin <lalit_fin@yahoo.com>",
+          "timestamp": "2026-12-19T05:37:37Z",
+          "tree_id": "9554100e060401625c6fc3517e9161b751f7c30c",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/e55de340f647bdbcd62e19a9430e1461d2d35fa4"
+        },
+        "date": 1797661569663,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.82,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.67,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.35,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 125.42,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 111.34,
             "unit": "MB"
           }
         ]
