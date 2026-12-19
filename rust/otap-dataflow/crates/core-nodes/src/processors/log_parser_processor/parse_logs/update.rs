@@ -496,9 +496,12 @@ impl Parser {
             output = replace(&output, consts::BODY, Arc::new(replacement))?;
         }
         // Release `staged.input_strings` (which borrows `batch`) before mutating `batch`.
-        let staged_candidates = staged.candidates;
-        drop(staged.input_strings);
-        drop(staged.arena);
+        let StagedCandidates {
+            candidates: staged_candidates,
+            arena,
+            input_strings: _,
+        } = staged;
+        drop(arena);
         if updated.timestamp {
             let mut replacement =
                 TimestampNanosecondBuilder::with_capacity(staged_candidates.len());
