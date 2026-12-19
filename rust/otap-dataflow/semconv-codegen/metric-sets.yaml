@@ -770,3 +770,7 @@ params:
         - tokio.runtime.worker.poll.count
         - tokio.runtime.worker.steal.attempt.count
         - tokio.runtime.worker.steal.success.count
+  - id: topic.broadcast.subscriber
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TopicBroadcastSubscriberMetrics

@@ -3181,6 +3181,7 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
         name if name.starts_with("receiver.topic") || name.starts_with("exporter.topic") => {
             &["otap.node.topic", "otap.node.custom.topic"]
         }
+        "topic.broadcast.subscriber" => &["otap.node.topic", "otap.node.custom.topic"],
         "receiver.received" | "receiver.processing" => &[
             "otap.node",
             "otap.node.custom",
