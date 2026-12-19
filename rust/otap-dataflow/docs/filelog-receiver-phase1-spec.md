@@ -3965,10 +3965,13 @@ On `DrainIngress` while downstream remains live:
 1. Stop discovery and new admissions.
 2. Capture each reader's current provisional source frontier and stop ordinary tail
    scheduling and advancement beyond it.
-3. Cancel ordinary pending descriptor acquisition; any reopen needed to
-   validate already-owned state remains bounded by the drain deadline.
-4. Process retained, already-read input only up to those captured frontiers;
-   validate reopened handles as needed without admitting later source bytes.
+3. Cancel ordinary pending descriptor acquisition. Do not require a pathname
+   reopen to frame bytes already acquired from a validated file epoch.
+4. Process retained input only up to those captured frontiers, including
+   complete records buffered for a reader whose descriptor was evicted or
+   whose reopen is in backoff. Deliver and checkpoint them under the original
+   file identity. This does not authorize reading replacement bytes, ignoring
+   a confirmed validation failure, or reattaching a detached reader.
 5. Apply a partial-record flush only when the existing EOF-gated idle-flush condition
    is already satisfied.
 6. Seal and flush a nonempty open batch when window capacity permits.

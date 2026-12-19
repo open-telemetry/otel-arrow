@@ -92,6 +92,10 @@ required-features = ["testing"]
 name = "fixed_size_binary_dictionary"
 harness = false
 
+[[bench]]
+name = "cbor_views"
+harness = false
+
 [[test]]
 name = "test_count_items_allocation"
 harness = false

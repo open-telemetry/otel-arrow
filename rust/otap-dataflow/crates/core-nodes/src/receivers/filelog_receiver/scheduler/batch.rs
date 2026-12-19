@@ -9,7 +9,7 @@ use super::super::{
     delivery::{BatchView, RetainedBatch},
     metadata::FileMetadataAttributes,
 };
-use super::{CommittedFrontierGuard, Frame, ReaderKey};
+use super::{Frame, ReaderKey};
 use hashbrown::HashMap;
 use std::{rc::Rc, time::Instant};
 
@@ -22,7 +22,7 @@ pub(crate) struct Output {
     pub key: ReaderKey,
     pub epoch: u32,
     pub frame: Frame,
-    pub guard: CommittedFrontierGuard,
+    pub frontier: super::cp::CommittedFrontierWindow,
 }
 
 /// Failure explicitly returns ownership. The scheduler retains this output and
@@ -259,7 +259,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
             file_id: output.file_id,
             epoch: output.epoch,
             frame: output.frame,
-            guard: output.guard,
+            frontier: output.frontier,
             observed_time_unix_nano: (self.observed_time)(),
             metadata: Rc::clone(&source.metadata),
         };
@@ -282,7 +282,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
                         key,
                         epoch: record.epoch,
                         frame: record.frame,
-                        guard: record.guard,
+                        frontier: record.frontier,
                     },
                 })
             }
@@ -314,11 +314,19 @@ impl<C: Fn() -> Instant> RetainedBatch for Batcher<C> {
         Batcher::failure(self).cloned()
     }
 
-    fn retained(&self) -> Option<BatchView<'_>> {
-        self.builder.retained().map(|batch| BatchView {
+    fn retained_len(&self) -> usize {
+        self.builder.retained_len()
+    }
+
+    fn retained_at(&self, index: usize) -> Option<BatchView<'_>> {
+        self.builder.retained_at(index).map(|batch| BatchView {
             records: &batch.records,
             progress: &batch.progress,
         })
+    }
+
+    fn release_records(&mut self, index: usize) {
+        self.builder.release_records(index);
     }
 
     fn release_applied(

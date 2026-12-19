@@ -61,18 +61,22 @@ for 30 days. An issue is only resolved after a complete, passing scan.
 
 ## SQL checkpoint mount qualification
 
-The required `sql_checkpoint_mounts` Linux job reuses the required-build nextest
-archive and explicitly selects the ignored
+Partition 1 of the required `test_required_linux` job reuses its ordinary
+suite's extracted nextest binaries and metadata to explicitly select the ignored
 `checkpoint::tests::same_storage_mounted_at_different_paths_has_one_owner` test.
+This adds no archive download or extraction and remains gated by the required
+Linux test status. All three partitions retain their ordinary suite coverage.
 Ordinary test runs report it as ignored, rather than silently passing without
 mount inputs.
 
 `tools/test-sql-checkpoint-mounts.sh` creates two real bind mounts of one fresh
 backing directory inside a private mount namespace. It checks distinct mount
 IDs and matching device/inode identity, prints mount evidence, and runs the
-supplied command as the invoking user. Linux util-linux tools and root or
-passwordless sudo for namespace/mount setup are required; missing prerequisites,
-failed setup, missing test selection, and invalid mount inputs fail qualification.
+supplied command as the invoking user. Run the helper directly as a non-root user,
+not with `sudo`; root invocation is rejected. Linux util-linux tools and
+passwordless sudo for namespace/mount setup and teardown are required. Missing
+prerequisites, failed setup, missing test selection, and invalid mount inputs fail
+qualification.
 Cleanup unmounts only the fixture's two mounts and removes only its temporary
 directory. The helper propagates the supplied command's exit status; the test
 runner must enforce selection with `--no-tests=fail`.

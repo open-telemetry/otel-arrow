@@ -1,5 +1,26 @@
 file_format: definition/2
 events:
+- name: controller.bootstrap.shutdown_requested
+  brief: The controller skipped this and all remaining pipeline launches because global shutdown began during startup.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pipeline_group_id
+    requirement_level: required
+  - ref: pipeline_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - info
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
 - name: controller.console_output_drain_timeout
   brief: Emitted by OTAP Dataflow as `controller.console_output_drain_timeout`.
   stability: development
@@ -1740,4 +1761,106 @@ events:
         - error
         sources:
         - crates/controller/src/extension/opamp/tls.rs
+        availability: []
+- name: work_coordinator.cleanup_worker.failed
+  brief: The controller could not start the thread that joins a work coordinator during cleanup.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/work_coordinator/supervision.rs
+        availability: []
+- name: work_coordinator.pipeline.failed
+  brief: A work coordinator or participant failed and triggered shutdown of the affected pipeline.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: pipeline_group_id
+    requirement_level: required
+  - ref: pipeline_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/live_control/runtime.rs
+        availability: []
+- name: work_coordinator.shutdown.dispatch_failed
+  brief: The controller could not deliver a shutdown request to a coordinated pipeline instance.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: instance
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/live_control/runtime.rs
+        availability: []
+- name: work_coordinator.shutdown.failed
+  brief: A work coordinator reported a failure or missed its shutdown deadline during deployment cleanup.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.engine
+      - otap.pipeline
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - error
+        sources:
+        - crates/controller/src/work_coordinator.rs
         availability: []

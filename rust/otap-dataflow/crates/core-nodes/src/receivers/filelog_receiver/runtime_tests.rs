@@ -111,6 +111,7 @@ pub(super) struct Probe {
     applied: flume::Sender<u64>,
     checkpoint_generations: Option<flume::Sender<u64>>,
     stale_plans: Option<flume::Sender<AdmissionStage>>,
+    completed: flume::Sender<(Vec<u64>, bool)>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
     publication_gate: Option<AdmissionGate>,
@@ -229,6 +230,10 @@ impl Probe {
                 .expect("publish stale admission stage");
         }
     }
+    pub(super) fn completed(&self, data: &otel_arrow_dfe_engine::control::CallData, ack: bool) {
+        let route = data.iter().copied().map(u64::from).collect();
+        let _ = self.completed.try_send((route, ack));
+    }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
 pub(super) fn probe() -> Option<Probe> {
@@ -246,6 +251,7 @@ static CONTROLLED: ExporterFactory<OtapPdata> = ExporterFactory {
             cfg,
         ))
     },
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: WiringContract::UNRESTRICTED,
     validate_config: |_| Ok(()),
@@ -257,81 +263,91 @@ impl Exporter<OtapPdata> for Controlled {
         mut inbox: ExporterInbox<OtapPdata>,
         effects: EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
+        use futures::StreamExt;
+        let mut pending = futures::stream::FuturesUnordered::new();
         loop {
-            match inbox.recv().await? {
-                Message::Control(NodeControlMsg::Shutdown { .. }) => break,
-                Message::PData(data) => {
-                    let mut records = data
-                        .payload_ref()
-                        .otap_ref()
-                        .expect("Filelog publishes OTAP")
-                        .clone();
-                    let mut bytes = ProtoBuffer::default();
-                    LogsProtoBytesEncoder::new()
-                        .encode(&mut records, &mut bytes)
-                        .expect("encode OTAP logs");
-                    let logs =
-                        ExportLogsServiceRequest::decode(bytes.as_ref()).expect("decode OTLP logs");
-                    let mut raw_records = 0;
-                    let rows: Vec<_> = logs
-                        .resource_logs
-                        .iter()
-                        .flat_map(|resource| &resource.scope_logs)
-                        .flat_map(|scope| &scope.log_records)
-                        .map(|record| {
-                            let body = match &record.body.as_ref().expect("record body").value {
-                                Some(Value::StringValue(body)) => body.clone(),
-                                Some(Value::BytesValue(body)) => {
-                                    raw_records += 1;
-                                    String::from_utf8(body.clone()).expect("UTF-8 raw fixture body")
-                                }
-                                _ => panic!("expected a string or byte log body"),
-                            };
-                            let path = record
-                                .attributes
-                                .iter()
-                                .find(|attribute| attribute.key == "log.file.path")
-                                .map(|attribute| {
-                                    let Some(Value::StringValue(path)) =
-                                        &attribute.value.as_ref().expect("file path value").value
-                                    else {
-                                        panic!("expected text file path")
-                                    };
-                                    path.clone()
-                                })
-                                .unwrap_or_default();
-                            (body, path)
-                        })
-                        .collect();
-                    let route = data
-                        .source_route()
-                        .expect("subscription has a return route")
-                        .calldata
-                        .into_iter()
-                        .map(u64::from)
-                        .collect();
-                    let (reply, rx) = oneshot::channel();
-                    self.0
-                        .downstream
-                        .try_send(Received {
-                            body: rows[0].0.clone(),
-                            rows,
-                            raw_records,
-                            route,
-                            reply,
-                        })
-                        .expect("deliver batch to test driver");
-                    if tokio::time::timeout(LIMIT, rx)
-                        .await
-                        .expect("destination reply deadline")
-                        .expect("destination reply channel")
-                    {
+            tokio::select! {
+                biased;
+                Some((ack, data)) = pending.next(), if !pending.is_empty() => {
+                    if ack {
                         effects.notify_ack(AckMsg::new(data)).await?;
                     } else {
                         effects.notify_nack(NackMsg::new("retry", data)).await?;
                     }
                 }
-                _ => {}
+                message = inbox.recv() => match message? {
+                    Message::Control(NodeControlMsg::Shutdown { .. }) => break,
+                    Message::PData(data) => {
+                        let mut records = data
+                            .payload_ref()
+                            .otap_ref()
+                            .expect("Filelog publishes OTAP")
+                            .clone();
+                        let mut bytes = ProtoBuffer::default();
+                        LogsProtoBytesEncoder::new()
+                            .encode(&mut records, &mut bytes)
+                            .expect("encode OTAP logs");
+                        let logs =
+                            ExportLogsServiceRequest::decode(bytes.as_ref()).expect("decode OTLP logs");
+                        let mut raw_records = 0;
+                        let rows: Vec<_> = logs
+                            .resource_logs
+                            .iter()
+                            .flat_map(|resource| &resource.scope_logs)
+                            .flat_map(|scope| &scope.log_records)
+                            .map(|record| {
+                                let body = match &record.body.as_ref().expect("record body").value {
+                                    Some(Value::StringValue(body)) => body.clone(),
+                                    Some(Value::BytesValue(body)) => {
+                                        raw_records += 1;
+                                        String::from_utf8(body.clone()).expect("UTF-8 raw fixture body")
+                                    }
+                                    _ => panic!("expected a string or byte log body"),
+                                };
+                                let path = record
+                                    .attributes
+                                    .iter()
+                                    .find(|attribute| attribute.key == "log.file.path")
+                                    .map(|attribute| {
+                                        let Some(Value::StringValue(path)) =
+                                            &attribute.value.as_ref().expect("file path value").value
+                                        else {
+                                            panic!("expected text file path")
+                                        };
+                                        path.clone()
+                                    })
+                                    .unwrap_or_default();
+                                (body, path)
+                            })
+                            .collect();
+                        let route = data
+                            .source_route()
+                            .expect("subscription has a return route")
+                            .calldata
+                            .into_iter()
+                            .map(u64::from)
+                            .collect();
+                        let (reply, rx) = oneshot::channel();
+                        self.0
+                            .downstream
+                            .try_send(Received {
+                                body: rows[0].0.clone(),
+                                rows,
+                                raw_records,
+                                route,
+                                reply,
+                            })
+                            .expect("deliver batch to test driver");
+                        pending.push(async move {
+                            let ack = tokio::time::timeout(LIMIT, rx)
+                                .await
+                                .expect("destination reply deadline")
+                                .expect("destination reply channel");
+                            (ack, data)
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(TerminalState::default())
@@ -528,6 +544,7 @@ struct Pipeline {
     received: flume::Receiver<Received>,
     applied: flume::Receiver<u64>,
     publication_drain: flume::Receiver<()>,
+    completed: flume::Receiver<(Vec<u64>, bool)>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -551,9 +568,10 @@ impl Pipeline {
         let (rescan, rescan_rx) = flume::bounded(1);
         let (retry, retry_rx) = tokio::sync::watch::channel(None);
         let (commands, endpoints) = flume::bounded(1);
-        let (downstream, received) = flume::bounded(2);
+        let (downstream, received) = flume::bounded(64);
         let (applied, offset_rx) = flume::bounded(64);
         let (publication_drain, publication_drain_rx) = flume::bounded(1);
+        let (completed, completed_rx) = flume::bounded(64);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -566,6 +584,7 @@ impl Pipeline {
             applied,
             checkpoint_generations: fixture.checkpoint_generations.clone(),
             stale_plans: fixture.stale_plans.clone(),
+            completed,
             admission,
             publication_gate: fixture.publication_gate.clone(),
             publication_drain,
@@ -678,7 +697,16 @@ impl Pipeline {
             received,
             applied: offset_rx,
             publication_drain: publication_drain_rx,
+            completed: completed_rx,
         }
+    }
+    fn expect_completed(&self, expected_route: &[u64], expected_ack: bool) {
+        let (route, ack) = self
+            .completed
+            .recv_timeout(LIMIT)
+            .expect("worker processed completion");
+        assert_eq!(route, expected_route);
+        assert_eq!(ack, expected_ack);
     }
     fn wait_for_drain_event(&self, predicate: impl FnMut(&DrainEvent) -> bool) -> DrainEvent {
         let mut events = self.drain.clone();
@@ -787,6 +815,11 @@ impl Pipeline {
         rx.recv_timeout(LIMIT)
             .expect("worker checkpoint and frames")
     }
+    fn retained_item_counts(&self) -> Vec<usize> {
+        let (tx, rx) = flume::bounded(1);
+        self.send_worker_command(super::runtime_worker::Command::InspectRetained(tx));
+        rx.recv_timeout(LIMIT).expect("worker retained item counts")
+    }
 
     fn files_snapshot(&self) -> (std::collections::BTreeMap<String, u64>, usize) {
         let (tx, rx) = flume::bounded(1);
@@ -837,6 +870,199 @@ fn append_file(path: &std::path::Path, bytes: &[u8]) {
         .expect("open fixture file for append")
         .write_all(bytes)
         .expect("append fixture bytes");
+}
+
+/// Scenario: Another receiver owns a singleton's locator until after the first offer.
+/// Guarantees: The receiver defers without progress and reads the file exactly once after release.
+#[test]
+fn registration_lease_conflict_recovers_on_rescan() {
+    let fixture = Fixture::new(b"later\n");
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("other", 1)
+        .unwrap();
+    let held = blocker
+        .acquire(super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&fixture.path).unwrap(),
+        ))
+        .unwrap();
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("blocked locator deferred");
+    assert!(pipeline.files_snapshot().0.is_empty());
+    held.release().unwrap();
+    pipeline.next("later").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 6);
+    assert_eq!(fixture.open_store().synced_sequence(), 2);
+}
+
+/// Scenario: A persistently leased file consumes the only offer before a second file appears.
+/// Guarantees: The second file is read before lease release, then the first resumes discovery without duplicate progress.
+#[test]
+fn registration_lease_conflict_one_of_one() {
+    check_lease_fairness(1, 1);
+}
+
+/// Scenario: Eight external leases fill all eight offers, without overflowing the pending table.
+/// Guarantees: An unrelated late file is collected while all leases remain held, then each released locator is collected once.
+#[test]
+fn registration_lease_conflict_all_offers() {
+    check_lease_fairness(8, 8);
+}
+
+/// Scenario: Seven persistent lease conflicts leave one offer available for a later file.
+/// Guarantees: The free offer still admits the healthy file and all seven peers retain their own progress after release.
+#[test]
+fn registration_lease_conflict_one_free_offer() {
+    check_lease_fairness(7, 8);
+}
+
+fn check_lease_fairness(conflicts: usize, offers: usize) {
+    use std::collections::BTreeMap;
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["limits"] = serde_json::json!({
+        "max_open_files": offers,
+        "max_pending_candidates": offers + 2,
+    });
+    let blocker = super::identity::lease::LeaseRegistry::process()
+        .owner("external", conflicts)
+        .expect("external reader");
+    let mut leases = Vec::new();
+    let mut expected = BTreeMap::new();
+    for i in 0..conflicts {
+        let path = if i == 0 {
+            fixture.path.clone()
+        } else {
+            fixture.temp.path().join(format!("held-{i}.log"))
+        };
+        let body = format!("held-{i}-{}", "x".repeat(i));
+        std::fs::write(&path, format!("{body}\n")).expect("held source");
+        let locator = super::source::FileLocator::from_metadata(
+            &std::fs::metadata(&path).expect("held locator"),
+        );
+        leases.push(blocker.acquire(locator).expect("hold locator"));
+        let _ = expected.insert(path.to_str().expect("fixture path").to_owned(), body);
+    }
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline
+        .rescan
+        .recv_timeout(LIMIT)
+        .expect("only leased files in first scan");
+    let late = fixture.temp.path().join("late.log");
+    std::fs::write(&late, b"healthy\n").expect("late source");
+    let path = late.to_str().expect("late path").to_owned();
+    let mut offsets = BTreeMap::from([(path.clone(), 8)]);
+    pipeline.check_and_shutdown(|pipeline| {
+        let healthy = pipeline.next("healthy");
+        assert_eq!(healthy.rows[0].1, path);
+        healthy.reply.send(true).expect("Ack healthy file");
+        assert_eq!(
+            pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("healthy progress"),
+            8
+        );
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+
+        drop(leases);
+        for _ in 0..conflicts {
+            let batch = pipeline
+                .received
+                .recv_timeout(LIMIT)
+                .expect("released peer");
+            assert_eq!(batch.rows.len(), 1);
+            let (body, path) = &batch.rows[0];
+            assert_eq!(expected.remove(path).as_ref(), Some(body));
+            let offset = body.len() as u64 + 1;
+            let _ = offsets.insert(path.clone(), offset);
+            batch.reply.send(true).expect("Ack released file");
+            assert_eq!(
+                pipeline.applied.recv_timeout(LIMIT).expect("peer progress"),
+                offset
+            );
+        }
+        assert!(expected.is_empty());
+        assert_eq!(pipeline.files_snapshot().0, offsets);
+    });
+    assert_eq!(fixture.saved_offsets(), offsets);
+    assert_eq!(
+        fixture
+            .open_store()
+            .state()
+            .expect("recovered state")
+            .records()
+            .len(),
+        conflicts + 1
+    );
+}
+
+/// Scenario: Startup is cancelled or either handoff receiver closes before the worker runs.
+/// Guarantees: Cancellation skips setup and readiness, while unexpected closure identifies the failed peer.
+#[test]
+fn scanner_setup_and_readiness_handoff() {
+    use super::{runtime_worker, startup::WorkerInputs, workers};
+    use std::num::NonZeroUsize;
+
+    for failure in [
+        None,
+        Some("discovery worker stopped"),
+        Some("receiver stopped"),
+    ] {
+        let fixture = Fixture::new(b"");
+        let workers = workers::Workers::new(LIMIT).unwrap();
+        let cancel = workers.cancellation();
+        let config = Config::from_json(fixture.config.clone())
+            .unwrap()
+            .compile("group", "main", "logs", fixture.temp.path())
+            .unwrap();
+        let root = StateRoot::from_borrowed_fd(fixture.root.as_fd()).unwrap();
+        let startup = WorkerInputs::open(config, &root, &cancel).unwrap();
+        let (_, input, _) = workers::channels(
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN,
+            cancel.clone(),
+            cancel.clone(),
+        );
+        let (scanner_tx, mut scanner_rx) = oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let (_pause_tx, paused) = tokio::sync::watch::channel(false);
+        let intake = runtime_worker::Intake {
+            budget: Default::default(),
+            paused,
+        };
+        match failure {
+            None => {
+                let _ = cancel.cancel();
+            }
+            Some("discovery worker stopped") => scanner_rx.close(),
+            Some(_) => ready_rx.close(),
+        }
+        let result =
+            runtime_worker::run(startup, input, scanner_tx, ready_tx, intake, cancel, None);
+        if let Some(message) = failure {
+            assert_eq!(result.err().expect("handoff failure").to_string(), message);
+        } else {
+            assert!(matches!(
+                result.unwrap(),
+                runtime_worker::WorkerExit::Stopped
+            ));
+            assert!(matches!(
+                scanner_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+        assert_eq!(
+            ready_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
 }
 
 /// Scenario: new matching files appear after the first Ack, with overlapping includes and an excluded file.
@@ -2159,11 +2385,7 @@ fn assert_buffered_pair(
 fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     let mut fixture = buffered_drain_fixture(1);
     let clock = fixture.clock();
-    let (pipeline, peer) = start_empty_drain_pair(&fixture, None);
-    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
-    append_file(&peer, &utf16_bytes("b\n"));
-    clock.send_modify(|now| *now += Duration::from_secs(1));
-    let short = pipeline.next("b");
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
     pipeline.shutdown();
     pipeline.expect_drain_event(DrainEvent::IntakeStopped);
     fixture.append(&utf16_bytes("after-drain\n"));
@@ -2171,6 +2393,99 @@ fn drain_multi_file_idle_reader_preserves_buffered_peer() {
     short.reply.send(true).unwrap();
     let rows = collect_drained_rows(pipeline, short.rows);
     assert_buffered_pair(&fixture, &peer, rows, None);
+}
+
+fn held_short_batch(
+    fixture: &Fixture,
+    clock: &tokio::sync::watch::Sender<Instant>,
+) -> (Pipeline, std::path::PathBuf, Received) {
+    let (pipeline, peer) = start_empty_drain_pair(fixture, None);
+    fixture.append(&utf16_bytes(&format!("{}\n", "a".repeat(4096))));
+    append_file(&peer, &utf16_bytes("b\n"));
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let short = pipeline.next("b");
+    (pipeline, peer, short)
+}
+
+fn locator(path: &std::path::Path) -> otel_arrow_dfe_filelog_checkpoint::Locator {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).expect("fixture source metadata");
+    otel_arrow_dfe_filelog_checkpoint::Locator::PosixDevIno {
+        dev: m.dev(),
+        ino: m.ino(),
+    }
+}
+
+/// Scenario: the short reader evicts a peer with a complete UTF-16 line buffered; its pathname is replaced before drain.
+/// Guarantees: the old bytes are delivered and Acked for the original file without reopening or reading its replacement.
+#[test]
+fn drain_evicted_reader_after_path_replacement() {
+    let mut fixture = buffered_drain_fixture(1);
+    fixture.config["limits"]["max_open_files"] = 1.into();
+    let clock = fixture.clock();
+    let (pipeline, peer, short) = held_short_batch(&fixture, &clock);
+    let original = locator(&fixture.path);
+    let replacement = fixture.temp.path().join("replacement");
+    std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+    std::fs::rename(replacement, &fixture.path).unwrap();
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    short.reply.send(true).unwrap();
+    let rows = collect_drained_rows(pipeline, short.rows);
+    assert_buffered_pair(&fixture, &peer, rows, None);
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(
+        state.get_by_locator(&original).unwrap().committed_offset,
+        8194
+    );
+    assert!(state.get_by_locator(&locator(&fixture.path)).is_none());
+}
+
+/// Scenario: normal acquisition reopens the evicted reader and positively detects shrink, changed bytes, or a replacement.
+/// Guarantees: each transition stops the worker before a buffered frame can be sent or committed for the old epoch.
+#[test]
+fn confirmed_reopen_transition_stops_before_buffered_delivery() {
+    for transition in ["Shrunk", "Changed", "Replaced"] {
+        let mut fixture = buffered_drain_fixture(1);
+        fixture.config["limits"]["max_open_files"] = 1.into();
+        let clock = fixture.clock();
+        let (pipeline, _, short) = held_short_batch(&fixture, &clock);
+        let original = locator(&fixture.path);
+        match transition {
+            "Shrunk" => std::fs::write(&fixture.path, []).unwrap(),
+            "Changed" => std::fs::write(
+                &fixture.path,
+                utf16_bytes(&format!("{}\n", "z".repeat(4096))),
+            )
+            .unwrap(),
+            _ => {
+                let replacement = fixture.temp.path().join("replacement");
+                std::fs::write(&replacement, utf16_bytes("new occupant\n")).unwrap();
+                std::fs::rename(replacement, &fixture.path).unwrap();
+            }
+        }
+        let received = pipeline.received.clone();
+        short.reply.send(true).unwrap();
+        let error = pipeline
+            .join_result()
+            .expect_err("confirmed transition must stop collection");
+        assert!(
+            error.contains(&format!("Transition({transition})")),
+            "{error}"
+        );
+        assert!(received.is_empty(), "old buffered frame was published");
+        let store = fixture.open_store();
+        assert_eq!(
+            store
+                .state()
+                .unwrap()
+                .get_by_locator(&original)
+                .unwrap()
+                .committed_offset,
+            0
+        );
+    }
 }
 
 /// Scenario: publication is gated with a Ready admission while two admitted readers already own source bytes.
@@ -2984,4 +3299,390 @@ fn hard_pressure_pauses_reads_and_preserves_delivery() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 13);
+}
+
+/// Scenario: Four records are available with `batch.max_in_flight: 3` and `batch.max_records: 1`.
+/// Guarantees: Three batches are published concurrently before the first Ack, the fourth stays bounded until batch 1 commits, and all four commit cleanly.
+#[test]
+fn multi_in_flight_publishes_concurrent_batches_before_first_ack() {
+    let mut fixture = Fixture::new(b"one\ntwo\nthree\nfour\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+    let b3 = pipeline.next("three");
+    assert_eq!(pipeline.snapshot(), (0, 3));
+    // Window is full (3 in flight), so the fourth batch must wait for batch 1 to commit.
+    assert!(pipeline.received.is_empty());
+
+    b1.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    let b4 = pipeline.next("four");
+
+    b2.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    b3.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    b4.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 19);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 19);
+}
+
+/// Scenario: Two concurrent batches are Acked out of order (batch 2 before batch 1).
+/// Guarantees: The checkpoint stays at zero until batch 1 Acks, then commits both in order.
+#[test]
+fn multi_in_flight_out_of_order_ack_commits_strictly_in_order() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    // Ack batch 2 while batch 1 is still pending; checkpoint must not advance.
+    b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    assert!(pipeline.applied.is_empty());
+
+    // Ack batch 1; contiguous Acked prefix commits batch 1 then batch 2.
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Batch 2 Acks while batch 1 is Nacked and subsequently retried and Acked.
+/// Guarantees: Batch 1 retries without resending batch 2, checkpoint never skips past batch 1, and both commit once batch 1 succeeds.
+#[test]
+fn multi_in_flight_nack_head_retries_while_tail_acked() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
+    b1.reply.send(false).unwrap();
+    pipeline.expect_completed(&b1.route, false);
+    let retry = pipeline.next("one");
+    assert_eq!(retry.route, [b1.route[0], b1.route[1] + 1]);
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    assert!(pipeline.applied.is_empty());
+
+    retry.reply.send(true).unwrap();
+    pipeline.expect_completed(&retry.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Batch 0 commits, then batch 2 Acks out of order (releasing its payload) while batch 1 remains unresolved across shutdown and restart.
+/// Guarantees: Recovery resumes from the last contiguous committed offset (batch 0) and replays both the unresolved head (batch 1) and the already-Acked tail (batch 2).
+#[test]
+fn multi_in_flight_restart_replays_acked_tail_behind_unresolved_head() {
+    let mut fixture = Fixture::new(b"zero\none\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b0 = pipeline.next("zero");
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    // Commit batch 0 so the durable checkpoint advances to a non-zero offset (5).
+    b0.reply.send(true).unwrap();
+    pipeline.expect_completed(&b0.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+
+    // Ack batch 2 out of order while batch 1 stays unresolved; batch 2's payload is released
+    // immediately while the checkpoint remains at offset 5.
+    b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
+    assert_eq!(pipeline.snapshot(), (5, 3));
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    // Shut down without Acking batch 1 so drain times out with batch 1 unresolved.
+    pipeline.shutdown();
+    let err = pipeline
+        .join_result()
+        .expect_err("unresolved head must cause drain timeout");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(b1.reply.is_closed());
+    assert_eq!(fixture.saved_offset(), 5);
+
+    // Restart must recover from offset 5 (skipping batch 0) and replay both batch 1 and the
+    // already-Acked batch 2 whose payload had been released.
+    let restarted = Pipeline::start(&fixture, None);
+    let r1 = restarted.next("one");
+    let r2 = restarted.next("two");
+    r1.reply.send(true).unwrap();
+    r2.reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 9);
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 13);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 13);
+}
+
+/// Scenario: Shutdown arrives while multiple batches are in flight and new bytes are appended during drain.
+/// Guarantees: Drain stops further reads, commits all in-flight batches when Acked out of order, and restart emits only subsequent bytes.
+#[test]
+fn multi_in_flight_drain_commits_all_in_flight_batches() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+    fixture.append(b"three\n");
+
+    b2.reply.send(true).unwrap();
+    pipeline.expect_completed(&b2.route, true);
+    assert_eq!(pipeline.snapshot(), (0, 2));
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 8);
+
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("three").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 14);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 14);
+}
+
+/// Scenario: Shutdown arrives while two batches are in flight; batch 1 Acks while batch 2 Nacks during drain.
+/// Guarantees: Batch 1's Acked prefix persists durably, batch 2 is not retried during drain, drain times out cleanly, and restart replays batch 2.
+#[test]
+fn multi_in_flight_drain_mixed_ack_and_nack_commits_prefix_and_suppresses_retry() {
+    let mut fixture = Fixture::new(b"one\ntwo\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+    let b2 = pipeline.next("two");
+
+    // A blocking task keeps Tokio's paused clock from auto-advancing while
+    // the real worker and engine process drain, head Ack/checkpoint, and tail Nack.
+    let runtime = pipeline.runtime.clone();
+    let driver = runtime.spawn_blocking(move || {
+        tokio::time::pause();
+        pipeline.shutdown();
+        pipeline.expect_drain_event(DrainEvent::IntakeStopped);
+
+        b1.reply.send(true).unwrap();
+        pipeline.expect_completed(&b1.route, true);
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+
+        b2.reply.send(false).unwrap();
+        pipeline.expect_completed(&b2.route, false);
+        let (retry_at, _) = pipeline.retry_observation(None);
+
+        // Delivery uses a native monotonic clock. Wait past b2's retry deadline,
+        // then wake the parked worker for another turn before drain can expire.
+        assert!(retry_at < Instant::now() + LIMIT);
+        assert!(matches!(
+            pipeline.received.recv_deadline(retry_at),
+            Err(flume::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(pipeline.snapshot(), (4, 2));
+        // Wake the worker again without consuming the previous probe value.
+        assert_eq!(pipeline.snapshot(), (4, 2));
+        let (pending, checked_at) = pipeline.retry_observation(Some(retry_at));
+        assert_eq!(pending, retry_at);
+        assert!(checked_at >= retry_at);
+        tokio::time::resume();
+        pipeline
+    });
+
+    let pipeline = futures::executor::block_on(driver).expect("drain driver");
+    let received = pipeline.received.clone();
+    let err = pipeline
+        .join_result()
+        .expect_err("nacked batch during drain must time out without resending");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(received.is_empty());
+    assert_eq!(fixture.saved_offset(), 4);
+
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("two").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 8);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 8);
+}
+
+/// Scenario: Hard memory pressure activates while a multi-in-flight window is partially full and more records are appended.
+/// Guarantees: Source reads stay paused even though window capacity remains, the in-flight batch still commits on Ack, and lifting pressure resumes concurrent pipelining.
+#[test]
+fn multi_in_flight_hard_pressure_pauses_reads_with_partial_window() {
+    let mut fixture = Fixture::new(b"one\n");
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    let mut pipeline = Pipeline::start(&fixture, None);
+    let b1 = pipeline.next("one");
+
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"two\nthree\n");
+
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    assert_eq!(pipeline.snapshot(), (4, 1));
+    assert!(pipeline.received.is_empty());
+
+    pipeline.set_pressure(MemoryPressureLevel::Soft);
+    let b2 = pipeline.next("two");
+    let b3 = pipeline.next("three");
+    b2.reply.send(true).unwrap();
+    b3.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+
+    pipeline.shutdown();
+    pipeline.join();
+    assert_eq!(fixture.saved_offset(), 14);
+}
+
+/// Scenario: Two files emit concurrent pipelined batches (`max_in_flight: 3`, `max_records: 2`) that experience out-of-order Ack, head Nack/retry, and a later shutdown with an Acked tail behind an unresolved head.
+/// Guarantees: Out-of-order Acks release tail payloads without advancing either file's checkpoint, head Nack retries only the head batch, contiguous Acks commit per-file offsets together, and restart recovers each file from its last contiguous checkpoint and replays both unresolved head and Acked tail batches.
+#[test]
+fn multi_file_multi_in_flight_out_of_order_ack_nack_and_restart_recovery() {
+    let mut fixture = Fixture::new(b"");
+    fixture.multifile();
+    fixture.config["batch"]["max_records"] = 2.into();
+    fixture.config["batch"]["max_in_flight"] = 3.into();
+    fixture.config["drain_timeout"] = "150ms".into();
+    fixture.config["retry"] = serde_json::json!({"initial_backoff": "10ms"});
+    let peer = fixture.temp.path().join("peer.log");
+    std::fs::write(&peer, b"").unwrap();
+    let app_path = fixture.path.to_str().unwrap().to_owned();
+    let peer_path = peer.to_str().unwrap().to_owned();
+    let clock = fixture.clock();
+    let mut pipeline = Pipeline::start(&fixture, None);
+    pipeline.wait_for_file_eofs(2);
+
+    // Pause intake before writing both files so both readers wake together and fill
+    // two concurrent 2-record batches without a flush-period split.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"a1\na2\n");
+    append_file(&peer, b"b1\nb2\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    let b0 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let b1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(b0.rows.len(), 2);
+    assert_eq!(b1.rows.len(), 2);
+    let mut phase1_rows = b0.rows.clone();
+    phase1_rows.extend(b1.rows.iter().cloned());
+    phase1_rows.sort();
+    let mut expected_phase1 = vec![
+        ("a1".to_owned(), app_path.clone()),
+        ("a2".to_owned(), app_path.clone()),
+        ("b1".to_owned(), peer_path.clone()),
+        ("b2".to_owned(), peer_path.clone()),
+    ];
+    expected_phase1.sort();
+    assert_eq!(phase1_rows, expected_phase1);
+    let zero_offsets =
+        std::collections::BTreeMap::from([(app_path.clone(), 0), (peer_path.clone(), 0)]);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets.clone(), 4));
+
+    // Ack the tail batch out of order: payload releases immediately, checkpoints stay at 0.
+    b1.reply.send(true).unwrap();
+    pipeline.expect_completed(&b1.route, true);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets.clone(), 4));
+    assert_eq!(pipeline.retained_item_counts(), vec![2, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    // Nack the head batch: only b0 retries and neither file's checkpoint advances.
+    b0.reply.send(false).unwrap();
+    pipeline.expect_completed(&b0.route, false);
+    let retry_at = pipeline.wait_for_retry();
+    let _ = clock.send_replace(retry_at);
+    let retry0 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(retry0.rows, b0.rows);
+    assert_eq!(retry0.route, [b0.route[0], b0.route[1] + 1]);
+    assert_eq!(pipeline.files_snapshot(), (zero_offsets, 4));
+    assert!(pipeline.applied.is_empty());
+
+    // Acking the retried head commits both b0 and b1 in order and updates both per-file offsets.
+    retry0.reply.send(true).unwrap();
+    pipeline.expect_completed(&retry0.route, true);
+    let phase1_offsets =
+        std::collections::BTreeMap::from([(app_path.clone(), 6), (peer_path.clone(), 6)]);
+    assert_eq!(pipeline.files_snapshot(), (phase1_offsets.clone(), 4));
+    while pipeline.applied.try_recv().is_ok() {}
+
+    // Stage a second pair of concurrent batches across both files.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    fixture.append(b"a3\na4\n");
+    append_file(&peer, b"b3\nb4\n");
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    let b2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let b3 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(b2.rows.len(), 2);
+    assert_eq!(b3.rows.len(), 2);
+
+    // Ack b3 out of order (releasing its payload) while leaving b2 unresolved across drain timeout.
+    b3.reply.send(true).unwrap();
+    pipeline.expect_completed(&b3.route, true);
+    assert_eq!(pipeline.files_snapshot(), (phase1_offsets.clone(), 8));
+    assert_eq!(pipeline.retained_item_counts(), vec![2, 0]);
+    assert!(pipeline.applied.is_empty());
+
+    pipeline.shutdown();
+    let err = pipeline
+        .join_result()
+        .expect_err("unresolved head across multiple files must cause drain timeout");
+    assert!(err.contains("filelog delivery drain timed out"), "{err}");
+    assert!(b2.reply.is_closed());
+    assert_eq!(fixture.saved_offsets(), phase1_offsets);
+
+    // Restart with start_at=end: each file must recover from its saved offset (6)
+    // and replay both the unresolved head (b2) and already-Acked tail (b3).
+    fixture.sync_clock = None;
+    fixture.config["start_at"] = "end".into();
+    fixture.config["drain_timeout"] = "10s".into();
+    let restarted = Pipeline::start(&fixture, None);
+    let mut replayed = Vec::new();
+    while replayed.len() < 4 {
+        let batch = restarted.received.recv_timeout(LIMIT).unwrap();
+        replayed.extend(batch.rows);
+        batch.reply.send(true).unwrap();
+        restarted.expect_completed(&batch.route, true);
+    }
+    replayed.sort();
+    let mut expected_phase2 = b2.rows;
+    expected_phase2.extend(b3.rows);
+    expected_phase2.sort();
+    assert_eq!(replayed, expected_phase2);
+    let final_offsets = std::collections::BTreeMap::from([(app_path, 12), (peer_path, 12)]);
+    assert_eq!(restarted.files_snapshot().0, final_offsets);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offsets(), final_offsets);
 }

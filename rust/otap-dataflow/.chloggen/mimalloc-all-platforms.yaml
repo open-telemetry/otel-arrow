@@ -1,0 +1,9 @@
+change_type: bug_fix
+
+component: engine
+
+note: The mimalloc feature now installs mimalloc on Linux and macOS too, and the reported memory allocator matches the one in use, including dhat.
+
+issues: [5112]
+
+subtext:

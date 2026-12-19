@@ -24,4 +24,7 @@
 /rust/otap-dataflow/crates/wasm-host/ @lquerel @jmacd @AaronRM
 /rust/otap-dataflow/src/ @lquerel @jmacd
 
+# Lockfile updates (common during release automation) can defer to general approvers alias
+Cargo.lock @open-telemetry/arrow-approvers
+
 /CODEOWNERS @lquerel @jmacd

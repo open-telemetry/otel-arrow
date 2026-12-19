@@ -12,7 +12,6 @@ use otel_arrow_dfe_engine::shared::capability::auth::sasl_credential_provider::S
 use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension};
 use otel_arrow_dfe_engine::shared::message::SharedReceiver;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
 
 use super::*;
 use crate::common::azure_key_vault::testing::{
@@ -27,7 +26,10 @@ fn extension(transport: Arc<FakeTransport>, config: Config) -> AzureKeyVaultSasl
         RetryOptions::none(),
     );
     let registry = TelemetryRegistryHandle::new();
-    let metrics = registry.register_metric_set::<AzureKeyVaultSaslAuthMetrics>(EmptyAttributes());
+    let metrics = crate::common::background_refresh::new_test_auth_extension_metrics(
+        &registry,
+        AZURE_KEY_VAULT_SASL_AUTH_URN,
+    );
     let (tx, _rx) = watch::channel(None);
     AzureKeyVaultSaslAuthExtension::new(
         "vault-test",
@@ -74,6 +76,17 @@ fn factory_wires_capability_and_startup_readiness() {
     let probe = otel_arrow_dfe_engine::testing::take_test_extension_readiness_probe(&mut wrapper)
         .expect("real factory readiness gate");
     assert_eq!(probe.timeout(), Duration::from_secs(45));
+}
+
+/// Scenario: Production factory registration emits `extension.auth` under its own URN.
+/// Guarantees: `AZURE_KEY_VAULT_SASL_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+#[test]
+fn factory_registers_extension_auth_metrics() {
+    crate::common::background_refresh::assert_factory_registers_extension_auth_metrics(
+        &AZURE_KEY_VAULT_SASL_AUTH_EXTENSION,
+        crate::common::azure_key_vault::testing::config_value(),
+        AZURE_KEY_VAULT_SASL_AUTH_URN,
+    );
 }
 
 /// Scenario: Config errors contain secret-shaped arbitrary values or endpoint credentials.

@@ -14,6 +14,10 @@ for tool in unshare mount umount findmnt stat setpriv mktemp realpath; do
 done
 
 if [[ "${1:-}" != --in-namespace ]]; then
+    if (( EUID == 0 )); then
+        echo "Run this helper directly as a non-root user, without sudo; it uses sudo only for mount setup and teardown" >&2
+        exit 1
+    fi
     if (( $# == 0 )); then
         echo "Usage: bash tools/test-sql-checkpoint-mounts.sh <test-command> [args...]" >&2
         exit 1
@@ -22,12 +26,8 @@ if [[ "${1:-}" != --in-namespace ]]; then
     fixture=$(mktemp -d /tmp/otel-arrow-sql-mounts.XXXXXXXX)
     trap 'rm -rf -- "$fixture"' EXIT
     mkdir "$fixture/backing" "$fixture/primary" "$fixture/alias"
-    privilege=()
-    if (( EUID != 0 )); then
-        command -v sudo >/dev/null || { echo "Missing prerequisite: sudo" >&2; exit 1; }
-        privilege=(sudo -n)
-    fi
-    "${privilege[@]}" unshare --mount --propagation private \
+    command -v sudo >/dev/null || { echo "Missing prerequisite: sudo" >&2; exit 1; }
+    sudo -n unshare --mount --propagation private \
         bash "$script" --in-namespace "$(id -u)" "$(id -g)" "$fixture" "$HOME" "$PATH" "$@"
     exit
 fi

@@ -40,13 +40,13 @@ const LICENSE_TEXT: &str = include_str!("../LICENSE");
 /// Third-party notices, embedded at compile time from the repository root.
 const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
 
+/// Name of the allocator picked by the `cfg_select!` below. Keep the two in sync.
 fn memory_allocator_name() -> &'static str {
-    if cfg!(feature = "mimalloc") {
-        "mimalloc"
-    } else if cfg!(all(feature = "jemalloc", not(windows))) {
-        "jemalloc"
-    } else {
-        "system"
+    cfg_select! {
+        all(not(tarpaulin_include), feature = "dhat-heap") => { "dhat" }
+        all(not(windows), feature = "jemalloc") => { "jemalloc" }
+        feature = "mimalloc" => { "mimalloc" }
+        _ => { "system" }
     }
 }
 
@@ -76,9 +76,6 @@ use {
     std::sync::{LazyLock, Mutex},
 };
 
-#[cfg(all(windows, not(feature = "dhat-heap"), feature = "mimalloc"))]
-use mimalloc::MiMalloc;
-
 #[cfg(all(not(windows), not(feature = "dhat-heap"), feature = "jemalloc"))]
 use tikv_jemallocator::Jemalloc;
 
@@ -103,16 +100,16 @@ cfg_select! {
         }
     }
 
-    // Windows default: mimalloc
-    all(windows, feature = "mimalloc") => {
-        #[global_allocator]
-        static GLOBAL: MiMalloc = MiMalloc;
-    }
-
-    // Linux default: jemalloc
+    // Default on Linux and macOS: jemalloc (the feature does nothing on Windows)
     all(not(windows), feature = "jemalloc") => {
         #[global_allocator]
         static GLOBAL: Jemalloc = Jemalloc;
+    }
+
+    // Any platform, with `--no-default-features --features mimalloc`
+    feature = "mimalloc" => {
+        #[global_allocator]
+        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     }
 
     _ => {}
