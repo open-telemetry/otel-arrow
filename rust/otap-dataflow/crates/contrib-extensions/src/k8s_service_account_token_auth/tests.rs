@@ -419,6 +419,29 @@ fn make_core(allowed: Option<Vec<&str>>) -> Core {
     )
 }
 
+/// Scenario: the first inferred configuration contains an invalid CA certificate.
+/// Guarantees: client initialization fails closed without caching the failure or blocking a later retry.
+#[tokio::test]
+async fn reviewer_retries_after_client_init_failure() {
+    let core = make_core(None);
+    let config = kube::Config::new("https://localhost".parse().unwrap());
+    let mut invalid = config.clone();
+    invalid.root_cert = Some(vec![b"not a certificate".to_vec()]);
+    assert!(matches!(
+        core.reviewer(async || Ok(invalid)).await,
+        Err(Error::ClientInit { .. })
+    ));
+    let reviewer = core
+        .reviewer(async || Ok(config))
+        .await
+        .expect("retry with corrected configuration");
+    let cached = core
+        .reviewer(async || panic!("client rebuilt"))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&reviewer, &cached));
+}
+
 /// Scenario: the first pipeline to initialize a shared reviewer shuts down.
 /// Guarantees: a replacement pipeline can still issue TokenReviews through
 /// the original client while the extension host is running.
