@@ -7,6 +7,8 @@ into the OTLP JSON Protobuf encoding. It provides one encoding path for every
 supported pdata backend instead of first converting each input into an owned
 Protobuf message.
 
+It also [reads OTLP JSON](#reading-otlp-json) into Protobuf messages.
+
 The module is a library facility, not an exporter. It writes one compact JSON
 document to a caller-provided `std::io::Write`; the caller decides how that
 document is buffered, framed, bounded, transported, or stored.
@@ -136,6 +138,37 @@ identifier widths, timestamp validity, and metric consistency.
 When a new OTLP field is added, expose it through the relevant view trait and
 all supported backends before adding it to the serializer. Backend-parity tests
 should cover the new field.
+
+## Reading OTLP JSON
+
+`OtlpJsonMessage` parses one complete document of a known signal type and
+converts to the owned `OtlpProtoMessage` or to serialized `OtlpProtoBytes`:
+
+```rust
+use otel_arrow_dfe_config::SignalType;
+use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
+use otel_arrow_dfe_pdata::otlp::json::OtlpJsonMessage;
+
+let json = OtlpJsonMessage::from_slice(SignalType::Logs, document)?;
+let bytes = OtlpProtoBytes::from(json);
+```
+
+Parsing goes through the typed structs in the `model` module, which mirror the
+shape of the JSON. This is simple rather than as fast as possible: every
+document is built in memory twice, once as JSON structs and once as Protobuf.
+
+Parsing accepts everything the writers produce, and additionally:
+
+- 64-bit integers as JSON numbers, and doubles as strings;
+- `Resource.entityRefs`, which the writers do not emit; and
+- unknown fields, which are ignored. A document of a different signal
+  therefore reads as an empty message.
+
+A malformed value anywhere in the document is a `JsonDecodeError`, and so is
+`null` for a field that Protobuf does not treat as optional. Field names must be
+lower camel case and enum values must be integers, as OTLP requires.
+When a new OTLP field is added, the conversions in `model` stop compiling until
+they handle it.
 
 ## Related documentation
 

@@ -1,16 +1,19 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP JSON encoding for backend-agnostic pdata views.
+//! OTLP JSON encoding for backend-agnostic pdata views, and decoding into protobuf messages.
 //!
 //! The signal-specific writers traverse pdata view traits directly and stream one compact OTLP
 //! JSON document to a caller-provided writer. This avoids materializing an intermediate protobuf
 //! object while preserving OTLP rules for identifiers, enums, and 64-bit values. Callers remain
 //! responsible for framing, output limits, and recovery from partial writes.
+//!
+//! `OtlpJsonMessage` parses documents in the other direction.
 
 mod common;
 mod logs;
 mod metrics;
+pub mod model;
 mod traces;
 
 use serde::Serialize;
@@ -19,6 +22,7 @@ use thiserror::Error;
 
 pub use logs::write_logs_json;
 pub use metrics::write_metrics_json;
+pub use model::{JsonDecodeError, OtlpJsonMessage};
 pub use traces::write_traces_json;
 
 /// Error returned while encoding one OTLP JSON document.

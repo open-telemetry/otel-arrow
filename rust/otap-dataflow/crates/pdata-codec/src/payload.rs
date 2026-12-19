@@ -9,7 +9,6 @@ use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers, OtlpProtoBytes};
-use prost::Message;
 
 use crate::{
     AcceptedEncodings, CodecError, CodecService, EncodeOutput, EncodedPdata, EncodedView,
@@ -648,18 +647,7 @@ impl TryFrom<OtlpProtoMessage> for PdataPayload {
     type Error = prost::EncodeError;
 
     fn try_from(message: OtlpProtoMessage) -> Result<Self, Self::Error> {
-        // Preallocate the encoded length, then transfer ownership without copying.
-        Ok(match message {
-            OtlpProtoMessage::Logs(logs) => {
-                OtlpProtoBytes::ExportLogsRequest(logs.encode_to_vec().into()).into()
-            }
-            OtlpProtoMessage::Metrics(metrics) => {
-                OtlpProtoBytes::ExportMetricsRequest(metrics.encode_to_vec().into()).into()
-            }
-            OtlpProtoMessage::Traces(traces) => {
-                OtlpProtoBytes::ExportTracesRequest(traces.encode_to_vec().into()).into()
-            }
-        })
+        Ok(OtlpProtoBytes::from(message).into())
     }
 }
 
@@ -690,6 +678,7 @@ mod tests {
         logs_with_full_resource_and_scope, metrics_sum_with_full_resource_and_scope,
         traces_with_full_resource_and_scope,
     };
+    use prost::Message;
 
     const UNCOUNTABLE_ENCODING: PdataEncoding = PdataEncoding::new("uncountable-test-v1");
     static UNCOUNTABLE_METADATA: CodecMetadata =
