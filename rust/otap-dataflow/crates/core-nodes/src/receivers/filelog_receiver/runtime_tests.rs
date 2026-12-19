@@ -4357,13 +4357,17 @@ fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
     let mut fixture_read_new = Fixture::new(b"alpha-1\n");
     fixture_read_new.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
     fixture_read_new.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
-    let pipeline = Pipeline::start(&fixture_read_new, None);
+    let mut pipeline = Pipeline::start(&fixture_read_new, None);
     pipeline.next("alpha-1").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
     pipeline
         .eof
         .recv_timeout(LIMIT)
         .expect("EOF before overwrite");
+    // Pause source work across eviction and equal-length overwrite so the 20ms EOF reprobe
+    // cannot reopen and revalidate the original bytes before the overwrite finishes.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
     pipeline.send_worker_command(super::runtime_worker::Command::Evict);
     assert_eq!(pipeline.snapshot().0, 8);
 
@@ -4374,6 +4378,8 @@ fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
     let _ = file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(b"omega-2\n").unwrap();
     drop(file);
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
 
     assert_eq!(
         pipeline
@@ -4394,13 +4400,15 @@ fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
     // Case 2: on_truncate=fail stops fail-closed on Transition(Changed).
     let mut fixture_fail = Fixture::new(b"alpha-1\n");
     fixture_fail.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
-    let pipeline = Pipeline::start(&fixture_fail, None);
+    let mut pipeline = Pipeline::start(&fixture_fail, None);
     pipeline.next("alpha-1").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
     pipeline
         .eof
         .recv_timeout(LIMIT)
         .expect("EOF before overwrite");
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
     pipeline.send_worker_command(super::runtime_worker::Command::Evict);
     assert_eq!(pipeline.snapshot().0, 8);
 
@@ -4411,6 +4419,8 @@ fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
     let _ = file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(b"omega-2\n").unwrap();
     drop(file);
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
 
     let error = pipeline
         .join_result()
