@@ -638,6 +638,17 @@ fn compatible_sql_modes(modes: &str) -> Result<String, MySqlSessionError> {
         .join(","))
 }
 
+fn database_matches(expected: &str, actual: Option<&str>, lower_case_table_names: u64) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    match lower_case_table_names {
+        0 => actual == expected,
+        1 | 2 => actual.to_lowercase() == expected.to_lowercase(),
+        _ => false,
+    }
+}
+
 async fn initialize(
     conn: &mut Conn,
     expected_database: &str,
@@ -664,9 +675,10 @@ async fn initialize(
         "SET SESSION time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?",
         (u64::MAX, modes, millis),
     ).await?;
-    let row = one_row(conn, "SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode").await?;
+    let row = one_row(conn, "SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode").await?;
     let (
         database,
+        lower_case_table_names,
         zone,
         client,
         connection,
@@ -679,6 +691,7 @@ async fn initialize(
         modes,
     ): (
         Option<String>,
+        u64,
         String,
         String,
         String,
@@ -690,8 +703,11 @@ async fn initialize(
         u64,
         String,
     ) = mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
-    if database.as_deref() != Some(expected_database)
-        || zone != "+00:00"
+    if !database_matches(
+        expected_database,
+        database.as_deref(),
+        lower_case_table_names,
+    ) || zone != "+00:00"
         || client != "utf8mb4"
         || connection != "utf8mb4"
         || results != "utf8mb4"

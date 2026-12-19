@@ -89,7 +89,7 @@ async fn wait_for_state(observer: &mut MySqlSession, id: u32, present: bool) {
 #[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
 async fn mysql_native_session() {
     otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
-    let metadata = Metadata::load();
+    let mut metadata = Metadata::load();
     let config = metadata.config();
     let mut provider = metadata.credentials();
     let mut session = Owned::new(LIMIT);
@@ -148,6 +148,17 @@ async fn mysql_native_session() {
         .await
         .expect("prepared binary unsigned/text");
     assert_eq!(session_id(&mut session).await, first_id);
+    let lower_case_table_names = session
+        .run::<_, MySqlSessionError>(&operation(), |conn| {
+            Box::pin(async move {
+                let row = one_row(conn, "SELECT @@lower_case_table_names").await?;
+                let (mode,): (u64,) =
+                    mysql_async::from_row_opt(row).map_err(|_| MySqlSessionError::Protocol)?;
+                Ok(mode)
+            })
+        })
+        .await
+        .expect("read database-name case mode");
     // Simulate a server-side init_connect hook switching schemas after login.
     let schema_drift = session
         .run::<(), MySqlSessionError>(&operation(), move |conn| {
@@ -159,6 +170,22 @@ async fn mysql_native_session() {
         .await;
     assert_eq!(schema_drift, Err(MySqlSessionError::Protocol));
     session.shutdown().await.expect("first owner joined");
+
+    if lower_case_table_names != 0 {
+        let configured_database = metadata.database.clone();
+        metadata.database = configured_database.to_ascii_uppercase();
+        let mixed_case_config = metadata.config();
+        metadata.database = configured_database;
+        let mut mixed_case = Owned::new(LIMIT);
+        mixed_case
+            .connect(&operation(), &mixed_case_config, &metadata.credentials())
+            .await
+            .expect("mixed-case configured database matches MySQL case mode");
+        mixed_case
+            .shutdown()
+            .await
+            .expect("mixed-case database owner joined");
+    }
 
     let mut reconnected = Owned::new(LIMIT);
     reconnected

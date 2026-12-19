@@ -383,6 +383,19 @@ fn native_errors_are_redacted_and_classified() {
         },
     ));
     assert_eq!(username_only, MySqlSessionError::Statement);
+    for message in [
+        "User 'secret-user' has exceeded the 'max_connections' resource (current value: 1)",
+        "User 'secret-user' has exceeded a resource limit",
+    ] {
+        let error = MySqlSessionError::from(mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1226,
+            message: message.into(),
+            state: "secret-state".into(),
+        }));
+        assert_eq!(error, MySqlSessionError::Statement);
+        assert!(!format!("{error:?} {error}").contains("secret"));
+        assert!(!error.is_transient_availability());
+    }
     let tls = std::io::Error::new(
         ErrorKind::InvalidData,
         rustls::Error::General("secret".into()),
@@ -1253,8 +1266,8 @@ fn sql_mode_preserves_compatible_inheritance() {
     );
 }
 
-/// Scenario: Session initialization runs against a scripted MySQL 8.4 server that reports matching or hijacked DATABASE(), committed-read isolation, and unlimited or capped sql_select_limit values.
-/// Guarantees: Setup discards transactions without chaining/releasing, sets and verifies REPEATABLE-READ, accepts only the configured database with an unlimited select limit, and rejects NULL/mismatched schemas or unsafe session state.
+/// Scenario: Session initialization runs against a scripted MySQL 8.4 server with case-sensitive or case-insensitive database-name rules and matching or unsafe session state.
+/// Guarantees: Setup follows lower_case_table_names, verifies REPEATABLE-READ and unlimited sql_select_limit, and rejects missing/mismatched databases or unsafe session state.
 #[tokio::test]
 async fn session_initialization_verifies_database_select_limit_and_rollback_clauses() {
     use super::super::worker::tests::{EOF, Fixture, OK, closed, listen, packet, read_packet};
@@ -1286,34 +1299,90 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
     let varchar_col = column_def(0xfd, 45, 0);
     let u64_col = column_def(0x08, 63, 0x20);
 
-    for (reported_db, reported_isolation, reported_limit, expected) in [
-        (Some("fixture"), "REPEATABLE-READ", u64::MAX, Ok(())),
+    for (
+        expected_database,
+        reported_db,
+        lower_case_table_names,
+        reported_isolation,
+        reported_limit,
+        expected,
+    ) in [
         (
-            Some("hijacked_by_init_connect"),
-            "REPEATABLE-READ",
-            u64::MAX,
-            Err(MySqlSessionError::Protocol),
-        ),
-        (
-            None,
-            "REPEATABLE-READ",
-            u64::MAX,
-            Err(MySqlSessionError::Protocol),
-        ),
-        (
+            "fixture",
             Some("fixture"),
+            0_u64,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Ok(()),
+        ),
+        (
+            "Fixture",
+            Some("fixture"),
+            1_u64,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Ok(()),
+        ),
+        (
+            "Fixture",
+            Some("Fixture"),
+            2_u64,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Ok(()),
+        ),
+        (
+            "Fixture",
+            Some("fixture"),
+            0,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            "fixture",
+            Some("hijacked_by_init_connect"),
+            0,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            "fixture",
+            None,
+            0,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            "Fixture",
+            Some("fixture"),
+            0,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            "fixture",
+            Some("fixture"),
+            3,
             "REPEATABLE-READ",
             1,
             Err(MySqlSessionError::Protocol),
         ),
         (
+            "fixture",
             Some("fixture"),
+            0,
             "REPEATABLE-READ",
             u64::MAX - 1,
             Err(MySqlSessionError::Protocol),
         ),
         (
+            "fixture",
             Some("fixture"),
+            0,
             "READ-UNCOMMITTED",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
@@ -1321,10 +1390,14 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
     ] {
         let fixture = Fixture::new("localhost");
         let (listener, port) = listen().await;
-        let options = fixture.options(port).db_name(Some("fixture"));
+        let options = fixture.options(port).db_name(Some(expected_database));
         let mut worker = OwnedWorker::new();
         let varchar_col = varchar_col.clone();
         let u64_col = u64_col.clone();
+        let expected_database = expected_database.to_owned();
+        let scenario = format!(
+            "expected database {expected_database:?}, reported database {reported_db:?}, lower_case_table_names={lower_case_table_names}, reported isolation={reported_isolation:?}, sql_select_limit={reported_limit}"
+        );
 
         let server = async move {
             let mut stream = fixture.authenticated(&listener).await;
@@ -1389,10 +1462,11 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep3 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep3[1..],
-                b"SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
+                b"SELECT DATABASE(), @@lower_case_table_names, @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
             );
-            let cols: [&[u8]; 11] = [
+            let cols: [&[u8]; 12] = [
                 &varchar_col,
+                &u64_col,
                 &varchar_col,
                 &varchar_col,
                 &varchar_col,
@@ -1404,23 +1478,24 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
                 &u64_col,
                 &varchar_col,
             ];
-            packet(&mut stream, 1, &[0, 3, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0]).await;
+            packet(&mut stream, 1, &[0, 3, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0]).await;
             for (idx, col) in cols.iter().enumerate() {
                 packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
             }
-            packet(&mut stream, 13, EOF).await;
+            packet(&mut stream, 14, EOF).await;
 
             let _ = next_command(&mut stream, 0x17).await;
-            packet(&mut stream, 1, &[11]).await;
+            packet(&mut stream, 1, &[12]).await;
             for (idx, col) in cols.iter().enumerate() {
                 packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
             }
-            packet(&mut stream, 13, EOF).await;
+            packet(&mut stream, 14, EOF).await;
 
             let mut row3 = vec![0x00, if reported_db.is_none() { 0x04 } else { 0x00 }, 0x00];
             if let Some(db) = reported_db {
                 push_str(&mut row3, db);
             }
+            row3.extend_from_slice(&lower_case_table_names.to_le_bytes());
             for text in [
                 "+00:00",
                 "utf8mb4",
@@ -1434,8 +1509,8 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
                 row3.extend_from_slice(&num.to_le_bytes());
             }
             push_str(&mut row3, "STRICT_TRANS_TABLES");
-            packet(&mut stream, 14, &row3).await;
-            packet(&mut stream, 15, EOF).await;
+            packet(&mut stream, 15, &row3).await;
+            packet(&mut stream, 16, EOF).await;
 
             closed(stream.get_mut().0).await;
         };
@@ -1445,13 +1520,13 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
                 .run::<(), MySqlSessionError>(&operation(), move |slot| {
                     Box::pin(async move {
                         let mut conn = Conn::new(options).await?;
-                        initialize(&mut conn, "fixture", LIMIT).await?;
+                        initialize(&mut conn, &expected_database, LIMIT).await?;
                         *slot = Some(conn);
                         Ok(())
                     })
                 })
                 .await;
-            assert_eq!(outcome, expected);
+            assert_eq!(outcome, expected, "{scenario}");
             worker
                 .shutdown()
                 .await
