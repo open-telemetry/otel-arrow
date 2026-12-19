@@ -7,6 +7,7 @@
 
 pub mod batch;
 pub mod config;
+pub mod cri;
 pub mod decoder;
 mod discovery_memory;
 pub mod framer;
