@@ -5,7 +5,7 @@ pub(crate) use super::super::partial_state::Partial;
 use super::super::partial_state::{self, Framing};
 use super::*;
 use crate::receivers::filelog_receiver::{
-    framer::{LineConfig, LineError, LineFramer, LineStart},
+    framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
 };
@@ -178,6 +178,30 @@ impl Partial {
         }
         self.history_end += step.consumed as u64; // Decoder already checks this addition.
         step
+    }
+
+    /// Emits at most one terminal frame after confirmed permanent rotation EOF.
+    pub(crate) fn complete_permanent_eof(
+        &mut self,
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Result<(Option<Frame>, bool), FramingFailure> {
+        let (frame, complete) = match &mut self.framer {
+            Framing::Line(f) => f
+                .complete_partial(PartialCompletion::PermanentEof)
+                .map(|s| (s.frame.map(Frame::Line), s.complete))
+                .map_err(|e| FramingFailure::Line(e.error))?,
+            Framing::Multiline(f) => f
+                .complete_partial(
+                    PartialCompletion::PermanentEof,
+                    matcher.as_mut().expect("multiline matcher"),
+                )
+                .map(|s| (s.frame.map(Frame::Multiline), s.complete))
+                .map_err(|e| FramingFailure::Multiline(e.error))?,
+        };
+        if let Some(frame) = &frame {
+            self.continuing = !frame.complete_record();
+        }
+        Ok((frame, complete))
     }
 
     pub(crate) fn boundary(&self, offset: u64) -> Result<Window, Fault> {

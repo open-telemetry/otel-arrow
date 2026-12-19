@@ -7,9 +7,11 @@ See the [Phase 1 spec][settings] for all settings, defaults, and accepted values
 
 ## Experimental Linux receiver
 
-The experimental receiver reads **multiple stable files on Linux**, including
-files discovered after startup. It does not yet support log rotation, multiple
-destinations, or multi-core collection.
+The experimental receiver reads **multiple files on Linux**, including files
+discovered after startup, in-place truncation (`copytruncate` with
+`rotation.on_truncate: read_new`), and rename+recreate log rotation (such as
+kubelet container log rotation). It does not yet support multiple destinations
+or multi-core collection.
 
 ### Set up the receiver
 
@@ -48,7 +50,31 @@ experimental receiver:
 | --- | --- | --- |
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
 | `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
-| `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
+
+### Rotation and truncation
+
+- **Rename and recreate (move/create):** when an admitted file is renamed away
+  and replaced by a new inode, discovery admits the replacement immediately at
+  byte zero (regardless of `start_at`) while keeping the open rotated descriptor
+  pinned so both files can read concurrently. Once discovery confirms
+  disappearance across two complete passes and the rotated descriptor stays at
+  continuous EOF for `rotation.rotate_wait`, Filelog flushes any unterminated
+  trailing record, waits for downstream Ack and durable checkpointing, and
+  finalizes the rotated record as `RotatedFinalized`. If the original inode
+  reappears at an eligible path before finalization, discovery cancels the
+  pending disappearance, unpins the reader, publishes the updated binding path,
+  and continues reading. If an evicted reader loses its descriptor before
+  disappearance is confirmed, Filelog emits
+  `filelog_receiver.rotated_without_handle`, detaches the reader, and keeps the
+  checkpoint record `Active` so it can reconnect if the file returns.
+- **In-place truncation (`copytruncate`):**
+  - `rotation.on_truncate: fail` (default) stops the receiver fail-closed at the
+    last durable offset when a file shrinks below its current read offset or
+    changes in place (without yet persisting a durable quarantine record).
+  - `rotation.on_truncate: read_new` isolates the reset to the truncated file,
+    drains and checkpoints already-framed old-epoch records, persists a synced
+    `ResetAfterTruncate` epoch increment back to offset zero with the new prefix
+    fingerprint, and continues reading from byte zero.
 
 ### Startup and readiness
 
@@ -180,8 +206,8 @@ with the receiver's own lease is an invariant failure. It stops the receiver,
 as do lease-registry integrity failures, checkpoint corruption and required
 sync failures. None of these failures results in per-file quarantine.
 
-This containment applies to admission only. Decode failures, truncation,
-rotation, and broader runtime failure containment remain outstanding work.
+This containment applies to admission only. Decode failures, `on_truncate: fail`
+quarantine, and broader runtime failure containment remain outstanding work.
 
 ### Source reopening and remaining limitations
 
@@ -198,14 +224,12 @@ On a later reopen:
 - If an exclusion mapping cannot be verified, Filelog retries with backoff
   rather than reading a file it cannot safely check.
 
-This is the stable multi-file milestone, not complete Phase 1 support. Runtime
-rotation/finalization, disappearance and exclusion retirement, automatic history
-retention, and broader failure-containment integration remain unsupported. A
-changed parent directory can block discovery until the receiver is restarted;
-restart still requires normal identity and continuity validation.
-Recognized replacement candidates at an admitted path are ignored and produce a
-`ReplacementUnsupported` discovery warning at most once per minute. The warning
-does not enable rotation or transfer the old file's progress.
+This is an experimental milestone, not complete Phase 1 support. Exclusion
+retirement, automatic history retention/pruning of finalized records, and
+broader failure-containment integration remain unsupported (finalized rotated
+records continue to count toward `limits.max_tracked_files`). A changed parent
+directory can block discovery until the receiver is restarted; restart still
+requires normal identity and continuity validation.
 
 ### Using a topic exporter
 

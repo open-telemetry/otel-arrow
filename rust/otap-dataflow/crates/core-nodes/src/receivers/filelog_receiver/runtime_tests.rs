@@ -69,6 +69,7 @@ pub(super) enum AdmissionStage {
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveryEvent {
     Pass,
+    PassFinished,
     DeliveryPaused,
 }
 
@@ -124,12 +125,17 @@ pub(super) struct Probe {
     completed: flume::Sender<(Vec<u64>, bool)>,
     downstream: flume::Sender<Received>,
     admission: Option<AdmissionGate>,
+    open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
+    cutoff_gate: Option<(Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     publication_drain: flume::Sender<()>,
     paused: tokio::sync::watch::Sender<bool>,
     rescan: flume::Sender<()>,
     retry: tokio::sync::watch::Sender<Option<Instant>>,
     drain: tokio::sync::watch::Sender<DrainEvent>,
+    truncated_reset: flume::Sender<u32>,
+    disappearance_confirmed: flume::Sender<otel_arrow_dfe_filelog_checkpoint::FileId>,
+    finalized: flume::Sender<otel_arrow_dfe_filelog_checkpoint::FileId>,
 }
 impl Probe {
     pub(super) fn configure_store(&self, store: &mut CheckpointStore) {
@@ -184,6 +190,25 @@ impl Probe {
             wait.recv_timeout(LIMIT).expect("allow admission");
         }
     }
+    pub(super) fn before_open(&self, path: &std::path::Path) {
+        if let Some((target, fired, gate)) = &self.open_gate
+            && path == target
+            && !fired.swap(true, Ordering::SeqCst)
+        {
+            let (release, wait) = flume::bounded(1);
+            gate.try_send(release).expect("publish pre-open gate");
+            wait.recv_timeout(LIMIT).expect("allow first open");
+        }
+    }
+    pub(super) fn before_finalization_cutoff(&self) {
+        if let Some((fired, gate)) = &self.cutoff_gate
+            && !fired.swap(true, Ordering::SeqCst)
+        {
+            let (release, wait) = flume::bounded(1);
+            gate.try_send(release).expect("publish cutoff gate");
+            wait.recv_timeout(LIMIT).expect("allow finalization cutoff");
+        }
+    }
     pub(super) fn rescan_requested(&self) {
         // A pending signal already establishes that an offer was returned.
         let _ = self.rescan.try_send(());
@@ -220,6 +245,9 @@ impl Probe {
     pub(super) fn discovery_pass(&self) {
         let _ = self.discovery.try_send(DiscoveryEvent::Pass);
     }
+    pub(super) fn discovery_pass_finished(&self) {
+        let _ = self.discovery.try_send(DiscoveryEvent::PassFinished);
+    }
     pub(super) fn discovery_paused(&self) {
         let _ = self.discovery.try_send(DiscoveryEvent::DeliveryPaused);
     }
@@ -254,6 +282,18 @@ impl Probe {
     pub(super) fn completed(&self, data: &otel_arrow_dfe_engine::control::CallData, ack: bool) {
         let route = data.iter().copied().map(u64::from).collect();
         let _ = self.completed.try_send((route, ack));
+    }
+    pub(super) fn truncated_reset(&self, new_epoch: u32) {
+        let _ = self.truncated_reset.try_send(new_epoch);
+    }
+    pub(super) fn disappearance_confirmed(
+        &self,
+        file_id: otel_arrow_dfe_filelog_checkpoint::FileId,
+    ) {
+        let _ = self.disappearance_confirmed.try_send(file_id);
+    }
+    pub(super) fn finalized(&self, file_id: otel_arrow_dfe_filelog_checkpoint::FileId) {
+        let _ = self.finalized.try_send(file_id);
     }
 }
 thread_local! {static PROBE: RefCell<Option<Probe>> = const {RefCell::new(None)};}
@@ -378,6 +418,8 @@ impl Exporter<OtapPdata> for Controlled {
 struct Fixture {
     initial_pressure: MemoryPressureLevel,
     registration_fault: Option<RegistrationFault>,
+    open_gate: Option<(std::path::PathBuf, Arc<AtomicBool>, AdmissionGate)>,
+    cutoff_gate: Option<(Arc<AtomicBool>, AdmissionGate)>,
     publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
     checkpoint_generations: Option<flume::Sender<u64>>,
@@ -409,6 +451,8 @@ impl Fixture {
         Self {
             initial_pressure: MemoryPressureLevel::Normal,
             registration_fault: None,
+            open_gate: None,
+            cutoff_gate: None,
             publication_gate: None,
             sync_clock: None,
             checkpoint_generations: None,
@@ -567,6 +611,9 @@ struct Pipeline {
     applied: flume::Receiver<u64>,
     publication_drain: flume::Receiver<()>,
     completed: flume::Receiver<(Vec<u64>, bool)>,
+    truncated_reset: flume::Receiver<u32>,
+    disappearance_confirmed: flume::Receiver<otel_arrow_dfe_filelog_checkpoint::FileId>,
+    finalized: flume::Receiver<otel_arrow_dfe_filelog_checkpoint::FileId>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -596,6 +643,9 @@ impl Pipeline {
         let (applied, offset_rx) = flume::bounded(64);
         let (publication_drain, publication_drain_rx) = flume::bounded(1);
         let (completed, completed_rx) = flume::bounded(64);
+        let (truncated_reset, truncated_reset_rx) = flume::bounded(16);
+        let (disappearance_confirmed, disappearance_confirmed_rx) = flume::bounded(16);
+        let (finalized, finalized_rx) = flume::bounded(16);
         let probe = Probe {
             registration_fault: fixture.registration_fault.clone(),
             sync_clock: fixture.sync_clock.clone(),
@@ -611,6 +661,8 @@ impl Pipeline {
             stale_plans: fixture.stale_plans.clone(),
             completed,
             admission,
+            open_gate: fixture.open_gate.clone(),
+            cutoff_gate: fixture.cutoff_gate.clone(),
             publication_gate: fixture.publication_gate.clone(),
             publication_drain,
             rescan,
@@ -618,6 +670,9 @@ impl Pipeline {
             drain,
             downstream,
             paused: pause_tx,
+            truncated_reset,
+            disappearance_confirmed,
+            finalized,
         };
         let policy = ChannelCapacityPolicy::default();
         let (ctrl, ctrl_rx) = runtime_ctrl_msg_channel(policy.control.pipeline);
@@ -724,6 +779,9 @@ impl Pipeline {
             applied: offset_rx,
             publication_drain: publication_drain_rx,
             completed: completed_rx,
+            truncated_reset: truncated_reset_rx,
+            disappearance_confirmed: disappearance_confirmed_rx,
+            finalized: finalized_rx,
         }
     }
     fn expect_completed(&self, expected_route: &[u64], expected_ack: bool) {
@@ -2729,7 +2787,7 @@ fn drain_evicted_reader_after_path_replacement() {
 }
 
 /// Scenario: normal acquisition reopens the evicted reader and positively detects shrink, changed bytes, or a replacement.
-/// Guarantees: each transition stops the worker before a buffered frame can be sent or committed for the old epoch.
+/// Guarantees: shrink/change stop the worker under `on_truncate: error` before a buffered frame can be sent or committed; replacement parks the evicted reader for rotation handling and admits the replacement without publishing the old buffered frame.
 #[test]
 fn confirmed_reopen_transition_stops_before_buffered_delivery() {
     for transition in ["Shrunk", "Changed", "Replaced"] {
@@ -2753,14 +2811,22 @@ fn confirmed_reopen_transition_stops_before_buffered_delivery() {
         }
         let received = pipeline.received.clone();
         short.reply.send(true).unwrap();
-        let error = pipeline
-            .join_result()
-            .expect_err("confirmed transition must stop collection");
-        assert!(
-            error.contains(&format!("Transition({transition})")),
-            "{error}"
-        );
-        assert!(received.is_empty(), "old buffered frame was published");
+        if transition == "Replaced" {
+            assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+            pipeline.next("new occupant").reply.send(true).unwrap();
+            assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 26);
+            pipeline.shutdown();
+            pipeline.join();
+        } else {
+            let error = pipeline
+                .join_result()
+                .expect_err("confirmed transition must stop collection");
+            assert!(
+                error.contains(&format!("Transition({transition})")),
+                "{error}"
+            );
+            assert!(received.is_empty(), "old buffered frame was published");
+        }
         let store = fixture.open_store();
         assert_eq!(
             store
@@ -4182,4 +4248,1794 @@ fn multi_file_multi_in_flight_out_of_order_ack_nack_and_restart_recovery() {
     restarted.shutdown();
     restarted.join();
     assert_eq!(fixture.saved_offsets(), final_offsets);
+}
+
+/// Scenario: a file is truncated in place (copytruncate) to shorter content and to zero bytes under `rotation.on_truncate: read_new`, then restarted.
+/// Guarantees: pre-truncate and post-truncate records are delivered, the epoch increments on each reset, and restart resumes from the post-truncate offset without replay.
+#[test]
+fn truncate_in_place_read_new_delivers_before_and_after() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    // Truncate in place (copytruncate style) to shorter content, then append more.
+    std::fs::write(&fixture.path, b"after-1\n").unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("first truncate reset"),
+        2
+    );
+    pipeline.next("after-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+
+    fixture.append(b"after-2\n");
+    pipeline.next("after-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 16);
+
+    // Truncate in place to 0 bytes (empty replacement fingerprint), then write new content.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&fixture.path)
+        .unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("empty truncate reset"),
+        3
+    );
+    fixture.append(b"after-empty\n");
+    pipeline.next("after-empty").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 12);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 1);
+    let record = state.records().next().unwrap();
+    assert_eq!(record.file_epoch, 3);
+    assert_eq!(record.committed_offset, 12);
+    drop(store);
+
+    // Restart after truncate must resume at epoch 3 offset 12 without replaying post-truncate lines.
+    fixture.append(b"after-restart\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("after-restart").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 26);
+    restarted.shutdown();
+    restarted.join();
+    assert_eq!(fixture.saved_offset(), 26);
+}
+
+/// Scenario: a file is truncated in place under the default `rotation.on_truncate: fail`.
+/// Guarantees: the receiver stops fail-closed on `Transition(Shrunk)` and preserves the last Acked offset.
+#[test]
+fn truncate_in_place_fail_stops_receiver() {
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    std::fs::write(&fixture.path, b"short\n").unwrap();
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop receiver");
+    assert!(error.contains("Transition(Shrunk)"), "{error}");
+    assert_eq!(fixture.saved_offset(), 18);
+}
+
+/// Scenario: a file is overwritten in place without shrinking (`Transition::Changed`) under both `read_new` and `fail`.
+/// Guarantees: `read_new` resets the epoch and delivers the overwritten content, while `fail` stops fail-closed with `Transition(Changed)`.
+#[test]
+fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
+    use std::io::{Seek, SeekFrom};
+
+    // Case 1: on_truncate=read_new resets epoch and reads the overwritten content from offset 0.
+    let mut fixture_read_new = Fixture::new(b"alpha-1\n");
+    fixture_read_new.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_read_new.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let mut pipeline = Pipeline::start(&fixture_read_new, None);
+    pipeline.next("alpha-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before overwrite");
+    // Pause source work across eviction and equal-length overwrite so the 20ms EOF reprobe
+    // cannot reopen and revalidate the original bytes before the overwrite finishes.
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+    assert_eq!(pipeline.snapshot().0, 8);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_read_new.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"omega-2\n").unwrap();
+    drop(file);
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("changed overwrite triggers reset"),
+        2
+    );
+    pipeline.next("omega-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture_read_new.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 8);
+
+    // Case 2: on_truncate=fail stops fail-closed on Transition(Changed).
+    let mut fixture_fail = Fixture::new(b"alpha-1\n");
+    fixture_fail.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let mut pipeline = Pipeline::start(&fixture_fail, None);
+    pipeline.next("alpha-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before overwrite");
+    pipeline.set_pressure(MemoryPressureLevel::Hard);
+    pipeline.wait_for_pause(true);
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+    assert_eq!(pipeline.snapshot().0, 8);
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_fail.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"omega-2\n").unwrap();
+    drop(file);
+    pipeline.set_pressure(MemoryPressureLevel::Normal);
+    pipeline.wait_for_pause(false);
+
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop on Changed");
+    assert!(error.contains("Transition(Changed)"), "{error}");
+    assert_eq!(fixture_fail.saved_offset(), 8);
+}
+
+/// Scenario: in-place truncation happens while an open batch holds a split fragment (`Continuation`) and speculative partial bytes remain buffered.
+/// Guarantees: `Truncating` seals and drains the open batch first, discards speculative continuation state, resets to epoch 2 with `FramingResume::Clean`, and delivers post-truncate lines.
+#[test]
+fn truncate_read_new_drains_open_batch_discards_partial_and_resets_continuation() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+
+    let mut fixture = Fixture::new(b"0123456789abcdefTAIL");
+    fixture.config["batch"] = serde_json::json!({
+        "max_records": 2,
+        "max_flush_period": "1h"
+    });
+    fixture.config["framing"] = serde_json::json!({
+        "max_line_bytes": "16B",
+        "max_record_bytes": "16B",
+        "max_log_size_behavior": "split"
+    });
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF with open batch and speculative tail");
+    assert!(pipeline.received.is_empty());
+
+    std::fs::write(&fixture.path, b"fresh\n").unwrap();
+    let split = pipeline
+        .received
+        .recv_timeout(LIMIT)
+        .expect("receive split fragment");
+    assert_eq!(split.body, "0123456789abcdef");
+    assert_eq!(split.rows.len(), 1);
+    split.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 16);
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("reset after open batch drain"),
+        2
+    );
+
+    // Wait until the worker reads `"fresh\n"` into its open batch (cumulative frame count 2), then drain cleanly.
+    let deadline = Instant::now() + LIMIT;
+    while pipeline.snapshot() != (0, 2) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fresh frame"
+        );
+        std::thread::yield_now();
+    }
+    pipeline.shutdown();
+    pipeline.next("fresh").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let record = state.records().next().unwrap();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 6);
+    assert_eq!(record.framing_resume, cp::FramingResume::Clean);
+}
+
+/// Scenario: shutdown drain arrives during `Truncating` while an open pre-truncate batch is in flight, and a partial WAL write interrupts `ResetAfterTruncate`.
+/// Guarantees: drain during `Truncating` finishes pre-truncate delivery without resetting the epoch, and `append_durable` resolves `PendingWrite` before resuming at epoch 2.
+#[test]
+fn truncate_read_new_handles_drain_and_pending_wal_write() {
+    // Case 1: drain during Truncating finishes pre-truncate delivery and exits cleanly.
+    let mut fixture_drain = Fixture::new(b"before-1\n");
+    fixture_drain.config["batch"] = serde_json::json!({
+        "max_records": 2,
+        "max_flush_period": "1h"
+    });
+    fixture_drain.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_drain.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture_drain, None);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+    std::fs::write(&fixture_drain.path, b"short\n").unwrap();
+    let held = pipeline.next("before-1");
+    pipeline.shutdown();
+    pipeline.expect_drain_event(DrainEvent::Queued);
+    held.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.join();
+    let store = fixture_drain.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 1);
+    assert_eq!(record.committed_offset, 9);
+
+    // Case 2: partial WAL write during ResetAfterTruncate settles via retry backoff.
+    let mut fixture_wal = Fixture::new(b"before-1\n");
+    fixture_wal.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_wal.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture_wal.config["retry"] = serde_json::json!({
+        "initial_backoff": "20ms",
+        "max_backoff": "20ms"
+    });
+    let pipeline = Pipeline::start(&fixture_wal, None);
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    pipeline.send_worker_command(super::runtime_worker::Command::InjectPartialWrite(12));
+    assert_eq!(pipeline.snapshot().0, 9);
+
+    std::fs::write(&fixture_wal.path, b"after-1\n").unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset after pending write resolution"),
+        2
+    );
+    pipeline.next("after-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture_wal.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 8);
+}
+
+/// Scenario: in a multi-file receiver with `on_truncate: read_new`, one file truncates in place while a sibling file continues receiving appends.
+/// Guarantees: only the truncated file increments its epoch and resets to offset zero, while the sibling keeps its epoch and delivers continuously.
+#[test]
+fn multi_file_truncate_read_new_isolates_reset_to_truncated_file() {
+    let mut fixture = Fixture::new(b"alpha-old-line\n");
+    fixture.multifile();
+    let peer = fixture.temp.path().join("peer.log");
+    std::fs::write(&peer, b"peer-1\n").unwrap();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).expect("initial row");
+        seen.push(batch.body.clone());
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["alpha-old-line", "peer-1"]);
+    pipeline.wait_for_file_eofs(2);
+
+    std::fs::write(&fixture.path, b"alpha-new\n").unwrap();
+    append_file(&peer, b"peer-2\n");
+    let mut post = Vec::new();
+    while post.len() < 2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).expect("post row");
+        post.push(batch.body.clone());
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    post.sort();
+    assert_eq!(post, vec!["alpha-new", "peer-2"]);
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("alpha truncate reset"),
+        2
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 2);
+    let alpha_path = fixture.path.to_str().unwrap();
+    let peer_path = peer.to_str().unwrap();
+    let mut by_path = std::collections::BTreeMap::new();
+    for rec in state.records() {
+        let p = String::from_utf8(rec.advisory_path.stored_path_bytes().to_vec()).unwrap();
+        let _ = by_path.insert(p, (rec.file_epoch, rec.committed_offset));
+    }
+    assert_eq!(by_path[alpha_path], (2, 10));
+    assert_eq!(by_path[peer_path], (1, 14));
+}
+
+fn collect_rows(pipeline: &Pipeline, expected_records: usize) -> Vec<(String, String)> {
+    let mut rows = Vec::with_capacity(expected_records);
+    while rows.len() < expected_records {
+        let batch = pipeline.received.recv_timeout(LIMIT).expect("receive row");
+        assert_eq!(batch.raw_records, 0);
+        let batch_len = batch.rows.len();
+        rows.extend(batch.rows);
+        batch.reply.send(true).expect("ack batch");
+        for _ in 0..batch_len {
+            let _ = pipeline
+                .applied
+                .recv_timeout(LIMIT)
+                .expect("checkpoint applied");
+        }
+    }
+    rows
+}
+
+/// Scenario: kubelet-style rename+recreate rotation occurs twice while trailing bytes (including an unterminated line) are written to the rotated file before finalization.
+/// Guarantees: every trailing record on the rotated descriptor and every new record on the replacement inode are delivered with zero loss, and rotated records finalize as `RotatedFinalized`.
+#[test]
+fn rename_recreate_rotation_drains_trailing_and_switches_losslessly() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"pre-1\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before rotation");
+
+    // Hold a writer handle to the first inode, rename it away, write trailing bytes
+    // (including an unterminated final line), and create the replacement file.
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated1 = fixture.temp.path().join("app.log.20261208-115000");
+    std::fs::rename(&fixture.path, &rotated1).unwrap();
+    writer1
+        .write_all(b"trailing-1\ntrailing-2\ntrailing-eof")
+        .unwrap();
+    drop(writer1);
+    std::fs::write(&fixture.path, b"new-1\nnew-2\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+    assert_ne!(loc1, loc2);
+
+    let batch1: Vec<String> = collect_rows(&pipeline, 5)
+        .into_iter()
+        .map(|(body, _)| body)
+        .collect();
+    let trailing: Vec<&str> = batch1
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("trailing-"))
+        .collect();
+    let replacement: Vec<&str> = batch1
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("new-"))
+        .collect();
+    assert_eq!(trailing, vec!["trailing-1", "trailing-2", "trailing-eof"]);
+    assert_eq!(replacement, vec!["new-1", "new-2"]);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("first rotated inode finalized");
+
+    // Perform a second consecutive rotation to verify repeated inode replacement.
+    let rotated2 = fixture.temp.path().join("app.log.20261208-115100");
+    std::fs::rename(&fixture.path, &rotated2).unwrap();
+    std::fs::write(&fixture.path, b"gen3-1\n").unwrap();
+    let meta3 = std::fs::metadata(&fixture.path).unwrap();
+    let loc3 = cp::Locator::PosixDevIno {
+        dev: meta3.dev(),
+        ino: meta3.ino(),
+    };
+
+    pipeline.next("gen3-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 7);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("second rotated inode finalized");
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 3);
+    let finalized: Vec<_> = state
+        .records()
+        .filter(|r| r.lifecycle_state == cp::LifecycleState::RotatedFinalized)
+        .collect();
+    assert_eq!(finalized.len(), 2);
+    assert!(
+        finalized
+            .iter()
+            .any(|r| r.locator == loc1 && r.committed_offset == 40)
+    );
+    assert!(
+        finalized
+            .iter()
+            .any(|r| r.locator == loc2 && r.committed_offset == 12)
+    );
+    let active = state
+        .get_by_locator(&loc3)
+        .expect("replacement inode active");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 7);
+}
+
+/// Scenario: a receiver configured with `start_at: end` observes rename+recreate rotation after the replacement file already contains records.
+/// Guarantees: the replacement inode is admitted with `Context::Replacement` and read from byte zero rather than skipping existing bytes.
+#[test]
+fn rename_recreate_rotation_with_start_at_end_reads_replacement_from_zero() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"ignored-initial\n");
+    fixture.config["start_at"] = "end".into();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF at initial end");
+    assert!(pipeline.received.is_empty());
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\nreplacement-2\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    pipeline.next("replacement-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    pipeline.next("replacement-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 28);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("rotated start_at=end inode finalized");
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("old record");
+    assert_eq!(old.lifecycle_state, cp::LifecycleState::RotatedFinalized);
+    assert_eq!(old.committed_offset, 16);
+    let active = state.get_by_locator(&loc2).expect("replacement active");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 28);
+}
+
+/// Scenario: a receiver restarts after completing a rename+recreate rotation and finalizing the rotated record.
+/// Guarantees: restart replays neither the finalized rotated file nor already-committed bytes from the replacement file, resuming at the replacement's committed offset.
+#[test]
+fn restart_recovery_after_rename_recreate_rotation() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"old-1\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("old-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+    pipeline.next("new-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("rotated inode finalized");
+    pipeline.shutdown();
+    pipeline.join();
+
+    fixture.append(b"new-2\n");
+    let restarted = Pipeline::start(&fixture, None);
+    restarted.next("new-2").reply.send(true).unwrap();
+    assert_eq!(restarted.applied.recv_timeout(LIMIT).unwrap(), 12);
+    restarted.shutdown();
+    restarted.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 2);
+    let old = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized old record");
+    assert_eq!(old.lifecycle_state, cp::LifecycleState::RotatedFinalized);
+    assert_eq!(old.committed_offset, 6);
+    let active = state.get_by_locator(&loc2).expect("active replacement");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 12);
+}
+
+/// Scenario: late bytes arrive on a rotated descriptor right before `rotate_wait` completes under a deterministic worker clock.
+/// Guarantees: `scheduler::Disappearance` holds finalization until `rotate_wait` elapses after EOF, drains the late bytes on recheck, resets the EOF inactivity window, and finalizes only after a full quiet interval.
+#[test]
+fn rotate_wait_drains_late_trailing_bytes_before_finalization() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"pre-1\n");
+    let clock = fixture.clock();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    pipeline.next("new-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    let old_file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("two complete missing passes confirm disappearance");
+
+    // Halfway through rotate_wait, the rotated descriptor must remain open and unfinalized.
+    clock.send_modify(|now| *now += Duration::from_secs(5));
+    let _ = pipeline.files_snapshot();
+    assert!(pipeline.finalized.try_recv().is_err());
+
+    // Write late bytes before the recheck deadline fires. The recheck drains them and
+    // resets the scheduler EOF inactivity interval rather than finalizing immediately.
+    writer1.write_all(b"late-trailing\n").unwrap();
+    drop(writer1);
+    clock.send_modify(|now| *now += Duration::from_secs(6));
+    pipeline.next("late-trailing").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 20);
+    let _ = pipeline.files_snapshot();
+    assert!(pipeline.finalized.try_recv().is_err());
+
+    // Advancing less than rotate_wait after the late EOF still must not finalize.
+    clock.send_modify(|now| *now += Duration::from_secs(5));
+    let _ = pipeline.files_snapshot();
+    assert!(pipeline.finalized.try_recv().is_err());
+
+    // Completing the full rotate_wait quiet interval finalizes the rotated inode.
+    clock.send_modify(|now| *now += Duration::from_secs(6));
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("finalization after quiet rotate_wait"),
+        old_file_id
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized old record");
+    assert_eq!(old.lifecycle_state, cp::LifecycleState::RotatedFinalized);
+    assert_eq!(old.committed_offset, 20);
+    let active = state.get_by_locator(&loc2).expect("active replacement");
+    assert_eq!(active.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(active.committed_offset, 6);
+}
+
+/// Scenario: a rotated file confirms disappearance and enters `rotate_wait`, then the original inode reappears at an eligible path before finalization.
+/// Guarantees: discovery remains active during `rotate_wait`, reappearance cancels `scheduler::Disappearance` finalization, unpins the reader, rebinds its advisory path, and continues delivering subsequent writes.
+#[test]
+fn reappearance_during_rotate_wait_cancels_rotation_finalization() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"before-1\n");
+    fixture.multifile();
+    let clock = fixture.clock();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "50ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let away = fixture.temp.path().join("app.log.away");
+    std::fs::rename(&fixture.path, &away).unwrap();
+    std::fs::write(&fixture.path, b"rep-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    pipeline.next("rep-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    let _ = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed during rotate_wait");
+
+    // Reintroduce the original inode under the include glob before rotate_wait expires.
+    let recovered = fixture.temp.path().join("recovered.log");
+    std::fs::rename(&away, &recovered).unwrap();
+    writer1.write_all(b"after-reappear\n").unwrap();
+    pipeline.next("after-reappear").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 24);
+
+    // Wait for discovery to publish the rebind to recovered.log and confirm advancing well
+    // past rotate_wait does not finalize the reappeared inode.
+    let recovered_str = recovered.to_str().unwrap().to_owned();
+    let deadline = Instant::now() + LIMIT;
+    while !pipeline.files_snapshot().0.contains_key(&recovered_str) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for rebind to recovered.log"
+        );
+        std::thread::yield_now();
+    }
+    clock.send_modify(|now| *now += Duration::from_secs(30));
+    let _ = pipeline.files_snapshot();
+    assert!(pipeline.finalized.try_recv().is_err());
+
+    writer1.write_all(b"still-alive\n").unwrap();
+    drop(writer1);
+    clock.send_modify(|now| *now += Duration::from_secs(1));
+    let row = pipeline.next("still-alive");
+    assert_eq!(row.rows[0].1, recovered_str);
+    row.reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 36);
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let original = state
+        .get_by_locator(&loc1)
+        .expect("reappeared inode remains active");
+    assert_eq!(original.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(original.committed_offset, 36);
+    assert_eq!(
+        original.advisory_path.stored_path_bytes(),
+        recovered_str.as_bytes()
+    );
+    let replacement = state.get_by_locator(&loc2).expect("replacement active");
+    assert_eq!(replacement.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(replacement.committed_offset, 6);
+}
+
+/// Scenario: an evicted reader's file is renamed to another matching include path while a replacement file takes its original name.
+/// Guarantees: the evicted reader parks on `Transition::Replaced`, discovery admits the replacement and publishes the rebind, and the original reader reopens at the renamed path and drains its tail.
+#[test]
+fn multi_file_rename_within_include_rebinds_and_continues_reading() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"first-1\n");
+    fixture.multifile();
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("*.log*")]);
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("first-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 8);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before evict");
+
+    pipeline.send_worker_command(super::runtime_worker::Command::EvictPath(
+        fixture.path.clone(),
+    ));
+    let _ = pipeline.files_snapshot();
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    append_file(&rotated, b"renamed-tail\n");
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    let rows = collect_rows(&pipeline, 2);
+    let rotated_str = rotated.to_str().unwrap().to_owned();
+    let live_str = fixture.path.to_str().unwrap().to_owned();
+    assert!(
+        rows.iter()
+            .any(|(body, path)| body == "renamed-tail" && path == &rotated_str),
+        "expected renamed-tail from {rotated_str}, got {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(body, path)| body == "new-1" && path == &live_str),
+        "expected new-1 from {live_str}, got {rows:?}"
+    );
+    assert!(pipeline.finalized.try_recv().is_err());
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let rec1 = state
+        .get_by_locator(&loc1)
+        .expect("rebound original active");
+    assert_eq!(rec1.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(rec1.committed_offset, 21);
+    assert_eq!(
+        rec1.advisory_path.stored_path_bytes(),
+        rotated_str.as_bytes()
+    );
+    let rec2 = state.get_by_locator(&loc2).expect("replacement active");
+    assert_eq!(rec2.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(rec2.committed_offset, 6);
+}
+
+/// Scenario: rename+recreate rotation occurs with multiline grouping holding an incomplete trailing entry and `batch.max_records: 1`.
+/// Guarantees: permanent EOF flushes the buffered multiline entry, handles sink stops cleanly, finalizes the rotated inode, and delivers records from the replacement inode.
+#[test]
+fn rename_recreate_rotation_flushes_multiline_and_handles_batch_stop() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"ENTRY 1\n  detail-a\nENTRY 2\n  detail-b");
+    fixture.config["framing"] = serde_json::json!({
+        "multiline": {
+            "line_start_pattern": "^ENTRY "
+        }
+    });
+    fixture.config["batch"] = serde_json::json!({
+        "max_records": 1,
+        "max_flush_period": "1h"
+    });
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .next("ENTRY 1\n  detail-a")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 19);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"ENTRY 3\n  detail-c\nENTRY 4\n").unwrap();
+
+    let bodies: Vec<String> = collect_rows(&pipeline, 2)
+        .into_iter()
+        .map(|(body, _)| body)
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b == "ENTRY 2\n  detail-b"),
+        "expected flushed multiline tail, got {bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b == "ENTRY 3\n  detail-c"),
+        "expected replacement multiline entry, got {bodies:?}"
+    );
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("multiline rotated inode finalized");
+
+    pipeline.shutdown();
+    pipeline.join();
+
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized multiline record");
+    assert_eq!(old.lifecycle_state, cp::LifecycleState::RotatedFinalized);
+    assert_eq!(old.committed_offset, 37);
+}
+
+/// Scenario: an active reader's descriptor is evicted, then rename+recreate replaces the path before reopen and before discovery completes.
+/// Guarantees: `scheduler::contain_disappearance` detaches the closed-handle reader without finalizing its `Active` checkpoint record, and the replacement inode is admitted and read.
+#[test]
+fn evicted_handle_rename_recreate_switches_and_keeps_old_active() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    for reprobe in ["20ms", "1h"] {
+        let mut fixture = Fixture::new(b"old-1\n");
+        fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": reprobe});
+        fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+        fixture.config["rotation"] = serde_json::json!({"rotate_wait": "50ms"});
+        let meta1 = std::fs::metadata(&fixture.path).unwrap();
+        let loc1 = cp::Locator::PosixDevIno {
+            dev: meta1.dev(),
+            ino: meta1.ino(),
+        };
+        let pipeline = Pipeline::start(&fixture, None);
+
+        pipeline.next("old-1").reply.send(true).unwrap();
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+        pipeline.eof.recv_timeout(LIMIT).expect("EOF before evict");
+
+        pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+        assert_eq!(pipeline.snapshot().0, 6);
+
+        let rotated = fixture.temp.path().join("app.log.1");
+        std::fs::rename(&fixture.path, &rotated).unwrap();
+        std::fs::write(&fixture.path, b"new-1\n").unwrap();
+        let meta2 = std::fs::metadata(&fixture.path).unwrap();
+        let loc2 = cp::Locator::PosixDevIno {
+            dev: meta2.dev(),
+            ino: meta2.ino(),
+        };
+
+        pipeline.next("new-1").reply.send(true).unwrap();
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+        pipeline.shutdown();
+        pipeline.join();
+
+        let store = fixture.open_store();
+        let state = store.state().unwrap();
+        let old_rec = state
+            .records()
+            .find(|r| r.locator == loc1)
+            .expect("evicted old inode record");
+        assert_eq!(old_rec.lifecycle_state, cp::LifecycleState::Active);
+        assert_eq!(old_rec.committed_offset, 6);
+        let new_rec = state.get_by_locator(&loc2).expect("new active record");
+        assert_eq!(new_rec.lifecycle_state, cp::LifecycleState::Active);
+        assert_eq!(new_rec.committed_offset, 6);
+    }
+}
+
+/// Scenario: the symlinked parent directory of the configured literal file is retargeted after handle eviction.
+/// Guarantees: `Transition::Replaced` checks `Source::parent_unchanged` and stops fail-closed instead of parking in discovery.
+#[test]
+fn parent_directory_replacement_stops_fail_closed() {
+    let mut fixture = Fixture::new(b"ignored\n");
+    let dir_a = fixture.temp.path().join("dir_a");
+    let dir_b = fixture.temp.path().join("dir_b");
+    std::fs::create_dir(&dir_a).unwrap();
+    std::fs::create_dir(&dir_b).unwrap();
+    std::fs::write(dir_a.join("app.log"), b"seed\n").unwrap();
+    std::fs::write(dir_b.join("app.log"), b"other\n").unwrap();
+    let alias = fixture.temp.path().join("current");
+    std::os::unix::fs::symlink(&dir_a, &alias).unwrap();
+    fixture.path = alias.join("app.log");
+    fixture.config["include"] = serde_json::json!([fixture.path]);
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("seed").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 5);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before retarget");
+
+    pipeline.send_worker_command(super::runtime_worker::Command::Evict);
+    assert_eq!(pipeline.snapshot().0, 5);
+
+    let tmp_alias = fixture.temp.path().join("next-current");
+    std::os::unix::fs::symlink(&dir_b, &tmp_alias).unwrap();
+    std::fs::rename(&tmp_alias, &alias).unwrap();
+
+    let error = pipeline
+        .join_result()
+        .expect_err("parent directory replacement must fail closed");
+    assert!(error.contains("Transition(Replaced)"), "{error}");
+    assert_eq!(fixture.saved_offset(), 5);
+}
+
+/// Scenario: shutdown drain arrives while a rotated descriptor is still pinned waiting out `rotate_wait`.
+/// Guarantees: the receiver reports incomplete drain while syncing committed progress and keeping the unfinalized record `Active`.
+#[test]
+fn shutdown_drain_during_rotating_reports_incomplete_drain() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"pre-1\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "1h"});
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    writer1.write_all(b"trailing-1\n").unwrap();
+    drop(writer1);
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+
+    let bodies: Vec<String> = collect_rows(&pipeline, 2)
+        .into_iter()
+        .map(|(body, _)| body)
+        .collect();
+    assert!(bodies.iter().any(|b| b == "trailing-1"));
+    assert!(bodies.iter().any(|b| b == "new-1"));
+    let _ = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("missing state established before shutdown");
+
+    pipeline.shutdown();
+    let error = pipeline
+        .join_result()
+        .expect_err("interrupted rotation must report drain failure");
+    assert!(error.contains("stopped before completing drain"), "{error}");
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old = state.get_by_locator(&loc1).expect("unfinalized old record");
+    assert_eq!(old.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(old.committed_offset, 17);
+}
+
+/// Scenario: an already-rotated file descriptor is truncated in place during `rotate_wait` under `rotation.on_truncate: fail`.
+/// Guarantees: truncation on a rotated descriptor does not masquerade as handle loss and instead stops fail-closed with `Transition(Shrunk)`.
+#[test]
+fn rotating_truncated_descriptor_obeys_on_truncate_fail() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"pre-1\n");
+    let clock = fixture.clock();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("pre-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let mut writer1 = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    let meta1 = writer1.metadata().unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    writer1.write_all(b"trailing-1\n").unwrap();
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+
+    let bodies: Vec<String> = collect_rows(&pipeline, 2)
+        .into_iter()
+        .map(|(body, _)| body)
+        .collect();
+    assert!(bodies.iter().any(|b| b == "trailing-1"));
+    assert!(bodies.iter().any(|b| b == "new-1"));
+    let _ = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed before truncate");
+
+    // Truncate the rotated inode and advance the clock to trigger the rotate_wait EOF recheck.
+    writer1.set_len(0).unwrap();
+    drop(writer1);
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+
+    let error = pipeline
+        .join_result()
+        .expect_err("rotated truncation under on_truncate=fail must fail closed");
+    assert!(error.contains("Transition(Shrunk)"), "{error}");
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old = state.get_by_locator(&loc1).expect("old record");
+    assert_eq!(old.committed_offset, 17);
+}
+
+/// Scenario: the checkpoint WAL suffers a partial write during rotation finalization (`UpdateProgress { finalize: true }`).
+/// Guarantees: `append_durable` resolves `PendingWrite` after retry backoff and finalizes the rotated record durably without data loss.
+#[test]
+fn append_durable_resolves_pending_write_on_rotation_finalize() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"old-1\n");
+    let clock = fixture.clock();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    fixture.config["retry"] = serde_json::json!({
+        "initial_backoff": "20ms",
+        "max_backoff": "20ms"
+    });
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+    pipeline.next("old-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"new-1\n").unwrap();
+
+    pipeline.next("new-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+    let old_file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed before partial write injection");
+
+    // Inject the partial WAL write after replacement admission settles so it hits finalize.
+    pipeline.send_worker_command(super::runtime_worker::Command::InjectPartialWrite(12));
+    let _ = pipeline.files_snapshot();
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("rotation finalized after pending write recovery"),
+        old_file_id
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let finalized = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized rotated record");
+    assert_eq!(
+        finalized.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(finalized.committed_offset, 6);
+}
+
+/// Scenario: a newly admitted file is renamed in-include and replaced at its original path before its first open.
+/// Guarantees: `Transition::Replaced` on an unvalidated reader does not stop the receiver; discovery re-admits the renamed file and admits the replacement.
+#[test]
+fn file_rotated_before_first_open_handled_by_discovery() {
+    let mut fixture = Fixture::new(b"first-1\n");
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("app.log*")]);
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let (gate_tx, gate_rx) = flume::bounded(1);
+    fixture.open_gate = Some((
+        fixture.path.clone(),
+        Arc::new(AtomicBool::new(false)),
+        gate_tx,
+    ));
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let release = gate_rx
+        .recv_timeout(LIMIT)
+        .expect("pause before first open");
+    let rotated = fixture.temp.path().join("app.log.1");
+    std::fs::rename(&fixture.path, &rotated).unwrap();
+    std::fs::write(&fixture.path, b"second-1\n").unwrap();
+    release.send(()).unwrap();
+
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("receive record");
+        seen.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["first-1", "second-1"]);
+
+    pipeline.shutdown();
+    pipeline.join();
+}
+
+/// Scenario: a file is truncated in place under `on_truncate: read_new` and concurrently renamed out of include with a new file created at the original path.
+/// Guarantees: preserving the open descriptor across the truncate reset drains post-truncate bytes from the rotated inode while discovery admits the replacement.
+#[test]
+fn truncate_read_new_preserves_open_descriptor_across_concurrent_rotation() {
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"before-1\nbefore-2\n");
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "50ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("before-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 9);
+    pipeline.next("before-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 18);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF before truncate");
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&fixture.path)
+            .unwrap();
+        f.write_all(b"after-trunc\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\n").unwrap();
+
+    assert_eq!(pipeline.truncated_reset.recv_timeout(LIMIT).unwrap(), 2);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("receive record");
+        seen.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["after-trunc", "replacement-1"]);
+    let _ = pipeline
+        .finalized
+        .recv_timeout(LIMIT)
+        .expect("rotated truncated file finalized after rotate_wait");
+
+    pipeline.shutdown();
+    pipeline.join();
+}
+
+/// Scenario: with `app.log*`, an evicted `app.log.1` rotates to `app.log.2` while already-tracked `app.log` rotates to `app.log.1`.
+/// Guarantees: `resolve_rebound()` clears the resident-replacement rebound so binding updates unblock and the evicted reader reopens `app.log.2` to drain unread bytes.
+#[test]
+fn chained_in_include_rotation_resolves_resident_rebound_and_drains_evicted_reader() {
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"cur-1\n");
+    let log1 = fixture.temp.path().join("app.log.1");
+    let log2 = fixture.temp.path().join("app.log.2");
+    std::fs::write(&log1, b"old-1\n").unwrap();
+    fixture.config["include"] = serde_json::json!([fixture.temp.path().join("app.log*")]);
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    let pipeline = Pipeline::start(&fixture, None);
+
+    let mut initial = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("initial record");
+        initial.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    initial.sort();
+    assert_eq!(initial, vec!["cur-1", "old-1"]);
+
+    pipeline.send_worker_command(super::runtime_worker::Command::EvictPath(log1.clone()));
+    let _ = pipeline.files_snapshot();
+
+    std::fs::rename(&log1, &log2).unwrap();
+    std::fs::rename(&fixture.path, &log1).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log2)
+        .unwrap()
+        .write_all(b"old-2\n")
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log1)
+        .unwrap()
+        .write_all(b"cur-2\n")
+        .unwrap();
+
+    let mut after = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline
+            .received
+            .recv_timeout(LIMIT)
+            .expect("post-rotation record after rebound resolution");
+        after.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline
+            .applied
+            .recv_timeout(LIMIT)
+            .expect("applied offset");
+    }
+    after.sort();
+    assert_eq!(after, vec!["cur-2", "old-2"]);
+
+    pipeline.shutdown();
+    pipeline.join();
+}
+
+/// Scenario: a missing file's `rotate_wait` expires and the read worker is about to halt it, while discovery observes reappearance in parallel before the cutoff rendezvous completes.
+/// Guarantees: the discovery-coordinated cutoff applies the reappearance evidence before deciding, cancels finalization instead of finalizing on stale evidence, and continues reading new bytes on the active record.
+#[test]
+fn finalization_cutoff_cancels_when_reappearance_arrives_before_cutoff() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+
+    let mut fixture = Fixture::new(b"line-1\n");
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "200ms"});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["rotation"] = serde_json::json!({"rotate_wait": "10s"});
+    let clock = fixture.clock();
+    let (cutoff_tx, cutoff_rx) = flume::bounded(1);
+    fixture.cutoff_gate = Some((Arc::new(AtomicBool::new(false)), cutoff_tx));
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline.next("line-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 7);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    let _file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed after two missing passes");
+    while pipeline.discovery.try_recv().is_ok() {}
+
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    let release = cutoff_rx
+        .recv_timeout(LIMIT)
+        .expect("read worker reached finalization cutoff");
+
+    // Reappear the file while the read worker is paused before requesting the cutoff,
+    // and wait for discovery to finish a pass so reappearance evidence is queued ahead
+    // of the cutoff rendezvous.
+    std::fs::rename(&outside, &fixture.path).unwrap();
+    let mut saw_pass_start = false;
+    loop {
+        match pipeline
+            .discovery
+            .recv_timeout(LIMIT)
+            .expect("discovery event")
+        {
+            DiscoveryEvent::Pass => saw_pass_start = true,
+            DiscoveryEvent::PassFinished if saw_pass_start => break,
+            DiscoveryEvent::PassFinished | DiscoveryEvent::DeliveryPaused => {}
+        }
+    }
+    release.send(()).unwrap();
+
+    // Appending new data to the reappeared file must be delivered on the still-Active record.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap()
+        .write_all(b"line-2\n")
+        .unwrap();
+    pipeline.next("line-2").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+    assert!(
+        pipeline.finalized.try_recv().is_err(),
+        "reappeared file must not be finalized"
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    assert_eq!(state.records().len(), 1);
+    let rec = state.records().next().unwrap();
+    assert_eq!(rec.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(rec.committed_offset, 14);
+}
+
+/// Scenario: an already-rotating file with a waiting replacement is truncated in place during `rotate_wait` under `limits.max_open_files: 1`, leaving an unterminated post-truncate tail.
+/// Guarantees: the truncate reset carries disappearance evidence and the rotation descriptor pin into epoch 2, preventing eviction by the replacement reader, flushing the unterminated tail at fresh permanent EOF, finalizing epoch 2, and then delivering the replacement file.
+#[test]
+fn truncate_read_new_on_rotating_file_preserves_pin_under_single_descriptor_limit() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"before-01234567890123456789\n");
+    let clock = fixture.clock();
+    fixture.config["limits"] = serde_json::json!({"max_open_files": 1});
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "10s"});
+    let meta1 = std::fs::metadata(&fixture.path).unwrap();
+    let loc1 = cp::Locator::PosixDevIno {
+        dev: meta1.dev(),
+        ino: meta1.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    pipeline
+        .next("before-01234567890123456789")
+        .reply
+        .send(true)
+        .unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 28);
+    pipeline.eof.recv_timeout(LIMIT).expect("EOF before rotate");
+
+    // Rename out of include and create replacement while max_open_files is 1.
+    let outside = fixture.temp.path().join("outside.log");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    std::fs::write(&fixture.path, b"replacement-1\n").unwrap();
+    let meta2 = std::fs::metadata(&fixture.path).unwrap();
+    let loc2 = cp::Locator::PosixDevIno {
+        dev: meta2.dev(),
+        ino: meta2.ino(),
+    };
+
+    // Wait until disappearance is confirmed and the rotated file holds the only pinned slot,
+    // while the replacement is admitted and waiting on descriptor capacity.
+    let old_file_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("disappearance confirmed on rotating file");
+    let deadline = Instant::now() + LIMIT;
+    while pipeline.registered_files().0.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replacement admission"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        pipeline.received.is_empty(),
+        "pinned rotated descriptor must block replacement under max_open_files=1"
+    );
+
+    // Drain stale EOF notifications before truncating the rotated inode below its committed offset
+    // with an unterminated post-truncate tail.
+    while pipeline.file_eof.try_recv().is_ok() {}
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&outside)
+            .unwrap();
+        f.write_all(b"post-trunc").unwrap();
+        f.sync_all().unwrap();
+    }
+    // Advance the synthetic clock past the 20ms EOF reprobe interval (still well under 10s rotate_wait).
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset on rotating file"),
+        2
+    );
+    // Wait until epoch 2 reads the post-truncate tail and reaches a fresh EOF before advancing clock.
+    let _ = pipeline
+        .file_eof
+        .recv_timeout(LIMIT)
+        .expect("fresh EOF on post-truncate epoch");
+    // The old EOF interval was cleared, so rotate_wait must not have fired immediately.
+    assert!(
+        pipeline.finalized.try_recv().is_err(),
+        "reset generation must observe a fresh rotate_wait interval"
+    );
+
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    pipeline.next("post-trunc").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 10);
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("rotating file finalized after flushing post-truncate tail"),
+        old_file_id
+    );
+
+    // Once the rotated handle retires and releases its pin, the waiting replacement runs.
+    pipeline.next("replacement-1").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let old_rec = state
+        .records()
+        .find(|r| r.locator == loc1)
+        .expect("finalized old record");
+    assert_eq!(
+        old_rec.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(old_rec.file_epoch, 2);
+    assert_eq!(old_rec.committed_offset, 10);
+    let new_rec = state
+        .records()
+        .find(|r| r.locator == loc2)
+        .expect("active replacement record");
+    assert_eq!(new_rec.lifecycle_state, cp::LifecycleState::Active);
+    assert_eq!(new_rec.committed_offset, 14);
+}
+
+/// Scenario: Under `batch.max_in_flight: 2`, a busy sibling file has queued records while another file enters `Truncating` and later `Finalizing`.
+/// Guarantees: Lifecycle barriers quiesce normal source work while draining the retained delivery window so the busy sibling cannot refill the window and starve truncate reset or rotation finalization.
+#[test]
+fn multi_in_flight_lifecycle_barriers_quiesce_busy_sibling() {
+    use otel_arrow_dfe_filelog_checkpoint as cp;
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut fixture = Fixture::new(b"target-initial-long-record\n");
+    fixture.multifile();
+    let clock = fixture.clock();
+    fixture.config["batch"]["max_records"] = 1.into();
+    fixture.config["batch"]["max_in_flight"] = 2.into();
+    fixture.config["reader"] = serde_json::json!({"eof_reprobe_interval": "20ms"});
+    fixture.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    fixture.config["rotation"] =
+        serde_json::json!({"on_truncate": "read_new", "rotate_wait": "10s"});
+    let busy = fixture.temp.path().join("busy.log");
+    std::fs::write(&busy, b"b0\n").unwrap();
+    let target_meta = std::fs::metadata(&fixture.path).unwrap();
+    let target_loc = cp::Locator::PosixDevIno {
+        dev: target_meta.dev(),
+        ino: target_meta.ino(),
+    };
+    let pipeline = Pipeline::start(&fixture, None);
+
+    // Deliver and commit initial lines from both files.
+    let mut initial = Vec::new();
+    for _ in 0..2 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        initial.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    initial.sort();
+    assert_eq!(initial, vec!["b0", "target-initial-long-record"]);
+    pipeline.wait_for_file_eofs(2);
+
+    // Phase 1: Truncating barrier with busy sibling under max_in_flight=2.
+    // Fill the 2-slot delivery window from busy.log first so target.log is guaranteed
+    // to detect truncation while the window is non-empty and busy.log still has queued lines.
+    append_file(&busy, b"b1\nb2\nb3\nb4\nb5\nb6\n");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    let rx1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let rx2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(rx1.body, "b1");
+    assert_eq!(rx2.body, "b2");
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 1]);
+
+    // Truncate target.log while the delivery window is full, then advance the EOF reprobe clock.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&fixture.path)
+            .unwrap();
+        f.write_all(b"t1\n").unwrap();
+        f.sync_all().unwrap();
+    }
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+
+    // Ack one batch at a time while holding the second slot. At most one extra busy batch can
+    // slip in before target.log takes its scheduler turn and latches Truncating; after that,
+    // quiescing keeps retained_item_counts at [1] instead of letting busy.log refill slot 2.
+    let mut held = std::collections::VecDeque::from([rx1, rx2]);
+    let mut seen_phase1 = Vec::new();
+    let mut quiesced_at_one = false;
+    for _ in 0..3 {
+        let front = held.pop_front().expect("held batch");
+        seen_phase1.push(front.body);
+        front.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+        // Synchronize with the worker loop: if busy.log were not quiesced, it would immediately
+        // refill the freed second in-flight slot before answering InspectRetained.
+        let retained = pipeline.retained_item_counts();
+        if retained == vec![1] && pipeline.received.is_empty() {
+            quiesced_at_one = true;
+            break;
+        }
+        held.push_back(pipeline.received.recv_timeout(LIMIT).unwrap());
+    }
+    assert!(
+        quiesced_at_one,
+        "Truncating barrier must quiesce busy sibling before draining all queued busy lines"
+    );
+
+    // Release the single held batch so the window empties and truncate reset completes.
+    let last_held = held.pop_front().expect("single held batch");
+    seen_phase1.push(last_held.body);
+    last_held.reply.send(true).unwrap();
+    let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("truncate reset completes under busy sibling"),
+        2
+    );
+    while seen_phase1.len() < 7 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        seen_phase1.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    seen_phase1.sort();
+    assert_eq!(seen_phase1, vec!["b1", "b2", "b3", "b4", "b5", "b6", "t1"]);
+
+    // Phase 2: Finalizing barrier with busy sibling under max_in_flight=2.
+    while pipeline.file_eof.try_recv().is_ok() {}
+    let outside = fixture.temp.path().join("outside.bak");
+    std::fs::rename(&fixture.path, &outside).unwrap();
+    let target_id = pipeline
+        .disappearance_confirmed
+        .recv_timeout(LIMIT)
+        .expect("target disappearance confirmed");
+
+    // Append an unterminated tail to the rotated file and wait specifically for the rotated
+    // reader's EOF after reading the tail (not busy.log's EOF) before advancing rotate_wait.
+    let _ = pipeline.registered_files();
+    while pipeline.file_eof.try_recv().is_ok() {}
+    append_file(&outside, b"tail-final");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    loop {
+        let path = pipeline
+            .file_eof
+            .recv_timeout(LIMIT)
+            .expect("rotated file EOF after tail");
+        if path == fixture.path {
+            break;
+        }
+    }
+
+    // Fill the 2-slot window from busy.log while queuing more busy lines behind it.
+    append_file(&busy, b"c1\nc2\nc3\nc4\nc5\nc6\n");
+    clock.send_modify(|now| *now += Duration::from_millis(50));
+    let cx1 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    let cx2 = pipeline.received.recv_timeout(LIMIT).unwrap();
+    assert_eq!(cx1.body, "c1");
+    assert_eq!(cx2.body, "c2");
+    assert_eq!(pipeline.retained_item_counts(), vec![1, 1]);
+
+    // Advance past rotate_wait while the window is full, then drain one batch at a time
+    // until target.log reaches Finalizing and quiesces busy.log at [1].
+    clock.send_modify(|now| *now += Duration::from_secs(11));
+    let mut held2 = std::collections::VecDeque::from([cx1, cx2]);
+    let mut seen_phase2 = Vec::new();
+    let mut quiesced_finalizing = false;
+    for _ in 0..4 {
+        let front = held2.pop_front().expect("held batch");
+        seen_phase2.push(front.body);
+        front.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+        let retained = pipeline.retained_item_counts();
+        if retained == vec![1] && pipeline.received.is_empty() {
+            quiesced_finalizing = true;
+            break;
+        }
+        held2.push_back(pipeline.received.recv_timeout(LIMIT).unwrap());
+    }
+    assert!(
+        quiesced_finalizing,
+        "Finalizing barrier must quiesce busy sibling before draining all queued busy lines"
+    );
+
+    // Release the held batch; target.log must flush its unterminated tail and finalize cleanly.
+    let last_held2 = held2.pop_front().expect("single held batch");
+    seen_phase2.push(last_held2.body);
+    last_held2.reply.send(true).unwrap();
+    let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+
+    while seen_phase2.len() < 7 {
+        let batch = pipeline.received.recv_timeout(LIMIT).unwrap();
+        seen_phase2.push(batch.body);
+        batch.reply.send(true).unwrap();
+        let _ = pipeline.applied.recv_timeout(LIMIT).unwrap();
+    }
+    assert_eq!(
+        pipeline
+            .finalized
+            .recv_timeout(LIMIT)
+            .expect("rotated file finalized under busy sibling"),
+        target_id
+    );
+    seen_phase2.sort();
+    assert_eq!(
+        seen_phase2,
+        vec!["c1", "c2", "c3", "c4", "c5", "c6", "tail-final"]
+    );
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture.open_store();
+    let state = store.state().unwrap();
+    let finalized = state
+        .records()
+        .find(|r| r.locator == target_loc)
+        .expect("finalized target record");
+    assert_eq!(
+        finalized.lifecycle_state,
+        cp::LifecycleState::RotatedFinalized
+    );
+    assert_eq!(finalized.file_epoch, 2);
+    assert_eq!(finalized.committed_offset, 13);
 }

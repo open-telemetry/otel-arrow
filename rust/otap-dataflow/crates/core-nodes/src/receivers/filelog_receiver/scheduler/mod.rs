@@ -33,6 +33,14 @@ use io::{Evidence, Validation};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub(crate) struct ReaderKey(u64, u64);
 
+/// Retired reader state returned by `Scheduler::discard_for_reset` so the worker can
+/// probe the replacement stream and carry disappearance evidence into the reset generation.
+pub(crate) struct DiscardedReader<H> {
+    pub lease: LeaseGuard,
+    pub handle: Option<H>,
+    pub disappearance: Disappearance,
+}
+
 /// Independent authority from composition. Clearing one cause cannot clear others.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Permission {
@@ -291,6 +299,21 @@ impl<I: ReaderIo> Scheduler<I> {
     /// a replacement identity. No source open or checkpoint write occurs here.
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit(&mut self, seed: ReaderSeed) -> Result<ReaderKey, RejectedSeed> {
+        self.admit_with_handle(seed, None, None, false)
+    }
+
+    /// Consume a committed admission capability, optionally preserving an already
+    /// validated open descriptor along with its disappearance evidence and rotation pin
+    /// (for example across an `on_truncate: read_new` reset so the reader keeps its
+    /// open rotated handle and cannot be evicted before finalization).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn admit_with_handle(
+        &mut self,
+        seed: ReaderSeed,
+        handle: Option<I::Handle>,
+        disappearance: Option<Disappearance>,
+        pinned: bool,
+    ) -> Result<ReaderKey, RejectedSeed> {
         use super::identity::decision::{Anchor, Decision};
         let decision_ok = match seed.decision {
             Decision::Resume(id) => id == seed.file_id,
@@ -318,11 +341,12 @@ impl<I: ReaderIo> Scheduler<I> {
             key
         });
         let id = key.0 as usize;
+        let locator = seed.lease.locator();
         let mut window = Window::empty();
         window.end = seed.offset;
         window.data[..seed.frontier.bytes().len()].copy_from_slice(seed.frontier.bytes());
         let evidence = Evidence {
-            locator: seed.lease.locator(),
+            locator,
             fingerprint: seed.fingerprint,
             fingerprint_offset: self.fingerprint_offset,
             applied_offset: seed.offset,
@@ -334,14 +358,34 @@ impl<I: ReaderIo> Scheduler<I> {
             },
             applied_guard: window.guard(),
         };
+        // Only retain the preserved handle when a descriptor slot and clock tick are available.
+        let preserved = handle
+            .filter(|_| self.resident.len() < self.limits.descriptors && self.clock < u64::MAX);
+        let disappearance = match disappearance {
+            Some(carried) => carried.into_reset_generation(preserved.as_ref().map(|_| locator)),
+            None => {
+                let mut fresh = Disappearance::default();
+                if preserved.is_some() {
+                    fresh.validated_locator = Some(locator);
+                }
+                fresh
+            }
+        };
+        let mut last_service = 0;
+        if preserved.is_some() {
+            self.clock += 1;
+            last_service = self.clock;
+            let _ = self.resident.insert((last_service, id));
+        }
+        let pinned = preserved.is_some() && (pinned || disappearance.is_missing());
         self.readers[id] = Some(Reader {
             key,
             file_id: seed.file_id,
             epoch: seed.epoch,
             resume: seed.resume,
             evidence,
-            handle: None,
-            disappearance: Disappearance::default(),
+            handle: preserved,
+            disappearance,
             validation: None,
             partial: None,
             window,
@@ -351,8 +395,8 @@ impl<I: ReaderIo> Scheduler<I> {
             service: 0,
             record_start: seed.offset,
             failures: 0,
-            last_service: 0,
-            pinned: false,
+            last_service,
+            pinned,
             read_state: ReadState::Running,
             awaiting_slot_after_open: false,
             lease: seed.lease,
@@ -399,6 +443,14 @@ impl<I: ReaderIo> Scheduler<I> {
         r.evidence.applied_offset = record.committed_offset;
         r.evidence.applied_guard = record.committed_frontier_guard;
         Ok(())
+    }
+
+    /// Returns whether a live reader's descriptor is currently lifecycle-pinned.
+    pub(crate) fn is_pinned(&self, key: ReaderKey) -> bool {
+        self.readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reader| reader.key == key && reader.pinned)
     }
 
     /// Protect a validated descriptor from eviction; this does not stop reads.
@@ -463,6 +515,265 @@ impl<I: ReaderIo> Scheduler<I> {
         self.remove_reader(key, sink, cp::FramingResume::Clean)
     }
 
+    /// Unregister a reader after all open, retained, and carry-over progress has been
+    /// applied, discarding any speculative unfinished partial state (for example on
+    /// `on_truncate: read_new` reset). Returns the held lease and any resident handle
+    /// for replacement evidence probing.
+    pub(crate) fn discard_for_reset<C: Fn() -> Instant>(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut batch::Batcher<C>,
+        applied_resume: cp::FramingResume,
+    ) -> Result<DiscardedReader<I::Handle>, LifecycleRefusal> {
+        let _ = self.removable_reader(key)?;
+        self.remove_reader_with_handle(key, sink, applied_resume)
+    }
+
+    /// Move a running reader parked on a timer back to the ready queue immediately.
+    pub(crate) fn wake_reader(&mut self, key: ReaderKey) {
+        let Some(reader) = self
+            .readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .filter(|reader| reader.key == key && reader.read_state == ReadState::Running)
+        else {
+            return;
+        };
+        let id = reader.key.0 as usize;
+        let before = self.deadlines.len();
+        self.deadlines.retain(|(_, entry)| *entry != id);
+        if self.deadlines.len() != before && !self.ready.contains(&id) {
+            self.ready.push_front(id);
+        }
+    }
+
+    /// Freeze a validated resident reader at the permanent-EOF cancellation cutoff so
+    /// no later source read or discovery update can alter its terminal frontier before
+    /// D17 framing and retirement complete.
+    pub(crate) fn halt_for_finalization(&mut self, key: ReaderKey) -> Result<(), LifecycleRefusal> {
+        if self.terminal.is_some() {
+            return Err(LifecycleRefusal::Stopped);
+        }
+        let reader = self.reader_mut(key)?;
+        if reader.handle.is_none() {
+            return Err(LifecycleRefusal::NotResident);
+        }
+        if reader.disappearance.validated_locator.is_none() {
+            return Err(LifecycleRefusal::UnvalidatedHandle);
+        }
+        reader.read_state = ReadState::Halted;
+        let id = key.0 as usize;
+        self.ready.retain(|entry| *entry != id);
+        self.waiting.retain(|entry| *entry != id);
+        self.blocked.retain(|entry| *entry != id);
+        self.probe_deferred.retain(|entry| *entry != id);
+        self.deadlines.retain(|(_, entry)| *entry != id);
+        if self
+            .probe_waiter
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == id)
+        {
+            drop(self.probe_waiter.take());
+            self.probe_ready = false;
+        }
+        if let Some((selected, after)) = self.selecting.as_mut() {
+            if *selected == id {
+                self.selecting = None;
+            } else if after.is_some_and(|(_, victim)| victim == id) {
+                *after = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Recheck a resident reader's held descriptor against EOF while discovery is
+    /// synchronized at the cancellation cutoff, halting it only if disappearance
+    /// and EOF inactivity still hold and no unread bytes exist.
+    pub(crate) fn confirm_permanent_eof(
+        &mut self,
+        key: ReaderKey,
+        rotation: &super::config::Rotation,
+        mut cancel: impl FnMut() -> bool,
+    ) -> Result<bool, LifecycleRefusal> {
+        if self.terminal.is_some() {
+            return Err(LifecycleRefusal::Stopped);
+        }
+        let id = usize::try_from(key.0).map_err(|_| LifecycleRefusal::UnknownReader)?;
+        let Some(reader) = self.readers.get_mut(id).and_then(Option::as_mut) else {
+            return Err(LifecycleRefusal::UnknownReader);
+        };
+        if reader.key != key {
+            return Err(LifecycleRefusal::UnknownReader);
+        }
+        if reader.read_state != ReadState::Running
+            || !reader
+                .disappearance
+                .discovery_and_eof_inactivity_met(rotation)
+        {
+            return Ok(false);
+        }
+        let Some(handle) = reader.handle.as_ref() else {
+            return Ok(false);
+        };
+        let expected_locator = reader.evidence.locator;
+        let window_end = reader.window.end;
+        let min_size = window_end.max(reader.evidence.resume_end);
+        let probe = self.io.metadata(handle, &mut cancel);
+        match probe {
+            Ok((locator, size)) if locator == expected_locator && size == window_end => {
+                self.halt_for_finalization(key)?;
+                Ok(true)
+            }
+            Ok((locator, size)) if locator == expected_locator && size > window_end => {
+                reader.disappearance.observe_growth();
+                reader.check_size = false;
+                self.wake_reader(key);
+                Ok(false)
+            }
+            Ok((locator, size)) if locator != expected_locator || size < min_size => {
+                reader.check_size = true;
+                self.wake_reader(key);
+                Ok(false)
+            }
+            Ok(_) | Err(_) => {
+                self.wake_reader(key);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Returns whether a live reader currently has an evicted descriptor.
+    pub(crate) fn is_reader_evicted(&self, key: ReaderKey) -> bool {
+        self.readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reader| reader.key == key && reader.disappearance.is_evicted())
+    }
+
+    /// Returns whether a reader has never completed its first validated open.
+    pub(crate) fn is_reader_unvalidated(&self, key: ReaderKey) -> bool {
+        self.readers
+            .get(key.0 as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|reader| {
+                reader.key == key && reader.disappearance.validated_locator.is_none()
+            })
+    }
+
+    /// Override the monotonic clock used to timestamp first EOF observations in tests.
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(crate) fn set_eof_clock(&mut self, clock: Box<dyn Fn() -> Instant>) {
+        self.eof_clock = clock;
+    }
+
+    /// Flush any pending unterminated or buffered multiline record after confirmed
+    /// rotation EOF. Returns `Ok(true)` once terminal framing is complete, or
+    /// `Ok(false)` when the sink stops and requires delivery/Ack before continuing.
+    pub(crate) fn complete_permanent_eof(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut impl BatchSink,
+    ) -> Result<bool, Reason> {
+        if let Some(fault) = self.terminal {
+            return Err(Reason::Terminal(fault));
+        }
+        if sink.failed() {
+            self.terminal = Some(Fault::SinkRejected);
+            return Err(Reason::Terminal(Fault::SinkRejected));
+        }
+        let id = key.0 as usize;
+        if self
+            .readers
+            .get(id)
+            .and_then(Option::as_ref)
+            .is_none_or(|reader| reader.key != key)
+        {
+            return Err(Reason::Terminal(Fault::SourceContract));
+        }
+        let mut reader = self.readers[id].take().expect("checked reader");
+        let result = (|| {
+            if reader.partial.is_none() {
+                return Ok(true);
+            }
+            loop {
+                if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
+                    if sink.failed() {
+                        self.terminal = Some(Fault::SinkRejected);
+                        return Err(Reason::Terminal(Fault::SinkRejected));
+                    }
+                    self.sink_stopped = true;
+                    return Ok(false);
+                }
+                let step = reader
+                    .partial
+                    .as_mut()
+                    .expect("checked partial")
+                    .complete_permanent_eof(&mut self.matcher);
+                let (frame, complete) = match step {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        reader.read_state = ReadState::Halted;
+                        return Err(Reason::Framing(error));
+                    }
+                };
+                let mut flow = Flow::Continue;
+                if let Some(frame) = frame {
+                    let end = frame.range().end;
+                    let boundary = match reader
+                        .partial
+                        .as_ref()
+                        .expect("checked partial")
+                        .boundary(end)
+                    {
+                        Ok(boundary) => boundary,
+                        Err(fault) => {
+                            self.terminal = Some(fault);
+                            return Err(Reason::Terminal(fault));
+                        }
+                    };
+                    if frame.complete_record() {
+                        reader.record_start = end;
+                        reader.resume = cp::FramingResume::Clean;
+                    }
+                    let output = Output {
+                        file_id: reader.file_id,
+                        key: reader.key,
+                        epoch: reader.epoch,
+                        frame,
+                        frontier: boundary.checkpoint_window(),
+                    };
+                    match sink.offer(output) {
+                        Ok(next_flow) => {
+                            if sink.failed() {
+                                self.terminal = Some(Fault::SinkRejected);
+                                return Err(Reason::Terminal(Fault::SinkRejected));
+                            }
+                            flow = next_flow;
+                        }
+                        Err(rejected) => {
+                            self.rejected = Some(rejected.output);
+                            self.sink_stopped = true;
+                            self.terminal = Some(Fault::SinkRejected);
+                            return Err(Reason::Terminal(Fault::SinkRejected));
+                        }
+                    }
+                }
+                if flow == Flow::Stop {
+                    self.sink_stopped = true;
+                }
+                if complete {
+                    self.release_slot(id, &mut reader);
+                    return Ok(true);
+                }
+                if flow == Flow::Stop {
+                    return Ok(false);
+                }
+            }
+        })();
+        self.readers[id] = Some(reader);
+        result
+    }
+
     fn removable_reader(&self, key: ReaderKey) -> Result<&Reader<I::Handle>, LifecycleRefusal> {
         let reader = self
             .readers
@@ -492,6 +803,16 @@ impl<I: ReaderIo> Scheduler<I> {
         sink: &mut batch::Batcher<C>,
         applied_resume: cp::FramingResume,
     ) -> Result<LeaseGuard, LifecycleRefusal> {
+        let discarded = self.remove_reader_with_handle(key, sink, applied_resume)?;
+        Ok(discarded.lease)
+    }
+
+    fn remove_reader_with_handle<C: Fn() -> Instant>(
+        &mut self,
+        key: ReaderKey,
+        sink: &mut batch::Batcher<C>,
+        applied_resume: cp::FramingResume,
+    ) -> Result<DiscardedReader<I::Handle>, LifecycleRefusal> {
         // Both callers checked the key and lifecycle preconditions on this worker.
         // Unregister is the last fallible step and checks all accepted batch work.
         let reader = self.readers[key.0 as usize]
@@ -530,14 +851,18 @@ impl<I: ReaderIo> Scheduler<I> {
         }
         let mut reader = self.readers[id].take().expect("validated reader");
         let _ = self.resident.remove(&(reader.last_service, id));
-        drop(reader.handle.take());
+        let handle = reader.handle.take();
         // Drops allocations before handing the reservation to another reader.
         self.release_slot(id, &mut reader);
         if let Some(generation) = key.1.checked_add(1) {
             self.free.push(ReaderKey(key.0, generation));
         }
         self.resources_changed();
-        Ok(reader.lease)
+        Ok(DiscardedReader {
+            lease: reader.lease,
+            handle,
+            disappearance: reader.disappearance,
+        })
     }
 
     fn new(

@@ -2,24 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    config::{PathPolicy, ValidatedInputs},
+    config::{PathPolicy, Rotation, TruncatePolicy, ValidatedInputs},
     delivery::{Attempt, CheckpointOutcome, Correlation, Delivery, RetainedBatch, SendOutcome},
     discovery::{
-        Observation, ProbeBudget, ScanCompletion, ScanLimits, ScanReason, Scanner,
+        BindingScope, Observation, ProbeBudget, ScanCompletion, ScanLimits, ScanReason, Scanner,
         VerificationError,
         reconcile::{
-            AdmissionChange, AdmissionError, BindingRole, IdentityFeedback, OfferToken,
-            ReconcileLimits, Reconciler, Replacement, TrackedFile, TrackedId,
+            AdmissionChange, AdmissionError, BindingRole, Evidence, IdentityFeedback, OfferToken,
+            PassSummary, ReconcileLimits, Reconciler, Replacement, TrackedFile, TrackedId,
         },
     },
     identity::{
         Admission, AssociationScan, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
-        PreparedAdmission,
+        PreparedAdmission, ReaderSeed,
         decision::{Anchor, Context, Decision},
-        lease::{LeaseError, LeaseRegistry},
+        lease::{LeaseError, LeaseGuard, LeaseRegistry},
     },
     scheduler::{
-        Permission, ReaderKey, Reason, Scheduler,
+        BatchSink, Disappearance, LifecycleRefusal, Permission, ReaderKey, Reason, Scheduler,
+        Transition,
         batch::Batcher,
         io::{LinuxIo, ReaderIo},
     },
@@ -29,16 +30,20 @@ use super::{
 };
 use futures::FutureExt;
 use otel_arrow_dfe_engine::control::CallData;
-use otel_arrow_dfe_filelog_checkpoint::FileId;
+use otel_arrow_dfe_filelog_checkpoint::{self as cp, FileId, store::Durability};
 use smallvec::SmallVec;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::CString,
     fs::File,
+    io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Wake, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -76,6 +81,10 @@ pub(super) enum Command {
     CheckReopen(flume::Sender<Result<(), FileAccessError>>),
     #[cfg(test)]
     Evict,
+    #[cfg(test)]
+    EvictPath(PathBuf),
+    #[cfg(test)]
+    InjectPartialWrite(usize),
     Sent(Correlation, SendOutcome),
     Completion(CallData, bool),
 }
@@ -97,19 +106,12 @@ impl Source {
         scanner.open_reserved(&self.path, || self.pin(cancel), || cancel.is_cancelled())
     }
 
-    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+    fn open_verified_parent(&self) -> Result<File, FileAccessError> {
         let parent = self.path.parent().ok_or(FileAccessError::InvalidName)?;
-        let name = CString::new(
-            self.path
-                .file_name()
-                .ok_or(FileAccessError::InvalidName)?
-                .as_bytes(),
-        )
-        .map_err(|_| FileAccessError::InvalidName)?;
         use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
         // The lexical root may be an alias. Check that it still names the
         // discovered directory, then pin the verified physical parent without
-        // following any replacement symlink. Open the leaf relative to that fd.
+        // following any replacement symlink.
         if parent != self.resolved_parent {
             let current_parent = FileLocator::from_metadata(&std::fs::metadata(parent)?);
             if current_parent != self.parent_locator {
@@ -133,6 +135,23 @@ impl Source {
                 actual: opened_parent,
             });
         }
+        Ok(directory)
+    }
+
+    /// Returns whether the verified parent directory still has the locator observed at discovery.
+    fn parent_unchanged(&self) -> bool {
+        self.open_verified_parent().is_ok()
+    }
+
+    fn pin(&self, cancel: &Cancellation) -> Result<PinnedSource, FileAccessError> {
+        let name = CString::new(
+            self.path
+                .file_name()
+                .ok_or(FileAccessError::InvalidName)?
+                .as_bytes(),
+        )
+        .map_err(|_| FileAccessError::InvalidName)?;
+        let directory = self.open_verified_parent()?;
         PinnedSource::open_at(
             &directory,
             &name,
@@ -152,6 +171,7 @@ pub(super) struct DiscoveryState {
 
 struct Member {
     source: Source,
+    replacement: Replacement,
     token: OfferToken,
 }
 
@@ -159,6 +179,126 @@ pub(super) struct Offer {
     members: SmallVec<[Member; 1]>,
     state: Box<DiscoveryState>,
     reply: oneshot::Sender<Box<DiscoveryState>>,
+}
+
+/// Owned snapshot of one ordered reconciler callback event crossing from discovery
+/// to the read/checkpoint worker.
+pub(super) enum OwnedEvidence {
+    CoverageLost(ScanReason),
+    ParentChanged(TrackedId),
+    RootChanged(PathBuf),
+    Present(TrackedId),
+    Validated {
+        file: TrackedId,
+        observation: Observation,
+        at_live_reader_binding: bool,
+    },
+    Excluded(TrackedId),
+    Disappeared(TrackedId),
+    Completed(PassSummary),
+}
+
+impl OwnedEvidence {
+    fn from_evidence(evidence: &Evidence<'_>) -> Self {
+        match evidence {
+            Evidence::CoverageLost(reason) => Self::CoverageLost(*reason),
+            Evidence::ParentChanged(id) => Self::ParentChanged(*id),
+            Evidence::RootChanged(path) => Self::RootChanged((*path).to_path_buf()),
+            Evidence::Present(id) => Self::Present(*id),
+            Evidence::Validated {
+                file,
+                observation,
+                at_live_reader_binding,
+            } => Self::Validated {
+                file: *file,
+                // Disappearance tracking inspects only path, locator, and size; skip fingerprint copy.
+                observation: Observation {
+                    path: observation.path.clone(),
+                    locator: observation.locator,
+                    size: observation.size,
+                    modified: None,
+                    fingerprint: Vec::new(),
+                    reason: None,
+                    errno: None,
+                },
+                at_live_reader_binding: *at_live_reader_binding,
+            },
+            Evidence::Excluded(id) => Self::Excluded(*id),
+            Evidence::Disappeared(id) => Self::Disappeared(*id),
+            Evidence::Completed(summary) => Self::Completed(*summary),
+        }
+    }
+
+    fn as_evidence(&self) -> Evidence<'_> {
+        match self {
+            Self::CoverageLost(reason) => Evidence::CoverageLost(*reason),
+            Self::ParentChanged(id) => Evidence::ParentChanged(*id),
+            Self::RootChanged(path) => Evidence::RootChanged(path.as_path()),
+            Self::Present(id) => Evidence::Present(*id),
+            Self::Validated {
+                file,
+                observation,
+                at_live_reader_binding,
+            } => Evidence::Validated {
+                file: *file,
+                observation,
+                at_live_reader_binding: *at_live_reader_binding,
+            },
+            Self::Excluded(id) => Evidence::Excluded(*id),
+            Self::Disappeared(id) => Evidence::Disappeared(*id),
+            Self::Completed(summary) => Evidence::Completed(*summary),
+        }
+    }
+}
+
+pub(super) struct PassHandoff {
+    generation: u64,
+    events: Vec<OwnedEvidence>,
+    state: Box<DiscoveryState>,
+    reply: oneshot::Sender<Box<DiscoveryState>>,
+}
+
+struct DiscoveryCutoff {
+    requested: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl DiscoveryCutoff {
+    fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn request(&self) -> u64 {
+        let seq = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify.notify_one();
+        seq
+    }
+
+    fn latest(&self) -> u64 {
+        self.requested.load(Ordering::Acquire)
+    }
+}
+
+pub(super) enum DiscoveryHandoff {
+    Evidence(Vec<OwnedEvidence>),
+    Pass(PassHandoff),
+    Offer(Box<Offer>),
+    Cutoff {
+        seq: u64,
+        release: oneshot::Sender<()>,
+    },
+}
+
+enum ReconcileUpdate {
+    SetState {
+        id: TrackedId,
+        active: bool,
+        resident: bool,
+    },
+    Untrack(TrackedId),
 }
 
 // Worker-only. Plans correspond to the leading members in discovery order.
@@ -222,7 +362,13 @@ impl Pending {
         #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
     ) -> Result<(), Failure> {
         let index = self.plans.len();
-        let source = &self.offer.members[index].source;
+        let member = &self.offer.members[index];
+        let source = &member.source;
+        let context = if member.replacement != Replacement::Unrelated {
+            Context::Replacement
+        } else {
+            Context::Unrelated
+        };
         let open = || source.open(&mut self.offer.state.scanner, cancel);
         #[cfg(test)]
         let advancing = self.scan.as_ref().is_some_and(|scan| !scan.is_complete());
@@ -238,7 +384,7 @@ impl Pending {
                         locator: source.locator,
                         size: source.size,
                         fingerprint: &source.fingerprint,
-                        context: Context::Unrelated,
+                        context,
                     },
                     &intake.budget,
                     SystemTime::now(),
@@ -325,17 +471,20 @@ impl Pending {
         Ok(())
     }
 
-    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &mut self,
         owner: &mut IdentityOwner,
         next_tracked: &mut u64,
-        endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+        last_pass_generation: Option<u64>,
+        pending_reconcile_updates: &mut Vec<ReconcileUpdate>,
+        file_tracked_ids: &HashMap<FileId, TrackedId>,
+        endpoint: &mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
         cancel: &Cancellation,
         backoff: Duration,
         on_drain: impl FnMut(),
         #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
-    ) -> Result<Vec<CommittedAdmission>, Failure> {
+    ) -> Result<Vec<(TrackedId, CommittedAdmission)>, Failure> {
         let selected = owner.select_batch(std::mem::take(&mut self.plans))?;
         // A multi-member group consists only of net-new registrations.
         // Hence capacity can reject only a suffix, never a hole in the group.
@@ -346,6 +495,12 @@ impl Pending {
             self.commit = false;
             return Ok(Vec::new());
         }
+        apply_reconcile_updates(
+            &mut self.offer.state.reconcile,
+            last_pass_generation,
+            pending_reconcile_updates,
+        )?;
+        let mut tracked_ids = Vec::with_capacity(selected.ready.len());
         let mut changes = Vec::with_capacity(selected.ready.len());
         for (member, plan) in self.offer.members.iter().zip(&selected.ready) {
             let quarantine = matches!(
@@ -355,23 +510,58 @@ impl Pending {
                     ..
                 }
             );
-            changes.push(AdmissionChange {
-                token: member.token,
-                file: TrackedFile {
-                    id: TrackedId(*next_tracked),
-                    locator: member.source.locator,
-                    binding: Some(member.source.path.clone()),
-                    role: if quarantine {
+            let (tracked_id, replace_id, existing_view) = match plan.decision() {
+                Decision::Resume(existing_file_id) => {
+                    if let Some(&existing_id) = file_tracked_ids.get(&existing_file_id)
+                        && let Some(old) = self.offer.state.reconcile.tracked(existing_id)
+                    {
+                        (existing_id, None, Some((old.binding.clone(), old.role)))
+                    } else {
+                        let id = TrackedId(*next_tracked);
+                        *next_tracked =
+                            next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
+                        (id, None, None)
+                    }
+                }
+                Decision::Register { superseded, .. } => {
+                    let replace = superseded
+                        .and_then(|old_file_id| file_tracked_ids.get(&old_file_id))
+                        .copied()
+                        .filter(|old_id| self.offer.state.reconcile.tracked(*old_id).is_some());
+                    let id = TrackedId(*next_tracked);
+                    *next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
+                    (id, replace, None)
+                }
+                _ => {
+                    let id = TrackedId(*next_tracked);
+                    *next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
+                    (id, None, None)
+                }
+            };
+            let (binding, role) = match existing_view {
+                Some((old_binding, old_role)) => (old_binding, old_role),
+                None => (
+                    Some(member.source.path.clone()),
+                    if quarantine {
                         BindingRole::Unverified
                     } else {
                         BindingRole::Live
                     },
+                ),
+            };
+            tracked_ids.push(tracked_id);
+            changes.push(AdmissionChange {
+                token: member.token,
+                file: TrackedFile {
+                    id: tracked_id,
+                    locator: member.source.locator,
+                    binding,
+                    role,
                     active: !quarantine,
                     resident: !quarantine,
                 },
-                replace_id: None,
+                replace_id,
             });
-            *next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
         }
         let state = &mut self.offer.state;
         let mut outcomes = Vec::new();
@@ -402,7 +592,7 @@ impl Pending {
                 AdmissionError::Preflight(error) => Failure::from(error),
                 AdmissionError::Commit(error) => error,
             })?;
-        Ok(outcomes)
+        Ok(tracked_ids.into_iter().zip(outcomes).collect())
     }
 }
 
@@ -412,6 +602,7 @@ pub(super) struct ScannerSetup {
     interval: Duration,
     jitter: u8,
     delivery_paused: tokio::sync::watch::Receiver<bool>,
+    cutoff: Arc<DiscoveryCutoff>,
     #[cfg(test)]
     probe: Option<super::runtime_tests::Probe>,
 }
@@ -421,6 +612,7 @@ impl ScannerSetup {
         scanner: Scanner<PathPolicy>,
         settings: &ValidatedInputs,
         delivery_paused: tokio::sync::watch::Receiver<bool>,
+        cutoff: Arc<DiscoveryCutoff>,
         capacity_available: bool,
         admission_limit: usize,
     ) -> Result<Self, Failure> {
@@ -430,13 +622,14 @@ impl ScannerSetup {
         } else {
             None
         };
-        // A single literal has only one admissible stable binding. Do not allocate
-        // or reset the full wildcard candidate table on each literal lookup.
-        let population = if literal.is_some() { 1 } else { u64::MAX };
+        // A single literal can still rotate across tracked generations while draining
+        // predecessors, so keep tracked capacity at the configured limit while bounding
+        // per-pass candidate/offer scratch to one active literal target.
+        let candidate_cap = if literal.is_some() { 1 } else { u64::MAX };
         let mut reconcile = Reconciler::new(ReconcileLimits {
-            tracked: usize::try_from(config.limits.max_tracked_files.min(population))?,
-            pending: usize::try_from(config.limits.max_pending_candidates.min(population))?,
-            offers: usize::try_from(config.limits.max_open_files.min(population))?,
+            tracked: usize::try_from(config.limits.max_tracked_files)?,
+            pending: usize::try_from(config.limits.max_pending_candidates.min(candidate_cap))?,
+            offers: usize::try_from(config.limits.max_open_files.min(candidate_cap))?,
             path_bytes: ScanLimits::default().path_bytes,
             fingerprint_bytes: usize::try_from(config.identity.fingerprint_bytes)?,
         })?;
@@ -452,6 +645,7 @@ impl ScannerSetup {
             interval: config.discovery.reconcile_interval,
             jitter: u8::try_from(config.discovery.reconcile_jitter_percent)?,
             delivery_paused,
+            cutoff,
             #[cfg(test)]
             probe: None,
         })
@@ -506,11 +700,11 @@ impl Intake {
     /// A pressure transition wakes an idle worker even if it has no read deadline.
     fn wait(
         &mut self,
-        endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+        endpoint: &mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
         observations: bool,
         deadline: Option<Instant>,
         probe_ready: &tokio::sync::Notify,
-    ) -> Result<Option<Input<Offer, Command>>, super::workers::ChannelError> {
+    ) -> Result<Option<Input<DiscoveryHandoff, Command>>, super::workers::ChannelError> {
         futures::executor::block_on(async {
             tokio::select! {
                 biased;
@@ -525,9 +719,39 @@ impl Intake {
     }
 }
 
+fn acknowledge_cutoff(
+    cutoff: &DiscoveryCutoff,
+    acked: &mut u64,
+    channels: &Discovery<DiscoveryHandoff>,
+    cancel: &Cancellation,
+) -> bool {
+    let latest = cutoff.latest();
+    if latest <= *acked {
+        return true;
+    }
+    let (release, done) = oneshot::channel();
+    if channels
+        .observe(DiscoveryHandoff::Cutoff {
+            seq: latest,
+            release,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    *acked = latest;
+    futures::executor::block_on(async {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            _ = done => true,
+        }
+    })
+}
+
 pub(super) fn discover(
     setup: ScannerSetup,
-    channels: Discovery<Offer>,
+    channels: Discovery<DiscoveryHandoff>,
     intake: Intake,
     cancel: Cancellation,
 ) -> Result<(), Failure> {
@@ -537,9 +761,11 @@ pub(super) fn discover(
         interval,
         jitter,
         delivery_paused,
+        cutoff,
         #[cfg(test)]
         probe,
     } = setup;
+    let mut acked_cutoff = 0u64;
     let source_paused = || *intake.paused.borrow() || *delivery_paused.borrow();
     let source_cancelled = || cancel.is_cancelled() || source_paused();
     let discovery_ready = || {
@@ -553,7 +779,7 @@ pub(super) fn discover(
     };
     let mut generation = 0u64;
     let mut last_warning: Option<Instant> = None;
-    let mut last_replacement_warning: Option<Instant> = None;
+    let mut pass_events = Vec::<OwnedEvidence>::new();
     while !cancel.is_cancelled() {
         if !discovery_ready() {
             return Ok(());
@@ -561,6 +787,8 @@ pub(super) fn discover(
         generation = generation
             .checked_add(1)
             .ok_or("discovery generation exhausted")?;
+        let has_tracked = state.reconcile.stats(Duration::ZERO).tracked > 0;
+        pass_events.clear();
         state
             .reconcile
             .begin(generation, state.started.elapsed(), rand::random())?;
@@ -569,45 +797,122 @@ pub(super) fn discover(
             probe.discovery_pass();
         }
         let mut warning = None;
-        let completion = if let Some(file) = &state.literal {
-            // Keep literal lookup independent of unrelated directory entries.
-            let observed =
-                lookup_literal(&mut state.scanner, &intake.budget, source_cancelled, file);
-            match observed {
-                Ok(source) => {
-                    state.reconcile.observe(
-                        generation,
-                        &Observation {
-                            path: source.path,
-                            locator: Some(source.locator),
-                            size: Some(source.size),
-                            modified: None,
-                            fingerprint: source.fingerprint,
-                            reason: None,
-                            errno: None,
-                        },
-                        state.started.elapsed(),
-                        |_| {},
-                    )?;
-                    ScanCompletion {
-                        generation,
-                        complete: true,
-                        cancelled: false,
-                        observations: 1,
-                    }
+        let is_literal = state.literal.is_some();
+        let completion = if let Some(file) = state.literal.clone() {
+            // Keep literal lookup independent of unrelated directory entries while
+            // still reporting parent identity, missing-file, and root failures to Reconciler.
+            let mut observations = 0u64;
+            let mut complete = false;
+            let DiscoveryState {
+                scanner,
+                reconcile,
+                started,
+                ..
+            } = &mut *state;
+            match scanner.check_verification() {
+                Err(e) => {
+                    let reason = if matches!(e, VerificationError::Descriptors(..)) {
+                        ScanReason::DescriptorExhausted
+                    } else {
+                        ScanReason::VerificationUnavailable
+                    };
+                    warning = Some((reason, e.source_error().raw_os_error()));
                 }
-                Err(failure) => {
-                    warning = Some(failure);
-                    ScanCompletion {
-                        generation,
-                        complete: false,
-                        cancelled: cancel.is_cancelled(),
-                        observations: 0,
+                Ok(()) => match scanner.binding_batch(&intake.budget, source_cancelled) {
+                    Err(error) => {
+                        warning = Some((error.reason, error.errno));
+                        reconcile.apply_binding_batch_error(generation, &error, |event| {
+                            if has_tracked {
+                                pass_events.push(OwnedEvidence::from_evidence(&event));
+                            }
+                        })?;
                     }
-                }
+                    Ok(mut batch) => match batch.check_with_parent(&file, None) {
+                        Ok((check, _)) => {
+                            let obs = check.observation;
+                            let parent_loc = check.parent;
+                            let scope = check.scope;
+                            let at = started.elapsed();
+                            let mut observe_one =
+                                |observation: &Observation| -> Result<(), Failure> {
+                                    observations += 1;
+                                    reconcile.observe(generation, observation, at, |event| {
+                                        if has_tracked {
+                                            pass_events.push(OwnedEvidence::from_evidence(&event));
+                                        }
+                                    })?;
+                                    Ok(())
+                                };
+                            let mut observe_parent =
+                                |p_loc: Option<FileLocator>| -> Result<(), Failure> {
+                                    if let (Some(parent_path), Some(p_loc)) = (file.parent(), p_loc)
+                                    {
+                                        observe_one(&Observation {
+                                            path: parent_path.to_path_buf(),
+                                            locator: Some(p_loc),
+                                            size: None,
+                                            modified: None,
+                                            fingerprint: Vec::new(),
+                                            reason: Some(ScanReason::Directory),
+                                            errno: None,
+                                        })?;
+                                    }
+                                    Ok(())
+                                };
+                            match scope {
+                                BindingScope::Coverage => {
+                                    warning = Some((
+                                        obs.reason.unwrap_or(ScanReason::Coverage),
+                                        obs.errno,
+                                    ));
+                                    observe_one(obs)?;
+                                }
+                                BindingScope::ParentChanged => {
+                                    warning = Some((ScanReason::RootChanged, None));
+                                    observe_parent(parent_loc)?;
+                                }
+                                BindingScope::Binding => {
+                                    observe_parent(parent_loc)?;
+                                    if let Some(reason) = obs.reason
+                                        && !matches!(
+                                            reason,
+                                            ScanReason::Missing | ScanReason::Excluded
+                                        )
+                                    {
+                                        warning = Some((reason, obs.errno));
+                                    }
+                                    complete = parent_loc.is_some()
+                                        && matches!(
+                                            obs.reason,
+                                            None | Some(ScanReason::Missing | ScanReason::Excluded)
+                                        );
+                                    observe_one(obs)?;
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            warning = Some((reason, None));
+                        }
+                    },
+                },
+            }
+            if has_tracked
+                && !pass_events.is_empty()
+                && channels
+                    .observe(DiscoveryHandoff::Evidence(std::mem::take(&mut pass_events)))
+                    .is_err()
+            {
+                return Ok(());
+            }
+            ScanCompletion {
+                generation,
+                complete,
+                cancelled: cancel.is_cancelled() || source_paused(),
+                observations,
             }
         } else {
             let mut failed = None;
+            let mut closed = false;
             let DiscoveryState {
                 scanner,
                 reconcile,
@@ -622,14 +927,30 @@ pub(super) fn discover(
                         warning = Some((reason, observation.errno));
                     }
                     if let Err(error) =
-                        reconcile.observe(generation, observation, started.elapsed(), |_| {})
+                        reconcile.observe(generation, observation, started.elapsed(), |event| {
+                            if has_tracked {
+                                pass_events.push(OwnedEvidence::from_evidence(&event));
+                            }
+                        })
                     {
                         failed = Some(error);
                         return false;
                     }
                 }
+                if has_tracked
+                    && !pass_events.is_empty()
+                    && channels
+                        .observe(DiscoveryHandoff::Evidence(std::mem::take(&mut pass_events)))
+                        .is_err()
+                {
+                    closed = true;
+                    return false;
+                }
                 true
             });
+            if closed {
+                return Ok(());
+            }
             if let Some(error) = failed {
                 return Err(error.into());
             }
@@ -638,37 +959,84 @@ pub(super) fn discover(
         if !discovery_ready() {
             return Ok(());
         }
-        // Even an empty binding worklist must refresh required root context.
-        match state
-            .scanner
-            .binding_batch(&intake.budget, source_cancelled)
-        {
-            Ok(mut batch) => {
-                while let Some(id) = state.reconcile.next_binding_check() {
-                    if !discovery_ready() {
-                        return Ok(());
+        // Even an empty binding worklist must refresh required root context for wildcard scans.
+        // Literal probes already ran `binding_batch` above unless targeted checks were queued.
+        if !is_literal || state.reconcile.next_binding_check().is_some() {
+            match state
+                .scanner
+                .binding_batch(&intake.budget, source_cancelled)
+            {
+                Ok(mut batch) => {
+                    while let Some(id) = state.reconcile.next_binding_check() {
+                        if !discovery_ready() {
+                            return Ok(());
+                        }
+                        let request = state
+                            .reconcile
+                            .binding_request(id)
+                            .ok_or("missing binding request")?;
+                        let check = batch.check(request.path, request.parent)?;
+                        state.reconcile.apply_binding_check(
+                            generation,
+                            id,
+                            check,
+                            state.started.elapsed(),
+                            |event| {
+                                if has_tracked {
+                                    pass_events.push(OwnedEvidence::from_evidence(&event));
+                                }
+                            },
+                        )?;
                     }
-                    let request = state
+                }
+                Err(error) => {
+                    state
                         .reconcile
-                        .binding_request(id)
-                        .ok_or("missing binding request")?;
-                    let check = batch.check(request.path, request.parent)?;
-                    state.reconcile.apply_binding_check(
-                        generation,
-                        id,
-                        check,
-                        state.started.elapsed(),
-                        |_| {},
-                    )?;
+                        .apply_binding_batch_error(generation, &error, |event| {
+                            if has_tracked {
+                                pass_events.push(OwnedEvidence::from_evidence(&event));
+                            }
+                        })?
                 }
             }
-            Err(error) => state
-                .reconcile
-                .apply_binding_batch_error(generation, &error, |_| {})?,
         }
         let _ = state
             .reconcile
-            .finish(completion, state.started.elapsed(), |_| {})?;
+            .finish(completion, state.started.elapsed(), |event| {
+                if has_tracked {
+                    pass_events.push(OwnedEvidence::from_evidence(&event));
+                }
+            })?;
+        if has_tracked {
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.discovery_pass_finished();
+            }
+            let (reply, result) = oneshot::channel();
+            if channels
+                .observe(DiscoveryHandoff::Pass(PassHandoff {
+                    generation,
+                    events: std::mem::take(&mut pass_events),
+                    state,
+                    reply,
+                }))
+                .is_err()
+            {
+                return Ok(());
+            }
+            let decision = futures::executor::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    result = result => result.ok(),
+                }
+            });
+            let Some(returned) = decision else {
+                futures::executor::block_on(cancel.cancelled());
+                return Ok(());
+            };
+            state = returned;
+        }
         loop {
             if !discovery_ready() {
                 return Ok(());
@@ -682,10 +1050,6 @@ pub(super) fn discover(
                     break;
                 }
                 let candidate = offer.candidate;
-                if candidate.replacement != Replacement::Unrelated {
-                    skipped = Some((offer.token, IdentityFeedback::Rejected));
-                    break;
-                }
                 let source = match lookup_literal(
                     &mut state.scanner,
                     &intake.budget,
@@ -703,24 +1067,11 @@ pub(super) fn discover(
                 }
                 members.push(Member {
                     source,
+                    replacement: candidate.replacement,
                     token: offer.token,
                 });
             }
             if let Some((token, feedback)) = skipped {
-                // Rotation/lifecycle integration is not enabled by this stable-file slice.
-                if feedback == IdentityFeedback::Rejected
-                    && last_replacement_warning
-                        .is_none_or(|last| last.elapsed() >= DISCOVERY_WARNING_INTERVAL)
-                {
-                    last_replacement_warning = Some(Instant::now());
-                    otel_warn!(
-                        "filelog_receiver.discovery_failed",
-                        generation = generation,
-                        reason = "ReplacementUnsupported",
-                        errno = 0_i64,
-                        message = "Filelog ignored a replacement at an admitted path; this experimental receiver supports stable files only"
-                    );
-                }
                 state
                     .reconcile
                     .acknowledge(token, feedback, state.started.elapsed())?;
@@ -733,11 +1084,11 @@ pub(super) fn discover(
             }
             let (reply, result) = oneshot::channel();
             if channels
-                .observe(Offer {
+                .observe(DiscoveryHandoff::Offer(Box::new(Offer {
                     members,
                     state,
                     reply,
-                })
+                })))
                 .is_err()
             {
                 return Ok(());
@@ -776,10 +1127,39 @@ pub(super) fn discover(
                 message = "Filelog discovery could not verify or read its configured source"
             );
         }
+        if !acknowledge_cutoff(&cutoff, &mut acked_cutoff, &channels, &cancel) {
+            return Ok(());
+        }
         let delay = super::discovery::reconcile::reconcile_delay(interval, jitter, rand::random())
             .expect("validated reconciliation delay");
-        if cancel.wait(delay).is_err() {
-            return Ok(());
+        let wake_at = Instant::now() + delay;
+        loop {
+            if !acknowledge_cutoff(&cutoff, &mut acked_cutoff, &channels, &cancel) {
+                return Ok(());
+            }
+            let Some(remaining) = wake_at.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let notified = cutoff.notify.notified();
+            if cutoff.latest() > acked_cutoff {
+                continue;
+            }
+            let outcome = futures::executor::block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    _ = notified => Some(false),
+                    _ = futures_timer::Delay::new(remaining) => Some(true),
+                }
+            });
+            match outcome {
+                None => return Ok(()),
+                Some(true) => break,
+                Some(false) => continue,
+            }
         }
     }
     Ok(())
@@ -852,9 +1232,139 @@ fn startup_send(
     }
 }
 
+struct ReaderEntry {
+    file_id: FileId,
+    tracked_id: TrackedId,
+    epoch: u32,
+    locator: FileLocator,
+    lifecycle: ReaderLifecycle,
+}
+
+enum ReaderLifecycle {
+    Normal,
+    Truncating,
+    ConfirmingFinalization { cutoff_seq: u64 },
+    Finalizing { terminal_framed: bool },
+    Failing(String),
+}
+
+/// Incremental indexes of readers with active lifecycle transitions or confirmed
+/// rotation deadlines so normal bounded read turns stay O(1) instead of scanning
+/// all tracked readers.
+struct LifecycleQueues<K: Ord + Copy = ReaderKey> {
+    failing: BTreeSet<K>,
+    truncating: BTreeSet<K>,
+    absent_evicted: BTreeSet<K>,
+    confirming_finalization: BTreeSet<K>,
+    finalizing: BTreeSet<K>,
+    confirmed_missing: BTreeSet<K>,
+}
+
+impl<K: Ord + Copy> Default for LifecycleQueues<K> {
+    fn default() -> Self {
+        Self {
+            failing: BTreeSet::new(),
+            truncating: BTreeSet::new(),
+            absent_evicted: BTreeSet::new(),
+            confirming_finalization: BTreeSet::new(),
+            finalizing: BTreeSet::new(),
+            confirmed_missing: BTreeSet::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy> LifecycleQueues<K> {
+    fn remove(&mut self, key: K) {
+        let _ = self.failing.remove(&key);
+        let _ = self.truncating.remove(&key);
+        let _ = self.absent_evicted.remove(&key);
+        let _ = self.confirming_finalization.remove(&key);
+        let _ = self.finalizing.remove(&key);
+        let _ = self.confirmed_missing.remove(&key);
+    }
+
+    fn mark_failing(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.failing.insert(key);
+    }
+
+    fn mark_truncating(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.truncating.insert(key);
+    }
+
+    fn mark_confirming(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.confirming_finalization.insert(key);
+    }
+
+    fn mark_finalizing(&mut self, key: K) {
+        self.remove(key);
+        let _ = self.finalizing.insert(key);
+    }
+
+    fn sync_disappearance(&mut self, key: K, is_normal: bool, disappearance: &Disappearance) {
+        if is_normal && disappearance.has_closed_handle_absence() {
+            let _ = self.absent_evicted.insert(key);
+        } else {
+            let _ = self.absent_evicted.remove(&key);
+        }
+        if is_normal && disappearance.is_confirmed_missing() && !disappearance.is_evicted() {
+            let _ = self.confirmed_missing.insert(key);
+        } else {
+            let _ = self.confirmed_missing.remove(&key);
+        }
+    }
+}
+
+struct PendingTruncateProbe {
+    file_id: FileId,
+    tracked_id: TrackedId,
+    locator: FileLocator,
+    source: Source,
+    handle: Option<SourceFile>,
+    disappearance: Disappearance,
+    pinned: bool,
+    lease: LeaseGuard,
+    old_epoch: u32,
+    next_epoch: u32,
+    advisory_path: cp::AdvisoryPath,
+    retry_at: Instant,
+    attempts: u32,
+}
+
+fn is_not_found_error(error: &FileAccessError) -> bool {
+    error
+        .os_error()
+        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+fn is_transient_probe_error(error: &FileAccessError) -> bool {
+    if matches!(error, FileAccessError::PolicyUnavailable(_)) {
+        return true;
+    }
+    error.os_error().is_some_and(|e| {
+        matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+            || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+    })
+}
+
+fn truncate_probe_backoff(attempts: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = attempts.min(10);
+    initial.saturating_mul(1u32 << shift).min(max)
+}
+
+fn now_unix_nano() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX.into()) as u64
+}
+
 pub(super) fn run(
     startup: WorkerInputs,
-    mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
+    mut endpoint: ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
     scanner_tx: oneshot::Sender<ScannerSetup>,
     ready: oneshot::Sender<()>,
     mut intake: Intake,
@@ -886,13 +1396,7 @@ pub(super) fn run(
         }
         Instant::now()
     };
-    let batcher = Batcher::new(&settings, worker_now, || {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(u64::MAX.into()) as u64
-    });
+    let batcher = Batcher::new(&settings, worker_now, now_unix_nano);
     let mut delivery = Delivery::new(batcher, &settings)?;
     let sources = RefCell::new(HashMap::<ReaderKey, Source>::new());
     // Path matchers own mutable regex scratch, so each worker needs its own policy.
@@ -905,6 +1409,10 @@ pub(super) fn run(
     let open = |key| {
         let sources = sources.borrow();
         let source = sources.get(&key).ok_or(FileAccessError::InvalidName)?;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.before_open(&source.path);
+        }
         source.open(&mut validator.borrow_mut(), &cancel)
     };
     let io = LinuxIo(|key, _: &mut dyn FnMut() -> bool| open(key).map_err(Into::into));
@@ -916,12 +1424,25 @@ pub(super) fn run(
         worker_now(),
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
+    #[cfg(test)]
+    if let Some(clock) = probe.as_ref().and_then(|p| p.sync_clock.as_ref()) {
+        let now = clock.now.clone();
+        scheduler.set_eof_clock(Box::new(move || *now.borrow()));
+    }
+    let probe_initial_backoff = settings.settings().retry.initial_backoff;
+    let store_backoff = settings.settings().retry.max_backoff;
+    let rotation = &settings.settings().rotation;
+    let on_truncate = rotation.on_truncate;
+    let ignored_header_bytes = settings.settings().identity.ignored_header_bytes;
+    let fingerprint_bytes = settings.settings().identity.fingerprint_bytes as usize;
     let tracked_limit = usize::try_from(settings.settings().limits.max_tracked_files)?;
     let (discovery_pause, delivery_paused) = tokio::sync::watch::channel(false);
+    let cutoff = Arc::new(DiscoveryCutoff::new());
     let setup = ScannerSetup::new(
         scanner,
         &settings,
         delivery_paused,
+        Arc::clone(&cutoff),
         owner.state()?.records().len() < tracked_limit,
         owner.admission_limit(),
     )?;
@@ -947,6 +1468,13 @@ pub(super) fn run(
             .map(|clock| clock.now.clone());
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
+    let mut reader_entries = HashMap::<ReaderKey, ReaderEntry>::new();
+    let mut lifecycle = LifecycleQueues::<ReaderKey>::default();
+    let mut tracked_readers = HashMap::<TrackedId, ReaderKey>::new();
+    let mut file_tracked_ids = HashMap::<FileId, TrackedId>::new();
+    let mut pending_reconcile_updates = Vec::<ReconcileUpdate>::new();
+    let mut last_pass_generation: Option<u64> = None;
+    let mut pending_truncates = Vec::<PendingTruncateProbe>::new();
     let mut next_tracked = 0u64;
     let mut pending: Option<Pending> = None;
     let mut warnings = AdmissionWarnings::default();
@@ -1014,12 +1542,37 @@ pub(super) fn run(
                     && delivery.builder().builder.retained().is_some()),
         );
         let intake_allowed = permission.memory && !delivery.is_draining();
-        if intake_allowed
+        while intake_allowed
             && pending.is_none()
-            && let Some(offer) = endpoint.try_observation()
+            && let Some(handoff) = endpoint.try_observation()
         {
-            pending = Some(Pending::new(offer, now));
+            let mut ctx = HandoffContext {
+                last_pass_generation: &mut last_pass_generation,
+                pending_reconcile_updates: &mut pending_reconcile_updates,
+                owner: &mut owner,
+                scheduler: &mut scheduler,
+                delivery: &mut delivery,
+                reader_entries: &mut reader_entries,
+                lifecycle: &mut lifecycle,
+                tracked_readers: &tracked_readers,
+                pending_truncates: &mut pending_truncates,
+                sources: &sources,
+                budget: &intake.budget,
+                endpoint: &mut endpoint,
+                rotation,
+                store_backoff,
+                tracked_limit,
+                cancel: &cancel,
+                pending: &mut pending,
+                set_discovery_blocked: &mut set_discovery_blocked,
+                #[cfg(test)]
+                probe: probe.as_ref(),
+            };
+            if ctx.dispatch(handoff, now)? {
+                break;
+            }
         }
+        let intake_allowed = permission.memory && !delivery.is_draining();
         if intake_allowed
             && let Some(group) = pending.as_ref()
             && group.at <= now
@@ -1039,6 +1592,9 @@ pub(super) fn run(
                     group.register(
                         &mut owner,
                         &mut next_tracked,
+                        last_pass_generation,
+                        &mut pending_reconcile_updates,
+                        &file_tracked_ids,
                         &mut endpoint,
                         &cancel,
                         settings.settings().retry.max_backoff,
@@ -1093,14 +1649,17 @@ pub(super) fn run(
                             group.stale_admissions = 0;
                             group.commit = false;
                         }
-                        for (mut member, outcome) in
+                        for (mut member, (tracked_id, outcome)) in
                             group.offer.members.drain(..outcomes.len()).zip(outcomes)
                         {
                             match outcome {
                                 CommittedAdmission::Reader(seed) => {
                                     let id = seed.file_id;
+                                    let decision = seed.decision;
+                                    let locator = seed.lease.locator();
                                     let record =
                                         owner.state()?.get(&id).ok_or("missing registered file")?;
+                                    let epoch = record.file_epoch;
                                     let key = scheduler
                                         .admit(seed)
                                         .map_err(|_| "reader admission failed")?;
@@ -1110,16 +1669,41 @@ pub(super) fn run(
                                         .register(
                                             key,
                                             id,
-                                            record.file_epoch,
+                                            epoch,
                                             record.committed_offset,
                                             record.framing_resume,
                                             &record.advisory_path,
                                         )?;
                                     let _ = readers.insert(id, key);
+                                    let _ = tracked_readers.insert(tracked_id, key);
+                                    record_file_tracked_id(
+                                        &mut file_tracked_ids,
+                                        id,
+                                        tracked_id,
+                                        decision,
+                                    );
+                                    let _ = reader_entries.insert(
+                                        key,
+                                        ReaderEntry {
+                                            file_id: id,
+                                            tracked_id,
+                                            epoch,
+                                            locator,
+                                            lifecycle: ReaderLifecycle::Normal,
+                                        },
+                                    );
                                     member.source.fingerprint = Vec::new();
                                     let _ = sources.borrow_mut().insert(key, member.source);
                                 }
-                                CommittedAdmission::Quarantined { file_id, .. } => {
+                                CommittedAdmission::Quarantined {
+                                    decision, file_id, ..
+                                } => {
+                                    record_file_tracked_id(
+                                        &mut file_tracked_ids,
+                                        file_id,
+                                        tracked_id,
+                                        decision,
+                                    );
                                     warn_admission_blocked(
                                         &mut warnings,
                                         worker_now(),
@@ -1130,11 +1714,51 @@ pub(super) fn run(
                             }
                         }
                         if group.offer.members.is_empty() {
-                            let mut offer = group.offer;
-                            offer.state.reconcile.set_identity_capacity_available(
-                                owner.state()?.records().len() < tracked_limit,
-                            );
-                            let _ = offer.reply.send(offer.state);
+                            // During drain, cancel the handoff instead of publishing a reader
+                            // that will not start. Otherwise durable quarantine also returns it.
+                            if !delivery.is_draining() {
+                                let mut offer = group.offer;
+                                apply_reconcile_updates(
+                                    &mut offer.state.reconcile,
+                                    last_pass_generation,
+                                    &mut pending_reconcile_updates,
+                                )?;
+                                if let Some(pass_gen) = last_pass_generation {
+                                    HandoffContext {
+                                        last_pass_generation: &mut last_pass_generation,
+                                        pending_reconcile_updates: &mut pending_reconcile_updates,
+                                        owner: &mut owner,
+                                        scheduler: &mut scheduler,
+                                        delivery: &mut delivery,
+                                        reader_entries: &mut reader_entries,
+                                        lifecycle: &mut lifecycle,
+                                        tracked_readers: &tracked_readers,
+                                        pending_truncates: &mut pending_truncates,
+                                        sources: &sources,
+                                        budget: &intake.budget,
+                                        endpoint: &mut endpoint,
+                                        rotation,
+                                        store_backoff,
+                                        tracked_limit,
+                                        cancel: &cancel,
+                                        pending: &mut pending,
+                                        set_discovery_blocked: &mut set_discovery_blocked,
+                                        #[cfg(test)]
+                                        probe: probe.as_ref(),
+                                    }
+                                    .try_publish_rebinds(
+                                        &mut offer.state,
+                                        pass_gen,
+                                        now,
+                                    )?;
+                                }
+                                if !delivery.is_draining() {
+                                    offer.state.reconcile.set_identity_capacity_available(
+                                        owner.state()?.records().len() < tracked_limit,
+                                    );
+                                    let _ = offer.reply.send(offer.state);
+                                }
+                            }
                         } else {
                             pending = Some(group);
                         }
@@ -1144,15 +1768,544 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
+        if draining {
+            for pending_probe in pending_truncates.drain(..) {
+                pending_probe.lease.release()?;
+            }
+        }
+        let mut failing_pending = false;
+        if let Some(&key) = lifecycle.failing.first()
+            && let Some(sink) = delivery.builder_mut(now)
+        {
+            let epoch = reader_entries[&key].epoch;
+            failing_pending = true;
+            sink.builder.seal()?;
+            if sink.builder.retained().is_none() && !sink.unresolved(key, epoch) {
+                let reason = match &reader_entries[&key].lifecycle {
+                    ReaderLifecycle::Failing(reason) => reason.clone(),
+                    _ => unreachable!("checked failing reader"),
+                };
+                for pending_probe in pending_truncates.drain(..) {
+                    let _ = pending_probe.lease.release();
+                }
+                let _ = owner.sync_checkpoint()?;
+                return Err(reason.into());
+            }
+        }
+        let mut truncate_cancelled = false;
+        if !failing_pending && !draining {
+            let mut ready_probes: Vec<PendingTruncateProbe> = Vec::new();
+            if !lifecycle.truncating.is_empty()
+                && let Some(sink) = delivery.builder_mut(now)
+            {
+                let any_unresolved = lifecycle
+                    .truncating
+                    .iter()
+                    .any(|key| sink.unresolved(*key, reader_entries[key].epoch));
+                if any_unresolved {
+                    sink.builder.seal()?;
+                }
+                if sink.builder.retained().is_none() {
+                    let truncating_keys: Vec<ReaderKey> =
+                        lifecycle.truncating.iter().copied().collect();
+                    for key in truncating_keys {
+                        let epoch = reader_entries[&key].epoch;
+                        if sink.unresolved(key, epoch) {
+                            continue;
+                        }
+                        lifecycle.remove(key);
+                        let entry = reader_entries
+                            .remove(&key)
+                            .expect("checked truncating entry");
+                        let _ = readers.remove(&entry.file_id);
+                        let _ = tracked_readers.remove(&entry.tracked_id);
+                        let source = sources
+                            .borrow_mut()
+                            .remove(&key)
+                            .ok_or("missing truncating source")?;
+                        let record = owner
+                            .state()?
+                            .get(&entry.file_id)
+                            .ok_or("missing checkpoint")?;
+                        let old_epoch = record.file_epoch;
+                        let applied_resume = record.framing_resume;
+                        let advisory_path = record.advisory_path.clone();
+                        let next_epoch = old_epoch
+                            .checked_add(1)
+                            .ok_or("file epoch exhausted during truncate reset")?;
+                        let was_pinned = scheduler.is_pinned(key);
+                        let _ = scheduler.unpin(key);
+                        let discarded = scheduler
+                            .discard_for_reset(key, sink, applied_resume)
+                            .map_err(|e| format!("truncate reset retire: {e:?}"))?;
+                        ready_probes.push(PendingTruncateProbe {
+                            file_id: entry.file_id,
+                            tracked_id: entry.tracked_id,
+                            locator: entry.locator,
+                            source,
+                            handle: discarded.handle,
+                            disappearance: discarded.disappearance,
+                            pinned: was_pinned,
+                            lease: discarded.lease,
+                            old_epoch,
+                            next_epoch,
+                            advisory_path,
+                            retry_at: now,
+                            attempts: 0,
+                        });
+                    }
+                }
+            }
+            if delivery.builder().builder.retained().is_none()
+                && delivery.builder_mut(now).is_some()
+            {
+                let mut idx = 0;
+                while idx < pending_truncates.len() {
+                    if pending_truncates[idx].retry_at <= now {
+                        ready_probes.push(pending_truncates.swap_remove(idx));
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            for mut pending_probe in ready_probes {
+                if delivery.is_draining() {
+                    pending_probe.lease.release()?;
+                    continue;
+                }
+                let probed = match pending_probe.handle.as_ref() {
+                    Some(file) => Some(probe_truncated_stream(
+                        file,
+                        pending_probe.locator,
+                        ignored_header_bytes,
+                        fingerprint_bytes,
+                        &cancel,
+                    )),
+                    None => intake.budget.try_reserve().map(|_reservation| {
+                        pending_probe
+                            .source
+                            .open(&mut validator.borrow_mut(), &cancel)
+                            .and_then(|file| {
+                                let result = probe_truncated_stream(
+                                    &file,
+                                    pending_probe.locator,
+                                    ignored_header_bytes,
+                                    fingerprint_bytes,
+                                    &cancel,
+                                );
+                                if result.is_ok() {
+                                    pending_probe.handle = Some(file);
+                                }
+                                result
+                            })
+                    }),
+                };
+                match probed {
+                    None => {
+                        let delay = truncate_probe_backoff(
+                            pending_probe.attempts,
+                            probe_initial_backoff,
+                            store_backoff,
+                        );
+                        pending_probe.attempts = pending_probe.attempts.saturating_add(1);
+                        pending_probe.retry_at = now
+                            .checked_add(delay)
+                            .ok_or("truncate probe retry deadline overflow")?;
+                        pending_truncates.push(pending_probe);
+                    }
+                    Some(Ok((observed_size, new_fingerprint))) => {
+                        let op = cp::Operation::ResetAfterTruncate(cp::ResetAfterTruncate {
+                            file_id: pending_probe.file_id,
+                            expected_active_epoch: pending_probe.old_epoch,
+                            observed_truncated_size: observed_size,
+                            resulting_epoch: pending_probe.next_epoch,
+                            new_committed_offset: 0,
+                            new_framing_resume: cp::FramingResume::Clean,
+                            new_fingerprint: new_fingerprint.clone(),
+                            reset_time_unix_nano: now_unix_nano(),
+                            reason_code: 1,
+                        });
+                        if let Err(error) = append_durable(
+                            &mut owner,
+                            vec![op],
+                            &mut endpoint,
+                            store_backoff,
+                            || {
+                                begin_drain(
+                                    &mut scheduler,
+                                    &mut delivery,
+                                    &mut pending,
+                                    &mut set_discovery_blocked,
+                                    #[cfg(test)]
+                                    probe.as_ref(),
+                                );
+                            },
+                        ) {
+                            let _ = pending_probe.lease.release();
+                            for leftover in pending_truncates.drain(..) {
+                                let _ = leftover.lease.release();
+                            }
+                            return Err(error);
+                        }
+                        otel_warn!(
+                            "filelog_receiver.truncated_reset",
+                            old_epoch = pending_probe.old_epoch,
+                            new_epoch = pending_probe.next_epoch,
+                            observed_size = observed_size,
+                            message = "Filelog detected truncation under on_truncate=read_new and reset to offset 0"
+                        );
+                        #[cfg(test)]
+                        if let Some(probe) = &probe {
+                            probe.truncated_reset(pending_probe.next_epoch);
+                        }
+                        if delivery.is_draining() {
+                            pending_probe.lease.release()?;
+                            continue;
+                        }
+                        let seed = ReaderSeed {
+                            decision: Decision::Resume(pending_probe.file_id),
+                            file_id: pending_probe.file_id,
+                            epoch: pending_probe.next_epoch,
+                            offset: 0,
+                            resume: cp::FramingResume::Clean,
+                            frontier: cp::CommittedFrontierWindow::empty(),
+                            fingerprint: new_fingerprint,
+                            lease: pending_probe.lease,
+                        };
+                        let new_key = scheduler
+                            .admit_with_handle(
+                                seed,
+                                pending_probe.handle.take(),
+                                Some(pending_probe.disappearance),
+                                pending_probe.pinned,
+                            )
+                            .map_err(|_| "reader re-admission after truncate failed")?;
+                        delivery
+                            .builder_mut(now)
+                            .ok_or("batcher unavailable")?
+                            .register(
+                                new_key,
+                                pending_probe.file_id,
+                                pending_probe.next_epoch,
+                                0,
+                                cp::FramingResume::Clean,
+                                &pending_probe.advisory_path,
+                            )?;
+                        let _ = readers.insert(pending_probe.file_id, new_key);
+                        let _ = tracked_readers.insert(pending_probe.tracked_id, new_key);
+                        let _ = reader_entries.insert(
+                            new_key,
+                            ReaderEntry {
+                                file_id: pending_probe.file_id,
+                                tracked_id: pending_probe.tracked_id,
+                                epoch: pending_probe.next_epoch,
+                                locator: pending_probe.locator,
+                                lifecycle: ReaderLifecycle::Normal,
+                            },
+                        );
+                        let _ = sources.borrow_mut().insert(new_key, pending_probe.source);
+                        if let Some(d) = scheduler.disappearance(new_key) {
+                            lifecycle.sync_disappearance(new_key, true, d);
+                        }
+                        scheduler.resume_sink();
+                    }
+                    Some(Err(error))
+                        if (matches!(error, FileAccessError::LocatorChanged { .. })
+                            || is_not_found_error(&error))
+                            && pending_probe.source.parent_unchanged() =>
+                    {
+                        // The truncated file was concurrently replaced or unlinked.
+                        pending_probe.lease.release()?;
+                        pending_reconcile_updates.push(ReconcileUpdate::SetState {
+                            id: pending_probe.tracked_id,
+                            active: true,
+                            resident: false,
+                        });
+                        let _ = owner.sync_checkpoint()?;
+                    }
+                    Some(Err(error)) if is_transient_probe_error(&error) => {
+                        let delay = truncate_probe_backoff(
+                            pending_probe.attempts,
+                            probe_initial_backoff,
+                            store_backoff,
+                        );
+                        pending_probe.attempts = pending_probe.attempts.saturating_add(1);
+                        pending_probe.retry_at = now
+                            .checked_add(delay)
+                            .ok_or("truncate probe retry deadline overflow")?;
+                        pending_truncates.push(pending_probe);
+                    }
+                    Some(Err(FileAccessError::Cancelled)) => {
+                        pending_probe.lease.release()?;
+                        truncate_cancelled = true;
+                        break;
+                    }
+                    Some(Err(error)) => {
+                        let _ = pending_probe.lease.release();
+                        for leftover in pending_truncates.drain(..) {
+                            let _ = leftover.lease.release();
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        if truncate_cancelled {
+            break;
+        }
+        let draining = delivery.is_draining();
+        if !failing_pending && !draining && !lifecycle.absent_evicted.is_empty() {
+            if let Some(sink) = delivery.builder_mut(now) {
+                let any_unresolved = lifecycle.absent_evicted.iter().any(|key| {
+                    reader_entries
+                        .get(key)
+                        .is_some_and(|entry| sink.unresolved(*key, entry.epoch))
+                });
+                if any_unresolved {
+                    sink.builder.seal()?;
+                }
+            }
+            if delivery.builder().builder.retained().is_none()
+                && delivery.builder_mut(now).is_some()
+            {
+                // Drain queued discovery evidence before containment so any newer
+                // reappearance cancels closed-handle absence first.
+                while pending.is_none()
+                    && !delivery.is_draining()
+                    && let Some(handoff) = endpoint.try_observation()
+                {
+                    let mut ctx = HandoffContext {
+                        last_pass_generation: &mut last_pass_generation,
+                        pending_reconcile_updates: &mut pending_reconcile_updates,
+                        owner: &mut owner,
+                        scheduler: &mut scheduler,
+                        delivery: &mut delivery,
+                        reader_entries: &mut reader_entries,
+                        lifecycle: &mut lifecycle,
+                        tracked_readers: &tracked_readers,
+                        pending_truncates: &mut pending_truncates,
+                        sources: &sources,
+                        budget: &intake.budget,
+                        endpoint: &mut endpoint,
+                        rotation,
+                        store_backoff,
+                        tracked_limit,
+                        cancel: &cancel,
+                        pending: &mut pending,
+                        set_discovery_blocked: &mut set_discovery_blocked,
+                        #[cfg(test)]
+                        probe: probe.as_ref(),
+                    };
+                    if ctx.dispatch(handoff, now)? {
+                        break;
+                    }
+                }
+                if !delivery.is_draining()
+                    && delivery.builder().builder.retained().is_none()
+                    && delivery.builder_mut(now).is_some()
+                {
+                    let absent_evicted: Vec<ReaderKey> =
+                        lifecycle.absent_evicted.iter().copied().collect();
+                    for key in absent_evicted {
+                        if !scheduler
+                            .disappearance(key)
+                            .is_some_and(|d| d.has_closed_handle_absence())
+                        {
+                            let _ = lifecycle.absent_evicted.remove(&key);
+                            continue;
+                        }
+                        let Some(epoch) = reader_entries.get(&key).map(|entry| entry.epoch) else {
+                            lifecycle.remove(key);
+                            continue;
+                        };
+                        if delivery.builder().unresolved(key, epoch) {
+                            continue;
+                        }
+                        match scheduler.contain_disappearance(key, &mut delivery, &owner, now) {
+                            Ok(report) => {
+                                lifecycle.remove(key);
+                                let entry =
+                                    reader_entries.remove(&key).expect("contained reader entry");
+                                let _ = readers.remove(&entry.file_id);
+                                let _ = tracked_readers.remove(&entry.tracked_id);
+                                let _ = sources.borrow_mut().remove(&key);
+                                let offset = owner
+                                    .state()?
+                                    .get(&report.file_id)
+                                    .map_or(0, |r| r.committed_offset);
+                                otel_warn!(
+                                    "filelog_receiver.rotated_without_handle",
+                                    committed_offset = offset,
+                                    message = "Filelog lost an evicted file handle across rotation; keeping record active without finalizing"
+                                );
+                                report.lease.release()?;
+                                pending_reconcile_updates.push(ReconcileUpdate::SetState {
+                                    id: entry.tracked_id,
+                                    active: true,
+                                    resident: false,
+                                });
+                                scheduler.resume_sink();
+                            }
+                            Err(
+                                LifecycleRefusal::NoClosedHandleAbsence
+                                | LifecycleRefusal::PendingDelivery,
+                            ) => {}
+                            Err(error) => {
+                                return Err(format!(
+                                    "contain closed-handle disappearance: {error:?}"
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !failing_pending && !lifecycle.finalizing.is_empty() {
+            let finalizing_keys: Vec<ReaderKey> = lifecycle.finalizing.iter().copied().collect();
+            for key in finalizing_keys {
+                if delivery.builder().builder.retained().is_some() {
+                    break;
+                }
+                let (file_id, tracked_id, epoch, terminal_framed) = match reader_entries.get(&key) {
+                    Some(entry) => match entry.lifecycle {
+                        ReaderLifecycle::Finalizing { terminal_framed } => (
+                            entry.file_id,
+                            entry.tracked_id,
+                            entry.epoch,
+                            terminal_framed,
+                        ),
+                        _ => continue,
+                    },
+                    None => continue,
+                };
+                let Some(sink) = delivery.builder_mut(now) else {
+                    break;
+                };
+                if !terminal_framed {
+                    match scheduler.complete_permanent_eof(key, sink) {
+                        Ok(true) => {
+                            reader_entries
+                                .get_mut(&key)
+                                .expect("finalizing entry")
+                                .lifecycle = ReaderLifecycle::Finalizing {
+                                terminal_framed: true,
+                            };
+                            if sink.unresolved(key, epoch) {
+                                sink.builder.seal()?;
+                                break;
+                            }
+                        }
+                        Ok(false) => {
+                            sink.builder.seal()?;
+                            break;
+                        }
+                        Err(reason) => {
+                            return Err(format!("stable file reader stopped: {reason:?}").into());
+                        }
+                    }
+                }
+                if sink.unresolved(key, epoch) {
+                    sink.builder.seal()?;
+                    break;
+                }
+                if sink.builder.retained().is_some() {
+                    break;
+                }
+                let _ = sink;
+                let record = owner
+                    .state()?
+                    .get(&file_id)
+                    .ok_or("missing finalizing checkpoint")?
+                    .clone();
+                let finalize_op = cp::Operation::UpdateProgress(cp::UpdateProgress {
+                    file_id,
+                    expected_committed_offset: record.committed_offset,
+                    expected_file_epoch: record.file_epoch,
+                    new_committed_offset: record.committed_offset,
+                    new_committed_frontier_guard: record.committed_frontier_guard,
+                    new_framing_resume: cp::FramingResume::Clean,
+                    new_last_seen_time_unix_nano: now_unix_nano(),
+                    finalize: true,
+                });
+                append_durable(
+                    &mut owner,
+                    vec![finalize_op],
+                    &mut endpoint,
+                    store_backoff,
+                    || {
+                        begin_drain(
+                            &mut scheduler,
+                            &mut delivery,
+                            &mut pending,
+                            &mut set_discovery_blocked,
+                            #[cfg(test)]
+                            probe.as_ref(),
+                        );
+                    },
+                )?;
+                let sync_now = worker_now();
+                let _ = delivery.sync(&mut owner, sync_now)?;
+                let sink = delivery
+                    .builder_mut(sync_now)
+                    .ok_or("batcher unavailable")?;
+                let _ = scheduler.unpin(key);
+                let lease = scheduler
+                    .retire(key, sink)
+                    .map_err(|e| format!("retire finalized reader: {e:?}"))?;
+                lease.release()?;
+                lifecycle.remove(key);
+                let _ = reader_entries.remove(&key);
+                let _ = readers.remove(&file_id);
+                let _ = tracked_readers.remove(&tracked_id);
+                let _ = file_tracked_ids.remove(&file_id);
+                let _ = sources.borrow_mut().remove(&key);
+                pending_reconcile_updates.push(ReconcileUpdate::Untrack(tracked_id));
+                scheduler.resume_sink();
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe.finalized(file_id);
+                }
+            }
+        }
+        let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
-        if let Some(sink) = delivery.builder_mut(now) {
+        let truncate_probe_due =
+            !draining && pending_truncates.iter().any(|probe| probe.retry_at <= now);
+        // Quiesce normal source turns while a lifecycle barrier is waiting for the
+        // retained delivery window to drain; with `batch.max_in_flight > 1`, a busy
+        // sibling could otherwise refill the window indefinitely and starve resets or
+        // rotation finalization.
+        let lifecycle_priority = !lifecycle.finalizing.is_empty()
+            || (!draining
+                && (!lifecycle.truncating.is_empty()
+                    || truncate_probe_due
+                    || !lifecycle.absent_evicted.is_empty()
+                    || !lifecycle.confirming_finalization.is_empty()));
+        let quiesce_source = admission_priority || lifecycle_priority;
+        if !failing_pending && let Some(sink) = delivery.builder_mut(now) {
             let scheduling = Permission {
-                read: permission.read && !admission_priority,
-                process: permission.process && !admission_priority,
+                read: permission.read && !quiesce_source,
+                process: permission.process && !quiesce_source,
                 // Intake is already closed during drain. Complete owned data
                 // within its existing reservations even under hard pressure.
                 memory: permission.memory || draining,
             };
+            if !draining
+                && scheduling.read
+                && scheduling.process
+                && scheduling.memory
+                && !lifecycle.confirmed_missing.is_empty()
+            {
+                for &key in &lifecycle.confirmed_missing {
+                    if scheduler
+                        .next_eof_recheck_deadline(key, rotation)
+                        .is_some_and(|at| now >= at)
+                    {
+                        scheduler.wake_reader(key);
+                    }
+                }
+            }
             let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
             #[cfg(test)]
             if draining {
@@ -1173,16 +2326,54 @@ pub(super) fn run(
                     probe.file_eof(&sources.borrow()[&key].path);
                 }
             }
+            if !draining
+                && matches!(turn.reason, Reason::Eof)
+                && let Some(key) = turn.key
+                && reader_entries
+                    .get(&key)
+                    .is_some_and(|entry| matches!(entry.lifecycle, ReaderLifecycle::Normal))
+                && scheduler
+                    .disappearance(key)
+                    .is_some_and(|d| d.discovery_and_eof_inactivity_met(rotation))
+            {
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe.before_finalization_cutoff();
+                }
+                // Serialize the permanent-EOF cancellation cutoff with discovery's ordered
+                // observation stream instead of halting on potentially stale evidence.
+                let cutoff_seq = cutoff.request();
+                reader_entries
+                    .get_mut(&key)
+                    .expect("checked normal reader")
+                    .lifecycle = ReaderLifecycle::ConfirmingFinalization { cutoff_seq };
+                lifecycle.mark_confirming(key);
+            }
             if draining && matches!(turn.reason, Reason::Idle | Reason::Paused) {
                 sink.builder.seal()?;
-                if turn.key.is_none()
+                let any_finalizing = !lifecycle.finalizing.is_empty();
+                if !any_finalizing
+                    && turn.key.is_none()
                     && matches!(turn.reason, Reason::Idle)
                     && sink.builder.retained().is_none()
                 {
+                    for pending_probe in pending_truncates.drain(..) {
+                        pending_probe.lease.release()?;
+                    }
+                    let incomplete_rotation = reader_entries.keys().any(|&key| {
+                        scheduler
+                            .disappearance(key)
+                            .is_some_and(|d| d.is_missing() && !d.is_evicted())
+                    });
                     let _ = owner.sync_checkpoint()?;
-                    return Ok(WorkerExit::Drained);
+                    return Ok(if incomplete_rotation {
+                        WorkerExit::Stopped
+                    } else {
+                        WorkerExit::Drained
+                    });
                 }
             }
+            let any_finalizing = !lifecycle.finalizing.is_empty();
             deadline = match turn.reason {
                 Reason::Progress
                 | Reason::Eof
@@ -1191,14 +2382,85 @@ pub(super) fn run(
                 | Reason::Probe
                 | Reason::Retry(_)
                 | Reason::OpenBackoff => Some(now),
-                Reason::Idle if turn.key.is_some() => Some(now),
+                Reason::Idle if turn.key.is_some() || any_finalizing => Some(now),
                 Reason::Idle | Reason::Paused => scheduler.next_deadline(scheduling, sink),
                 Reason::Cancelled => break,
+                Reason::Transition(change @ (Transition::Shrunk | Transition::Changed)) => {
+                    let key = turn.key.ok_or("missing transition reader")?;
+                    let entry = reader_entries
+                        .get_mut(&key)
+                        .ok_or("missing transition reader entry")?;
+                    if on_truncate == TruncatePolicy::ReadNew {
+                        entry.lifecycle = ReaderLifecycle::Truncating;
+                        lifecycle.mark_truncating(key);
+                    } else {
+                        entry.lifecycle = ReaderLifecycle::Failing(format!(
+                            "stable file reader stopped: Transition({change:?})"
+                        ));
+                        lifecycle.mark_failing(key);
+                    }
+                    Some(now)
+                }
+                Reason::Transition(Transition::Replaced) => {
+                    let key = turn.key.ok_or("missing transition reader")?;
+                    if scheduler.is_reader_evicted(key)
+                        && sources
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(Source::parent_unchanged)
+                    {
+                        // Scheduler already parked this evicted reader in AwaitingDiscovery;
+                        // discovery will either publish a rebind or record closed-handle absence.
+                        Some(now)
+                    } else if scheduler.is_reader_unvalidated(key)
+                        && sources
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(Source::parent_unchanged)
+                    {
+                        // The file rotated before its first validated open, so scheduler halted
+                        // it with no unresolved progress. Retire it and hand it back to discovery
+                        // as active/non-resident without stopping the receiver.
+                        lifecycle.remove(key);
+                        let entry = reader_entries
+                            .remove(&key)
+                            .ok_or("missing unvalidated transition reader entry")?;
+                        let applied_resume = owner
+                            .state()?
+                            .get(&entry.file_id)
+                            .map_or(cp::FramingResume::Clean, |r| r.framing_resume);
+                        let discarded = scheduler
+                            .discard_for_reset(key, sink, applied_resume)
+                            .map_err(|e| format!("retire pre-open replaced reader: {e:?}"))?;
+                        discarded.lease.release()?;
+                        let _ = readers.remove(&entry.file_id);
+                        let _ = tracked_readers.remove(&entry.tracked_id);
+                        let _ = sources.borrow_mut().remove(&key);
+                        pending_reconcile_updates.push(ReconcileUpdate::SetState {
+                            id: entry.tracked_id,
+                            active: true,
+                            resident: false,
+                        });
+                        scheduler.resume_sink();
+                        Some(now)
+                    } else {
+                        let entry = reader_entries
+                            .get_mut(&key)
+                            .ok_or("missing transition reader entry")?;
+                        entry.lifecycle = ReaderLifecycle::Failing(
+                            "stable file reader stopped: Transition(Replaced)".into(),
+                        );
+                        lifecycle.mark_failing(key);
+                        Some(now)
+                    }
+                }
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
         let admission_waiting_on_window =
             admission_priority && delivery.builder().builder.retained().is_some();
+        let lifecycle_waiting_on_window =
+            lifecycle_priority && delivery.builder().builder.retained().is_some();
         set_discovery_blocked(
             delivery.is_draining()
                 || delivery.builder_mut(now).is_none()
@@ -1227,7 +2489,7 @@ pub(super) fn run(
                             #[cfg(test)]
                             true,
                             #[cfg(test)]
-                            &owner,
+                            &mut owner,
                             #[cfg(test)]
                             &readers,
                             #[cfg(test)]
@@ -1273,6 +2535,23 @@ pub(super) fn run(
                     && !admission_waiting_on_window
             })
             .map(|group| group.at);
+        let truncate_deadline =
+            (intake_allowed && delivery.builder_mut(now).is_some() && !lifecycle_waiting_on_window)
+                .then(|| pending_truncates.iter().map(|p| p.retry_at).min())
+                .flatten();
+        let recheck_deadline = (intake_allowed
+            && !failing_pending
+            && !quiesce_source
+            && !lifecycle.confirmed_missing.is_empty()
+            && delivery.builder_mut(now).is_some())
+        .then(|| {
+            lifecycle
+                .confirmed_missing
+                .iter()
+                .filter_map(|&key| scheduler.next_eof_recheck_deadline(key, rotation))
+                .min()
+        })
+        .flatten();
         #[cfg(test)]
         if let Some(probe) = &probe {
             probe.retry_deadline(delivery.retry_deadline());
@@ -1291,6 +2570,8 @@ pub(super) fn run(
             .into_iter()
             .chain(delivery.next_deadline())
             .chain(admission_deadline)
+            .chain(truncate_deadline)
+            .chain(recheck_deadline)
             .min();
         let next_input = match intake.wait(
             &mut endpoint,
@@ -1316,7 +2597,7 @@ pub(super) fn run(
                 #[cfg(test)]
                 false,
                 #[cfg(test)]
-                &owner,
+                &mut owner,
                 #[cfg(test)]
                 &readers,
                 #[cfg(test)]
@@ -1329,12 +2610,37 @@ pub(super) fn run(
                 probe.as_ref(),
             )?,
             Ok(Input::Deadline) => {}
-            Ok(Input::Observation(offer)) => {
-                pending = Some(Pending::new(offer, worker_now()));
+            Ok(Input::Observation(handoff)) => {
+                let _ = HandoffContext {
+                    last_pass_generation: &mut last_pass_generation,
+                    pending_reconcile_updates: &mut pending_reconcile_updates,
+                    owner: &mut owner,
+                    scheduler: &mut scheduler,
+                    delivery: &mut delivery,
+                    reader_entries: &mut reader_entries,
+                    lifecycle: &mut lifecycle,
+                    tracked_readers: &tracked_readers,
+                    pending_truncates: &mut pending_truncates,
+                    sources: &sources,
+                    budget: &intake.budget,
+                    endpoint: &mut endpoint,
+                    rotation,
+                    store_backoff,
+                    tracked_limit,
+                    cancel: &cancel,
+                    pending: &mut pending,
+                    set_discovery_blocked: &mut set_discovery_blocked,
+                    #[cfg(test)]
+                    probe: probe.as_ref(),
+                }
+                .dispatch(handoff, worker_now())?;
             }
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => return Err(e.into()),
         }
+    }
+    for pending_probe in pending_truncates.drain(..) {
+        pending_probe.lease.release()?;
     }
     let _ = owner.sync_checkpoint()?;
     Ok(WorkerExit::Stopped)
@@ -1349,7 +2655,7 @@ fn apply_command<I, C>(
     pause_discovery: &mut impl FnMut(bool),
     now: Instant,
     #[cfg(test)] during_publication: bool,
-    #[cfg(test)] owner: &IdentityOwner,
+    #[cfg(test)] owner: &mut IdentityOwner,
     #[cfg(test)] readers: &HashMap<FileId, ReaderKey>,
     #[cfg(test)] sources: &RefCell<HashMap<ReaderKey, Source>>,
     #[cfg(test)] intake: &Intake,
@@ -1375,6 +2681,21 @@ where
             scheduler
                 .evict_for_test(key, delivery.builder())
                 .map_err(|e| format!("eviction failed: {e:?}"))?;
+        }
+        #[cfg(test)]
+        Command::EvictPath(path) => {
+            let key = sources
+                .borrow()
+                .iter()
+                .find_map(|(&key, source)| (source.path == path).then_some(key))
+                .ok_or("missing test reader for path")?;
+            scheduler
+                .evict_for_test(key, delivery.builder())
+                .map_err(|e| format!("eviction failed: {e:?}"))?;
+        }
+        #[cfg(test)]
+        Command::InjectPartialWrite(bytes) => {
+            owner.inject_write_failure_after(bytes);
         }
         #[cfg(test)]
         Command::CheckReopen(reply) => {
@@ -1447,6 +2768,453 @@ where
     Ok(())
 }
 
+/// Probe current truncated stream size and bounded prefix without entering decoding or framing.
+fn probe_truncated_stream(
+    source: &SourceFile,
+    expected: FileLocator,
+    ignored_header_bytes: u64,
+    fingerprint_bytes: usize,
+    cancel: &Cancellation,
+) -> Result<(u64, Vec<u8>), FileAccessError> {
+    let meta = source.metadata(|| cancel.is_cancelled())?;
+    let actual = FileLocator::from_metadata(&meta);
+    if actual != expected {
+        return Err(FileAccessError::LocatorChanged { actual });
+    }
+    let observed_size = meta.len();
+    let mut buf = vec![0u8; fingerprint_bytes];
+    let mut count = 0usize;
+    let mut interrupted = 0u8;
+    while count < buf.len() {
+        let position = ignored_header_bytes
+            .checked_add(count as u64)
+            .ok_or(FileAccessError::InvalidRange)?;
+        match source.read_at(position, &mut buf[count..], || cancel.is_cancelled()) {
+            Ok(0) => break,
+            Ok(n) => count += n,
+            Err(error)
+                if error
+                    .os_error()
+                    .is_some_and(|e| e.kind() == ErrorKind::Interrupted)
+                    && interrupted < 8 =>
+            {
+                interrupted += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    buf.truncate(count);
+    Ok((observed_size, buf))
+}
+
+fn apply_reconcile_updates(
+    reconcile: &mut Reconciler,
+    generation: Option<u64>,
+    updates: &mut Vec<ReconcileUpdate>,
+) -> Result<(), Failure> {
+    let mut idx = 0;
+    while idx < updates.len() {
+        match updates[idx] {
+            ReconcileUpdate::Untrack(id) => {
+                let _ = updates.remove(idx);
+                if reconcile.tracked(id).is_some() {
+                    let _ = reconcile.untrack(id)?;
+                }
+            }
+            ReconcileUpdate::SetState {
+                id,
+                active,
+                resident,
+            } => {
+                if let Some(pass_gen) = generation {
+                    let _ = updates.remove(idx);
+                    if reconcile.tracked(id).is_some() {
+                        reconcile.update_reader_state(pass_gen, id, active, resident)?;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct HandoffContext<'a, I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> {
+    last_pass_generation: &'a mut Option<u64>,
+    pending_reconcile_updates: &'a mut Vec<ReconcileUpdate>,
+    owner: &'a mut IdentityOwner,
+    scheduler: &'a mut Scheduler<I>,
+    delivery: &'a mut Delivery<Batcher<C>>,
+    reader_entries: &'a mut HashMap<ReaderKey, ReaderEntry>,
+    lifecycle: &'a mut LifecycleQueues,
+    tracked_readers: &'a HashMap<TrackedId, ReaderKey>,
+    pending_truncates: &'a mut Vec<PendingTruncateProbe>,
+    sources: &'a RefCell<HashMap<ReaderKey, Source>>,
+    budget: &'a ProbeBudget,
+    endpoint: &'a mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
+    rotation: &'a Rotation,
+    store_backoff: Duration,
+    tracked_limit: usize,
+    cancel: &'a Cancellation,
+    pending: &'a mut Option<Pending>,
+    set_discovery_blocked: &'a mut F,
+    #[cfg(test)]
+    probe: Option<&'a super::runtime_tests::Probe>,
+}
+
+impl<I: ReaderIo, C: Fn() -> Instant, F: FnMut(bool)> HandoffContext<'_, I, C, F> {
+    /// Handle one discovery handoff. Returns `true` when an `Offer` was staged into `pending`.
+    fn dispatch(&mut self, handoff: DiscoveryHandoff, now: Instant) -> Result<bool, Failure> {
+        match handoff {
+            DiscoveryHandoff::Evidence(events) => {
+                self.apply_events(events);
+                Ok(false)
+            }
+            DiscoveryHandoff::Pass(mut pass) => {
+                self.apply_events(std::mem::take(&mut pass.events));
+                *self.last_pass_generation = Some(pass.generation);
+                apply_reconcile_updates(
+                    &mut pass.state.reconcile,
+                    Some(pass.generation),
+                    self.pending_reconcile_updates,
+                )?;
+                self.resolve_resident_rebounds(&mut pass.state.reconcile, pass.generation)?;
+                self.try_publish_rebinds(&mut pass.state, pass.generation, now)?;
+                if !self.delivery.is_draining() {
+                    pass.state.reconcile.set_identity_capacity_available(
+                        self.owner.state()?.records().len() < self.tracked_limit,
+                    );
+                    let _ = pass.reply.send(pass.state);
+                }
+                Ok(false)
+            }
+            DiscoveryHandoff::Offer(offer) => {
+                *self.pending = Some(Pending::new(*offer, now));
+                Ok(true)
+            }
+            DiscoveryHandoff::Cutoff { seq, release } => {
+                // Discovery is paused at `release` after delivering all prior evidence
+                // in FIFO order. Recheck each confirming reader and halt only if both
+                // disappearance and EOF on the held descriptor still hold.
+                let confirming: Vec<ReaderKey> = self
+                    .lifecycle
+                    .confirming_finalization
+                    .iter()
+                    .copied()
+                    .filter(|key| {
+                        matches!(
+                            self.reader_entries.get(key).map(|entry| &entry.lifecycle),
+                            Some(ReaderLifecycle::ConfirmingFinalization { cutoff_seq })
+                                if *cutoff_seq <= seq
+                        )
+                    })
+                    .collect();
+                for key in confirming {
+                    let confirmed = if self.delivery.is_draining() {
+                        false
+                    } else {
+                        self.scheduler
+                            .confirm_permanent_eof(key, self.rotation, || {
+                                self.cancel.is_cancelled()
+                            })
+                            .map_err(|e| format!("confirm permanent EOF at cutoff: {e:?}"))?
+                    };
+                    if let Some(entry) = self.reader_entries.get_mut(&key) {
+                        if confirmed {
+                            entry.lifecycle = ReaderLifecycle::Finalizing {
+                                terminal_framed: false,
+                            };
+                            self.lifecycle.mark_finalizing(key);
+                        } else {
+                            entry.lifecycle = ReaderLifecycle::Normal;
+                            self.lifecycle.remove(key);
+                            if let Some(d) = self.scheduler.disappearance(key) {
+                                self.lifecycle.sync_disappearance(key, true, d);
+                            }
+                        }
+                    } else {
+                        self.lifecycle.remove(key);
+                    }
+                }
+                let _ = release.send(());
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply_events(&mut self, events: Vec<OwnedEvidence>) {
+        let sources = self.sources.borrow();
+        for owned in events {
+            let evidence = owned.as_evidence();
+            let targeted = match &evidence {
+                Evidence::ParentChanged(id)
+                | Evidence::Present(id)
+                | Evidence::Validated { file: id, .. }
+                | Evidence::Excluded(id)
+                | Evidence::Disappeared(id) => Some(*id),
+                Evidence::CoverageLost(_) | Evidence::RootChanged(_) | Evidence::Completed(_) => {
+                    None
+                }
+            };
+            if let Some(id) = targeted {
+                if let Some(&key) = self.tracked_readers.get(&id) {
+                    self.apply_one_evidence(key, id, &evidence, &sources);
+                }
+            } else {
+                for (&id, &key) in self.tracked_readers {
+                    self.apply_one_evidence(key, id, &evidence, &sources);
+                }
+            }
+            for pending_probe in self.pending_truncates.iter_mut() {
+                if targeted.is_none() || targeted == Some(pending_probe.tracked_id) {
+                    pending_probe
+                        .disappearance
+                        .observe(pending_probe.tracked_id, &evidence);
+                    if !pending_probe.disappearance.is_missing() {
+                        pending_probe.pinned = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_one_evidence(
+        &mut self,
+        key: ReaderKey,
+        id: TrackedId,
+        evidence: &Evidence<'_>,
+        sources: &HashMap<ReaderKey, Source>,
+    ) {
+        let Some(source) = sources.get(&key) else {
+            return;
+        };
+        let (was_missing, was_confirmed) = self
+            .scheduler
+            .disappearance(key)
+            .map_or((false, false), |d| {
+                (d.is_missing(), d.is_confirmed_missing())
+            });
+        let _ = self
+            .scheduler
+            .observe_discovery(key, id, evidence, &source.path);
+        let Some(disappearance) = self.scheduler.disappearance(key) else {
+            return;
+        };
+        let now_missing = disappearance.is_missing();
+        let now_confirmed = disappearance.is_confirmed_missing();
+        let evicted = disappearance.is_evicted();
+        let is_normal = self
+            .reader_entries
+            .get(&key)
+            .is_some_and(|entry| matches!(entry.lifecycle, ReaderLifecycle::Normal));
+        self.lifecycle
+            .sync_disappearance(key, is_normal, disappearance);
+        if !was_missing && now_missing && !evicted {
+            let _ = self.scheduler.pin(key);
+            // Drain trailing bytes promptly even when eof_reprobe_interval is long.
+            self.scheduler.wake_reader(key);
+        } else if was_missing && !now_missing {
+            let _ = self.scheduler.unpin(key);
+            self.scheduler.wake_reader(key);
+        }
+        if !was_confirmed && now_confirmed && !evicted {
+            self.scheduler.wake_reader(key);
+            #[cfg(test)]
+            if let Some(probe) = self.probe
+                && let Some(entry) = self.reader_entries.get(&key)
+            {
+                probe.disappearance_confirmed(entry.file_id);
+            }
+        }
+    }
+
+    fn resolve_resident_rebounds(
+        &self,
+        reconcile: &mut Reconciler,
+        generation: u64,
+    ) -> Result<(), Failure> {
+        let rebounds: Vec<_> = reconcile.rebounds().collect();
+        for rebound in rebounds {
+            // Rebounds whose replacement is already tracked as a resident reader produce no
+            // candidate offer; resolve them each pass so binding publication is not blocked.
+            if self
+                .reader_entries
+                .values()
+                .any(|entry| entry.locator == rebound.replacement)
+            {
+                reconcile.resolve_rebound(generation, rebound.predecessor, rebound.replacement)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn try_publish_rebinds(
+        &mut self,
+        state: &mut DiscoveryState,
+        generation: u64,
+        now: Instant,
+    ) -> Result<(), Failure> {
+        if self.delivery.is_draining()
+            || self.delivery.builder().builder.retained().is_some()
+            || self.delivery.builder_mut(now).is_none()
+        {
+            return Ok(());
+        }
+        let candidates: Vec<(TrackedId, ReaderKey, FileId, FileLocator)> = self
+            .tracked_readers
+            .iter()
+            .filter_map(|(&tracked_id, &key)| {
+                let entry = self.reader_entries.get(&key)?;
+                matches!(entry.lifecycle, ReaderLifecycle::Normal).then_some((
+                    tracked_id,
+                    key,
+                    entry.file_id,
+                    entry.locator,
+                ))
+            })
+            .collect();
+        for (tracked_id, key, file_id, locator) in candidates {
+            let Ok(proposed) = state.reconcile.binding_proposal(generation, tracked_id) else {
+                continue;
+            };
+            let proposed = proposed.to_path_buf();
+            let unchanged_live = self
+                .sources
+                .borrow()
+                .get(&key)
+                .is_some_and(|s| s.path.as_os_str() == proposed.as_os_str())
+                && state
+                    .reconcile
+                    .tracked(tracked_id)
+                    .is_some_and(|t| t.role == BindingRole::Live);
+            if unchanged_live {
+                continue;
+            }
+            let Ok(mut new_source) = lookup_literal(
+                &mut state.scanner,
+                self.budget,
+                || self.cancel.is_cancelled(),
+                &proposed,
+            ) else {
+                continue;
+            };
+            if new_source.locator != locator {
+                continue;
+            }
+            new_source.fingerprint = Vec::new();
+            let advisory = cp::AdvisoryPath::from_unix_bytes(proposed.as_os_str().as_bytes())
+                .map_err(|_| "invalid rebind advisory path")?;
+            let mut commit_error: Option<Failure> = None;
+            let published = state
+                .reconcile
+                .rebind_for_reader(generation, tracked_id, |path| {
+                    let result = (|| -> Result<(), Failure> {
+                        if path.as_os_str() != proposed.as_os_str() {
+                            return Err("rebind proposal changed unexpectedly".into());
+                        }
+                        let record = self
+                            .owner
+                            .state()?
+                            .get(&file_id)
+                            .ok_or("missing checkpoint for rebind")?;
+                        let update = cp::UpdateMetadata {
+                            file_id,
+                            expected_prior_state: cp::LifecycleState::Active,
+                            expected_file_epoch: record.file_epoch,
+                            last_seen_time_unix_nano: now_unix_nano(),
+                            advisory_path: Some(advisory.clone()),
+                        };
+                        append_durable(
+                            self.owner,
+                            vec![cp::Operation::UpdateMetadata(update)],
+                            self.endpoint,
+                            self.store_backoff,
+                            || {
+                                begin_drain(
+                                    self.scheduler,
+                                    self.delivery,
+                                    self.pending,
+                                    self.set_discovery_blocked,
+                                    #[cfg(test)]
+                                    self.probe,
+                                );
+                            },
+                        )
+                    })();
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            commit_error = Some(error);
+                            false
+                        }
+                    }
+                });
+            if let Some(error) = commit_error {
+                return Err(error);
+            }
+            if let Some(published) = published? {
+                let mut installed = Some(new_source);
+                let _ = self
+                    .scheduler
+                    .resume_after_rebind(key, &published, |target, path| {
+                        let Some(new_source) = installed.take() else {
+                            return false;
+                        };
+                        if new_source.path.as_os_str() != path.as_os_str() {
+                            return false;
+                        }
+                        let mut map = self.sources.borrow_mut();
+                        if let Some(slot) = map.get_mut(&target) {
+                            *slot = new_source;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .map_err(|e| format!("resume after rebind: {e:?}"))?;
+                if let Some(sink) = self.delivery.builder_mut(now) {
+                    sink.update_metadata(key, &advisory)?;
+                }
+            }
+            if self.delivery.is_draining() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Append a required durability-synced lifecycle operation, settling any pending WAL write.
+fn append_durable(
+    owner: &mut IdentityOwner,
+    operations: Vec<cp::Operation>,
+    endpoint: &mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
+    backoff: Duration,
+    mut on_drain: impl FnMut(),
+) -> Result<(), Failure> {
+    let mut result = owner.append_checkpoint(operations, Durability::Sync);
+    while matches!(result, Err(IdentityError::PendingWrite(_))) {
+        let retry_at = Instant::now()
+            .checked_add(backoff)
+            .ok_or("checkpoint retry deadline overflow")?;
+        match endpoint.next_until(false, Some(retry_at))? {
+            Input::Command(Command::Drain) => on_drain(),
+            Input::Deadline => {}
+            _ => return Err("unexpected input while settling lifecycle checkpoint".into()),
+        }
+        result = owner.resolve_pending().and_then(|resolved| {
+            if resolved.admissions.is_empty() {
+                Ok(resolved.receipt)
+            } else {
+                Err(IdentityError::StalePlan)
+            }
+        });
+    }
+    let _ = result?;
+    Ok(())
+}
+
 fn begin_drain(
     scheduler: &mut Scheduler<impl ReaderIo>,
     delivery: &mut Delivery<impl RetainedBatch>,
@@ -1468,7 +3236,7 @@ fn begin_drain(
 fn commit_registration(
     owner: &mut IdentityOwner,
     plans: Vec<PreparedAdmission>,
-    endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+    endpoint: &mut ReadCheckpoint<DiscoveryHandoff, Attempt, Command>,
     backoff: Duration,
     mut on_drain: impl FnMut(),
     #[cfg(test)] probe: Option<(&super::runtime_tests::Probe, &Cancellation)>,
@@ -1494,6 +3262,24 @@ fn commit_registration(
         result = owner.resolve_pending().map(|resolved| resolved.admissions);
     }
     validate_registration(result?, count, owner.is_stopped())
+}
+
+/// Update the worker-local `FileId -> TrackedId` map on committed admission,
+/// removing any superseded `FileId` so repeated same-locator replacements stay bounded.
+fn record_file_tracked_id(
+    file_tracked_ids: &mut HashMap<FileId, TrackedId>,
+    file_id: FileId,
+    tracked_id: TrackedId,
+    decision: Decision,
+) {
+    if let Decision::Register {
+        superseded: Some(old_file_id),
+        ..
+    } = decision
+    {
+        let _ = file_tracked_ids.remove(&old_file_id);
+    }
+    let _ = file_tracked_ids.insert(file_id, tracked_id);
 }
 
 fn validate_registration(
@@ -1536,6 +3322,121 @@ fn grouped_registration_preserves_quarantine_release_error() {
     ));
     assert!(validate_registration(vec![quarantine(None)], 1, true).is_err());
     assert!(validate_registration(vec![quarantine(None)], 2, false).is_err());
+}
+
+/// Scenario: Same-locator supersession replaces an older FileId with a new reader and later a quarantined record.
+/// Guarantees: Superseded FileIds are removed from `file_tracked_ids` so repeated replacements cannot grow the map unboundedly.
+#[cfg(test)]
+#[test]
+fn superseded_file_id_is_removed_from_file_tracked_ids() {
+    let mut map = HashMap::new();
+    let id1 = FileId::from_bytes([1; 16]);
+    let id2 = FileId::from_bytes([2; 16]);
+    let id3 = FileId::from_bytes([3; 16]);
+
+    record_file_tracked_id(
+        &mut map,
+        id1,
+        TrackedId(1),
+        Decision::Register {
+            anchor: Anchor::Beginning,
+            superseded: None,
+            reset: false,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert_eq!(map.get(&id1), Some(&TrackedId(1)));
+
+    // Same-locator reader supersession removes id1 and inserts id2.
+    record_file_tracked_id(
+        &mut map,
+        id2,
+        TrackedId(2),
+        Decision::Register {
+            anchor: Anchor::Beginning,
+            superseded: Some(id1),
+            reset: true,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert!(!map.contains_key(&id1));
+    assert_eq!(map.get(&id2), Some(&TrackedId(2)));
+
+    // Same-locator quarantine supersession removes id2 and inserts id3.
+    record_file_tracked_id(
+        &mut map,
+        id3,
+        TrackedId(3),
+        Decision::Register {
+            anchor: Anchor::Quarantine,
+            superseded: Some(id2),
+            reset: true,
+        },
+    );
+    assert_eq!(map.len(), 1);
+    assert!(!map.contains_key(&id2));
+    assert_eq!(map.get(&id3), Some(&TrackedId(3)));
+}
+
+/// Scenario: A reader transitions across disappearance confirmation, cutoff confirmation, finalization, truncation, failure, and removal.
+/// Guarantees: `LifecycleQueues` keeps each active set mutually exclusive and removes keys cleanly so normal read turns never scan idle readers.
+#[cfg(test)]
+#[test]
+fn lifecycle_queues_track_state_transitions_without_stale_keys() {
+    let mut queues = LifecycleQueues::<u64>::default();
+    let k1 = 1u64;
+    let k2 = 2u64;
+    let mut d = Disappearance::default().into_reset_generation(Some(FileLocator {
+        device: 1,
+        inode: 1,
+    }));
+    let pass1 = PassSummary {
+        generation: 1,
+        started: Duration::from_secs(1),
+        finished: Duration::from_secs(2),
+        complete: true,
+        observations: 0,
+    };
+    let pass2 = PassSummary {
+        generation: 2,
+        started: Duration::from_secs(3),
+        finished: Duration::from_secs(4),
+        complete: true,
+        observations: 0,
+    };
+    d.observe(TrackedId(1), &Evidence::Disappeared(TrackedId(1)));
+    d.observe(TrackedId(1), &Evidence::Completed(pass1));
+    queues.sync_disappearance(k1, true, &d);
+    assert!(queues.confirmed_missing.is_empty());
+
+    d.observe(TrackedId(1), &Evidence::Disappeared(TrackedId(1)));
+    d.observe(TrackedId(1), &Evidence::Completed(pass2));
+    queues.sync_disappearance(k1, true, &d);
+    assert!(queues.confirmed_missing.contains(&k1));
+    assert!(queues.absent_evicted.is_empty());
+
+    queues.mark_confirming(k1);
+    assert!(queues.confirmed_missing.is_empty());
+    assert!(queues.confirming_finalization.contains(&k1));
+
+    queues.mark_finalizing(k1);
+    assert!(queues.confirming_finalization.is_empty());
+    assert!(queues.finalizing.contains(&k1));
+
+    queues.mark_truncating(k2);
+    assert!(queues.truncating.contains(&k2));
+    queues.mark_failing(k2);
+    assert!(queues.truncating.is_empty());
+    assert!(queues.failing.contains(&k2));
+
+    queues.remove(k1);
+    queues.remove(k2);
+    assert!(queues.failing.is_empty());
+    assert!(queues.truncating.is_empty());
+    assert!(queues.absent_evicted.is_empty());
+    assert!(queues.confirming_finalization.is_empty());
+    assert!(queues.finalizing.is_empty());
+    assert!(queues.confirmed_missing.is_empty());
 }
 
 #[derive(Default)]
@@ -1825,7 +3726,7 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     assert!(!pass.complete);
     let workers = Workers::new(Duration::from_secs(5)).unwrap();
     let cancel = workers.cancellation();
-    let (out, mut input, _pipeline) = super::workers::channels::<Offer, (), ()>(
+    let (out, mut input, _pipeline) = super::workers::channels::<DiscoveryHandoff, (), ()>(
         std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
         std::num::NonZeroUsize::MIN,
@@ -1841,13 +3742,21 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     .compile("group", "main", "logs", dir.path())
     .unwrap();
     let (_delivery_pause, delivery_paused) = tokio::sync::watch::channel(false);
-    let setup = ScannerSetup::new(scanner, settings.inputs(), delivery_paused, true, 1).unwrap();
+    let setup = ScannerSetup::new(
+        scanner,
+        settings.inputs(),
+        delivery_paused,
+        Arc::new(DiscoveryCutoff::new()),
+        true,
+        1,
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let _worker = scope.spawn(move || discover(setup, out, intake, stop).unwrap());
         let received = input.next_until(true, Some(Instant::now() + Duration::from_secs(60)));
         let _ = cancel.cancel();
-        let Input::Observation(offer) = received.unwrap() else {
+        let Input::Observation(DiscoveryHandoff::Offer(offer)) = received.unwrap() else {
             panic!("expected verified literal file");
         };
         assert_eq!(
@@ -1978,4 +3887,93 @@ fn literal_lookup_classifies_invalid_names() {
         lookup_literal(&mut scanner, &budget, || cancel.is_cancelled(), &overlong),
         Err((ScanReason::Limit, None))
     ));
+}
+
+/// Scenario: `probe_truncated_stream` reads a truncated file with an ignored header offset, an empty file, and a mismatched locator.
+/// Guarantees: bounded prefixes respect `ignored_header_bytes`, empty files return size zero with an empty fingerprint, and locator mismatches return `LocatorChanged`.
+#[cfg(test)]
+#[test]
+fn probe_truncated_stream_handles_header_offset_empty_and_locator_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.log");
+    std::fs::write(&file, b"HDR:payload-bytes").unwrap();
+    let mut scanner = test_scanner(&file, 1);
+    let workers = super::workers::Workers::new(Duration::from_secs(5)).unwrap();
+    let cancel = workers.cancellation();
+    let source = lookup_literal(
+        &mut scanner,
+        &ProbeBudget::default(),
+        || cancel.is_cancelled(),
+        &file,
+    )
+    .unwrap();
+    let opened = source.open(&mut scanner, &cancel).unwrap();
+
+    let (size, fp) = probe_truncated_stream(&opened, source.locator, 4, 7, &cancel).unwrap();
+    assert_eq!(size, 17);
+    assert_eq!(fp, b"payload");
+
+    let wrong = FileLocator {
+        device: source.locator.device,
+        inode: source.locator.inode.wrapping_add(1),
+    };
+    assert!(matches!(
+        probe_truncated_stream(&opened, wrong, 0, 16, &cancel),
+        Err(FileAccessError::LocatorChanged { actual }) if actual == source.locator
+    ));
+
+    std::fs::write(&file, b"").unwrap();
+    let (empty_size, empty_fp) =
+        probe_truncated_stream(&opened, source.locator, 4, 16, &cancel).unwrap();
+    assert_eq!(empty_size, 0);
+    assert!(empty_fp.is_empty());
+}
+
+/// Scenario: truncate probe error helpers classify `NotFound`, transient OS/policy errors, terminal errors, and backoff growth.
+/// Guarantees: `NotFound` and transient conditions are distinguished from terminal errors and retry backoff is bounded by `max`.
+#[cfg(test)]
+#[test]
+fn probe_error_classifiers_distinguish_not_found_transient_and_terminal() {
+    let not_found = FileAccessError::Io(std::io::Error::from(ErrorKind::NotFound));
+    assert!(is_not_found_error(&not_found));
+    assert!(!is_transient_probe_error(&not_found));
+
+    let would_block = FileAccessError::Io(std::io::Error::from(ErrorKind::WouldBlock));
+    let interrupted = FileAccessError::Io(std::io::Error::from(ErrorKind::Interrupted));
+    let emfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
+    let enfile = FileAccessError::Io(std::io::Error::from_raw_os_error(libc::ENFILE));
+    let policy_unavailable =
+        FileAccessError::PolicyUnavailable(std::io::Error::from(ErrorKind::Other));
+    for err in [would_block, interrupted, emfile, enfile, policy_unavailable] {
+        assert!(!is_not_found_error(&err));
+        assert!(is_transient_probe_error(&err));
+    }
+
+    let denied = FileAccessError::Io(std::io::Error::from(ErrorKind::PermissionDenied));
+    assert!(!is_not_found_error(&denied));
+    assert!(!is_transient_probe_error(&denied));
+    assert!(!is_transient_probe_error(&FileAccessError::NotRegular));
+
+    let initial = Duration::from_millis(50);
+    let max = Duration::from_millis(300);
+    assert_eq!(
+        truncate_probe_backoff(0, initial, max),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        truncate_probe_backoff(1, initial, max),
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        truncate_probe_backoff(2, initial, max),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        truncate_probe_backoff(3, initial, max),
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        truncate_probe_backoff(99, initial, max),
+        Duration::from_millis(300)
+    );
 }
