@@ -1,0 +1,5 @@
+change_type: new_component
+component: pipeline
+note: "Add an opt-in experimental processor that batches logs into flat Parquet payloads for Log Analytics."
+issues: [4996]
+subtext: "Set target_file_bytes to roll over before another row group would exceed the finished-size target. Groups larger than 1 MiB are split by row; a single oversized log is rejected. String values are stored without optional statistics. Set capture_dir to save the forwarded bytes for inspection."

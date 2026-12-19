@@ -72,6 +72,7 @@ Processors transform or validate data already moving through a pipeline.
 | Type | Feature | Stability | Description |
 | --- | --- | --- | --- |
 | [`processor:condense_attributes`](src/processors/condense_attributes_processor/README.md) | `condense-attributes` | WIP | Condenses multiple log attributes into one string attribute. |
+| [`processor:log_analytics_columnar`](src/processors/log_analytics_columnar_processor/README.md) | `log-analytics-columnar` | Experimental PoC; logs only | Combines compatible rows across messages into flat, Zstd-compressed Parquet PData. |
 | [`urn:microsoft:processor:recordset_kql`](src/processors/recordset_kql_processor/README.md) | `recordset-kql` | Experimental | Runs KQL expressions over OTAP data in an opinionated shape. |
 | [`processor:resource_validator`](src/processors/resource_validator_processor/README.md) | `resource-validator` | Experimental | NACKs data missing required resource attribute values. |
 
@@ -90,9 +91,9 @@ Exporters send data out of a pipeline.
 ## Feature Aggregates
 
 - `contrib-nodes`: enables contrib receivers, processors, and exporters, except
-  the explicitly opt-in MySQL, Oracle, SQL Server, and PostgreSQL integrations.
+  the explicitly opt-in MySQL, Oracle, SQL Server, PostgreSQL, and Log Analytics columnar integrations.
 - `contrib-receivers`: enables contrib receivers except MySQL, Oracle, SQL Server, and PostgreSQL.
-- `contrib-processors`: enables all contrib processors.
+- `contrib-processors`: enables contrib processors except `log-analytics-columnar`.
 - `contrib-exporters`: enables all contrib exporters.
 - `kafka`: enables both the Kafka receiver and exporter.
 
