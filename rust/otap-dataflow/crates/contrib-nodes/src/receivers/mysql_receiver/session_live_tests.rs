@@ -104,21 +104,22 @@ async fn mysql_native_session() {
         .run::<_, MySqlSessionError>(&operation(), move |conn| {
             Box::pin(async move {
                 conn.exec_drop(
-                    "SET SESSION sql_mode = ?, sql_select_limit = 1",
+                    "SET SESSION transaction_isolation = 'READ-UNCOMMITTED', sql_mode = ?, sql_select_limit = 1",
                     ("ANSI,NO_BACKSLASH_ESCAPES,HIGH_NOT_PRECEDENCE,STRICT_TRANS_TABLES",),
                 )
                 .await?;
                 initialize(conn, &expected_database, LIMIT).await?;
-                let (modes, select_limit): (String, u64) = mysql_async::from_row_opt(
+                let (modes, select_limit, isolation): (String, u64, String) = mysql_async::from_row_opt(
                     one_row(
                         conn,
-                        "SELECT @@session.sql_mode, @@session.sql_select_limit",
+                        "SELECT @@session.sql_mode, @@session.sql_select_limit, @@session.transaction_isolation",
                     )
                     .await?,
                 )
                 .map_err(|_| MySqlSessionError::Protocol)?;
                 assert!(modes.split(',').any(|mode| mode == "STRICT_TRANS_TABLES"));
                 assert_eq!(select_limit, u64::MAX);
+                assert_eq!(isolation, "REPEATABLE-READ");
                 // Without resetting an inherited sql_select_limit = 1, a multi-row
                 // snapshot query without an explicit LIMIT would silently return one row.
                 let snapshot: Vec<i32> = conn

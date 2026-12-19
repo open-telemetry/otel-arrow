@@ -1253,8 +1253,8 @@ fn sql_mode_preserves_compatible_inheritance() {
     );
 }
 
-/// Scenario: Session initialization runs against a scripted MySQL 8.4 server that reports matching or hijacked DATABASE() values and unlimited or capped sql_select_limit values.
-/// Guarantees: Setup always issues `ROLLBACK AND NO CHAIN NO RELEASE` and `sql_select_limit = DEFAULT`, accepts only the configured database with `sql_select_limit == u64::MAX`, and rejects NULL/mismatched schemas or capped select limits with `MySqlSessionError::Protocol`.
+/// Scenario: Session initialization runs against a scripted MySQL 8.4 server that reports matching or hijacked DATABASE(), committed-read isolation, and unlimited or capped sql_select_limit values.
+/// Guarantees: Setup discards transactions without chaining/releasing, sets and verifies REPEATABLE-READ, accepts only the configured database with an unlimited select limit, and rejects NULL/mismatched schemas or unsafe session state.
 #[tokio::test]
 async fn session_initialization_verifies_database_select_limit_and_rollback_clauses() {
     use super::super::worker::tests::{EOF, Fixture, OK, closed, listen, packet, read_packet};
@@ -1286,18 +1286,36 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
     let varchar_col = column_def(0xfd, 45, 0);
     let u64_col = column_def(0x08, 63, 0x20);
 
-    for (reported_db, reported_limit, expected) in [
-        (Some("fixture"), u64::MAX, Ok(())),
+    for (reported_db, reported_isolation, reported_limit, expected) in [
+        (Some("fixture"), "REPEATABLE-READ", u64::MAX, Ok(())),
         (
             Some("hijacked_by_init_connect"),
+            "REPEATABLE-READ",
             u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
-        (None, u64::MAX, Err(MySqlSessionError::Protocol)),
-        (Some("fixture"), 1, Err(MySqlSessionError::Protocol)),
+        (
+            None,
+            "REPEATABLE-READ",
+            u64::MAX,
+            Err(MySqlSessionError::Protocol),
+        ),
         (
             Some("fixture"),
+            "REPEATABLE-READ",
+            1,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            Some("fixture"),
+            "REPEATABLE-READ",
             u64::MAX - 1,
+            Err(MySqlSessionError::Protocol),
+        ),
+        (
+            Some("fixture"),
+            "READ-UNCOMMITTED",
+            u64::MAX,
             Err(MySqlSessionError::Protocol),
         ),
     ] {
@@ -1351,7 +1369,7 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep2 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep2[1..],
-                b"SET SESSION time_zone = '+00:00', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?"
+                b"SET SESSION time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ', transaction_read_only = 1, autocommit = 1, sql_select_limit = ?, sql_mode = ?, max_execution_time = ?"
             );
             packet(&mut stream, 1, &[0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]).await;
             packet(&mut stream, 2, &u64_col).await;
@@ -1371,9 +1389,10 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
             let prep3 = next_command(&mut stream, 0x16).await;
             assert_eq!(
                 &prep3[1..],
-                b"SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
+                b"SELECT DATABASE(), @@session.time_zone, @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results, @@session.transaction_isolation, @@session.transaction_read_only, @@session.autocommit, @@session.sql_select_limit, @@session.max_execution_time, @@session.sql_mode"
             );
-            let cols: [&[u8]; 10] = [
+            let cols: [&[u8]; 11] = [
+                &varchar_col,
                 &varchar_col,
                 &varchar_col,
                 &varchar_col,
@@ -1385,32 +1404,38 @@ async fn session_initialization_verifies_database_select_limit_and_rollback_clau
                 &u64_col,
                 &varchar_col,
             ];
-            packet(&mut stream, 1, &[0, 3, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0]).await;
+            packet(&mut stream, 1, &[0, 3, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0]).await;
             for (idx, col) in cols.iter().enumerate() {
                 packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
             }
-            packet(&mut stream, 12, EOF).await;
+            packet(&mut stream, 13, EOF).await;
 
             let _ = next_command(&mut stream, 0x17).await;
-            packet(&mut stream, 1, &[10]).await;
+            packet(&mut stream, 1, &[11]).await;
             for (idx, col) in cols.iter().enumerate() {
                 packet(&mut stream, u8::try_from(idx + 2).unwrap(), col).await;
             }
-            packet(&mut stream, 12, EOF).await;
+            packet(&mut stream, 13, EOF).await;
 
             let mut row3 = vec![0x00, if reported_db.is_none() { 0x04 } else { 0x00 }, 0x00];
             if let Some(db) = reported_db {
                 push_str(&mut row3, db);
             }
-            for text in ["+00:00", "utf8mb4", "utf8mb4", "utf8mb4"] {
+            for text in [
+                "+00:00",
+                "utf8mb4",
+                "utf8mb4",
+                "utf8mb4",
+                reported_isolation,
+            ] {
                 push_str(&mut row3, text);
             }
             for num in [1_u64, 1_u64, reported_limit, 30_000_u64] {
                 row3.extend_from_slice(&num.to_le_bytes());
             }
             push_str(&mut row3, "STRICT_TRANS_TABLES");
-            packet(&mut stream, 13, &row3).await;
-            packet(&mut stream, 14, EOF).await;
+            packet(&mut stream, 14, &row3).await;
+            packet(&mut stream, 15, EOF).await;
 
             closed(stream.get_mut().0).await;
         };
