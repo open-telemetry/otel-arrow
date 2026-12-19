@@ -490,6 +490,99 @@ mod test {
     use crate::testing::equiv::assert_equivalent;
     use crate::testing::round_trip::{otap_to_otlp, otlp_to_otap};
 
+    /// Scenario: One exclude filter runs over two batches built from the same two
+    /// log record templates (one matching `url.path=/health`, one not), repeated
+    /// a different number of times. Each record has exactly one attribute, so
+    /// only the batch size differs. The small batch stays below
+    /// ID_COLUMN_LENGTH_MIN_THRESHOLD attribute rows; the large batch crosses it
+    /// while keeping matches rare (<= ID_SET_MAX_LENGTH_THRESHOLD and
+    /// <= IDS_PERCENTAGE_MAX_THRESHOLD), which selects the id-filter fast path.
+    /// Guarantees: Filtering does not depend on batch size: in both batches
+    /// exactly the matching records are removed and every other record is kept.
+    #[test]
+    fn test_filter_exclude_log_attribute_same_result_for_any_batch_size() {
+        use crate::otap::filter::{
+            ID_COLUMN_LENGTH_MIN_THRESHOLD, ID_SET_MAX_LENGTH_THRESHOLD,
+            IDS_PERCENTAGE_MAX_THRESHOLD,
+        };
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+
+        let exclude = LogMatchProperties::new(
+            Vec::new(),
+            vec![AttrMatcher {
+                key: "url.path".into(),
+                value: ValueMatcher::String(Pattern::Exact("/health".into())),
+            }],
+            Vec::new(),
+            None,
+            Vec::new(),
+        );
+        let filter = LogFilter::new(None, Some(exclude));
+
+        let matching = LogRecord::build()
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/health"),
+            )])
+            .finish();
+        let non_matching = LogRecord::build()
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/foo"),
+            )])
+            .finish();
+
+        // Returns (records consumed, records removed) for a batch of repeated templates.
+        let run = |num_matching: usize, num_non_matching: usize| -> (u64, u64) {
+            let log_records: Vec<LogRecord> =
+                std::iter::repeat_n(non_matching.clone(), num_non_matching)
+                    .chain(std::iter::repeat_n(matching.clone(), num_matching))
+                    .collect();
+            let logs_data = LogsData {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            let mut input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
+            // The filter processor normalizes ids before filtering; do the same.
+            input.decode_transport_optimized_ids().unwrap();
+            let (_, consumed, removed) = filter.filter(input).unwrap();
+            (consumed, removed)
+        };
+
+        // Small batch: well below the fast-path threshold.
+        const SMALL_MATCHING: usize = 10;
+        const SMALL_NON_MATCHING: usize = 90;
+        // Large batch: above the threshold, with matches still rare enough to
+        // select the fast path.
+        const LARGE_MATCHING: usize = 10;
+        let large_non_matching = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let large_total = LARGE_MATCHING + large_non_matching;
+        const { assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD) };
+        const { assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD) };
+        assert!(LARGE_MATCHING as f64 / large_total as f64 <= IDS_PERCENTAGE_MAX_THRESHOLD);
+
+        let (small_consumed, small_removed) = run(SMALL_MATCHING, SMALL_NON_MATCHING);
+        let (large_consumed, large_removed) = run(LARGE_MATCHING, large_non_matching);
+        assert_eq!(small_consumed, (SMALL_MATCHING + SMALL_NON_MATCHING) as u64);
+        assert_eq!(large_consumed, large_total as u64);
+
+        // Records kept after filtering, (small batch, large batch).
+        let kept = (
+            small_consumed - small_removed,
+            large_consumed - large_removed,
+        );
+        assert_eq!(
+            kept,
+            (SMALL_NON_MATCHING as u64, large_non_matching as u64),
+            "log records kept (small batch, large batch)"
+        );
+    }
+
     #[test]
     fn test_filter_include_no_attributes() {
         // Filter only for WARN logs

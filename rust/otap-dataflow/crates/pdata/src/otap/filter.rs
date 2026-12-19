@@ -628,7 +628,10 @@ pub fn build_uint16_id_filter(
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
         && (id_set.len() as usize) <= ID_SET_MAX_LENGTH_THRESHOLD
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        // Start from all-false, not all-null: under Kleene logic `null OR false`
+        // stays null, and exclude rules negate this filter, where `not(null)` is
+        // still null and drops the row.
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt16Array::new_scalar(id as u16);
@@ -645,6 +648,10 @@ pub fn build_uint16_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
+        // A null id compares as null; treat it as unselected like the slow path.
+        if combined_id_filter.null_count() > 0 {
+            combined_id_filter = nulls_to_false(&combined_id_filter);
+        }
         Ok(combined_id_filter)
     } else {
         // convert id to something we can iterate through
@@ -704,7 +711,10 @@ pub fn build_uint32_id_filter(
     if (id_column.len() >= ID_COLUMN_LENGTH_MIN_THRESHOLD)
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
     {
-        let mut combined_id_filter = BooleanArray::new_null(id_column.len());
+        // Start from all-false, not all-null: under Kleene logic `null OR false`
+        // stays null, and exclude rules negate this filter, where `not(null)` is
+        // still null and drops the row.
+        let mut combined_id_filter = BooleanArray::from(BooleanBuffer::new_unset(id_column.len()));
         // build id filter using the id hashset
         for id in id_set {
             let id_scalar = UInt32Array::new_scalar(id);
@@ -721,6 +731,10 @@ pub fn build_uint32_id_filter(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
         }
 
+        // A null id compares as null; treat it as unselected like the slow path.
+        if combined_id_filter.null_count() > 0 {
+            combined_id_filter = nulls_to_false(&combined_id_filter);
+        }
         Ok(combined_id_filter)
     } else {
         // convert id to something we can iterate through
@@ -1943,6 +1957,66 @@ mod tests {
 
     fn regex(p: &str) -> Pattern {
         Pattern::Regex(Regex::new(p).unwrap())
+    }
+
+    /// Scenario: An id column long enough (>= ID_COLUMN_LENGTH_MIN_THRESHOLD)
+    /// is matched against a small id set, which takes the per-id scalar
+    /// comparison fast path. Covers an empty set (an exclude rule that matches
+    /// nothing) and a single id, for both the u16 and u32 builders.
+    /// Guarantees: The selection has no nulls: matching rows are true, all other
+    /// rows are false. A null would survive the `not` applied by exclude rules
+    /// and drop every non-matching record.
+    #[test]
+    fn test_build_id_filter_fast_path_has_no_nulls() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let u16_col: ArrayRef = Arc::new(UInt16Array::from_iter_values((0..len).map(|i| i as u16)));
+        let u32_col: ArrayRef = Arc::new(UInt32Array::from_iter_values((0..len).map(|i| i as u32)));
+
+        for ids in [RoaringBitmap::new(), RoaringBitmap::from_iter([7u32])] {
+            for out in [
+                build_uint16_id_filter(&u16_col, &ids).unwrap(),
+                build_uint32_id_filter(&u32_col, &ids).unwrap(),
+            ] {
+                assert_eq!(out.len(), len);
+                assert_eq!(out.null_count(), 0, "ids={ids:?}");
+                assert_eq!(out.true_count() as u64, ids.len(), "ids={ids:?}");
+            }
+        }
+    }
+
+    /// Scenario: An id column long enough to take the per-id scalar comparison
+    /// fast path contains a null id, and is matched against an empty set and a
+    /// single-id set, for both the u16 and u32 builders.
+    /// Guarantees: The null id compares as null but is normalized to false, so the
+    /// selection has no nulls; only the matching id's row is true.
+    #[test]
+    fn test_build_id_filter_fast_path_null_id_is_false() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        const NULL_ROW: usize = 3;
+        const MATCH_ID: u32 = 7;
+        let u16_col: ArrayRef = Arc::new(UInt16Array::from_iter(
+            (0..len).map(|i| (i != NULL_ROW).then_some(i as u16)),
+        ));
+        let u32_col: ArrayRef = Arc::new(UInt32Array::from_iter(
+            (0..len).map(|i| (i != NULL_ROW).then_some(i as u32)),
+        ));
+        assert_eq!(u16_col.null_count(), 1);
+        assert_eq!(u32_col.null_count(), 1);
+
+        for ids in [RoaringBitmap::new(), RoaringBitmap::from_iter([MATCH_ID])] {
+            for out in [
+                build_uint16_id_filter(&u16_col, &ids).unwrap(),
+                build_uint32_id_filter(&u32_col, &ids).unwrap(),
+            ] {
+                assert_eq!(out.len(), len);
+                assert_eq!(out.null_count(), 0, "ids={ids:?}");
+                assert!(!out.value(NULL_ROW), "ids={ids:?}");
+                assert_eq!(out.true_count() as u64, ids.len(), "ids={ids:?}");
+                if !ids.is_empty() {
+                    assert!(out.value(MATCH_ID as usize), "ids={ids:?}");
+                }
+            }
+        }
     }
 
     /// Scenario: a regex Pattern matched against a Utf8 array containing a null.
