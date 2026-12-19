@@ -94,15 +94,8 @@ struct ColumnEncoding<'a> {
     encoding: Encoding,
 }
 
-/// checks if the column associated with this [`ColumnEncoding`] has already had the column
-/// encoding applied.
-///
-/// this is done by inspecting the field metadata, and specifically checking that the column
-/// encoding is not 'plain'. if there is no field metadata, we assume the column is already
-/// encoded. we make this assumption because it probably means we received this OTAP data from
-/// the golang OTAP exporter, which always encodes the columns and never adds metadata
-///
-/// returns `None` if the field associated with `self.path` isn't found in passed schema
+/// Returns `None` for an absent column. For an existing ID column, OTAP
+/// section 6.4 defaults to transport encoding unless explicitly marked plain.
 fn is_column_encoded(path: &str, schema: &Schema) -> Option<bool> {
     let field = if let Some(struct_col_name) = struct_column_name(path) {
         // get the ID field out of the struct column
@@ -920,6 +913,15 @@ where
     };
 
     Some(result).transpose()
+}
+
+/// Use the encoder's payload-specific column list and metadata conventions.
+/// Empty batches have no IDs to resolve, even when their schema is encoded.
+pub(in crate::otap) fn needs_id_decoding(payload: ArrowPayloadType, batch: &RecordBatch) -> bool {
+    batch.num_rows() != 0
+        && get_column_encodings(&payload)
+            .iter()
+            .any(|column| is_column_encoded(column.path, batch.schema_ref()) == Some(true))
 }
 
 pub fn remove_transport_optimized_encodings(

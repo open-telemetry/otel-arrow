@@ -64,7 +64,6 @@ use otel_arrow_dfe_engine::local::processor as local;
 use otel_arrow_dfe_engine::message::Message;
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::processor::ProcessorWrapper;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::TryFromWithOptions;
 #[cfg(test)]
 use otel_arrow_dfe_pdata::TryIntoWithOptions;
@@ -73,6 +72,7 @@ use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::traces::RawTraceData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
 use otel_arrow_dfe_pdata_views::views::common::{AnyValueView, AttributeView, ValueType};
 use otel_arrow_dfe_pdata_views::views::logs::{LogsDataView, ResourceLogsView};
@@ -325,7 +325,7 @@ impl ResourceValidatorProcessor {
         Err(ValidationFailure::MissingAttribute)
     }
 
-    // Note: validate_logs, validate_metrics, validate_traces, and validate_arrow_logs
+    // Note: validate_logs, validate_metrics, and validate_traces
     // share identical loop bodies. A generic helper is impractical because the view traits
     // (ResourceLogsView, ResourceMetricsView, ResourceSpansView) use GATs with different
     // associated types and have no common super-trait for `.resource()`.
@@ -333,7 +333,7 @@ impl ResourceValidatorProcessor {
     /// Validates all resources in logs data
     fn validate_logs(
         &self,
-        data: &RawLogsData<'_>,
+        data: &impl LogsDataView,
         allowed_values: &HashSet<String>,
     ) -> Result<(), (ValidationFailure, String)> {
         for resource_logs in data.resources() {
@@ -394,26 +394,17 @@ impl ResourceValidatorProcessor {
     /// Validates all resources in Arrow logs data
     fn validate_arrow_logs(
         &self,
-        arrow_records: &OtapArrowRecords,
+        arrow_records: Cow<'_, OtapArrowRecords>,
         allowed_values: &HashSet<String>,
     ) -> Result<(), (ValidationFailure, String)> {
-        let logs_view = OtapLogsView::try_from(arrow_records).map_err(|_| {
+        let conversion_error = |_| {
             let failure = ValidationFailure::ConversionError;
             (failure, self.format_error_message(failure))
-        })?;
+        };
+        let decoded = DecodedOtapArrowRecords::try_from(arrow_records).map_err(conversion_error)?;
+        let logs_view = OtapLogsView::try_from(&decoded).map_err(conversion_error)?;
 
-        for resource_logs in logs_view.resources() {
-            if let Some(resource) = resource_logs.resource() {
-                if let Err(failure) = self.validate_resource_with_allowed(&resource, allowed_values)
-                {
-                    return Err((failure, self.format_error_message(failure)));
-                }
-            } else {
-                let failure = ValidationFailure::MissingAttribute;
-                return Err((failure, self.format_error_message(failure)));
-            }
-        }
-        Ok(())
+        self.validate_logs(&logs_view, allowed_values)
     }
 
     /// Formats an error message for the NACK response
@@ -524,10 +515,9 @@ impl local::Processor<OtapPdata> for ResourceValidatorProcessor {
                     },
                     PdataView::Native(arrow_records) => match signal_type {
                         SignalType::Logs => {
-                            self.validate_arrow_logs(arrow_records.as_ref(), &allowed_values)
+                            self.validate_arrow_logs(arrow_records, &allowed_values)
                         }
-                        // Metrics/Traces Arrow views not yet available - convert to OTLP
-                        // TODO: Implement OtapMetricsView/OtapTracesView to avoid clone + conversion
+                        // TODO: Use native metric and trace views to avoid the OTLP conversion.
                         SignalType::Metrics | SignalType::Traces => {
                             match OtlpProtoBytes::try_from_with_default(arrow_records.into_owned())
                             {
@@ -607,7 +597,10 @@ mod tests {
     }
 
     impl TestValidator {
-        fn validate_logs(&self, data: &RawLogsData<'_>) -> Result<(), (ValidationFailure, String)> {
+        fn validate_logs(
+            &self,
+            data: &impl LogsDataView,
+        ) -> Result<(), (ValidationFailure, String)> {
             for resource_logs in data.resources() {
                 if let Some(resource) = resource_logs.resource() {
                     if let Err(failure) = self.validate_resource(&resource) {
@@ -665,22 +658,15 @@ mod tests {
             &self,
             arrow_records: &OtapArrowRecords,
         ) -> Result<(), (ValidationFailure, String)> {
-            let logs_view = OtapLogsView::try_from(arrow_records).map_err(|_| {
+            let conversion_error = |_| {
                 let failure = ValidationFailure::ConversionError;
                 (failure, self.format_error_message(failure))
-            })?;
+            };
+            let decoded =
+                DecodedOtapArrowRecords::try_from(arrow_records).map_err(conversion_error)?;
+            let logs_view = OtapLogsView::try_from(&decoded).map_err(conversion_error)?;
 
-            for resource_logs in logs_view.resources() {
-                if let Some(resource) = resource_logs.resource() {
-                    if let Err(failure) = self.validate_resource(&resource) {
-                        return Err((failure, self.format_error_message(failure)));
-                    }
-                } else {
-                    let failure = ValidationFailure::MissingAttribute;
-                    return Err((failure, self.format_error_message(failure)));
-                }
-            }
-            Ok(())
+            self.validate_logs(&logs_view)
         }
 
         fn validate_metrics(

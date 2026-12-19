@@ -36,11 +36,11 @@ use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ExporterFactory};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
-use otel_arrow_dfe_pdata::OtapPayloadHelpers;
 use otel_arrow_dfe_pdata::views::otap::{OtapLogsView, OtapMetricsView, OtapTracesView};
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::traces::RawTraceData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapPayloadHelpers};
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
@@ -375,8 +375,8 @@ impl FileExporter {
 
 #[derive(Debug, thiserror::Error)]
 enum EncodeFailure {
-    #[error("{0}")]
-    View(String),
+    #[error(transparent)]
+    View(#[from] otel_arrow_dfe_pdata::error::Error),
     #[error(transparent)]
     Frame(#[from] FrameEncodeError),
 }
@@ -390,38 +390,35 @@ fn encode_payload(
     match view {
         PdataView::Encoded(view) => match view.signal_type() {
             SignalType::Logs => {
-                let view = RawLogsData::try_new(view.bytes())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                let view = RawLogsData::try_new(view.bytes())?;
                 encode_logs(&view, frame, max_frame_bytes)?;
             }
             SignalType::Metrics => {
-                let view = RawMetricsData::try_new(view.bytes())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                let view = RawMetricsData::try_new(view.bytes())?;
                 encode_metrics(&view, frame, max_frame_bytes)?;
             }
             SignalType::Traces => {
-                let view = RawTraceData::try_new(view.bytes())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
+                let view = RawTraceData::try_new(view.bytes())?;
                 encode_traces(&view, frame, max_frame_bytes)?;
             }
         },
-        PdataView::Native(records) => match records.signal_type() {
-            SignalType::Logs => {
-                let view = OtapLogsView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_logs(&view, frame, max_frame_bytes)?;
+        PdataView::Native(records) => {
+            let decoded = DecodedOtapArrowRecords::try_from(records)?;
+            match decoded.as_ref().signal_type() {
+                SignalType::Logs => {
+                    let view = OtapLogsView::try_from(&decoded)?;
+                    encode_logs(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Metrics => {
+                    let view = OtapMetricsView::try_from(&decoded)?;
+                    encode_metrics(&view, frame, max_frame_bytes)?;
+                }
+                SignalType::Traces => {
+                    let view = OtapTracesView::try_from(&decoded)?;
+                    encode_traces(&view, frame, max_frame_bytes)?;
+                }
             }
-            SignalType::Metrics => {
-                let view = OtapMetricsView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_metrics(&view, frame, max_frame_bytes)?;
-            }
-            SignalType::Traces => {
-                let view = OtapTracesView::try_from(records.as_ref())
-                    .map_err(|error| EncodeFailure::View(error.to_string()))?;
-                encode_traces(&view, frame, max_frame_bytes)?;
-            }
-        },
+        }
     }
     Ok(())
 }

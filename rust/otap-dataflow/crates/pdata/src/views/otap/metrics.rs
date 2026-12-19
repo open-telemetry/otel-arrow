@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use arrow::array::Array;
 
+use crate::DecodedOtapArrowRecords;
 use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor};
 use crate::error::Error;
+#[cfg(test)]
 use crate::otap::OtapArrowRecords;
 use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays};
 use crate::otlp::common::{ResourceArrays, ScopeArrays};
@@ -128,10 +130,11 @@ pub struct OtapMetricsView<'a> {
     exp_hist_exemplar_attrs_index: BTreeMap<u32, Vec<usize>>,
 }
 
-impl<'a> TryFrom<&'a OtapArrowRecords> for OtapMetricsView<'a> {
+impl<'a> TryFrom<&'a DecodedOtapArrowRecords<'_>> for OtapMetricsView<'a> {
     type Error = Error;
 
-    fn try_from(records: &'a OtapArrowRecords) -> Result<Self, Self::Error> {
+    fn try_from(records: &'a DecodedOtapArrowRecords<'_>) -> Result<Self, Self::Error> {
+        let records = records.as_ref();
         // A missing root metrics payload is semantically equivalent to 0 rows.
         let metrics_batch = records
             .get(ArrowPayloadType::UnivariateMetrics)
@@ -1965,7 +1968,9 @@ mod tests {
         // should build a valid view that iterates over 0 resources/scopes/metrics.
         let otap_records = OtapArrowRecords::Metrics(Default::default());
 
-        let view = OtapMetricsView::try_from(&otap_records)
+        let view_records =
+            DecodedOtapArrowRecords::try_from(&otap_records).expect("decode OTAP IDs");
+        let view = OtapMetricsView::try_from(&view_records)
             .expect("missing root should yield an empty view");
 
         assert!(

@@ -97,6 +97,7 @@ use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::traces::RawTraceData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
 use otel_arrow_dfe_pdata_views::views::common::{AnyValueView, AttributeView, ValueType};
 use otel_arrow_dfe_pdata_views::views::logs::{LogsDataView, ResourceLogsView};
@@ -496,8 +497,8 @@ impl ContentRouter {
         }
     }
 
-    /// Resolves the route for logs data (OTLP bytes). Validates all resources agree.
-    fn resolve_logs_route(&self, data: &RawLogsData<'_>) -> RouteResolution {
+    /// Resolves the route for logs data. Validates all resources agree.
+    fn resolve_logs_route(&self, data: &impl LogsDataView) -> RouteResolution {
         let mut acc: Option<RouteResolution> = None;
         for resource_logs in data.resources() {
             let res = match resource_logs.resource() {
@@ -515,24 +516,15 @@ impl ContentRouter {
     /// Resolves the route for Arrow logs data using native OTAP view (no OTLP conversion).
     fn resolve_arrow_logs_route(
         &self,
-        arrow_records: &otel_arrow_dfe_pdata::OtapArrowRecords,
+        arrow_records: Cow<'_, OtapArrowRecords>,
     ) -> RouteResolution {
-        let logs_view = match OtapLogsView::try_from(arrow_records) {
-            Ok(view) => view,
-            Err(_) => return RouteResolution::ConversionError,
+        let Ok(decoded) = DecodedOtapArrowRecords::try_from(arrow_records) else {
+            return RouteResolution::ConversionError;
         };
-        let mut acc: Option<RouteResolution> = None;
-        for resource_logs in logs_view.resources() {
-            let res = match resource_logs.resource() {
-                Some(resource) => self.extract_route_from_resource(&resource),
-                None => RouteResolution::MissingKey,
-            };
-            acc = Some(Self::fold_resolution(acc, res));
-            if matches!(acc, Some(RouteResolution::MixedBatch)) {
-                return RouteResolution::MixedBatch;
-            }
+        match OtapLogsView::try_from(&decoded) {
+            Ok(view) => self.resolve_logs_route(&view),
+            Err(_) => RouteResolution::ConversionError,
         }
-        acc.unwrap_or(RouteResolution::MissingKey)
     }
 
     /// Resolves the route for metrics data. Validates all resources agree.
@@ -600,10 +592,8 @@ impl ContentRouter {
             },
             PdataView::Native(arrow_records) => {
                 match signal_type {
-                    // Use native OTAP Arrow view for logs (avoids clone + OTLP round-trip)
-                    SignalType::Logs => self.resolve_arrow_logs_route(arrow_records.as_ref()),
-                    // Metrics/Traces Arrow views not yet available -- convert to OTLP.
-                    // TODO: Use OtapMetricsView/OtapTracesView when available.
+                    SignalType::Logs => self.resolve_arrow_logs_route(arrow_records),
+                    // TODO: Use native metric and trace views to avoid the OTLP conversion.
                     _ => match OtlpProtoBytes::try_from_with_default(arrow_records.into_owned()) {
                         Ok(OtlpProtoBytes::ExportMetricsRequest(bytes)) => {
                             let data = RawMetricsData::new(bytes.as_ref());

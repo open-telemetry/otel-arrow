@@ -1362,7 +1362,6 @@ mod tests {
         MetricsDescriptor,
     };
     use crate::entity::{EntityAttributeSet, EntityRegistry};
-    use otel_arrow_dfe_pdata::OtapArrowRecords;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
         AnyValue, KeyValue, KeyValueList, any_value,
@@ -1374,6 +1373,7 @@ mod tests {
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
     use otel_arrow_dfe_pdata::views::otap::OtapMetricsView;
+    use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
     use otel_arrow_dfe_pdata_codec::{CodecService, OtapPayload};
     use otel_arrow_dfe_pdata_views::views::common::{
         AnyValueView, AttributeView, InstrumentationScopeView,
@@ -3251,7 +3251,8 @@ mod tests {
             .expect("OTAP exporter can convert bridge output to Arrow records");
         assert!(matches!(records, OtapArrowRecords::Metrics(_)));
 
-        let view = OtapMetricsView::try_from(&records).expect("valid OTAP metrics view");
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let view = OtapMetricsView::try_from(&view_records).expect("valid OTAP metrics view");
         let mut resources = view.resources();
         let resource_metrics = resources.next().expect("one resource metrics group");
         assert!(resources.next().is_none());

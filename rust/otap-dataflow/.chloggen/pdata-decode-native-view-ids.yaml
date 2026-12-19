@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: pdata
+note: Decode transport-encoded OTAP IDs before building native views to prevent incorrect grouping and attribute lookup in logs, metrics, and traces.
+issues: [2824]

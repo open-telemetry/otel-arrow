@@ -1021,6 +1021,7 @@ mod test {
     use std::sync::Arc;
 
     use super::*;
+    use crate::DecodedOtapArrowRecords;
 
     use crate::arrays::StringArrayAccessor;
     use arrow::array::{
@@ -3516,7 +3517,8 @@ mod test {
         use crate::views::otap::OtapMetricsView;
         let metrics_view = _generate_metrics_data_all_fields();
         let otap_batch = encode_metrics_otap_batch(&metrics_view).unwrap();
-        let otap_metrics_view = OtapMetricsView::try_from(&otap_batch).unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&otap_batch).unwrap();
+        let otap_metrics_view = OtapMetricsView::try_from(&decoded).unwrap();
         _test_metrics_data_all_fields(&otap_metrics_view);
     }
 
@@ -5165,12 +5167,116 @@ mod test {
         _test_traces_data_all_fields(&traces_view);
     }
 
+    /// Scenario: Encoded logs, metrics and traces have populated roots but empty child batches.
+    /// Guarantees: Re-encoding preserves every root row without inventing children.
+    #[test]
+    fn transport_views_keep_populated_roots_with_empty_children() {
+        use crate::views::otap::{OtapLogsView, OtapMetricsView, OtapTracesView};
+        use ArrowPayloadType::*;
+
+        // Retain real encoded schemas, including the metadata on empty columns.
+        for (mut records, children) in [
+            (
+                encode_logs_otap_batch(&_generate_logs_multiple_logs_and_attrs()).unwrap(),
+                vec![LogAttrs],
+            ),
+            (
+                encode_metrics_otap_batch(&_generate_metrics_data_all_fields()).unwrap(),
+                vec![
+                    NumberDataPoints,
+                    NumberDpAttrs,
+                    NumberDpExemplars,
+                    NumberDpExemplarAttrs,
+                ],
+            ),
+            (
+                encode_spans_otap_batch(&_generate_traces_data_all_fields()).unwrap(),
+                vec![SpanEvents, SpanEventAttrs, SpanLinks, SpanLinkAttrs],
+            ),
+        ] {
+            records.encode_transport_optimized().unwrap();
+            let root_rows = records.root_record_batch().unwrap().num_rows();
+            assert!(root_rows > 0);
+            for &child in &children {
+                let empty = records
+                    .get(child)
+                    .unwrap_or_else(|| panic!("missing {child:?}"))
+                    .slice(0, 0);
+                records.set(child, empty).unwrap();
+            }
+            let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+            let output = match records {
+                OtapArrowRecords::Logs(_) => {
+                    encode_logs_otap_batch(&OtapLogsView::try_from(&decoded).unwrap())
+                }
+                OtapArrowRecords::Metrics(_) => {
+                    encode_metrics_otap_batch(&OtapMetricsView::try_from(&decoded).unwrap())
+                }
+                OtapArrowRecords::Traces(_) => {
+                    encode_spans_otap_batch(&OtapTracesView::try_from(&decoded).unwrap())
+                }
+            }
+            .unwrap();
+            assert_eq!(output.root_record_batch().unwrap().num_rows(), root_rows);
+            for child in children {
+                assert!(output.get(child).is_none_or(|batch| batch.num_rows() == 0));
+            }
+        }
+    }
+
+    /// Scenario: Transport encoding sorts metrics by type.
+    /// Guarantees: The view reproduces the same metric associations as explicit ID decoding.
+    #[test]
+    fn transport_view_preserves_metric_associations() {
+        use crate::views::otap::OtapMetricsView;
+
+        let mut records = encode_metrics_otap_batch(&_generate_metrics_data_all_fields()).unwrap();
+        records.encode_transport_optimized().unwrap();
+        // Transport sorts by metric type. Compare to explicit decoding of the
+        // same sorted batch, without relaxing the plain-view ordering tests.
+        let read = |records: &OtapArrowRecords| {
+            let decoded = DecodedOtapArrowRecords::try_from(records).unwrap();
+            let view = OtapMetricsView::try_from(&decoded).unwrap();
+            encode_metrics_otap_batch(&view).unwrap()
+        };
+        let mut control = records.clone();
+        control.decode_transport_optimized_ids().unwrap();
+        assert_ne!(records, control);
+        assert_eq!(read(&records), read(&control));
+    }
+
+    /// Scenario: Multiple spans have distinct event timestamps and link IDs.
+    /// Guarantees: Each event and link stays with its original span after a transport round trip.
+    #[test]
+    fn transport_view_preserves_trace_associations() {
+        use crate::views::otap::OtapTracesView;
+
+        // Multiple spans are needed for deltas to differ from absolute IDs.
+        let mut traces = _generate_traces_data_all_fields();
+        let spans = &mut traces.resource_spans[0].scope_spans[0].spans;
+        let template = spans.pop().unwrap();
+        for id in 1u64..=3 {
+            let mut span = template.clone();
+            span.span_id = id.to_be_bytes().to_vec();
+            span.events[0].time_unix_nano = id;
+            span.links[0].span_id = span.span_id.clone();
+            spans.push(span);
+        }
+        let mut records = encode_spans_otap_batch(&traces).unwrap();
+        records.encode_transport_optimized().unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+        let view = OtapTracesView::try_from(&decoded).unwrap();
+        let output = encode_spans_otap_batch(&view).unwrap();
+        assert_eq!(output, encode_spans_otap_batch(&traces).unwrap());
+    }
+
     #[test]
     fn test_traces_all_fields_otap_view() {
         use crate::views::otap::OtapTracesView;
         let traces_view = _generate_traces_data_all_fields();
         let otap_batch = encode_spans_otap_batch(&traces_view).unwrap();
-        let otap_traces_view = OtapTracesView::try_from(&otap_batch).unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&otap_batch).unwrap();
+        let otap_traces_view = OtapTracesView::try_from(&decoded).unwrap();
         _test_traces_data_all_fields(&otap_traces_view);
     }
 

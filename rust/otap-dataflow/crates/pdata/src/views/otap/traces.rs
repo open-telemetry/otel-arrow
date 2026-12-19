@@ -22,8 +22,10 @@ use std::collections::BTreeMap;
 
 use arrow::array::{Array, RecordBatch};
 
+use crate::DecodedOtapArrowRecords;
 use crate::arrays::NullableArrayAccessor;
 use crate::error::Error;
+#[cfg(test)]
 use crate::otap::OtapArrowRecords;
 use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays};
 use crate::otlp::common::{ResourceArrays, ScopeArrays};
@@ -98,7 +100,7 @@ impl<'a> OtapTracesView<'a> {
     /// * `links_batch` - Optional span links batch
     /// * `link_attrs` - Optional link attributes batch
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn new(
         spans_batch: Option<&'a RecordBatch>,
         resource_attrs: Option<&'a RecordBatch>,
         scope_attrs: Option<&'a RecordBatch>,
@@ -177,10 +179,11 @@ impl<'a> OtapTracesView<'a> {
     }
 }
 
-impl<'a> TryFrom<&'a OtapArrowRecords> for OtapTracesView<'a> {
+impl<'a> TryFrom<&'a DecodedOtapArrowRecords<'_>> for OtapTracesView<'a> {
     type Error = Error;
 
-    fn try_from(records: &'a OtapArrowRecords) -> Result<Self, Self::Error> {
+    fn try_from(records: &'a DecodedOtapArrowRecords<'_>) -> Result<Self, Self::Error> {
+        let records = records.as_ref();
         // A missing root Spans payload is semantically equivalent to 0 rows.
         let spans_batch = records.get(ArrowPayloadType::Spans);
 
@@ -1615,7 +1618,9 @@ mod tests {
         // valid view that iterates over 0 resources/scopes/spans.
         let otap_records = OtapArrowRecords::Traces(Default::default());
 
-        let view = OtapTracesView::try_from(&otap_records)
+        let view_records =
+            DecodedOtapArrowRecords::try_from(&otap_records).expect("decode OTAP IDs");
+        let view = OtapTracesView::try_from(&view_records)
             .expect("missing root should yield an empty view");
 
         assert!(view.columns.is_none(), "columns should be None (no root)");

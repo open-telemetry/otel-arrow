@@ -6,9 +6,10 @@
 
 use arrow::array::RecordBatch;
 use otel_arrow_dfe_config::SignalType;
+use std::borrow::Cow;
 use transform::transport_optimize::{
-    RESOURCE_ID_COL_PATH, SCOPE_ID_COL_PATH, apply_transport_optimized_encodings, remap_parent_ids,
-    remove_transport_optimized_encodings,
+    RESOURCE_ID_COL_PATH, SCOPE_ID_COL_PATH, apply_transport_optimized_encodings,
+    needs_id_decoding, remap_parent_ids, remove_transport_optimized_encodings,
 };
 
 use crate::{
@@ -45,6 +46,87 @@ pub enum OtapArrowRecords {
     Metrics(Metrics),
     /// Represents a batch of spans data.
     Traces(Traces),
+}
+
+/// Records ready for native views: all IDs used for grouping and lookup are decoded.
+/// Keep this wrapper alive while using a view. Borrowed records are cloned only
+/// when a non-empty batch needs decoding; owned records are updated in place.
+///
+/// Missing ID encoding metadata means transport encoding, per OTAP section 6.4.
+/// Producers of plain IDs must mark them as `plain`.
+///
+/// Pass a `Cow` directly when available, rather than borrowing its contents.
+/// Native views borrow this wrapper instead of accepting raw records:
+/// ```
+/// use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords, views::otap::OtapLogsView};
+/// # fn example(records: &OtapArrowRecords) -> Result<(), otel_arrow_dfe_pdata::error::Error> {
+/// let decoded = DecodedOtapArrowRecords::try_from(records)?;
+/// let view = OtapLogsView::try_from(&decoded)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Raw records cannot be passed directly to any of the native view constructors.
+///
+/// ```compile_fail,E0277
+/// use otel_arrow_dfe_pdata::{OtapArrowRecords, views::otap::OtapLogsView};
+/// let records = OtapArrowRecords::Logs(Default::default());
+/// let _ = OtapLogsView::try_from(&records);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use otel_arrow_dfe_pdata::{OtapArrowRecords, views::otap::OtapMetricsView};
+/// let records = OtapArrowRecords::Metrics(Default::default());
+/// let _ = OtapMetricsView::try_from(&records);
+/// ```
+///
+/// ```compile_fail,E0277
+/// use otel_arrow_dfe_pdata::{OtapArrowRecords, views::otap::OtapTracesView};
+/// let records = OtapArrowRecords::Traces(Default::default());
+/// let _ = OtapTracesView::try_from(&records);
+/// ```
+#[derive(Debug)]
+pub struct DecodedOtapArrowRecords<'a>(Cow<'a, OtapArrowRecords>);
+
+impl<'a> TryFrom<Cow<'a, OtapArrowRecords>> for DecodedOtapArrowRecords<'a> {
+    type Error = error::Error;
+
+    fn try_from(mut records: Cow<'a, OtapArrowRecords>) -> Result<Self> {
+        for &payload in records.allowed_payload_types() {
+            let Some(batch) = records.get(payload) else {
+                continue;
+            };
+            if needs_id_decoding(payload, batch) {
+                let decoded = remove_transport_optimized_encodings(payload, batch)?;
+                records.to_mut().set(payload, decoded)?;
+            }
+        }
+        Ok(Self(records))
+    }
+}
+
+impl<'a> TryFrom<&'a OtapArrowRecords> for DecodedOtapArrowRecords<'a> {
+    type Error = error::Error;
+
+    fn try_from(records: &'a OtapArrowRecords) -> Result<Self> {
+        Self::try_from(Cow::Borrowed(records))
+    }
+}
+
+// Callers with exclusive access can decode in place and lend the result to the view.
+impl<'a> TryFrom<&'a mut OtapArrowRecords> for DecodedOtapArrowRecords<'a> {
+    type Error = error::Error;
+
+    fn try_from(records: &'a mut OtapArrowRecords) -> Result<Self> {
+        records.decode_transport_optimized_ids()?;
+        Ok(Self(Cow::Borrowed(records)))
+    }
+}
+
+impl AsRef<OtapArrowRecords> for DecodedOtapArrowRecords<'_> {
+    fn as_ref(&self) -> &OtapArrowRecords {
+        self.0.as_ref()
+    }
 }
 
 impl OtapArrowRecords {
@@ -1225,6 +1307,76 @@ mod test {
         .unwrap()
     }
 
+    /// Scenario: Plain and encoded attributes are supplied through different ownership paths.
+    /// Guarantees: Plain borrows stay borrowed, shared inputs stay intact and mutable inputs decode in place.
+    #[test]
+    fn decoded_records_preserve_ownership_and_only_materialize_encoded_batches() {
+        let mut encoded = OtapArrowRecords::Logs(Logs::default());
+        let attrs = attrs_from_data::<UInt16Type>(
+            vec![(1, "same"), (1, "same")],
+            consts::metadata::encodings::QUASI_DELTA,
+        );
+        encoded
+            .set(ArrowPayloadType::LogAttrs, attrs.clone())
+            .unwrap();
+        let mut plain = encoded.clone();
+        plain.decode_transport_optimized_ids().unwrap();
+        assert_ne!(plain, encoded);
+
+        let borrowed = DecodedOtapArrowRecords::try_from(&plain).unwrap();
+        assert!(std::ptr::eq(borrowed.as_ref(), &plain));
+        let decoded = DecodedOtapArrowRecords::try_from(&encoded).unwrap();
+        assert!(matches!(decoded.0, Cow::Owned(_)));
+        assert_eq!(decoded.as_ref(), &plain);
+        assert_eq!(encoded.get(ArrowPayloadType::LogAttrs), Some(&attrs));
+        let mut in_place = encoded.clone();
+        let decoded = DecodedOtapArrowRecords::try_from(&mut in_place).unwrap();
+        assert!(matches!(decoded.0, Cow::Borrowed(_)));
+        assert_eq!(in_place, plain);
+        for records in [plain.clone(), encoded] {
+            let decoded = DecodedOtapArrowRecords::try_from(Cow::Owned(records)).unwrap();
+            assert!(matches!(decoded.0, Cow::Owned(_)));
+            assert_eq!(decoded.as_ref(), &plain);
+        }
+    }
+
+    /// Scenario: Only an empty attribute batch carries encoded IDs.
+    /// Guarantees: All three signal views accept the original borrowed records without cloning.
+    #[test]
+    fn empty_encoded_children_do_not_require_cloning() {
+        use crate::views::otap::{OtapLogsView, OtapMetricsView, OtapTracesView};
+        let empty = attrs_from_data::<UInt16Type>(vec![], consts::metadata::encodings::QUASI_DELTA);
+        for (mut records, payload) in [
+            (
+                OtapArrowRecords::Logs(Logs::default()),
+                ArrowPayloadType::LogAttrs,
+            ),
+            (
+                OtapArrowRecords::Metrics(Metrics::default()),
+                ArrowPayloadType::MetricAttrs,
+            ),
+            (
+                OtapArrowRecords::Traces(Traces::default()),
+                ArrowPayloadType::SpanAttrs,
+            ),
+        ] {
+            records.set(payload, empty.clone()).unwrap();
+            let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+            assert!(std::ptr::eq(decoded.as_ref(), &records));
+            match records {
+                OtapArrowRecords::Logs(_) => {
+                    let _ = OtapLogsView::try_from(&decoded).unwrap();
+                }
+                OtapArrowRecords::Metrics(_) => {
+                    let _ = OtapMetricsView::try_from(&decoded).unwrap();
+                }
+                OtapArrowRecords::Traces(_) => {
+                    let _ = OtapTracesView::try_from(&decoded).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_logs_num_items() {
         let store: Logs = logs!((Logs, ("id", UInt16, vec![1u16, 2, 3, 4])));
@@ -1381,6 +1533,16 @@ mod test {
         }
     }
 
+    // These wire-format fixtures omit column encoding metadata. The wrapper
+    // must treat the IDs as encoded, just like the explicit decoder does.
+    fn decode_and_check_unmarked_ids(records: &mut OtapArrowRecords) {
+        let encoded = records.clone();
+        let prepared = DecodedOtapArrowRecords::try_from(&encoded).unwrap();
+        records.decode_transport_optimized_ids().unwrap();
+        assert_ne!(&encoded, records);
+        assert_eq!(prepared.as_ref(), records);
+    }
+
     #[test]
     fn test_log_decode_transport_optimized_ids() {
         let struct_fields = Fields::from(vec![Field::new(consts::ID, DataType::UInt16, true)]);
@@ -1448,7 +1610,7 @@ mod test {
             .set(ArrowPayloadType::ScopeAttrs, attrs_rb.clone())
             .unwrap();
 
-        batch.decode_transport_optimized_ids().unwrap();
+        decode_and_check_unmarked_ids(&mut batch);
 
         let expected_struct_fields = Fields::from(vec![
             Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),
@@ -1998,7 +2160,7 @@ mod test {
             )
             .unwrap();
 
-        otap_batch.decode_transport_optimized_ids().unwrap();
+        decode_and_check_unmarked_ids(&mut otap_batch);
 
         let expected_struct_fields = Fields::from(vec![
             Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),
@@ -2322,7 +2484,7 @@ mod test {
             .set(ArrowPayloadType::SpanLinkAttrs, attrs_32_rb.clone())
             .unwrap();
 
-        otap_batch.decode_transport_optimized_ids().unwrap();
+        decode_and_check_unmarked_ids(&mut otap_batch);
 
         let expected_struct_fields = Fields::from(vec![
             Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding(),

@@ -13,11 +13,11 @@ use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::http_client_auth::*;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 #[cfg(test)]
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
@@ -477,13 +477,16 @@ impl AzureMonitorExporter {
                 let log_entries = match view {
                     PdataView::Native(otap_records) => match otap_records.as_ref() {
                         OtapArrowRecords::Logs(_) => {
+                            let conversion_error = |e| {
+                                let error = Error::LogsViewCreationFailed { source: e };
+                                EngineError::InternalError {
+                                    message: error.to_string(),
+                                }
+                            };
+                            let decoded = DecodedOtapArrowRecords::try_from(otap_records)
+                                .map_err(conversion_error)?;
                             let logs_view =
-                                OtapLogsView::try_from(otap_records.as_ref()).map_err(|e| {
-                                    let error = Error::LogsViewCreationFailed { source: e };
-                                    EngineError::InternalError {
-                                        message: error.to_string(),
-                                    }
-                                })?;
+                                OtapLogsView::try_from(&decoded).map_err(conversion_error)?;
                             Some(self.transformer.convert_to_log_analytics(&logs_view))
                         }
                         OtapArrowRecords::Metrics(_) | OtapArrowRecords::Traces(_) => {
