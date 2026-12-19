@@ -10,7 +10,8 @@
 //! allows the delivery deadline and one request-timeout budget for flushing.
 //! Hyper's header buffer is capped at 32 KiB and 64 headers. Compression is
 //! unsupported. Termination notices preserve progress; enumeration advertises
-//! only the authenticated source's committed bookmark.
+//! only the authenticated source's committed bookmark. Delivery rejects bookmark
+//! candidates that cannot fit the local enumeration budget with UUID correlation.
 //! Failed accepts are logged and retried after one second without suspending
 //! active connections or engine controls; exhaustion of the incoming stream is
 //! terminal. Generic UTF-16 honors either BOM and retains WEF's little-endian
@@ -484,6 +485,9 @@ impl Transport {
                         .await
                         .map_err(|error| {
                             let status = match &error {
+                                DeliveryError::Request(wsman::Error::TooLarge) => {
+                                    StatusCode::PAYLOAD_TOO_LARGE
+                                }
                                 DeliveryError::Request(_) | DeliveryError::Conversion(_) => {
                                     StatusCode::BAD_REQUEST
                                 }

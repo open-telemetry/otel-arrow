@@ -52,10 +52,15 @@ struct Harness {
 /// `advertise` enables the public collector origin and subscription delivery;
 /// false keeps the server in handshake-only mode with empty enumeration.
 async fn harness(advertise: bool) -> Harness {
+    harness_with_config(advertise, |_| {}).await
+}
+
+async fn harness_with_config(advertise: bool, configure: impl FnOnce(&mut Config)) -> Harness {
     let (directory, server_ca, client_ca, mut config) = fixture();
     if advertise {
         config.public_endpoint = Some("https://collector".into());
     }
+    configure(&mut config);
     let client = client_ca.issue_leaf(
         "host",
         Some("host.example.com"),
@@ -692,6 +697,70 @@ async fn events_wait_for_ack_and_commit() {
     let (result, bytes) = exchange(&h, &enumerate).await;
     result.unwrap();
     assert!(response_xml(&bytes).contains(">cursor<"));
+}
+
+/// Scenario: UTF-16 deliveries carry bookmarks that fit the request but may overflow enumeration.
+/// Guarantees: Acked progress can be re-advertised; oversized candidates never forward or replace it.
+#[tokio::test]
+async fn rejects_unadvertisable_bookmarks_before_forwarding() {
+    let h = harness_with_config(true, |config| {
+        config.limits.max_request_bytes = 32768;
+    })
+    .await;
+    let path = path(&h);
+    let manager = "/wsman/SubscriptionManager/WEC";
+    let enumerate = http(
+        manager,
+        soap(&h, Action::Enumerate, manager)
+            .replace(
+                "<a:MessageID>request</a:MessageID>",
+                "<a:MessageID>urn:uuid:11111111-2222-3333-4444-555555555555</a:MessageID>",
+            )
+            .as_bytes(),
+        "utf-8",
+    );
+    let committed = "x".repeat(12000);
+    for (cursor, status) in [(&committed, 200), (&"y".repeat(15000), 413)] {
+        let xml = soap(&h, Action::Events, &path)
+            .replace(">cursor<", &format!(">{cursor}<"))
+            .replace(
+                "<w:AckRequested/>",
+                "<w:AckRequested/><w:MaxEnvelopeSize>4096</w:MaxEnvelopeSize>",
+            );
+        let mut body = vec![0xff, 0xfe];
+        for unit in xml.encode_utf16() {
+            body.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(
+            body.len() <= 32768,
+            "delivery itself must fit the input limit"
+        );
+        let request = http(&path, &body, "utf-16");
+        let forwarded = Cell::new(false);
+        let feedback = async {
+            let pdata = h.output.recv().await.unwrap();
+            forwarded.set(true);
+            let ack = next_ack(AckMsg::new(pdata)).unwrap().1;
+            assert!(h.server.transport.delivery.handle_ack(ack).unwrap());
+            std::future::pending::<()>().await;
+        };
+        let (result, bytes) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                result = exchange(&h, &request) => result,
+                () = feedback => unreachable!("feedback remains pending after Ack"),
+            }
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_status(&bytes, status);
+        assert_eq!(forwarded.get(), status == 200);
+        assert!(poll!(Box::pin(h.output.recv())).is_pending());
+        let (result, bytes) = exchange(&h, &enumerate).await;
+        result.unwrap();
+        assert_status(&bytes, 200);
+        assert!(response_xml(&bytes).contains(&format!(">{committed}<")));
+    }
 }
 
 fn request_count(transport: &Transport, action: Action, outcome: RequestOutcome) -> u64 {
