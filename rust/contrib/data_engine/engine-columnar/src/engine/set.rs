@@ -257,8 +257,9 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use arrow::array::{AsArray, Int64Array, StringArray};
+    use arrow::array::{AsArray, Int64Array, RecordBatchOptions, StringArray};
     use arrow::datatypes::*;
 
     use crate::engine::tests::*;
@@ -482,8 +483,72 @@ mod tests {
         assert_attribute(records, "right", &[None, Some("7"), None, Some("7")]);
     }
 
-    /// Scenario: Scalar and dictionary locals receive nested writes at 300 distinct row-selected keys.
-    /// Guarantees: Both local forms widen their dictionary keys so every row retains its written map.
+    /// Hands the engine prebuilt records on initial creation so fixtures keep their
+    /// dictionary key types and map values instead of round-tripping through
+    /// UInt16 string batches.
+    struct FixtureFactory {
+        records: RefCell<Option<TestRecords<'static>>>,
+    }
+
+    impl ColumnarRecordsFactory<2> for FixtureFactory {
+        type Records<'pipeline, 'record> = TestRecords<'pipeline>;
+        type State<'pipeline> = TestRecords<'pipeline>;
+
+        fn create<'pipeline, 'record>(
+            &self,
+            state: Option<Self::State<'pipeline>>,
+            batches: &'record [Option<RecordBatch>; 2],
+        ) -> Self::Records<'pipeline, 'record> {
+            match self.records.borrow_mut().take() {
+                Some(records) if state.is_none() => records,
+                _ => TestRecordsFactory {}.create(state, batches),
+            }
+        }
+
+        fn filter<'pipeline>(
+            &self,
+            state: &mut Self::State<'pipeline>,
+            batches: &mut [Option<RecordBatch>; 2],
+            filter: &BooleanArray,
+        ) {
+            TestRecordsFactory {}.filter(state, batches, filter);
+        }
+
+        fn apply<'pipeline, T: ColumnarEngineDiagnosticReceiver<'pipeline>>(
+            &self,
+            diagnostic_receiver: &T,
+            expression: &'pipeline dyn Expression,
+            state: &mut Self::State<'pipeline>,
+            batches: &mut [Option<RecordBatch>; 2],
+        ) {
+            TestRecordsFactory {}.apply(diagnostic_receiver, expression, state, batches);
+        }
+    }
+
+    fn run_fixture<'a>(
+        engine: &'a ColumnarEngine,
+        records: TestRecords<'static>,
+    ) -> ColumnarEngineResults<'a, 2> {
+        let row_count = records.len();
+        let mut batch = engine.begin_batch();
+        let factory = FixtureFactory {
+            records: RefCell::new(Some(records)),
+        };
+        let placeholder = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )
+        .expect("valid placeholder batch");
+        batch.push_records(&factory, [Some(placeholder), None]);
+        batch.flush()
+    }
+
+    /// Scenario: Over 300 rows with distinct selector keys, a UInt8 dictionary value is
+    /// written into a scalar map local, and a constant is written into a UInt8 dictionary
+    /// map local.
+    /// Guarantees: Both locals widen their keys past UInt8, so every row keeps its own
+    /// written map instead of being nulled by key overflow.
     #[test]
     fn test_engine_nested_local_writes_widen_dictionary_keys() {
         let row_count = 300;
@@ -507,7 +572,10 @@ mod tests {
             ScalarExpression::Source(source(&["base"])),
             MutableValueExpression::Variable(variable("dictionary_local", &[])),
         ));
-        pipeline.push_expression(set(integer(7), dynamic_destination("scalar_local")));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["seven"])),
+            dynamic_destination("scalar_local"),
+        ));
         pipeline.push_expression(set(integer(7), dynamic_destination("dictionary_local")));
         pipeline.push_expression(set(
             ScalarExpression::Variable(variable("scalar_local", &[])),
@@ -532,19 +600,31 @@ mod tests {
                 ValueOrRef::Integer(1),
             )])),
         );
-        let results = run_records(
+        let seven =
+            Dictionary::new_scalar(DictionaryKeyType::UInt8, row_count, ValueOrRef::Integer(7));
+        let results = run_fixture(
             &engine,
-            TestRecords::new()
-                .with_values(HashMap::from([("key".into(), keys), ("base".into(), base)])),
+            TestRecords::new().with_values(HashMap::from([
+                ("key".into(), keys),
+                ("base".into(), base),
+                ("seven".into(), seven),
+            ])),
         );
 
         assert_eq!(results.included_record_count, row_count);
-        for name in ["scalar_result", "dictionary_result"] {
-            let result = only_records(&results)
-                .column_by_name(name)
-                .expect("local result exists");
-            assert_eq!(result.len(), row_count);
-            assert_eq!(result.null_count(), 0, "nulls in {name}");
+        let records = only_records(&results);
+        let scalar_expected: Vec<String> = (0..row_count)
+            .map(|index| format!(r#"{{"key-{index}":7}}"#))
+            .collect();
+        let dictionary_expected: Vec<String> = (0..row_count)
+            .map(|index| format!(r#"{{"key-{index}":7,"seed":1}}"#))
+            .collect();
+        for (name, expected) in [
+            ("scalar_result", scalar_expected),
+            ("dictionary_result", dictionary_expected),
+        ] {
+            let expected: Vec<_> = expected.iter().map(|value| Some(value.as_str())).collect();
+            assert_attribute(records, name, &expected);
         }
         assert!(
             results
