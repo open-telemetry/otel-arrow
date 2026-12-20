@@ -64,9 +64,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         DiscardOutcome::DropAll
     }
 
-    /// Flushes pending changes, filters the batches, and rebuilds the scope over the
-    /// surviving rows with dictionary locals filtered to match. Returns the new context
-    /// and the number of dropped rows; `current_batch_record_count` is updated in place.
+    /// Filters the factory state and batches, then rebuilds the scope over the surviving
+    /// rows with dictionary locals filtered to match. Pending writes stay in the factory
+    /// state until `push_records` applies them once. Returns the new context and the number
+    /// of dropped rows; `current_batch_record_count` is updated in place.
     pub(super) fn execute_discard_filter<
         'b,
         'r,
@@ -74,7 +75,6 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     >(
         scope: &ScopeTemplate<'b, 'a>,
         factory: &TRecordFactory,
-        receiver: &ColumnarEngineDiagnosticReceiverImpl<'_, 'a>,
         discard: &'a DiscardDataExpression,
         pending: PendingDiscard<'a, TRecordFactory::State<'a>>,
         batches: &'r mut [Option<RecordBatch>; BATCH_SIZE],
@@ -89,10 +89,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             keep_rows,
         } = pending;
 
-        factory.apply(receiver, discard, &mut state, batches);
         factory.filter(&mut state, batches, &keep_rows);
 
-        let batches: &'r [Option<RecordBatch>; BATCH_SIZE] = batches;
         let new_records = factory.create(Some(state), batches);
         let remaining_count = new_records.len();
         let dropped_count = *current_batch_record_count - remaining_count;
@@ -154,7 +152,6 @@ mod tests {
         ) {
             self.filter_calls.set(self.filter_calls.get() + 1);
             TestRecordsFactory {}.filter(state, batches, filter);
-            *state = TestRecords::from_batches(batches);
         }
 
         fn apply<'pipeline, T: ColumnarEngineDiagnosticReceiver<'pipeline>>(
@@ -253,6 +250,46 @@ mod tests {
         assert_eq!(ids.values().as_ref(), &[30, 10]);
         assert_attribute(records, "before", &[Some("30"), Some("10")]);
         assert_attribute(records, "after", &[Some("30"), Some("10")]);
+    }
+
+    /// Scenario: Set writes a map-valued `metadata` field, a row-wise discard drops one row,
+    /// and a later set reads `metadata.id`.
+    /// Guarantees: Pending typed writes survive the discard without string round-tripping, so
+    /// the nested key resolves to each surviving row's ID.
+    #[test]
+    fn test_engine_discard_preserves_pending_map_writes() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
+                QueryLocation::new_fake(),
+                HashMap::new(),
+            ))),
+            MutableValueExpression::Source(source(&["metadata"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Source(source(&["metadata", "id"])),
+        ));
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["metadata", "id"])),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[30, 20, 10]);
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 1);
+        assert_attribute(only_records(&results), "after", &[Some("30"), Some("10")]);
     }
 
     /// Scenario: A row-wise discard predicate matches every record in the batch.

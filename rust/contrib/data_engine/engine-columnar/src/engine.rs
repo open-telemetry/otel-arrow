@@ -260,7 +260,6 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     let (context, dropped_count) = Self::execute_discard_filter(
                         &scope,
                         factory,
-                        &receiver,
                         d,
                         pending,
                         &mut batches,

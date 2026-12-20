@@ -232,18 +232,20 @@ impl ColumnarRecordsFactory<2> for TestRecordsFactory {
 
     fn create<'pipeline, 'record>(
         &self,
-        _state: Option<Self::State<'pipeline>>,
+        state: Option<Self::State<'pipeline>>,
         batches: &'record [Option<RecordBatch>; 2],
     ) -> Self::Records<'pipeline, 'record> {
-        TestRecords::from_batches(batches)
+        state.unwrap_or_else(|| TestRecords::from_batches(batches))
     }
 
     fn filter<'pipeline>(
         &self,
-        _state: &mut Self::State<'pipeline>,
+        state: &mut Self::State<'pipeline>,
         batches: &mut [Option<RecordBatch>; 2],
         filter: &BooleanArray,
     ) {
+        state.filter_rows(filter);
+
         if let Some(records) = &batches[0] {
             batches[0] = Some(filter::filter_record_batch(records, filter).unwrap());
 
@@ -300,6 +302,37 @@ impl<'pipeline> TestRecords<'pipeline> {
         }
         self.values = Some(values);
         self
+    }
+
+    /// Retains rows with a non-null `true` entry in `keep_rows` without serializing typed values.
+    pub fn filter_rows(&mut self, keep_rows: &BooleanArray) {
+        let predicate = filter::FilterBuilder::new(keep_rows).build();
+        self.filter_rows_with(keep_rows, &predicate);
+    }
+
+    fn filter_rows_with(&mut self, keep_rows: &BooleanArray, predicate: &filter::FilterPredicate) {
+        if let Some(ids) = &self.ids {
+            self.ids = Some(
+                predicate
+                    .filter(ids)
+                    .expect("ids match the keep mask")
+                    .as_primitive::<Int64Type>()
+                    .clone(),
+            );
+        }
+        if let Some(values) = &mut self.values {
+            for value in values.values_mut() {
+                value
+                    .filter_rows(keep_rows, predicate)
+                    .expect("values match the keep mask");
+            }
+        }
+        if let Some(attached_records) = &mut self.attached_records {
+            for records in attached_records.values_mut() {
+                records.filter_rows_with(keep_rows, predicate);
+            }
+        }
+        self.row_count = predicate.count();
     }
 
     pub fn with_attached_records(

@@ -13,6 +13,8 @@ pub trait ColumnarRecordsFactory<const BATCH_SIZE: usize> {
     type Records<'pipeline, 'record>: ColumnarRecords<'pipeline> + Into<Self::State<'pipeline>>;
     type State<'pipeline>;
 
+    /// Creates records from `batches`, or resumes from `state` after a filter.
+    /// Resumed state must keep any pending writes that `apply` has not yet flushed.
     fn create<'pipeline, 'record>(
         &self,
         state: Option<Self::State<'pipeline>>,
@@ -20,6 +22,8 @@ pub trait ColumnarRecordsFactory<const BATCH_SIZE: usize> {
     ) -> Self::Records<'pipeline, 'record>;
 
     /// Retains rows with a non-null `true` entry in `filter`, in their original order.
+    /// Both `batches` and `state` must be filtered: pending writes are not applied
+    /// before a discard and must stay aligned with the surviving rows.
     fn filter<'pipeline>(
         &self,
         state: &mut Self::State<'pipeline>,
@@ -27,6 +31,8 @@ pub trait ColumnarRecordsFactory<const BATCH_SIZE: usize> {
         filter: &BooleanArray,
     );
 
+    /// Writes pending changes from `state` into `batches`. Called once per pushed batch,
+    /// after every expression has run.
     fn apply<'pipeline, T: ColumnarEngineDiagnosticReceiver<'pipeline>>(
         &self,
         diagnostic_receiver: &T,
