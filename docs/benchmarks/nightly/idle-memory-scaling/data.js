@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797731027339,
+  "lastUpdate": 1797788130319,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -6764,6 +6764,82 @@ window.BENCHMARK_DATA = {
             "value": 40.82,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.9 MiB, error=0.2%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Tina Tan",
+            "username": "athomas9195",
+            "email": "43687093+athomas9195@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "b28ac084d866d361e5fa2d8aa90499811ff3af63",
+          "message": "chore(mysql): add bounded TLS sessions and workers (#5168)\n\n# Chore Summary\n\nAdd verified-TLS sessions, bounded worker ownership, cancellation and\navailability recovery.\n\n### `mysql_async` dependency workaround\n\nhttps://github.com/blackbeam/mysql_async/pull/415 (pre-auth custom\npacket limits and metadata-block count/byte caps) is merged upstream but\nhas not yet been published to crates.io (latest release is `0.37.1`).\nThis PR switches back to published `mysql_async = \"0.37.1\"` with\n`mysql_common = \"=0.37.3\"` to unblock until new crate is released.\n\n- **Still enforced while using `0.37.1`:** default 4 MiB pre-auth and\npost-auth packet caps, process buffer-pool limits, mandatory verified\nTLS, explicit `lookup_host` -> `OptsBuilder::resolved_ips` DNS handling\n(so transient DNS errors report `Unavailable`), connect-scoped\ncredential checks, `pub(super)` worker/session visibility, clean\nstartup-failure teardown, and non-blocking Unix FIFO protection in\nshared `otap::tls_utils`.\n- **Deferred until `mysql_async > 0.37.1` publishes:** custom pre-auth\npacket overrides and result-set/prepare metadata-block count/byte\nlimits.\n\nExisting database behavior is unchanged. This layer remains\nregistry-only with no runtime factory.\n\nValidation: 94 `mysql_receiver` unit tests, `cargo check --lib`\n(`contrib-nodes --features mysql` and `otap`), strict `--no-deps` Clippy\n(`--lib` and `--tests`), `cargo doc --no-deps`, `cargo fmt --check`,\n`cargo xtask structure-check` (including MySQL semconv wire events),\n`cargo xtask crates-publish check`, and ASCII-only checks passed.\nMulti-round review hardening by GPT-6.3 Astra + Gemini 4 Carbon\n(adjudicated by Gemini 4 Neon) converged clean with 0\nCritical/High/Medium findings. CI for the latest revision is pending.\n\n## Related issue\n\nRelates to #4452.\n\n---------\n\nCo-authored-by: Ben Du <5668844+bendu@users.noreply.github.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 0e046838-8ad6-432a-8205-b5cbdbcc4e12\nCopilot-Session: 50e87a5e-5b68-4836-a0e1-3cc7fb56a561",
+          "timestamp": "2026-12-20T16:32:43Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/b28ac084d866d361e5fa2d8aa90499811ff3af63"
+        },
+        "date": 1797788129523,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.72,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.86,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9988,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.35,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.6 MiB, error=1.6%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.22,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.4 MiB, error=1.4%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.63,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.1 MiB, error=2.8%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.28,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.6 MiB, error=1.4%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.82,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.4 MiB, error=1.5%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.93,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.1 MiB, error=0.4%"
           }
         ]
       }
