@@ -3,17 +3,22 @@
 
 //! MySQL database receiver.
 //!
-//! Side-effect-free configuration, query preparation and value conversion behind
-//! the opt-in `mysql` feature.
+//! Configuration, query preparation, value conversion, and native transport
+//! preparation behind the opt-in `mysql` feature.
 
 mod config;
 mod error;
 mod query;
+mod session;
 pub mod value;
+mod worker;
 
 pub use config::{MySqlConnectionConfig, MySqlReceiverConfig};
 pub use error::MySqlConfigError;
 pub use query::{MySqlParameter, MySqlQueryPlan};
+pub use session::{MySqlSession, MySqlSessionError, validate_mysql_process_configuration};
+use worker::MySqlWorker;
+pub use worker::{MySqlOperation, MySqlWorkerError};
 
 #[cfg(test)]
 mod tests;
