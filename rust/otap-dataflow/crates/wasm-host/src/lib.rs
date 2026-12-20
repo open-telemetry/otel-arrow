@@ -66,5 +66,5 @@ mod bindings {
 
 #[cfg(feature = "wasm")]
 pub use processor::{
-    WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmProcessor, WasmProcessorConfig,
+    ExecutionGuard, WASM_PROCESSOR_FACTORY, WASM_PROCESSOR_URN, WasmProcessor, WasmProcessorConfig,
 };
