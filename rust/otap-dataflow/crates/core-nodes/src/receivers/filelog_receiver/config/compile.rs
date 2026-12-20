@@ -272,6 +272,7 @@ impl Config {
                 .map_err(|e| {
                 ConfigError::new("framing.force_flush_period", e.to_string())
             })?,
+            reassembler: None,
         };
         let _ = profile
             .digest()
