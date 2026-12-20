@@ -805,7 +805,7 @@ mod tests {
         let pipeline = PipelineExpression::default();
         let globals = RefCell::new(AHashMap::new());
         let diagnostics = RefCell::new(vec![]);
-        let context = ExecutionContext::new(
+        let context = ExecutionContext::new_root(
             ColumnarEngineDiagnosticLevel::Warn,
             &diagnostics,
             &pipeline,
@@ -883,7 +883,7 @@ mod tests {
             let pipeline = PipelineExpression::default();
             let globals = RefCell::new(AHashMap::new());
             let diagnostics = RefCell::new(vec![]);
-            let context = ExecutionContext::new(
+            let context = ExecutionContext::new_root(
                 ColumnarEngineDiagnosticLevel::Warn,
                 &diagnostics,
                 &pipeline,

@@ -87,7 +87,7 @@ pub(crate) fn run_scalar_expression_test_with_state<FValidate>(
 
     let global_variables = RefCell::new(state.global_variables);
 
-    let ec = ExecutionContext::new(
+    let ec = ExecutionContext::new_root(
         state
             .diagnostic_level
             .unwrap_or(ColumnarEngineDiagnosticLevel::Verbose),
@@ -136,7 +136,7 @@ pub(crate) fn run_logical_expression_test_with_state<FValidate>(
 
     let global_variables = RefCell::new(state.global_variables);
 
-    let ec = ExecutionContext::new(
+    let ec = ExecutionContext::new_root(
         state
             .diagnostic_level
             .unwrap_or(ColumnarEngineDiagnosticLevel::Verbose),
@@ -181,7 +181,7 @@ pub(crate) fn run_bound_diagnostic_test_with_level<FRun, FValidate>(
 
     let global_variables = RefCell::new(AHashMap::new());
 
-    let ec = ExecutionContext::<EmptyRecords>::new(
+    let ec = ExecutionContext::<EmptyRecords>::new_root(
         diagnostic_level,
         &d,
         &pipeline,

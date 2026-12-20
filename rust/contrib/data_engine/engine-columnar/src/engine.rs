@@ -122,7 +122,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             return;
         }
 
-        let execution_context = ExecutionContext::<EmptyRecords>::new(
+        let execution_context = ExecutionContext::<EmptyRecords>::new_root(
             self.engine.diagnostic_level,
             &self.diagnostics,
             pipeline,
@@ -199,7 +199,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             .get_diagnostic_level()
             .unwrap_or(self.engine.diagnostic_level);
 
-        let mut execution_context = ExecutionContext::new(
+        let mut execution_context = ExecutionContext::new_root(
             diagnostic_level,
             &self.diagnostics,
             pipeline,
@@ -253,7 +253,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
                                 let dropped_count = current_batch_record_count - new_records.len();
 
-                                execution_context = ExecutionContext::new(
+                                execution_context = ExecutionContext::new_root(
                                     diagnostic_level,
                                     &self.diagnostics,
                                     pipeline,
@@ -410,7 +410,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                     };
 
                                     let mut variables =
-                                        execution_context.get_variables().get_local_variables_mut();
+                                        execution_context.get_variables().get_variables_mut();
 
                                     if path.is_empty() {
                                         match variables.entry(variable_name.into()) {
@@ -420,7 +420,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                                 execution_context.add_diagnostic_if_enabled(
                                                 ColumnarEngineDiagnosticLevel::Verbose,
                                                 v,
-                                                || format!("Local variable '{variable_name}' defined"));
+                                                || format!("Variable '{variable_name}' defined"));
 
                                                 continue;
                                             }
@@ -472,7 +472,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                     execution_context.add_diagnostic_if_enabled(
                                         ColumnarEngineDiagnosticLevel::Verbose,
                                         v,
-                                        || format!("Local variable '{variable_name}' updated"),
+                                        || format!("Variable '{variable_name}' updated"),
                                     );
                                 }
                                 MutableValueExpression::Argument(_) => todo!(),
@@ -1095,10 +1095,10 @@ mod tests {
         }
     }
 
-    /// Scenario: A local map is updated with a scalar and then with per-row data before the variable is replaced.
+    /// Scenario: A root variable holding a map is updated with a scalar and then per-row data before it is replaced.
     /// Guarantees: Scalar updates broadcast, per-row updates preserve row-specific values and other fields, and replacing the variable clears its old value.
     #[test]
-    fn test_engine_updates_and_replaces_local_variable() {
+    fn test_engine_updates_and_replaces_root_variable() {
         let mut pipeline = PipelineExpressionBuilder::new("");
         pipeline.push_expression(set(
             ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
