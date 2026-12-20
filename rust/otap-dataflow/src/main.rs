@@ -158,13 +158,17 @@ compile_error!(
      Use a different crypto provider on this platform (e.g., crypto-ring)."
 );
 
+fn system_info() -> String {
+    startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME)
+}
+
 #[derive(Parser, Debug)]
 #[command(
     author,
     version,
     about,
     long_about = None,
-    after_help = startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME),
+    after_help = system_info(),
     after_long_help = concat!(
         "EXAMPLES:\n",
         "  ", env!("CARGO_BIN_NAME"), " --config file:/etc/config.yaml\n",
@@ -310,10 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Emitted before the stdout claim is known, so it cannot use stdout: a
     // record_json run must not find prose ahead of its first record.
-    eprintln!(
-        "{}",
-        startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME)
-    );
+    eprintln!("{}", system_info());
 
     // Resolution precedes controller telemetry setup; keep its subscriber scoped
     // so the controller can still install its configured logging providers.
@@ -386,6 +387,18 @@ mod filelog_validate_topic;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: a user checks the engine build with short help.
+    /// Guarantees: help reports the allocator selected for this build.
+    #[test]
+    fn short_help_reports_allocator() {
+        let help = Args::try_parse_from(["df_engine", "-h"]).expect_err("short help exits early");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(
+            help.to_string()
+                .contains(&format!("Memory allocator: {ALLOCATOR_NAME}"))
+        );
+    }
 
     /// Scenario: startup and validation parse remote-source limits with or without overrides.
     /// Guarantees: validation defaults to one attempt, startup keeps retries, and overrides reach resolution.
