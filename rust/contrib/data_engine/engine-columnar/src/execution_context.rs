@@ -10,6 +10,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use arrow::{array::BooleanArray, compute::FilterBuilder};
 use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{engine_diagnostic::*, resolved_value::ResolvedSingleOrDictionaryValue, *};
@@ -107,6 +108,32 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
 
     pub fn get_records_mut(&mut self) -> Option<&mut TRecords> {
         self.records.as_mut()
+    }
+
+    pub(crate) fn filter_local_variables(
+        &mut self,
+        expression: &'pipeline dyn Expression,
+        keep_rows: &BooleanArray,
+    ) {
+        let Some(locals) = self.variables.local_variables.as_mut() else {
+            return;
+        };
+
+        let mut predicate = None;
+        for (name, value) in locals.get_mut() {
+            let ResolvedSingleOrDictionaryValue::Dictionary(dictionary) = value else {
+                continue;
+            };
+            let predicate = predicate.get_or_insert_with(|| FilterBuilder::new(keep_rows).build());
+            if let Err(error) = dictionary.filter_rows(keep_rows, predicate) {
+                self.diagnostics.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    expression,
+                    || format!("Could not filter local variable '{name}': {error}"),
+                );
+                *value = ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Null);
+            }
+        }
     }
 
     pub fn into_parts(

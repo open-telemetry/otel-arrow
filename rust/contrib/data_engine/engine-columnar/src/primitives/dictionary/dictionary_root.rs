@@ -7,7 +7,7 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
-use arrow::{array::*, buffer::*, datatypes::*};
+use arrow::{array::*, buffer::*, compute::FilterPredicate, datatypes::*, error::ArrowError};
 use otel_arrow_contrib_data_engine_expressions::*;
 use roaring::RoaringBitmap;
 use thiserror::Error;
@@ -27,6 +27,15 @@ pub struct Dictionary<'a> {
 impl Dictionary<'_> {
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Selects rows in order without changing the value table or its indexes.
+    pub(crate) fn filter_rows(
+        &mut self,
+        keep_rows: &BooleanArray,
+        predicate: &FilterPredicate,
+    ) -> Result<(), ArrowError> {
+        self.keys.filter_rows(keep_rows, predicate)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -6144,6 +6153,88 @@ mod tests {
         assert_eq!(null.keys().data_type(), DictionaryKeyType::Int32);
         assert_eq!(null.nulls().unwrap().null_count(), 3);
         assert_eq!(null.get_value(0), Ok(ValueOrRef::Null));
+    }
+
+    /// Scenario: Row filtering applies a sliced, nullable mask to each dictionary key representation.
+    /// Guarantees: Only true, valid mask entries survive in order, with original key types and null values preserved.
+    #[test]
+    fn filter_dictionary_rows_preserves_key_types_and_values() {
+        use arrow::compute::FilterBuilder;
+
+        let keep_rows = BooleanArray::new(
+            BooleanBuffer::from(vec![false, false, true, true, true, true]),
+            Some(NullBuffer::from(vec![true, true, true, false, true, true])),
+        )
+        .slice(1, 5);
+        let predicate = FilterBuilder::new(&keep_rows).build();
+        let keep_none = BooleanArray::from(vec![false; 3]);
+        let empty_predicate = FilterBuilder::new(&keep_none).build();
+        let cases = [
+            (
+                Dictionary::new(
+                    Int16Array::from(vec![Some(0), Some(1), Some(1), Some(0), None]).into(),
+                    vec![ValueOrRef::Integer(10), ValueOrRef::Integer(20)].into(),
+                )
+                .expect("valid keys"),
+                [
+                    ValueOrRef::Integer(20),
+                    ValueOrRef::Integer(10),
+                    ValueOrRef::Null,
+                ],
+            ),
+            (
+                Dictionary::new_unique_values(
+                    DictionaryKeyType::UInt8,
+                    Int64Array::from(vec![Some(10), Some(20), Some(30), Some(40), None]).into(),
+                ),
+                [
+                    ValueOrRef::Integer(20),
+                    ValueOrRef::Integer(40),
+                    ValueOrRef::Null,
+                ],
+            ),
+            (
+                Dictionary::new_boolean(
+                    DictionaryKeyType::UInt16,
+                    BooleanArray::from(vec![
+                        Some(true),
+                        Some(false),
+                        Some(false),
+                        Some(true),
+                        None,
+                    ]),
+                ),
+                [
+                    ValueOrRef::Boolean(false),
+                    ValueOrRef::Boolean(true),
+                    ValueOrRef::Null,
+                ],
+            ),
+            (
+                Dictionary::new_scalar(DictionaryKeyType::Int32, 5, ValueOrRef::Integer(42)),
+                std::array::from_fn(|_| ValueOrRef::Integer(42)),
+            ),
+            (
+                Dictionary::new_null(DictionaryKeyType::UInt16, 5),
+                std::array::from_fn(|_| ValueOrRef::Null),
+            ),
+        ];
+
+        for (mut dictionary, expected) in cases {
+            let data_type = dictionary.keys().data_type();
+            dictionary.filter_rows(&keep_rows, &predicate).unwrap();
+            assert_eq!(dictionary.keys().data_type(), data_type);
+            assert_eq!(dictionary.len(), expected.len());
+            for (row, value) in expected.into_iter().enumerate() {
+                assert_eq!(dictionary.get_value(row), Ok(value));
+            }
+
+            dictionary
+                .filter_rows(&keep_none, &empty_predicate)
+                .unwrap();
+            assert!(dictionary.is_empty());
+            assert_eq!(dictionary.keys().data_type(), data_type);
+        }
     }
 
     /// Scenario: Boolean dictionary keys are paired with zero- or one-entry value tables.

@@ -180,6 +180,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         }
     }
 
+    /// Processes records in a fresh local scope. Row-wise discards keep dictionary locals
+    /// aligned with the surviving records; scalar locals and initialized globals are unchanged.
     pub fn push_records<TRecordFactory: ColumnarRecordsFactory<BATCH_SIZE>>(
         &mut self,
         factory: &TRecordFactory,
@@ -263,6 +265,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                     local_variables,
                                     Some(new_records),
                                 );
+
+                                if dropped_count != 0 {
+                                    execution_context.filter_local_variables(d, &values);
+                                }
 
                                 current_batch_record_count -= dropped_count;
                                 self.dropped_record_count += dropped_count;
@@ -1234,6 +1240,58 @@ mod tests {
 
         assert_eq!(results.dropped_record_count, 1);
         assert_attribute(only_records(&results), "tag", &[Some("7")]);
+    }
+
+    /// Scenario: Set saves name lengths in a local, then successive discards use the source and the local.
+    /// Guarantees: Both discards keep the saved lengths aligned with surviving rows, even when earlier rows are dropped.
+    #[test]
+    fn test_engine_dictionary_local_tracks_successive_discards() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Length(LengthScalarExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(source(&["name"])),
+            )),
+            MutableValueExpression::Variable(variable("name_length", &[])),
+        ));
+        for predicate in [
+            LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                QueryLocation::new_fake(),
+                ScalarExpression::Source(source(&["ids"])),
+                integer(0),
+                false,
+            )),
+            LogicalExpression::GreaterThan(GreaterThanLogicalExpression::new(
+                QueryLocation::new_fake(),
+                integer(3),
+                ScalarExpression::Variable(variable("name_length", &[])),
+            )),
+        ] {
+            pipeline.push_expression(DataExpression::Discard(
+                DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(predicate),
+            ));
+        }
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("name_length", &[])),
+            MutableValueExpression::Source(source(&["saved_length"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let names = Dictionary::new_unique_values(
+            DictionaryKeyType::UInt16,
+            StringArray::from(vec!["Clara", "Bob", "Bo", "Al", "Diana"]).into(),
+        );
+        let results = run_records(
+            &engine,
+            TestRecords::new()
+                .with_ids(Int64Array::from(vec![0, 1, 2, 0, 3]))
+                .with_values(HashMap::from([("name".into(), names)])),
+        );
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 3);
+        let records = only_records(&results);
+        assert_attribute(records, "name", &[Some("Bob"), Some("Diana")]);
+        assert_attribute(records, "saved_length", &[Some("3"), Some("5")]);
     }
 
     /// Scenario: Set targets the source root, a missing source path, and a nested path on an undefined variable.

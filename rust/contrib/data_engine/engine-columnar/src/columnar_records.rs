@@ -19,6 +19,7 @@ pub trait ColumnarRecordsFactory<const BATCH_SIZE: usize> {
         batches: &'record [Option<RecordBatch>; BATCH_SIZE],
     ) -> Self::Records<'pipeline, 'record>;
 
+    /// Retains rows with a non-null `true` entry in `filter`, in their original order.
     fn filter<'pipeline>(
         &self,
         state: &mut Self::State<'pipeline>,
