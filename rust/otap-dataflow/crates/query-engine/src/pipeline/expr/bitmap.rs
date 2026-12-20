@@ -19,7 +19,7 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::EvalContext;
-use crate::pipeline::expr::{DataScope, RecordScope};
+use crate::pipeline::expr::{ChildrenAlignment, DataScope, RecordScope};
 use crate::pipeline::id_mask::IdMask;
 
 use super::eval::{eval_datafusion_expr_value, invert_id_mask, join_and_eval_value};
@@ -51,13 +51,13 @@ impl ScopedExpr {
                 children,
                 eval,
                 default_null_children,
-                align_children_to_record,
+                align_children,
                 short_circuit,
             } => execute_join_and_eval_as_id_mask(
                 children.as_mut_slice(),
                 eval,
                 *default_null_children,
-                *align_children_to_record,
+                *align_children,
                 short_circuit.as_ref(),
                 otap_batch,
                 eval_ctx,
@@ -186,7 +186,7 @@ fn execute_join_and_eval_as_id_mask(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
     default_null_children: bool,
-    align_children_to_root: bool,
+    align_children: ChildrenAlignment,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -198,7 +198,7 @@ fn execute_join_and_eval_as_id_mask(
         children,
         eval,
         default_null_children,
-        align_children_to_root,
+        align_children,
         short_circuit,
         otap_batch,
         eval_ctx,

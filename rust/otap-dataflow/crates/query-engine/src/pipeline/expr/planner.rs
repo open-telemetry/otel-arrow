@@ -29,6 +29,7 @@ use otel_arrow_contrib_data_engine_expressions::{
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::pdata_context::NodeBindings;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
+use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 use regex::Regex;
 
@@ -43,8 +44,8 @@ use crate::pipeline::expr::types::{
     nested_struct_field_type, root_field_type,
 };
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, RootParentStruct, ScopedExpr,
-    ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, ChildrenAlignment, DataScope, LeafEval, RecordScope, RootParentStruct,
+    ScopedExpr, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
@@ -461,7 +462,11 @@ impl<'a> ExprPlanner<'a> {
                             col(arg_column_name(0)).and(col(arg_column_name(1))),
                             false,
                         )?,
-                        align_children_to_record: align_children_to_root,
+                        align_children: if align_children_to_root {
+                            ChildrenAlignment::Record
+                        } else {
+                            ChildrenAlignment::None
+                        },
                         default_null_children: false,
                         short_circuit: Some(ShortCircuitStrategy::And),
                     })
@@ -536,7 +541,11 @@ impl<'a> ExprPlanner<'a> {
                             col(arg_column_name(0)).or(col(arg_column_name(1))),
                             false,
                         )?,
-                        align_children_to_record: align_children_to_root,
+                        align_children: if align_children_to_root {
+                            ChildrenAlignment::Record
+                        } else {
+                            ChildrenAlignment::None
+                        },
                         default_null_children: false,
                         short_circuit: Some(ShortCircuitStrategy::Or),
                     })
@@ -603,7 +612,7 @@ impl<'a> ExprPlanner<'a> {
                         children,
                         eval,
                         default_null_children,
-                        align_children_to_record,
+                        align_children,
                         short_circuit,
                     } if !is_attrs_all_scope => match eval {
                         LeafEval::DatafusionExpr {
@@ -617,7 +626,7 @@ impl<'a> ExprPlanner<'a> {
                         } => ScopedExpr::JoinAndEval {
                             children,
                             default_null_children,
-                            align_children_to_record,
+                            align_children,
                             short_circuit: short_circuit.map(|s| s.invert()),
                             eval: LeafEval::DatafusionExpr {
                                 logical_expr: not(logical_expr),
@@ -633,7 +642,7 @@ impl<'a> ExprPlanner<'a> {
                             children,
                             eval,
                             default_null_children,
-                            align_children_to_record,
+                            align_children,
                             short_circuit,
                         })),
                     },
@@ -727,12 +736,13 @@ impl<'a> ExprPlanner<'a> {
 
         let mut expr = self.build_eval_or_join(case_expr, args_scope, data_scope, true)?;
         if let ScopedExpr::JoinAndEval {
-            align_children_to_record,
+            children,
+            align_children,
             default_null_children,
             ..
         } = &mut expr
         {
-            *align_children_to_record = true;
+            *align_children = coalesce_children_alignment(children, &self.record_type)?;
             // An argument absent from the whole batch (e.g. an attribute key no record has) is
             // null for every record, so a later argument can still provide the value.
             *default_null_children = true;
@@ -1280,7 +1290,11 @@ impl<'a> ExprPlanner<'a> {
             ScopedExpr::JoinAndEval { children, eval, .. } => ScopedExpr::JoinAndEval {
                 children,
                 default_null_children: true,
-                align_children_to_record: op == Operator::Eq,
+                align_children: if op == Operator::Eq {
+                    ChildrenAlignment::Record
+                } else {
+                    ChildrenAlignment::None
+                },
                 short_circuit: None,
                 eval: transform_leaf(eval, case_sensitive),
             },
@@ -1389,7 +1403,7 @@ impl<'a> ExprPlanner<'a> {
                 _ => Ok(Some(ScopedExpr::JoinAndEval {
                     children: vec![value.expr],
                     default_null_children: true,
-                    align_children_to_record: true,
+                    align_children: ChildrenAlignment::Record,
                     short_circuit: None,
                     eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
                 })),
@@ -1576,7 +1590,7 @@ impl<'a> ExprPlanner<'a> {
             Ok(ScopedExpr::JoinAndEval {
                 children: vec![haystack.expr, needle.expr],
                 default_null_children: false,
-                align_children_to_record: false,
+                align_children: ChildrenAlignment::None,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     contains(col(arg_column_name(0)), col(arg_column_name(1))),
@@ -1665,7 +1679,7 @@ impl<'a> ExprPlanner<'a> {
             return Ok(ScopedExpr::JoinAndEval {
                 children: vec![haystack.expr],
                 default_null_children: false,
-                align_children_to_record: false,
+                align_children: ChildrenAlignment::None,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     regex_match_expr(pattern, col(arg_column_name(0))),
@@ -2023,7 +2037,7 @@ impl<'a> ExprPlanner<'a> {
                     children: vec![source.expr],
                     eval,
                     default_null_children: false,
-                    align_children_to_record: false,
+                    align_children: ChildrenAlignment::None,
                     short_circuit: None,
                 };
             }
@@ -2083,7 +2097,7 @@ impl<'a> ExprPlanner<'a> {
             (_, left_expr, right_expr) => Ok(ScopedExpr::JoinAndEval {
                 children: vec![left_expr, right_expr],
                 default_null_children: false,
-                align_children_to_record: false,
+                align_children: ChildrenAlignment::None,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(
                     Expr::BinaryExpr(BinaryExpr::new(
@@ -2117,12 +2131,50 @@ impl<'a> ExprPlanner<'a> {
             FunctionArgScope::Join(children) => Ok(ScopedExpr::JoinAndEval {
                 children,
                 default_null_children: false,
-                align_children_to_record: false,
+                align_children: ChildrenAlignment::None,
                 short_circuit: None,
                 eval: LeafEval::new_df_expr(expr, dict_downcast)?,
             }),
         }
     }
+}
+
+/// Compute the coarsest alignment target that preserves all rows across `coalesce` children
+/// without aligning coarser scopes (scalars, resource/scope attributes) down to the root record.
+fn coalesce_children_alignment(
+    children: &[ScopedExpr],
+    record_type: &RecordType,
+) -> Result<ChildrenAlignment> {
+    let mut alignment = ChildrenAlignment::None;
+    for child in children {
+        match child.effective_value_scope(record_type)?.as_ref() {
+            DataScope::StaticScalar => {}
+            DataScope::Attribute(AttributesIdentifier::NonRecord(payload_type), _, _) => {
+                alignment = match (alignment, *payload_type) {
+                    (ChildrenAlignment::None, pt) => ChildrenAlignment::NonRecordAttrs(pt),
+                    (ChildrenAlignment::NonRecordAttrs(existing), pt) if existing == pt => {
+                        ChildrenAlignment::NonRecordAttrs(existing)
+                    }
+                    (
+                        ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ResourceAttrs),
+                        ArrowPayloadType::ScopeAttrs,
+                    )
+                    | (
+                        ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ScopeAttrs),
+                        ArrowPayloadType::ResourceAttrs,
+                    ) => ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ScopeAttrs),
+                    _ => ChildrenAlignment::Record,
+                };
+            }
+            DataScope::Record(_)
+            | DataScope::RootParent(_)
+            | DataScope::Attribute(AttributesIdentifier::Record(_), _, _)
+            | DataScope::AttributesAll(_) => {
+                return Ok(ChildrenAlignment::Record);
+            }
+        }
+    }
+    Ok(alignment)
 }
 
 /// Result of checking if function arguments share a scope.
@@ -2155,7 +2207,7 @@ impl ScopedExpr {
             Self::Eval { scope, .. } => Ok(Cow::Borrowed(scope)),
             Self::JoinAndEval {
                 children,
-                align_children_to_record,
+                align_children,
                 ..
             } => {
                 if children.is_empty() {
@@ -2167,12 +2219,24 @@ impl ScopedExpr {
                     });
                 }
 
-                if *align_children_to_record {
-                    let record_scope = match record_type {
-                        RecordType::DataPoint(_) => RecordScope::Child(ChildRecordKind::DataPoint),
-                        _ => RecordScope::Signal,
-                    };
-                    return Ok(Cow::Owned(DataScope::Record(record_scope)));
+                match align_children {
+                    ChildrenAlignment::Record => {
+                        let record_scope = match record_type {
+                            RecordType::DataPoint(_) => {
+                                RecordScope::Child(ChildRecordKind::DataPoint)
+                            }
+                            _ => RecordScope::Signal,
+                        };
+                        return Ok(Cow::Owned(DataScope::Record(record_scope)));
+                    }
+                    ChildrenAlignment::NonRecordAttrs(payload_type) => {
+                        return Ok(Cow::Owned(DataScope::Attribute(
+                            AttributesIdentifier::NonRecord(*payload_type),
+                            String::new(),
+                            Vec::new(),
+                        )));
+                    }
+                    ChildrenAlignment::None => {}
                 }
 
                 let mut curr_scope = children[0].effective_value_scope(record_type)?;
@@ -3424,6 +3488,194 @@ mod test {
                 );
             }
             other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+    }
+
+    fn make_nested_attr_expr(parent: &str, key: &str) -> ScalarExpression {
+        ScalarExpression::Source(SourceScalarExpression::new(
+            ql(),
+            ValueAccessor::new_with_selectors(vec![
+                ScalarExpression::Static(StaticScalarExpression::String(
+                    StringScalarExpression::new(ql(), parent),
+                )),
+                ScalarExpression::Static(StaticScalarExpression::String(
+                    StringScalarExpression::new(ql(), "attributes"),
+                )),
+                ScalarExpression::Static(StaticScalarExpression::String(
+                    StringScalarExpression::new(ql(), key),
+                )),
+            ]),
+        ))
+    }
+
+    /// Scenario: plan `coalesce` across resource attributes, scope+resource attributes, and
+    /// record+resource attributes.
+    /// Guarantees: `plan_coalesce_expr` picks the coarsest alignment target that preserves all
+    /// rows without promoting resource or scope attribute expressions to root record alignment.
+    #[test]
+    fn test_plan_coalesce_alignment_by_child_scopes() {
+        let record_type = RecordType::Signal(SignalContext::Single(SignalKind::Logs));
+        let planner = make_expr_planner(true, record_type.clone());
+
+        // resource attrs + literal -> NonRecordAttrs(ResourceAttrs)
+        let res_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
+            ql(),
+            vec![
+                make_nested_attr_expr("resource", "a"),
+                make_nested_attr_expr("resource", "b"),
+                make_string_literal("unknown"),
+            ],
+        ));
+        let planned = planner.plan_scalar(&res_coalesce, &[]).unwrap();
+        match &planned.expr {
+            ScopedExpr::JoinAndEval { align_children, .. } => {
+                assert_eq!(
+                    *align_children,
+                    ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ResourceAttrs)
+                );
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+        assert_eq!(
+            planned
+                .expr
+                .effective_value_scope(&record_type)
+                .unwrap()
+                .as_ref(),
+            &DataScope::Attribute(
+                AttributesIdentifier::NonRecord(ArrowPayloadType::ResourceAttrs),
+                String::new(),
+                Vec::new(),
+            )
+        );
+
+        // scope attrs + resource attrs + literal -> NonRecordAttrs(ScopeAttrs)
+        let scope_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
+            ql(),
+            vec![
+                make_nested_attr_expr("instrumentation_scope", "a"),
+                make_nested_attr_expr("resource", "b"),
+                make_string_literal("unknown"),
+            ],
+        ));
+        let planned = planner.plan_scalar(&scope_coalesce, &[]).unwrap();
+        match &planned.expr {
+            ScopedExpr::JoinAndEval { align_children, .. } => {
+                assert_eq!(
+                    *align_children,
+                    ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ScopeAttrs)
+                );
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+        assert_eq!(
+            planned
+                .expr
+                .effective_value_scope(&record_type)
+                .unwrap()
+                .as_ref(),
+            &DataScope::Attribute(
+                AttributesIdentifier::NonRecord(ArrowPayloadType::ScopeAttrs),
+                String::new(),
+                Vec::new(),
+            )
+        );
+
+        // record attrs + resource attrs + literal -> Record
+        let record_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
+            ql(),
+            vec![
+                make_attr_expr("a"),
+                make_nested_attr_expr("resource", "b"),
+                make_string_literal("unknown"),
+            ],
+        ));
+        let planned = planner.plan_scalar(&record_coalesce, &[]).unwrap();
+        match &planned.expr {
+            ScopedExpr::JoinAndEval { align_children, .. } => {
+                assert_eq!(*align_children, ChildrenAlignment::Record);
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+        assert_eq!(
+            planned
+                .expr
+                .effective_value_scope(&record_type)
+                .unwrap()
+                .as_ref(),
+            &DataScope::Record(RecordScope::Signal)
+        );
+    }
+
+    /// Scenario: `coalesce_children_alignment` and `JoinAndEval` with `default_null_children`
+    /// when all children have `DataScope::StaticScalar` (e.g. scalar metadata function + literal).
+    /// Guarantees: alignment stays `ChildrenAlignment::None` and an absent child evaluates to a
+    /// `StaticScalar` fallback rather than aligning to the root record.
+    #[test]
+    fn test_coalesce_all_scalar_children_stays_scalar() {
+        use crate::pipeline::expr::batch::BatchEval;
+        use datafusion::logical_expr::ColumnarValue;
+
+        #[derive(Debug)]
+        struct AlwaysAbsentBatchEval;
+
+        impl BatchEval for AlwaysAbsentBatchEval {
+            fn evaluate(
+                &self,
+                _otap_batch: &otel_arrow_dfe_pdata::OtapArrowRecords,
+                _eval_ctx: &EvalContext<'_>,
+            ) -> Result<Option<ScalarValue>> {
+                Ok(None)
+            }
+        }
+
+        let record_type = RecordType::Signal(SignalContext::Single(SignalKind::Logs));
+        let children = vec![
+            ScopedExpr::Eval {
+                scope: DataScope::StaticScalar,
+                eval: LeafEval::BatchEval(Box::new(AlwaysAbsentBatchEval)),
+            },
+            ScopedExpr::Eval {
+                scope: DataScope::StaticScalar,
+                eval: LeafEval::new_df_expr(lit("unknown"), false).unwrap(),
+            },
+        ];
+
+        let align_children = coalesce_children_alignment(&children, &record_type).unwrap();
+        assert_eq!(align_children, ChildrenAlignment::None);
+
+        let coalesce_func = CoalesceFunc::new();
+        let ExprSimplifyResult::Simplified(case_expr) = coalesce_func
+            .simplify(
+                vec![col(arg_column_name(0)), col(arg_column_name(1))],
+                &SimplifyContext::default(),
+            )
+            .unwrap()
+        else {
+            panic!("expected simplified coalesce expr");
+        };
+
+        let mut expr = ScopedExpr::JoinAndEval {
+            children,
+            eval: LeafEval::new_df_expr(case_expr, true).unwrap(),
+            default_null_children: true,
+            align_children,
+            short_circuit: None,
+        };
+        assert_eq!(
+            expr.effective_value_scope(&record_type).unwrap().as_ref(),
+            &DataScope::StaticScalar
+        );
+
+        let otap = test_otap();
+        let session_ctx = Pipeline::create_session_context();
+        let exec_state = ExecutionState::default();
+        let eval_ctx = EvalContext::new(&session_ctx, &exec_state);
+        let result = expr.execute_as_value(&otap, &eval_ctx).unwrap().unwrap();
+        assert_eq!(result.scope, DataScope::StaticScalar);
+        match result.values {
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(val))) => assert_eq!(val, "unknown"),
+            other => panic!("expected Scalar Utf8(\"unknown\"), got {other:?}"),
         }
     }
 }

@@ -49,6 +49,7 @@ use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::scalar::ScalarValue;
 
 use otel_arrow_dfe_pdata::otlp::attributes::cbor::SerializedValuePathElement;
+use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::Result;
@@ -327,6 +328,21 @@ impl ShortCircuitStrategy {
     }
 }
 
+/// Target scope to pre-align `JoinAndEval` children to before joining.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildrenAlignment {
+    /// Do not pre-align children; let the join strategy choose dynamically.
+    None,
+
+    /// Pre-align children to the current record batch (signal or child record such as
+    /// metric data points).
+    Record,
+
+    /// Pre-align children to the distinct parent IDs of a non-record attribute batch
+    /// (`ResourceAttrs` or `ScopeAttrs`).
+    NonRecordAttrs(ArrowPayloadType),
+}
+
 /// An execution tree node for evaluating expressions on OTAP data.
 ///
 /// Every node supports two execution methods:
@@ -367,14 +383,14 @@ pub(crate) enum ScopedExpr {
         /// semantics where they expect the null value to be passed.
         default_null_children: bool,
 
-        /// Whether to force the children to be aligned to the root row order before joining the
-        /// results.
+        /// Optional target scope to pre-align children to before joining their results.
         ///
-        /// When this is false, the expression evaluation will attempt to choose the most
-        /// appropriate join type to avoid reordering the child results if possible. Setting this
-        /// flag overrides the dynamic join choice and forces root alignment when combining the
-        /// child results.
-        align_children_to_record: bool,
+        /// When `ChildrenAlignment::None`, evaluation chooses the join strategy dynamically to
+        /// avoid reordering child results where possible. `Record` aligns attribute children to
+        /// the current record batch (signal or child record), while `NonRecordAttrs` aligns them
+        /// to the distinct parent IDs of a non-record attribute batch (e.g. resource or scope
+        /// attributes) without forcing root-record alignment.
+        align_children: ChildrenAlignment,
 
         /// Optional short-circuit strategy for logical binary expressions.
         ///
@@ -567,8 +583,8 @@ mod test {
     use crate::pipeline::expr::batch::SignalTypePredicate;
     use crate::pipeline::expr::eval::EvalContext;
     use crate::pipeline::expr::{
-        ChildRecordKind, DataScope, LeafEval, RecordScope, ScopedExpr, ScopedValue,
-        ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+        ChildRecordKind, ChildrenAlignment, DataScope, LeafEval, RecordScope, ScopedExpr,
+        ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
     };
     use crate::pipeline::functions::test::always_panic;
     use crate::pipeline::id_mask::IdMask;
@@ -836,7 +852,7 @@ mod test {
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
             default_null_children: false,
-            align_children_to_record: false,
+            align_children: ChildrenAlignment::None,
             short_circuit: None,
             eval: LeafEval::new_df_expr(
                 Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
@@ -1063,7 +1079,7 @@ mod test {
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
             default_null_children: false,
-            align_children_to_record: false,
+            align_children: ChildrenAlignment::None,
             short_circuit: Some(ShortCircuitStrategy::And),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
@@ -1106,7 +1122,7 @@ mod test {
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
             default_null_children: false,
-            align_children_to_record: false,
+            align_children: ChildrenAlignment::None,
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
@@ -1145,7 +1161,7 @@ mod test {
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
             default_null_children: false,
-            align_children_to_record: false,
+            align_children: ChildrenAlignment::None,
             short_circuit: Some(ShortCircuitStrategy::And),
             eval: LeafEval::new_df_expr(
                 col(arg_column_name(0)).and(col(arg_column_name(1))),
@@ -1187,7 +1203,7 @@ mod test {
         let mut op = ScopedExpr::JoinAndEval {
             children: vec![left_child, right_child],
             default_null_children: false,
-            align_children_to_record: false,
+            align_children: ChildrenAlignment::None,
             short_circuit: Some(ShortCircuitStrategy::Or),
             eval: LeafEval::new_df_expr(col(arg_column_name(0)).or(col(arg_column_name(1))), false)
                 .unwrap(),
