@@ -502,11 +502,49 @@ fn append_sync_failure_permanently_poisons_store() {
     let path = namespace(dir.path()).join(DB);
     let bytes = fs::read(&path).unwrap();
     assert_sync_poisoned(&mut store, 0);
+    let stats = store.wal_stats();
+    assert_eq!((stats.append.successes, stats.append.failures), (1, 0));
+    assert_eq!((stats.sync.successes, stats.sync.failures), (0, 1));
+    assert_eq!(
+        stats.registration, 0,
+        "the failed barrier returned no transaction receipt"
+    );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert!(matches!(
         CheckpointStore::open(&root, ID, config()),
         Err(StoreError::Locked)
     ));
+}
+
+/// Scenario: A torn registration frame is resolved, followed by deferred progress and an explicit barrier.
+/// Guarantees: The write failure is counted once, logical transactions are not duplicated, and only the barrier certifies deferred progress.
+#[test]
+fn live_wal_stats_distinguish_resolution_writes_and_durability() {
+    let (_dir, root) = root();
+    let mut store = store(&root);
+    store.inject_write_failure_after(12);
+    assert!(
+        store
+            .append(vec![registration()], Durability::Sync)
+            .is_err()
+    );
+    assert_eq!(store.wal_stats().append.failures, 1);
+    assert_eq!(store.wal_stats().registration, 0);
+    assert!(store.resolve_pending().unwrap().synced);
+    let stats = store.wal_stats();
+    assert_eq!((stats.append.successes, stats.append.failures), (1, 1));
+    assert_eq!((stats.sync.successes, stats.sync.failures), (2, 0));
+    assert_eq!(stats.registration, 1);
+    let receipt = store
+        .append(vec![progress(0, 10)], Durability::Deferred)
+        .unwrap();
+    assert!(!receipt.synced);
+    assert_ne!(receipt.sequence, store.synced_sequence());
+    assert_eq!(store.wal_stats().progress, 1);
+    assert_eq!(store.wal_stats().sync.successes, 2);
+    store.sync().unwrap();
+    assert_eq!(receipt.sequence, store.synced_sequence());
+    assert_eq!(store.wal_stats().sync.successes, 3);
 }
 
 /// Scenario: Periodic sync fails with more than one applied deferred transaction.

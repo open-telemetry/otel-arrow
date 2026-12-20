@@ -26,6 +26,8 @@ use std::{
 pub(crate) struct BatchView<'a> {
     pub records: &'a OtapArrowRecords,
     pub progress: &'a [cp::UpdateProgress],
+    pub record_count: u64,
+    pub body_bytes: u64,
 }
 
 /// Batch-builder access used by delivery without transferring retained ownership.
@@ -129,7 +131,16 @@ impl Correlation {
 /// One shared-buffer clone for the bounded worker-to-pipeline handoff slot.
 pub(crate) struct Attempt {
     pub correlation: Correlation,
+    pub output: AttemptOutput,
     records: OtapArrowRecords,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttemptOutput {
+    pub retry: bool,
+    pub first_publication: bool,
+    pub record_count: u64,
+    pub body_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +188,12 @@ enum SlotPhase {
     Resolving(Instant),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, otel_arrow_dfe_telemetry_macros::AttributeEnum)]
+pub(super) enum PauseReason {
+    DownstreamNack,
+    ClosedOutput,
+}
+
 /// Per-batch delivery state inside the bounded ordered in-flight window.
 struct Slot {
     phase: SlotPhase,
@@ -186,6 +203,8 @@ struct Slot {
     /// Latched once this slot enters retry backoff so no new reads or slots are admitted
     /// until the retried batch is Acked and checkpointed.
     retrying: bool,
+    published: bool,
+    exhausted: bool,
 }
 
 /// Worker-local state; all checkpoint methods execute on the read/checkpoint worker.
@@ -207,6 +226,9 @@ pub(crate) struct Delivery<B> {
     sync_due: Option<Instant>,
     store_block: Option<StoreBlock>,
     pub stale_completions: u64,
+    pub(super) retry_exhausted: u64,
+    pub(super) pause: Option<(PauseReason, Instant)>,
+    paused_slots: usize,
 }
 
 impl<B: RetainedBatch> Delivery<B> {
@@ -232,6 +254,9 @@ impl<B: RetainedBatch> Delivery<B> {
             sync_due: None,
             store_block: None,
             stale_completions: 0,
+            retry_exhausted: 0,
+            pause: None,
+            paused_slots: 0,
         })
     }
 
@@ -268,6 +293,10 @@ impl<B: RetainedBatch> Delivery<B> {
     /// and has not yet been applied and released.
     fn has_retrying_slot(&self) -> bool {
         self.slots.iter().any(|slot| slot.retrying)
+    }
+
+    pub(super) fn reads_blocked_by_delivery(&self) -> bool {
+        self.builder.retained_len() == self.max_in_flight || self.has_retrying_slot()
     }
 
     /// Inspect unresolved builder state for scheduler pins without permitting source work.
@@ -363,6 +392,8 @@ impl<B: RetainedBatch> Delivery<B> {
                 used: 0,
                 delay: self.initial_backoff,
                 retrying: false,
+                published: false,
+                exhausted: false,
             });
             self.slots.len() - 1
         } else {
@@ -384,6 +415,12 @@ impl<B: RetainedBatch> Delivery<B> {
         slot.phase = SlotPhase::Sending;
         Ok(Some(Attempt {
             correlation: slot.correlation,
+            output: AttemptOutput {
+                retry: attempt > 1,
+                first_publication: !slot.published,
+                record_count: batch.record_count,
+                body_bytes: batch.body_bytes,
+            },
             records,
         }))
     }
@@ -405,8 +442,11 @@ impl<B: RetainedBatch> Delivery<B> {
             return self.fail(DeliveryError::Invariant);
         }
         match outcome {
-            SendOutcome::Accepted => self.slots[idx].phase = SlotPhase::Awaiting,
-            SendOutcome::Retryable => return self.retry(idx, now),
+            SendOutcome::Accepted => {
+                self.slots[idx].phase = SlotPhase::Awaiting;
+                self.slots[idx].published = true;
+            }
+            SendOutcome::Retryable => return self.retry(idx, now, PauseReason::ClosedOutput),
             SendOutcome::Cancelled => self.cancel(),
         }
         Ok(())
@@ -436,18 +476,37 @@ impl<B: RetainedBatch> Delivery<B> {
         }
         if ack {
             self.slots[idx].phase = SlotPhase::Authorized;
+            if self.slots[idx].exhausted {
+                self.paused_slots -= 1;
+                if self.paused_slots == 0 {
+                    self.pause = None;
+                }
+            }
             // Release Arrow buffers immediately so an out-of-order Ack behind an unacked
             // head batch does not pin payload memory while waiting to checkpoint.
             self.builder.release_records(idx);
         } else {
-            self.retry(idx, now)?;
+            self.retry(idx, now, PauseReason::DownstreamNack)?;
         }
         Ok(true)
     }
 
-    fn retry(&mut self, idx: usize, now: Instant) -> Result<(), DeliveryError> {
-        let slot = &self.slots[idx];
+    fn retry(
+        &mut self,
+        idx: usize,
+        now: Instant,
+        reason: PauseReason,
+    ) -> Result<(), DeliveryError> {
+        let slot = &mut self.slots[idx];
         let delay = if slot.used >= self.max_attempts {
+            if !slot.exhausted {
+                slot.exhausted = true;
+                self.retry_exhausted = self.retry_exhausted.saturating_add(1);
+                if self.exhaustion == RetryExhaustion::Pause {
+                    self.paused_slots += 1;
+                    let _ = self.pause.get_or_insert((reason, now));
+                }
+            }
             if self.exhaustion == RetryExhaustion::Fail {
                 return self.fail(DeliveryError::RetryExhausted);
             }
@@ -458,7 +517,6 @@ impl<B: RetainedBatch> Delivery<B> {
         let Some(at) = now.checked_add(delay) else {
             return self.fail(DeliveryError::Exhausted);
         };
-        let slot = &mut self.slots[idx];
         slot.delay = slot
             .delay
             .checked_mul(2)

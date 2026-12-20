@@ -1034,6 +1034,42 @@ attributes:
   type: string
   stability: development
   brief: The file_type value recorded by OTAP Dataflow internal telemetry.
+- key: filelog.checkpoint.operation
+  type:
+    members:
+    - id: append
+      value: append
+      stability: development
+    - id: sync
+      value: sync
+      stability: development
+  stability: development
+  brief: Active Filelog WAL I/O operation.
+- key: filelog.checkpoint.transaction.kind
+  type:
+    members:
+    - id: progress
+      value: progress
+      stability: development
+    - id: registration
+      value: registration
+      stability: development
+    - id: other
+      value: other
+      stability: development
+  stability: development
+  brief: Logical Filelog WAL transaction class.
+- key: filelog.delivery.pause.reason
+  type:
+    members:
+    - id: downstream_nack
+      value: downstream_nack
+      stability: development
+    - id: closed_output
+      value: closed_output
+      stability: development
+  stability: development
+  brief: Failure that began the current Filelog delivery pause.
 - key: filelog_lease_owner
   type: string
   stability: development

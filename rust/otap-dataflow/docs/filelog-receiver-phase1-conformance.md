@@ -372,8 +372,8 @@ than reporting a generic invalid configuration.
 
 ### Cardinality contract
 
-The proposed metric-set scope is `receiver.filelog`; it is not an approved stable
-public instrument name.
+The experimental receiver uses the `receiver.filelog` metric-set namespace.
+Its instruments are development stability and are not a stable public API.
 
 Metric labels are bounded and use fixed dimensions such as reason, policy, result, or
 rotation type. Paths, `file_id`, runtime locators, fragment IDs, checkpoint IDs supplied
@@ -468,11 +468,59 @@ unbounded event queue or log flood.
 | `tracked_capacity_saturation` | Time or events at tracked-file capacity |
 | `open_capacity_saturation` | Time or events at resident-handle capacity |
 
-The semantic inventory and cardinality constraints above are normative. Exact
-instrument names, kinds, units, aggregation, and stability guarantees require a
-separate telemetry review. The descriptive handles in this table are not a public
-compatibility contract, and an implementation does not claim complete observability
-until that review defines the instrument details.
+The semantic inventory and cardinality constraints above are normative. The
+initial implementation qualifies the instruments below, not the entire
+inventory. The remaining handles are not public compatibility commitments.
+
+### Initial instrument contract
+
+The table gives suffixes under `receiver.filelog.`. Runtime counters are
+incremental; worker counters are sampled cumulative values since receiver
+start. Gauges are point-in-time samples. All instruments inherit DFE node
+identity; only the bounded item attributes listed below are added.
+
+| Suffix | Instrument and unit | Update point |
+| --- | --- | --- |
+| `records.emitted`, `body.bytes.emitted` | Counter, `{record}` or `By` | First accepted publication of a logical batch, even if its first attempt failed before publication. Retries never count the same record or logical body again. Body bytes exclude attributes and serialization overhead. |
+| `batches.emitted`, `batches.resent` | Counter, `{batch}` | Accepted initial attempts and accepted retry attempts, respectively. Neither is an Ack. |
+| `batches.acked`, `batches.nacked` | Counter, `{batch}` | Matched aggregate terminal completion, even for an out-of-order Ack that cannot yet apply progress. A batch can produce several Nacks across attempts. |
+| `retry.attempts` | Counter, `{attempt}` | Resends that return acceptance or a closed output. Excludes cancelled sends. |
+| `stale.completions` | Counter, `{completion}` | Unmatched or malformed Ack/Nack delivery notifications discarded by the receiver. |
+| `worker.retry.exhausted` | Counter, `{batch}` | Initial attempt budget exhausted once per batch, including the terminal fail policy. Failed periodic retries do not increment the count again. |
+| `delivery.paused`, `delivery.pause.duration` | Gauge, `1` or `s` | Active from the first exhaustion under the pause policy until every exhausted batch receives a matching Ack. Attribute `filelog.delivery.pause.reason`: `downstream_nack` or `closed_output`, fixed for that interval. Both gauges return to zero on recovery. |
+| `worker.source.bytes.read` | Counter, `By` | Bytes charged to scheduler read turns, including successful in-turn revalidation, read-ahead, and rereads. Excludes discovery and admission probes and bytes discarded by a failed validation step. |
+| `worker.read.paused.time` | Counter, `s` | Receiver-wide elapsed time the worker gates source reads for Hard memory pressure, full retained window, or delivery retry. Overlapping causes count once; EOF idle time, admission priority, and drain are not separate pause reasons. This measures a closed gate, not evidence that unread data was available. |
+| `worker.in.flight.utilization` | Gauge, `1` | Retained sealed batches divided by `batch.max_in_flight`, including Acked but unapplied batches. |
+| `checkpoint.wal.transactions` | Counter, `{transaction}` | Logical transactions confirmed once by the live store, including resolved appends. Attribute `filelog.checkpoint.transaction.kind`: `progress` (ordinary progress only), `registration` (contains a registration), or `other`. |
+| `checkpoint.persists`, `checkpoint.failures`, `checkpoint.duration` | Counter, `{operation}`, `{operation}`, or `s` | Successful, failed, and total elapsed active-WAL I/O calls. Attribute `filelog.checkpoint.operation`: `append` (frame write) or `sync` (inline, explicit, or live-resolution file barrier). Divide elapsed time by successes plus failures for mean I/O latency; this is not a latency distribution. |
+| `worker.wal.bytes` | Gauge, `By` | Active WAL bytes accounted for by the store, excluding the snapshot prefix and unknown write suffixes. Can decrease after compaction. |
+
+An append success does not prove synchronization, a sync can cover more than
+one logical transaction, and no store metric implies a downstream Ack. The
+delivery pause can end before checkpoint release; the read gate continues to
+account for delivery retry until the retained batch can be released.
+
+The pipeline owns metric registration and publication/completion counters.
+The blocking worker owns read, retry, and store measurements. It publishes
+one fixed-size sample at most once per second while servicing its existing
+loop. Collection requests a coalesced wakeup to refresh an idle worker without
+adding a timer to delivery waits. Publication and collection never wait on
+each other; the collector can see the previous sample until its next tick. A
+later cumulative sample subsumes any skipped sample. A blocked I/O call can
+delay a sample.
+Worker shutdown supplies a final sample for the normal DFE terminal handoff.
+There are no per-record cross-thread operations or changes to the records
+being collected.
+
+Checkpoint startup/publication, compaction, and authority validation failures
+are not active-WAL I/O measurements. Exact `checkpoint_sync_delay` is deferred:
+out-of-order Acks can wait before application, and registration, compaction,
+or deferred sync can separately make progress durable. A correct bounded
+measurement must associate Ack times with the barrier that covered them.
+Backlog and applied-versus-durable bytes need source observations and
+per-source frontier accounting. Lifecycle, rotation, framing, capacity
+diagnostics, and explicit-loss metrics remain outside this initial slice; the
+experimental receiver does not implement `drop_and_continue`.
 
 ### Backlog and durability-lag semantics
 
@@ -553,6 +601,12 @@ metric collection uses bounded/incremental work and never introduces per-file
 metric label cardinality.
 
 ### Health-event inventory
+
+The experimental receiver emits `filelog_receiver.delivery_paused` on entry
+to an exhausted delivery pause and `filelog_receiver.delivery_recovered`
+after the last exhausted batch is Acked. The entry reason is bounded. Neither
+periodic failed retries nor another exhaustion during the same pause emits a
+second entry. Recovery does not assert checkpoint durability.
 
 Rate-limited operator-visible events cover:
 

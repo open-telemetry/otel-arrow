@@ -115,6 +115,14 @@ earlier batch) remain available for replay after restart. A Nack during shutdown
 does not trigger a resend. Previously acknowledged progress follows its
 configured checkpoint sync deadline.
 
+### Internal telemetry
+
+The `receiver.filelog` metric sets report throughput, downstream delivery and
+retries, read backpressure, and checkpoint WAL activity through [engine
+self-observability](../../../../../../docs/self-observability.md). The
+[instrument contract][telemetry] describes what each metric counts, including
+the distinction between a downstream Ack and a durable checkpoint.
+
 ### File and directory checks
 
 Sources must be regular files. With one literal include, Filelog checks that path
@@ -413,5 +421,6 @@ Each supported platform requires its own path and filesystem qualification.
 [settings]: ../../../../../../docs/filelog-receiver-phase1-spec.md#fields-defaults-and-variants
 [checkpoint]: ../../../../../../docs/filelog-checkpoint-format.md
 [resources]: ../../../../../../docs/filelog-receiver-phase1-conformance.md
+[telemetry]: ../../../../../../docs/filelog-receiver-phase1-conformance.md#initial-instrument-contract
 [matching]: ../config/glob_program.rs
 [regex-memory]: ../multiline_pattern/memory.rs

@@ -36,7 +36,10 @@ use otel_arrow_dfe_pdata::{
     },
 };
 use otel_arrow_dfe_state::store::ObservedStateStore;
-use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
+use otel_arrow_dfe_telemetry::{
+    InternalTelemetrySystem,
+    metrics::{MetricSetSnapshot, MetricValue},
+};
 use prost::Message as _;
 use std::{
     cell::RefCell,
@@ -123,6 +126,7 @@ pub(super) struct Probe {
     stale_plans: Option<flume::Sender<AdmissionStage>>,
     completed: flume::Sender<(Vec<u64>, bool)>,
     downstream: flume::Sender<Received>,
+    stale_ack_after_nack: bool,
     admission: Option<AdmissionGate>,
     publication_gate: Option<AdmissionGate>,
     publication_drain: flume::Sender<()>,
@@ -293,7 +297,11 @@ impl Exporter<OtapPdata> for Controlled {
                     if ack {
                         effects.notify_ack(AckMsg::new(data)).await?;
                     } else {
+                        let stale = self.0.stale_ack_after_nack.then(|| data.clone());
                         effects.notify_nack(NackMsg::new("retry", data)).await?;
+                        if let Some(stale) = stale {
+                            effects.notify_ack(AckMsg::new(stale)).await?;
+                        }
                     }
                 }
                 message = inbox.recv() => match message? {
@@ -377,6 +385,7 @@ impl Exporter<OtapPdata> for Controlled {
 
 struct Fixture {
     initial_pressure: MemoryPressureLevel,
+    stale_ack_after_nack: bool,
     registration_fault: Option<RegistrationFault>,
     publication_gate: Option<AdmissionGate>,
     sync_clock: Option<SyncClock>,
@@ -408,6 +417,7 @@ impl Fixture {
         });
         Self {
             initial_pressure: MemoryPressureLevel::Normal,
+            stale_ack_after_nack: false,
             registration_fault: None,
             publication_gate: None,
             sync_clock: None,
@@ -567,6 +577,7 @@ struct Pipeline {
     applied: flume::Receiver<u64>,
     publication_drain: flume::Receiver<()>,
     completed: flume::Receiver<(Vec<u64>, bool)>,
+    metrics: flume::Receiver<MetricSetSnapshot>,
 }
 impl Pipeline {
     fn start(fixture: &Fixture, admission: Option<AdmissionGate>) -> Self {
@@ -617,6 +628,7 @@ impl Pipeline {
             retry,
             drain,
             downstream,
+            stale_ack_after_nack: fixture.stale_ack_after_nack,
             paused: pause_tx,
         };
         let policy = ChannelCapacityPolicy::default();
@@ -625,6 +637,8 @@ impl Pipeline {
         let state = fixture.root.clone();
         let (ready, started) = flume::bounded(1);
         let (done, finished) = flume::bounded(1);
+        let (metrics, reporter) =
+            otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(64);
         let thread = std::thread::spawn(move || {
             PROBE.set(Some(probe));
             let telemetry = InternalTelemetrySystem::default();
@@ -685,8 +699,6 @@ impl Pipeline {
                 core_id: 0,
                 deployment_generation: 0,
             };
-            let (_metrics, reporter) =
-                otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(64);
             let result = runtime.run_forever(
                 key,
                 ctx,
@@ -724,6 +736,7 @@ impl Pipeline {
             applied: offset_rx,
             publication_drain: publication_drain_rx,
             completed: completed_rx,
+            metrics,
         }
     }
     fn expect_completed(&self, expected_route: &[u64], expected_ack: bool) {
@@ -1074,8 +1087,16 @@ fn scanner_setup_and_readiness_handoff() {
             Some("discovery worker stopped") => scanner_rx.close(),
             Some(_) => ready_rx.close(),
         }
-        let result =
-            runtime_worker::run(startup, input, scanner_tx, ready_tx, intake, cancel, None);
+        let result = runtime_worker::run(
+            startup,
+            input,
+            scanner_tx,
+            ready_tx,
+            intake,
+            cancel,
+            &mut super::metrics::WorkerTelemetry::new(Default::default(), 1),
+            None,
+        );
         if let Some(message) = failure {
             assert_eq!(result.err().expect("handoff failure").to_string(), message);
         } else {
@@ -3883,6 +3904,154 @@ fn multi_in_flight_nack_head_retries_while_tail_acked() {
     pipeline.shutdown();
     pipeline.join();
     assert_eq!(fixture.saved_offset(), 8);
+}
+
+fn metric(snapshot: &MetricSetSnapshot, field: &str) -> Option<MetricValue> {
+    snapshot
+        .descriptor()
+        .metrics
+        .iter()
+        .zip(snapshot.get_metrics())
+        .find_map(|(descriptor, value)| (descriptor.name == field).then(|| value.clone()))
+}
+
+fn wait_for_metrics(
+    rx: &flume::Receiver<MetricSetSnapshot>,
+    collected: &mut Vec<MetricSetSnapshot>,
+    matches: impl Fn(&MetricSetSnapshot) -> bool,
+) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let snapshot = rx
+            .recv_deadline(deadline)
+            .expect("Filelog telemetry snapshot");
+        let found = matches(&snapshot);
+        if snapshot.descriptor().name.starts_with("receiver.filelog") {
+            collected.push(snapshot);
+        }
+        if found {
+            return;
+        }
+    }
+}
+
+/// Scenario: A full two-batch window receives an out-of-order Ack, two Nacks plus stale Acks, and a successful periodic retry.
+/// Guarantees: DFE exports unique throughput, separate send and completion counts, coalesced pause time, and checkpoint progress only after a matching Ack.
+#[test]
+fn filelog_telemetry_reports_retry_pause_and_checkpoint_progress() {
+    let mut fixture = Fixture::new(b"first\nsecond\n");
+    fixture.stale_ack_after_nack = true;
+    fixture.config["batch"]["max_in_flight"] = 2.into();
+    fixture.config["retry"] = serde_json::json!({
+        "max_attempts": 1,
+        "initial_backoff": "1s",
+        "max_backoff": "5s",
+    });
+    let clock = fixture.clock();
+    let start = *clock.borrow();
+    let pipeline = Pipeline::start(&fixture, None);
+    let rx = pipeline.metrics.clone();
+    let mut snapshots = Vec::new();
+
+    pipeline.check_and_shutdown(|pipeline| {
+        let first = pipeline.next("first");
+        let second = pipeline.next("second");
+        second.reply.send(true).unwrap();
+        pipeline.expect_completed(&second.route, true);
+        first.reply.send(false).unwrap();
+        pipeline.expect_completed(&first.route, false);
+        let retry_at = pipeline.wait_for_retry();
+        assert_eq!(retry_at, start + Duration::from_secs(5));
+
+        let _ = clock.send_replace(start + Duration::from_secs(2));
+        wait_for_metrics(&rx, &mut snapshots, |sample| {
+            sample.descriptor().name == "receiver.filelog.delivery"
+                && sample.measurement_attribute_value("filelog.delivery.pause.reason")
+                    == Some("downstream_nack")
+                && metric(sample, "paused") == Some(MetricValue::U64(1))
+                && metric(sample, "pause.duration") == Some(MetricValue::F64(2.0))
+        });
+        assert!(
+            snapshots.iter().any(|sample| {
+                sample.descriptor().name == "receiver.filelog.worker"
+                && metric(sample, "in.flight.utilization") == Some(MetricValue::F64(1.0))
+                && metric(sample, "read.paused.time") == Some(MetricValue::F64(2.0))
+                // One 13-byte fingerprint revalidation and one 13-byte content read.
+                && metric(sample, "source.bytes.read") == Some(MetricValue::U64(26))
+            }),
+            "{snapshots:?}"
+        );
+        assert!(pipeline.applied.is_empty());
+
+        let _ = clock.send_replace(retry_at);
+        let retry = pipeline.next("first");
+        retry.reply.send(false).unwrap();
+        pipeline.expect_completed(&retry.route, false);
+        let _ = clock.send_replace(retry_at + Duration::from_secs(5));
+        let retry = pipeline.next("first");
+        retry.reply.send(true).unwrap();
+        pipeline.expect_completed(&retry.route, true);
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 6);
+        assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 13);
+    });
+    snapshots.extend(rx.try_iter());
+    let total = |field| {
+        snapshots
+            .iter()
+            .filter(|sample| sample.descriptor().name == "receiver.filelog")
+            .filter_map(|sample| match metric(sample, field) {
+                Some(MetricValue::U64(value)) => Some(value),
+                _ => None,
+            })
+            .sum::<u64>()
+    };
+    assert_eq!(total("records.emitted"), 2);
+    assert_eq!(total("body.bytes.emitted"), 11);
+    assert_eq!(total("batches.emitted"), 2);
+    assert_eq!(total("batches.acked"), 2);
+    assert_eq!(total("batches.nacked"), 2);
+    assert_eq!(total("retry.attempts"), 2);
+    assert_eq!(total("batches.resent"), 2);
+    assert_eq!(total("stale.completions"), 2);
+    assert!(snapshots.iter().any(|sample| {
+        sample.descriptor().name == "receiver.filelog.worker"
+            && metric(sample, "retry.exhausted") == Some(MetricValue::U64(1))
+            && metric(sample, "in.flight.utilization") == Some(MetricValue::F64(0.0))
+    }));
+    assert!(
+        snapshots
+            .iter()
+            .rev()
+            .find(|sample| {
+                sample.descriptor().name == "receiver.filelog.delivery"
+                    && sample.measurement_attribute_value("filelog.delivery.pause.reason")
+                        == Some("downstream_nack")
+            })
+            .is_some_and(|sample| {
+                metric(sample, "paused") == Some(MetricValue::U64(0))
+                    && metric(sample, "pause.duration") == Some(MetricValue::F64(0.0))
+            })
+    );
+    assert!(snapshots.iter().any(|sample| {
+        sample.descriptor().name == "receiver.filelog.checkpoint.wal"
+            && sample.measurement_attribute_value("filelog.checkpoint.transaction.kind")
+                == Some("progress")
+            && metric(sample, "transactions") == Some(MetricValue::U64(2))
+    }));
+    for operation in ["append", "sync"] {
+        assert!(
+            snapshots.iter().any(|sample| {
+                sample.descriptor().name == "receiver.filelog.checkpoint"
+                && sample.measurement_attribute_value("filelog.checkpoint.operation")
+                    == Some(operation)
+                // Registration and both synchronously committed progress transactions.
+                && matches!(metric(sample, "persists"), Some(MetricValue::U64(3..)))
+                && metric(sample, "failures") == Some(MetricValue::U64(0))
+            }),
+            "{operation}: {snapshots:?}"
+        );
+    }
+    assert_eq!(fixture.saved_offset(), 13);
 }
 
 /// Scenario: Batch 0 commits, then batch 2 Acks out of order (releasing its payload) while batch 1 remains unresolved across shutdown and restart.

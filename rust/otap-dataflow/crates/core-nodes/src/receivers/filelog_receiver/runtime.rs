@@ -3,7 +3,8 @@
 
 use super::{
     config::{CompiledConfig, Config},
-    delivery::{Correlation, SendOutcome, send_attempt},
+    delivery::{AttemptOutput, Correlation, SendOutcome, send_attempt},
+    metrics::{Metrics, WorkerSamples, WorkerTelemetry},
     runtime_worker::{self, Command},
     startup::{StartupError, WorkerInputs},
     workers::{self, WorkerOutcome, Workers},
@@ -30,6 +31,7 @@ use std::{
     os::fd::AsFd,
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 use tokio::sync::oneshot;
 
@@ -37,6 +39,7 @@ struct Receiver {
     config: CompiledConfig,
     root: StateDirectory,
     pressure: LocalReceiverAdmissionState,
+    metrics: Metrics,
 }
 
 fn invalid(message: impl ToString) -> ConfigError {
@@ -95,6 +98,7 @@ static FILELOG_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
                 config,
                 root,
                 pressure,
+                metrics: Metrics::register(&pipeline),
             },
             node,
             user,
@@ -129,6 +133,7 @@ impl local::Receiver<OtapPdata> for Receiver {
             root,
             config,
             pressure,
+            mut metrics,
         } = *self;
         let drain_timeout = config.inputs().settings().drain_timeout;
         let max_in_flight = config.inputs().settings().batch.max_in_flight as usize;
@@ -153,6 +158,8 @@ impl local::Receiver<OtapPdata> for Receiver {
         let (scanner_tx, scanner_rx) = oneshot::channel::<runtime_worker::ScannerSetup>();
         let (ready_tx, mut ready) = oneshot::channel();
         let (done_tx, mut done) = oneshot::channel();
+        let samples = Arc::new(WorkerSamples::default());
+        let worker_samples = Arc::clone(&samples);
         let (pause_tx, paused) = tokio::sync::watch::channel(pressure.should_shed_ingress());
         let intake = runtime_worker::Intake {
             budget: Arc::default(),
@@ -181,6 +188,7 @@ impl local::Receiver<OtapPdata> for Receiver {
         }
         workers
             .start_read_checkpoint(move |cancel| {
+                let mut telemetry = WorkerTelemetry::new(worker_samples, max_in_flight);
                 let result = (|| {
                     let root = StateRoot::from_borrowed_fd(root.as_fd())?;
                     let startup = WorkerInputs::open(config, &root, &cancel)?;
@@ -191,17 +199,18 @@ impl local::Receiver<OtapPdata> for Receiver {
                         ready_tx,
                         intake,
                         cancel,
+                        &mut telemetry,
                         #[cfg(test)]
                         probe,
                     )
                 })();
-                let _ = done_tx.send(result);
+                let _ = done_tx.send((result, telemetry.final_snapshot));
             })
             .map_err(|e| error(e.to_string()))?;
         let mut starting = true;
         let mut draining = false;
         let mut send = std::pin::pin!(None);
-        let mut sending: Option<Correlation> = None;
+        let mut sending: Option<(Correlation, AttemptOutput)> = None;
         // Track up to `max_in_flight` correlations awaiting Ack/Nack. Every `Sent`
         // outcome is forwarded strictly before its matching `Completion`.
         let mut in_flight: HashSet<Correlation> = HashSet::with_capacity(max_in_flight);
@@ -209,6 +218,8 @@ impl local::Receiver<OtapPdata> for Receiver {
         let mut pending_replies: VecDeque<(Correlation, Command)> =
             VecDeque::with_capacity(max_in_flight);
         let mut pending_drain = false;
+        let mut terminal_deadline = None;
+        let mut last_reporter = None;
         let (deadline_tx, deadline_rx) = oneshot::channel();
         let mut deadline_tx = Some(deadline_tx);
         let reactor = async {
@@ -220,7 +231,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                     .then(|| {
                         pending_replies
                             .iter()
-                            .position(|(id, _)| sending != Some(*id))
+                            .position(|(id, _)| sending.is_none_or(|(sending, _)| sending != *id))
                     })
                     .flatten();
                 tokio::select! {
@@ -231,12 +242,18 @@ impl local::Receiver<OtapPdata> for Receiver {
                     }
                     message = control.recv() => {
                         let (data, ack) = match message? {
-                            NodeControlMsg::Shutdown { .. } => { draining = false; break; },
+                            NodeControlMsg::Shutdown { deadline, .. } => {
+                                terminal_deadline = Some(deadline);
+                                draining = false;
+                                break;
+                            },
                             NodeControlMsg::DrainIngress { deadline, .. } => {
                                 if let Some(tx) = deadline_tx.take() {
                                     draining = true;
-                                    let local = std::time::Instant::now().checked_add(drain_timeout).unwrap_or(deadline);
-                                    let _ = tx.send(deadline.min(local));
+                                    let local = Instant::now().checked_add(drain_timeout).unwrap_or(deadline);
+                                    let deadline = deadline.min(local);
+                                    terminal_deadline = Some(deadline);
+                                    let _ = tx.send(deadline);
                                     pending_drain = true;
                                     #[cfg(test)]
                                     if let Some(p) = super::runtime_tests::probe() {
@@ -247,6 +264,14 @@ impl local::Receiver<OtapPdata> for Receiver {
                             }
                             NodeControlMsg::Ack(ack) => (ack.unwind.route.calldata, true),
                             NodeControlMsg::Nack(nack) => (nack.unwind.route.calldata, false),
+                            NodeControlMsg::CollectTelemetry { mut metrics_reporter } => {
+                                if let Some(snapshot) = samples.collect() {
+                                    metrics.observe(snapshot);
+                                }
+                                metrics.report(&mut metrics_reporter);
+                                last_reporter = Some(metrics_reporter);
+                                continue;
+                            }
                             NodeControlMsg::MemoryPressureChanged { update } => {
                                 pressure.apply(update);
                                 let _ = pause_tx.send_if_modified(|paused| {
@@ -263,6 +288,9 @@ impl local::Receiver<OtapPdata> for Receiver {
                             && in_flight.remove(&id)
                         {
                             pending_replies.push_back((id, Command::Completion(data, ack)));
+                            metrics.completion(true, ack);
+                        } else {
+                            metrics.completion(false, ack);
                         }
                     }
                     permit = commands.reserve(), if pending_drain || !pending_sent.is_empty()
@@ -295,9 +323,10 @@ impl local::Receiver<OtapPdata> for Receiver {
                     outcome = async {
                         send.as_mut().as_pin_mut().expect("pending publication").await
                     }, if sending.is_some() => {
-                        let id = sending.take().expect("pending publication");
+                        let (id, output) = sending.take().expect("pending publication");
                         send.set(None);
                         let outcome = outcome?;
+                        metrics.sent(output, outcome);
                         if outcome != SendOutcome::Accepted {
                             let _ = in_flight.remove(&id);
                         }
@@ -314,7 +343,7 @@ impl local::Receiver<OtapPdata> for Receiver {
                             Err(e) => return Err(error(e.to_string())),
                         };
                         let id = attempt.correlation;
-                        sending = Some(id);
+                        sending = Some((id, attempt.output));
                         let _ = in_flight.insert(id);
                         send.set(Some(send_attempt(&effects, attempt, cancel.cancelled())));
                     }
@@ -349,7 +378,10 @@ impl local::Receiver<OtapPdata> for Receiver {
             return Err(error(format!("filelog worker shutdown: {report:?}")));
         }
         // Once joined the result is available even if worker exit and channel closure raced.
-        let worker_result = done.try_recv().map_err(|e| error(e.to_string()))?;
+        let (worker_result, snapshot) = done.try_recv().map_err(|e| error(e.to_string()))?;
+        if let Some(snapshot) = snapshot {
+            metrics.observe(snapshot);
+        }
         let completed_drain = matches!(worker_result, Ok(runtime_worker::WorkerExit::Drained));
         if let Err(e) = worker_result {
             let expected_shutdown = e.downcast_ref::<workers::ChannelError>()
@@ -359,6 +391,9 @@ impl local::Receiver<OtapPdata> for Receiver {
                     Some(StartupError::Worker(workers::ChannelError::Cancelled))
                 );
             if !expected_shutdown {
+                if let Some(reporter) = &mut last_reporter {
+                    metrics.report(reporter);
+                }
                 return Err(error(e.to_string()));
             }
         }
@@ -371,7 +406,10 @@ impl local::Receiver<OtapPdata> for Receiver {
             }
             effects.notify_receiver_drained().await?;
         }
-        Ok(TerminalState::default())
+        Ok(TerminalState::new(
+            terminal_deadline.unwrap_or_else(Instant::now),
+            metrics.terminal_snapshots(),
+        ))
     }
 }
 

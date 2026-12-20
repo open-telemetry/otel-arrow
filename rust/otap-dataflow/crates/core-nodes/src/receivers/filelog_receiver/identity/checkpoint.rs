@@ -19,6 +19,11 @@ impl IdentityOwner {
         self.store.wal_bytes()
     }
 
+    #[cfg(feature = "experimental-filelog")]
+    pub(crate) fn wal_stats(&self) -> cp::store::WalStats {
+        self.store.wal_stats()
+    }
+
     /// Last sequence certified durable by this store instance.
     #[must_use]
     pub fn synced_sequence(&self) -> u64 {

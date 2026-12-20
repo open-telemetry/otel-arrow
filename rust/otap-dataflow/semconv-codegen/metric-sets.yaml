@@ -523,6 +523,26 @@ params:
         metrics:
         - receiver.etw.session.buffers.written
         - receiver.etw.session.events.lost
+  - id: receiver.filelog
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: DeliveryMetrics
+  - id: receiver.filelog.checkpoint
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: CheckpointMetrics
+  - id: receiver.filelog.checkpoint.wal
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: TransactionMetrics
+  - id: receiver.filelog.delivery
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: PauseMetrics
+  - id: receiver.filelog.worker
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: WorkerMetrics
   - id: receiver.host_metrics
     rust:
       package: otel-arrow-dfe-core-nodes

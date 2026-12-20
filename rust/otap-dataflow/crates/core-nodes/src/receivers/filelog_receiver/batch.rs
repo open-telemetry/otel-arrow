@@ -339,6 +339,8 @@ pub struct Batch {
     pub provenance: Vec<Provenance>,
     /// Number of log records, independent of distinct-file progress.
     pub record_count: usize,
+    /// Bytes in encoded log bodies, excluding attributes and Arrow overhead.
+    pub body_bytes: u64,
     /// Logical size under the shared admission model.
     pub logical_bytes: u64,
 }
@@ -401,6 +403,7 @@ pub struct BatchBuilder {
     indices: HashMap<cp::FileId, usize>,
     count: usize,
     bytes: u64,
+    body_bytes: u64,
     deadline: Option<Instant>,
     retained: VecDeque<Batch>,
     retained_files: HashMap<cp::FileId, RetainedFileState>,
@@ -439,6 +442,7 @@ impl BatchBuilder {
             indices: HashMap::new(),
             count: 0,
             bytes: 0,
+            body_bytes: 0,
             deadline: None,
             retained: VecDeque::with_capacity(max_in_flight),
             retained_files: HashMap::new(),
@@ -739,10 +743,12 @@ impl BatchBuilder {
             progress,
             provenance,
             record_count: self.count,
+            body_bytes: self.body_bytes,
             logical_bytes: self.bytes,
         });
         self.count = 0;
         self.bytes = 0;
+        self.body_bytes = 0;
         self.deadline = None;
         Ok(())
     }
@@ -845,10 +851,16 @@ impl BatchBuilder {
             .append_observed_time_unix_nano(record.observed_time_unix_nano as i64);
         self.logs.append_severity_number(None);
         self.logs.append_severity_text(None);
-        match record.frame.body() {
-            LineBody::Text(s) => self.logs.body.append_str(s.as_bytes()),
-            LineBody::Bytes(b) => self.logs.body.append_bytes(b),
-        }
+        self.body_bytes += match record.frame.body() {
+            LineBody::Text(s) => {
+                self.logs.body.append_str(s.as_bytes());
+                s.len() as u64
+            }
+            LineBody::Bytes(b) => {
+                self.logs.body.append_bytes(b);
+                b.len() as u64
+            }
+        };
         for (key, value) in record.metadata.as_slice() {
             self.attrs.append_parent_id(&id);
             let slot = ATTRIBUTE_KEYS[..6]

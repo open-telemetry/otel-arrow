@@ -18,6 +18,7 @@ use super::{
         decision::{Anchor, Context, Decision},
         lease::{LeaseError, LeaseRegistry},
     },
+    metrics::WorkerTelemetry,
     scheduler::{
         Permission, ReaderKey, Reason, Scheduler,
         batch::Batcher,
@@ -503,13 +504,14 @@ impl Intake {
         })
     }
 
-    /// A pressure transition wakes an idle worker even if it has no read deadline.
+    /// Pressure and telemetry refreshes can wake an idle worker with no read deadline.
     fn wait(
         &mut self,
         endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
         observations: bool,
         deadline: Option<Instant>,
         probe_ready: &tokio::sync::Notify,
+        refresh_telemetry: &tokio::sync::Notify,
     ) -> Result<Option<Input<Offer, Command>>, super::workers::ChannelError> {
         futures::executor::block_on(async {
             tokio::select! {
@@ -520,6 +522,7 @@ impl Intake {
                 }
                 input = endpoint.wait_until(observations, deadline) => input.map(Some),
                 _ = probe_ready.notified() => Ok(None),
+                _ = refresh_telemetry.notified() => Ok(Some(Input::Deadline)),
             }
         })
     }
@@ -852,6 +855,7 @@ fn startup_send(
     }
 }
 
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 pub(super) fn run(
     startup: WorkerInputs,
     mut endpoint: ReadCheckpoint<Offer, Attempt, Command>,
@@ -859,6 +863,7 @@ pub(super) fn run(
     ready: oneshot::Sender<()>,
     mut intake: Intake,
     cancel: Cancellation,
+    telemetry: &mut WorkerTelemetry,
     #[cfg(test)] probe: Option<super::runtime_tests::Probe>,
 ) -> Result<WorkerExit, Failure> {
     let WorkerInputs {
@@ -974,7 +979,9 @@ pub(super) fn run(
             p.observe_pause(!permission.memory);
         }
         let now = worker_now();
-        let sync = delivery.sync(&mut owner, now)?;
+        let sync = delivery.sync(&mut owner, now).inspect_err(|_| {
+            telemetry.finish(worker_now(), &owner, &delivery);
+        })?;
         #[cfg(test)]
         if matches!(sync, super::delivery::SyncOutcome::Synced)
             && let Some(clock) = probe.as_ref().and_then(|p| p.sync_clock.as_ref())
@@ -986,7 +993,9 @@ pub(super) fn run(
         }
         let _ = sync;
         while !cancel.is_cancelled()
-            && let CheckpointOutcome::Applied(progress) = delivery.checkpoint(&mut owner, now)?
+            && let CheckpointOutcome::Applied(progress) = delivery
+                .checkpoint(&mut owner, now)
+                .inspect_err(|_| telemetry.finish(worker_now(), &owner, &delivery))?
         {
             for delta in progress {
                 let key = *readers
@@ -1089,7 +1098,10 @@ pub(super) fn run(
                             ..Pending::new(group.offer, now)
                         });
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        telemetry.finish(worker_now(), &owner, &delivery);
+                        return Err(error);
+                    }
                     Ok(_) if delivery.is_draining() || cancel.is_cancelled() => {}
                     Ok(outcomes) => {
                         if !outcomes.is_empty() {
@@ -1149,6 +1161,7 @@ pub(super) fn run(
         let draining = delivery.is_draining();
         let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
         if let Some(sink) = delivery.builder_mut(now) {
+            telemetry.read_gate(!draining && !permission.memory, worker_now);
             let scheduling = Permission {
                 read: permission.read && !admission_priority,
                 process: permission.process && !admission_priority,
@@ -1157,6 +1170,9 @@ pub(super) fn run(
                 memory: permission.memory || draining,
             };
             let turn = scheduler.turn(now, scheduling, sink, &waker, || cancel.is_cancelled());
+            telemetry.source_bytes_read = telemetry
+                .source_bytes_read
+                .saturating_add(turn.bytes as u64);
             #[cfg(test)]
             if draining {
                 assert_eq!(turn.bytes, 0, "drain must not perform another source read");
@@ -1182,7 +1198,9 @@ pub(super) fn run(
                     && matches!(turn.reason, Reason::Idle)
                     && sink.builder.retained().is_none()
                 {
-                    let _ = owner.sync_checkpoint()?;
+                    let sync = owner.sync_checkpoint();
+                    telemetry.finish(worker_now(), &owner, &delivery);
+                    let _ = sync?;
                     return Ok(WorkerExit::Drained);
                 }
             }
@@ -1202,11 +1220,17 @@ pub(super) fn run(
         }
         let admission_waiting_on_window =
             admission_priority && delivery.builder().builder.retained().is_some();
-        set_discovery_blocked(
-            delivery.is_draining()
-                || delivery.builder_mut(now).is_none()
-                || admission_waiting_on_window,
+        let builder_blocked = delivery.builder_mut(now).is_none();
+        telemetry.read_gate(
+            !draining
+                && (!permission.memory
+                    || (builder_blocked && delivery.reads_blocked_by_delivery())),
+            worker_now,
         );
+        set_discovery_blocked(
+            delivery.is_draining() || builder_blocked || admission_waiting_on_window,
+        );
+        telemetry.publish_if_due(now, &owner, &delivery);
         // A drain never waits out a retry backoff to start another attempt.
         let mut handled_command = false;
         while let Some(attempt) = delivery.next_attempt(now)? {
@@ -1241,7 +1265,8 @@ pub(super) fn run(
                             &open,
                             #[cfg(test)]
                             probe.as_ref(),
-                        )?;
+                        )
+                        .inspect_err(|_| telemetry.finish(worker_now(), &owner, &delivery))?;
                         if delivery.is_stopped() {
                             break;
                         }
@@ -1300,6 +1325,7 @@ pub(super) fn run(
             intake_allowed && pending.is_none(),
             next,
             &probe_wake.0,
+            telemetry.refresh(),
         ) {
             Ok(Some(input)) => Ok(input),
             Ok(None) => {
@@ -1330,7 +1356,8 @@ pub(super) fn run(
                 &open,
                 #[cfg(test)]
                 probe.as_ref(),
-            )?,
+            )
+            .inspect_err(|_| telemetry.finish(worker_now(), &owner, &delivery))?,
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(offer)) => {
                 pending = Some(Pending::new(offer, worker_now()));
@@ -1339,7 +1366,10 @@ pub(super) fn run(
             Err(e) => return Err(e.into()),
         }
     }
-    let _ = owner.sync_checkpoint()?;
+    telemetry.read_gate(false, worker_now);
+    let sync = owner.sync_checkpoint();
+    telemetry.finish(worker_now(), &owner, &delivery);
+    let _ = sync?;
     Ok(WorkerExit::Stopped)
 }
 
@@ -1363,6 +1393,7 @@ where
     I: ReaderIo,
     C: Fn() -> Instant,
 {
+    let was_paused = delivery.pause.is_some();
     match command {
         Command::Sent(id, result) => delivery.sent(id, result, now)?,
         Command::Completion(data, ack) => {
@@ -1446,6 +1477,23 @@ where
                 probe,
             );
         }
+    }
+    match (was_paused, delivery.pause) {
+        (false, Some((reason, _))) => {
+            use otel_arrow_dfe_telemetry::attributes::AttributeEnum;
+            otel_warn!(
+                "filelog_receiver.delivery_paused",
+                reason = reason.as_str(),
+                message = "Filelog paused source intake after exhausting the delivery retry budget"
+            );
+        }
+        (true, None) => {
+            otel_info!(
+                "filelog_receiver.delivery_recovered",
+                message = "Filelog received acknowledgements for all batches that exhausted the delivery retry budget"
+            );
+        }
+        _ => {}
     }
     Ok(())
 }

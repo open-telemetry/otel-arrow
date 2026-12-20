@@ -1,0 +1,350 @@
+file_format: definition/2
+metrics:
+- name: receiver.filelog.batches.acked
+  brief: Matching aggregate downstream acknowledgements.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.batches.emitted
+  brief: First attempts accepted by the downstream route.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.batches.nacked
+  brief: Matching aggregate downstream negative acknowledgements.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.batches.resent
+  brief: Retry attempts accepted by the downstream route.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.body.bytes.emitted
+  brief: Log body bytes in each batch's first accepted publication.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.checkpoint.duration
+  brief: Time spent in active WAL frame writes or file sync calls, including failures.
+  instrument: counter
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.checkpoint.operation
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.checkpoint
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.checkpoint.failures
+  brief: Failed active WAL frame writes or file sync calls.
+  instrument: counter
+  unit: '{operation}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.checkpoint.operation
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.checkpoint
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.checkpoint.persists
+  brief: Successful active WAL frame writes or file sync calls.
+  instrument: counter
+  unit: '{operation}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.checkpoint.operation
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.checkpoint
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.checkpoint.wal.transactions
+  brief: Logical WAL transactions confirmed by the live store, including resolved appends.
+  instrument: counter
+  unit: '{transaction}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.checkpoint.transaction.kind
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.checkpoint.wal
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.delivery.pause.duration
+  brief: Age of the current delivery pause, or zero when not paused.
+  instrument: gauge
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.delivery.pause.reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.delivery
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.delivery.paused
+  brief: Whether delivery is paused after exhausting the initial retry budget.
+  instrument: gauge
+  unit: '1'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: filelog.delivery.pause.reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.delivery
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.records.emitted
+  brief: Records in each batch's first accepted publication.
+  instrument: counter
+  unit: '{record}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.retry.attempts
+  brief: Resends attempted, including a closed output but excluding cancellation.
+  instrument: counter
+  unit: '{attempt}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.stale.completions
+  brief: Stale or malformed downstream completions ignored by the receiver.
+  instrument: counter
+  unit: '{completion}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.worker.in.flight.utilization
+  brief: Fraction of the retained batch window occupied, including Acked but unapplied batches.
+  instrument: gauge
+  unit: '1'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.worker
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.worker.read.paused.time
+  brief: Elapsed time source reads were gated by memory pressure, delivery retry, or a full retained window.
+  instrument: counter
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.worker
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.worker.retry.exhausted
+  brief: Batches that reached their initial delivery attempt budget.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.worker
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.worker.source.bytes.read
+  brief: Bytes read by the source scheduler, including scheduler revalidation and rereads.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.worker
+      recording: observed
+      availability: all (target_os = "linux" , feature = "experimental-filelog")
+- name: receiver.filelog.worker.wal.bytes
+  brief: Bytes accounted for in the active WAL, excluding the snapshot prefix and unknown write suffixes.
+  instrument: gauge
+  unit: By
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.filelog.worker
+      availability: all (target_os = "linux" , feature = "experimental-filelog")

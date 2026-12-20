@@ -1370,6 +1370,50 @@ events:
         - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
         availability:
         - all (target_os = "linux" , feature = "experimental-filelog")
+- name: filelog_receiver.delivery_paused
+  brief: Filelog paused source intake after exhausting the delivery retry budget.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: required
+    note: downstream_nack or closed_output.
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
+- name: filelog_receiver.delivery_recovered
+  brief: Filelog received acknowledgements for all batches that exhausted the delivery retry budget.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.filelog
+        severity_levels:
+        - info
+        sources:
+        - crates/core-nodes/src/receivers/filelog_receiver/runtime_worker.rs
+        availability:
+        - all (target_os = "linux" , feature = "experimental-filelog")
 - name: filelog_receiver.descriptor_budget
   brief: The filelog receiver requires more than 80 percent of the process soft limit for open file descriptors.
   stability: development

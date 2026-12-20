@@ -45,6 +45,8 @@ impl RetainedBatch for Builder {
         (!self.released && index == 0).then_some(BatchView {
             records: &self.records,
             progress: &self.progress,
+            record_count: 0,
+            body_bytes: 0,
         })
     }
     fn release_applied(
@@ -117,7 +119,7 @@ fn accepted(d: &mut Delivery<Builder>, now: Instant) -> Correlation {
 }
 
 /// Scenario: A Nack and a failed publication exhaust the initial budget, then a paused attempt succeeds.
-/// Guarantees: Retries retain exact payload/progress/carry, use distinct identities and bounded deadlines, and never authorize progress before matching Ack.
+/// Guarantees: Retries retain payload and progress with distinct identities and bounded deadlines; the pause reports its cause once and clears on matching Ack.
 #[test]
 fn nack_and_pause_keep_exact_batch() {
     let mut d = delivery();
@@ -133,8 +135,11 @@ fn nack_and_pause_keep_exact_batch() {
     let second = d.next_attempt(retry_at).unwrap().unwrap();
     assert_eq!(second.records, original);
     assert_ne!(second.correlation, first);
+    assert!(second.output.retry && !second.output.first_publication);
     d.sent(second.correlation, SendOutcome::Retryable, retry_at)
         .unwrap();
+    assert_eq!(d.pause, Some((PauseReason::ClosedOutput, retry_at)));
+    assert_eq!(d.retry_exhausted, 1);
     let paused_at = d.next_deadline().unwrap();
     assert_eq!(paused_at.duration_since(retry_at), Duration::from_secs(5));
     assert_eq!(d.builder.progress, progress);
@@ -145,6 +150,7 @@ fn nack_and_pause_keep_exact_batch() {
     let third = accepted(&mut d, paused_at);
     assert_eq!(third.attempt, 3);
     assert!(d.complete(&third.calldata(), true, paused_at).unwrap());
+    assert!(d.pause.is_none());
     assert_eq!(d.slots[0].phase, SlotPhase::Authorized);
     assert!(!d.builder.released);
 }

@@ -9,6 +9,7 @@
 
 mod compaction;
 mod filesystem;
+mod telemetry;
 
 use compaction::CompactionAttempt;
 pub use compaction::CompactionReceipt;
@@ -23,6 +24,8 @@ use crate::{
 };
 pub use filesystem::StateRoot;
 use filesystem::{DataFile, Io, Namespace};
+use telemetry::TransactionKind;
+pub use telemetry::{WalIoStats, WalStats};
 
 const DB: &str = "checkpoint.db";
 const CREATE: &str = "checkpoint.db.create.tmp";
@@ -291,6 +294,7 @@ struct Pending {
     frame: Vec<u8>,
     boundary: u64,
     sequence: u64,
+    kind: TransactionKind,
 }
 
 /// Exclusive ownership of the namespace before any checkpoint artifact is opened.
@@ -358,6 +362,7 @@ impl LockedNamespace {
             compaction: None,
             authority_failed: false,
             io: self.io,
+            wal_stats: WalStats::default(),
         })
     }
 
@@ -454,6 +459,7 @@ pub struct CheckpointStore {
     compaction: Option<CompactionAttempt>,
     authority_failed: bool,
     io: Io,
+    wal_stats: WalStats,
     // Rust drops fields in declaration order: ownership outlives every data handle.
     namespace: Namespace,
 }
@@ -550,6 +556,12 @@ impl CheckpointStore {
         self.recovered.end - self.recovered.wal_offset
     }
 
+    /// Measurements for the live WAL, excluding startup and compaction I/O.
+    #[must_use]
+    pub fn wal_stats(&self) -> WalStats {
+        self.wal_stats
+    }
+
     fn usable(&self) -> Result<(), StoreError> {
         self.io.check_sync_health()?;
         if self.authority_failed {
@@ -622,8 +634,17 @@ impl CheckpointStore {
         let Some(sequence) = self.recovered.state.last_sequence().checked_add(1) else {
             return Ok(AppendOutcome::NeedsCompaction(operations));
         };
-        let must_sync = durability == Durability::Sync
-            || operations.iter().any(|op| !op.is_ordinary_progress());
+        let (kind, ordinary_progress) = if operations.iter().all(Operation::is_ordinary_progress) {
+            (TransactionKind::Progress, true)
+        } else if operations
+            .iter()
+            .any(|op| matches!(op, Operation::RegisterFile(_)))
+        {
+            (TransactionKind::Registration, false)
+        } else {
+            (TransactionKind::Other, false)
+        };
+        let must_sync = durability == Durability::Sync || !ordinary_progress;
         let transaction = Transaction {
             sequence,
             operations,
@@ -660,19 +681,23 @@ impl CheckpointStore {
             frame,
             boundary: self.recovered.end,
             sequence,
+            kind,
         });
         let pending = self.pending.as_ref().expect("installed pending append");
-        self.recovered
-            .file_mut()
-            .append(&mut self.io, &pending.frame)?;
+        self.wal_stats.append.measure(|| {
+            self.recovered
+                .file_mut()
+                .append(&mut self.io, &pending.frame)
+        })?;
         self.recovered.state.commit(prepared);
         self.recovered.end += pending.frame.len() as u64;
         if must_sync {
-            self.recovered
-                .file()
-                .sync(&mut self.io, "append file sync")?;
+            self.wal_stats
+                .sync
+                .measure(|| self.recovered.file().sync(&mut self.io, "append file sync"))?;
             self.synced_sequence = sequence;
         }
+        self.wal_stats.applied(kind);
         self.pending = None;
         Ok(AppendOutcome::Applied(AppendReceipt {
             sequence,
@@ -687,9 +712,11 @@ impl CheckpointStore {
         self.ready()?;
         self.verify_authority()?;
         self.verify_length()?;
-        self.recovered
-            .file()
-            .sync(&mut self.io, "explicit file sync")?;
+        self.wal_stats.sync.measure(|| {
+            self.recovered
+                .file()
+                .sync(&mut self.io, "explicit file sync")
+        })?;
         self.synced_sequence = self.recovered.state.last_sequence();
         Ok(())
     }
@@ -724,9 +751,11 @@ impl CheckpointStore {
         // Preserve the original open description's writeback-error history.
         // A newly opened handle need not report an already-observed error.
         // This covers both earlier deferred progress and this failed attempt.
-        self.recovered
-            .file()
-            .sync(&mut self.io, "pre-resolution file sync")?;
+        self.wal_stats.sync.measure(|| {
+            self.recovered
+                .file()
+                .sync(&mut self.io, "pre-resolution file sync")
+        })?;
         let recovery = recover(
             &self.namespace,
             &self.checkpoint_id,
@@ -757,18 +786,21 @@ impl CheckpointStore {
                 unreachable!("retained frame is complete");
             };
             let prepared = recovered.state.prepare(transaction)?;
-            recovered.file_mut().append(&mut self.io, &pending.frame)?;
+            self.wal_stats
+                .append
+                .measure(|| recovered.file_mut().append(&mut self.io, &pending.frame))?;
             recovered.state.commit(prepared);
             recovered.end += pending.frame.len() as u64;
         }
-        recovered
-            .file()
-            .sync(&mut self.io, "resolved append sync")?;
+        self.wal_stats
+            .sync
+            .measure(|| recovered.file().sync(&mut self.io, "resolved append sync"))?;
         let receipt = AppendReceipt {
             sequence: pending.sequence,
             synced: true,
         };
         self.synced_sequence = pending.sequence;
+        self.wal_stats.applied(pending.kind);
         self.recovered = recovered;
         self.pending = None;
         Ok(receipt)

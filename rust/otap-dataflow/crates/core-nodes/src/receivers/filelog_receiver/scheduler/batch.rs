@@ -323,6 +323,8 @@ impl<C: Fn() -> Instant> RetainedBatch for Batcher<C> {
         self.builder.retained_at(index).map(|batch| BatchView {
             records: &batch.records,
             progress: &batch.progress,
+            record_count: batch.record_count as u64,
+            body_bytes: batch.body_bytes,
         })
     }
 
