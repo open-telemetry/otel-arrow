@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797726109110,
+  "lastUpdate": 1797767082046,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -115661,6 +115661,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/55368303d0deebd7f841adcd3228ab7327e74c43"
         },
         "date": 1797726086441,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 92.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.01,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.82,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 79.54,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.67,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.75,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.34,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.46,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.35,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.27,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 125.43,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 111.21,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "bwplotka@gmail.com",
+            "name": "Bartlomiej Plotka",
+            "username": "bwplotka"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "41898ff505f3b4c192d5df0d626428903ad62a4e",
+          "message": "feat(filelog): enable EOF-gated idle partial flush (#5104)\n\nRelates to #2844 and #4896. Part 1 of 3 split out from #5067.\n\nStack:\n\n1. This PR - EOF-gated idle partial flush (+561/-39)\n2. #5105 - opt-in containerd CRI `P`/`F` partial-line reassembly\n3. #5067 - post-CRI body multiline grouping\n\nEnables nonzero `framing.force_flush_period` in the experimental\n`filelog` receiver by wiring EOF-gated idle completion\n(`complete_partial(PartialCompletion::Idle)`) into the scheduler for\n`LineFramer` and `MultilineFramer`.\n\nWhen a reader hits EOF with pending framing bytes, the scheduler arms\n`last_activity + force_flush_period`, cancels the timer if new bytes\narrive before expiry, and flushes the buffered partial once the deadline\npasses while still at EOF.\n\n<details>\n<summary>Verification</summary>\n\n- `cargo fmt --all` and `python3 tools/sanitycheck.py` (passed on\n`e419311f4`)\n- `cargo clippy -p otel-arrow-dfe-core-nodes --no-deps --features\nexperimental-filelog --lib --tests -- -D warnings` (passed, 0 warnings)\n- `OTAP_STATE_DIR_TEST_PARENT=\"/run/user/$(id -u)\" cargo test -p\notel-arrow-dfe-core-nodes --lib --features experimental-filelog --\nfilelog_receiver::scheduler\nfilelog_receiver::runtime::experimental_config_rejects_unsupported_behavior\nforce_flush_period_flushes_multiline_after_idle_deadline` (99 passed, 0\nfailed)\n\n</details>\n\n---------\n\nSigned-off-by: Bartek Plotka <bwplotka@gmail.com>",
+          "timestamp": "2026-12-20T10:54:29Z",
+          "tree_id": "943b8e8d0389eaf91b32e4c29d3a4027e0e25dae",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/41898ff505f3b4c192d5df0d626428903ad62a4e"
+        },
+        "date": 1797767055764,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
