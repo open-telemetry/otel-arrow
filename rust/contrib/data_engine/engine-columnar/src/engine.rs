@@ -199,11 +199,12 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             .get_diagnostic_level()
             .unwrap_or(self.engine.diagnostic_level);
 
-        let mut execution_context = ExecutionContext::new_root(
+        let mut execution_context = ExecutionContext::new_scope(
             diagnostic_level,
             &self.diagnostics,
             pipeline,
             &self.global_variables,
+            None,
             Some(records),
         );
 
@@ -234,8 +235,9 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                 data_type: _,
                                 values,
                             } => {
-                                let mut state =
-                                    execution_context.into_parts().expect("has records").into();
+                                let (records, local_variables) = execution_context.into_parts();
+
+                                let mut state = records.expect("has records").into();
 
                                 factory.apply(
                                     &ColumnarEngineDiagnosticReceiverImpl::new(
@@ -253,11 +255,12 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
                                 let dropped_count = current_batch_record_count - new_records.len();
 
-                                execution_context = ExecutionContext::new_root(
+                                execution_context = ExecutionContext::new_scope(
                                     diagnostic_level,
                                     &self.diagnostics,
                                     pipeline,
                                     &self.global_variables,
+                                    local_variables,
                                     Some(new_records),
                                 );
 
@@ -418,9 +421,14 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                                 vacant.insert(value);
 
                                                 execution_context.add_diagnostic_if_enabled(
-                                                ColumnarEngineDiagnosticLevel::Verbose,
-                                                v,
-                                                || format!("Variable '{variable_name}' defined"));
+                                                    ColumnarEngineDiagnosticLevel::Verbose,
+                                                    v,
+                                                    || {
+                                                        format!(
+                                                            "Variable '{variable_name}' defined"
+                                                        )
+                                                    },
+                                                );
 
                                                 continue;
                                             }
@@ -486,7 +494,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         }
 
         if current_batch_record_count > 0 {
-            let mut state = execution_context.into_parts().expect("has records").into();
+            let mut state = execution_context
+                .into_parts()
+                .0
+                .expect("has records")
+                .into();
 
             factory.apply(
                 &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
@@ -1095,10 +1107,10 @@ mod tests {
         }
     }
 
-    /// Scenario: A root variable holding a map is updated with a scalar and then per-row data before it is replaced.
+    /// Scenario: A local variable holding a map is updated with a scalar and then per-row data before it is replaced.
     /// Guarantees: Scalar updates broadcast, per-row updates preserve row-specific values and other fields, and replacing the variable clears its old value.
     #[test]
-    fn test_engine_updates_and_replaces_root_variable() {
+    fn test_engine_updates_and_replaces_local_variable() {
         let mut pipeline = PipelineExpressionBuilder::new("");
         pipeline.push_expression(set(
             ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
@@ -1145,6 +1157,83 @@ mod tests {
         assert_attribute(records, "id", &[Some("20"), Some("10")]);
         assert_attribute(records, "flag", &[Some("8"), Some("8")]);
         assert_attribute(records, "replacement", &[Some("9"), Some("9")]);
+    }
+
+    /// Scenario: Two pushes read an initialized global, shadow it with a per-row local, and read the local.
+    /// Guarantees: Locals last only for their push, so the next push and the global map still see the initialized value.
+    #[test]
+    fn test_engine_locals_do_not_leak_across_pushes() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_global_variable("value", integer(1));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("value", &[])),
+            MutableValueExpression::Source(source(&["before"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Variable(variable("value", &[])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("value", &[])),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let mut batch = engine.begin_batch();
+        push_test_records(
+            &mut batch,
+            TestRecords::new().with_ids(Int64Array::from(vec![20, 10])),
+        );
+        push_test_records(
+            &mut batch,
+            TestRecords::new().with_ids(Int64Array::from(vec![30])),
+        );
+        assert!(matches!(
+            batch.global_variables.borrow().get("value"),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(1)
+            )),
+        ));
+        let results = batch.flush();
+
+        let [first, second] = results.included_batches.as_slice() else {
+            panic!("expected two included batches");
+        };
+        let first = first[0].as_ref().expect("has records");
+        let second = second[0].as_ref().expect("has records");
+        assert_attribute(first, "before", &[Some("1"), Some("1")]);
+        assert_attribute(first, "after", &[Some("20"), Some("10")]);
+        assert_attribute(second, "before", &[Some("1")]);
+        assert_attribute(second, "after", &[Some("30")]);
+    }
+
+    /// Scenario: A scalar local is set, a row-wise discard drops one row, and a later set reads the local.
+    /// Guarantees: Locals are carried into the context rebuilt after filtering and remain visible to surviving rows.
+    #[test]
+    fn test_engine_scalar_local_survives_row_wise_discard() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Variable(variable("local", &[])),
+        ));
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("local", &[])),
+            MutableValueExpression::Source(source(&["tag"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[20, 10]);
+
+        assert_eq!(results.dropped_record_count, 1);
+        assert_attribute(only_records(&results), "tag", &[Some("7")]);
     }
 
     /// Scenario: Set targets the source root, a missing source path, and a nested path on an undefined variable.

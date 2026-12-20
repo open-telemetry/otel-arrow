@@ -50,12 +50,15 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         global_variables: &'a RefCell<
             AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
         >,
+        local_variables: Option<
+            RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
+        >,
         records: Option<TRecords>,
     ) -> ExecutionContext<'a, 'pipeline, TRecords> {
         Self {
             diagnostics: ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, diagnostics),
             pipeline,
-            variables: ExecutionContextVariables::new_scope(global_variables),
+            variables: ExecutionContextVariables::new_scope(global_variables, local_variables),
             records,
         }
     }
@@ -106,8 +109,13 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         self.records.as_mut()
     }
 
-    pub fn into_parts(self) -> Option<TRecords> {
-        self.records
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<TRecords>,
+        Option<RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>>,
+    ) {
+        (self.records, self.variables.local_variables)
     }
 }
 
@@ -146,10 +154,13 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
         global_variables: &'a RefCell<
             AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
         >,
+        local_variables: Option<
+            RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
+        >,
     ) -> Self {
         Self {
             global_variables,
-            local_variables: Some(RefCell::new(AHashMap::new())),
+            local_variables: Some(local_variables.unwrap_or_else(|| RefCell::new(AHashMap::new()))),
         }
     }
 
@@ -251,6 +262,7 @@ mod tests {
                     &pipeline,
                     &globals,
                     None,
+                    None,
                 )
             };
             let context = scope();
@@ -289,5 +301,52 @@ mod tests {
                 )),
             ));
         }
+    }
+
+    /// Scenario: A scope is taken apart with into_parts and its locals are passed to a new scope.
+    /// Guarantees: Locals survive context reconstruction, keep shadowing globals, and never leak into the global map.
+    #[test]
+    fn test_scope_locals_survive_context_reconstruction() {
+        let globals = RefCell::new(AHashMap::from([(
+            "shared".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
+        )]));
+        let diagnostics = RefCell::new(Vec::new());
+        let pipeline = PipelineExpression::default();
+        let scope = |locals| {
+            ExecutionContext::<EmptyRecords>::new_scope(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                &globals,
+                locals,
+                None,
+            )
+        };
+        let context = scope(None);
+        context.get_variables().get_variables_mut().insert(
+            "shared".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(42)),
+        );
+
+        let (records, locals) = context.into_parts();
+        assert!(records.is_none());
+        let context = scope(locals);
+
+        assert!(matches!(
+            context
+                .get_variables()
+                .get_global_or_local_variable("shared")
+                .as_deref(),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(42)
+            )),
+        ));
+        assert!(matches!(
+            globals.borrow().get("shared"),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(7)
+            )),
+        ));
     }
 }
