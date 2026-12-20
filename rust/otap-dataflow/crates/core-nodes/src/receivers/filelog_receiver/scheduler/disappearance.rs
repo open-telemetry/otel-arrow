@@ -74,6 +74,26 @@ impl Disappearance {
         self.eof = None;
     }
 
+    /// Carry disappearance evidence into a reset generation (such as `on_truncate: read_new`),
+    /// clearing the old-epoch EOF interval so `rotate_wait` must elapse fresh on the new stream.
+    pub(crate) fn into_reset_generation(mut self, locator: Option<FileLocator>) -> Self {
+        self.eof = None;
+        match locator {
+            Some(locator) => {
+                self.validated_locator = Some(locator);
+                self.evicted = false;
+                self.rebound_since_open = false;
+                self.absent_since = None;
+            }
+            None => {
+                if self.validated_locator.is_some() {
+                    self.set_evicted(true);
+                }
+            }
+        }
+        self
+    }
+
     /// Feed synchronous reconciler callbacks in order. The lifecycle owner maps
     /// this reader to its lifetime-unique discovery ID and forwards global events
     /// as well as this ID's events, including those from an unfinished pass.
@@ -166,6 +186,37 @@ impl Disappearance {
                     .is_some_and(|idle| idle >= rotation.rotate_wait)
             })
     }
+
+    /// Returns whether disappearance tracking currently holds pending or confirmed missing evidence.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.confirm_after.is_some()
+    }
+
+    /// Returns whether two qualifying missing passes have confirmed disappearance.
+    pub(crate) fn is_confirmed_missing(&self) -> bool {
+        self.confirmed_missing
+    }
+
+    /// Returns whether the reader's descriptor is currently evicted.
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.evicted
+    }
+
+    /// Returns whether a closed-handle reader has recorded complete-pass absence.
+    pub(crate) fn has_closed_handle_absence(&self) -> bool {
+        self.evicted && self.absent_since.is_some()
+    }
+
+    /// Earliest monotonic instant at which a serialized EOF recheck can satisfy
+    /// `rotation.rotate_wait` after disappearance is confirmed.
+    pub(crate) fn eof_recheck_deadline(&self, rotation: &Rotation) -> Option<Instant> {
+        if !self.confirmed_missing {
+            return None;
+        }
+        self.eof
+            .as_ref()
+            .and_then(|interval| interval.first_observed.checked_add(rotation.rotate_wait))
+    }
 }
 
 /// High-severity lifecycle report. The absence clock starts at reconciliation
@@ -255,6 +306,33 @@ impl<I: ReaderIo> Scheduler<I> {
         reader.read_state = super::ReadState::Running;
         self.ready.push_back(key.0 as usize);
         Ok(true)
+    }
+
+    /// Returns the earliest `rotate_wait` EOF recheck deadline for a running reader
+    /// currently parked on an EOF timer (not on an error retry backoff) whose
+    /// disappearance has been confirmed by discovery.
+    pub(crate) fn next_eof_recheck_deadline(
+        &self,
+        key: ReaderKey,
+        rotation: &Rotation,
+    ) -> Option<Instant> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        let id = usize::try_from(key.0).ok()?;
+        let reader = self.readers.get(id)?.as_ref()?;
+        if reader.key != key
+            || reader.read_state != super::ReadState::Running
+            || reader.failures != 0
+        {
+            return None;
+        }
+        // Check O(1) rotation eligibility before scanning `deadlines` so idle non-rotating readers stay O(1).
+        let deadline = reader.disappearance.eof_recheck_deadline(rotation)?;
+        self.deadlines
+            .iter()
+            .any(|(_, entry)| *entry == id)
+            .then_some(deadline)
     }
 
     /// Sample after forwarding discovery callbacks, with source turns paused.
