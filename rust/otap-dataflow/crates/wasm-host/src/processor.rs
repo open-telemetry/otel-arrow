@@ -16,6 +16,8 @@
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -142,6 +144,59 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.processor.wasm_processor",
 );
 
+/// Interval at which the background epoch ticker advances the engine epoch.
+const EPOCH_TICK_INTERVAL_MS: u64 = 10;
+
+/// Mechanism used by Wasmtime to interrupt runaway guest execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionGuard {
+    /// Deterministic instruction-counting fuel metering (default).
+    #[default]
+    Fuel,
+    /// Cooperative wall-clock epoch interruption (avoids fuel-accounting codegen
+    /// overhead and speeds up cold compilation).
+    Epoch,
+}
+
+/// Convert a wall-clock timeout into epoch deadline ticks without truncating.
+fn epoch_deadline_ticks(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .div_ceil(EPOCH_TICK_INTERVAL_MS)
+        .max(1)
+}
+
+/// RAII handle that stops the background epoch-ticker thread when dropped.
+struct EpochTickerGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl EpochTickerGuard {
+    fn spawn(engine: Engine) -> Result<Self, ConfigError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let _ = thread::Builder::new()
+            .name("wasm-epoch-ticker".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(EPOCH_TICK_INTERVAL_MS));
+                    engine.increment_epoch();
+                }
+            })
+            .map_err(|e| ConfigError::InvalidUserConfig {
+                error: format!("failed to spawn wasm epoch ticker thread: {e}"),
+            })?;
+        Ok(Self { stop })
+    }
+}
+
+impl Drop for EpochTickerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Configuration for the WASM processor node.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WasmProcessorConfig {
@@ -160,6 +215,9 @@ pub struct WasmProcessorConfig {
     /// Maximum inputs awaiting downstream completion (1..=1024).
     #[serde(default = "default_max_inflight")]
     pub max_inflight_inputs: usize,
+    /// Wasmtime guest interruption guard (`fuel` default or `epoch`).
+    #[serde(default)]
+    pub execution_guard: ExecutionGuard,
 }
 
 const fn default_max_outputs() -> usize {
@@ -202,6 +260,8 @@ pub struct WasmProcessor {
     // in the hot path.
     _engine: Engine,
     _component: Component,
+    _epoch_ticker: Option<EpochTickerGuard>,
+    execution_guard: ExecutionGuard,
     guest_call_timeout: Duration,
     // Terminal after a guest-call or output-cleanup failure, including
     // host-detected violations that do not themselves trap Wasmtime.
@@ -220,30 +280,58 @@ impl WasmProcessor {
     /// so a misconfigured plugin fails pipeline *startup*, not a later
     /// runtime `process` call.
     ///
+    #[cfg(test)]
     fn from_path(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         metrics: WasmProcessorAllMetrics,
     ) -> Result<Self, ConfigError> {
-        Self::from_path_with_timeout(
+        Self::from_path_with_guard(
             wasm_path,
             plugin_config,
             node_name,
             metrics,
             GUEST_CALL_TIMEOUT,
+            ExecutionGuard::Fuel,
         )
     }
 
+    #[cfg(test)]
     fn from_path_with_timeout(
+        wasm_path: &PathBuf,
+        plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+        guest_call_timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::from_path_with_guard(
+            wasm_path,
+            plugin_config,
+            node_name,
+            metrics,
+            guest_call_timeout,
+            ExecutionGuard::Fuel,
+        )
+    }
+
+    fn from_path_with_guard(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         mut metrics: WasmProcessorAllMetrics,
         guest_call_timeout: Duration,
+        execution_guard: ExecutionGuard,
     ) -> Result<Self, ConfigError> {
         let mut engine_config = Config::new();
-        let _ = engine_config.consume_fuel(true);
+        match execution_guard {
+            ExecutionGuard::Fuel => {
+                let _ = engine_config.consume_fuel(true);
+            }
+            ExecutionGuard::Epoch => {
+                let _ = engine_config.epoch_interruption(true);
+            }
+        }
         let _ = engine_config.wasm_component_model_async(true);
         let _ = engine_config.wasm_component_model_more_async_builtins(true);
         let _ = engine_config.wasm_component_model_async_stackful(true);
@@ -251,6 +339,10 @@ impl WasmProcessor {
         let engine = Engine::new(&engine_config).map_err(|e| ConfigError::InvalidUserConfig {
             error: format!("failed to configure wasm engine: {e}"),
         })?;
+        let epoch_ticker = match execution_guard {
+            ExecutionGuard::Epoch => Some(EpochTickerGuard::spawn(engine.clone())?),
+            ExecutionGuard::Fuel => None,
+        };
         let component = Component::from_file(&engine, wasm_path).map_err(|e| {
             ConfigError::InvalidUserConfig {
                 error: format!("failed to load wasm component at {wasm_path:?}: {e:?}"),
@@ -293,11 +385,11 @@ impl WasmProcessor {
         // including imports during instantiation and exported error results.
         store.set_hostcall_fuel(MAX_GUEST_HOSTCALL_BYTES);
         store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        Self::arm_guard(&mut store, execution_guard, guest_call_timeout).map_err(|e| {
+            ConfigError::InvalidUserConfig {
+                error: format!("failed to configure wasm execution guard: {e}"),
+            }
+        })?;
         let instance = futures::executor::block_on(KernelProcessor::instantiate_async(
             &mut store, &component, &linker,
         ))
@@ -305,15 +397,15 @@ impl WasmProcessor {
             error: format!("failed to instantiate wasm plugin: {e}"),
         })?;
 
-        // Reset fuel after instantiation: instantiation runs guest code
-        // (component/core start functions), so without this `initialize`
+        // Reset execution budget after instantiation: instantiation runs guest
+        // code (component/core start functions), so without this `initialize`
         // would run on whatever budget instantiation happened to leave,
         // making startup failures depend on instantiation cost.
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        Self::arm_guard(&mut store, execution_guard, guest_call_timeout).map_err(|e| {
+            ConfigError::InvalidUserConfig {
+                error: format!("failed to configure wasm execution guard: {e}"),
+            }
+        })?;
         // Call the guest's `initialize` export exactly once, before any
         // `process` call is ever attempted.
         store.data_mut().begin_guest_call();
@@ -385,6 +477,8 @@ impl WasmProcessor {
             metrics,
             _engine: engine,
             _component: component,
+            _epoch_ticker: epoch_ticker,
+            execution_guard,
             guest_call_timeout,
             poisoned: false,
             max_outputs_per_call: default_max_outputs(),
@@ -394,6 +488,20 @@ impl WasmProcessor {
                     .expect("positive default"),
             ),
         })
+    }
+
+    fn arm_guard(
+        store: &mut Store<HostState>,
+        execution_guard: ExecutionGuard,
+        guest_call_timeout: Duration,
+    ) -> wasmtime::Result<()> {
+        match execution_guard {
+            ExecutionGuard::Fuel => store.set_fuel(GUEST_FUEL_PER_CALL),
+            ExecutionGuard::Epoch => {
+                store.set_epoch_deadline(epoch_deadline_ticks(guest_call_timeout));
+                Ok(())
+            }
+        }
     }
 
     fn drain_host_service_counters(&mut self) {
@@ -412,7 +520,11 @@ impl WasmProcessor {
         if self.poisoned {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
         }
-        self.store.set_fuel(GUEST_FUEL_PER_CALL)?;
+        Self::arm_guard(
+            &mut self.store,
+            self.execution_guard,
+            self.guest_call_timeout,
+        )?;
         let input = self
             .store
             .data_mut()
@@ -781,11 +893,13 @@ fn create_wasm_processor(
 
     let metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
     config.validate()?;
-    let mut processor = WasmProcessor::from_path(
+    let mut processor = WasmProcessor::from_path_with_guard(
         &config.wasm_path,
         config.config.as_ref(),
         node.name.to_string(),
         metrics,
+        GUEST_CALL_TIMEOUT,
+        config.execution_guard,
     )?;
     processor.max_outputs_per_call = config.max_outputs_per_call;
     processor.contexts = Contexts::new(
@@ -808,6 +922,34 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn execution_guard_config_defaults_to_fuel_and_parses_epoch() {
+        let default_cfg: WasmProcessorConfig =
+            serde_json::from_value(serde_json::json!({ "wasm_path": "/plugin.wasm" }))
+                .expect("default config");
+        assert_eq!(default_cfg.execution_guard, ExecutionGuard::Fuel);
+
+        let epoch_cfg: WasmProcessorConfig = serde_json::from_value(serde_json::json!({
+            "wasm_path": "/plugin.wasm",
+            "execution_guard": "epoch"
+        }))
+        .expect("epoch config");
+        assert_eq!(epoch_cfg.execution_guard, ExecutionGuard::Epoch);
+    }
+
+    #[test]
+    fn epoch_deadline_ticks_rounds_up_without_truncating() {
+        assert_eq!(epoch_deadline_ticks(Duration::ZERO), 1);
+        assert_eq!(epoch_deadline_ticks(Duration::from_millis(1)), 1);
+        assert_eq!(epoch_deadline_ticks(Duration::from_millis(10)), 1);
+        assert_eq!(epoch_deadline_ticks(Duration::from_millis(11)), 2);
+        assert_eq!(epoch_deadline_ticks(Duration::from_secs(5)), 500);
+        assert_eq!(
+            epoch_deadline_ticks(Duration::MAX),
+            u64::MAX.div_ceil(EPOCH_TICK_INTERVAL_MS)
+        );
+    }
 
     /// Scenario: The host deadline races an operation that never completes,
     /// while initialization is driven without a Tokio runtime.
@@ -987,6 +1129,107 @@ mod tests {
             processor.store.data().table.is_empty(),
             "a rejected retry must not insert another input resource"
         );
+    }
+
+    fn spinning_plugin_fixture() -> tempfile::NamedTempFile {
+        use std::io::Write;
+
+        const SPINNING_COMPONENT: &str = r#"
+            (component
+              (import "otel:otap-dataflow-plugin/otel-kernels@0.2.0"
+                (instance $kernels
+                  (export "pdata" (type (sub resource)))))
+              (alias export $kernels "pdata" (type $pdata))
+              (core module $libc
+                (memory (export "memory") 1))
+              (core instance $libc (instantiate $libc))
+              (core module $guest
+                (import "libc" "memory" (memory 1))
+                (func (export "initialize") (result i32)
+                  i32.const 16)
+                (func (export "process") (param i32) (result i32)
+                  (loop $spin
+                    br $spin)
+                  unreachable))
+              (core instance $guest
+                (instantiate $guest
+                  (with "libc" (instance $libc))))
+              (type $init-error (record (field "message" string)))
+              (func $initialize async
+                (result (result (error $init-error)))
+                (canon lift
+                  (core func $guest "initialize")
+                  (memory (core memory $libc "memory"))))
+              (type $output (record (field "port" (option string)) (field "data" (own $pdata))))
+              (func $process async (param "data" (own $pdata))
+                (result (list $output))
+                (canon lift
+                  (core func $guest "process")
+                  (memory (core memory $libc "memory"))))
+              (instance $lifecycle
+                (export "init-error" (type $init-error))
+                (export "initialize" (func $initialize)))
+              (instance $processor
+                (export "pdata" (type $pdata))
+                (export "output" (type $output))
+                (export "process" (func $process)))
+              (export "otel:otap-dataflow-plugin/lifecycle@0.2.0"
+                (instance $lifecycle))
+              (export "otel:otap-dataflow-plugin/processor@0.2.0"
+                (instance $processor)))
+        "#;
+
+        let mut fixture = tempfile::NamedTempFile::new().expect("create component fixture file");
+        fixture
+            .write_all(&wat::parse_str(SPINNING_COMPONENT).expect("valid component WAT"))
+            .expect("write component fixture");
+        fixture
+    }
+
+    /// Scenario: A plugin runs an infinite synchronous CPU loop inside
+    /// `process` while configured with `ExecutionGuard::Epoch`.
+    /// Guarantees: The background epoch ticker interrupts the guest with
+    /// `Trap::Interrupt`, poisons the instance, reclaims the input pdata
+    /// resource, and rejects subsequent process calls.
+    #[test]
+    fn runaway_guest_is_interrupted_by_epoch_guard_and_poisons_the_instance() {
+        let fixture = spinning_plugin_fixture();
+        let controller_ctx = ControllerContext::new(
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+        );
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut processor = WasmProcessor::from_path_with_guard(
+            &fixture.path().to_path_buf(),
+            None,
+            "epoch-spin-test".to_string(),
+            WasmProcessorAllMetrics::new(&pipeline_ctx),
+            Duration::from_millis(100),
+            ExecutionGuard::Epoch,
+        )
+        .expect("a spinning guest still initializes cleanly under epoch guard");
+        assert!(!processor.poisoned);
+
+        let error = futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+            .expect_err("an endless guest loop must trap under epoch guard");
+        assert_eq!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt),
+            "the guest should be stopped by the epoch guard, got: {error:#}"
+        );
+        assert!(
+            processor.poisoned,
+            "an epoch-interrupted instance must be marked unusable"
+        );
+        assert!(
+            processor.store.data().table.is_empty(),
+            "epoch interruption must reclaim the input pdata resource"
+        );
+
+        let retry_error =
+            futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+                .expect_err("a poisoned instance must reject later process calls");
+        assert_eq!(retry_error.to_string(), WASM_INSTANCE_POISONED);
     }
 
     use otel_arrow_dfe_config::SignalType;
