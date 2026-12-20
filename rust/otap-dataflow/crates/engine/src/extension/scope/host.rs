@@ -6,6 +6,7 @@
 use crate::channel_metrics::ChannelMetricsHandle;
 use crate::clock::{self, Interval};
 use crate::context::ExtensionContext;
+use crate::entity_context::{NodeTaskContext, instrument_with_node_context};
 use crate::error::Error;
 use crate::extension::ExtensionWrapper;
 use crate::extension_lifecycle::{
@@ -104,6 +105,7 @@ impl PreparedExtensionScopeHost {
             .needs_independent_channel_metrics_tick()
             .then(|| clock::interval(EXTENSION_MONITOR_TICK_INTERVAL));
         RunningExtensionScopeHost {
+            context: self.context,
             lifecycle,
             channel_metrics: self.channel_metrics,
             channel_metrics_interval,
@@ -115,6 +117,7 @@ impl PreparedExtensionScopeHost {
 }
 
 pub(super) struct RunningExtensionScopeHost {
+    context: ExtensionContext,
     lifecycle: ExtensionLifecycle,
     channel_metrics: Vec<ChannelMetricsHandle>,
     channel_metrics_interval: Option<Interval>,
@@ -208,6 +211,18 @@ impl RunningExtensionScopeHost {
     }
 
     pub(super) async fn run(
+        self,
+        scope: ExtensionDeclarationScope,
+        events: mpsc::UnboundedSender<ScopeEvent>,
+        shutdown_rx: oneshot::Receiver<Instant>,
+    ) -> Result<(), Error> {
+        let guard = self.context.scope_telemetry_guard();
+        let context =
+            NodeTaskContext::new(Some(guard.handle().entity_key()), None, None, Vec::new());
+        instrument_with_node_context(context, self.run_inner(scope, events, shutdown_rx)).await
+    }
+
+    async fn run_inner(
         mut self,
         scope: ExtensionDeclarationScope,
         events: mpsc::UnboundedSender<ScopeEvent>,
@@ -376,6 +391,7 @@ mod tests {
         ShutdownPanic,
         ShutdownAck(mpsc::Sender<()>),
         IgnoreShutdown,
+        LogBeforeReady,
     }
 
     #[async_trait]
@@ -399,6 +415,14 @@ mod tests {
                         ExtensionControlMsg::Config { .. }
                     ));
                 }
+                Self::LogBeforeReady => {
+                    otel_warn!("test.provider.log");
+                    let child =
+                        tokio::task::spawn_local(crate::entity_context::inherit_node_context(
+                            async { otel_warn!("test.provider.child_log") },
+                        ));
+                    child.await.expect("provider child task");
+                }
                 _ => {}
             }
             effects.signal_ready();
@@ -408,7 +432,7 @@ mod tests {
             ));
             match *self {
                 Self::ConfigBeforeReady => Ok(TerminalState::default()),
-                Self::ShutdownError => Err(Error::InternalError {
+                Self::ShutdownError | Self::LogBeforeReady => Err(Error::InternalError {
                     message: "provider shutdown failed".to_owned(),
                 }),
                 Self::ShutdownPanic => panic!("provider shutdown panic"),
@@ -427,6 +451,14 @@ mod tests {
         providers: impl IntoIterator<Item = (&'static str, TestProvider)>,
     ) -> RunningExtensionScopeHost {
         let context = ControllerContext::new(telemetry.registry()).engine_extension_context();
+        host_in_context(telemetry, context, providers)
+    }
+
+    fn host_in_context(
+        telemetry: &InternalTelemetrySystem,
+        context: ExtensionContext,
+        providers: impl IntoIterator<Item = (&'static str, TestProvider)>,
+    ) -> RunningExtensionScopeHost {
         let extensions = providers
             .into_iter()
             .map(|(id, provider)| {
@@ -1003,5 +1035,139 @@ mod tests {
         assert!(runtime_only.needs_independent_channel_metrics_tick());
         assert!(!all_metrics.needs_independent_channel_metrics_tick());
         assert!(!no_metrics.needs_independent_channel_metrics_tick());
+    }
+
+    /// Scenario: engine and group hosts stop before their queued provider and host logs are read.
+    /// Guarantees: same-ID declarations remain distinguishable until handoff, then release all keys.
+    #[test]
+    fn provider_logs_carry_declaration_identity_for_duplicate_ids() {
+        use otel_arrow_dfe_config::observed_state::SendPolicy;
+        use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
+        use otel_arrow_dfe_telemetry::event::{ObservedEvent, ObservedEventReporter};
+        use otel_arrow_dfe_telemetry::tracing_init::{ProviderSetup, TracingSetup};
+
+        let telemetry = InternalTelemetrySystem::default();
+        let registry = telemetry.registry();
+        let controller = ControllerContext::new(registry.clone());
+        let config = otel_arrow_dfe_config::engine::OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+extensions:
+  auth: {type: "urn:test:extension:provider"}
+groups:
+  tenant:
+    extensions:
+      auth: {type: "urn:test:extension:provider"}
+    pipelines: {}
+"#,
+        )
+        .unwrap();
+        let log_entities = super::super::retain_log_entities(&controller, &config);
+        let (sender, receiver) = flume::bounded(64);
+        let setup = TracingSetup::new(
+            ProviderSetup::InternalAsync {
+                reporter: ObservedEventReporter::new(SendPolicy::default(), sender),
+            },
+            LogLevel::default(),
+            || {
+                crate::entity_context::node_entity_key()
+                    .into_iter()
+                    .collect()
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut observed = Vec::new();
+        setup.with_subscriber(|| {
+            runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+                let collector =
+                    tokio::task::spawn_local(telemetry.collector().run_collection_loop());
+                for (scope, context) in [
+                    (
+                        ExtensionDeclarationScope::Engine,
+                        controller.engine_extension_context(),
+                    ),
+                    (
+                        ExtensionDeclarationScope::PipelineGroup("tenant".into()),
+                        controller.pipeline_group_extension_context("tenant".into()),
+                    ),
+                ] {
+                    let host = host_in_context(
+                        &telemetry,
+                        context,
+                        [("auth", TestProvider::LogBeforeReady)],
+                    );
+                    let (tx, mut events) = mpsc::unbounded_channel();
+                    let (stop, rx) = oneshot::channel();
+                    let task = tokio::task::spawn_local(host.run(scope, tx, rx));
+                    let wait = Duration::from_secs(30);
+                    let event = tokio::time::timeout(wait, events.recv()).await.unwrap();
+                    assert!(matches!(event, Some(ScopeEvent::Ready(_))));
+                    stop.send(Instant::now() + wait).unwrap();
+                    let result = tokio::time::timeout(wait, task).await.unwrap().unwrap();
+                    assert!(matches!(result, Err(Error::InternalError { .. })));
+                }
+                for event in receiver.try_iter() {
+                    let ObservedEvent::Log(event) = event else {
+                        continue;
+                    };
+                    let name = event.record.callsite().name();
+                    if !name.starts_with("test.provider.")
+                        && !matches!(
+                            name,
+                            "extension.task.error" | "extension.shutdown.task.error"
+                        )
+                    {
+                        continue;
+                    }
+                    assert_eq!(event.record.context.len(), 1, "{name}");
+                    let attrs = registry
+                        .visit_entity(event.record.context[0], |attrs| {
+                            attrs
+                                .iter_attributes()
+                                .map(|(key, value)| (key, value.to_string_value()))
+                                .collect::<std::collections::HashMap<_, _>>()
+                        })
+                        .expect("log entity is registered");
+                    if name == "extension.shutdown.task.error" {
+                        assert!(!attrs.contains_key("extension.id"));
+                    } else {
+                        assert_eq!(attrs["extension.id"], "auth");
+                    }
+                    observed.push((
+                        name,
+                        attrs["scope.kind"].clone(),
+                        attrs["pipeline.group.id"].clone(),
+                    ));
+                }
+                collector.abort();
+                assert!(
+                    collector
+                        .await
+                        .expect_err("collector should run until stopped")
+                        .is_cancelled()
+                );
+            }));
+        });
+        drop(log_entities);
+        assert_eq!(registry.entity_count(), 0);
+        observed.sort();
+        let expected: Vec<_> = [
+            "extension.shutdown.task.error",
+            "extension.task.error",
+            "test.provider.child_log",
+            "test.provider.log",
+        ]
+        .into_iter()
+        .flat_map(|name| {
+            [
+                (name, "engine".to_owned(), String::new()),
+                (name, "group".to_owned(), "tenant".to_owned()),
+            ]
+        })
+        .collect();
+        assert_eq!(observed, expected);
     }
 }

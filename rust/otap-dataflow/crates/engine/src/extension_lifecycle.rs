@@ -16,7 +16,9 @@
 use crate::clock;
 use crate::context::ExtensionContext;
 use crate::control::{ExtensionShutdownChannel, ShutdownPayload};
-use crate::entity_context::EntityTelemetryGuard;
+use crate::entity_context::{
+    EntityTelemetryGuard, NodeTaskContext, inherit_node_context, instrument_with_node_context,
+};
 use crate::error::Error;
 use crate::extension::ExtensionWrapper;
 use crate::extension_monitor::{
@@ -192,7 +194,10 @@ impl ExtensionLifecycle {
                     Some(reports.clone())
                 }
             };
-            let fut = async move {
+            // Provider logs, including those from child tasks that inherit this
+            // context, carry the extension entity and thus its declaration scope.
+            let log_context = NodeTaskContext::new(Some(entity_key), None, None, Vec::new());
+            let fut = instrument_with_node_context(log_context, async move {
                 let _ = started_tx.send(task_key.clone());
                 let (terminal_state, res) =
                     match ext_wrapper.start(ext_metrics_reporter.clone()).await {
@@ -220,11 +225,7 @@ impl ExtensionLifecycle {
                     drop(telemetry_guard);
                     drop(control_sender);
                 };
-                if let Some(reports) = reports {
-                    let _ = reports.0.borrow_mut().tasks.spawn_local(report);
-                } else {
-                    report.await;
-                }
+                // Log before the report can drop the entity registration.
                 if let Err(error) = &res {
                     otel_warn!(
                         "extension.task.error",
@@ -232,8 +233,17 @@ impl ExtensionLifecycle {
                         error = error.to_string(),
                     );
                 }
+                if let Some(reports) = reports {
+                    let _ = reports
+                        .0
+                        .borrow_mut()
+                        .tasks
+                        .spawn_local(inherit_node_context(report));
+                } else {
+                    report.await;
+                }
                 (task_key, res)
-            };
+            });
             let handle = match host {
                 ExtensionTaskHost::Pipeline(runtime) => runtime.spawn_local(fut),
                 ExtensionTaskHost::Scope(_) => task::spawn_local(fut),

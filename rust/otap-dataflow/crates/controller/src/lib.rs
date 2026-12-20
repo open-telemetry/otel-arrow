@@ -1847,6 +1847,11 @@ impl<
         )?;
 
         runtime.register_launched_instance(observability_pipeline_handle);
+        // Queued logs resolve entity keys after the hosts finish, including on startup failure.
+        let _scope_log_entities = otel_arrow_dfe_engine::extension::scope::retain_log_entities(
+            &controller_ctx,
+            &engine_config,
+        );
         // Declare this guard before the metrics task so early returns join that
         // task and hand off its final sample before observability can stop.
         let mut extension_scopes = runtime.extension_scopes(controller_telemetry_guard);

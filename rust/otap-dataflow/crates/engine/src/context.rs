@@ -1154,6 +1154,12 @@ impl ExtensionContext {
         }
     }
 
+    pub(crate) fn scope_telemetry_guard(&self) -> EntityTelemetryGuard {
+        let registry = self.metrics_registry();
+        let key = registry.register_entity(self.extension_scope.clone());
+        EntityTelemetryGuard::new(EntityTelemetryHandle::new(registry, key))
+    }
+
     /// Registers an extension entity at this scope.
     #[must_use]
     pub(crate) fn register_extension_entity(
