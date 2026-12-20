@@ -3538,3 +3538,260 @@ fn idle_flush_decode_fail_flushes_open_batch_first() {
     assert_eq!(recovered.record_count, 1);
     assert_eq!(recovered.progress[0].new_committed_offset, 14);
 }
+
+/// Scenario: A pluggable FormatReassembler joins continuation lines, lets the receiver compute frontier windows from source history, handles EOF-gated idle flush, and surfaces a fail-policy error only after resolving earlier open-batch records.
+/// Guarantees: Scheduler drives any boxed FormatReassembler without format-specific or checkpoint-internal coupling, preserves contiguous SourceRange and frontier handoff, releases partial slots after idle flush, and flushes open batches before terminal reassembler errors.
+#[test]
+fn pluggable_format_reassembler_end_to_end() {
+    use super::super::{
+        config::FileMetadata,
+        decoder::SourceRange,
+        framer::{LineBody, PartialCompletion},
+        multiline::{RecordCompletion, RecordEnding, RecordFrame, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    // Tiny line-joining reassembler: `P:<part>\n` buffers, `F:<part>\n` emits
+    // the joined body, and `E:` triggers a fail-policy error on idle flush.
+    #[derive(Debug)]
+    struct JoinFactory {
+        fail_on_idle: bool,
+    }
+
+    struct JoinReassembler {
+        next_offset: u64,
+        start_offset: Option<u64>,
+        buf: Vec<u8>,
+        fail_on_idle: bool,
+    }
+
+    impl FormatReassembler for JoinReassembler {
+        fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            assert_eq!(offset, self.next_offset, "scheduler offset continuity");
+            if input.is_empty() {
+                return Ok(RecordStep {
+                    consumed: 0,
+                    frame: None,
+                    advanced: false,
+                });
+            }
+            let Some(nl) = input.iter().position(|&b| b == b'\n') else {
+                let _ = self.start_offset.get_or_insert(offset);
+                if input.starts_with(b"E:") {
+                    self.fail_on_idle = true;
+                } else {
+                    self.buf.extend_from_slice(input);
+                }
+                self.next_offset += input.len() as u64;
+                return Ok(RecordStep {
+                    consumed: input.len(),
+                    frame: None,
+                    advanced: true,
+                });
+            };
+            let consumed = nl + 1;
+            let line = &input[..nl];
+            self.next_offset += consumed as u64;
+            if let Some(part) = line.strip_prefix(b"P:") {
+                let _ = self.start_offset.get_or_insert(offset);
+                self.buf.extend_from_slice(part);
+                return Ok(RecordStep {
+                    consumed,
+                    frame: None,
+                    advanced: true,
+                });
+            }
+            let part = line.strip_prefix(b"F:").unwrap_or(line);
+            let start = self.start_offset.take().unwrap_or(offset);
+            self.buf.extend_from_slice(part);
+            let body = String::from_utf8(std::mem::take(&mut self.buf)).unwrap();
+            let end = self.next_offset;
+            Ok(RecordStep {
+                consumed,
+                frame: Some(RecordFrame {
+                    body: LineBody::Text(body),
+                    body_range: SourceRange {
+                        start,
+                        end: end - 1,
+                    },
+                    frame_range: SourceRange { start, end },
+                    ending: RecordEnding::FormatComplete,
+                    pattern_not_matched: false,
+                    fragment: None,
+                    continuation: None,
+                    truncated: false,
+                    discarded_source_bytes: 0,
+                    malformed_units: 0,
+                }),
+                advanced: true,
+            })
+        }
+
+        fn complete_partial(
+            &mut self,
+            reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyFailure> {
+            if self.fail_on_idle {
+                return Err(ReassemblyFailure {
+                    consumed: 0,
+                    error: ReassemblyError::Format("incomplete token on idle".into()),
+                });
+            }
+            let Some(start) = self.start_offset.take() else {
+                return Ok(RecordCompletion {
+                    frame: None,
+                    complete: true,
+                });
+            };
+            let body = String::from_utf8(std::mem::take(&mut self.buf)).unwrap();
+            let end = self.next_offset;
+            Ok(RecordCompletion {
+                frame: Some(RecordFrame {
+                    body: LineBody::Text(body),
+                    body_range: SourceRange { start, end },
+                    frame_range: SourceRange { start, end },
+                    ending: match reason {
+                        PartialCompletion::Idle => RecordEnding::Idle,
+                        PartialCompletion::PermanentEof => RecordEnding::PermanentEof,
+                    },
+                    pattern_not_matched: false,
+                    fragment: None,
+                    continuation: None,
+                    truncated: false,
+                    discarded_source_bytes: 0,
+                    malformed_units: 0,
+                }),
+                complete: true,
+            })
+        }
+
+        fn pending_source_start(&self) -> Option<u64> {
+            self.start_offset
+        }
+
+        fn retained_capacity(&self) -> usize {
+            self.buf.capacity()
+        }
+    }
+
+    impl FormatReassemblerFactory for JoinFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "join-test-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn max_body_bytes(&self) -> usize {
+            256
+        }
+        fn can_fail_on_idle_completion(&self) -> bool {
+            self.fail_on_idle
+        }
+        fn create(
+            &self,
+            start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            let next_offset = match start {
+                RecordStart::NewStream => 0,
+                RecordStart::ResumeAt(off) => off,
+                RecordStart::Continuation { offset, .. } => offset,
+            };
+            Ok(Box::new(JoinReassembler {
+                next_offset,
+                start_offset: None,
+                buf: Vec::new(),
+                fail_on_idle: false,
+            }))
+        }
+    }
+
+    // 1. Reassemble P:+P:+F:, verify receiver-computed frontier window, then idle-flush an incomplete P:.
+    let input = b"P:hello-\nP:world-\nF:done\nP:dangling\n";
+    let eof_interval = Duration::from_millis(30);
+    let flush_period = Duration::from_millis(80);
+    let mut s = scheduler_with_timers(
+        &[input],
+        128,
+        32,
+        1,
+        1,
+        FramingConfig::Reassembler(Arc::new(JoinFactory {
+            fail_on_idle: false,
+        })),
+        eof_interval,
+        flush_period,
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = Sink::default();
+
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"hello-world-done");
+    assert_eq!(
+        sink.frames[0].frame.range(),
+        SourceRange { start: 0, end: 25 }
+    );
+    let Frame::Multiline(ref first) = sink.frames[0].frame else {
+        panic!("expected reassembled RecordFrame");
+    };
+    assert_eq!(first.ending, RecordEnding::FormatComplete);
+    assert_eq!(sink.frames[0].frontier.bytes(), &input[..25]);
+
+    let t1 = t0 + flush_period;
+    clock.set(t1);
+    while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), b"dangling");
+    let Frame::Multiline(ref second) = sink.frames[1].frame else {
+        panic!("expected idle-flushed RecordFrame");
+    };
+    assert_eq!(second.ending, RecordEnding::Idle);
+    assert_eq!(s.slots, 0);
+
+    // 2. When can_fail_on_idle_completion is true, idle expiry seals earlier open-batch records first.
+    let mut sf = scheduler_with_timers(
+        &[b"F:ok\nE:bad"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Reassembler(Arc::new(JoinFactory { fail_on_idle: true })),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+    );
+    let clock_f = attach_clock(&mut sf, t0);
+    let mut sink_f = batcher(&sf, Rc::clone(&clock_f), 1024, FileMetadata::None);
+    while sf.deadlines.is_empty() {
+        let turn = sf.turn(t0, permission(), &mut sink_f, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    let due = t0 + Duration::from_millis(50);
+    clock_f.set(due);
+    let paused = sf.turn(due, permission(), &mut sink_f, Waker::noop(), || false);
+    assert!(matches!(paused.reason, Reason::Paused), "{paused:?}");
+    let sealed = sink_f.builder.retained().expect("open batch sealed first");
+    assert_eq!(sealed.record_count, 1);
+    let applied = sealed.progress.clone();
+    assert_eq!(applied[0].new_committed_offset, 5);
+    sink_f.builder.release_applied(&applied, due).unwrap();
+    sf.resume_sink();
+
+    let failed = sf.turn(due, permission(), &mut sink_f, Waker::noop(), || false);
+    assert!(
+        matches!(
+            failed.reason,
+            Reason::Framing(FramingFailure::Reassembler(ReassemblyError::Format(_)))
+        ),
+        "{failed:?}"
+    );
+}

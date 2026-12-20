@@ -9,12 +9,14 @@ use crate::receivers::filelog_receiver::{
     framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
+    reassembly::{FormatReassemblerFactory, ReassemblyError},
 };
 
 #[derive(Clone, Debug)]
 pub(crate) enum FramingConfig {
     Line(LineConfig),
     Multiline(MultilineConfig, BoundaryPattern),
+    Reassembler(Arc<dyn FormatReassemblerFactory>),
 }
 
 impl FramingConfig {
@@ -26,6 +28,7 @@ impl FramingConfig {
         match self {
             Self::Line(_) => 0,
             Self::Multiline(c, _) => c.line.max_line_bytes,
+            Self::Reassembler(f) => f.lookahead_bytes(),
         }
     }
 
@@ -33,6 +36,7 @@ impl FramingConfig {
         let payload = match self {
             Self::Line(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
+            Self::Reassembler(f) => f.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
         };
         partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes())
             .ok_or(Fault::Configuration)
@@ -69,27 +73,13 @@ impl FramingConfig {
                 .map_err(|_| Fault::Configuration)?,
             ),
             Self::Multiline(c, pattern) => Framing::Multiline(
-                MultilineFramer::new(
-                    *c,
-                    pattern.clone(),
-                    match resume {
-                        cp::FramingResume::Clean if initial => RecordStart::NewStream,
-                        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
-                        cp::FramingResume::Continuation {
-                            record_start_offset,
-                            record_end_offset,
-                            next_fragment_index,
-                        } => RecordStart::Continuation {
-                            offset,
-                            continuation: super::super::multiline::RecordContinuation {
-                                record_start_offset,
-                                record_end_offset,
-                                next_fragment_index,
-                            },
-                        },
-                    },
-                )
-                .map_err(|_| Fault::Configuration)?,
+                MultilineFramer::new(*c, pattern.clone(), record_start(offset, initial, resume))
+                    .map_err(|_| Fault::Configuration)?,
+            ),
+            Self::Reassembler(factory) => Framing::Reassembler(
+                factory
+                    .create(record_start(offset, initial, resume))
+                    .map_err(|_| Fault::Configuration)?,
             ),
         };
         let history_limit = self.history_bytes()?;
@@ -108,17 +98,40 @@ impl FramingConfig {
 
     pub(crate) fn matcher(&self) -> Option<BoundaryMatcher> {
         match self {
-            Self::Line(_) => None,
+            Self::Line(_) | Self::Reassembler(_) => None,
             Self::Multiline(_, p) => Some(p.matcher()),
         }
     }
 
     pub(crate) fn fails_on_decode_error(&self) -> bool {
-        let line = match self {
-            Self::Line(c) => c,
-            Self::Multiline(c, _) => &c.line,
-        };
-        line.encoding != Encoding::Raw && line.on_decode_error == OnDecodeError::Fail
+        match self {
+            Self::Line(c) => {
+                c.encoding != Encoding::Raw && c.on_decode_error == OnDecodeError::Fail
+            }
+            Self::Multiline(c, _) => {
+                c.line.encoding != Encoding::Raw && c.line.on_decode_error == OnDecodeError::Fail
+            }
+            Self::Reassembler(f) => f.can_fail_on_idle_completion(),
+        }
+    }
+}
+
+fn record_start(offset: u64, initial: bool, resume: cp::FramingResume) -> RecordStart {
+    match resume {
+        cp::FramingResume::Clean if initial => RecordStart::NewStream,
+        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
+        cp::FramingResume::Continuation {
+            record_start_offset,
+            record_end_offset,
+            next_fragment_index,
+        } => RecordStart::Continuation {
+            offset,
+            continuation: super::super::multiline::RecordContinuation {
+                record_start_offset,
+                record_end_offset,
+                next_fragment_index,
+            },
+        },
     }
 }
 
@@ -128,6 +141,7 @@ pub(crate) use super::super::batch::Frame;
 pub(crate) enum FramingFailure {
     Line(LineError),
     Multiline(MultilineError),
+    Reassembler(ReassemblyError),
 }
 
 pub(crate) struct Step {
@@ -173,6 +187,24 @@ impl Partial {
                         advanced: false,
                         frame: None,
                         error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
+            Framing::Reassembler(f) => {
+                // Pass `self.history_end` so the reassembler validates source-offset
+                // continuity against the scheduler's own byte accounting.
+                match f.next(self.history_end, input) {
+                    Ok(s) => Step {
+                        consumed: s.consumed,
+                        advanced: s.advanced,
+                        frame: s.frame.map(Frame::Multiline),
+                        error: None,
+                    },
+                    Err(e) => Step {
+                        consumed: e.consumed,
+                        advanced: false,
+                        frame: None,
+                        error: Some(FramingFailure::Reassembler(e.error)),
                     },
                 }
             }
@@ -227,6 +259,18 @@ impl Partial {
                     },
                 }
             }
+            Framing::Reassembler(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Multiline),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(e) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Reassembler(e.error)),
+                },
+            },
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
@@ -266,6 +310,7 @@ impl Partial {
             || match &self.framer {
                 Framing::Line(f) => f.pending_source_start().is_some(),
                 Framing::Multiline(f) => f.pending_source_start().is_some(),
+                Framing::Reassembler(f) => f.pending_source_start().is_some(),
             }
     }
 
@@ -280,6 +325,7 @@ impl Partial {
             + match &self.framer {
                 Framing::Line(f) => f.retained_capacity(),
                 Framing::Multiline(f) => f.retained_capacity(),
+                Framing::Reassembler(f) => f.retained_capacity(),
             }
     }
 }

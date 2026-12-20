@@ -828,3 +828,102 @@ fn multi_in_flight_retained_files_rejects_epoch_and_resume_mismatches() {
         BatchError::Progress
     );
 }
+
+/// Scenario: A pluggable FormatReassembler emits a logical record longer than max_line_bytes without framing.multiline.
+/// Guarantees: BatchBuilder admits records up to the reassembler's validated max_body_bytes rather than capping them at max_line_bytes.
+#[test]
+fn reassembler_without_multiline_admits_bodies_up_to_max_body_bytes() {
+    use super::super::{
+        multiline::{RecordCompletion, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct BoundFactory(usize);
+    struct NoopReassembler;
+    impl FormatReassembler for NoopReassembler {
+        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            Ok(RecordStep {
+                consumed: 0,
+                frame: None,
+                advanced: false,
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: super::super::framer::PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyFailure> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            0
+        }
+    }
+    impl FormatReassemblerFactory for BoundFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "test-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(1024)
+        }
+        fn max_body_bytes(&self) -> usize {
+            self.0
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(NoopReassembler))
+        }
+    }
+
+    let mut cfg = Config {
+        include: vec!["logs/*.log".into()],
+        ..Config::default()
+    };
+    cfg.framing.max_line_bytes = 64;
+    cfg.framing.max_record_bytes = 256;
+    let inputs = cfg
+        .compile_with_reassembler(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+            Some(Arc::new(BoundFactory(256))),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let body = "x".repeat(160);
+    let len = body.len() as u64;
+    let mut rec = record(1, 0, &body);
+    rec.frame = Frame::Multiline(RecordFrame {
+        body: LineBody::Text(body),
+        body_range: SourceRange { start: 0, end: len },
+        frame_range: SourceRange {
+            start: 0,
+            end: len + 1,
+        },
+        ending: RecordEnding::FormatComplete,
+        pattern_not_matched: false,
+        fragment: None,
+        continuation: None,
+        truncated: false,
+        discarded_source_bytes: 0,
+        malformed_units: 0,
+    });
+    assert_eq!(builder.offer(rec, Instant::now()).unwrap(), Flow::Continue);
+}

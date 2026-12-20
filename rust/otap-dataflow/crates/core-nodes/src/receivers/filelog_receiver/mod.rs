@@ -13,6 +13,7 @@ pub mod framer;
 pub mod metadata;
 pub mod multiline;
 pub mod multiline_pattern;
+pub mod reassembly;
 
 // Worker lifecycle and transport, independent of receiver registration.
 #[allow(dead_code)]

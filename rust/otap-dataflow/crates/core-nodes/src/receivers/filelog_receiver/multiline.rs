@@ -117,6 +117,10 @@ pub enum RecordEnding {
     Idle,
     /// The caller confirmed permanent rotation EOF; terminal-unterminated evidence.
     PermanentEof,
+    /// A format-level reassembler completed a logical record on its format terminator.
+    FormatComplete,
+    /// Buffered format-level partial state flushed before an incompatible frame or boundary.
+    FormatBoundary,
 }
 
 /// Correlation coordinates; projection adds durable file identity and epoch.

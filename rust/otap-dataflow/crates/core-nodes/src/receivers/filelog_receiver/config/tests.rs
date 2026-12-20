@@ -1167,3 +1167,124 @@ fn escaped_include_separator_keeps_fixed_root() {
         assert!(!policy.may_descend(&Path::new(root).join("child")));
     }
 }
+
+/// Scenario: A pluggable FormatReassemblerFactory is attached via compile_with_reassembler with valid and invalid profile and bound settings.
+/// Guarantees: Valid reassemblers bind their profile digest and charge payload peak, lookahead, and record bound; invalid profile IDs or out-of-range max_body_bytes fail closed.
+#[test]
+fn compile_with_reassembler_binds_profile_and_resource_bounds() {
+    use super::super::{
+        multiline::{RecordCompletion, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use otel_arrow_dfe_filelog_checkpoint::ReassemblerProfile;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct StubFactory {
+        profile: ReassemblerProfile,
+        peak_bytes: usize,
+        lookahead: usize,
+        max_body: usize,
+    }
+
+    struct EmptyReassembler;
+    impl FormatReassembler for EmptyReassembler {
+        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            Ok(RecordStep {
+                consumed: 0,
+                frame: None,
+                advanced: false,
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: super::super::framer::PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyFailure> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            0
+        }
+    }
+
+    impl FormatReassemblerFactory for StubFactory {
+        fn profile(&self) -> ReassemblerProfile {
+            self.profile.clone()
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(self.peak_bytes)
+        }
+        fn lookahead_bytes(&self) -> usize {
+            self.lookahead
+        }
+        fn max_body_bytes(&self) -> usize {
+            self.max_body
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(EmptyReassembler))
+        }
+    }
+
+    let base = test_path("/work");
+    let yaml = "framing: {max_line_bytes: 64, max_record_bytes: 256}";
+    let baseline = parsed(yaml).compile("g", "p", "n", &base).unwrap();
+
+    let factory = Arc::new(StubFactory {
+        profile: ReassemblerProfile {
+            id: "stub-v1".into(),
+            config_bytes: b"mode=join".to_vec(),
+        },
+        peak_bytes: 4096,
+        lookahead: 128,
+        max_body: 256,
+    });
+    let with_reassembler = parsed(yaml)
+        .compile_with_reassembler("g", "p", "n", &base, Some(factory))
+        .unwrap();
+
+    assert!(with_reassembler.inputs().reassembler().is_some());
+    assert_eq!(with_reassembler.inputs().max_body_bytes(), 256);
+    assert_eq!(baseline.inputs().max_body_bytes(), 64);
+    assert_ne!(
+        with_reassembler.inputs().profile().digest().unwrap(),
+        baseline.inputs().profile().digest().unwrap()
+    );
+    assert_eq!(
+        with_reassembler.inputs().resources().framer_payload_bytes,
+        4096
+    );
+    assert!(
+        with_reassembler.inputs().resources().record_bytes
+            > baseline.inputs().resources().record_bytes
+    );
+
+    // Reject empty profile id, zero max_body_bytes, and max_body_bytes > max_record_bytes.
+    for (id, max_body) in [("", 64), ("stub-v1", 0), ("stub-v1", 257)] {
+        let bad = Arc::new(StubFactory {
+            profile: ReassemblerProfile {
+                id: id.into(),
+                config_bytes: Vec::new(),
+            },
+            peak_bytes: 1024,
+            lookahead: 0,
+            max_body,
+        });
+        assert!(
+            parsed(yaml)
+                .compile_with_reassembler("g", "p", "n", &base, Some(bad))
+                .is_err(),
+            "id={id:?}, max_body={max_body}"
+        );
+    }
+}
