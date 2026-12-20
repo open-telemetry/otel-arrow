@@ -18,6 +18,8 @@ use crate::{
     schema::consts,
 };
 
+/// Zero-allocation 128-bit multiset hashing for OTAP attribute batches.
+pub mod attr_hash;
 pub mod batching;
 
 #[cfg(test)]
@@ -27,6 +29,8 @@ pub mod batching_tests;
 pub mod filter;
 pub mod groups;
 pub mod memory;
+/// Composable columnar projection and validated mutation for `NumberDataPoints`.
+pub mod number_points;
 pub mod raw_batch_store;
 pub mod schema;
 #[allow(missing_docs)]
