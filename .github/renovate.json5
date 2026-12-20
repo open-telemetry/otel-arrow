@@ -111,6 +111,19 @@
       "matchDepNames": ["regex-automata", "regex-syntax"]
     },
     {
+      // Cargo allows only one tikv-jemalloc-sys version linking native jemalloc.
+      "groupName": "jemalloc crates",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false,
+      "matchManagers": ["cargo"],
+      "matchDepNames": [
+        "jemalloc_pprof",
+        "tikv-jemallocator",
+        "tikv-jemalloc-ctl",
+        "tikv-jemalloc-sys"
+      ]
+    },
+    {
       // avoids these Renovate PRs from trickling in throughout the week
       // (consolidating the review process)
       "matchUpdateTypes": [
