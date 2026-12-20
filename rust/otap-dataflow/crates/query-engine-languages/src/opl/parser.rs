@@ -7,7 +7,7 @@ use std::vec;
 
 use ::pest::{Parser as _, iterators::Pair};
 use otel_arrow_contrib_data_engine_expressions::{
-    PipelineFunction, QueryLocation, ScalarExpression,
+    LogicalExpression, PipelineFunction, QueryLocation, ScalarExpression,
 };
 use otel_arrow_contrib_data_engine_parser_abstractions::{
     Parser, ParserError, ParserOptions, ParserResult, ParserState, to_query_location,
@@ -109,6 +109,53 @@ impl OplParser {
 
         Ok((result.into(), pipeline.get_functions().to_vec()))
     }
+
+    /// Parse a boolean OPL predicate into a [`LogicalExpression`] and any
+    /// referenced function definitions, rejecting unconsumed trailing tokens.
+    pub fn parse_logical_expr_with_options(
+        expr: &str,
+        options: ParserOptions,
+    ) -> Result<(LogicalExpression, Vec<PipelineFunction>), Vec<ParserError>> {
+        let mut parse_result = match pest::OplPestParser::parse(Rule::expression, expr) {
+            Ok(rules) => rules,
+            Err(pest_error) => {
+                return Err(vec![ParserError::from_pest_error(expr, pest_error)]);
+            }
+        };
+
+        let rule = match parse_result.next() {
+            Some(rule) => rule,
+            None => {
+                let query_location =
+                    QueryLocation::new(0, expr.len(), 1, 1).expect("valid query location");
+                return Err(vec![ParserError::SyntaxError(
+                    query_location,
+                    "Unable to parse: no rules".into(),
+                )]);
+            }
+        };
+
+        let end = rule.as_span().end();
+        let trailing = &expr[end..];
+        if !trailing.trim().is_empty() {
+            let query_location =
+                QueryLocation::new(end, expr.len(), 1, end + 1).expect("valid query location");
+            return Err(vec![ParserError::SyntaxError(
+                query_location,
+                format!(
+                    "Unexpected trailing tokens in expression: '{}'",
+                    trailing.trim()
+                ),
+            )]);
+        }
+
+        let mut state = ParserState::new_with_options(expr, options);
+        let pipeline_builder = RootPipelineBuilder::new(&mut state);
+        let result = parse_expression(rule, &pipeline_builder).map_err(|e| vec![e])?;
+        let pipeline = state.build()?;
+
+        Ok((result.into(), pipeline.get_functions().to_vec()))
+    }
 }
 
 fn parse_program(rule: Pair<'_, Rule>, state: &mut ParserState) -> Result<(), ParserError> {
@@ -175,6 +222,21 @@ mod test {
                 .to_string()
                 .contains("supplied in query is not supported")
         );
+    }
+
+    #[test]
+    fn test_parse_logical_expr_rejects_trailing_tokens() {
+        let ok = OplParser::parse_logical_expr_with_options(
+            "is_monotonic == true and aggregation_temporality == 2",
+            super::ParserOptions::default(),
+        );
+        assert!(ok.is_ok());
+
+        let err = OplParser::parse_logical_expr_with_options(
+            "is_monotonic == true && aggregation_temporality == 2",
+            super::ParserOptions::default(),
+        );
+        assert!(err.is_err(), "trailing '&& ...' must be rejected");
     }
 
     #[test]

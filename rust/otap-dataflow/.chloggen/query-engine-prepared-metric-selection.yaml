@@ -1,0 +1,8 @@
+change_type: enhancement
+component: query-engine
+note: Add OplParser::parse_logical_expr_with_options and PreparedMetricSelection in query-engine.
+issues: [2973, 3227]
+subtext: >-
+  Adds standalone boolean OPL predicate parsing with trailing-token rejection
+  and PreparedMetricSelection for compiling and evaluating metric and datapoint
+  OPL predicates natively into reusable Arrow BooleanArray masks.
