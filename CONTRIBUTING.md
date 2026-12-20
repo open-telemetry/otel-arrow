@@ -260,11 +260,12 @@ Focus on the use case and the problem you are solving, not a specific
 implementation, and keep the issue concise (see
 [Keep Issues, PR Descriptions, and Comments Concise](#keep-issues-pr-descriptions-and-comments-concise)).
 For larger changes that need design consensus (new components, protocol
-changes, breaking changes), open a design PR using the
-[RFC process](./rust/otap-dataflow/rfcs/README.md) (or an
+changes, breaking changes), open a design PR instead of pasting a full
+specification into an issue body, and link a brief tracking issue. Use the
+[RFC process](./rust/otap-dataflow/rfcs/README.md) for OTAP-Dataflow designs,
+`docs/` or the relevant component directory for other repository designs, or an
 [OTEP](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/README.md)
-for cross-SIG specification changes) and link a brief tracking issue rather
-than pasting a full specification into an issue body.
+for cross-SIG specification changes.
 
 ### Tasks and other issues
 
