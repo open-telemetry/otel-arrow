@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for the shared refresh scheduling helpers.
+//! Unit tests for the shared refresh loop and scheduling helpers.
 
 use std::time::{Duration, Instant};
 
@@ -328,4 +328,162 @@ async fn once_reuses_value_acquired_before_start() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(ctrl_tx);
     let _ = task.await.expect("join").expect("clean shutdown");
+}
+
+/// Scenario: A pipeline requesting a replacement for an expired token exits during acquisition.
+/// Guarantees: The host completes that same request for another consumer without a retry.
+#[test]
+fn refresh_survives_consumer_exit() {
+    exercise_hosted_miss(false);
+}
+
+/// Scenario: The extension shuts down while consumers are waiting for a replacement token.
+/// Guarantees: Shutdown drops the pending fetch, wakes waiters and prevents new acquisitions.
+#[test]
+fn shutdown_cancels_hosted_miss() {
+    exercise_hosted_miss(true);
+}
+
+fn exercise_hosted_miss(shutdown: bool) {
+    use super::{
+        BackgroundProviderExtension, BackgroundProviderMetricsTracker, BackgroundProviderSource,
+        new_test_auth_extension_metrics,
+    };
+    use async_trait::async_trait;
+    use futures::FutureExt;
+    use otel_arrow_dfe_engine::capability::auth::bearer_token_provider::BearerTokenProvider;
+    use otel_arrow_dfe_engine::control::ExtensionControlMsg;
+    use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension};
+    use otel_arrow_dfe_engine::shared::message::SharedReceiver;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::runtime::{Builder, Handle};
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::time::timeout;
+
+    struct Source {
+        calls: AtomicUsize,
+        started: mpsc::Sender<(tokio::runtime::Id, oneshot::Sender<()>)>,
+    }
+
+    #[async_trait]
+    impl BackgroundProviderSource<BearerToken> for Source {
+        type Error = std::io::Error;
+
+        fn expires_on(value: &BearerToken) -> Option<Instant> {
+            value.expires_on()
+        }
+
+        async fn fetch(&self) -> Result<BearerToken, Self::Error> {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(BearerToken::with_expiry("expired", Some(Instant::now()))),
+                1 => {
+                    let (release, gate) = oneshot::channel();
+                    self.started
+                        .send((Handle::current().id(), release))
+                        .await
+                        .unwrap();
+                    gate.await.unwrap();
+                    Ok(BearerToken::without_expiry("replacement"))
+                }
+                _ => panic!("duplicate acquisition"),
+            }
+        }
+
+        fn log_refresh_failure(&self, error: &Self::Error) {
+            panic!("unexpected acquisition failure: {error}");
+        }
+    }
+
+    let (started, mut requests) = mpsc::channel(1);
+    let registry = TelemetryRegistryHandle::new();
+    let extension = BackgroundProviderExtension::<_, _, _, BearerTokenProvider>::new(
+        "host-test",
+        Source {
+            calls: AtomicUsize::new(0),
+            started,
+        },
+        BackgroundProviderRefreshPolicy::expiry_driven(
+            Duration::ZERO,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+        watch::channel(None).0,
+        BackgroundProviderMetricsTracker::new(new_test_auth_extension_metrics(
+            &registry,
+            "host-test",
+        )),
+    );
+    // Drive each runtime separately: virtual host time cannot reach the next
+    // scheduled tick while a consumer is being polled or torn down.
+    let host = Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let consumer = Builder::new_current_thread().enable_all().build().unwrap();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(1);
+    let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+    let ctrl = ControlChannel::new(SharedReceiver::mpsc(ctrl_rx), shutdown_rx);
+    let wait = Duration::from_secs(5);
+    let (effects, probe) =
+        otel_arrow_dfe_engine::testing::test_extension_effect_handler_with_readiness(
+            "host-test".into(),
+            wait,
+        );
+    let task = host.spawn(Box::new(extension.clone()).start(ctrl, effects));
+    host.block_on(async { timeout(wait, probe.wait_ready()).await })
+        .expect("host became ready")
+        .expect("initial publication");
+
+    let mut first = Box::pin(extension.get_value());
+    consumer.block_on(async { assert!(first.as_mut().now_or_never().is_none()) });
+    let (owner, release) = host.block_on(async {
+        timeout(wait, requests.recv())
+            .await
+            .expect("on-demand fetch started")
+            .unwrap()
+    });
+    drop(first);
+    drop(consumer);
+    assert_eq!(owner, host.handle().id());
+    host.block_on(async {
+        let stop = async {
+            ctrl_tx
+                .send(ExtensionControlMsg::Shutdown {
+                    deadline: Instant::now() + wait,
+                    reason: "test shutdown".into(),
+                })
+                .await
+                .unwrap();
+            let _ = timeout(wait, task)
+                .await
+                .expect("host stopped")
+                .unwrap()
+                .unwrap();
+        };
+        let second = extension.get_value();
+        tokio::pin!(second);
+        assert!(second.as_mut().now_or_never().is_none());
+        if shutdown {
+            stop.await;
+            assert!(release.is_closed(), "host dropped pending acquisition");
+            assert!(
+                timeout(wait, second)
+                    .await
+                    .expect("waiter resolved")
+                    .is_err()
+            );
+            assert!(extension.get_value().now_or_never().unwrap().is_err());
+        } else {
+            release.send(()).expect("host retained request");
+            let value = timeout(wait, second)
+                .await
+                .expect("replacement delivered")
+                .unwrap();
+            assert_eq!(value.expose_token(), "replacement");
+            stop.await;
+        }
+    });
 }
