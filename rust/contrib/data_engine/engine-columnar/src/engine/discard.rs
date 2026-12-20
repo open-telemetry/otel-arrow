@@ -26,6 +26,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         discard: &'a DiscardDataExpression,
     ) -> DiscardOutcome<'b, 'a, TRecordFactory::Records<'a, 'r>, TRecordFactory::State<'a>> {
         if let Some(predicate) = discard.get_predicate() {
+            // ColumnarEngine::new_with_options already inverted this predicate.
+            // Only true results keep rows; false and null both drop them.
             match execute_logical_expression(&execution_context, predicate) {
                 ResolvedLogicalValue::Single(Some(true)) => {
                     execution_context.add_diagnostic_if_enabled(
