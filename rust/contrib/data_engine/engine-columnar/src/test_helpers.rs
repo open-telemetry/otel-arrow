@@ -270,6 +270,7 @@ impl ColumnarRecordsFactory<2> for TestRecordsFactory {
 
 #[derive(Debug)]
 pub(crate) struct TestRecords<'pipeline> {
+    row_count: usize,
     ids: Option<PrimitiveArray<Int64Type>>,
     values: Option<HashMap<Box<str>, Dictionary<'pipeline>>>,
     attached_records: Option<HashMap<Box<str>, TestRecords<'pipeline>>>,
@@ -278,6 +279,7 @@ pub(crate) struct TestRecords<'pipeline> {
 impl<'pipeline> TestRecords<'pipeline> {
     pub fn new() -> TestRecords<'pipeline> {
         Self {
+            row_count: 0,
             ids: None,
             values: None,
             attached_records: None,
@@ -285,11 +287,17 @@ impl<'pipeline> TestRecords<'pipeline> {
     }
 
     pub fn with_ids(mut self, ids: PrimitiveArray<Int64Type>) -> Self {
+        self.row_count = ids.len();
         self.ids = Some(ids);
         self
     }
 
     pub fn with_values(mut self, values: HashMap<Box<str>, Dictionary<'pipeline>>) -> Self {
+        if self.ids.is_none()
+            && let Some(value) = values.values().next()
+        {
+            self.row_count = value.len();
+        }
         self.values = Some(values);
         self
     }
@@ -306,6 +314,7 @@ impl<'pipeline> TestRecords<'pipeline> {
         let mut state = TestRecords::new();
 
         if let Some(records) = &batches[0] {
+            state.row_count = records.num_rows();
             let mut values: HashMap<Box<str>, Dictionary> = HashMap::new();
 
             for (id, field) in records.schema_ref().fields().iter().enumerate() {
@@ -393,11 +402,12 @@ impl<'pipeline> TestRecords<'pipeline> {
             }
         }
 
-        if columns.is_empty() {
-            return [None, None];
-        }
-
-        let records = RecordBatch::try_new(schema.finish().into(), columns).expect("valid batch");
+        let records = RecordBatch::try_new_with_options(
+            schema.finish().into(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(self.row_count)),
+        )
+        .expect("valid batch");
 
         if let Some(attached_records) = self.attached_records.take() {
             let mut schema = SchemaBuilder::new();
@@ -454,15 +464,7 @@ impl<'pipeline> ColumnarRecords<'pipeline> for TestRecords<'pipeline> {
     }
 
     fn len(&self) -> usize {
-        if let Some(ids) = self.ids.as_ref() {
-            ids.len()
-        } else if let Some(values) = self.values.as_ref()
-            && !values.is_empty()
-        {
-            values.iter().next().expect("has value").1.len()
-        } else {
-            0
-        }
+        self.row_count
     }
 
     fn get_attached_records(&self, name: &str) -> Option<&dyn RecordTable<'pipeline>> {
@@ -674,5 +676,56 @@ fn test_records_omit_null_attributes_and_preserve_unselected_ids() {
         ids.as_primitive::<Int64Type>(),
         &Int64Array::from(vec![None, Some(20)])
     );
+    assert!(diagnostics.borrow().is_empty());
+}
+
+/// Scenario: The final ID column is overwritten with null values.
+/// Guarantees: The record count remains two and serialization emits a zero-column batch with two rows.
+#[test]
+fn test_records_preserve_row_count_after_removing_last_field() {
+    let expression = NullScalarExpression::new(QueryLocation::new_fake());
+    let diagnostics = RefCell::new(vec![]);
+    let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+        ColumnarEngineDiagnosticLevel::Warn,
+        &diagnostics,
+    );
+    let mut records = TestRecords::new().with_ids(Int64Array::from(vec![10, 20]));
+    let nulls = Dictionary::new_null(DictionaryKeyType::UInt16, 2);
+    let root = ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref("ids"),
+    };
+
+    assert_eq!(
+        records.set_values(&receiver, &expression, &root, &[], None, nulls),
+        ColumnarRecordsWriteResult::Success,
+    );
+    assert_eq!(records.len(), 2);
+
+    let [batch, _] = records.take_batches(&receiver.bind(&expression));
+    let batch = batch.expect("zero-column records retain a batch");
+    assert_eq!(batch.num_rows(), 2);
+    assert!(batch.schema().fields().is_empty());
+
+    let batches = [Some(batch), None];
+    let mut records = TestRecords::from_batches(&batches);
+    assert_eq!(records.len(), 2);
+
+    let tag = Dictionary::new_scalar(
+        DictionaryKeyType::UInt16,
+        records.len(),
+        ValueOrRef::String(StringValueOrRef::new_ref("ok")),
+    );
+    let tag_root = ColumnarEngineSelectionPath::Key {
+        expression: &expression,
+        value: StringValueOrRef::new_ref("tag"),
+    };
+    assert_eq!(
+        records.set_values(&receiver, &expression, &tag_root, &[], None, tag),
+        ColumnarRecordsWriteResult::Success,
+    );
+
+    let [batch, _] = records.take_batches(&receiver.bind(&expression));
+    assert_eq!(batch.expect("tag is written for every row").num_rows(), 2);
     assert!(diagnostics.borrow().is_empty());
 }
