@@ -5,18 +5,11 @@
 //! Tokio local runtime, plus a shutdown signal.
 
 use std::future::Future;
-use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
 use tokio::runtime::{Builder as RtBuilder, LocalOptions};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use otel_arrow_dfe_telemetry::TracingSetup;
-
-// One timed join per extension supervisor. Limit outstanding joins across
-// controller restarts, even if a provider never finishes native teardown.
-static JOIN_SLOTS: Semaphore = Semaphore::const_new(32);
 
 /// Handle to a task running on a dedicated thread.  This represents
 /// OS thread and single-threaded async runtime, without thread
@@ -29,81 +22,30 @@ pub struct ThreadLocalTaskHandle<T, E> {
 }
 
 impl<T, E> ThreadLocalTaskHandle<T, E> {
+    /// Allows the controller to cancel a task while another thread owns its join.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel_token.clone()
+    }
+
     /// Request a graceful shutdown by cancelling the token.
     fn shutdown(&mut self) {
         self.cancel_token.cancel();
     }
 
     /// Request shutdown and then join, mapping errors into controller::Error.
-    pub fn shutdown_and_join(mut self) -> Result<T, crate::error::Error>
+    pub fn shutdown_and_join(self) -> Result<T, crate::error::Error>
+    where
+        E: Into<crate::error::Error>,
+    {
+        self.shutdown_and_join_internal()
+    }
+
+    fn shutdown_and_join_internal(mut self) -> Result<T, crate::error::Error>
     where
         E: Into<crate::error::Error>,
     {
         self.shutdown();
-        let result = self.join_handle.take().expect("join handle missing").join();
-        self.join_result(result)
-    }
-
-    /// Bound the controller's wait even if a provider blocks its local executor.
-    pub(crate) fn shutdown_and_join_for(
-        mut self,
-        timeout: Duration,
-    ) -> Result<T, crate::error::Error>
-    where
-        T: Send + 'static,
-        E: Into<crate::error::Error> + Send + 'static,
-    {
-        let start = Instant::now();
-        self.shutdown();
-        // Take the raw handle before any fallible operation so even worker
-        // exhaustion detaches the task instead of joining it in Drop.
-        let handle = self.join_handle.take().expect("join handle missing");
-        let worker_name = format!("{}-join", self.name);
-        let spawn_error = |source| crate::error::Error::ThreadSpawnError {
-            thread_name: worker_name.clone(),
-            source,
-        };
-        let permit = JOIN_SLOTS.try_acquire().map_err(|_| {
-            spawn_error(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "timed join worker limit reached",
-            ))
-        })?;
-        // is_finished() can be true while native TLS destructors still block.
-        // Only the worker joins; its permit survives a controller timeout.
-        let (tx, rx) = mpsc::sync_channel(1);
-        let _ = thread::Builder::new()
-            .name(worker_name.clone())
-            .spawn(move || {
-                let _permit = permit;
-                let _ = tx.send(handle.join());
-            })
-            .map_err(spawn_error)?;
-        match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
-            Ok(result) => self.join_result(result),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(crate::error::Error::PipelineRuntimeError {
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("timed out stopping {}", self.name),
-                    )
-                    .into(),
-                })
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(crate::error::Error::ThreadJoinPanic {
-                    thread_name: worker_name,
-                    panic_message: "join worker exited without reporting a result".into(),
-                })
-            }
-        }
-    }
-
-    fn join_result(&self, result: thread::Result<Result<T, E>>) -> Result<T, crate::error::Error>
-    where
-        E: Into<crate::error::Error>,
-    {
-        match result {
+        match self.join_handle.take().expect("join handle missing").join() {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(e.into()),
             Err(panic) => Err(crate::error::Error::ThreadJoinPanic {
@@ -210,93 +152,4 @@ where
         join_handle: Some(join_handle),
         name,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::Error;
-    use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
-    use otel_arrow_dfe_telemetry::tracing_init::ProviderSetup;
-
-    const GUARD: Duration = Duration::from_secs(30);
-
-    /// Scenario: a task reports an error after observing shutdown.
-    /// Guarantees: the bounded join returns the task's error, not just a completion signal.
-    #[test]
-    fn bounded_join_preserves_task_error() {
-        let task = spawn_thread_local_task(
-            "cooperative",
-            TracingSetup::new(
-                ProviderSetup::Noop,
-                LogLevel::default(),
-                crate::engine_context,
-            ),
-            |token| async move {
-                token.cancelled().await;
-                Err::<(), _>(Error::PipelineLaunchCancelled)
-            },
-        )
-        .expect("spawn cooperative task");
-        assert!(matches!(
-            task.shutdown_and_join_for(GUARD),
-            Err(Error::PipelineLaunchCancelled)
-        ));
-    }
-
-    // Windows runs TLS destructors under the loader lock and forbids blocking there.
-    /// Scenario: the task returned but its native thread-local destructor is blocked.
-    /// Guarantees: the deadline expires before the destructor is released and the late result is reclaimed.
-    #[cfg(not(windows))]
-    #[test]
-    fn bounded_join_times_out_during_native_thread_teardown() {
-        struct Finalizer {
-            entered: mpsc::Sender<()>,
-            release: mpsc::Receiver<()>,
-        }
-
-        impl Drop for Finalizer {
-            fn drop(&mut self) {
-                let _ = self.entered.send(());
-                // Tokio time cannot control native TLS. Guard against a blocking
-                // join regression without panicking inside the destructor.
-                let _ = self.release.recv_timeout(GUARD);
-            }
-        }
-
-        thread_local! {
-            static FINALIZER: std::cell::OnceCell<Finalizer> = const { std::cell::OnceCell::new() };
-        }
-
-        let (entered, blocked) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        let (result, reclaimed) = mpsc::channel::<()>();
-        let task = ThreadLocalTaskHandle {
-            name: "blocked-tls".into(),
-            cancel_token: CancellationToken::new(),
-            join_handle: Some(thread::spawn(move || {
-                FINALIZER.with(|slot| {
-                    let _ = slot.set(Finalizer {
-                        entered,
-                        release: gate,
-                    });
-                });
-                Ok::<_, Error>(result)
-            })),
-        };
-        blocked.recv_timeout(GUARD).expect("entered TLS destructor");
-        let outcome = task.shutdown_and_join_for(Duration::ZERO);
-        release
-            .send(())
-            .expect("shutdown returned before TLS teardown");
-        assert!(matches!(
-            outcome,
-            Err(Error::PipelineRuntimeError { source })
-                if source.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-        ));
-        assert_eq!(
-            reclaimed.recv_timeout(GUARD),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
-    }
 }

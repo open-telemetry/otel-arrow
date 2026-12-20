@@ -594,21 +594,32 @@ async fn reserved_launch_cancels_after_provider_shutdown() {
         .await;
 }
 
-/// Scenario: a shared provider fails on first use while bootstrap cannot drive teardown.
-/// Guarantees: a running peer receives the original shutdown deadline before bootstrap resumes.
+/// Scenario: an engine or group provider fails on first use while bootstrap cannot drive teardown.
+/// Guarantees: even a peer in another group receives the original shutdown deadline before bootstrap resumes.
 #[test]
 fn provider_failure_dispatches_without_bootstrap_progress() {
-    let mut config = hosted_consumer_config();
-    config.extensions = serde_json::from_value(serde_json::json!({
-        "root": {"type": "urn:test:extension:provider", "config": {"fail_on_bind": true}}
-    }))
-    .expect("failing provider");
+    for id in ["root", "scoped"] {
+        let mut config = hosted_consumer_config();
+        let extensions = if id == "root" {
+            &mut config.extensions
+        } else {
+            &mut config.groups.get_mut("g1").expect("group").extensions
+        };
+        *extensions = serde_json::from_value(serde_json::json!({
+            (id): {"type": "urn:test:extension:provider", "config": {"fail_on_bind": true}}
+        }))
+        .expect("failing provider");
+        assert_provider_failure_dispatch(config);
+    }
+}
+
+fn assert_provider_failure_dispatch(config: OtelDataflowSpec) {
     let runtime = test_runtime_with_factory(&config, &FACTORY);
     let _runner = ObservedStateRunner::start(&runtime);
     let mut scopes = runtime.extension_scopes(runtime.hold_controller_telemetry());
     scopes.start(&config).expect("start providers");
     register_existing_pipeline(&runtime, &config);
-    let peer = deployed_key("g1", "peer", 1, 0);
+    let peer = deployed_key("other", "peer", 1, 0);
     let (sender, received) = deadline_notifying_admin_sender();
     register_runtime_instance_with_sender(
         &runtime,

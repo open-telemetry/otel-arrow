@@ -351,6 +351,10 @@ pipelines. At each step it waits for providers that signal readiness. For
 example, `auth` must obtain its first token before pipelines start. A timeout
 fails startup. Graceful shutdown reverses this order.
 
+If a root or group extension fails at runtime, the engine shuts down all
+pipelines, including those in other groups. Pipeline recovery cannot replace
+a shared provider that other pipelines still use.
+
 Changing a root or group declaration requires an engine restart. Pipeline
 declarations can change through [live replacement](admin/live-reconfiguration.md).
 

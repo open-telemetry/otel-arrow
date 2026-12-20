@@ -16,7 +16,7 @@ pub(super) const TERMINAL_SHUTDOWN_RETENTION_LIMIT: usize = 32;
 /// Maximum age for terminal rollout/shutdown records kept in memory.
 pub(super) const TERMINAL_OPERATION_RETENTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+pub(super) fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_owned()
     } else if let Some(message) = payload.downcast_ref::<String>() {

@@ -230,19 +230,9 @@ impl RunningExtensionScopeSupervisor {
                                 &mut notify_failure,
                             );
                         }
-                        None => {
-                            events_open = false;
-                            if !self.supervisor.tasks.is_empty() {
-                                Self::observe_failure(
-                                    ExtensionDeclarationScope::Engine,
-                                    Error::InternalError {
-                                        message: "extension scope event channel closed while scope hosts were still running".to_owned(),
-                                    },
-                                    &mut first_error,
-                                    &mut notify_failure,
-                                );
-                            }
-                        }
+                        // Each host owns its sender until exit. Route the last
+                        // join below instead of masking a panic with channel EOF.
+                        None => events_open = false,
                     }
                 }
                 Some(joined) = self.supervisor.tasks.next(), if !self.supervisor.tasks.is_empty() => {
@@ -360,10 +350,11 @@ impl ScopeTaskSupervisor {
     where
         F: Future<Output = ()>,
     {
+        let mut events_open = true;
         while !pending.is_empty() {
             tokio::select! {
                 biased;
-                event = self.events_rx.recv() => {
+                event = self.events_rx.recv(), if events_open => {
                     match event {
                         Some(ScopeEvent::Ready(scope)) => {
                             if !pending.remove(&scope) {
@@ -377,6 +368,7 @@ impl ScopeTaskSupervisor {
                         Some(ScopeEvent::Failed { scope, error }) => {
                             return Err(scope_failure(&scope, error));
                         }
+                        None if !self.tasks.is_empty() => events_open = false,
                         None => {
                             return Err(Error::InternalError {
                                 message: "extension scope event channel closed during startup".to_owned(),

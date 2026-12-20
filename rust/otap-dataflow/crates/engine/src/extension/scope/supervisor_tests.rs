@@ -1047,9 +1047,9 @@ async fn cancelled_host_task_is_routed_without_stopping_surviving_scopes() {
 }
 
 /// Scenario: aborting the last ready host drops the real runtime event channel's final sender.
-/// Guarantees: channel loss is reported once, survives the subsequent join error, and shutdown completes without hanging.
+/// Guarantees: the scoped join error is reported instead of generic channel closure, and shutdown still waits for consumers.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn runtime_event_channel_loss_after_startup_is_reported_and_drained() {
+async fn last_host_exit_preserves_join_error_after_channel_closure() {
     with_runtime(|telemetry| async move {
         let (prepared, mut driver) = prepared_scopes(&telemetry, true, &[]);
         let engine_control = prepared
@@ -1066,7 +1066,7 @@ async fn runtime_event_channel_loss_after_startup_is_reported_and_drained() {
             driver.take_events(),
             [Event::Started("engine"), Event::Ready("engine")]
         );
-        let _ = abort_scope_host(&running, &ExtensionDeclarationScope::Engine);
+        let cancelled_id = abort_scope_host(&running, &ExtensionDeclarationScope::Engine);
         // Wait for actual sender destruction, leaving the completed host handle for run() to route.
         assert!(running.supervisor.events_rx.recv().await.is_none());
         assert_eq!(running.supervisor.tasks.len(), 1);
@@ -1076,10 +1076,7 @@ async fn runtime_event_channel_loss_after_startup_is_reported_and_drained() {
             async move { shutdown_rx.await.expect("caller controls shutdown") },
             move |error| failure_tx.send(error).expect("failure observer"),
         ));
-        let notification = failure_rx.await.expect("runtime channel loss is reported");
-        assert!(notification.contains(
-            "extension scope event channel closed while scope hosts were still running"
-        ));
+        let notification = failure_rx.await.expect("host cancellation is reported");
         assert!(
             !supervisor_task.is_finished(),
             "even loss of every host must wait for the caller's shutdown"
@@ -1089,12 +1086,15 @@ async fn runtime_event_channel_loss_after_startup_is_reported_and_drained() {
         let error = supervisor_task
             .await
             .expect("supervisor routes the last cancelled host")
-            .expect_err("channel loss remains the primary error");
+            .expect_err("host cancellation remains the primary error");
         assert_eq!(notification, error.to_string());
         assert!(matches!(
-            error,
-            Error::InternalError { message }
-                if message == "extension scope event channel closed while scope hosts were still running"
+            scope_cause(error, ExtensionDeclarationScope::Engine),
+            Error::JoinTaskError {
+                is_canceled: true,
+                is_panic: false,
+                error,
+            } if error.contains(&cancelled_id.to_string())
         ));
         assert!(driver.take_events().is_empty());
     })
