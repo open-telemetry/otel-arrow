@@ -279,6 +279,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                     || format!("Dropped {dropped_count} record(s)"),
                                 );
 
+                                if current_batch_record_count == 0 {
+                                    return;
+                                }
+
                                 continue;
                             }
                         }
@@ -1024,6 +1028,48 @@ mod tests {
         assert_eq!(results.included_record_count, 0);
         assert_eq!(results.dropped_record_count, 2);
         assert!(results.included_batches.is_empty());
+    }
+
+    /// Scenario: A nullable row-wise discard mask contains no true entries.
+    /// Guarantees: Every row is counted as dropped, no empty batch is emitted, and later transforms do not execute.
+    #[test]
+    fn test_engine_nullable_discard_drops_all_and_stops_transforms() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::Scalar(ScalarExpression::Source(source(&["flag"]))),
+            ),
+        ));
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new_with_options(
+            pipeline.build().unwrap(),
+            ColumnarEngineOptions::new()
+                .with_diagnostic_level(ColumnarEngineDiagnosticLevel::Verbose),
+        );
+        let flags = build_dictionary(vec![None, Some(0)], vec![ValueOrRef::Boolean(true)]);
+        let results = run_records(
+            &engine,
+            TestRecords::new().with_values(HashMap::from([("flag".into(), flags)])),
+        );
+
+        assert_eq!(results.included_record_count, 0);
+        assert_eq!(results.dropped_record_count, 2);
+        assert!(results.included_batches.is_empty());
+        assert!(
+            results
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.get_message() == "Dropped 2 record(s)")
+        );
+        assert!(
+            !results
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.get_message() == "Data set on Source")
+        );
     }
 
     /// Scenario: One engine batch receives empty, fully retained, fully discarded, and partly retained inputs.
