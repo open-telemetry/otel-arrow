@@ -4,6 +4,34 @@
 //! Set transform handling for [`ColumnarEngineBatch`].
 
 use super::*;
+use arrow::datatypes::*;
+
+fn widen_dictionary_keys<'a, TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>>(
+    dictionary: Dictionary<'a>,
+    key_type: DictionaryKeyType,
+    receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+) -> Dictionary<'a> {
+    if dictionary.keys().data_type() == key_type {
+        return dictionary;
+    }
+
+    let (keys, values) = dictionary.into_parts();
+    let keys = match key_type {
+        DictionaryKeyType::UInt8 => keys.into_key_array::<UInt8Type, _>(receiver, None).into(),
+        DictionaryKeyType::UInt16 => keys.into_key_array::<UInt16Type, _>(receiver, None).into(),
+        DictionaryKeyType::UInt32 => keys.into_key_array::<UInt32Type, _>(receiver, None).into(),
+        DictionaryKeyType::UInt64 => keys.into_key_array::<UInt64Type, _>(receiver, None).into(),
+        DictionaryKeyType::Int8 => keys.into_key_array::<Int8Type, _>(receiver, None).into(),
+        DictionaryKeyType::Int16 => keys.into_key_array::<Int16Type, _>(receiver, None).into(),
+        DictionaryKeyType::Int32 => keys.into_key_array::<Int32Type, _>(receiver, None).into(),
+        DictionaryKeyType::Int64 => keys.into_key_array::<Int64Type, _>(receiver, None).into(),
+    };
+
+    // SAFETY: The source dictionary was valid, the identity lookup preserves
+    // every value index, and callers choose a key type wide enough for every
+    // existing value index, so no key is nulled or made out of range.
+    unsafe { Dictionary::new_unvalidated(keys, values) }
+}
 
 impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     pub(super) fn execute_set<TRecords: ColumnarRecords<'a>>(
@@ -167,6 +195,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             let replacement = match value {
                                 ResolvedSingleOrDictionaryValue::Single(value) => {
                                     if let Some((key_type, row_count)) = first_dictionary_key_info {
+                                        let key_type = widen_result_key_type(
+                                            key_type,
+                                            row_count.saturating_sub(1),
+                                        );
                                         Some(value.into_dictionary(key_type, row_count))
                                     } else {
                                         current.with_value_and_path(receiver, &path, value);
@@ -176,10 +208,12 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                 ResolvedSingleOrDictionaryValue::Dictionary(value) => Some(value),
                             };
                             if let Some(replacement) = replacement {
-                                let current = current.clone().into_dictionary(
+                                let key_type = widen_result_key_type(
                                     replacement.keys().data_type(),
-                                    replacement.len(),
+                                    replacement.len().saturating_sub(1),
                                 );
+                                let current =
+                                    current.clone().into_dictionary(key_type, replacement.len());
                                 *variable = ResolvedSingleOrDictionaryValue::Dictionary(
                                     current.with_values_and_path(
                                         receiver,
@@ -191,13 +225,19 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             }
                         }
                         ResolvedSingleOrDictionaryValue::Dictionary(current) => {
-                            let replacement =
-                                value.into_dictionary(current.keys().data_type(), current.len());
-                            *current = current.clone().with_values_and_path(
-                                receiver,
-                                None,
-                                &path,
-                                &replacement,
+                            let key_type = widen_result_key_type(
+                                current.keys().data_type(),
+                                current.len().max(current.values().len()).saturating_sub(1),
+                            );
+                            let bound_receiver = receiver.bind(expression);
+                            let current = widen_dictionary_keys(
+                                current.clone(),
+                                key_type.clone(),
+                                &bound_receiver,
+                            );
+                            let replacement = value.into_dictionary(key_type, current.len());
+                            *variable = ResolvedSingleOrDictionaryValue::Dictionary(
+                                current.with_values_and_path(receiver, None, &path, &replacement),
                             );
                         }
                     }
@@ -440,6 +480,78 @@ mod tests {
         let records = only_records(&results);
         assert_attribute(records, "left", &[Some("7"), None, Some("7"), None]);
         assert_attribute(records, "right", &[None, Some("7"), None, Some("7")]);
+    }
+
+    /// Scenario: Scalar and dictionary locals receive nested writes at 300 distinct row-selected keys.
+    /// Guarantees: Both local forms widen their dictionary keys so every row retains its written map.
+    #[test]
+    fn test_engine_nested_local_writes_widen_dictionary_keys() {
+        let row_count = 300;
+        let dynamic_destination = |name| {
+            MutableValueExpression::Variable(VariableScalarExpression::new(
+                QueryLocation::new_fake(),
+                StringScalarExpression::new(QueryLocation::new_fake(), name),
+                ValueAccessor::new_with_selectors(vec![ScalarExpression::Source(source(&["key"]))]),
+            ))
+        };
+
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
+                QueryLocation::new_fake(),
+                HashMap::new(),
+            ))),
+            MutableValueExpression::Variable(variable("scalar_local", &[])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["base"])),
+            MutableValueExpression::Variable(variable("dictionary_local", &[])),
+        ));
+        pipeline.push_expression(set(integer(7), dynamic_destination("scalar_local")));
+        pipeline.push_expression(set(integer(7), dynamic_destination("dictionary_local")));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("scalar_local", &[])),
+            MutableValueExpression::Source(source(&["scalar_result"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("dictionary_local", &[])),
+            MutableValueExpression::Source(source(&["dictionary_result"])),
+        ));
+
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let keys = Dictionary::new_unique_values(
+            DictionaryKeyType::UInt16,
+            StringArray::from_iter_values((0..row_count).map(|index| format!("key-{index}")))
+                .into(),
+        );
+        let base = Dictionary::new_scalar(
+            DictionaryKeyType::UInt8,
+            row_count,
+            ValueOrRef::Map(MapValueOrRef::from([(
+                "seed".into(),
+                ValueOrRef::Integer(1),
+            )])),
+        );
+        let results = run_records(
+            &engine,
+            TestRecords::new()
+                .with_values(HashMap::from([("key".into(), keys), ("base".into(), base)])),
+        );
+
+        assert_eq!(results.included_record_count, row_count);
+        for name in ["scalar_result", "dictionary_result"] {
+            let result = only_records(&results)
+                .column_by_name(name)
+                .expect("local result exists");
+            assert_eq!(result.len(), row_count);
+            assert_eq!(result.null_count(), 0, "nulls in {name}");
+        }
+        assert!(
+            results
+                .diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.get_message().contains("key overflow"))
+        );
     }
 
     /// Scenario: Set targets the source root, a missing source path, and a nested path on an undefined variable.
