@@ -15,7 +15,8 @@ use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{engine_diagnostic::*, resolved_value::ResolvedSingleOrDictionaryValue, *};
 
-type VariableMap<'pipeline> = AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>;
+pub(crate) type VariableMap<'pipeline> =
+    AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>;
 
 pub struct ExecutionContext<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>> {
     diagnostics: ColumnarEngineDiagnosticReceiverImpl<'a, 'pipeline>,
