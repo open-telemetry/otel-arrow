@@ -12,9 +12,13 @@
 //! The issuer SHA-1 thumbprint is a Windows certificate-selection hint, not an
 //! authentication decision. It must come from the already verified client's
 //! issuing CA, never the client leaf or collector server certificate.
-//! Committed bookmarks and actual receiver activation are not implemented here.
+//! Source-specific committed bookmarks override initial-read policy. Receiver
+//! activation remains separate from serialization.
 
-use super::{ADDRESSING, ANONYMOUS, BoundedXml, EVENTING, SOAP, WSMAN, write_escaped_text};
+use super::{
+    ADDRESSING, ANONYMOUS, BoundedXml, EVENTING, Error, Request, SOAP, WSMAN, bookmark::Bookmark,
+    write_escaped_text,
+};
 use crate::receivers::windows_event_forwarding_receiver::config::{
     Config, InitialRead, Subscription,
 };
@@ -22,7 +26,11 @@ use quick_xml::{
     Reader, Writer,
     events::{BytesEnd, BytesStart, Event},
 };
-use std::{fmt::Write as _, io, time::Duration};
+use std::{
+    fmt::Write as _,
+    io::{self, Write as _},
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// Validated advertisement shared across sources, without mutable delivery state.
@@ -93,11 +101,33 @@ impl Advertisement {
         &self.public_origin
     }
 
+    /// Check that a candidate can be resumed within the configured server response limit.
+    ///
+    /// Reserve a UUID URN for future enumeration correlation. Longer MessageIDs
+    /// or a smaller peer MaxEnvelopeSize can still reject an individual request.
+    /// Use the real encoder to include namespace expansion, subscription settings,
+    /// UTF-16 encoding, and the BOM. UUID and issuer values have fixed wire widths.
+    pub(crate) fn validate_bookmark(
+        &self,
+        bookmark: &Bookmark,
+        max_response_bytes: usize,
+    ) -> Result<(), Error> {
+        Request::encode_response(
+            "urn:uuid:00000000-0000-0000-0000-000000000000",
+            max_response_bytes,
+            Uuid::nil(),
+            true,
+            Some((self, &[0; 20], Uuid::nil(), Some(bookmark))),
+        )
+        .map(|_| ())
+    }
+
     pub(super) fn write(
         &self,
         writer: &mut Writer<BoundedXml>,
         issuer_thumbprint: &[u8; 20],
         subscribe_id: Uuid,
+        bookmark: Option<&Bookmark>,
     ) -> io::Result<()> {
         start(
             writer,
@@ -249,7 +279,11 @@ impl Advertisement {
             }
         }
         end(writer, "w:Filter")?;
-        if self.subscription.initial_read == InitialRead::AllExistingEvents {
+        if let Some(bookmark) = bookmark {
+            // Bookmark is already validated, bounded, and namespace-complete.
+            // Write markup through the same bounded sink as the whole response.
+            writer.get_mut().write_all(bookmark.as_xml().as_bytes())?;
+        } else if self.subscription.initial_read == InitialRead::AllExistingEvents {
             text(
                 writer,
                 "w:Bookmark",
@@ -337,6 +371,63 @@ mod tests {
         unique_child(node, ns, name).unwrap().unwrap()
     }
 
+    /// Scenario: a committed opaque bookmark is advertised under both initial-read policies.
+    /// Guarantees: admission preflight and advertisement agree at the exact UTF-16/BOM limit under both policies.
+    #[test]
+    fn advertises_bounded_resume_bookmarks() {
+        let bookmark_xml = format!(
+            r#"<root xmlns:w="{WSMAN}" xmlns:c="urn:cursor"><w:Bookmark><c:Cursor channel="A&amp;B">position&#13;42</c:Cursor></w:Bookmark></root>"#
+        );
+        let document = crate::common::xml::Document::parse(&bookmark_xml).unwrap();
+        let bookmark =
+            Bookmark::from_node(document.root_element().first_element_child().unwrap(), 4096)
+                .unwrap();
+        let mut config = config();
+        let xml = enumerate_xml().replace(
+            "uuid:request&amp;&#13;",
+            "urn:uuid:00000000-0000-0000-0000-000000000000",
+        );
+        let envelope = Envelope::parse(&xml, 8192, 128).unwrap();
+        for mode in [InitialRead::NewEvents, InitialRead::AllExistingEvents] {
+            config.subscriptions[0].initial_read = mode;
+            let advertisement = Advertisement::from_config(&config, "wef").unwrap().unwrap();
+            let encode = |limit| {
+                envelope
+                    .request(&Route::SubscriptionManager, limit)
+                    .unwrap()
+                    .encode_enumeration(
+                        Uuid::nil(),
+                        &advertisement,
+                        &[0; 20],
+                        Uuid::nil(),
+                        Some(&bookmark),
+                    )
+            };
+            let bytes = encode(32768).unwrap();
+            assert_eq!(encode(bytes.len()).unwrap(), bytes);
+            assert!(matches!(encode(bytes.len() - 1), Err(Error::TooLarge)));
+            advertisement
+                .validate_bookmark(&bookmark, bytes.len())
+                .unwrap();
+            assert!(matches!(
+                advertisement.validate_bookmark(&bookmark, bytes.len() - 1),
+                Err(Error::TooLarge)
+            ));
+            let xml = decode_body(&bytes, Encoding::Utf16Le, 32768).unwrap();
+            let document = crate::common::xml::Document::parse(&xml).unwrap();
+            let bookmarks: Vec<_> = document
+                .root_element()
+                .descendants()
+                .filter(|n| n.has_tag_name((WSMAN, "Bookmark")))
+                .collect();
+            assert_eq!(bookmarks.len(), 1);
+            let cursor = bookmarks[0].first_element_child().unwrap();
+            assert!(cursor.has_tag_name(("urn:cursor", "Cursor")));
+            assert_eq!(cursor.attribute("channel"), Some("A&B"));
+            assert_eq!(cursor.text(), Some("position\r42"));
+        }
+    }
+
     /// Scenario: optimized enumeration advertises one subscription in either configured initial-read mode.
     /// Guarantees: configured settings and issuer policy are preserved, including zero-padded uppercase thumbprint hex.
     #[test]
@@ -376,6 +467,7 @@ mod tests {
                         0xfe, 0xff, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
                     ],
                     Uuid::from_u128(2),
+                    None,
                 )
                 .unwrap();
             assert!(bytes.starts_with(&[0xff, 0xfe]));
@@ -555,7 +647,7 @@ mod tests {
             envelope
                 .request(&Route::SubscriptionManager, limit)
                 .unwrap()
-                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil())
+                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil(), None)
         };
         let bytes = encode(32768).unwrap();
         assert_eq!(encode(bytes.len()).unwrap(), bytes);
@@ -571,7 +663,7 @@ mod tests {
             limited
                 .request(&Route::SubscriptionManager, 32768)
                 .unwrap()
-                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil()),
+                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil(), None),
             Err(Error::TooLarge)
         ));
         for large_name in [true, false] {
@@ -589,7 +681,7 @@ mod tests {
                 envelope
                     .request(&Route::SubscriptionManager, 4096)
                     .unwrap()
-                    .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil()),
+                    .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil(), None),
                 Err(Error::TooLarge)
             ));
         }
@@ -638,7 +730,7 @@ mod tests {
             envelope
                 .request(&Route::SubscriptionManager, 4096)
                 .unwrap()
-                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil()),
+                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil(), None),
             Err(Error::TooLarge)
         ));
         let heartbeat = enumerate_xml()
@@ -655,7 +747,7 @@ mod tests {
             envelope
                 .request(&Route::Delivery { version: "version" }, 32768)
                 .unwrap()
-                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil()),
+                .encode_enumeration(Uuid::nil(), &advertisement, &[0; 20], Uuid::nil(), None),
             Err(Error::UnsupportedAction)
         ));
     }

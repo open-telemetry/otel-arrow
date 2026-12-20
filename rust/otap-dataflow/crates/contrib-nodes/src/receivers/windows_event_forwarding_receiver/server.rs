@@ -8,8 +8,10 @@
 //! Each connection serves one request, then closes. After TLS, one request
 //! deadline covers headers and body; a finite connection budget additionally
 //! allows the delivery deadline and one request-timeout budget for flushing.
-//! Hyper's header buffer is capped at 32 KiB and 64 headers. Compression,
-//! SubscriptionEnd, and resume-bookmark advertisement are not implemented.
+//! Hyper's header buffer is capped at 32 KiB and 64 headers. Compression is
+//! unsupported. Termination notices preserve progress; enumeration advertises
+//! only the authenticated source's committed bookmark. Delivery rejects bookmark
+//! candidates that cannot fit the local enumeration budget with UUID correlation.
 //! Failed accepts are logged and retried after one second without suspending
 //! active connections or engine controls; exhaustion of the incoming stream is
 //! terminal. Generic UTF-16 honors either BOM and retains WEF's little-endian
@@ -19,6 +21,7 @@ use super::{
     config::Config,
     delivery::{Delivery, DeliveryContext, DeliveryError},
     identity::SourceIdentity,
+    metrics::{Metrics, RequestOutcome},
     tls::{SourceAcceptor, accept_source, build_acceptor},
     wsman::{
         self, Encoding, Envelope, Route,
@@ -33,9 +36,12 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use otel_arrow_dfe_engine::{control::NodeControlMsg, local::receiver};
+use otel_arrow_dfe_engine::{
+    context::PipelineContext, control::NodeControlMsg, local::receiver,
+    terminal_state::TerminalState,
+};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
-use otel_arrow_dfe_telemetry::otel_warn;
+use otel_arrow_dfe_telemetry::{otel_info, otel_warn};
 use std::{cell::Cell, convert::Infallible, io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -79,11 +85,18 @@ struct Transport {
     advertisement: Option<Advertisement>,
     subscription_id: Uuid,
     connection_budget: Duration,
+    metrics: Metrics,
 }
 
 impl Server {
     /// Validate and load startup credentials, then bind the configured address.
-    pub async fn bind(config: Config, receiver_name: &str) -> io::Result<Self> {
+    ///
+    /// Supply the receiver's node-scoped context to register local metrics.
+    pub async fn bind(
+        config: Config,
+        receiver_name: &str,
+        context: &PipelineContext,
+    ) -> io::Result<Self> {
         let delivery = Delivery::from_config(&config, receiver_name)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let advertisement = Advertisement::from_config(&config, receiver_name)
@@ -112,6 +125,7 @@ impl Server {
                 advertisement,
                 subscription_id,
                 connection_budget,
+                metrics: Metrics::new(context),
             },
         })
     }
@@ -126,11 +140,13 @@ impl Server {
     /// Dropping this future closes every owned connection and rejects uncommitted
     /// work. Drain stops new requests and allows requests already reading their
     /// body to finish until its deadline; Shutdown cancels remaining work.
+    /// On normal shutdown, the caller must hand the returned terminal metrics
+    /// to the engine. Snapshots include cancellations after connections close.
     pub async fn run(
         self,
         control: receiver::ControlChannel<OtapPdata>,
         handler: receiver::EffectHandler<OtapPdata>,
-    ) -> io::Result<()> {
+    ) -> io::Result<TerminalState> {
         let listener = self.listener;
         let incoming = futures::stream::poll_fn(move |cx| listener.poll_accept(cx).map(Some));
         self.transport.run(incoming, control, handler).await
@@ -143,7 +159,7 @@ impl Transport {
         incoming: impl Stream<Item = io::Result<(S, SocketAddr)>> + Unpin,
         mut control: receiver::ControlChannel<OtapPdata>,
         handler: receiver::EffectHandler<OtapPdata>,
-    ) -> io::Result<()> {
+    ) -> io::Result<TerminalState> {
         let draining = Cell::new(false);
         let (signal, drain) = oneshot::channel();
         let mut signal = Some(signal);
@@ -163,6 +179,10 @@ impl Transport {
             tokio::select! {
                 biased;
                 message = control.recv() => match message.map_err(io::Error::other)? {
+                    NodeControlMsg::CollectTelemetry { mut metrics_reporter } => {
+                        let (sources, pending) = transport.delivery.counts();
+                        transport.metrics.report(&mut metrics_reporter, connections.len(), sources, pending);
+                    }
                     NodeControlMsg::Ack(ack) => {
                         if let Err(error) = transport.delivery.handle_ack(ack) {
                             otel_warn!("wef.feedback.invalid", error = %error);
@@ -184,9 +204,11 @@ impl Transport {
                             drain_deadline = Some(drain_deadline.map_or(deadline, |old: Instant| old.min(deadline)));
                         }
                     }
-                    NodeControlMsg::Shutdown { .. } => {
+                    NodeControlMsg::Shutdown { deadline, .. } => {
                         transport.delivery.shutdown().map_err(io::Error::other)?;
-                        return Ok(());
+                        connections.clear();
+                        let (sources, _) = transport.delivery.counts();
+                        return Ok(transport.metrics.terminal_state(deadline, sources));
                     },
                     _ => {}
                 },
@@ -208,6 +230,7 @@ impl Transport {
                 },
                 result = connections.next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = result {
+                        transport.metrics.state.borrow_mut().connection_failures.add(1);
                         otel_warn!("wef.connection.failed", error = %error);
                     }
                 },
@@ -230,6 +253,7 @@ impl Transport {
                             // Resource-exhaustion errors are platform-specific; retry
                             // yielded accept errors, but never a terminated listener.
                             otel_warn!("wef.accept.failed", error = %error);
+                            transport.metrics.state.borrow_mut().accept_failures.add(1);
                             accept_after = Instant::now() + ACCEPT_RETRY_DELAY;
                         }
                     }
@@ -272,6 +296,8 @@ impl Transport {
             let peer = &peer;
             async move {
                 let result = if draining.get() {
+                    let mut observation = self.metrics.request();
+                    observation.outcome = RequestOutcome::Rejected;
                     Err(StatusCode::SERVICE_UNAVAILABLE)
                 } else {
                     admitted.set(true);
@@ -335,131 +361,158 @@ impl Transport {
         handler: &receiver::EffectHandler<OtapPdata>,
         deadline: Instant,
     ) -> Result<Response<Full<Bytes>>, StatusCode> {
-        if request.method() != Method::POST {
-            return Err(StatusCode::METHOD_NOT_ALLOWED);
-        }
-        let uri = request.uri();
-        if uri.query().is_some() || uri.scheme().is_some() || uri.authority().is_some() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let path = uri.path().to_owned();
-        let route = Route::parse(&path, self.subscription_id).map_err(|_| StatusCode::NOT_FOUND)?;
-        if matches!(route, Route::Delivery { .. }) && self.advertisement.is_none() {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let encoding = encoding(request.headers())?;
-        if let Some(length) = request.headers().get(header::CONTENT_LENGTH) {
-            let length = length
-                .to_str()
-                .ok()
-                .and_then(|length| length.parse::<u64>().ok())
-                .ok_or(StatusCode::BAD_REQUEST)?;
-            if length > self.config.limits.max_request_bytes as u64 {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        let mut observation = self.metrics.request();
+        let result = async {
+            if request.method() != Method::POST {
+                return Err(StatusCode::METHOD_NOT_ALLOWED);
             }
-        }
-        let mut body = request.into_body();
-        let read = async {
-            let mut bytes = Vec::new();
-            while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
-                let data = frame.into_data().map_err(|_| StatusCode::BAD_REQUEST)?;
-                if data.len()
-                    > self
-                        .config
-                        .limits
-                        .max_request_bytes
-                        .saturating_sub(bytes.len())
-                {
+            let uri = request.uri();
+            if uri.query().is_some() || uri.scheme().is_some() || uri.authority().is_some() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let path = uri.path().to_owned();
+            let route =
+                Route::parse(&path, self.subscription_id).map_err(|_| StatusCode::NOT_FOUND)?;
+            if matches!(route, Route::Delivery { .. }) && self.advertisement.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let encoding = encoding(request.headers())?;
+            if let Some(length) = request.headers().get(header::CONTENT_LENGTH) {
+                let length = length
+                    .to_str()
+                    .ok()
+                    .and_then(|length| length.parse::<u64>().ok())
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                if length > self.config.limits.max_request_bytes as u64 {
                     return Err(StatusCode::PAYLOAD_TOO_LARGE);
                 }
-                bytes.extend_from_slice(&data);
-                tokio::task::yield_now().await;
             }
-            Ok(bytes)
-        };
-        let bytes = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => return Err(StatusCode::REQUEST_TIMEOUT),
-            result = read => result?,
-        };
-        let xml = wsman::decode_body(
-            &bytes,
-            encoding.resolve(&bytes),
-            self.config.limits.max_decompressed_bytes,
-        )
-        .map_err(protocol_status)?;
-        let envelope = Envelope::parse(
-            &xml,
-            self.config.limits.max_decompressed_bytes,
-            MAX_XML_NODES,
-        )
-        .map_err(protocol_status)?;
-        let request = envelope
-            .request(&route, self.config.limits.max_request_bytes)
-            .map_err(protocol_status)?;
-        request
-            .validate_destination(
-                self.advertisement
-                    .as_ref()
-                    .map(Advertisement::public_origin),
-                &path,
+            let mut body = request.into_body();
+            let read = async {
+                let mut bytes = Vec::new();
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+                    let data = frame.into_data().map_err(|_| StatusCode::BAD_REQUEST)?;
+                    if data.len()
+                        > self
+                            .config
+                            .limits
+                            .max_request_bytes
+                            .saturating_sub(bytes.len())
+                    {
+                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                    }
+                    bytes.extend_from_slice(&data);
+                    tokio::task::yield_now().await;
+                }
+                Ok(bytes)
+            };
+            let bytes = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => return Err(StatusCode::REQUEST_TIMEOUT),
+                result = read => result?,
+            };
+            let xml = wsman::decode_body(
+                &bytes,
+                encoding.resolve(&bytes),
+                self.config.limits.max_decompressed_bytes,
             )
             .map_err(protocol_status)?;
-        if let Some(identifier) = request.identifier()
-            && Uuid::parse_str(identifier).ok() != Some(self.subscription_id)
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        if Instant::now() >= deadline {
-            return Err(StatusCode::REQUEST_TIMEOUT);
-        }
-        let bytes = match request.action() {
-            Action::Enumerate => match (&self.advertisement, issuer) {
-                (Some(advertisement), Some(issuer)) => request.encode_enumeration(
-                    Uuid::new_v4(),
-                    advertisement,
-                    issuer,
-                    Uuid::new_v4(),
-                ),
-                (None, _) => request.encode_empty_enumeration(Uuid::new_v4()),
-                _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            let envelope = Envelope::parse(
+                &xml,
+                self.config.limits.max_decompressed_bytes,
+                MAX_XML_NODES,
+            )
+            .map_err(protocol_status)?;
+            let request = envelope
+                .request(&route, self.config.limits.max_request_bytes)
+                .map_err(protocol_status)?;
+            observation.action = request.action().into();
+            request
+                .validate_destination(
+                    self.advertisement
+                        .as_ref()
+                        .map(Advertisement::public_origin),
+                    &path,
+                )
+                .map_err(protocol_status)?;
+            if let Some(identifier) = request.identifier()
+                && Uuid::parse_str(identifier).ok() != Some(self.subscription_id)
+            {
+                return Err(StatusCode::BAD_REQUEST);
             }
-            .map_err(protocol_status)?,
-            Action::Heartbeat => request
-                .encode_ack(Uuid::new_v4())
+            if Instant::now() >= deadline {
+                return Err(StatusCode::REQUEST_TIMEOUT);
+            }
+            let bytes = match request.action() {
+                Action::Enumerate => match (&self.advertisement, issuer) {
+                    (Some(advertisement), Some(issuer)) => request.encode_enumeration(
+                        Uuid::new_v4(),
+                        advertisement,
+                        issuer,
+                        Uuid::new_v4(),
+                        self.delivery.bookmark(source).as_deref(),
+                    ),
+                    (None, _) => request.encode_empty_enumeration(Uuid::new_v4()),
+                    _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                }
                 .map_err(protocol_status)?,
-            Action::End => return Ok(response(StatusCode::NO_CONTENT, Vec::new())),
-            Action::SubscriptionEnd => return Err(StatusCode::NOT_IMPLEMENTED),
-            Action::Events => {
-                let context = DeliveryContext {
-                    source,
-                    peer,
-                    path: &path,
-                    observed_time_unix_nano: chrono::Utc::now()
-                        .timestamp_nanos_opt()
-                        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
-                };
-                self.delivery
-                    .deliver(&envelope, &context, handler)
-                    .await
-                    .map_err(|error| {
-                        let status = match &error {
-                            DeliveryError::Request(_) | DeliveryError::Conversion(_) => {
-                                StatusCode::BAD_REQUEST
-                            }
-                            DeliveryError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-                            DeliveryError::Admission(_)
-                            | DeliveryError::Downstream(_)
-                            | DeliveryError::Shutdown => StatusCode::SERVICE_UNAVAILABLE,
-                            _ => StatusCode::INTERNAL_SERVER_ERROR,
-                        };
-                        otel_warn!("wef.delivery.failed", error = %error);
-                        status
-                    })?
+                Action::Heartbeat => request
+                    .encode_ack(Uuid::new_v4())
+                    .map_err(protocol_status)?,
+                Action::End => return Ok(response(StatusCode::NO_CONTENT, Vec::new())),
+                Action::SubscriptionEnd => {
+                    let bytes = request
+                        .encode_ack(Uuid::new_v4())
+                        .map_err(protocol_status)?;
+                    let status = request
+                        .termination_status()
+                        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                    otel_info!("wef.subscription.ended", status = status.as_str());
+                    bytes
+                }
+                Action::Events => {
+                    let context = DeliveryContext {
+                        source,
+                        peer,
+                        path: &path,
+                        observed_time_unix_nano: chrono::Utc::now()
+                            .timestamp_nanos_opt()
+                            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+                    };
+                    self.delivery
+                        .deliver(&envelope, &context, handler)
+                        .await
+                        .map_err(|error| {
+                            let status = match &error {
+                                DeliveryError::Request(wsman::Error::TooLarge) => {
+                                    StatusCode::PAYLOAD_TOO_LARGE
+                                }
+                                DeliveryError::Request(_) | DeliveryError::Conversion(_) => {
+                                    StatusCode::BAD_REQUEST
+                                }
+                                DeliveryError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                                DeliveryError::Admission(_)
+                                | DeliveryError::Downstream(_)
+                                | DeliveryError::Shutdown => StatusCode::SERVICE_UNAVAILABLE,
+                                _ => StatusCode::INTERNAL_SERVER_ERROR,
+                            };
+                            otel_warn!("wef.delivery.failed", error = %error);
+                            status
+                        })?
+                }
+            };
+            Ok(response(StatusCode::OK, bytes))
+        }
+        .await;
+        observation.outcome = match &result {
+            Ok(_) => RequestOutcome::Success,
+            Err(StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT) => {
+                RequestOutcome::Timeout
             }
+            Err(_) => RequestOutcome::Rejected,
         };
-        Ok(response(StatusCode::OK, bytes))
+        result
     }
 }
 

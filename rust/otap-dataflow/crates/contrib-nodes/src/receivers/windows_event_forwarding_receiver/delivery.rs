@@ -15,7 +15,10 @@ use super::{
     config::{Config, Limits},
     event::{MappingContext, encode_events},
     identity::SourceIdentity,
-    wsman::{self, Envelope, Route, messages::Action, messages::bookmark::Bookmark},
+    wsman::{
+        self, Envelope, Route,
+        messages::{Action, bookmark::Bookmark, subscription::Advertisement},
+    },
 };
 use otel_arrow_dfe_engine::{
     Interests, MessageSourceLocalEffectHandlerExtension, ProducerEffectHandlerExtension,
@@ -98,7 +101,7 @@ struct State {
 pub struct Delivery {
     subscription_id: Uuid,
     subscription_name: String,
-    public_origin: Option<url::Origin>,
+    advertisement: Option<Advertisement>,
     limits: Limits,
     include_event_original: bool,
     instance: (u64, u64),
@@ -116,17 +119,12 @@ impl Delivery {
         let (subscription_id, _) = subscription
             .identifiers(receiver_name)
             .map_err(|error| DeliveryError::Configuration(error.to_string()))?;
-        let public_origin = config
-            .public_endpoint
-            .as_deref()
-            .map(url::Url::parse)
-            .transpose()
-            .map_err(|error| DeliveryError::Configuration(error.to_string()))?
-            .map(|url| url.origin());
+        let advertisement = Advertisement::from_config(config, receiver_name)
+            .map_err(DeliveryError::Configuration)?;
         Ok(Self {
             subscription_id,
             subscription_name: subscription.name.clone(),
-            public_origin,
+            advertisement,
             limits: config.limits.clone(),
             include_event_original: config.include_event_original,
             instance: Uuid::new_v4().as_u64_pair(),
@@ -146,6 +144,8 @@ impl Delivery {
     /// It sends exactly one OTAP batch and subscribes to both Ack and Nack without
     /// retaining a return-data copy. Only wholly validated marker-only batches
     /// bypass downstream. Both paths commit before returning buffered SOAP bytes.
+    /// Candidates must fit a future subscription advertisement under the local
+    /// response limit with UUID correlation before admission or forwarding.
     ///
     /// Dropping this future rejects its admission and preserves the old bookmark.
     /// A timed-out request releases local capacity, not downstream-owned buffers.
@@ -174,7 +174,12 @@ impl Delivery {
             return Err(wsman::Error::UnsupportedAction.into());
         };
         let request = envelope.request(&route, self.limits.max_request_bytes)?;
-        request.validate_destination(self.public_origin.as_ref(), context.path)?;
+        request.validate_destination(
+            self.advertisement
+                .as_ref()
+                .map(Advertisement::public_origin),
+            context.path,
+        )?;
         if request.action() != Action::Events {
             return Err(wsman::Error::UnsupportedAction.into());
         }
@@ -186,6 +191,9 @@ impl Delivery {
         // Preflight bounded serialization, but never expose these bytes before commit.
         let response = request.encode_ack(Uuid::new_v4())?;
         let batch = request.event_batch(&self.limits)?;
+        if let (Some(advertisement), Some(bookmark)) = (&self.advertisement, &batch.bookmark) {
+            advertisement.validate_bookmark(bookmark, self.limits.max_request_bytes)?;
+        }
         let (guard, mut feedback) = self.begin(context.source.clone(), batch.bookmark, deadline)?;
         let mapping = MappingContext {
             source: context.source,
@@ -365,6 +373,10 @@ impl Delivery {
             state.bookmarks.bookmark(source)
         })
         .ok()
+    }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        self.state.borrow().bookmarks.counts()
     }
 }
 

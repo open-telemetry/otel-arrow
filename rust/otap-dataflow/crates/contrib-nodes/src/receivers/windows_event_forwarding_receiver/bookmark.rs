@@ -165,6 +165,10 @@ impl BookmarkStore {
     pub fn bookmark(&self, source: &SourceIdentity) -> Option<&Bookmark> {
         self.sources.get(source)?.bookmark.as_ref()
     }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.sources.len(), self.in_flight)
+    }
 }
 
 #[cfg(test)]
