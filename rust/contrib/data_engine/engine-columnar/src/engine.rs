@@ -308,20 +308,27 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         TransformExpression::RenameMapKeys(_) => todo!(),
                         TransformExpression::Scale(_) => todo!(),
                         TransformExpression::Set(s) => {
-                            let value =
-                                match execute_scalar_expression(&execution_context, s.get_source())
-                                {
-                                    ResolvedScalarValue::Single(s) => {
-                                        ResolvedSingleOrDictionaryValue::Single(s)
-                                    }
-                                    ResolvedScalarValue::Dictionary(d) => {
-                                        ResolvedSingleOrDictionaryValue::Dictionary(d)
-                                    }
-                                    ResolvedScalarValue::Table(_) => {
-                                        // In order to set a table it needs to be converted to a map per record
-                                        todo!()
-                                    }
-                                };
+                            let value = match execute_scalar_expression(
+                                &execution_context,
+                                s.get_source(),
+                            ) {
+                                ResolvedScalarValue::Single(s) => {
+                                    ResolvedSingleOrDictionaryValue::Single(s)
+                                }
+                                ResolvedScalarValue::Dictionary(d) => {
+                                    ResolvedSingleOrDictionaryValue::Dictionary(d)
+                                }
+                                ResolvedScalarValue::Table(_) => {
+                                    execution_context.add_diagnostic_if_enabled(
+                                        ColumnarEngineDiagnosticLevel::Warn,
+                                        s,
+                                        || {
+                                            "Cannot set a table value because table-to-map conversion is not supported".into()
+                                        },
+                                    );
+                                    continue;
+                                }
+                            };
 
                             match s.get_destination() {
                                 MutableValueExpression::Source(s) => {
@@ -1463,5 +1470,30 @@ mod tests {
         let records = only_records(&results);
         assert!(records.column_by_name("missing").is_none());
         assert_attribute(records, "valid", &[Some("7")]);
+    }
+
+    /// Scenario: A Set source resolves to the current source table, followed by a supported scalar Set.
+    /// Guarantees: The unsupported table assignment warns and is skipped without preventing later transforms.
+    #[test]
+    fn test_engine_warns_and_skips_table_set_source() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&[])),
+            MutableValueExpression::Source(source(&["table"])),
+        ));
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[1]);
+
+        assert_attribute(only_records(&results), "after", &[Some("7")]);
+        assert!(results.diagnostics.iter().any(|diagnostic| {
+            diagnostic.get_diagnostic_level() == ColumnarEngineDiagnosticLevel::Warn
+                && diagnostic.get_message()
+                    == "Cannot set a table value because table-to-map conversion is not supported"
+        }));
+        assert!(only_records(&results).column_by_name("table").is_none());
     }
 }
