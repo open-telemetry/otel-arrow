@@ -190,13 +190,6 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     current
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Reserved for columnar mutation expression execution"
-    )
-)]
 pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     execution_context: &ExecutionContext<'_, 'pipeline, TRecords>,
     selectors: &'pipeline [ScalarExpression],

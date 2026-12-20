@@ -15,6 +15,8 @@ use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{engine_diagnostic::*, resolved_value::ResolvedSingleOrDictionaryValue, *};
 
+type VariableMap<'pipeline> = AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>;
+
 pub struct ExecutionContext<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>> {
     diagnostics: ColumnarEngineDiagnosticReceiverImpl<'a, 'pipeline>,
     pipeline: &'pipeline PipelineExpression,
@@ -30,9 +32,7 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         diagnostic_level: ColumnarEngineDiagnosticLevel,
         diagnostics: &'a RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
         pipeline: &'pipeline PipelineExpression,
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
         records: Option<TRecords>,
     ) -> ExecutionContext<'a, 'pipeline, TRecords> {
         Self {
@@ -48,12 +48,8 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         diagnostic_level: ColumnarEngineDiagnosticLevel,
         diagnostics: &'a RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
         pipeline: &'pipeline PipelineExpression,
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
-        local_variables: Option<
-            RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
-        >,
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
+        local_variables: Option<RefCell<VariableMap<'pipeline>>>,
         records: Option<TRecords>,
     ) -> ExecutionContext<'a, 'pipeline, TRecords> {
         Self {
@@ -136,12 +132,7 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         }
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        Option<TRecords>,
-        Option<RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>>,
-    ) {
+    pub fn into_parts(self) -> (Option<TRecords>, Option<RefCell<VariableMap<'pipeline>>>) {
         (self.records, self.variables.local_variables)
     }
 }
@@ -160,17 +151,12 @@ impl<'pipeline, TRecords: ColumnarRecords<'pipeline>> Display
 }
 
 pub struct ExecutionContextVariables<'a, 'pipeline> {
-    global_variables: &'a RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
-    local_variables:
-        Option<RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>>,
+    global_variables: &'a RefCell<VariableMap<'pipeline>>,
+    local_variables: Option<RefCell<VariableMap<'pipeline>>>,
 }
 
 impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
-    pub(crate) fn new_root(
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
-    ) -> Self {
+    pub(crate) fn new_root(global_variables: &'a RefCell<VariableMap<'pipeline>>) -> Self {
         Self {
             global_variables,
             local_variables: None,
@@ -178,12 +164,8 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
     }
 
     pub(crate) fn new_scope(
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
-        local_variables: Option<
-            RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
-        >,
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
+        local_variables: Option<RefCell<VariableMap<'pipeline>>>,
     ) -> Self {
         Self {
             global_variables,
@@ -209,23 +191,17 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
     }
 
     #[cfg(test)]
-    pub fn get_local_variables(
-        &self,
-    ) -> Option<Ref<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>> {
+    pub fn get_local_variables(&self) -> Option<Ref<'_, VariableMap<'pipeline>>> {
         self.local_variables.as_ref().map(RefCell::borrow)
     }
 
     #[cfg(test)]
-    pub fn get_global_variables(
-        &self,
-    ) -> Ref<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>> {
+    pub fn get_global_variables(&self) -> Ref<'_, VariableMap<'pipeline>> {
         self.global_variables.borrow()
     }
 
     /// Borrows the writable map: globals at the root, or locals in a scope.
-    pub fn get_variables_mut(
-        &self,
-    ) -> RefMut<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>> {
+    pub fn get_variables_mut(&self) -> RefMut<'_, VariableMap<'pipeline>> {
         if let Some(vars) = self.local_variables.as_ref() {
             vars.borrow_mut()
         } else {

@@ -264,7 +264,7 @@ impl ColumnarRecordsFactory<2> for TestRecordsFactory {
         state: &mut Self::State<'pipeline>,
         batches: &mut [Option<RecordBatch>; 2],
     ) {
-        *batches = state.to_batches(&diagnostic_receiver.bind(expression));
+        *batches = state.take_batches(&diagnostic_receiver.bind(expression));
     }
 }
 
@@ -363,7 +363,7 @@ impl<'pipeline> TestRecords<'pipeline> {
         state
     }
 
-    pub fn to_batches<TDiagnostics: ColumnarEngineDiagnosticReceiver<'pipeline>>(
+    pub fn take_batches<TDiagnostics: ColumnarEngineDiagnosticReceiver<'pipeline>>(
         &mut self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'pipeline, '_, TDiagnostics>,
     ) -> [Option<RecordBatch>; 2] {
@@ -497,7 +497,7 @@ impl<'pipeline> ColumnarRecords<'pipeline> for TestRecords<'pipeline> {
                             diagnostic_receiver.add_diagnostic_if_enabled(
                                 ColumnarEngineDiagnosticLevel::Warn,
                                 *key_expression,
-                                || format!("Cannot access into field 'ids'"),
+                                || "Cannot access into field 'ids'".into(),
                             );
                             return ColumnarRecordsWriteResult::NotFound;
                         }
@@ -533,7 +533,7 @@ impl<'pipeline> ColumnarRecords<'pipeline> for TestRecords<'pipeline> {
                     key => {
                         let key_length = self.len();
 
-                        let attribute_values = self.values.get_or_insert_with(|| HashMap::new());
+                        let attribute_values = self.values.get_or_insert_with(HashMap::new);
 
                         let value = if path_length > 0 {
                             match attribute_values.remove(key) {
@@ -601,16 +601,12 @@ impl<'pipeline> ColumnarRecords<'pipeline> for TestRecords<'pipeline> {
 impl<'pipeline> RecordTable<'pipeline> for TestRecords<'pipeline> {
     fn get_values(&self, key: &str) -> Option<RecordTableValue<'pipeline, '_>> {
         match key {
-            "ids" => {
-                if let Some(ids) = &self.ids {
-                    Some(RecordTableValue::Dictionary(Dictionary::new_unique_values(
-                        DictionaryKeyType::UInt16,
-                        DictionaryValueArray::Array(DictionaryArrowValueArray::Int64(ids.clone())),
-                    )))
-                } else {
-                    None
-                }
-            }
+            "ids" => self.ids.as_ref().map(|ids| {
+                RecordTableValue::Dictionary(Dictionary::new_unique_values(
+                    DictionaryKeyType::UInt16,
+                    DictionaryValueArray::Array(DictionaryArrowValueArray::Int64(ids.clone())),
+                ))
+            }),
             key => self
                 .values
                 .as_ref()
@@ -671,7 +667,7 @@ fn test_records_omit_null_attributes_and_preserve_unselected_ids() {
         ColumnarRecordsWriteResult::Success,
     );
 
-    let [batch, _] = records.to_batches(&receiver.bind(&expression));
+    let [batch, _] = records.take_batches(&receiver.bind(&expression));
     let batch = batch.expect("unselected ID keeps batch present");
     let ids = batch.column_by_name("ids").expect("ID column remains");
     assert_eq!(

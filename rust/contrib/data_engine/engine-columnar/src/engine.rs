@@ -683,7 +683,7 @@ mod tests {
             path.iter()
                 .map(|key| {
                     ScalarExpression::Static(StaticScalarExpression::String(
-                        StringScalarExpression::new(QueryLocation::new_fake(), *key),
+                        StringScalarExpression::new(QueryLocation::new_fake(), key),
                     ))
                 })
                 .collect(),
@@ -729,7 +729,7 @@ mod tests {
     fn push_test_records<'a>(batch: &mut ColumnarEngineBatch<'a, 2>, mut records: TestRecords<'a>) {
         batch.push_records(
             &TestRecordsFactory {},
-            records.to_batches(
+            records.take_batches(
                 &ColumnarEngineDiagnosticReceiverImpl::new(
                     batch.engine.diagnostic_level,
                     &batch.diagnostics,
