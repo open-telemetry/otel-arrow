@@ -590,11 +590,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     plugin_urn: raw_urn.to_string(),
                 })?;
 
-            if factory
-                .capabilities
-                .as_ref()
-                .is_some_and(|capabilities| capabilities.shared.is_empty())
-            {
+            if !factory.supports_shared_variant() {
                 return Err(Error::ExtensionDeclarationRequiresSharedVariant {
                     extension: extension_id.clone(),
                     declaration_scope: declaration_scope.clone(),
@@ -619,7 +615,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 });
             };
 
-            if let Some(capabilities) = factory.capabilities.as_ref() {
+            if let Some(capabilities) = factory.capabilities() {
                 let instance_factory = shared
                     .shared_instance_factory()
                     .expect("a shared wrapper always has a shared instance factory")

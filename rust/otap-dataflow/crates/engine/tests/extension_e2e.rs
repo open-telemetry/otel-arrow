@@ -38,7 +38,6 @@ use otel_arrow_dfe_config::policy::{
 };
 use otel_arrow_dfe_config::{DeployedPipelineKey, PipelineGroupId, PipelineId};
 use otel_arrow_dfe_engine::ExporterFactory;
-use otel_arrow_dfe_engine::ExtensionFactory;
 use otel_arrow_dfe_engine::ReceiverFactory;
 use otel_arrow_dfe_engine::capability::registry::Capabilities;
 use otel_arrow_dfe_engine::config::{ExporterConfig, ExtensionConfig, ReceiverConfig};
@@ -65,6 +64,7 @@ use otel_arrow_dfe_engine::testing::capability::no_op_stateful::SharedNoOpStatef
 use otel_arrow_dfe_engine::testing::capability::no_op_stateless::LocalNoOpStateless;
 use otel_arrow_dfe_engine::testing::capability::no_op_stateless::NoOpStateless;
 use otel_arrow_dfe_engine::testing::capability::no_op_stateless::SharedNoOpStateless;
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind};
 use otel_arrow_dfe_engine::{PipelineFactory, extension_capabilities};
 use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
@@ -599,7 +599,7 @@ const PASSIVE_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: PASSIVE_EXTENSION_URN,
     description: "passive no-op extension providing NoOpStateless",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: NoOpStatelessImpl => [NoOpStateless]
     )),
     create: passive_extension_create,
@@ -631,7 +631,7 @@ const DUAL_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: DUAL_EXTENSION_URN,
     description: "passive extension with both local and shared NoOpStateless",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         (shared: NoOpStatelessImpl, local: NoOpStatelessImplLocal) => [NoOpStateless]
     )),
     create: dual_extension_create,
@@ -748,7 +748,7 @@ const ACTIVE_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: ACTIVE_EXTENSION_URN,
     description: "active extension exposing NoOpStateless with observable start/shutdown",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: ActiveExtImpl => [NoOpStateless]
     )),
     create: active_extension_create,
@@ -848,7 +848,7 @@ const ACTIVE_SHARED_COUNTER_EXTENSION_FACTORY: ExtensionFactory = ExtensionFacto
     name: ACTIVE_SHARED_COUNTER_EXTENSION_URN,
     description: "active extension whose start() task mutates an Arc<AtomicU64> exposed via NoOpStateful",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: ActiveSharedCounterImpl => [NoOpStateful]
     )),
     create: active_shared_counter_extension_create,
@@ -909,7 +909,7 @@ const FAILING_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: FAILING_EXTENSION_URN,
     description: "active extension whose start() returns an error",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: FailingExtImpl => [NoOpStateless]
     )),
     create: failing_extension_create,
@@ -970,7 +970,7 @@ const IMMEDIATE_OK_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: IMMEDIATE_OK_EXTENSION_URN,
     description: "active extension whose start() returns Ok immediately, before Shutdown",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: ImmediateOkExtImpl => [NoOpStateless]
     )),
     create: immediate_ok_extension_create,
@@ -1081,7 +1081,7 @@ const SHUTDOWN_RECORDING_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory 
     name: SHUTDOWN_RECORDING_EXTENSION_URN,
     description: "active extension that records the moment Shutdown is received",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: ShutdownRecordingExtImpl => [NoOpStateless]
     )),
     create: shutdown_recording_extension_create,
@@ -1189,7 +1189,7 @@ const DUAL_ACTIVE_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: DUAL_ACTIVE_EXTENSION_URN,
     description: "active extension with separate active local + active shared variants",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         (shared: ActiveExtImpl, local: ActiveLocalExtImpl) => [NoOpStateless]
     )),
     create: dual_active_extension_create,
@@ -1288,10 +1288,7 @@ const BACKGROUND_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: BACKGROUND_EXTENSION_URN,
     description: "background extension \u{2014} engine-driven event loop, no capabilities",
     documentation_url: "",
-    // `None` is the engine's runtime signal that this is a Background
-    // extension: `register_into` skips capability registration, and
-    // pruning treats this bundle as "always kept".
-    capabilities: None,
+    kind: ExtensionKind::Background(ExtensionVariant::Shared),
     create: background_extension_create,
     validate_config: otel_arrow_dfe_config::validation::no_config,
 };
@@ -1488,7 +1485,7 @@ const OUTER_SCOPE_METRICS_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory
     name: OUTER_SCOPE_METRICS_EXTENSION_URN,
     description: "background extension reporting a custom metric from an outer scope",
     documentation_url: "",
-    capabilities: None,
+    kind: ExtensionKind::Background(ExtensionVariant::Shared),
     create: outer_scope_metrics_extension_create,
     validate_config: otel_arrow_dfe_config::validation::no_config,
 };
@@ -1609,7 +1606,7 @@ const SHARED_COUNTER_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: SHARED_COUNTER_EXTENSION_URN,
     description: "passive cloned extension that shares an Arc<AtomicU64> counter across consumers",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         local: SharedCounterImpl => [NoOpStateful]
     )),
     create: shared_counter_extension_create,
@@ -1654,7 +1651,7 @@ const SHARED_COUNTER_SHARED_EXTENSION_FACTORY: ExtensionFactory = ExtensionFacto
     name: SHARED_COUNTER_SHARED_EXTENSION_URN,
     description: "passive cloned extension exposing SharedCounterImpl via the shared trait variant",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: SharedCounterImpl => [NoOpStateful]
     )),
     create: shared_counter_shared_extension_create,
@@ -1753,7 +1750,7 @@ const CONSTRUCTED_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: CONSTRUCTED_EXTENSION_URN,
     description: "passive constructed extension; closure runs once per consumer",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         local: ConstructedNoOpImpl => [NoOpStateless]
     )),
     create: constructed_extension_create,
@@ -1822,7 +1819,7 @@ const RC_COUNTER_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: RC_COUNTER_EXTENSION_URN,
     description: "passive cloned extension whose impl shares an Rc<RefCell<u64>> across consumers",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         local: RcCounterImpl => [NoOpStateful]
     )),
     create: rc_counter_extension_create,
@@ -2121,14 +2118,25 @@ fn run_pipeline_with_shutdown_after(
     let event_reporter = observed_state_store.reporter(SendPolicy::default());
 
     let runtime_ctrl_tx_for_shutdown = runtime_ctrl_tx.clone();
-    let _shutdown_handle = std::thread::spawn(move || {
-        std::thread::sleep(shutdown_after);
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let _ = runtime_ctrl_tx_for_shutdown.try_send(RuntimeControlMsg::Shutdown {
+    let shutdown = move |deadline| {
+        runtime_ctrl_tx_for_shutdown.try_send(RuntimeControlMsg::Shutdown {
             deadline,
             reason: "test-driven shutdown".to_owned(),
-        });
-    });
+        })
+    };
+    let (cancel, cancelled) = std::sync::mpsc::channel();
+    let timer = if shutdown_after.is_zero() {
+        shutdown(Instant::now() + Duration::from_secs(10)).expect("queue stop before startup");
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                cancelled.recv_timeout(shutdown_after)
+            {
+                let _ = shutdown(Instant::now() + Duration::from_millis(200));
+            }
+        }))
+    };
 
     let _pipeline_entity_guard = otel_arrow_dfe_engine::entity_context::set_pipeline_entity_key(
         pipeline_ctx.metrics_registry(),
@@ -2137,7 +2145,7 @@ fn run_pipeline_with_shutdown_after(
     let (_memory_pressure_tx, memory_pressure_rx) = tokio::sync::watch::channel(
         otel_arrow_dfe_engine::memory_limiter::MemoryPressureChanged::initial(),
     );
-    runtime_pipeline.run_forever(
+    let result = runtime_pipeline.run_forever(
         pipeline_key,
         pipeline_ctx,
         event_reporter,
@@ -2148,7 +2156,12 @@ fn run_pipeline_with_shutdown_after(
         runtime_ctrl_rx,
         pipeline_completion_tx,
         pipeline_completion_rx,
-    )
+    );
+    let _ = cancel.send(());
+    if let Some(timer) = timer {
+        timer.join().expect("shutdown timer");
+    }
+    result
 }
 
 fn build_test_runtime_pipeline(
@@ -5191,7 +5204,7 @@ const READY_GATE_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: READY_GATE_EXTENSION_URN,
     description: "active extension whose start() optionally sleeps before signalling readiness",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: ReadyGateExtImpl => [NoOpStateless]
     )),
     create: ready_gate_extension_create,
@@ -5242,7 +5255,7 @@ const READY_GATE_BG_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
     name: READY_GATE_BG_EXTENSION_URN,
     description: "background twin of ready_gate \u{2014} engine-driven, no capabilities",
     documentation_url: "",
-    capabilities: None,
+    kind: ExtensionKind::Background(ExtensionVariant::Shared),
     create: ready_gate_bg_extension_create,
     validate_config: otel_arrow_dfe_config::validation::no_config,
 };
@@ -5355,6 +5368,49 @@ connections:
         receiver_start_at >= ready_at,
         "receiver_start_at={receiver_start_at:?}, ready_at={ready_at:?}"
     );
+}
+
+/// Scenario: shutdown is already queued when a local provider waits for readiness.
+/// Guarantees: the pipeline drains the provider without starting nodes or failing the probe timeout.
+#[test]
+fn shutdown_preempts_extension_readiness() {
+    let key = "shutdown-before-ready";
+    let probe = make_ready_gate_probe(key, None, false);
+    let _receiver = make_probe(key, CallSequence::Local);
+    let yaml = format!(
+        r#"
+nodes:
+  receiver:
+    type: "{PROBE_RECEIVER_URN}"
+    config:
+      probe_key: "{key}"
+    capabilities:
+      no_op_stateless: "{key}"
+  exporter:
+    type: "{NOOP_EXPORTER_URN}"
+extensions:
+  {key}:
+    type: "{READY_GATE_EXTENSION_URN}"
+    config:
+      probe_key: "{key}"
+      readiness_timeout_ms: 30000
+connections:
+  - from: receiver
+    to: exporter
+"#
+    );
+    let (pipeline, ctx, entity_key, telemetry) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let results = run_pipeline_with_shutdown_after(
+        pipeline.with_startup_callback(|| panic!("cancelled pipeline announced startup")),
+        ctx,
+        entity_key,
+        telemetry,
+        Duration::ZERO,
+    )
+    .expect("shutdown is not a readiness failure");
+    assert!(probe.start_at.lock().is_some());
+    assert!(probe.ready_at.lock().is_none());
+    assert!(results.is_empty());
 }
 
 #[test]

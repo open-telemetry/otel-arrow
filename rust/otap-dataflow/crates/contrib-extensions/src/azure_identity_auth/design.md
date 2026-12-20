@@ -101,8 +101,8 @@ path free of authentication plumbing.
 | Execution model | `Active + Shared`. Shared serves both `require_shared()` and `require_local()` consumers; Active drives the background refresh loop. |
 | Startup gating | Opt into the engine readiness probe; `signal_ready()` after the first token publish so the engine holds data-path node startup until a token exists (bounded by the probe timeout). |
 | Sharing model | All state behind `Arc<Inner>`; every clone (consumers + background task) observes one token cache. At pipeline scope this is per pipeline instance (per core). |
-| Token cache | `tokio::sync::watch<Option<BearerToken>>` - lock-free fast-path read + pub/sub for `token_stream()`. |
-| Slow-path coalescing | An async `fetch_lock` with double-checked caching so concurrent cache-miss callers - and the background refresh - share one in-flight credential call. |
+| Token cache | `tokio::sync::watch<Option<BearerToken>>` for cached reads and `token_stream()` subscriptions. |
+| Slow-path coalescing | The provider loop handles both scheduled refreshes and cache misses, with one acquisition in flight and one queued request per instance. |
 | Auth methods | `managed_identity` (system- or user-assigned), `development` (local dev tooling), and `workload_identity` (federated ServiceAccount token). |
 | Refresh tuning | Fixed constants (skew before expiry, exponential-backoff-with-jitter retry, min cadence, refresh jitter); not user-configurable. |
 | Expiry handling | Absolute UNIX expiry converted once to a monotonic `Instant`, immune to wall-clock jumps thereafter. |
@@ -197,17 +197,18 @@ flowchart LR
    it calls `signal_ready()`, releasing the engine's readiness gate so the data
    path can start with a warm cache.
 3. **Fast-path read.** `get_token()` first checks the `watch` cache. If the
-   cached token is outside the refresh-skew window, it is returned immediately -
-   no credential call, no lock.
-4. **Slow-path read.** On a cache miss (e.g. before the first refresh
-   completes, or after a failed refresh), `get_token()` performs a single
-   credential call under a `fetch_lock` mutex with double-checked caching so
-   concurrent callers coalesce onto one in-flight request.
+   cached token is outside the usability margin, it is returned immediately
+   without contacting the provider loop.
+4. **Slow-path read.** Once started, the provider owns token acquisition on
+   its declaration runtime. A caller waits for a request slot and rechecks
+   the cache before asking for a refresh. Cancelling that caller drops its
+   reply, not the provider's acquisition. Other callers can use the published
+   token or receive a throttle error during the failure cooldown.
 5. **Stream.** `token_stream()` subscribes to the `watch` channel and yields each
    subsequent published token. The initial `None` is filtered out.
 
 For managed identity, credential construction and acquisition run via
-`spawn_blocking` on the existing pipeline runtime. Its handle drives the async
+`spawn_blocking` on the provider's runtime. Its handle drives the async
 SDK call. One async mutex stores the cached credential and serves as the admission
 gate. Its owned guard is acquired before a task is submitted and moves into
 the blocking task, so it remains held until that task finishes, even if the awaiting
@@ -221,7 +222,7 @@ acquisition stuck in Arc filesystem I/O can delay pipeline teardown, as with
 other blocking I/O. Task panics are reported as acquisition errors and release
 the admission guard.
 
-Cancellation stops waiting for a managed identity result and signals the
+Cancelling the provider's refresh stops waiting for a result and signals the
 blocking task, which drops the pending async SDK future at its next await point.
 Synchronous work already in progress cannot be interrupted. The task
 deliberately retains admission until it finishes so cancellation and refresh
@@ -255,7 +256,8 @@ struct Inner<S, M> {
     expiry_buffer: Duration,                          // refresh skew
     tx: watch::Sender<Option<BearerToken>>,           // token cache + pub/sub
     cap_err: CapabilityErrorSource<BearerTokenProviderCap>,
-    fetch_lock: tokio::sync::Mutex<()>,               // coalesce slow-path fetches
+    fetch_lock: tokio::sync::Mutex<()>,               // serialize with pre-start fetches
+    requests: OnceLock<mpsc::Sender<RefreshReply<BearerToken>>>,
     failures: std::sync::Mutex<FailureState>,         // negative cache + retry backoff
     metrics: std::sync::Mutex<TokenProviderMetricsTracker<M>>,
 }
@@ -354,7 +356,8 @@ that does not apply to the selected method (`tenant_id`/`token_file_path` are
    - `Config` - a no-op; refresh cadence is governed by token lifetime.
    - `CollectTelemetry` - best-effort flush of the metric set to the reporter,
      serviced without interrupting an in-flight refresh.
-2. **Refresh timer** (`sleep_until(next_refresh)`):
+2. **Refresh timer or cache miss.** Recheck the cache for queued requests.
+   A scheduled refresh must still replace a usable token ahead of expiry.
    - On success: publish the token with `send_replace` (which updates the cache
      regardless of receiver count, unlike `send`, which drops the value when
      there are no subscribers), then compute `next_refresh` from the token's
@@ -544,7 +547,7 @@ pub static AZURE_IDENTITY_AUTH_EXTENSION: ExtensionFactory = ExtensionFactory {
     name: AZURE_IDENTITY_AUTH_URN,
     description: "Active+Shared extension exposing BearerTokenProvider via azure_identity",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: AzureIdentityAuthExtension => [BearerTokenProvider]
     )),
     create,
@@ -568,17 +571,13 @@ registration takes effect.
   the pipeline config - only an optional `client_id` for user-assigned
   identities. Developer-tools mode relies on the operator's local Azure CLI
   session and is intended for local development only.
-- **Endpoint protection.** Slow-path fetch coalescing (the `fetch_lock`)
+- **Endpoint protection.** Coalescing cache misses
   prevents request stampedes against IMDS / the token endpoint on cache misses.
 
 ## Performance Considerations
 
-- **No hot-path credential calls.** Steady-state `get_token()` is a lock-free
-  read of the `watch` cache; credential round-trips happen only on the
-  background loop or on a cold cache miss.
-- **No data-path locks.** Shared state is `Arc`-wrapped; the only locks are the
-  async `fetch_lock` (slow path only) and the short metrics `Mutex` (never held
-  across `.await`).
+- **Cached reads.** `get_token()` clones the token under a short `watch` read
+  guard. A hit takes no fetch lock and sends no cross-runtime request.
 - **Per-core instantiation.** At pipeline scope the extension is instantiated
   per pipeline instance (per core), consistent with the Phase 1 sharing-boundary
   rule. The cache, refresh loop, and token acquisitions **replicate per core**,
@@ -586,7 +585,7 @@ registration takes effect.
   yields N caches, N refresh loops, and N independent token fetches. The
   `shared` model only collapses duplication *within* a core (multiple consumers
   on the same core share one `Arc<Inner>`); it does not share across cores.
-  Consequently, **slow-path coalescing (`fetch_lock`) bounds the startup
+  Consequently, **slow-path coalescing bounds the startup
   thundering herd to N concurrent acquisitions (one per core), but does not
   eliminate it** - the per-core loops are uncoordinated. To stop those
   uncoordinated loops from realigning after startup, scheduled refreshes carry
@@ -596,9 +595,8 @@ registration takes effect.
   engine scope to share one cache and refresh loop across cores (see
   [Extension Scopes](../../../../docs/extension-requirements.md#extension-scopes)).
 - **Runtime discipline.** At pipeline scope, the refresh loop runs on the
-  per-core async runtime;
-  all I/O is async (`reqwest` via the Azure SDK), so it never blocks other
-  futures on the core.
+  per-core runtime. Managed identity uses the bounded blocking task described
+  above so synchronous Azure Arc file reads do not block the executor.
 
 ## Validation Expectations
 

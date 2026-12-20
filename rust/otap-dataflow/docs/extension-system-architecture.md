@@ -224,10 +224,11 @@ and the engine. The diagram shows the pipeline-local case.
    engine hosts the instance (`Send + Clone` vs
    `Clone` but not `Send`, per-pipeline). Background extensions
    never appear as the right-hand side of a capability
-   binding; their factory's `capabilities` field is
-   `Option<_>::None`, and that `None` is the engine's
-   runtime signal "this is a Background extension" --
-   capability registration is skipped entirely. For
+   binding. Their factory declares `kind: ExtensionKind::Background(variant)`
+   with `ExtensionVariant::Shared` or `ExtensionVariant::Local` matching the
+   builder. This lets validation reject local-only tasks at engine or group
+   scope without constructing them. Active and passive factories declare
+   `ExtensionKind::Provider(extension_capabilities!(...))` instead. For
    lifecycle dispatch (event loop, control channel,
    shutdown sequencing) Background is handled exactly like
    Active. The shape constraints are compile-time enforced

@@ -75,7 +75,7 @@ fn factory_registers_basic_auth_and_readiness() {
     let factory = &AZURE_KEY_VAULT_USER_PASS_AUTH_EXTENSION;
     assert_eq!(factory.name, AZURE_KEY_VAULT_USER_PASS_AUTH_URN);
     assert_eq!(
-        factory.capabilities.as_ref().unwrap().shared,
+        factory.capabilities().unwrap().shared,
         vec!["basic_auth_provider"]
     );
     assert_eq!(

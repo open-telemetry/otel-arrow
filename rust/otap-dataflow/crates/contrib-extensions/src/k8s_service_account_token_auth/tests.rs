@@ -331,8 +331,7 @@ fn factory_is_registered_with_capability() {
         K8S_SERVICE_ACCOUNT_TOKEN_AUTH_URN
     );
     let capabilities = K8S_SERVICE_ACCOUNT_TOKEN_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("extension advertises capabilities");
     assert!(
         capabilities.shared.contains(&"bearer_token_authorizer"),

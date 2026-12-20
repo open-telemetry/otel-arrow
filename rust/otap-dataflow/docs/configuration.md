@@ -306,6 +306,8 @@ binding selects the nearest declaration by id: pipeline, then group, then root.
 The entire declaration wins. If it lacks the requested capability, binding
 fails validation instead of falling back to a broader scope. Group IDs
 must be unique within the engine, and pipeline IDs within each group.
+An OTLP HTTP or gRPC exporter can bind only one authentication provider,
+even when the providers are declared at different scopes.
 
 For example, with the [OAuth 2.0 extension](../crates/contrib-extensions/src/oauth2_client_auth/README.md)
 enabled, the `ingest` group can share one token cache across its exporters:

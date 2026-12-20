@@ -4,7 +4,6 @@
 //! Focused tests for ancestor eligibility, startup barriers, and scope supervision.
 
 use super::*;
-use crate::ExtensionFactory;
 use crate::capability::registry::CapabilityRegistry;
 use crate::control::ExtensionControlMsg;
 use crate::extension::{EffectHandler, ExtensionWrapper};
@@ -15,6 +14,7 @@ use crate::terminal_state::TerminalState;
 use crate::testing::capability::no_op_stateless::{
     LocalNoOpStateless, NoOpStateless, SharedNoOpStateless,
 };
+use crate::{ExtensionFactory, ExtensionKind};
 use async_trait::async_trait;
 use otel_arrow_dfe_config::ExtensionId;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
@@ -116,7 +116,9 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
             name: LOCAL_CAPABILITIES_URN,
             description: "local-only capability metadata",
             documentation_url: "",
-            capabilities: Some(extension_capabilities!(local: LocalProvider => [NoOpStateless])),
+            kind: ExtensionKind::Provider(
+                extension_capabilities!(local: LocalProvider => [NoOpStateless]),
+            ),
             create: |_, _, _, _| {
                 panic!("local-only metadata must be rejected before invoking the factory")
             },
@@ -126,7 +128,17 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
             name: LOCAL_BACKGROUND_URN,
             description: "local-only background bundle",
             documentation_url: "",
-            capabilities: None,
+            kind: ExtensionKind::Background(ExtensionVariant::Local),
+            create: |_, _, _, _| {
+                panic!("local-only background must be rejected before construction")
+            },
+            validate_config: otel_arrow_dfe_config::validation::no_config,
+        },
+        ExtensionFactory {
+            name: "urn:test:extension:misdeclared_background",
+            description: "shared metadata with a local-only bundle",
+            documentation_url: "",
+            kind: ExtensionKind::Background(ExtensionVariant::Shared),
             create: |_, name, config, runtime| {
                 Ok(ExtensionWrapper::builder(name, config, runtime)
                     .background()
@@ -140,7 +152,7 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
             name: SHARED_BACKGROUND_URN,
             description: "shared background bundle",
             documentation_url: "",
-            capabilities: None,
+            kind: ExtensionKind::Background(ExtensionVariant::Shared),
             create: |_, name, config, runtime| {
                 Ok(ExtensionWrapper::builder(name, config, runtime)
                     .background()
@@ -155,7 +167,7 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
             name: DUAL_URN,
             description: "active local and shared providers",
             documentation_url: "",
-            capabilities: Some(extension_capabilities!(
+            kind: ExtensionKind::Provider(extension_capabilities!(
                 (shared: SharedProvider, local: LocalProvider) => [NoOpStateless]
             )),
             create: |_, name, config, runtime| {
@@ -523,11 +535,12 @@ fn ancestor_preparation_rejects_local_only_capability_metadata() {
     assert_ancestor_rejected(LOCAL_CAPABILITIES_URN);
 }
 
-/// Scenario: a capability-less background factory constructs only a local extension variant.
-/// Guarantees: engine and group preparation inspect the actual bundle and reject it with the declaration identity.
+/// Scenario: a background task is local-only or incorrectly advertises a shared variant.
+/// Guarantees: both ancestor scopes reject local metadata before construction and still check the actual bundle.
 #[test]
 fn ancestor_preparation_rejects_local_only_background_bundles() {
     assert_ancestor_rejected(LOCAL_BACKGROUND_URN);
+    assert_ancestor_rejected("urn:test:extension:misdeclared_background");
 }
 
 /// Scenario: engine and group scopes contain dual active providers and shared backgrounds without consumers.

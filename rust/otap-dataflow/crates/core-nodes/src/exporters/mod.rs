@@ -34,3 +34,25 @@ pub mod otlp_grpc_exporter;
 /// OTLP HTTP exporter.
 #[cfg(feature = "otlp")]
 pub mod otlp_http_exporter;
+
+// Both transports select a single adapter in new_http_client_auth_provider.
+#[cfg(feature = "otlp")]
+const OTLP_WIRING: otel_arrow_dfe_engine::wiring_contract::WiringContract = {
+    use otel_arrow_dfe_engine::capability::ExtensionCapability;
+    use otel_arrow_dfe_engine::capability::auth::{
+        agent_fed_credential_provider::AgentFedCredentialProvider,
+        api_key_provider::ApiKeyProvider, basic_auth_provider::BasicAuthProvider,
+        bearer_token_provider::BearerTokenProvider,
+    };
+    use otel_arrow_dfe_engine::wiring_contract::WiringContract;
+
+    WiringContract {
+        exclusive_capabilities: &[
+            BearerTokenProvider::NAME,
+            AgentFedCredentialProvider::NAME,
+            ApiKeyProvider::NAME,
+            BasicAuthProvider::NAME,
+        ],
+        ..WiringContract::UNRESTRICTED
+    }
+};

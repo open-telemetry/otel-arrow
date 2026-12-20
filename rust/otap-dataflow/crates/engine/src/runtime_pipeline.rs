@@ -16,7 +16,7 @@ use crate::completion_emission_metrics::{
 use crate::context::PipelineContext;
 use crate::control::{
     ControlSenders, Controllable, NodeControlMsg, PipelineCompletionMsgReceiver,
-    PipelineCompletionMsgSender, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
+    PipelineCompletionMsgSender, RuntimeControlMsg, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
 };
 use crate::entity_context::{
     NodeTaskContext, NodeTelemetryGuard, NodeTelemetryHandle, instrument_with_node_context,
@@ -495,7 +495,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         control_plane_metrics_flush_interval: Duration,
         memory_pressure_rx: watch::Receiver<MemoryPressureChanged>,
         runtime_ctrl_msg_tx: RuntimeCtrlMsgSender<PData>,
-        runtime_ctrl_msg_rx: RuntimeCtrlMsgReceiver<PData>,
+        mut runtime_ctrl_msg_rx: RuntimeCtrlMsgReceiver<PData>,
         pipeline_completion_msg_tx: PipelineCompletionMsgSender<PData>,
         pipeline_completion_msg_rx: PipelineCompletionMsgReceiver<PData>,
     ) -> Result<Vec<()>, Error> {
@@ -583,17 +583,34 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             return Err(barrier_err);
         }
 
-        // TODO: make the readiness gate interruptible by an operator stop.
-        // `wait_all_ready` blocks here (bounded by each probe's timeout) before
-        // the runtime control-message manager is spawned, so a shutdown request
-        // that arrives during startup is only handled once the gate resolves or
-        // times out. With a long timeout override this can delay an operator
-        // stop. Plumbing the runtime control receiver into this wait is a
-        // follow-up; today the per-probe timeout bounds the worst-case wait.
-        if let Err(readiness_err) = rt.block_on(extension_lifecycle.wait_all_ready()) {
-            extension_lifecycle.initiate_shutdown(Some("extension readiness gate failed"));
-            rt.block_on(extension_lifecycle.drain_until_deadline());
-            return Err(readiness_err);
+        // Before nodes start, only the controller can send runtime control.
+        // Prefer an admitted stop to readiness: a late probe must not start
+        // consumers after their shared providers have begun draining.
+        let readiness = rt.block_on(async {
+            tokio::select! {
+                biased;
+                message = runtime_ctrl_msg_rx.recv() => match message {
+                    Ok(RuntimeControlMsg::Shutdown { deadline, reason }) => Ok(Some((deadline, reason))),
+                    _ => Err(Error::InternalError {
+                        message: "unexpected runtime control before node startup".into(),
+                    }),
+                },
+                result = extension_lifecycle.wait_all_ready() => result.map(|()| None),
+            }
+        });
+        match readiness {
+            Ok(None) => {}
+            Ok(Some((deadline, reason))) => {
+                terminal_metrics_deadline.record(deadline);
+                extension_lifecycle.initiate_shutdown_until(Some(&reason), deadline);
+                rt.block_on(extension_lifecycle.drain_until_deadline());
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                extension_lifecycle.initiate_shutdown(Some("extension readiness gate failed"));
+                rt.block_on(extension_lifecycle.drain_until_deadline());
+                return Err(error);
+            }
         }
 
         let mut control_senders = ControlSenders::default();

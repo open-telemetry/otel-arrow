@@ -200,7 +200,7 @@ pub static OTLP_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     },
     work_coordinators: None,
     context_declarations: None,
-    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
+    wiring_contract: super::OTLP_WIRING,
     validate_config,
 };
 

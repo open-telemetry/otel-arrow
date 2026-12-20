@@ -724,8 +724,7 @@ async fn chunked_oversized_body_malformed_json_and_request_timeout_are_rejected(
 fn factory_is_registered_with_bearer_token_provider_capability() {
     assert_eq!(GCP_AUTH_EXTENSION.name, GCP_AUTH_URN);
     let caps = GCP_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("capabilities registered");
     assert!(
         caps.shared.contains(&"bearer_token_provider"),

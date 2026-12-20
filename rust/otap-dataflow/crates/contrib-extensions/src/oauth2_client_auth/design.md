@@ -91,8 +91,8 @@ standard OAuth 2.0 endpoints rather than Azure identity flows.
 | Execution model | `Active + Shared`. Shared serves both `require_shared()` and `require_local()` consumers via the macro's local fallback; Active drives the background refresh loop. |
 | Startup gating | Opt into the engine readiness probe; `signal_ready()` after the first token publish so the engine holds data-path node startup until a token exists (bounded by the probe timeout). |
 | Sharing model | All state behind `Arc<Inner>`; every clone (consumers + background task) observes one token cache. At pipeline scope this is per pipeline instance (per core). |
-| Token cache | `tokio::sync::watch<Option<BearerToken>>` - lock-free fast-path read + pub/sub for `token_stream()`. |
-| Slow-path coalescing | An async `fetch_lock` with double-checked caching so concurrent cache-miss callers - and the background refresh - share one in-flight token request. |
+| Token cache | `tokio::sync::watch<Option<BearerToken>>` for cached reads and `token_stream()` subscriptions. |
+| Slow-path coalescing | The provider loop handles both scheduled refreshes and cache misses, with one acquisition in flight and one queued request per instance. |
 | Grant types | `client_credentials` (client secret) and `jwt-bearer` (RFC 7523 section 2.1 authorization grant; the signed JWT is sent as the `assertion` parameter). |
 | Credential rotation | `client_id` / `client_secret` / signing key may be supplied inline or via `*_file` paths re-read on each acquisition; the file form takes precedence. |
 | Refresh tuning | `expiry_buffer` is user-configurable; the usability margin, min cadence, refresh jitter, and exponential-backoff-with-jitter retry are fixed constants. |
@@ -145,18 +145,17 @@ flowchart LR
    schedules the next refresh `expiry_buffer` ahead of expiry. After the first
    successful publish it calls `signal_ready()`, releasing the engine's readiness
    gate so the data path starts with a warm cache.
-3. **Fast-path read.** `get_token()` returns the cached token with no lock or
-   round-trip as long as it is still *usable* - outside the small
+3. **Fast-path read.** `get_token()` returns the cached token without contacting
+   the provider loop as long as it is still *usable* - outside the small
    `TOKEN_USABLE_MARGIN` (30s) before expiry. This margin is separate from, and
    much smaller than, the `expiry_buffer` refresh window, so a stalled background
    refresh (e.g. an IdP outage) keeps serving a still-valid token instead of
    failing export minutes early.
-4. **Slow-path read.** On a cache miss (before the first refresh, or once the
-   token enters the usability margin), `get_token()` takes the `fetch_lock`,
-   double-checks the cache, and issues a single coalesced token request. A
-   negative cache short-circuits this: after a failure within
-   `TOKEN_REFRESH_RETRY_SECS`, it returns a throttle error and lets the
-   background loop retry on its own cadence.
+4. **Slow-path read.** Once started, the provider owns token acquisition on
+   its declaration runtime. A caller waits for a request slot and rechecks
+   the cache before asking for a refresh. Cancelling that caller drops its
+   reply, not the provider's acquisition. Other callers can use the published
+   token or receive a throttle error during the failure cooldown.
 5. **Stream.** `token_stream()` subscribes to the `watch` channel and yields each
    subsequent published token; the initial `None` is filtered out.
 
@@ -184,7 +183,8 @@ struct Inner<S, M> {
     expiry_buffer: Duration,                          // refresh skew (configurable here)
     tx: watch::Sender<Option<BearerToken>>,           // token cache + pub/sub
     cap_err: CapabilityErrorSource<BearerTokenProviderCap>,
-    fetch_lock: tokio::sync::Mutex<()>,               // coalesce slow-path fetches
+    fetch_lock: tokio::sync::Mutex<()>,               // serialize with pre-start fetches
+    requests: OnceLock<mpsc::Sender<RefreshReply<BearerToken>>>,
     failures: std::sync::Mutex<FailureState>,         // negative cache: throttle slow-path retries
     metrics: std::sync::Mutex<TokenProviderMetricsTracker<M>>,
 }
@@ -347,8 +347,8 @@ TLS relies on the process-wide `rustls` crypto provider described under
 ## Refresh Loop
 
 `start()` runs a `select!` loop with two arms. The loop is the shared one in
-`crate::common::token_refresh`, so it is literally the same code the Azure extension
-runs (control channel + refresh timer); only the `TokenSource` acquisition call
+`crate::common::background_refresh` used by the Azure extension;
+only the `TokenSource` acquisition call
 and the `expiry_buffer` value differ:
 
 1. **Control channel** (`ctrl.recv()`): `Shutdown` returns the final metric
@@ -357,14 +357,11 @@ and the `expiry_buffer` value differ:
    in flight, so a shutdown arriving mid-acquisition cancels the in-progress
    token call rather than letting a slow request run past the shutdown deadline,
    and telemetry flushes are serviced without interrupting a refresh.
-2. **Refresh timer** (`sleep_until(next_refresh)`), which first fires
-   immediately on startup:
-   - On tick: note the current `watch` version, then take the `fetch_lock` (the
-     same one the slow-path `get_token` uses). Coalesce onto a concurrent
-     acquisition only if a slow-path `get_token` published a new usable token
-     while we waited for the lock (the `watch` version changed); otherwise
-     acquire a new token. A merely still-valid token is not reused, so the
-     planned early refresh is not deferred.
+2. **Refresh timer or cache miss.** The timer first fires on startup.
+   - Recheck the cache for queued requests. A scheduled refresh must still
+     replace a usable token ahead of expiry. The fetch lock and `watch`
+     version let the loop reuse a token published by a concurrent pre-start
+     caller while the loop was waiting for the lock.
    - On success: publish with `send_replace` (updates the cache regardless of
      subscriber count), clear the shared `FailureState` (both the failure instant
      and the consecutive-failure streak), then compute `next_refresh` from
@@ -554,7 +551,7 @@ pub static OAUTH2_CLIENT_AUTH_EXTENSION: ExtensionFactory = ExtensionFactory {
     name: OAUTH2_CLIENT_AUTH_URN,
     description: "Active+Shared extension exposing BearerTokenProvider via OAuth 2.0 client credentials",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: OAuth2ClientAuthExtension => [BearerTokenProvider]
     )),
     create,
@@ -580,25 +577,21 @@ effect.
   transit; production must use `https://` (see
   [Token-endpoint TLS](#token-endpoint-tls)). A `timeout` bounds each request so
   a hung endpoint cannot stall refresh.
-- **Endpoint protection.** Slow-path fetch coalescing (`fetch_lock`) prevents
+- **Endpoint protection.** Coalescing cache misses prevents
   request stampedes against the token endpoint on cache misses.
 - **Least privilege.** The extension requests exactly the configured `scopes`.
 
 ## Performance Considerations
 
-- **No hot-path token calls.** Steady-state `get_token()` is a lock-free read of
-  the `watch` cache; token-endpoint round-trips happen only on the background
-  loop or on a cold cache miss.
-- **No data-path locks.** Shared state is `Arc`-wrapped; the only locks are the
-  async `fetch_lock` (slow path only) and the short metrics `Mutex` (never held
-  across `.await`).
+- **Cached reads.** `get_token()` clones the token under a short `watch` read
+  guard. A hit takes no fetch lock and sends no cross-runtime request.
 - **Per-core instantiation.** At pipeline scope the extension is instantiated per
   pipeline instance (per core), consistent with the Phase 1 sharing-boundary
   rule. The cache, refresh loop, and token acquisitions **replicate per core**:
   on an N-core deployment a single-exporter pipeline yields N caches, N refresh
   loops, and N independent token fetches. The `shared` model only collapses
   duplication *within* a core, not across cores. So slow-path coalescing
-  (`fetch_lock`) bounds the startup thundering herd to N concurrent acquisitions
+  bounds the startup thundering herd to N concurrent acquisitions
   (one per core) but does not eliminate it; the per-core jitter and backoff (see
   [Refresh Loop](#refresh-loop)) keep those uncoordinated loops from realigning.
   Declare the extension at group or engine scope to share one cache and

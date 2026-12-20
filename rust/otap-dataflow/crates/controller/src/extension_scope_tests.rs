@@ -15,7 +15,7 @@ use otel_arrow_dfe_engine::testing::capability::no_op_stateless::{
 use otel_arrow_dfe_engine::work_coordinator::{
     CoordinatorDeclaration, CoordinatorError, CoordinatorRuntime, WorkCoordinator, WorkProtocol,
 };
-use otel_arrow_dfe_engine::{ExtensionFactory, extension_capabilities};
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind, extension_capabilities};
 use std::cell::RefCell;
 
 // Only the test's current-thread LocalSet runs host lifecycle callbacks. The
@@ -224,7 +224,7 @@ static FACTORY: PipelineFactory<()> = PipelineFactory::new(
         name: "urn:test:extension:provider",
         description: "Shared provider for live-control tests",
         documentation_url: "",
-        capabilities: Some(extension_capabilities!(shared: Provider => [NoOpStateless])),
+        kind: ExtensionKind::Provider(extension_capabilities!(shared: Provider => [NoOpStateless])),
         create: provider_create,
         validate_config: test_validate_config,
     }],

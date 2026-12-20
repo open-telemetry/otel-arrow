@@ -54,7 +54,7 @@ fn check_binding(example: &str, factory: &ReceiverFactory<OtapPdata>) {
     .expect("AKV factory constructs offline");
     let mut registry = CapabilityRegistry::new();
     bundle
-        .register_into(extension_factory.capabilities.as_ref(), &mut registry)
+        .register_into(extension_factory.capabilities(), &mut registry)
         .expect("AKV BasicAuthProvider registers");
     let known = HashSet::from(["database-credentials".into()]);
     let bindings = serde_json::from_value(pipeline["nodes"]["database"]["capabilities"].clone())

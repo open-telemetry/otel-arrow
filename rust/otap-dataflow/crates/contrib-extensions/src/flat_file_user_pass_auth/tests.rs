@@ -207,8 +207,7 @@ fn factory_is_registered_with_capability() {
         FLAT_FILE_USER_PASS_AUTH_URN
     );
     let capabilities = FLAT_FILE_USER_PASS_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("active extension advertises capabilities");
     assert!(
         capabilities.shared.contains(&"basic_auth_provider"),
