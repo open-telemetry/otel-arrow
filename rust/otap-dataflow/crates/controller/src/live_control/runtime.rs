@@ -1988,7 +1988,7 @@ impl<
 
     /// Sends shutdown to one instance and releases the retained control sender.
     pub(super) fn request_instance_shutdown(
-        &self,
+        self: &Arc<Self>,
         deployed_key: &DeployedPipelineKey,
         timeout_secs: u64,
         reason: &str,
@@ -1999,12 +1999,16 @@ impl<
 
     /// Sends shutdown with an absolute drain deadline.
     pub(super) fn request_instance_shutdown_until(
-        &self,
+        self: &Arc<Self>,
         deployed_key: &DeployedPipelineKey,
         drain_deadline: Instant,
         reason: &str,
     ) -> Result<(), String> {
-        let (sender, drain_deadline) = {
+        let key = PipelineKey::new(
+            deployed_key.pipeline_group_id.clone(),
+            deployed_key.pipeline_id.clone(),
+        );
+        let (sender, drain_deadline, coordinator) = {
             let mut state = self
                 .state
                 .lock()
@@ -2027,6 +2031,17 @@ impl<
                 RuntimeInstanceLifecycle::Active => {}
             }
 
+            // Only a new failure of this committed deployment can miss the
+            // claim below. Do not restart a previously expired retry budget.
+            let coordinator = instance.coordinator_owner.as_ref().and_then(|owner| {
+                let deployment = state.coordinator_deployment(&key)?;
+                let current = &deployment.work_coordinators;
+                (deployment.baseline_generation == deployed_key.deployment_generation
+                    && owner.ptr_eq(&Arc::downgrade(current))
+                    && current.failure.get().is_none())
+                .then(|| Arc::clone(current))
+            });
+
             // Claim the sender and publish the deadline together so a global
             // snapshot cannot dispatch a second stop or shorten this drain.
             let deadline = state
@@ -2044,13 +2059,10 @@ impl<
                 return Ok(());
             };
             instance.drain_deadline = Some(deadline);
-            (sender, deadline)
+            (sender, deadline, coordinator)
         };
 
-        self.quiesce_work_coordinators(Some(&PipelineKey::new(
-            deployed_key.pipeline_group_id.clone(),
-            deployed_key.pipeline_id.clone(),
-        )));
+        self.quiesce_work_coordinators(Some(&key));
         if let Err(err) = sender.try_send_shutdown(drain_deadline, reason.to_owned()) {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let global = state.global_shutdown_deadline;
@@ -2069,6 +2081,21 @@ impl<
                         deadline,
                         "global shutdown",
                     );
+                } else if let Some(owner) = coordinator
+                    && let Some(reason) = owner.failure.get()
+                    && instance
+                        .coordinator_owner
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&owner)))
+                {
+                    drop(state);
+                    self.dispatch_coordinator_shutdown(CoordinatorShutdown {
+                        owner: Arc::downgrade(&owner),
+                        key: deployed_key.clone(),
+                        sender,
+                        deadline: Instant::now() + COORDINATOR_DRAIN_TIMEOUT,
+                        reason: reason.clone(),
+                    });
                 } else {
                     instance.control_sender = Some(sender);
                 }
@@ -2186,7 +2213,7 @@ impl<
 
     /// Requests shutdown for one instance and waits until it exits.
     pub(super) fn shutdown_instance(
-        &self,
+        self: &Arc<Self>,
         deployed_key: &DeployedPipelineKey,
         timeout_secs: u64,
         reason: &str,
