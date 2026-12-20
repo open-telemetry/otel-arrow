@@ -36,6 +36,14 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     return DiscardOutcome::KeepAll(execution_context);
                 }
                 ResolvedLogicalValue::Array { values, .. } => {
+                    if values.true_count() == values.len() {
+                        execution_context.add_diagnostic_if_enabled(
+                            ColumnarEngineDiagnosticLevel::Verbose,
+                            discard,
+                            || "All records included".into(),
+                        );
+                        return DiscardOutcome::KeepAll(execution_context);
+                    }
                     let (records, local_variables) = execution_context.into_parts();
                     return DiscardOutcome::Filter(PendingDiscard {
                         state: records.expect("has records").into(),
@@ -83,7 +91,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         factory.filter(&mut state, batches, &keep_rows);
 
         let batches: &'r [Option<RecordBatch>; BATCH_SIZE] = batches;
-        let new_records = factory.create(None, batches);
+        let new_records = factory.create(Some(state), batches);
         let remaining_count = new_records.len();
         let dropped_count = *current_batch_record_count - remaining_count;
         *current_batch_record_count = remaining_count;
@@ -104,6 +112,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashMap;
 
     use arrow::array::{AsArray, Int64Array, StringArray};
@@ -113,6 +122,63 @@ mod tests {
     use crate::test_helpers::*;
 
     use super::*;
+
+    #[derive(Default)]
+    struct TrackingFactory {
+        created_state_row_count: Cell<Option<usize>>,
+        filter_calls: Cell<usize>,
+        apply_calls: Cell<usize>,
+    }
+
+    impl ColumnarRecordsFactory<2> for TrackingFactory {
+        type Records<'pipeline, 'record> = TestRecords<'pipeline>;
+        type State<'pipeline> = TestRecords<'pipeline>;
+
+        fn create<'pipeline, 'record>(
+            &self,
+            state: Option<Self::State<'pipeline>>,
+            batches: &'record [Option<RecordBatch>; 2],
+        ) -> Self::Records<'pipeline, 'record> {
+            self.created_state_row_count
+                .set(state.as_ref().map(|records| records.len()));
+            TestRecordsFactory {}.create(state, batches)
+        }
+
+        fn filter<'pipeline>(
+            &self,
+            state: &mut Self::State<'pipeline>,
+            batches: &mut [Option<RecordBatch>; 2],
+            filter: &BooleanArray,
+        ) {
+            self.filter_calls.set(self.filter_calls.get() + 1);
+            TestRecordsFactory {}.filter(state, batches, filter);
+            *state = TestRecords::from_batches(batches);
+        }
+
+        fn apply<'pipeline, T: ColumnarEngineDiagnosticReceiver<'pipeline>>(
+            &self,
+            diagnostic_receiver: &T,
+            expression: &'pipeline dyn Expression,
+            state: &mut Self::State<'pipeline>,
+            batches: &mut [Option<RecordBatch>; 2],
+        ) {
+            self.apply_calls.set(self.apply_calls.get() + 1);
+            TestRecordsFactory {}.apply(diagnostic_receiver, expression, state, batches);
+        }
+    }
+
+    fn push_with_tracking_factory<'a>(
+        batch: &mut ColumnarEngineBatch<'a, 2>,
+        factory: &TrackingFactory,
+        mut records: TestRecords<'a>,
+    ) {
+        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+            batch.engine.diagnostic_level,
+            &batch.diagnostics,
+        );
+        let diagnostic_receiver = receiver.bind(batch.engine.get_pipeline());
+        batch.push_records(factory, records.take_batches(&diagnostic_receiver));
+    }
 
     /// Scenario: Two row-wise discard predicates read the same initialized global cutoff.
     /// Guarantees: The cutoff remains visible after the first filter, so only IDs below it survive.
@@ -208,6 +274,77 @@ mod tests {
         assert_eq!(results.included_record_count, 0);
         assert_eq!(results.dropped_record_count, 2);
         assert!(results.included_batches.is_empty());
+    }
+
+    /// Scenario: A row-wise discard filters records while rebuilding the factory's records.
+    /// Guarantees: The factory receives its filtered state when creating records for the surviving rows.
+    #[test]
+    fn test_engine_discard_reuses_filtered_factory_state() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::EqualTo(EqualToLogicalExpression::new(
+                    QueryLocation::new_fake(),
+                    ScalarExpression::Source(source(&["ids"])),
+                    integer(20),
+                    false,
+                )),
+            ),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let factory = TrackingFactory::default();
+        let mut batch = engine.begin_batch();
+        push_with_tracking_factory(
+            &mut batch,
+            &factory,
+            TestRecords::new().with_ids(Int64Array::from(vec![20, 10])),
+        );
+        let results = batch.flush();
+
+        assert_eq!(results.included_record_count, 1);
+        assert_eq!(results.dropped_record_count, 1);
+        assert_eq!(factory.created_state_row_count.get(), Some(1));
+    }
+
+    /// Scenario: A discard predicate produces an all-true keep mask between two pending source writes.
+    /// Guarantees: The no-op discard avoids filtering and rebuilding records, while both writes reach output.
+    #[test]
+    fn test_engine_all_true_discard_mask_skips_filter_round_trip() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Source(source(&["before"])),
+        ));
+        pipeline.push_expression(DataExpression::Discard(
+            DiscardDataExpression::new(QueryLocation::new_fake()).with_predicate(
+                LogicalExpression::Scalar(ScalarExpression::Source(source(&["flag"]))),
+            ),
+        ));
+        pipeline.push_expression(set(
+            integer(8),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let factory = TrackingFactory::default();
+        let mut batch = engine.begin_batch();
+        push_with_tracking_factory(
+            &mut batch,
+            &factory,
+            TestRecords::new().with_values(HashMap::from([(
+                "flag".into(),
+                build_dictionary(vec![Some(0), Some(0)], vec![ValueOrRef::Boolean(false)]),
+            )])),
+        );
+        let results = batch.flush();
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 0);
+        assert_eq!(factory.created_state_row_count.get(), None);
+        assert_eq!(factory.filter_calls.get(), 0);
+        assert_eq!(factory.apply_calls.get(), 1);
+        let records = only_records(&results);
+        assert_attribute(records, "before", &[Some("7"), Some("7")]);
+        assert_attribute(records, "after", &[Some("8"), Some("8")]);
     }
 
     /// Scenario: A nullable row-wise discard mask contains no true entries.
