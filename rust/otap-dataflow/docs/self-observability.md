@@ -241,7 +241,8 @@ is declared, not which pipeline uses it. An `engine` host leaves the pipeline
 attributes at their defaults. A `group` host sets only `pipeline.group.id`.
 A `pipeline` host sets the full pipeline identity. Engine and group hosts
 always report `extension.variant` as `shared`; a pipeline host can report
-`local` or `shared`.
+`local` or `shared`. InfluxDB line protocol omits tags with empty values, so
+`pipeline.id` is absent for both engine and group hosts.
 
 ## Metrics reference
 
