@@ -19,7 +19,7 @@ use crate::{
     logical_expressions::execute_logical_expression,
     resolved_value::*,
     scalars::execute_scalar_expression,
-    selection::capture_selector_values,
+    selection::{CapturedSelectionPath, capture_selector_values},
     *,
 };
 
@@ -334,20 +334,24 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                             }
                                         };
 
-                                    let path = match capture_selector_values(
-                                        &execution_context,
-                                        s.get_value_accessor().get_selectors(),
-                                    ) {
-                                        Ok(p) => p,
-                                        Err(()) => {
-                                            execution_context.add_diagnostic_if_enabled(
-                                                ColumnarEngineDiagnosticLevel::Warn,
-                                                s,
-                                                || "Destination path could not be resolved".into(),
-                                            );
-                                            continue;
-                                        }
-                                    };
+                                    let CapturedSelectionPath { path, .. } =
+                                        match capture_selector_values(
+                                            &execution_context,
+                                            s.get_value_accessor().get_selectors(),
+                                        ) {
+                                            Ok(p) => p,
+                                            Err(()) => {
+                                                execution_context.add_diagnostic_if_enabled(
+                                                    ColumnarEngineDiagnosticLevel::Warn,
+                                                    s,
+                                                    || {
+                                                        "Destination path could not be resolved"
+                                                            .into()
+                                                    },
+                                                );
+                                                continue;
+                                            }
+                                        };
 
                                     if path.is_empty() {
                                         execution_context.add_diagnostic_if_enabled(
@@ -403,7 +407,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                 MutableValueExpression::Variable(v) => {
                                     let variable_name = v.get_name().get_value();
 
-                                    let path = match capture_selector_values(
+                                    let CapturedSelectionPath {
+                                        path,
+                                        first_dictionary_key_info,
+                                    } = match capture_selector_values(
                                         &execution_context,
                                         v.get_value_accessor().get_selectors(),
                                     ) {
@@ -456,31 +463,64 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                                             Some(v) => v,
                                         };
 
+                                        let receiver = ColumnarEngineDiagnosticReceiverImpl::new(
+                                            diagnostic_level,
+                                            &self.diagnostics,
+                                        );
                                         match variable {
-                                        ResolvedSingleOrDictionaryValue::Single(v) => {
-                                            match value {
-                                                ResolvedSingleOrDictionaryValue::Single(value) => v.with_value_and_path(
-                                                    &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
-                                                    &path,
-                                                    value
-                                                ),
-                                                ResolvedSingleOrDictionaryValue::Dictionary(value) => {
-                                                    *variable = ResolvedSingleOrDictionaryValue::Dictionary(v.clone().into_dictionary(value.keys().data_type(), value.keys().len()).with_values_and_path(
-                                                        &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
-                                                        None,
-                                                        &path,
-                                                        &value))
+                                            ResolvedSingleOrDictionaryValue::Single(current) => {
+                                                let replacement = match value {
+                                                    ResolvedSingleOrDictionaryValue::Single(
+                                                        value,
+                                                    ) => {
+                                                        if let Some((key_type, row_count)) =
+                                                            first_dictionary_key_info
+                                                        {
+                                                            Some(value.into_dictionary(
+                                                                key_type, row_count,
+                                                            ))
+                                                        } else {
+                                                            current.with_value_and_path(
+                                                                &receiver, &path, value,
+                                                            );
+                                                            None
+                                                        }
+                                                    }
+                                                    ResolvedSingleOrDictionaryValue::Dictionary(
+                                                        value,
+                                                    ) => Some(value),
+                                                };
+                                                if let Some(replacement) = replacement {
+                                                    let current = current.clone().into_dictionary(
+                                                        replacement.keys().data_type(),
+                                                        replacement.len(),
+                                                    );
+                                                    *variable =
+                                                        ResolvedSingleOrDictionaryValue::Dictionary(
+                                                            current.with_values_and_path(
+                                                                &receiver,
+                                                                None,
+                                                                &path,
+                                                                &replacement,
+                                                            ),
+                                                        );
                                                 }
                                             }
+                                            ResolvedSingleOrDictionaryValue::Dictionary(
+                                                current,
+                                            ) => {
+                                                let replacement = value.into_dictionary(
+                                                    current.keys().data_type(),
+                                                    current.len(),
+                                                );
+                                                *current = current.clone().with_values_and_path(
+                                                    &receiver,
+                                                    None,
+                                                    &path,
+                                                    &replacement,
+                                                );
+                                            }
                                         }
-                                        ResolvedSingleOrDictionaryValue::Dictionary(d) => {
-                                            *d = d.clone().with_values_and_path(
-                                                &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
-                                                None,
-                                                &path,
-                                                &value.into_dictionary(d.keys().data_type(), d.keys().len()))
-                                        }
-                                    };
                                     }
 
                                     execution_context.add_diagnostic_if_enabled(
@@ -1163,6 +1203,54 @@ mod tests {
         assert_attribute(records, "id", &[Some("20"), Some("10")]);
         assert_attribute(records, "flag", &[Some("8"), Some("8")]);
         assert_attribute(records, "replacement", &[Some("9"), Some("9")]);
+    }
+
+    /// Scenario: A scalar is assigned into a local map using a different source key for each row.
+    /// Guarantees: The write updates only each row's selected map entry and preserves other rows' entries as null.
+    #[test]
+    fn test_engine_sets_scalar_on_dictionary_selected_local_path() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_expression(set(
+            ScalarExpression::Static(StaticScalarExpression::Map(MapScalarExpression::new(
+                QueryLocation::new_fake(),
+                HashMap::new(),
+            ))),
+            MutableValueExpression::Variable(variable("local", &[])),
+        ));
+        let dynamic_destination = VariableScalarExpression::new(
+            QueryLocation::new_fake(),
+            StringScalarExpression::new(QueryLocation::new_fake(), "local"),
+            ValueAccessor::new_with_selectors(vec![ScalarExpression::Source(source(&["key"]))]),
+        );
+        pipeline.push_expression(set(
+            integer(7),
+            MutableValueExpression::Variable(dynamic_destination),
+        ));
+        for key in ["left", "right"] {
+            pipeline.push_expression(set(
+                ScalarExpression::Variable(variable("local", &[key])),
+                MutableValueExpression::Source(source(&[key])),
+            ));
+        }
+
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let keys = build_dictionary(
+            vec![Some(0), Some(1), Some(0), Some(1)],
+            ["left", "right"]
+                .into_iter()
+                .map(|value| ValueOrRef::String(StringValueOrRef::new_ref(value)))
+                .collect(),
+        );
+        let results = run_records(
+            &engine,
+            TestRecords::new().with_values(HashMap::from([("key".into(), keys)])),
+        );
+
+        assert_eq!(results.included_record_count, 4);
+        assert_eq!(results.dropped_record_count, 0);
+        let records = only_records(&results);
+        assert_attribute(records, "left", &[Some("7"), None, Some("7"), None]);
+        assert_attribute(records, "right", &[None, Some("7"), None, Some("7")]);
     }
 
     /// Scenario: Two pushes read an initialized global, shadow it with a per-row local, and read the local.
