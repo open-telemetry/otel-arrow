@@ -11,7 +11,7 @@ component: pipeline
 note: Fix the Parquet exporter associating logs, spans and metrics with another batch's resource or scope attributes when batches share a partition.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [399]
+issues: [5230]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
