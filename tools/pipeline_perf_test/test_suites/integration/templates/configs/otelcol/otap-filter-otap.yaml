@@ -17,10 +17,8 @@ exporters:
 processors:
   filter:
     error_mode: ignore
-    logs:
-      log_record:
-        # Keep only records whose ios.app.state is "active"; drop all others.
-        - 'attributes["ios.app.state"] != "active"'
+    log_conditions:
+      - 'log.attributes["ios.app.state"] != "active"'
 
 service:
   telemetry:
