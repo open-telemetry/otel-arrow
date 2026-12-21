@@ -941,10 +941,11 @@ pub(super) fn run(
     }
     #[cfg(test)]
     {
-        endpoint.test_clock = probe
-            .as_ref()
-            .and_then(|p| p.sync_clock.as_ref())
-            .map(|clock| clock.now.clone());
+        if let Some(clock) = probe.as_ref().and_then(|p| p.sync_clock.as_ref()) {
+            let now = clock.now.clone();
+            scheduler.set_monotonic_clock(Box::new(move || *now.borrow()));
+            endpoint.test_clock = Some(clock.now.clone());
+        }
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
     let mut next_tracked = 0u64;
@@ -1005,6 +1006,8 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
+        // Refresh after checkpoint sync/apply so slow fsync does not carry pre-I/O time into this turn.
+        let now = worker_now();
         let admission_needs_empty_window =
             pending.as_ref().is_some_and(Pending::needs_empty_window);
         set_discovery_blocked(
