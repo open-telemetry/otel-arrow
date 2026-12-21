@@ -1512,6 +1512,10 @@ attributes:
       value: collect
       brief: Collecting query sample failed.
       stability: development
+    - id: counter_add
+      value: counter_add
+      brief: '`counter-add`: adds to a named guest counter.'
+      stability: development
     - id: created
       value: created
       brief: A file was created.
@@ -1543,6 +1547,18 @@ attributes:
     - id: flush_successes
       value: flush_successes
       brief: A flush completed successfully.
+      stability: development
+    - id: get_config
+      value: get_config
+      brief: '`get-config`: returns the plugin configuration blob.'
+      stability: development
+    - id: get_output_info
+      value: get_output_info
+      brief: '`get-output-info`: returns connected output ports.'
+      stability: development
+    - id: log
+      value: log
+      brief: '`log`: forwards a guest log message to host telemetry.'
       stability: development
     - id: open
       value: open
@@ -1826,8 +1842,16 @@ attributes:
 - key: reason
   type:
     members:
+    - id: accepted
+      value: accepted
+      brief: The host served the call.
+      stability: development
     - id: body
       value: body
+      stability: development
+    - id: cardinality_limit
+      value: cardinality_limit
+      brief: Accepting the name would exceed the host's distinct-counter bound.
       stability: development
     - id: conversion_error
       value: conversion_error
@@ -1901,6 +1925,10 @@ attributes:
       value: mixed_batch
       brief: NACKed because the batch contained mixed destinations.
       stability: development
+    - id: name_too_long
+      value: name_too_long
+      brief: The counter name exceeded the host's maximum name length.
+      stability: development
     - id: named_route
       value: named_route
       brief: Routed to a named port.
@@ -1944,6 +1972,10 @@ attributes:
     - id: queue_full
       value: queue_full
       brief: The topic queue was full and the configured policy dropped the publish.
+      stability: development
+    - id: rate_limit
+      value: rate_limit
+      brief: The shared token-bucket rate limiter was empty.
       stability: development
     - id: retry_limit
       value: retry_limit
@@ -1994,6 +2026,10 @@ attributes:
     - id: topic_id_exhausted
       value: topic_id_exhausted
       brief: The receiver exhausted the compact topic ID space used in acknowledgement routing.
+      stability: development
+    - id: unavailable
+      value: unavailable
+      brief: Output wiring is not available in the current guest phase.
       stability: development
     - id: unknown_topic
       value: unknown_topic

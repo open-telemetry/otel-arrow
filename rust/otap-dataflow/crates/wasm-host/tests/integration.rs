@@ -724,15 +724,14 @@ async fn wasm_runner_observable_telemetry() {
             ("flow.output.messages", ports.len() as u64),
             ("flow.output.items", 2 * ports.len() as u64),
             ("flow.dropped.items", if ports.is_empty() { 2 } else { 0 }),
+            (
+                "processor.wasm_processor.dropped.items",
+                if ports.is_empty() { 2 } else { 0 },
+            ),
             ("node.input.messages", 1),
             ("node.input.items", 2),
             ("node.output.messages", ports.len() as u64),
             ("node.output.items", 2 * ports.len() as u64),
-            ("processor.wasm_processor.pdata.records.records.in", 2),
-            (
-                "processor.wasm_processor.pdata.records.records.out",
-                2 * ports.len() as u64,
-            ),
         ] {
             assert_eq!(
                 counter(&metrics, name, &signal),
@@ -818,6 +817,27 @@ async fn wasm_runner_counts_drops_after_decoding_uncountable_payload() {
         counter(&metrics, "flow.dropped.items", &[("signal", "logs")]),
         2
     );
+}
+
+/// Scenario: Node and flow telemetry are disabled, and the guest drops a two-record logs input.
+/// Guarantees: The processor's own dropped-item counter still reports both records, while the opt-in flow metric stays empty.
+#[tokio::test]
+async fn wasm_runner_counts_drops_without_flow_telemetry() {
+    let path = build_test_guest_wasm();
+    let (mut h, registry) = running_guest(&path, &[], false);
+    h.input
+        .send(logs_with_severities(&["ERROR", "INFO"]))
+        .unwrap();
+    assert!(futures::poll!(&mut h.runner).is_pending());
+    assert!(futures::poll!(&mut h.dispatcher).is_pending());
+
+    let metrics = finish_running(h, &registry).await;
+    let signal = [("signal", "logs")];
+    assert_eq!(
+        counter(&metrics, "processor.wasm_processor.dropped.items", &signal),
+        2
+    );
+    assert_eq!(counter(&metrics, "flow.dropped.items", &signal), 0);
 }
 
 /// Scenario: A real guest clones encoded traces onto default, named, and repeated destinations, then one child fails.

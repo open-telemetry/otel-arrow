@@ -1,0 +1,124 @@
+file_format: definition/2
+metrics:
+- name: processor.wasm_processor.dropped.items
+  brief: 'Signal items (log records, spans, or metric data points) the guest dropped: input items minus
+    items across all outputs. Duplicated rows in other outputs can mask filtering.'
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      availability: feature = "wasm"
+- name: processor.wasm_processor.guest.counter.add.value
+  brief: Cumulative sum of values accepted through guest `counter-add` calls. Saturates at `u64::MAX`
+    for the lifetime of the plugin instance.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      recording: observed
+      availability: feature = "wasm"
+- name: processor.wasm_processor.guest.host.service.calls
+  brief: Guest `host-services` calls by operation, outcome, and reason. Refused calls are no-ops or throttled
+    responses; `rate_limit` tells a throttled plugin apart from a quiet one. Calls that trap the guest are
+    reported by `guest.process.calls` instead.
+  instrument: counter
+  unit: '{call}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: operation
+    requirement_level: recommended
+  - ref: outcome
+    requirement_level: recommended
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      availability: feature = "wasm"
+- name: processor.wasm_processor.guest.log.message.truncated
+  brief: Number of guest `log` messages truncated to the host's maximum retained length before being forwarded
+    to telemetry.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      availability: feature = "wasm"
+- name: processor.wasm_processor.guest.process.calls
+  brief: Guest `process` calls by terminal outcome. A call fails when the guest errors, traps, or returns
+    outputs that cannot be routed.
+  instrument: counter
+  unit: '{call}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      availability: feature = "wasm"
+- name: processor.wasm_processor.kernel.calls
+  brief: Total host kernel invocations dispatched by the guest.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.wasm_processor
+      availability: feature = "wasm"
