@@ -42,8 +42,7 @@ use otel_arrow_dfe_pdata::schema::consts;
 use crate::error::{Error, Result};
 use crate::pipeline::expr::bitmap::combine_scope;
 use crate::pipeline::expr::join::{
-    AttributeToDifferentAttributeJoin, AttributeToSameAttributeJoin, JoinExec, JoinInput, join,
-    multi_join,
+    AttributeToSameAttributeJoin, JoinExec, JoinInput, join, multi_join,
 };
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
@@ -379,10 +378,18 @@ pub(super) fn join_and_eval_value(
                                         otap_batch,
                                     )?;
                                 }
-                                None if default_null_children => {
-                                    result = ScopedValue::new_scalar(ScalarValue::Null);
+                                None => {
+                                    // Target parent ID column is missing or contains nulls; fall
+                                    // back to record alignment so rows with null parent IDs still
+                                    // receive fallback values.
+                                    if let DataScope::Attribute(attrs_id, _, _)
+                                    | DataScope::AttributesAll(attrs_id) = result.scope
+                                    {
+                                        result = align_attrs_to_record(
+                                            result, attrs_id, otap_batch, eval_ctx,
+                                        )?;
+                                    }
                                 }
-                                None => return Ok(None),
                             }
                         }
                     }
@@ -1477,8 +1484,12 @@ pub(crate) fn align_value_to_record(
     ))
 }
 
-/// Extract the sorted distinct non-null parent IDs for a non-record attribute batch
-/// (`ResourceAttrs` or `ScopeAttrs`) from the root record batch.
+/// Extract the sorted distinct parent IDs for a non-record attribute batch (`ResourceAttrs` or
+/// `ScopeAttrs`) from the root record batch.
+///
+/// Returns `Ok(None)` if the ID column is absent, empty, or contains any nulls — in those cases
+/// aligning to distinct non-null parent IDs cannot represent fallback values for records whose
+/// parent ID is null, so the caller should fall back to record alignment.
 fn distinct_non_record_parent_ids(
     target_payload_type: ArrowPayloadType,
     otap_batch: &OtapArrowRecords,
@@ -1499,6 +1510,10 @@ fn distinct_non_record_parent_ids(
         }
     };
 
+    if root_rb.column_by_name(struct_name).is_none() {
+        return Ok(None);
+    }
+
     let Some(id_col) =
         get_optional_array_from_struct_array_from_record_batch(root_rb, struct_name, consts::ID)?
     else {
@@ -1515,17 +1530,18 @@ fn distinct_non_record_parent_ids(
             ),
         })?;
 
-    let mut id_bitmap = IdBitmap::new();
-    id_bitmap.populate(id_arr.iter().flatten().map(u32::from));
-    if id_bitmap.is_empty() {
+    if id_arr.is_empty() || id_arr.null_count() > 0 {
         return Ok(None);
     }
+
+    let mut id_bitmap = IdBitmap::new();
+    id_bitmap.populate(id_arr.values().iter().copied().map(u32::from));
 
     let distinct_ids = UInt16Array::from_iter_values(id_bitmap.iter().map(|id| id as u16));
     Ok(Some(Arc::new(distinct_ids)))
 }
 
-/// Align an attribute-scoped `ScopedValue` to the distinct parent IDs of a non-record
+/// Align an attribute-scoped `ScopedValue` to the distinct parent IDs of its non-record
 /// attribute batch (`ResourceAttrs` or `ScopeAttrs`).
 fn align_attrs_to_non_record_parent_ids(
     value: ScopedValue,
@@ -1545,6 +1561,14 @@ fn align_attrs_to_non_record_parent_ids(
         });
     };
 
+    if source_attrs_id != target_attrs_id {
+        return Err(Error::ExecutionError {
+            cause: format!(
+                "cannot align {source_attrs_id:?} to non-record attributes {target_payload_type:?}"
+            ),
+        });
+    }
+
     let eval_result = scoped_value_to_join_input(value, otap_batch)?;
     let ColumnarValue::Array(ref values_arr) = eval_result.values else {
         return Err(Error::ExecutionError {
@@ -1558,15 +1582,8 @@ fn align_attrs_to_non_record_parent_ids(
         Arc::clone(distinct_target_ids),
     );
 
-    let take_indices = if source_attrs_id == target_attrs_id {
-        AttributeToSameAttributeJoin::new().rows_to_take(&left_input, &eval_result, otap_batch)?
-    } else {
-        AttributeToDifferentAttributeJoin::new(target_attrs_id, source_attrs_id).rows_to_take(
-            &left_input,
-            &eval_result,
-            otap_batch,
-        )?
-    };
+    let take_indices =
+        AttributeToSameAttributeJoin::new().rows_to_take(&left_input, &eval_result, otap_batch)?;
 
     let aligned_arr = arrow::compute::take(values_arr.as_ref(), &take_indices, None)?;
     Ok(ScopedValue {

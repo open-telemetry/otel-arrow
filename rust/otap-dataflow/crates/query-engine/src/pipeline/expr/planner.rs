@@ -29,7 +29,6 @@ use otel_arrow_contrib_data_engine_expressions::{
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::pdata_context::NodeBindings;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
-use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 use regex::Regex;
 
@@ -1381,25 +1380,22 @@ impl<'a> ExprPlanner<'a> {
         }
 
         // When the value expression cannot be evaluated directly as a DataFusion expression (for
-        // example a batch-eval scalar such as a metadata access function), evaluate it as a using
-        // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
+        // example a batch-eval scalar such as a metadata access function, or a JoinAndEval like
+        // coalesce), evaluate it to a columnar value, then apply `is_null()` on that single column.
         let value = self.plan_scalar(value_expr, functions)?;
         if !value.expr.is_df_eval_expr() {
-            return match value
-                .expr
-                .effective_value_scope(&self.record_type)?
-                .as_ref()
-            {
-                DataScope::Attribute(attrs_id, key, path) => {
-                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
-                        eval: LeafEval::new_df_expr_with_key_case(
-                            lit(true),
-                            false,
-                            self.attr_key_case_sensitive,
-                        )?,
-                    }))))
-                }
+            return match &value.expr {
+                ScopedExpr::Eval {
+                    scope: DataScope::Attribute(attrs_id, key, path),
+                    ..
+                } => Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
+                    scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
+                    eval: LeafEval::new_df_expr_with_key_case(
+                        lit(true),
+                        false,
+                        self.attr_key_case_sensitive,
+                    )?,
+                })))),
                 _ => Ok(Some(ScopedExpr::JoinAndEval {
                     children: vec![value.expr],
                     default_null_children: true,
@@ -2140,7 +2136,12 @@ impl<'a> ExprPlanner<'a> {
 }
 
 /// Compute the coarsest alignment target that preserves all rows across `coalesce` children
-/// without aligning coarser scopes (scalars, resource/scope attributes) down to the root record.
+/// without aligning coarser scopes (scalars, single-level resource/scope attributes) down to the
+/// root record.
+///
+/// Mixed `ResourceAttrs` and `ScopeAttrs` promote to `ChildrenAlignment::Record` because a single
+/// `scope.id` can be shared across multiple resources in OTAP, so scope IDs do not uniquely
+/// identify a resource.
 fn coalesce_children_alignment(
     children: &[ScopedExpr],
     record_type: &RecordType,
@@ -2155,15 +2156,7 @@ fn coalesce_children_alignment(
                     (ChildrenAlignment::NonRecordAttrs(existing), pt) if existing == pt => {
                         ChildrenAlignment::NonRecordAttrs(existing)
                     }
-                    (
-                        ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ResourceAttrs),
-                        ArrowPayloadType::ScopeAttrs,
-                    )
-                    | (
-                        ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ScopeAttrs),
-                        ArrowPayloadType::ResourceAttrs,
-                    ) => ChildrenAlignment::NonRecordAttrs(ArrowPayloadType::ScopeAttrs),
-                    _ => ChildrenAlignment::Record,
+                    _ => return Ok(ChildrenAlignment::Record),
                 };
             }
             DataScope::Record(_)
@@ -3514,6 +3507,7 @@ mod test {
     /// rows without promoting resource or scope attribute expressions to root record alignment.
     #[test]
     fn test_plan_coalesce_alignment_by_child_scopes() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
         let record_type = RecordType::Signal(SignalContext::Single(SignalKind::Logs));
         let planner = make_expr_planner(true, record_type.clone());
 
@@ -3549,16 +3543,16 @@ mod test {
             )
         );
 
-        // scope attrs + resource attrs + literal -> NonRecordAttrs(ScopeAttrs)
-        let scope_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
+        // scope attrs only + literal -> NonRecordAttrs(ScopeAttrs)
+        let scope_only_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
             ql(),
             vec![
                 make_nested_attr_expr("instrumentation_scope", "a"),
-                make_nested_attr_expr("resource", "b"),
+                make_nested_attr_expr("instrumentation_scope", "b"),
                 make_string_literal("unknown"),
             ],
         ));
-        let planned = planner.plan_scalar(&scope_coalesce, &[]).unwrap();
+        let planned = planner.plan_scalar(&scope_only_coalesce, &[]).unwrap();
         match &planned.expr {
             ScopedExpr::JoinAndEval { align_children, .. } => {
                 assert_eq!(
@@ -3579,6 +3573,32 @@ mod test {
                 String::new(),
                 Vec::new(),
             )
+        );
+
+        // mixed scope attrs + resource attrs + literal -> Record (scope IDs can be shared
+        // across resources)
+        let mixed_scope_res_coalesce = ScalarExpression::Coalesce(CoalesceScalarExpression::new(
+            ql(),
+            vec![
+                make_nested_attr_expr("instrumentation_scope", "a"),
+                make_nested_attr_expr("resource", "b"),
+                make_string_literal("unknown"),
+            ],
+        ));
+        let planned = planner.plan_scalar(&mixed_scope_res_coalesce, &[]).unwrap();
+        match &planned.expr {
+            ScopedExpr::JoinAndEval { align_children, .. } => {
+                assert_eq!(*align_children, ChildrenAlignment::Record);
+            }
+            other => panic!("expected JoinAndEval, got {other:?}"),
+        }
+        assert_eq!(
+            planned
+                .expr
+                .effective_value_scope(&record_type)
+                .unwrap()
+                .as_ref(),
+            &DataScope::Record(RecordScope::Signal)
         );
 
         // record attrs + resource attrs + literal -> Record
