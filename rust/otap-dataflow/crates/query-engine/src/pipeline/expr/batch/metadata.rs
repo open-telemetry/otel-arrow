@@ -20,13 +20,12 @@ use datafusion::scalar::ScalarValue;
 use otel_arrow_contrib_data_engine_expressions::{
     InvokeFunctionArgument, QueryLocation, ScalarExpression, StaticScalarExpression, StringValue,
 };
-use otel_arrow_dfe_config::ContextEntryName;
 use otel_arrow_dfe_config::error::Error as ConfigError;
+use otel_arrow_dfe_config::{ContextEntryName, SignalType};
 use otel_arrow_dfe_engine::pdata_context::{
     ContextDomain, ContextEntrySelector, ContextEntrySelectorForm, ContextEntryTake,
     ContextEntryTarget, ContextNameMatching, Metadata, NodeBindings, ValueRead,
 };
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::EvalContext;
@@ -205,7 +204,7 @@ impl MetadataFunction for HasTransportHeaderPredicate {
 impl BatchEval for HasTransportHeaderPredicate {
     fn evaluate(
         &self,
-        _otel_arrow: &OtapArrowRecords,
+        _signal_type: Option<SignalType>,
         eval_ctx: &EvalContext<'_>,
     ) -> Result<ScalarValue> {
         Ok(match &self.declared_metadata_read {

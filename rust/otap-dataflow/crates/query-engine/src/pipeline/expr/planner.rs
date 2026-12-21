@@ -1718,9 +1718,11 @@ impl<'a> ExprPlanner<'a> {
                 Operator::Eq,
                 ScalarExpression::Static(StaticScalarExpression::String(typename_expr)),
             ) => {
-                if let RecordType::DataPoint(_) = &self.record_type {
+                if !matches!(self.record_type, RecordType::Signal(_)) {
                     return Err(Error::NotYetSupportedError {
-                        message: "Checking record type for data points not yet supported".into(),
+                        message:
+                            "Record type checks are not supported on attributes or data points"
+                                .into(),
                     });
                 }
 

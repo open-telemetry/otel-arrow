@@ -1246,7 +1246,6 @@ impl PipelineStage for AssignPipelineStage {
     async fn execute_on_attributes(
         &mut self,
         attrs_record_batch: RecordBatch,
-        parent_batch: &OtapArrowRecords,
         session_context: &SessionContext,
         _config_options: &ConfigOptions,
         _task_context: Arc<TaskContext>,
@@ -1294,7 +1293,6 @@ impl PipelineStage for AssignPipelineStage {
         let mut result = self.sources[0]
             .evaluate_on_attrs_batch(
                 &attrs_record_batch,
-                parent_batch,
                 &EvalContext::new(session_context, exec_state),
             )?
             .to_array(attrs_record_batch.num_rows())?;

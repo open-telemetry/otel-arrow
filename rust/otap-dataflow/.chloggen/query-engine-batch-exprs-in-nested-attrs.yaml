@@ -1,6 +1,6 @@
 change_type: bug_fix
 component: query-engine
-note: Support batch metadata functions and signal type checks in nested attribute pipelines.
+note: Support has_transport_header() in nested attribute filters, conditions, and assignments.
 issues: [4719]
 subtext: |
   In nested attribute pipelines, a missing comparison no longer hides a matching

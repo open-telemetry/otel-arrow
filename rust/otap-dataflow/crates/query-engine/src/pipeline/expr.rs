@@ -751,7 +751,7 @@ mod test {
         assert!(result.parent_ids.is_some());
     }
 
-    /// Scenario: two true batch predicates are combined and cast over multiple attributes.
+    /// Scenario: two true scalar predicates are combined and cast over multiple attributes.
     /// Guarantees: both the conjunction and its cast stay scalar until a row consumer needs them.
     #[test]
     fn test_nested_attrs_scalar_predicate_and_cast() {
@@ -762,13 +762,11 @@ mod test {
         let state = ExecutionState::default();
         let ctx = EvalContext::new(&session, &state);
         let mut predicate = ScopedExpr::BitmapAnd(
-            Box::new(signal_type_eval(SignalType::Logs)),
-            Box::new(signal_type_eval(SignalType::Logs)),
+            Box::new(root_eval(lit(true))),
+            Box::new(root_eval(lit(true))),
         );
         assert!(matches!(
-            predicate
-                .evaluate_on_attrs_batch(attrs, &otap, &ctx)
-                .unwrap(),
+            predicate.evaluate_on_attrs_batch(attrs, &ctx).unwrap(),
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
         ));
 
@@ -787,7 +785,7 @@ mod test {
             short_circuit: None,
         };
         assert!(matches!(
-            cast.evaluate_on_attrs_batch(attrs, &otap, &ctx).unwrap(),
+            cast.evaluate_on_attrs_batch(attrs, &ctx).unwrap(),
             ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) if s == "true"
         ));
     }
