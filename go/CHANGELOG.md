@@ -11,6 +11,28 @@ changes. See [`RELEASING.md`](../RELEASING.md) for the versioning policy.
 
 <!-- next version -->
 
+## v0.60.7
+
+### :bulb: Enhancements :bulb:
+
+- `dependencies`: Upgrade various Go dependencies. ([#5097](https://github.com/open-telemetry/otel-arrow/issues/5097), [#5098](https://github.com/open-telemetry/otel-arrow/issues/5098), [#5102](https://github.com/open-telemetry/otel-arrow/issues/5102), [#5187](https://github.com/open-telemetry/otel-arrow/issues/5187))
+
+### :toolbox: Bug fixes :toolbox:
+
+- `pkg/otel/arrow`: Stop writing negative (wrapped) parent_id deltas for double attributes that include NaN and for exemplars without a value. ([#5136](https://github.com/open-telemetry/otel-arrow/issues/5136))
+  The producer's sorts now order NaN before every number and order exemplars
+  without a value by parent id, so every delta-encoded run is in ascending
+  parent_id order as the specification describes. The wire format and the
+  decoded data are unchanged.
+
+- `pkg/otel/arrow`: Stop merging different resources or scopes into one when their attributes differ only in value type or in values containing separator characters. ([#5081](https://github.com/open-telemetry/otel-arrow/issues/5081))
+  For example, a resource with `k` = string "1" and one with `k` = int 1, or one
+  with `a` = "1,b:2" and one with `a` = "1", `b` = "2", were sent as a single
+  resource and the second one's attributes were lost. Traces, logs and metrics
+  were affected.
+
+<!-- previous-version -->
+
 ## v0.60.6
 
 ### :bulb: Enhancements :bulb:
