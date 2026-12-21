@@ -2184,14 +2184,19 @@ mod tests {
         let mut metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
 
         let expected = [
-            (Op::CounterAdd, Reason::Accepted, 3),
-            (Op::CounterAdd, Reason::NameTooLong, 2),
-            (Op::CounterAdd, Reason::CardinalityLimit, 1),
-            (Op::Log, Reason::RateLimit, 1),
-            (Op::GetOutputInfo, Reason::Unavailable, 1),
+            (Op::CounterAdd, Outcome::Success, Reason::Accepted, 3),
+            (Op::CounterAdd, Outcome::Refused, Reason::NameTooLong, 2),
+            (
+                Op::CounterAdd,
+                Outcome::Refused,
+                Reason::CardinalityLimit,
+                1,
+            ),
+            (Op::Log, Outcome::Refused, Reason::RateLimit, 1),
+            (Op::GetOutputInfo, Outcome::Refused, Reason::Unavailable, 1),
         ];
         let mut activity = HostServiceActivity::default();
-        for (operation, reason, count) in expected {
+        for (operation, _, reason, count) in expected {
             for _ in 0..count {
                 activity.record(operation, reason);
             }
@@ -2209,12 +2214,11 @@ mod tests {
                 .guest_host_service_calls
                 .get()
         };
-        for (operation, reason, count) in expected {
-            let outcome = reason.outcome();
+        for (operation, outcome, reason, count) in expected {
             assert_eq!(
                 calls(operation, outcome, reason),
                 count,
-                "{operation:?}/{reason:?}"
+                "{operation:?}/{outcome:?}/{reason:?}"
             );
         }
         assert_eq!(calls(Op::CounterAdd, Outcome::Success, Reason::Accepted), 3);

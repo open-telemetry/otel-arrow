@@ -819,6 +819,27 @@ async fn wasm_runner_counts_drops_after_decoding_uncountable_payload() {
     );
 }
 
+/// Scenario: The reference guest forwards two ERROR records from a four-record mixed-severity logs batch with flow telemetry enabled.
+/// Guarantees: A partially filtered, nonempty output records the two removed items in both `processor.wasm_processor.dropped.items` and `flow.dropped.items`.
+#[tokio::test]
+async fn wasm_runner_counts_partial_filter_drops() {
+    let path = build_reference_guest_wasm();
+    let (mut h, registry) = running_guest(&path, &[], true);
+    h.input
+        .send(logs_with_severities(&["ERROR", "INFO", "ERROR", "WARN"]))
+        .unwrap();
+    let child = next_output(&mut h).await;
+    complete(&mut h, child, 0).await;
+
+    let metrics = finish_running(h, &registry).await;
+    let signal = [("signal", "logs")];
+    assert_eq!(
+        counter(&metrics, "processor.wasm_processor.dropped.items", &signal),
+        2
+    );
+    assert_eq!(counter(&metrics, "flow.dropped.items", &signal), 2);
+}
+
 /// Scenario: Node and flow telemetry are disabled, and the guest drops a two-record logs input.
 /// Guarantees: The processor's own dropped-item counter still reports both records, while the opt-in flow metric stays empty.
 #[tokio::test]
