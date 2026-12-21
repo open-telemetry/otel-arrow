@@ -35,6 +35,50 @@ fn compile(raw: serde_json::Value) -> MySqlQueryPlan {
     MySqlQueryPlan::prepare(&config).expect("query")
 }
 
+/// Scenario: A selected event timestamp is independent of the polling cursor in every mode.
+/// Guarantees: Overrides preserve paging and checkpoint identity and require temporal metadata.
+#[test]
+fn event_time_column_is_output_only() {
+    for mode in ["snapshot", "scalar", "composite"] {
+        let mut raw = config(mode, 10, 65536, None);
+        let sql = raw["query"]["statement"]
+            .as_str()
+            .unwrap()
+            .replace("payload", "payload, created_at");
+        raw["query"]["statement"] = json!(sql);
+        let default = compile(raw.clone());
+        raw["query"]["event_time_column"] = json!("created_at");
+        let mapped = compile(raw);
+        assert_eq!(
+            mapped.query().output().timestamp_column.as_deref(),
+            Some("created_at")
+        );
+        assert_eq!(mapped.config_fingerprint(), default.config_fingerprint());
+        assert_eq!(mapped.logical_source_id, default.logical_source_id);
+        assert_eq!(mapped.driver_sql(), default.driver_sql());
+        assert_eq!(mapped.parameters(), default.parameters());
+        let mut native = columns(mode);
+        let count = mapped.parameters().len();
+        assert!(matches!(
+            MySqlResult::prepare(&mapped, &native, count),
+            Err(Error::Metadata)
+        ));
+        for ty in [MYSQL_TYPE_LONGLONG, MYSQL_TYPE_DATE, MYSQL_TYPE_VAR_STRING] {
+            native.push(column(b"CREATED_AT", ty));
+            assert!(matches!(
+                MySqlResult::prepare(&mapped, &native, count),
+                Err(Error::Metadata)
+            ));
+            _ = native.pop();
+        }
+        for ty in [MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP] {
+            native.push(column(b"CREATED_AT", ty).with_flags(ColumnFlags::empty()));
+            let _ = prepare(&mapped, &native);
+            _ = native.pop();
+        }
+    }
+}
+
 fn plan(mode: &str, rows: usize, bytes: u64, sql: Option<&str>) -> MySqlQueryPlan {
     compile(config(mode, rows, bytes, sql))
 }

@@ -1,0 +1,7 @@
+change_type: enhancement
+component: pipeline
+note: MySQL receivers can declare `source_context` to prevent checkpoint reuse when query visibility changes.
+issues: [4452]
+subtext: |
+  Set principal, schema, and an optional revision to describe query visibility.
+  Omitting source_context preserves existing checkpoint compatibility.

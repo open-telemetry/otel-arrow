@@ -61,6 +61,7 @@ pub static MYSQL_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
     create,
     validate_config: validate,
     context_declarations: None,
+    work_coordinators: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
 };
 
@@ -108,15 +109,16 @@ fn create(
     let config = adapter.config();
     let query = adapter.plan().query().clone();
     let checkpoint = config.checkpoint();
-    let source = SourceBinding::acquire(CheckpointStore::new(
+    let store = CheckpointStore::new(
         Path::new(&checkpoint.directory),
         pipeline.pipeline_group_id().as_ref(),
         pipeline.pipeline_id().as_ref(),
         receiver_config.name.as_ref(),
         config.source_id(),
         adapter.plan().config_fingerprint().to_owned(),
-    ))
-    .map_err(source_lease_error)?;
+    );
+    let source = SourceBinding::acquire_for_source(store, adapter.plan().logical_source_id.clone())
+        .map_err(source_lease_error)?;
     let backoff = checkpoint.nack_backoff;
     let failures = checkpoint.max_consecutive_failures;
     let admission =

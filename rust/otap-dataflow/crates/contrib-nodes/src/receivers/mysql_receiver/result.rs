@@ -133,6 +133,16 @@ impl<'a> MySqlResult<'a> {
         plan.validate_columns(&columns)
             .map_err(|_| Error::Metadata)?;
         validate_mapping(&columns, plan.query().output()).map_err(|_| Error::Metadata)?;
+        if let Some(name) = plan.query().output().timestamp_column.as_deref() {
+            use mysql_async::consts::ColumnType::{MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP};
+            let column = &native[column_index(native, name)?];
+            if !matches!(
+                column.column_type(),
+                MYSQL_TYPE_DATETIME | MYSQL_TYPE_TIMESTAMP
+            ) {
+                return Err(Error::Metadata);
+            }
+        }
         let keys = match plan.query().watermark() {
             CompiledWatermark::Snapshot => Keys::Snapshot,
             CompiledWatermark::Scalar(spec) => match &spec.initial {

@@ -1,0 +1,4 @@
+change_type: enhancement
+component: pipeline
+note: MySQL receivers can use `query.event_time_column` to set the log timestamp independently of the polling cursor in any watermark mode.
+issues: [4452]

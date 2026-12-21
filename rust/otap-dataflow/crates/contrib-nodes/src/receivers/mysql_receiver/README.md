@@ -306,6 +306,13 @@ text column's informational BINARY_FLAG. NULL remains an empty OTLP AnyValue.
 GEOMETRY, VECTOR, internal/replication-only wire types, unknown types/encodings,
 invalid metadata, non-finite numbers, overflow and invalid values fail explicitly.
 
+In any watermark mode, set `query.event_time_column: created_at` to use a
+selected `DATETIME` or `TIMESTAMP` column or alias as OTLP event time.
+Date-only columns are rejected. A null, exact Unix epoch, or out-of-range timestamp
+falls back to observation time. The column stays in the body. Changing this
+setting alone does not affect paging, checkpoint compatibility, or observation
+time. The following defaults apply when the setting is omitted.
+
 Each row becomes a `database.query.row` log with all selected columns in its
 key/value body. The composite timestamp also supplies event time; snapshot and
 scalar modes use observation time. DATETIME has no inherent timezone: sources
