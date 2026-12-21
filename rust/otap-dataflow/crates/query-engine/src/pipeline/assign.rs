@@ -1924,27 +1924,24 @@ fn create_upsert_attrs_values_buffer_from_iter<
 where
     u32: From<T::Native>,
 {
-    let mut upsert_attr_parent_ids = vec![
-        T::Native::default();
+    // update_parent_id_set may hold IDs absent from all_parent_id_set (e.g. resources with no
+    // logs), so the insert count is only estimated here; push instead of indexing.
+    let mut upsert_attr_parent_ids = Vec::with_capacity(
         update_parent_id_col.len()
-            + (all_parent_id_set.len() - update_parent_id_set.len())
-                as usize
-    ];
-    let mut curr_idx = 0;
+            + all_parent_id_set
+                .len()
+                .saturating_sub(update_parent_id_set.len()) as usize,
+    );
 
     // insert all the IDs to upsert first, which will be those from the existing parent_id column
-    for id in update_parent_id_col.flatten() {
-        upsert_attr_parent_ids[curr_idx] = id;
-        curr_idx += 1
-    }
+    upsert_attr_parent_ids.extend(update_parent_id_col.flatten());
 
     for id in all_parent_id_set.iter() {
         if update_parent_id_set.contains(id) {
             continue;
         }
 
-        upsert_attr_parent_ids[curr_idx] = T::Native::usize_as(id as usize);
-        curr_idx += 1;
+        upsert_attr_parent_ids.push(T::Native::usize_as(id as usize));
     }
 
     ScalarBuffer::from(upsert_attr_parent_ids)
@@ -2830,6 +2827,21 @@ mod test {
             LogRecord::build().finish(),
         ]);
         let query = "set(severity_text, \"ERROR\")";
+        let result = exec_logs_pipeline::<OttlParser>(query, logs_data).await;
+        let logs_records = result.resource_logs[0].scope_logs[0].log_records.clone();
+        assert_eq!(logs_records.len(), 2);
+        for logs_record in logs_records {
+            assert_eq!(logs_record.severity_text, "ERROR");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_insert_field_from_scalar_ottl_parser() {
+        let logs_data = to_logs_data(vec![
+            LogRecord::build().finish(),
+            LogRecord::build().finish(),
+        ]);
+        let query = r#"set(log.severity_text, "ERROR")"#;
         let result = exec_logs_pipeline::<OttlParser>(query, logs_data).await;
         let logs_records = result.resource_logs[0].scope_logs[0].log_records.clone();
         assert_eq!(logs_records.len(), 2);
@@ -5285,7 +5297,7 @@ mod test {
                 .event_name("event1")
                 .finish(),
         ]);
-        let query = "logs | 
+        let query = "logs |
             extend attributes[\"k_int\"] = 5,
             attributes[\"k_bool\"] = true,
             attributes[\"k_double\"] = 4.0
@@ -5361,12 +5373,12 @@ mod test {
                 .event_name("event1")
                 .finish(),
         ]);
-        let query = "logs | 
+        let query = "logs |
             extend attributes[\"k_int\"] = 5,
-            attributes[\"k_bool\"] = true, 
+            attributes[\"k_bool\"] = true,
             attributes[\"k_double\"] = 4.0,
             attributes[\"k_int2\"] = 5,
-            attributes[\"k_bool2\"] = false, 
+            attributes[\"k_bool2\"] = false,
             attributes[\"k_double2\"] = 6.0
         ";
         let pipeline_expr = P::parse(query).unwrap().pipeline;
@@ -5442,10 +5454,10 @@ mod test {
                 .event_name("event1")
                 .finish(),
         ]);
-        let query = "logs | 
+        let query = "logs |
             extend
                 attributes[\"k_int2\"] = attributes[\"k_int\"],
-                attributes[\"k_bool2\"] = attributes[\"k_bool\"], 
+                attributes[\"k_bool2\"] = attributes[\"k_bool\"],
                 attributes[\"k_double2\"] = attributes[\"k_double\"]
         ";
         let pipeline_expr = P::parse(query).unwrap().pipeline;
@@ -5736,6 +5748,48 @@ mod test {
         );
     }
 
+    /// Scenario: resources with no logs carry the target attribute while the only populated
+    /// resource lacks it (#5147), so more resources have the key than appear in the logs batch.
+    /// Guarantees: the assignment does not underflow or index out of bounds, and the populated
+    /// resource receives the attribute.
+    #[tokio::test]
+    async fn test_upsert_resource_attribute_with_empty_resources() {
+        let empty_with_x = |v: &str| {
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("x", AnyValue::new_string(v))])
+                    .finish(),
+                vec![],
+            )
+        };
+        let logs_data = LogsData::new(vec![
+            empty_with_x("a0"),
+            empty_with_x("a1"),
+            ResourceLogs::new(
+                Resource::build().finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![LogRecord::build().finish()],
+                )],
+            ),
+        ]);
+
+        let query = "logs | extend resource.attributes[\"x\"] = \"b\"";
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+
+        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
+        let result = pipeline.execute(input).await.unwrap();
+        let OtlpProtoMessage::Logs(result_logs_data) = otap_to_otlp(&result) else {
+            panic!("invalid signal type");
+        };
+        let resource = result_logs_data.resource_logs.last().unwrap();
+        assert_eq!(
+            resource.resource.as_ref().unwrap().attributes,
+            vec![KeyValue::new("x", AnyValue::new_string("b"))]
+        );
+    }
+
     #[tokio::test]
     async fn test_upsert_non_root_attribute_from_other_attribute() {
         let logs_data = LogsData::new(vec![
@@ -5909,7 +5963,7 @@ mod test {
             LogRecord::build().finish(),
             LogRecord::build().finish(),
         ];
-        let query = "logs 
+        let query = "logs
             | extend attributes[\"x\"] = \"a\"
             | extend attributes[\"y\"] = \"b\"
             | extend attributes[\"z\"] = \"c\"
@@ -7227,7 +7281,7 @@ mod test {
                 .finish(),
         ]);
 
-        let query = r#"logs | 
+        let query = r#"logs |
             if (event_name == "event2") {
                 set attributes["y"] = "b2"
             } else {
@@ -7386,8 +7440,8 @@ mod test {
                 .finish(),
         ]);
 
-        let query = r#"logs | extend 
-            attributes["str_attr"] = encode(sha256(attributes["str_attr"]), "hex"),            
+        let query = r#"logs | extend
+            attributes["str_attr"] = encode(sha256(attributes["str_attr"]), "hex"),
             attributes["binary_attr"] = encode(sha256(attributes["binary_attr"]), "hex")
         "#;
         let pipeline_expr = P::parse_with_options(query, default_parser_options())
@@ -7806,7 +7860,7 @@ mod test {
                 .finish(),
         ]);
 
-        let query = r#"logs | extend 
+        let query = r#"logs | extend
             attributes["s1"] = substring(attributes["attr"], 0, 5),
             attributes["s2"] = substring(attributes["attr"], 6, 5),
             attributes["attr"] = substring(attributes["attr"], 4, 4)
@@ -7856,7 +7910,7 @@ mod test {
                 .finish(),
         ]);
 
-        let query = r#"logs | extend 
+        let query = r#"logs | extend
             attributes["s1"] = substring(attributes["attr"], 1),
             attributes["s2"] = substring(attributes["attr"], 6),
             attributes["attr"] = substring(attributes["attr"], 4)
@@ -8028,7 +8082,7 @@ mod test {
         ]);
 
         let query = format!(
-            r#"logs | extend 
+            r#"logs | extend
             event_name = {concat_fn_name}(severity_text, " event: ", event_name)
         "#
         );
@@ -8146,7 +8200,7 @@ mod test {
         ]);
 
         let query = format!(
-            r#"logs | extend 
+            r#"logs | extend
             attributes["s1"] = {concat_fn_name}(" ", attributes["attr"], "arrow"),
             attributes["s2"] = {concat_fn_name}(" ", attributes["attr"], "otel", "and", "datafusion")
         "#
@@ -8190,7 +8244,7 @@ mod test {
         ]);
 
         let query = format!(
-            r#"logs | extend 
+            r#"logs | extend
             event_name = {concat_fn_name}(" ", "event with severity", severity_text, "happened")
         "#
         );
@@ -8272,7 +8326,7 @@ mod test {
         ]);
 
         let query = format!(
-            r#"logs | extend 
+            r#"logs | extend
             attributes["s1"] = {replace_fn_name}(attributes["attr"], "world", "arrow"),
             attributes["s2"] = {replace_fn_name}(attributes["attr"], "hello", "bonjour")
         "#
@@ -8321,7 +8375,7 @@ mod test {
         ]);
 
         let query = format!(
-            r#"logs | extend 
+            r#"logs | extend
             event_name = {replace_fn_name}(event_name, "{{severity}}", severity_text)
         "#
         );

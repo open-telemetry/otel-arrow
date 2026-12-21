@@ -104,6 +104,7 @@ fn create_capture_exporter(
 static CAPTURE_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     name: CAPTURE_EXPORTER_URN,
     create: create_capture_exporter,
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
     validate_config: otel_arrow_dfe_config::validation::no_config,
@@ -138,7 +139,7 @@ fn decode_test_metrics(bytes: &[u8]) -> ((String, String, i64), i64) {
                 continue;
             }
             for metric in scope_metrics.metrics {
-                if metric.name != VIEWED_METRIC_NAME && metric.name != "emitted" {
+                if metric.name != VIEWED_METRIC_NAME && metric.name != "test.its.pipeline.emitted" {
                     continue;
                 }
                 let metric_name = metric.name;

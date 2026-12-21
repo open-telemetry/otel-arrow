@@ -24,6 +24,7 @@ use otel_arrow_dfe_admin::{
     PipelineRolloutSummary as ApiPipelineRolloutSummary, PipelineShutdownInitiator,
     ReconfigureRequest, RolloutCoreStatus, RolloutStatus, ShutdownCoreStatus, ShutdownStatus,
 };
+use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_state::conditions::ConditionStatus;
 use otel_arrow_dfe_state::phase::PipelinePhase;
@@ -35,7 +36,7 @@ use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod execution;
@@ -57,6 +58,9 @@ pub(crate) use self::state::{
     LogicalPipelineDeployment, PanicReport, RuntimeInstanceError, RuntimeInstanceExit,
 };
 
+/// Logical diagnostic thread ID; CPU affinity is selected independently by core ID.
+const OBSERVABILITY_THREAD_ID: usize = 0;
+
 /// Bounded time for a runtime thread to finish after its graceful drain deadline.
 ///
 /// The engine uses the drain deadline to force-stop unresolved node work, so the
@@ -72,6 +76,16 @@ const PIPELINE_SHUTDOWN_COMPLETION_GRACE: Duration = Duration::from_secs(1);
 /// Returns the controller deadline for observing an instance's terminal exit.
 fn pipeline_shutdown_completion_deadline(drain_deadline: Instant) -> Instant {
     drain_deadline + PIPELINE_SHUTDOWN_COMPLETION_GRACE
+}
+
+/// Startup-only work to perform once the controller has admitted the launch.
+pub(super) enum PipelineLaunch {
+    FirstBootstrapCore,
+    Regular,
+    Observability(
+        InternalTelemetrySettings,
+        std_mpsc::SyncSender<Result<(), EngineError>>,
+    ),
 }
 
 /// Shared live-control runtime used by the admin control plane and workers.
@@ -115,6 +129,24 @@ pub(super) struct ControllerRuntime<PData: 'static + Clone + Send + Sync + std::
     state: Mutex<ControllerRuntimeState>,
     /// Wakes global shutdown waiters when runtime instance liveness changes.
     state_changed: Condvar,
+    /// One-shot test handoff after releasing the instance exit's state lock.
+    #[cfg(test)]
+    after_instance_exit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test observation after ownership release but before claiming a deferred failure.
+    #[cfg(test)]
+    before_deferred_recovery_claim: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test handoff while a recovery worker owns a pending replacement.
+    #[cfg(test)]
+    before_recovery_backoff: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// One-shot test handoff before publishing a fatal recovery error.
+    #[cfg(test)]
+    before_recovery_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Retains recovery thread handles so tests can join all background work.
+    #[cfg(test)]
+    recovery_workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    work_coordinator_budget: Arc<work_coordinator::HostSupervisor>,
+    /// Some while the single redelivery worker is running. One request per claimed instance sender.
+    coordinator_shutdown_retries: Mutex<Option<Vec<runtime::CoordinatorShutdown>>>,
 }
 
 /// Keeps observability alive until controller-owned telemetry has been handed off.
@@ -153,6 +185,7 @@ struct ControllerControlPlane<PData: 'static + Clone + Send + Sync + std::fmt::D
 /// drops it after shutdown is requested so the pipeline can observe control
 /// channel closure once node tasks finish.
 pub(super) struct LaunchedPipelineThread<PData> {
+    coordinator_owner: Option<std::sync::Weak<state::DeploymentCoordinators>>,
     /// Concrete deployed instance key for the launched runtime thread.
     pub(super) pipeline_key: DeployedPipelineKey,
     /// Admin sender used by live control to send shutdown to the instance.
@@ -216,7 +249,10 @@ impl<
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
+                observability_deployment: None,
                 runtime_instances: HashMap::new(),
+                launching_instances: HashMap::new(),
+                pending_instance_failures: HashSet::new(),
                 runtime_recoveries: HashMap::new(),
                 deferred_runtime_recoveries: HashMap::new(),
                 pipeline_operation_reservations: HashMap::new(),
@@ -234,17 +270,38 @@ impl<
                 next_rollout_id: 0,
                 next_shutdown_id: 0,
                 next_placement_generation: 1,
-                next_thread_id: 1,
+                next_thread_id: OBSERVABILITY_THREAD_ID + 1,
                 next_recovery_id: 0,
                 next_pipeline_operation_reservation_id: 0,
                 first_error: None,
                 instance_wait_released: false,
+                #[cfg(test)]
+                backoff_wait_started: None,
+                #[cfg(test)]
+                producer_drain_wait_started: None,
+                #[cfg(test)]
+                recovery_shutdown_wait_started: None,
+                #[cfg(test)]
+                shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
                 global_shutdown_deadline: None,
+                producer_shutdown_retries: HashMap::new(),
                 global_shutdown_coordinators: 0,
                 controller_telemetry_pending: false,
             }),
             state_changed: Condvar::new(),
+            #[cfg(test)]
+            after_instance_exit: Mutex::new(None),
+            #[cfg(test)]
+            before_deferred_recovery_claim: Mutex::new(None),
+            #[cfg(test)]
+            before_recovery_backoff: Mutex::new(None),
+            #[cfg(test)]
+            before_recovery_failure: Mutex::new(None),
+            #[cfg(test)]
+            recovery_workers: Mutex::new(Vec::new()),
+            work_coordinator_budget: Arc::new(work_coordinator::HostSupervisor::new(128)),
+            coordinator_shutdown_retries: Mutex::new(None),
         }
     }
 
@@ -323,9 +380,14 @@ impl<
         pipeline_key: &DeployedPipelineKey,
         exit: &RuntimeInstanceExit,
     ) -> bool {
-        if let Some(instance) = state.runtime_instances.get_mut(pipeline_key) {
-            instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
+        let Some(instance) = state.runtime_instances.get_mut(pipeline_key) else {
+            return false;
+        };
+        if !matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active) {
+            return false;
         }
+        instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
+        _ = state.producer_shutdown_retries.remove(pipeline_key);
         state.active_instances = state.active_instances.saturating_sub(1);
         let logical_pipeline_key = PipelineKey::new(
             pipeline_key.pipeline_group_id.clone(),
@@ -665,6 +727,23 @@ impl<
         group: PipelineGroupConfig,
     ) -> Result<PipelineGroupConfig, ControlPlaneError> {
         self.runtime.create_group(pipeline_group_id, group)
+    }
+
+    fn set_log_level(&self, level: Option<LogLevel>) -> Result<LogLevel, ControlPlaneError> {
+        let _guard = self
+            .runtime
+            .begin_named_engine_operation("set-log-level".into())?;
+        self.runtime.log_filter_handle.apply(level.as_ref());
+        let mut state = self
+            .runtime
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.live_config.engine.telemetry.logs.level != level {
+            state.live_config.engine.telemetry.logs.level = level;
+            state.config_revision += 1;
+        }
+        Ok(self.runtime.log_filter_handle.effective_level())
     }
 
     fn engine_config_snapshot(&self) -> Result<OtelDataflowSpec, ControlPlaneError> {

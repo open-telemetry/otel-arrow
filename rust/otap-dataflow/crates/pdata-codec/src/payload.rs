@@ -9,7 +9,6 @@ use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers, OtlpProtoBytes};
-use prost::Message;
 
 use crate::{
     AcceptedEncodings, CodecError, CodecService, EncodeOutput, EncodedPdata, EncodedView,
@@ -94,8 +93,8 @@ impl PdataFormat {
 /// A one-word cache that distinguishes unknown from a known zero.
 ///
 /// On the current 64-bit target, `Option<usize>` occupies 16 bytes instead of 8.
-/// Using a sentinel for both measurement caches keeps `PdataPayload` at 64 bytes
-/// rather than 80, reducing per-message storage in queues. `usize::MAX` is reserved
+/// Using a sentinel for both measurement caches saves 16 bytes per queued payload.
+/// `usize::MAX` is reserved
 /// for unknown and cannot be cached as a measurement; zero remains a valid value.
 #[derive(Clone, Copy, Debug)]
 struct CachedMeasurement(usize);
@@ -263,11 +262,10 @@ impl PdataPayload {
     #[must_use]
     pub fn encoded_view(&self) -> Option<EncodedView<'_>> {
         match &self.storage {
-            PayloadStorage::Encoded(encoded) => Some(EncodedView::new(
-                encoded.encoding(),
-                encoded.signal_type(),
-                encoded.bytes(),
-            )),
+            PayloadStorage::Encoded(encoded) => Some(
+                EncodedView::new(encoded.encoding(), encoded.signal_type(), encoded.bytes())
+                    .with_decode_context(encoded.decode_context()),
+            ),
             PayloadStorage::OtapRecords(_) => None,
         }
     }
@@ -649,18 +647,7 @@ impl TryFrom<OtlpProtoMessage> for PdataPayload {
     type Error = prost::EncodeError;
 
     fn try_from(message: OtlpProtoMessage) -> Result<Self, Self::Error> {
-        // Preallocate the encoded length, then transfer ownership without copying.
-        Ok(match message {
-            OtlpProtoMessage::Logs(logs) => {
-                OtlpProtoBytes::ExportLogsRequest(logs.encode_to_vec().into()).into()
-            }
-            OtlpProtoMessage::Metrics(metrics) => {
-                OtlpProtoBytes::ExportMetricsRequest(metrics.encode_to_vec().into()).into()
-            }
-            OtlpProtoMessage::Traces(traces) => {
-                OtlpProtoBytes::ExportTracesRequest(traces.encode_to_vec().into()).into()
-            }
-        })
+        Ok(OtlpProtoBytes::from(message).into())
     }
 }
 
@@ -691,6 +678,7 @@ mod tests {
         logs_with_full_resource_and_scope, metrics_sum_with_full_resource_and_scope,
         traces_with_full_resource_and_scope,
     };
+    use prost::Message;
 
     const UNCOUNTABLE_ENCODING: PdataEncoding = PdataEncoding::new("uncountable-test-v1");
     static UNCOUNTABLE_METADATA: CodecMetadata =
@@ -792,13 +780,13 @@ mod tests {
     }
 
     /// Scenario: Encoded and native storage is built on a 64-bit target.
-    /// Guarantees: Inline encoded storage keeps the runtime payload at 64 bytes.
+    /// Guarantees: Receipt metadata remains inline without per-message allocation in an 80-byte payload.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn payload_layout_is_stable() {
-        assert_eq!(size_of::<EncodedPdata>(), 48);
-        assert_eq!(size_of::<PayloadStorage>(), 48);
-        assert_eq!(size_of::<PdataPayload>(), 64);
+        assert_eq!(size_of::<EncodedPdata>(), 64);
+        assert_eq!(size_of::<PayloadStorage>(), 64);
+        assert_eq!(size_of::<PdataPayload>(), 80);
     }
 
     /// Scenario: Native records are converted into the native capability.

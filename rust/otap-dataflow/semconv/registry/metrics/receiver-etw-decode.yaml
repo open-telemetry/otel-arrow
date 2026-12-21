@@ -1,0 +1,23 @@
+file_format: definition/2
+metrics:
+- name: receiver.etw.decode.errors
+  brief: Number of ETW events that failed TDH decode/parsing. Note that these events remain eligible for
+    forwarding downstream with empty decoded fields.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.etw.decode
+      availability: all (feature = "etw" , target_os = "windows")

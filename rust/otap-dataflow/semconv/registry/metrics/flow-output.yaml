@@ -1,0 +1,56 @@
+file_format: definition/2
+metrics:
+- name: flow.output.items
+  brief: Number of signal items (log records, spans, or metric data points) leaving the flow range.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.flow
+      metric_set: flow.output
+- name: flow.output.messages
+  brief: Number of PData messages leaving the flow range.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.flow
+      metric_set: flow.output
+- name: flow.output.size
+  brief: Logical payload bytes leaving the flow range.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.flow
+      metric_set: flow.output

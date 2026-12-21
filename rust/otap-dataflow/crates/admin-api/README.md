@@ -49,40 +49,8 @@ This enables:
 - `http-client`
 - `crypto-ring`
 
-If you need a different rustls crypto backend, disable default features and
-prefer enabling a single provider feature explicitly:
-
-```sh
-cargo add otel-arrow-dfe-admin-api \
-  --no-default-features \
-  --features http-client,crypto-aws-lc
-```
-
-Available provider features:
-
-- `crypto-ring`: default general-purpose backend.
-- `crypto-aws-lc`: alternative rustls backend.
-- `crypto-openssl`: recommended starting point for regulated or FIPS-oriented
-  deployments that need an OpenSSL-based cryptographic stack.
-- If feature unification enables more than one provider, the SDK chooses one
-  deterministically with this precedence:
-  `crypto-openssl` > `crypto-aws-lc` > `crypto-ring`.
-
-For FIPS-oriented deployments, start with:
-
-```sh
-cargo add otel-arrow-dfe-admin-api \
-  --no-default-features \
-  --features http-client,crypto-openssl
-```
-
-Important note:
-
-- `crypto-openssl` is the recommended feature choice when your environment
-  requires an OpenSSL-based cryptographic stack.
-- This feature choice alone does not constitute a FIPS compliance or
-  certification claim. Your OpenSSL build, runtime configuration, operating
-  environment, and deployment validation remain your responsibility.
+Find [more details](../../docs/crypto.md) about enabling a different
+rustls crypto backend or FIPS deployments.
 
 ## Building a client
 
@@ -259,6 +227,8 @@ method and its operational purpose.
 | `GET /api/v1/groups/{pipeline_group_id}/pipelines/{pipeline_id}/livez` | `pipelines().livez(...)` | Semantic liveness probe result for a single pipeline. |
 | `GET /api/v1/groups/{pipeline_group_id}/pipelines/{pipeline_id}/readyz` | `pipelines().readyz(...)` | Semantic readiness probe result for a single pipeline. |
 | `GET /api/v1/telemetry/logs` | `telemetry().logs(...)` | Retained admin logs when log retention is enabled. |
+| `PUT /api/v1/telemetry/logs/level` | `telemetry().set_log_level(Some(&filter))` | Set the live log filter and return the effective directives. |
+| `DELETE /api/v1/telemetry/logs/level` | `telemetry().set_log_level(None)` | Clear the explicit level and return the startup fallback. |
 | `GET /api/v1/telemetry/metrics` | `telemetry().metrics(...)`, `telemetry().metrics_compact(...)` | Current engine metrics as structured JSON, using either the full or compact response shape. |
 
 `GET /api/v1/metrics` remains a server-side alias for

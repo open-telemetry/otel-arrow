@@ -14,6 +14,8 @@ mod compile;
 mod paths;
 pub use compile::{CompiledConfig, ConfigError, ResourceEstimates, ValidatedInputs};
 pub use paths::PathPolicy;
+#[cfg(target_os = "linux")]
+pub(crate) use paths::literal_include_target;
 #[cfg(test)]
 mod tests;
 
@@ -358,6 +360,8 @@ pub struct Batch {
     /// `max_flush_period` in the Phase 1 configuration contract.
     #[serde(with = "humantime_serde")]
     pub max_flush_period: Duration,
+    /// Maximum number of sealed batches allowed in flight simultaneously.
+    pub max_in_flight: u64,
 }
 impl Default for Batch {
     fn default() -> Self {
@@ -365,6 +369,7 @@ impl Default for Batch {
             max_records: 1024,
             max_bytes: 8 * 1024 * 1024,
             max_flush_period: Duration::from_secs(1),
+            max_in_flight: 1,
         }
     }
 }

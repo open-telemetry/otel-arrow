@@ -9,7 +9,7 @@ use super::super::{
     delivery::{BatchView, RetainedBatch},
     metadata::FileMetadataAttributes,
 };
-use super::{CommittedFrontierGuard, Frame, ReaderKey};
+use super::{Frame, ReaderKey};
 use hashbrown::HashMap;
 use std::{rc::Rc, time::Instant};
 
@@ -22,7 +22,7 @@ pub(crate) struct Output {
     pub key: ReaderKey,
     pub epoch: u32,
     pub frame: Frame,
-    pub guard: CommittedFrontierGuard,
+    pub frontier: super::cp::CommittedFrontierWindow,
 }
 
 /// Failure explicitly returns ownership. The scheduler retains this output and
@@ -61,7 +61,8 @@ pub(crate) trait BatchSink {
     fn failed(&self) -> bool {
         false
     }
-    /// Descriptor pressure must resolve an open batch before pinned handles can be reclaimed.
+    /// Descriptor pressure and fail-policy idle completion must resolve an open
+    /// batch before pinned handles are reclaimed or a decode failure halts work.
     fn flush(&mut self) -> Flow {
         Flow::Continue
     }
@@ -91,6 +92,8 @@ struct Source {
 /// One worker's source context and concrete batch storage; no extra handoff queue.
 pub(crate) struct Batcher<C = fn() -> Instant> {
     pub builder: BatchBuilder,
+    #[cfg(all(test, feature = "experimental-filelog"))]
+    pub(crate) frames: usize,
     sources: HashMap<ReaderKey, Source>,
     max_sources: usize,
     monotonic_time: C,
@@ -107,6 +110,8 @@ impl<C: Fn() -> Instant> Batcher<C> {
     ) -> Self {
         Self {
             builder: BatchBuilder::new(inputs),
+            #[cfg(all(test, feature = "experimental-filelog"))]
+            frames: 0,
             sources: HashMap::new(),
             max_sources: inputs.settings().limits.max_tracked_files as usize,
             monotonic_time,
@@ -255,12 +260,16 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
             file_id: output.file_id,
             epoch: output.epoch,
             frame: output.frame,
-            guard: output.guard,
+            frontier: output.frontier,
             observed_time_unix_nano: (self.observed_time)(),
             metadata: Rc::clone(&source.metadata),
         };
         match self.builder.offer(record, (self.monotonic_time)()) {
             Ok(flow) => {
+                #[cfg(all(test, feature = "experimental-filelog"))]
+                {
+                    self.frames += 1;
+                }
                 source.next_offset = end;
                 source.resume = resume;
                 Ok(flow)
@@ -274,7 +283,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
                         key,
                         epoch: record.epoch,
                         frame: record.frame,
-                        guard: record.guard,
+                        frontier: record.frontier,
                     },
                 })
             }
@@ -306,11 +315,19 @@ impl<C: Fn() -> Instant> RetainedBatch for Batcher<C> {
         Batcher::failure(self).cloned()
     }
 
-    fn retained(&self) -> Option<BatchView<'_>> {
-        self.builder.retained().map(|batch| BatchView {
+    fn retained_len(&self) -> usize {
+        self.builder.retained_len()
+    }
+
+    fn retained_at(&self, index: usize) -> Option<BatchView<'_>> {
+        self.builder.retained_at(index).map(|batch| BatchView {
             records: &batch.records,
             progress: &batch.progress,
         })
+    }
+
+    fn release_records(&mut self, index: usize) {
+        self.builder.release_records(index);
     }
 
     fn release_applied(

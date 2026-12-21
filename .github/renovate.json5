@@ -187,6 +187,14 @@
       ]
     },
     {
+      // standalone WASM guest lockfiles are not updated with the SDK manifest
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["wit-bindgen"],
+      "prBodyNotes": [
+        "CI builds the WASM guest plugins with --locked. Run `cargo update -p wit-bindgen` in each rust/otap-dataflow/crates/wasm-host/plugins/* directory and commit the updated Cargo.lock files."
+      ]
+    },
+    {
       // group together all github action workflow changes
       // it is very rare to have issues with these upgrades
       // fine to take them together
@@ -280,7 +288,8 @@
     },
     {
       // Keep Python runtime pins together, separate from package updates.
-      // pip-compile selects Python from the generated lockfile headers.
+      // Renovate selects Python from pip-compile headers or uv's
+      // --python-version.
       "matchManagers": ["dockerfile", "github-actions"],
       "matchDepNames": ["python"],
       "groupName": "python runtime",
@@ -288,7 +297,7 @@
       "separateMinorPatch": false,
       "automerge": false,
       "prBodyNotes": [
-        "For interpreter upgrades, regenerate all three pip-compile lockfiles with the target Python, include any required companion dependency upgrades, and verify compatibility before merging."
+        "For interpreter upgrades, regenerate all three Python lockfiles with the target Python using the command in each header, include any required companion dependency upgrades, and verify compatibility before merging."
       ],
       "schedule": ["before 8am on Friday"]
     },
@@ -303,7 +312,7 @@
       ]
     },
   ],
-  // activate pip-compile manager on generated output lock files
+  // activate pip-compile and uv pip compile manager on generated lock files
   "pip-compile": {
     "managerFilePatterns": [
       "/(^|/)tools\\/(comparison_dashboard|pipeline_perf_test\\/.+)\\/requirements\\.lock\\.txt$/"

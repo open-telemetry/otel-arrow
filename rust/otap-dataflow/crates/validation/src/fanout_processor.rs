@@ -55,10 +55,9 @@ pub static FANOUT_PROCESSOR_FACTORY: ProcessorFactory<OtapPdata> = ProcessorFact
                 processor_config,
             ))
         },
+    work_coordinators: None,
     context_declarations: None,
-    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract {
-        output_fanout: otel_arrow_dfe_engine::wiring_contract::OutputFanoutRule::AtMostPerOutput(1),
-    },
+    wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::at_most_per_output(1),
     validate_config: otel_arrow_dfe_config::validation::no_config,
 };
 

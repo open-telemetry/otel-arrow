@@ -6,6 +6,7 @@ use super::super::{
     framer::{LineBody, LineConfig, OversizeBehavior},
     multiline::{GroupingMode, MultilineConfig},
     multiline_pattern::{BoundaryPattern, PatternMode},
+    partial_state::Framing,
     source::FileLocator,
 };
 use super::*;
@@ -111,6 +112,7 @@ struct Sink {
     frames: Vec<Output>,
     blocked: bool,
     stop_at: Option<usize>,
+    stop_at_preflight: Option<usize>,
     reject: bool,
     hold: bool,
     unresolved: BTreeSet<(ReaderKey, u32)>,
@@ -119,6 +121,9 @@ struct Sink {
 impl BatchSink for Sink {
     fn preflight(&mut self, _: ReaderKey, _: u32) -> Flow {
         self.preflights += 1;
+        if self.stop_at_preflight == Some(self.frames.len()) {
+            self.blocked = true;
+        }
         if self.blocked {
             Flow::Stop
         } else {
@@ -169,6 +174,28 @@ fn scheduler(
     descriptors: usize,
     config: FramingConfig,
 ) -> Scheduler<FakeIo> {
+    scheduler_with_timers(
+        files,
+        bytes,
+        steps,
+        slots,
+        descriptors,
+        config,
+        Duration::from_millis(250),
+        Duration::ZERO,
+    )
+}
+
+fn scheduler_with_timers(
+    files: &[&[u8]],
+    bytes: usize,
+    steps: usize,
+    slots: usize,
+    descriptors: usize,
+    config: FramingConfig,
+    eof_interval: Duration,
+    force_flush_period: Duration,
+) -> Scheduler<FakeIo> {
     let io = FakeIo {
         files: files
             .iter()
@@ -197,7 +224,8 @@ fn scheduler(
         read_bytes: bytes,
         steps,
         partial_bytes: budget * slots,
-        eof_interval: Duration::from_millis(250),
+        eof_interval,
+        force_flush_period,
     };
     let mut s = Scheduler::new(
         io,
@@ -447,6 +475,43 @@ fn reopen_validates_locator_size_and_provisional_guard() {
     }
 }
 
+/// Scenario: an evicted reader still owns a complete record when its next reopen fails temporarily.
+/// Guarantees: drain visits the reader during backoff, emits only its retained bytes, and never retries the open.
+#[test]
+fn drain_evicted_reader_during_reopen_backoff() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"one\ntwo\npart"],
+        64,
+        16,
+        1,
+        1,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    sink.blocked = false;
+    s.resume_sink();
+    s.io.open_error = Some(libc::EACCES);
+    let turn = tick(&mut s, &mut sink, now);
+    assert!(matches!(turn.reason, Reason::Retry(e) if e.raw_os_error() == Some(libc::EACCES)));
+    s.io.open_error = Some(libc::EACCES);
+    let calls = (s.io.reads, s.io.metadata_calls);
+    s.io.files[0].bytes.clear();
+    s.stop_source_reads();
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    let done = tick(&mut s, &mut sink, now);
+    assert!(done.key.is_none() && matches!(done.reason, Reason::Idle));
+    assert_eq!(s.io.open_error, Some(libc::EACCES));
+    assert_eq!((s.io.reads, s.io.metadata_calls), calls);
+}
+
 /// Scenario: Open descriptors are unavailable at the OS level.
 /// Guarantees: EMFILE backs off new opens globally, retains slots and never quarantines identities.
 #[test]
@@ -571,7 +636,7 @@ fn multiline_lookahead_yield_replays_only_later_work() {
     assert_eq!(body(first), b"H1\nbody");
     assert_eq!(first.frame.range().end, 8);
     assert_eq!(
-        first.guard,
+        first.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(8, b"H1\nbody\n").unwrap()
     );
     assert!(sink.frames.iter().any(|f| f.key == ReaderKey(1, 0)));
@@ -653,6 +718,30 @@ fn preflight_runs_before_source_and_replay() {
     assert_eq!(s.readers[0].as_ref().unwrap().window.end, end);
 }
 
+/// Scenario: preflight stops a reader after its first accepted output, rather than offer returning Stop.
+/// Guarantees: a productive reader yields to its peer after the batch is resolved.
+#[test]
+fn preflight_pause_after_output_yields_to_peer() {
+    let hot = b"hot\n".repeat(128);
+    let mut s = scheduler(&[&hot, b"new\n"], 8, 64, 2, 2, FramingConfig::Line(line()));
+    let mut sink = Sink {
+        stop_at_preflight: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    let paused = tick(&mut s, &mut sink, now);
+    assert!(matches!(paused.reason, Reason::Paused));
+    assert_eq!(paused.key, Some(ReaderKey(0, 0)));
+    assert_eq!(sink.frames.len(), 1);
+    sink.stop_at_preflight = None;
+    sink.blocked = false;
+    s.resume_sink();
+    let resumed = tick(&mut s, &mut sink, now);
+    assert_eq!(resumed.key, Some(ReaderKey(1, 0)));
+    assert!(sink.frames.iter().any(|frame| body(frame) == b"new"));
+    assert!(s.readers[0].as_ref().unwrap().window.end < hot.len() as u64);
+}
+
 /// Scenario: The sink owns one carry-over and other pause reasons remain active after its resolution.
 /// Guarantees: Stop consumes exactly one output and resuming the sink does not grant read or pressure permission.
 #[test]
@@ -727,6 +816,90 @@ fn unexpected_sink_failure_preserves_output_and_accounting() {
     ));
     assert_eq!(s.io.reads, read);
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 0);
+}
+
+/// Scenario: The sink rejects a buffered multiline record during drain after descriptor eviction.
+/// Guarantees: Resume cannot clear the terminal fault, replace the rejected output, or advance I/O or applied progress.
+#[test]
+fn drain_sink_rejection_is_sticky() {
+    let config = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 10,
+            mode: GroupingMode::End,
+        },
+        BoundaryPattern::compile("^END$", PatternMode::Text).unwrap(),
+    );
+    let mut s = scheduler(&[b"a\nEND\nb\nEND\nc\nEND\n"], 32, 64, 1, 1, config);
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    let stamp = s.readers[0].as_ref().unwrap().last_service;
+    s.evict_handle(stamp, 0);
+    s.io.open_error = Some(libc::EACCES);
+    let io = (s.io.reads, s.io.metadata_calls);
+    s.stop_source_reads();
+    sink.blocked = false;
+    sink.reject = true;
+    s.resume_sink();
+
+    for _ in 0..2 {
+        let t = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+        assert!(matches!(t.reason, Reason::Terminal(Fault::SinkRejected)));
+        assert!(s.sink_stopped);
+        let rejected = s.rejected.as_ref().unwrap();
+        assert_eq!(body(rejected), b"b\nEND");
+        let range = rejected.frame.range();
+        assert_eq!(range.start..range.end, 6..12);
+        let reader = s.readers[0].as_ref().unwrap();
+        let partial = reader.partial.as_ref().unwrap();
+        assert_eq!(s.slots, 1);
+        assert!(partial.used() + rejected.frame.retained_capacity() <= s.slot_bytes);
+        assert_eq!(reader.evidence.applied_offset, 0);
+        assert_eq!(sink.frames.len(), 1);
+        assert_eq!((s.io.reads, s.io.metadata_calls), io);
+        assert_eq!(s.io.open_error, Some(libc::EACCES));
+        sink.reject = false;
+        s.resume_sink();
+    }
+}
+
+/// Scenario: Draining buffered input encounters malformed UTF-8 before the end of the reader's retained bytes.
+/// Guarantees: The reader halts with its unfinished slot still charged, and no later record is emitted.
+#[test]
+fn drain_framing_failure_halts_reader() {
+    let mut config = line();
+    config.on_decode_error = OnDecodeError::Fail;
+    let mut s = scheduler(
+        &[b"ok\nbad\xff\nlater\n"],
+        32,
+        64,
+        1,
+        1,
+        FramingConfig::Line(config),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    let now = Instant::now();
+    frames(&mut s, &mut sink, 1, now);
+    s.stop_source_reads();
+    sink.blocked = false;
+    s.resume_sink();
+    assert!(matches!(
+        tick(&mut s, &mut sink, now).reason,
+        Reason::Framing(_)
+    ));
+    let reader = s.readers[0].as_ref().unwrap();
+    assert!(reader.read_state == ReadState::Halted);
+    assert!(reader.partial.as_ref().unwrap().unfinished());
+    assert_eq!(s.slots, 1);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+    assert_eq!(sink.frames.len(), 1);
 }
 
 /// Scenario: The least-recently-served handle owns unresolved batch progress.
@@ -1219,7 +1392,7 @@ fn nonzero_start_and_short_reads_preserve_both_frontiers() {
     assert_eq!(output.frame.range().start, 100);
     assert_eq!(output.frame.range().end, 151);
     assert_eq!(
-        output.guard,
+        output.frontier.guard().unwrap(),
         CommittedFrontierGuard::compute(151, &source[87..151]).unwrap()
     );
     assert_eq!(s.readers[0].as_ref().unwrap().evidence.applied_offset, 100);
@@ -1556,7 +1729,7 @@ fn committed_reader_seed_and_applied_evidence_integrate_with_scheduler() {
                 expected_committed_offset: 0,
                 expected_file_epoch: epoch,
                 new_committed_offset: 7,
-                new_committed_frontier_guard: sink.frames[0].guard,
+                new_committed_frontier_guard: sink.frames[0].frontier.guard().unwrap(),
                 new_framing_resume: cp::FramingResume::Clean,
                 new_last_seen_time_unix_nano: 1,
                 finalize: false,
@@ -2419,6 +2592,40 @@ fn concrete_preflight_detects_expiry_during_source_work() {
     assert_eq!(sink.builder.abort().records, 1);
 }
 
+/// Scenario: a cold reader's source read expires a busy peer's open batch before it can frame any output.
+/// Guarantees: even with bytes read, the unserved reader retains the next turn after batch application.
+#[test]
+fn preflight_pause_before_output_preserves_reader_priority() {
+    let hot = b"hot\n".repeat(128);
+    let mut s = scheduler(&[&hot, b"new\n"], 4, 64, 2, 2, FramingConfig::Line(line()));
+    let now = Instant::now();
+    let clock = Rc::new(Cell::new(now));
+    let mut sink = batcher(
+        &s,
+        Rc::clone(&clock),
+        1024,
+        super::super::config::FileMetadata::None,
+    );
+    let first = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert_eq!(first.key, Some(ReaderKey(0, 0)));
+    assert!(sink.unresolved(ReaderKey(0, 0), 7));
+    s.io.advance_on_read = Some((Rc::clone(&clock), Duration::from_secs(5)));
+    let paused = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(paused.reason, Reason::Paused));
+    assert_eq!(paused.key, Some(ReaderKey(1, 0)));
+    assert_eq!(paused.bytes, 4);
+    assert!(!sink.unresolved(ReaderKey(1, 0), 7));
+    let applied = sink.builder.retained().unwrap().progress.clone();
+    sink.builder.release_applied(&applied, clock.get()).unwrap();
+    s.resume_sink();
+    let resumed = s.turn(clock.get(), permission(), &mut sink, Waker::noop(), || {
+        false
+    });
+    assert_eq!(resumed.key, Some(ReaderKey(1, 0)));
+    assert!(sink.unresolved(ReaderKey(1, 0), 7));
+    assert!(s.readers[0].as_ref().unwrap().window.end < hot.len() as u64);
+}
+
 /// Scenario: Only an empty clean record, not a continuation's mandatory attributes, fits after a fragment.
 /// Guarantees: Preflight seals before further source work and does not create an avoidable carry-over.
 #[test]
@@ -2485,6 +2692,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     assert_eq!(sink.builder.retained().unwrap().record_count, 1);
     let applied = sink.builder.retained().unwrap().progress.clone();
     assert_eq!(applied[0].new_committed_offset, 11);
+    assert_eq!(
+        applied[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(11, &source[..11]).unwrap()
+    );
     let reads = s.io.reads;
     let provisional = s.readers[0].as_ref().unwrap().window.end;
     s.io.files[0].bytes.clear();
@@ -2502,6 +2713,10 @@ fn concrete_carry_over_survives_source_change_and_delivery_wait() {
     let records = sink.builder.retained().unwrap();
     assert_eq!(records.progress[0].expected_committed_offset, 11);
     assert_eq!(records.progress[0].new_committed_offset, 140);
+    assert_eq!(
+        records.progress[0].new_committed_frontier_guard,
+        CommittedFrontierGuard::compute(140, &source[76..140]).unwrap()
+    );
     assert_eq!(
         records.provenance[0].body_range,
         super::super::decoder::SourceRange {
@@ -2600,3 +2815,726 @@ fn concrete_carry_over_freezes_projected_metadata() {
 
 mod disappearance;
 mod lifecycle;
+
+/// Scenario: A ready reader has many buffered short ASCII lines and its peer has one marker.
+/// Guarantees: A small step budget yields the backlog after the first turn and delivers the marker on the second.
+#[test]
+fn short_ascii_backlog_yields_to_marker_on_second_turn() {
+    let mut hot = vec![b'\n'];
+    hot.extend(b"backlog\n".repeat(100));
+    let mut s = scheduler(&[&hot, b"!\n"], 512, 12, 2, 2, FramingConfig::Line(line()));
+    let mut sink = Sink::default();
+    let now = Instant::now();
+    let hot_turn = tick(&mut s, &mut sink, now);
+    assert_eq!(hot_turn.steps, 12);
+    assert_eq!(hot_turn.key, Some(ReaderKey(0, 0)));
+    assert!(sink.frames.len() >= 2);
+    assert_eq!(body(sink.frames.last().unwrap()), b"backlog");
+    let before = sink.frames.len();
+    let marker_turn = tick(&mut s, &mut sink, now);
+    assert_eq!(marker_turn.key, Some(ReaderKey(1, 0)));
+    assert_eq!(sink.frames.len(), before + 1);
+    assert_eq!(body(&sink.frames[before]), b"!");
+}
+
+/// Scenario: A turn leaves complete ASCII records buffered as cancellation arrives and the open batch expires.
+/// Guarantees: Cancellation preserves the unread bytes and expiry seals only records framed before the deadline.
+#[test]
+fn short_ascii_buffered_input_respects_cancel_and_flush_deadline() {
+    let mut input = vec![b'\n'];
+    input.extend(b"abc\n".repeat(100));
+    let mut s = scheduler(&[&input], 512, 12, 1, 1, FramingConfig::Line(line()));
+    let now = Instant::now();
+    let clock = Rc::new(Cell::new(now));
+    let mut sink = batcher(
+        &s,
+        Rc::clone(&clock),
+        4096,
+        super::super::config::FileMetadata::None,
+    );
+    let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(turn.reason, Reason::Progress));
+    fn buffered(s: &Scheduler<FakeIo>) -> &[u8] {
+        let p = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        &p.input[p.cursor..]
+    }
+    let consumed = input.len() - buffered(&s).len();
+    assert!(consumed >= 5 && consumed < input.len());
+    let cancelled = s.turn(now, permission(), &mut sink, Waker::noop(), || true);
+    assert!(matches!(cancelled.reason, Reason::Cancelled));
+    assert_eq!(buffered(&s), &input[consumed..]);
+
+    clock.set(sink.builder.next_deadline().unwrap());
+    let expired = s.turn(clock.get(), permission(), &mut sink, Waker::noop(), || {
+        false
+    });
+    assert!(matches!(expired.reason, Reason::Paused));
+    assert_eq!(buffered(&s), &input[consumed..]);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1 + (consumed - 1) / 4);
+    assert_eq!(batch.progress[0].new_committed_offset, consumed as u64);
+}
+
+/// Scenario: A long UTF-8 line spans source reads beside a ready marker under a small processing budget.
+/// Guarantees: Byte charging bounds each turn, the marker runs on turn two, and completed output keeps the exact frontier guard.
+#[test]
+fn bulk_utf8_byte_budget_yields_to_ready_reader() {
+    let mut hot = "\u{6771}\u{1f600}".repeat(40000).into_bytes();
+    hot.push(b'\n');
+    let config = LineConfig {
+        max_line_bytes: hot.len(),
+        max_record_bytes: hot.len(),
+        ..line()
+    };
+    let mut s = scheduler(
+        &[&hot, b"!\n"],
+        131072,
+        12,
+        2,
+        2,
+        FramingConfig::Line(config),
+    );
+    let now = Instant::now();
+    let mut sink = Sink::default();
+    let first = tick(&mut s, &mut sink, now);
+    assert_eq!(first.steps, 12);
+    assert!(sink.frames.is_empty());
+    let partial = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+    let Framing::Line(f) = &partial.framer else {
+        panic!("line framer");
+    };
+    assert!(f.next_expected_input_offset() > 512);
+    assert!(f.next_expected_input_offset() <= 512 * first.steps as u64);
+    let second = tick(&mut s, &mut sink, now);
+    assert_eq!(second.key, Some(ReaderKey(1, 0)));
+    assert_eq!(body(&sink.frames[0]), b"!");
+    frames(&mut s, &mut sink, 2, now);
+    let output = &sink.frames[1];
+    assert_eq!(body(output), &hot[..hot.len() - 1]);
+    assert_eq!(output.frame.range().end, hot.len() as u64);
+    let window =
+        cp::CommittedFrontierWindow::new(hot.len() as u64, &hot[hot.len() - 64..]).unwrap();
+    assert_eq!(output.frontier.guard().unwrap(), window.guard().unwrap());
+}
+
+/// Scenario: A buffered long line remains unfinished when cancellation and an open-batch deadline arrive.
+/// Guarantees: Both stop bulk consumption; only the preceding complete line can enter checkpoint progress.
+#[test]
+fn bulk_utf8_partial_respects_cancel_and_batch_deadline() {
+    let mut input = b"ready\n".to_vec();
+    input.extend("\u{e9}\u{1f600}".repeat(10000).bytes());
+    input.push(b'\n');
+    let config = LineConfig {
+        max_line_bytes: input.len(),
+        max_record_bytes: input.len(),
+        ..line()
+    };
+    let mut s = scheduler(&[&input], 131072, 16, 1, 1, FramingConfig::Line(config));
+    let now = Instant::now();
+    let clock = Rc::new(Cell::new(now));
+    let mut sink = batcher(
+        &s,
+        Rc::clone(&clock),
+        4096,
+        super::super::config::FileMetadata::None,
+    );
+    let turn = s.turn(now, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(turn.reason, Reason::Progress), "{turn:?}");
+    let buffered = |s: &Scheduler<FakeIo>| {
+        let p = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        p.input.len() - p.cursor
+    };
+    let remaining = buffered(&s);
+    assert!(remaining > 0 && remaining < input.len() - 512);
+    let cancelled = s.turn(now, permission(), &mut sink, Waker::noop(), || true);
+    assert!(matches!(cancelled.reason, Reason::Cancelled));
+    assert_eq!(buffered(&s), remaining);
+    clock.set(sink.builder.next_deadline().unwrap());
+    let expired = s.turn(clock.get(), permission(), &mut sink, Waker::noop(), || {
+        false
+    });
+    assert!(matches!(expired.reason, Reason::Paused));
+    assert_eq!(buffered(&s), remaining);
+    let batch = sink.builder.retained().unwrap();
+    assert_eq!(batch.record_count, 1);
+    assert_eq!(batch.progress[0].new_committed_offset, 6);
+}
+
+/// Scenario: Scanning slots spends the last step on the only buffered reader.
+/// Guarantees: Drain resumes the same reader with its full input on the next turn.
+#[test]
+fn drain_step_budget_resumes_at_last_buffered_slot() {
+    let now = Instant::now();
+    let mut s = scheduler(
+        &[b"", b"", b"", b"one\ntwo\n"],
+        128,
+        32,
+        4,
+        4,
+        FramingConfig::Line(line()),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 4;
+    s.stop_source_reads();
+    let first = tick(&mut s, &mut sink, now);
+    assert_eq!(first.steps, 4);
+    assert_eq!(first.key, Some(ReaderKey(3, 0)));
+    assert!(matches!(first.reason, Reason::Progress));
+    assert_eq!(s.drain_cursor, Some(3));
+    assert_eq!(sink.frames.len(), 1);
+    frames(&mut s, &mut sink, 2, now);
+    assert_eq!(body(&sink.frames[1]), b"two");
+    assert_eq!(s.io.reads, reads);
+    assert!(tick(&mut s, &mut sink, now).key.is_none());
+}
+
+/// Scenario: A buffered line is larger than several complete drain step budgets.
+/// Guarantees: Bounded turns deliver the entire line once without reading the trailing partial.
+#[test]
+fn drain_step_budget_delivers_large_buffered_line_across_turns() {
+    let now = Instant::now();
+    let long = "x".repeat(8193);
+    let input = format!("one\n{long}\npartial");
+    let mut cfg = line();
+    cfg.max_line_bytes = 16384;
+    cfg.max_record_bytes = 16384;
+    let mut s = scheduler(
+        &[input.as_bytes()],
+        16384,
+        32,
+        1,
+        1,
+        FramingConfig::Line(cfg),
+    );
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    frames(&mut s, &mut sink, 1, now);
+    let reads = s.io.reads;
+    sink.blocked = false;
+    s.resume_sink();
+    s.limits.steps = 2;
+    s.stop_source_reads();
+    let mut turns = 0;
+    loop {
+        let t = tick(&mut s, &mut sink, now);
+        assert_eq!(t.bytes, 0);
+        turns += 1;
+        assert!(turns < 100);
+        if matches!(t.reason, Reason::Idle) && t.key.is_none() {
+            break;
+        }
+    }
+    assert!(turns > 16);
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), long.as_bytes());
+    assert_eq!(s.io.reads, reads);
+}
+
+fn attach_clock(s: &mut Scheduler<FakeIo>, start: Instant) -> Rc<Cell<Instant>> {
+    let clock = Rc::new(Cell::new(start));
+    let reader_clock = Rc::clone(&clock);
+    s.set_monotonic_clock(Box::new(move || reader_clock.get()));
+    clock
+}
+
+/// Scenario: a multiline record sits buffered at EOF with eof_interval < force_flush_period.
+/// Guarantees: reprobes before expiry do not flush, growth refreshes the timer, and expiry flushes with RecordEnding::Idle and releases the partial slot.
+#[test]
+fn idle_flush_flushes_multiline_after_period_and_cancels_on_growth() {
+    use super::super::{
+        multiline::{GroupingMode, MultilineConfig, RecordEnding},
+        multiline_pattern::{BoundaryPattern, PatternMode},
+    };
+    let pattern = BoundaryPattern::compile("^START", PatternMode::Text).unwrap();
+    let cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 10,
+            mode: GroupingMode::Start,
+        },
+        pattern,
+    );
+    let eof_interval = Duration::from_millis(30);
+    let flush_period = Duration::from_millis(100);
+    let mut s = scheduler_with_timers(
+        &[b"START one\ncont\n"],
+        64,
+        32,
+        1,
+        1,
+        cfg,
+        eof_interval,
+        flush_period,
+    );
+    let mut sink = Sink::default();
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+    assert_eq!(s.slots, 1);
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t0 + eof_interval)
+    );
+
+    let t_reprobe = t0 + eof_interval;
+    clock.set(t_reprobe);
+    while !matches!(tick(&mut s, &mut sink, t_reprobe).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t_reprobe + eof_interval)
+    );
+
+    let t1 = t_reprobe + eof_interval;
+    clock.set(t1);
+    s.io.files[0].bytes.extend_from_slice(b"cont2\n");
+    while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t1 + eof_interval)
+    );
+
+    for delta_ms in [30, 60, 90] {
+        let now = t1 + Duration::from_millis(delta_ms);
+        clock.set(now);
+        while !matches!(tick(&mut s, &mut sink, now).reason, Reason::Eof) {}
+        assert!(sink.frames.is_empty(), "flushed early at +{delta_ms}ms");
+    }
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t1 + flush_period)
+    );
+    clock.set(t1 + Duration::from_millis(99));
+    assert!(matches!(
+        tick(&mut s, &mut sink, t1 + Duration::from_millis(99)).reason,
+        Reason::Idle
+    ));
+    assert!(sink.frames.is_empty());
+
+    let t2 = t1 + flush_period;
+    clock.set(t2);
+    while !matches!(tick(&mut s, &mut sink, t2).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"START one\ncont\ncont2");
+    assert_eq!(
+        sink.frames[0].frame.range(),
+        super::super::decoder::SourceRange { start: 0, end: 21 }
+    );
+    let Frame::Multiline(ref rf) = sink.frames[0].frame else {
+        panic!("expected multiline frame");
+    };
+    assert_eq!(rf.ending, RecordEnding::Idle);
+    assert_eq!(s.slots, 0);
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t2 + eof_interval)
+    );
+}
+
+/// Scenario: an unterminated physical line sits buffered under Line framing, and invalid or failing idle-flush paths execute.
+/// Guarantees: Framing::Line flushes with LineEnding::Idle and releases its slot, decode failure at EOF surfaces Reason::Framing, and overflowing force_flush_period is rejected.
+#[test]
+fn idle_flush_flushes_unterminated_line_and_surfaces_decode_error() {
+    use super::super::framer::LineEnding;
+    let eof_interval = Duration::from_millis(20);
+    let flush_period = Duration::from_millis(50);
+    let mut s = scheduler_with_timers(
+        &[b"unterminated-line"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(line()),
+        eof_interval,
+        flush_period,
+    );
+    let mut sink = Sink::default();
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+
+    let t1 = t0 + flush_period;
+    clock.set(t1);
+    while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"unterminated-line");
+    let Frame::Line(ref lf) = sink.frames[0].frame else {
+        panic!("expected line frame");
+    };
+    assert_eq!(lf.ending, LineEnding::Idle);
+    assert_eq!(s.slots, 0);
+
+    let fail_line = LineConfig {
+        on_decode_error: OnDecodeError::Fail,
+        ..line()
+    };
+    let mut sf = scheduler_with_timers(
+        &[b"bad\xe2\x82"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(fail_line),
+        eof_interval,
+        flush_period,
+    );
+    let fail_clock = attach_clock(&mut sf, t0);
+    let mut sink2 = Sink::default();
+    while !matches!(tick(&mut sf, &mut sink2, t0).reason, Reason::Eof) {}
+    fail_clock.set(t1);
+    let saw_err = (0..8).any(|_| {
+        matches!(
+            tick(&mut sf, &mut sink2, t1).reason,
+            Reason::Framing(FramingFailure::Line(_))
+        )
+    });
+    assert!(saw_err);
+
+    let cfg = FramingConfig::Line(line());
+    let budget = cfg.slot_bytes(64).unwrap();
+    let bad = Scheduler::new(
+        FakeIo {
+            files: Vec::new(),
+            opens: Rc::new(Cell::new(0)),
+            peak: 0,
+            reads: 0,
+            metadata_calls: 0,
+            advance_on_read: None,
+            open_error: None,
+            read_error: None,
+            calls: Rc::new(RefCell::new(Vec::new())),
+        },
+        Limits {
+            readers: 1,
+            descriptors: 1,
+            read_bytes: 64,
+            steps: 8,
+            partial_bytes: budget,
+            eof_interval: Duration::from_millis(50),
+            force_flush_period: Duration::MAX,
+        },
+        cfg,
+        Arc::new(ProbeBudget::default()),
+        Instant::now(),
+    );
+    assert!(matches!(bad, Err(Fault::Configuration)));
+}
+
+/// Scenario: idle completion interacts with Flow::Stop, stop_source_reads() drain (including an evicted handle), and empty resumed continuations.
+/// Guarantees: Flow::Stop releases the empty partial slot and arms check_size, drain never reopens an evicted handle or returns Reason::Eof, and empty continuations do not arm idle_deadline.
+#[test]
+fn idle_flush_pause_drain_and_empty_continuation_invariants() {
+    use super::super::{
+        multiline::{GroupingMode, MultilineConfig},
+        multiline_pattern::{BoundaryPattern, PatternMode},
+    };
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let t0 = Instant::now();
+    let t1 = t0 + flush_period;
+
+    // 1. Flow::Stop on completed_idle still releases the empty slot and arms check_size.
+    let mut s = scheduler_with_timers(
+        &[b"unterm"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(line()),
+        eof_interval,
+        flush_period,
+    );
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert_eq!(s.slots, 1);
+    clock.set(t1);
+    assert!(matches!(tick(&mut s, &mut sink, t1).reason, Reason::Paused));
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(s.slots, 0);
+    assert!(s.readers[0].as_ref().unwrap().check_size);
+
+    // 2. Multi-step multiline idle_completing (two records via start-pattern lookahead) finishes
+    // with Reason::Idle under drain, and never reopens an evicted handle.
+    let pat = BoundaryPattern::compile("^START ", PatternMode::Text).unwrap();
+    let ml_cfg = FramingConfig::Multiline(
+        MultilineConfig {
+            line: line(),
+            max_lines: 10,
+            mode: GroupingMode::Start,
+        },
+        pat,
+    );
+    let two_stage = b"START first\nSTART second";
+    let mut sd = scheduler_with_timers(
+        &[two_stage],
+        128,
+        32,
+        1,
+        1,
+        ml_cfg.clone(),
+        eof_interval,
+        flush_period,
+    );
+    let clock_d = attach_clock(&mut sd, t0);
+    let mut sink_d = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    while !matches!(tick(&mut sd, &mut sink_d, t0).reason, Reason::Eof) {}
+    clock_d.set(t1);
+    assert!(matches!(
+        tick(&mut sd, &mut sink_d, t1).reason,
+        Reason::Paused
+    ));
+    assert_eq!(sink_d.frames.len(), 1);
+    assert!(sd.readers[0].as_ref().unwrap().idle_completing);
+
+    sink_d.blocked = false;
+    sink_d.stop_at = None;
+    sd.resume_sink();
+    sd.stop_source_reads();
+    assert!(matches!(
+        tick(&mut sd, &mut sink_d, t1).reason,
+        Reason::Idle
+    ));
+    assert_eq!(sink_d.frames.len(), 2);
+    assert_eq!(sd.slots, 0);
+
+    let mut se = scheduler_with_timers(
+        &[two_stage],
+        128,
+        32,
+        1,
+        1,
+        ml_cfg,
+        eof_interval,
+        flush_period,
+    );
+    let clock_e = attach_clock(&mut se, t0);
+    let mut sink_e = Sink {
+        stop_at: Some(1),
+        ..Sink::default()
+    };
+    while !matches!(tick(&mut se, &mut sink_e, t0).reason, Reason::Eof) {}
+    clock_e.set(t1);
+    assert!(matches!(
+        tick(&mut se, &mut sink_e, t1).reason,
+        Reason::Paused
+    ));
+    se.evict_handle(se.readers[0].as_ref().unwrap().last_service, 0);
+    assert_eq!(se.io.opens.get(), 0);
+    sink_e.blocked = false;
+    sink_e.stop_at = None;
+    se.resume_sink();
+    se.stop_source_reads();
+    assert!(matches!(
+        tick(&mut se, &mut sink_e, t1).reason,
+        Reason::Idle
+    ));
+    assert_eq!(se.io.opens.get(), 0);
+
+    // 3. Resumed Continuation with zero pending bytes at EOF must not arm idle_deadline.
+    let mut sc = scheduler_with_timers(
+        &[b"abcd"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(LineConfig {
+            max_line_bytes: 4,
+            max_record_bytes: 4,
+            ..line()
+        }),
+        eof_interval,
+        flush_period,
+    );
+    let _clock_c = attach_clock(&mut sc, t0);
+    let reader = sc.readers[0].as_mut().unwrap();
+    reader.window.append(b"abcd").unwrap();
+    reader.evidence.applied_offset = 4;
+    reader.evidence.applied_guard = reader.window.guard();
+    reader.resume = cp::FramingResume::Continuation {
+        record_start_offset: 0,
+        record_end_offset: 0,
+        next_fragment_index: 1,
+    };
+    let mut sink_c = Sink::default();
+    while !matches!(tick(&mut sc, &mut sink_c, t0).reason, Reason::Eof) {}
+    assert!(sink_c.frames.is_empty());
+    assert!(sc.readers[0].as_ref().unwrap().idle_deadline.is_none());
+    assert_eq!(
+        sc.next_deadline(permission(), &sink_c),
+        Some(t0 + eof_interval)
+    );
+}
+
+/// Scenario: monotonic time advances past force_flush_period during a blocking read of a partial record.
+/// Guarantees: last_activity is captured after the successful read, so the subsequent EOF waits the full force_flush_period instead of flushing immediately.
+#[test]
+fn idle_flush_activity_timestamp_is_captured_after_read() {
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let mut s = scheduler_with_timers(
+        &[b"partial-record"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(line()),
+        eof_interval,
+        flush_period,
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let read_delay = flush_period * 2;
+    s.io.advance_on_read = Some((Rc::clone(&clock), read_delay));
+    let mut sink = Sink::default();
+
+    // First turn starts at t0, but the read completes at t0 + 2 * flush_period.
+    let read_turn = tick(&mut s, &mut sink, t0);
+    assert!(matches!(read_turn.reason, Reason::Progress));
+    let t_after_read = t0 + read_delay;
+    assert_eq!(clock.get(), t_after_read);
+    assert_eq!(
+        s.readers[0].as_ref().unwrap().last_activity,
+        Some(t_after_read)
+    );
+    assert!(sink.frames.is_empty());
+
+    // Reaching EOF at t_after_read must not flush immediately despite t_after_read > t0 + flush_period.
+    let eof_turn = tick(&mut s, &mut sink, t_after_read);
+    assert!(matches!(eof_turn.reason, Reason::Eof));
+    assert!(sink.frames.is_empty());
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t_after_read + flush_period)
+    );
+
+    // Just before the post-read deadline, the partial record remains buffered.
+    let before = t_after_read + flush_period - Duration::from_millis(1);
+    clock.set(before);
+    assert!(matches!(
+        tick(&mut s, &mut sink, before).reason,
+        Reason::Idle
+    ));
+    assert!(sink.frames.is_empty());
+
+    // At t_after_read + flush_period, EOF flushes the buffered partial record.
+    let due = t_after_read + flush_period;
+    clock.set(due);
+    while !matches!(tick(&mut s, &mut sink, due).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"partial-record");
+}
+
+/// Scenario: under on_decode_error: fail, an open batch holds earlier valid records from two files when idle flush expires on incomplete UTF-8.
+/// Guarantees: idle expiry seals the open batch and returns Paused first, surfaces Reason::Framing only after batch release, and recovers cleanly if completing bytes arrive during the pause.
+#[test]
+fn idle_flush_decode_fail_flushes_open_batch_first() {
+    use super::super::config::FileMetadata;
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let fail_line = LineConfig {
+        on_decode_error: OnDecodeError::Fail,
+        ..line()
+    };
+
+    // 1. Failing path: seal and resolve the open batch before surfacing Reason::Framing.
+    let mut s = scheduler_with_timers(
+        &[b"good-a\n", b"good-b\nbad\xe2\x82"],
+        64,
+        32,
+        2,
+        2,
+        FramingConfig::Line(fail_line),
+        eof_interval,
+        flush_period,
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = batcher(&s, Rc::clone(&clock), 1024, FileMetadata::None);
+    while s.deadlines.len() < 2 {
+        let turn = s.turn(t0, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    assert!(sink.builder.retained().is_none());
+    assert!(sink.unresolved(ReaderKey(0, 0), 7));
+    assert!(sink.unresolved(ReaderKey(1, 0), 7));
+
+    let t1 = t0 + flush_period;
+    clock.set(t1);
+    let paused = s.turn(t1, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(paused.reason, Reason::Paused), "{paused:?}");
+    let batch = sink.builder.retained().expect("sealed open batch");
+    assert_eq!(batch.record_count, 2);
+    let applied = batch.progress.clone();
+    assert!(applied.iter().all(|p| p.new_committed_offset == 7));
+
+    sink.builder.release_applied(&applied, t1).unwrap();
+    s.resume_sink();
+    let failed = s.turn(t1, permission(), &mut sink, Waker::noop(), || false);
+    assert!(
+        matches!(failed.reason, Reason::Framing(FramingFailure::Line(_))),
+        "{failed:?}"
+    );
+
+    // 2. Recovery path: completing bytes arriving during the pause cancel idle completion.
+    let mut sr = scheduler_with_timers(
+        &[b"good-b\nbad\xe2\x82"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::Line(fail_line),
+        eof_interval,
+        flush_period,
+    );
+    let clock_r = attach_clock(&mut sr, t0);
+    let mut sink_r = batcher(&sr, Rc::clone(&clock_r), 1024, FileMetadata::None);
+    while sr.deadlines.is_empty() {
+        let turn = sr.turn(t0, permission(), &mut sink_r, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    clock_r.set(t1);
+    let paused_r = sr.turn(t1, permission(), &mut sink_r, Waker::noop(), || false);
+    assert!(matches!(paused_r.reason, Reason::Paused), "{paused_r:?}");
+    let applied_r = sink_r.builder.retained().unwrap().progress.clone();
+    assert_eq!(applied_r[0].new_committed_offset, 7);
+    sink_r.builder.release_applied(&applied_r, t1).unwrap();
+    sr.io.files[0].bytes.extend_from_slice(b"\xac\n");
+    sr.resume_sink();
+    while sr.deadlines.is_empty() {
+        let turn = sr.turn(t1, permission(), &mut sink_r, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    sink_r.builder.seal().unwrap();
+    let recovered = sink_r.builder.retained().expect("recovered UTF-8 record");
+    assert_eq!(recovered.record_count, 1);
+    assert_eq!(recovered.progress[0].new_committed_offset, 14);
+}

@@ -1,0 +1,65 @@
+file_format: definition/2
+metrics:
+- name: node.input.items
+  brief: Input signal items, grouped by the `signal` datapoint attribute.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
+      metric_set: node.input
+- name: node.input.messages
+  brief: Input messages, grouped by `signal` and `outcome` datapoint attributes.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
+      metric_set: node.input
+- name: node.input.size
+  brief: Input logical payload size, grouped by `signal` and `outcome`.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.channel
+      - otap.node.channel.custom
+      metric_set: node.input

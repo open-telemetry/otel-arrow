@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: exporter.azure_monitor.state.mappings
+  brief: Current number of entries in the exporter state mapping.
+  instrument: gauge
+  unit: '{entry}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: mapping
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: exporter.azure_monitor.state
+      availability: feature = "azure-monitor"
