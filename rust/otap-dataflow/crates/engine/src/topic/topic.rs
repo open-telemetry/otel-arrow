@@ -141,6 +141,20 @@ struct RingSeqState {
     pending: VecDeque<u64>,
 }
 
+#[cfg(test)]
+pub(super) struct SeqStateTestGuard<'a>(parking_lot::MutexGuard<'a, RingSeqState>);
+
+#[cfg(test)]
+impl SeqStateTestGuard<'_> {
+    pub(super) fn committed_seq(&self) -> u64 {
+        self.0.committed_seq
+    }
+
+    pub(super) fn is_seq_pending(&self, seq: u64) -> bool {
+        self.0.pending.binary_search(&seq).is_ok()
+    }
+}
+
 pub(crate) struct FastBroadcastRing<T: Send + Sync + 'static> {
     slots: Box<[Mutex<Option<(u64, Envelope<T>)>>]>,
     capacity: usize,
@@ -238,9 +252,9 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
                 _ = self.retained_slots.fetch_add(1, Ordering::Release);
             }
         }
-        drop(slot);
-        // Update sequence state after committing the slot so `unread_messages_from`
-        // sees a single atomic view of `next_seq`, `committed_seq`, and live pending slots.
+        // Update sequence bookkeeping before releasing `slot` so subscribers cannot
+        // observe `Ready` via `try_read` while `unread_messages_from` still treats
+        // `seq` as pending. Lock order is strictly `slots[idx]` -> `seq_state`.
         {
             let mut state = self.seq_state.lock();
             if state.pending.back() == Some(&seq) {
@@ -252,6 +266,7 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
                 state.committed_seq = seq;
             }
         }
+        drop(slot);
         self.waker_set.wake_all();
         can_commit
     }
@@ -325,6 +340,17 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
             retained_messages: self.retained_slots.load(Ordering::Acquire) as u64,
             capacity: self.capacity,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_seq_state_for_test(&self) -> SeqStateTestGuard<'_> {
+        SeqStateTestGuard(self.seq_state.lock())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_slot_populated_if_unlocked_for_test(&self, seq: u64) -> Option<bool> {
+        let idx = ((seq - 1) as usize) & self.mask;
+        self.slots[idx].try_lock().map(|slot| slot.is_some())
     }
 
     pub(crate) fn register_waker(&self, waker: &Waker) {

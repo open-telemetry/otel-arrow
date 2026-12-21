@@ -3749,6 +3749,83 @@ fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
     assert_eq!(ring.unread_messages_from(1), 1);
 }
 
+#[test]
+fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
+    let ring = Arc::new(FastBroadcastRing::<u64>::new(4));
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    let seq = ring.reserve_seq();
+    assert_eq!(seq, 1);
+
+    // Hold `seq_state` so the publisher stalls at sequence bookkeeping inside `commit_slot`.
+    let seq_guard = ring.lock_seq_state_for_test();
+    assert_eq!(seq_guard.committed_seq(), 0);
+    assert!(seq_guard.is_seq_pending(seq));
+
+    let pub_started = Arc::new(AtomicBool::new(false));
+    let pub_ring = Arc::clone(&ring);
+    let pub_started_flag = Arc::clone(&pub_started);
+    let pub_handle = std::thread::spawn(move || {
+        pub_started_flag.store(true, Ordering::Release);
+        pub_ring.commit_slot(seq, env(1))
+    });
+
+    while !pub_started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+
+    // Wait until the publisher acquires the slot lock inside `commit_slot`.
+    loop {
+        match ring.is_slot_populated_if_unlocked_for_test(seq) {
+            None => break,
+            Some(true) => {
+                panic!("slot lock was released while sequence bookkeeping was still pending")
+            }
+            Some(false) => std::thread::yield_now(),
+        }
+    }
+
+    // Spawn a reader while `seq_state` (and the slot lock) are still held.
+    let reader_started = Arc::new(AtomicBool::new(false));
+    let reader_finished = Arc::new(AtomicBool::new(false));
+    let reader_ring = Arc::clone(&ring);
+    let reader_started_flag = Arc::clone(&reader_started);
+    let reader_finished_flag = Arc::clone(&reader_finished);
+    let sub_handle = std::thread::spawn(move || {
+        reader_started_flag.store(true, Ordering::Release);
+        let read = reader_ring.try_read(seq);
+        reader_finished_flag.store(true, Ordering::Release);
+        let unread = reader_ring.unread_messages_from(seq);
+        (read, unread)
+    });
+
+    while !reader_started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    for _ in 0..64 {
+        assert!(
+            ring.is_slot_populated_if_unlocked_for_test(seq).is_none(),
+            "slot lock was released before sequence bookkeeping completed"
+        );
+        assert!(
+            !reader_finished.load(Ordering::Acquire),
+            "subscriber read succeeded before sequence bookkeeping was updated"
+        );
+        std::thread::yield_now();
+    }
+
+    drop(seq_guard);
+
+    assert!(pub_handle.join().unwrap());
+    let (read, unread) = sub_handle.join().unwrap();
+    assert!(matches!(read, BroadcastReadResult::Ready(e) if *e.payload == 1));
+    assert_eq!(unread, 1);
+}
+
 #[tokio::test]
 async fn broadcast_unread_excludes_in_flight_permitted_delivery() {
     let broker = TopicBroker::<u64>::new();
