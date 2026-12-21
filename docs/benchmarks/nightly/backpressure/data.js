@@ -1,162 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797817385105,
+  "lastUpdate": 1797878593138,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Joshua MacDonald",
-            "username": "jmacd",
-            "email": "jmacd@users.noreply.github.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "639df8b5d35e04eb28bbfd512fde6fca26533135",
-          "message": "chore(context): separate node bindings from compiler state (step 3A) (#4567)\n\n# Chore Summary\n\n<!-- Briefly describe the maintenance work in this PR. -->\n\nSeparates compiler bookkeeping from shared `NodeBindings` and adds\ncompiler/current-node lookups. Existing policy accessors borrow the same\nstored policies; focused tests cover ownership and lookup keys.\n\nNo runtime behavior or receiver/exporter plumbing changes. Claims and\narrival/sink adapters are deferred.\n\n## Related issue\n\n<!-- Link the related issue if one exists. -->\n\nStep 3A of open-telemetry/otel-arrow#4541; follows\nopen-telemetry/otel-arrow#4551.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 107fe8c3-a55e-4925-9d29-5abe807f960c",
-          "timestamp": "2026-10-28T23:12:37Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/639df8b5d35e04eb28bbfd512fde6fca26533135"
-        },
-        "date": 1793237252262,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "dropped_logs_percentage",
-            "value": 0.008677683770656586,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.76005430730774,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 65.1066501854141,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 18.3734375,
-            "unit": "MiB",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 19.24609375,
-            "unit": "MiB",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 98331.26441641503,
-            "unit": "logs/sec",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 98322.73154030164,
-            "unit": "logs/sec",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 60.003215,
-            "unit": "seconds",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 3115583.6567392484,
-            "unit": "bytes/sec",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 1141045.8864392603,
-            "unit": "bytes/sec",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 31.687317957213157,
-            "unit": "bytes/log",
-            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Egress Bytes Per Log"
-          },
-          {
-            "name": "dropped_logs_percentage",
-            "value": -0.008678954094648361,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Dropped Logs %"
-          },
-          {
-            "name": "cpu_percentage_normalized_avg",
-            "value": 64.95220722837965,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "cpu_percentage_normalized_max",
-            "value": 65.44655636307407,
-            "unit": "%",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - CPU % (Normalized)"
-          },
-          {
-            "name": "ram_mib_avg",
-            "value": 17.567057291666668,
-            "unit": "MiB",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "ram_mib_max",
-            "value": 18.25390625,
-            "unit": "MiB",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - RAM (MiB)"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 98316.77998466317,
-            "unit": "logs/sec",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "logs_received_rate",
-            "value": 98325.3128533818,
-            "unit": "logs/sec",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Log Throughput"
-          },
-          {
-            "name": "test_duration",
-            "value": 60.003267,
-            "unit": "seconds",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Test Duration"
-          },
-          {
-            "name": "network_tx_bytes_rate_avg",
-            "value": 3191785.280365447,
-            "unit": "bytes/sec",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "network_rx_bytes_rate_avg",
-            "value": 3028080.085241349,
-            "unit": "bytes/sec",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Network Utilization"
-          },
-          {
-            "name": "egress_bytes_per_log",
-            "value": 32.461481054475676,
-            "unit": "bytes/log",
-            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Egress Bytes Per Log"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -15398,6 +15244,160 @@ window.BENCHMARK_DATA = {
           {
             "name": "egress_bytes_per_log",
             "value": 28.56045162754748,
+            "unit": "bytes/log",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Egress Bytes Per Log"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "otelbot-arrow[bot]",
+            "username": "otelbot-arrow[bot]",
+            "email": "289780372+otelbot-arrow[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "f8eede2e99a67e22c77e7d45f938b79e80ae946f",
+          "message": "chore(release): Prepare Go v0.60.7 and Rust v0.71.0 (#5227)\n\n## Go v0.60.7 and Rust v0.71.0\n\nThis PR contains the automatically calculated release plan.\n\n```json\n{\n  \"schema_version\": 1,\n  \"base_sha\": \"b28ac084d866d361e5fa2d8aa90499811ff3af63\",\n  \"branch\": \"otelbot/release-go-v0.60.7-rust-v0.71.0\",\n  \"summary\": \"Go v0.60.7 and Rust v0.71.0\",\n  \"go\": {\n    \"target\": \"go\",\n    \"has_changes\": true,\n    \"impact\": \"patch\",\n    \"entry_count\": 3,\n    \"last_tag\": \"go/v0.60.6\",\n    \"last_version\": \"0.60.6\",\n    \"next_version\": \"0.60.7\"\n  },\n  \"rust\": {\n    \"target\": \"rust\",\n    \"has_changes\": true,\n    \"impact\": \"minor\",\n    \"entry_count\": 28,\n    \"last_tag\": \"rust/otap-dataflow/v0.70.0\",\n    \"last_version\": \"0.70.0\",\n    \"next_version\": \"0.71.0\"\n  }\n}\n```\n\n## What's Changed (Go :hamster:)\n\n### :bulb: Enhancements :bulb:\n\n- `dependencies`: Upgrade various Go dependencies.\n([#5097](https://github.com/open-telemetry/otel-arrow/issues/5097),\n[#5098](https://github.com/open-telemetry/otel-arrow/issues/5098),\n[#5102](https://github.com/open-telemetry/otel-arrow/issues/5102),\n[#5187](https://github.com/open-telemetry/otel-arrow/issues/5187))\n\n### :toolbox: Bug fixes :toolbox:\n\n- `pkg/otel/arrow`: Stop writing negative (wrapped) parent_id deltas for\ndouble attributes that include NaN and for exemplars without a value.\n([#5136](https://github.com/open-telemetry/otel-arrow/issues/5136))\n\n- `pkg/otel/arrow`: Stop merging different resources or scopes into one\nwhen their attributes differ only in value type or in values containing\nseparator characters.\n([#5081](https://github.com/open-telemetry/otel-arrow/issues/5081))\n\n## What's Changed (Rust :crab:)\n\n### :stop_sign: Breaking changes :stop_sign:\n\n- `observability`: Migrate background auth extensions to dimensional\noutcome attributes\n([#3530](https://github.com/open-telemetry/otel-arrow/issues/3530))\n\n### :bulb: Enhancements :bulb:\n\n- `dependencies`: Upgrade various Rust dependencies.\n([#5091](https://github.com/open-telemetry/otel-arrow/issues/5091),\n[#5188](https://github.com/open-telemetry/otel-arrow/issues/5188),\n[#5189](https://github.com/open-telemetry/otel-arrow/issues/5189),\n[#5195](https://github.com/open-telemetry/otel-arrow/issues/5195))\n- `engine`: Add shared discovery and fixed-fleet work assignment support\nfor pipeline nodes.\n([#4001](https://github.com/open-telemetry/otel-arrow/issues/4001))\n- `pdata`: Support decoding 16-bit CBOR floats and in-range bignum tags\n2 and 3, and enforce RFC 8949 framing and depth validation in OTAP\nviews.\n([#5047](https://github.com/open-telemetry/otel-arrow/issues/5047))\n- `pdata`: Reuse OTLP encoding scratch buffers up to 2 MiB and tightly\nsize high-slack async export payloads.\n([#5023](https://github.com/open-telemetry/otel-arrow/issues/5023))\n- `pipeline`: Enable nonzero framing.force_flush_period with EOF-gated\nidle partial flush in the experimental filelog receiver.\n([#2844](https://github.com/open-telemetry/otel-arrow/issues/2844),\n[#4896](https://github.com/open-telemetry/otel-arrow/issues/4896))\n- `pipeline`: Filelog can start reading newly discovered files sooner by\nregistering independent files together without changing checkpoint\ndurability.\n([#5051](https://github.com/open-telemetry/otel-arrow/issues/5051))\n- `pipeline`: Add bounded multi-in-flight batch pipelining\n(`batch.max_in_flight`) to `filelog_receiver`\n([#5025](https://github.com/open-telemetry/otel-arrow/issues/5025))\n\n- `pipeline`: The PostgreSQL receiver supports a configurable query\ntimeout from 1s to 5m, with a 30s default.\n([#5074](https://github.com/open-telemetry/otel-arrow/issues/5074))\n- `pipeline`: Reduce per-record memory allocations during log parsing.\n([#5024](https://github.com/open-telemetry/otel-arrow/issues/5024))\n- `pipeline`: Add Unix domain stream socket (`unix_stream`) transport\nsupport to `exporter:syslog_cef`.\n([#5035](https://github.com/open-telemetry/otel-arrow/issues/5035))\n\n- `pipeline`: The traffic generator can replay OTLP JSON files recorded\nby the OpenTelemetry Collector file exporter.\n([#5175](https://github.com/open-telemetry/otel-arrow/issues/5175))\n- `pipeline`: The transform processor now accepts OTTL metric_statements\nto transform metrics, alongside the existing log_statements and\ntrace_statements.\n([#2736](https://github.com/open-telemetry/otel-arrow/issues/2736))\n- `pipeline`: Reduce repeated filelog checkpoint frontier hashing within\nbatches.\n([#5050](https://github.com/open-telemetry/otel-arrow/issues/5050))\n\n### :toolbox: Bug fixes :toolbox:\n\n- `engine`: The mimalloc feature now installs mimalloc on Linux and\nmacOS too, and the reported memory allocator matches the one in use,\nincluding dhat.\n([#5112](https://github.com/open-telemetry/otel-arrow/issues/5112))\n- `engine`: Bound shutdown waits for shared discovery tasks and preserve\nownership when cleanup times out.\n([#4001](https://github.com/open-telemetry/otel-arrow/issues/4001))\n- `engine`: Retry shutdown for affected pipeline instances when shared\ndiscovery fails while their control queues are full.\n([#4001](https://github.com/open-telemetry/otel-arrow/issues/4001))\n- `engine`: Coordinated pipelines drain queued downstream work and can\nbe deleted and recreated after discovery fails and cleanup succeeds.\n([#4664](https://github.com/open-telemetry/otel-arrow/issues/4664))\n- `engine`: Correct pipeline startup and restart accounting so pending\nlaunches cannot be mistaken for stopped pipelines or inherit a previous\nruntime's exit.\n([#4490](https://github.com/open-telemetry/otel-arrow/issues/4490))\n- `observability`: Preserve instruments from shared metric scopes in\n`/api/v1/telemetry/metrics/aggregate`.\n([#3631](https://github.com/open-telemetry/otel-arrow/issues/3631))\n- `pdata`: Fix a panic when inserting resource or scope attributes into\na batch that has resources or scopes with no records.\n([#5147](https://github.com/open-telemetry/otel-arrow/issues/5147))\n- `pipeline`: Filelog now reports and retries a file held by another\nlocal receiver instead of stopping collection from unrelated files.\n([#5051](https://github.com/open-telemetry/otel-arrow/issues/5051))\n- `pipeline`: Fix the filter processor dropping every log record or span\nin a large batch when an exclude rule on attributes matched only a few\nof them.\n([#5180](https://github.com/open-telemetry/otel-arrow/issues/5180))\n\n- `pipeline`: Fix attributes processor metric signal domain to transform\nexponential histogram data points and stop modifying metric metadata or\nexemplar filtered attributes.\n([#4689](https://github.com/open-telemetry/otel-arrow/issues/4689))\n\n- `pipeline`: SQL receivers resume bounded catch-up after a brief output\nqueue stall without waiting the full polling interval.\n([#4161](https://github.com/open-telemetry/otel-arrow/issues/4161))\n- `pipeline`: When the experimental Linux filelog receiver stops during\nstartup, discovery exits without waiting for checkpoint recovery.\n([#2844](https://github.com/open-telemetry/otel-arrow/issues/2844))\n- `pipeline`: Experimental Linux Filelog drains complete records already\nbuffered for readers whose descriptors have been evicted, without\nreopening paths or reading beyond the shutdown frontier.\n([#2844](https://github.com/open-telemetry/otel-arrow/issues/2844))\n- `query-engine`: Fix scalar-scalar comparisons in the compare UDF\nreturning a 1-element array instead of a scalar value.\n([#5001](https://github.com/open-telemetry/otel-arrow/issues/5001))\n\n\nAfter this PR merges, Push Release starts automatically and waits for\napproval from the protected `release` environment.\n\nCo-authored-by: otelbot-arrow[bot] <289780372+otelbot-arrow[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-21T16:33:55Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/f8eede2e99a67e22c77e7d45f938b79e80ae946f"
+        },
+        "date": 1797878591967,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "dropped_logs_percentage",
+            "value": -0.015586413443088531,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.69670337468696,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 65.21633767846058,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 18.31875,
+            "unit": "MiB",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 18.8125,
+            "unit": "MiB",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 98327.59229061438,
+            "unit": "logs/sec",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 96660.97773342954,
+            "unit": "logs/sec",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 60.001876,
+            "unit": "seconds",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 2749203.2808819884,
+            "unit": "bytes/sec",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 1138584.676063084,
+            "unit": "bytes/sec",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 28.441707764054566,
+            "unit": "bytes/log",
+            "extra": "Nightly - Backpressure/OTAP-ATTR-OTLP - Egress Bytes Per Log"
+          },
+          {
+            "name": "dropped_logs_percentage",
+            "value": 0,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Dropped Logs %"
+          },
+          {
+            "name": "cpu_percentage_normalized_avg",
+            "value": 64.89131209189458,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "cpu_percentage_normalized_max",
+            "value": 65.41386138613862,
+            "unit": "%",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - CPU % (Normalized)"
+          },
+          {
+            "name": "ram_mib_avg",
+            "value": 18.092578125,
+            "unit": "MiB",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "ram_mib_max",
+            "value": 18.5625,
+            "unit": "MiB",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - RAM (MiB)"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 98323.30552852609,
+            "unit": "logs/sec",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "logs_received_rate",
+            "value": 98325.97199556326,
+            "unit": "logs/sec",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Log Throughput"
+          },
+          {
+            "name": "test_duration",
+            "value": 60.004492,
+            "unit": "seconds",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Test Duration"
+          },
+          {
+            "name": "network_tx_bytes_rate_avg",
+            "value": 2806051.705295081,
+            "unit": "bytes/sec",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "network_rx_bytes_rate_avg",
+            "value": 3008933.654022617,
+            "unit": "bytes/sec",
+            "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Network Utilization"
+          },
+          {
+            "name": "egress_bytes_per_log",
+            "value": 28.538255441011025,
             "unit": "bytes/log",
             "extra": "Nightly - Backpressure/OTLP-ATTR-OTLP - Egress Bytes Per Log"
           }
