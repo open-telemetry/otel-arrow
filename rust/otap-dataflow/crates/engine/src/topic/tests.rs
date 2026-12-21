@@ -3684,6 +3684,71 @@ fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
     assert_eq!(ring.unread_messages_from(1), 4);
 }
 
+#[test]
+fn broadcast_ring_evicted_reservation_pruned_and_late_commit_safe() {
+    let ring = FastBroadcastRing::<u64>::new(4);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Reserve seq 1 and leave it uncommitted while advancing well past capacity.
+    let seq1 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    for expected in 2..=12 {
+        let seq = ring.reserve_seq();
+        assert_eq!(seq, expected);
+        assert!(ring.commit_slot(seq, env(seq)));
+    }
+
+    assert_eq!(ring.unread_messages_from(1), 4);
+    assert_eq!(ring.unread_messages_from(9), 4);
+    assert_eq!(ring.unread_messages_from(10), 3);
+
+    // Late commit for evicted seq 1 is rejected and must not affect unread counts.
+    assert!(!ring.commit_slot(seq1, env(1)));
+    assert_eq!(ring.unread_messages_from(1), 4);
+}
+
+#[test]
+fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
+    let ring = FastBroadcastRing::<u64>::new(2);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Capacity 2: seq 1 pending, seq 2 committed => at most 1 readable throughout.
+    let seq1 = ring.reserve_seq();
+    let seq2 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    assert_eq!(seq2, 2);
+    assert!(ring.commit_slot(seq2, env(2)));
+    assert_eq!(ring.unread_messages_from(1), 1);
+
+    // Reserving 3 and 4 shifts retained window to [3, 4], excluding committed seq 2.
+    let seq3 = ring.reserve_seq();
+    let seq4 = ring.reserve_seq();
+    assert_eq!(seq3, 3);
+    assert_eq!(seq4, 4);
+    assert_eq!(ring.unread_messages_from(1), 0);
+
+    // Committing 3 makes only seq 3 readable in [3, 4] (seq 4 still pending).
+    assert!(ring.commit_slot(seq3, env(3)));
+    assert_eq!(ring.unread_messages_from(1), 1);
+
+    // Reserving 5 shifts retained window to [4, 5], excluding committed seq 3.
+    let seq5 = ring.reserve_seq();
+    assert_eq!(seq5, 5);
+    assert_eq!(ring.unread_messages_from(1), 0);
+
+    // Committing 4 makes only seq 4 readable in [4, 5] (seq 5 still pending).
+    assert!(ring.commit_slot(seq4, env(4)));
+    assert_eq!(ring.unread_messages_from(1), 1);
+}
+
 #[tokio::test]
 async fn broadcast_unread_excludes_in_flight_permitted_delivery() {
     let broker = TopicBroker::<u64>::new();
