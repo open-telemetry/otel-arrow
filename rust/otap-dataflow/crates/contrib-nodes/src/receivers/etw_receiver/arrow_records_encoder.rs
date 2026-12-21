@@ -80,6 +80,8 @@ enum AttrValue<'a> {
     Double(f64),
     Bool(bool),
     Bytes(&'a [u8]),
+    /// Rendered as the dashed string by [`format_guid`] when appended.
+    Guid(CanonicalGuid),
 }
 
 /// Lowercase hex digits used when formatting GUID byte arrays.
@@ -95,8 +97,8 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// the source byte order and cannot double-swap a value that is already
 /// canonical.
 ///
-/// Returns the buffer; callers turn it into a `&str` (the output is always
-/// valid ASCII/UTF-8) for attribute encoding.
+/// Returns the buffer, which is always ASCII, so it can be appended directly
+/// as string bytes.
 fn format_guid(guid: &CanonicalGuid) -> [u8; 36] {
     // Positions of the four '-' separators in the canonical GUID layout.
     const DASH_AT: [usize; 4] = [8, 13, 18, 23];
@@ -132,6 +134,7 @@ fn decode_field_value(value: &EtwAttributeValue) -> AttrValue<'_> {
         EtwAttributeValue::Int(i) => AttrValue::Int(*i),
         EtwAttributeValue::Double(d) => AttrValue::Double(*d),
         EtwAttributeValue::Bool(b) => AttrValue::Bool(*b),
+        EtwAttributeValue::Guid(guid) => AttrValue::Guid(*guid),
         EtwAttributeValue::Bytes(b) => AttrValue::Bytes(b),
     }
 }
@@ -230,16 +233,8 @@ impl EtwArrowRecordsBuilder {
         );
         self.append_attr("etw.thread.id", AttrValue::Int(i64::from(event.thread_id)));
 
-        // Provider GUID as hex string (e.g. "d2387720-2907-5677-8625-c1bdc4155197").
-        // Format into a stack buffer to avoid a per-event heap allocation.
-        let provider_guid = format_guid(&event.provider_id);
-        // safety: `format_guid` only writes ASCII hex digits and '-'.
-        let provider_guid =
-            std::str::from_utf8(&provider_guid).expect("GUID buffer is valid ASCII");
-        self.append_attr(
-            "etw.provider.id",
-            AttrValue::Str(Cow::Borrowed(provider_guid)),
-        );
+        // Provider GUID as a dashed string (e.g. "d2387720-2907-5677-8625-c1bdc4155197").
+        self.append_attr("etw.provider.id", AttrValue::Guid(event.provider_id));
         if let Some(provider_name) = event.provider_name.as_deref() {
             self.append_attr(
                 "etw.provider.name",
@@ -249,11 +244,7 @@ impl EtwArrowRecordsBuilder {
 
         // Activity ID -- only emit when non-zero (provider set a correlation ID)
         if !event.activity_id.is_zero() {
-            let activity = format_guid(&event.activity_id);
-            // safety: `format_guid` only writes ASCII hex digits and '-'.
-            let activity =
-                std::str::from_utf8(&activity).expect("activity id buffer is valid ASCII");
-            self.append_attr("etw.activity.id", AttrValue::Str(Cow::Borrowed(activity)));
+            self.append_attr("etw.activity.id", AttrValue::Guid(event.activity_id));
         }
 
         // TODO(etw-container-id-resolution): This is an ETW-assigned grouping key,
@@ -283,6 +274,11 @@ impl EtwArrowRecordsBuilder {
             AttrValue::Int(i) => self.log_attrs.any_values_builder.append_int(i),
             AttrValue::Double(d) => self.log_attrs.any_values_builder.append_double(d),
             AttrValue::Bool(b) => self.log_attrs.any_values_builder.append_bool(b),
+            // Rendered into a stack buffer: no per-GUID heap allocation.
+            AttrValue::Guid(guid) => self
+                .log_attrs
+                .any_values_builder
+                .append_str(&format_guid(&guid)),
             AttrValue::Bytes(b) => {
                 // Encode raw bytes as a lowercase hex string for observability.
                 // Manual lookup into a single buffer avoids the per-byte
@@ -691,6 +687,63 @@ mod tests {
             .expect("attrs batch present");
         // 9 header attributes; the empty-named field is skipped
         assert_eq!(attrs_rb.num_rows(), 9);
+    }
+
+    /// Scenario: An event carries distinct provider, activity, and payload
+    /// GUIDs; the payload GUID is a decoded `Guid` field holding the canonical
+    /// bytes of `fb66daf4-b995-48fe-b7da-1a7d724a3036`, as the decoder produces
+    /// for a 16-byte `guid` payload field.
+    /// Guarantees: `etw.provider.id`, `etw.activity.id`, and the payload field
+    /// are each emitted as a string attribute holding the standard lowercase
+    /// dashed GUID text, so a search for the GUID a producer logged matches.
+    #[test]
+    fn guid_attributes_are_emitted_as_dashed_strings() {
+        use arrow::array::{Array, StringArray};
+        use arrow::datatypes::DataType;
+
+        // Display order is the big-endian bytes of the GUID read as one
+        // 128-bit number.
+        let mut event = test_event();
+        event.provider_id =
+            CanonicalGuid(0xd2387720_2907_5677_8625_c1bdc4155197_u128.to_be_bytes());
+        event.activity_id =
+            CanonicalGuid(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d_u128.to_be_bytes());
+        event.decoded_fields = vec![DecodedField {
+            name: "CorrelationId".to_string(),
+            value: EtwAttributeValue::Guid(CanonicalGuid(
+                0xfb66daf4_b995_48fe_b7da_1a7d724a3036_u128.to_be_bytes(),
+            )),
+        }];
+
+        let mut builder = EtwArrowRecordsBuilder::new();
+        builder.append(&event);
+        let batch = builder.build().expect("build succeeds");
+        let attrs = batch
+            .get(ArrowPayloadType::LogAttrs)
+            .expect("attrs batch present");
+        let keys = arrow::compute::cast(attrs.column_by_name("key").unwrap(), &DataType::Utf8)
+            .expect("decode keys");
+        let keys = keys.as_any().downcast_ref::<StringArray>().unwrap();
+        let values = arrow::compute::cast(attrs.column_by_name("str").unwrap(), &DataType::Utf8)
+            .expect("decode strings");
+        let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+        let str_attr = |key: &str| {
+            let row = (0..attrs.num_rows()).find(|&row| keys.value(row) == key)?;
+            (!values.is_null(row)).then(|| values.value(row))
+        };
+
+        assert_eq!(
+            str_attr("etw.provider.id"),
+            Some("d2387720-2907-5677-8625-c1bdc4155197")
+        );
+        assert_eq!(
+            str_attr("etw.activity.id"),
+            Some("1c95126e-7eea-49a9-a3fe-a378b03ddb4d")
+        );
+        assert_eq!(
+            str_attr("CorrelationId"),
+            Some("fb66daf4-b995-48fe-b7da-1a7d724a3036")
+        );
     }
 
     // Scenario: a typed GUID produced at the session boundary via
