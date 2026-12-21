@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::{Either, select};
 use linkme::distributed_slice;
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -518,6 +519,7 @@ impl WasmProcessor {
         delivery: PdataDelivery,
         mut outputs: Vec<NativeOutput>,
         flow_compute: Option<u64>,
+        drop_delta: Option<(SignalType, u64)>,
         effect_handler: &local::EffectHandler<OtapPdata>,
     ) -> Result<(), EngineError> {
         self.prepare_output_info(effect_handler);
@@ -538,6 +540,11 @@ impl WasmProcessor {
                     source_detail: String::new(),
                 });
             }
+        }
+        if let Some((signal_type, dropped_items)) = drop_delta {
+            self.metrics
+                .record_dropped_items(signal_type, dropped_items);
+            effect_handler.record_flow_dropped_items(signal_type, dropped_items);
         }
         // Routable outputs complete the guest call; later send failures are
         // downstream delivery errors, not guest failures.
@@ -699,15 +706,15 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                     }
                 });
 
-                if let Ok(ref outputs) = result {
+                let drop_delta = if let Ok(outputs) = &result {
                     // Duplicated rows can mask filtering in other outputs.
                     let output_items: usize =
                         outputs.iter().map(|out| out.records.num_items()).sum();
                     let dropped_items = input_items.saturating_sub(output_items) as u64;
-                    self.metrics
-                        .record_dropped_items(signal_type, dropped_items);
-                    effect_handler.record_flow_dropped_items(signal_type, dropped_items);
-                }
+                    Some((signal_type, dropped_items))
+                } else {
+                    None
+                };
 
                 // Capture kernel activity for both successful and failed calls.
                 let kc = self.store.data_mut().drain_kernel_counters();
@@ -715,7 +722,7 @@ impl local::Processor<OtapPdata> for WasmProcessor {
 
                 self.drain_host_service_counters();
 
-                self.dispatch_outputs(delivery, result?, flow_compute, effect_handler)
+                self.dispatch_outputs(delivery, result?, flow_compute, drop_delta, effect_handler)
                     .await
             }
         }
@@ -763,7 +770,7 @@ fn create_wasm_processor(
 mod tests {
     use super::*;
     use crate::metrics::HostServiceCallAttributes;
-    use otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes;
+    use otel_arrow_dfe_telemetry::common_attributes::{OutcomeAttributes, SignalAttributes};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1162,6 +1169,7 @@ mod tests {
                     tracked_input().into_delivery(),
                     vec![native_output(None, "A"), native_output(Some("b"), "B")],
                     Some(11),
+                    None,
                     &h.effect,
                 )
                 .await
@@ -1214,7 +1222,7 @@ mod tests {
     }
 
     /// Scenario: A later destination is invalid or the default is ambiguous.
-    /// Guarantees: Preflight emits no earlier output, terminally poisons the guest, and records one failed guest call.
+    /// Guarantees: Preflight emits no output, records no guest drops, terminally poisons the guest, and records one failed call.
     #[tokio::test]
     async fn output_preflight_rejects_entire_list() {
         for port in [None, Some("missing")] {
@@ -1225,6 +1233,7 @@ mod tests {
                         tracked_input().into_delivery(),
                         vec![native_output(Some("a"), "A"), native_output(port, "B")],
                         None,
+                        Some((SignalType::Logs, 1)),
                         &h.effect,
                     )
                     .await
@@ -1236,11 +1245,24 @@ mod tests {
             assert!(h.completions.try_recv().is_err());
             assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 1);
             assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 0);
+            assert_eq!(
+                h.processor
+                    .metrics
+                    .dropped
+                    .get(SignalAttributes {
+                        signal: SignalType::Logs,
+                    })
+                    .dropped_items
+                    .get(),
+                0,
+                "invalid outputs must not count guest filtering as drops"
+            );
         }
     }
 
     /// Scenario: A tracked or untracked input fans out and a default or named route is closed, before or after a successful send.
-    /// Guarantees: Dispatch returns the channel error, skips later outputs, and emits no upstream completion.
+    /// Guarantees: Dispatch records guest drops after route validation but before sending, then
+    /// returns the channel error, skips later outputs, and emits no upstream completion.
     #[tokio::test]
     async fn output_route_failure_is_propagated() {
         for tracked in [false, true] {
@@ -1261,7 +1283,13 @@ mod tests {
                     };
                     let error = h
                         .processor
-                        .dispatch_outputs(input.into_delivery(), outputs, None, &h.effect)
+                        .dispatch_outputs(
+                            input.into_delivery(),
+                            outputs,
+                            None,
+                            Some((SignalType::Logs, 1)),
+                            &h.effect,
+                        )
                         .await
                         .expect_err("closed route must fail dispatch");
                     assert!(matches!(
@@ -1273,6 +1301,18 @@ mod tests {
                     assert!(h.outputs.get_mut("c").unwrap().try_recv().is_err());
                     assert!(h.completions.try_recv().is_err());
                     assert!(!h.processor.poisoned);
+                    assert_eq!(
+                        h.processor
+                            .metrics
+                            .dropped
+                            .get(SignalAttributes {
+                                signal: SignalType::Logs,
+                            })
+                            .dropped_items
+                            .get(),
+                        1,
+                        "valid guest filtering is counted before downstream delivery"
+                    );
                 }
             }
         }
@@ -1302,6 +1342,7 @@ mod tests {
                     native_output(Some("a"), "B"),
                     native_output(None, "C"),
                 ],
+                None,
                 None,
                 &h.effect,
             ));
@@ -1347,7 +1388,13 @@ mod tests {
     async fn output_drop_and_single_output_paths() {
         let mut h = output_harness(&[], None);
         h.processor
-            .dispatch_outputs(tracked_input().into_delivery(), vec![], None, &h.effect)
+            .dispatch_outputs(
+                tracked_input().into_delivery(),
+                vec![],
+                None,
+                None,
+                &h.effect,
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -1366,6 +1413,7 @@ mod tests {
                 .dispatch_outputs(
                     input.into_delivery(),
                     vec![native_output(None, "A")],
+                    None,
                     None,
                     &h.effect,
                 )
@@ -1411,6 +1459,7 @@ mod tests {
                             input.into_delivery(),
                             vec![native_output(port, "ERROR")],
                             Some(11),
+                            None,
                             &h.effect,
                         )
                         .await
@@ -1632,6 +1681,7 @@ mod tests {
                 input.into_delivery(),
                 vec![native_output(None, "A"), native_output(None, "B")],
                 None,
+                None,
                 &h.effect,
             )
             .await
@@ -1684,6 +1734,7 @@ mod tests {
                     tracked_input().into_delivery(),
                     (0..count).map(|_| native_output(None, "A")).collect(),
                     Some(11),
+                    None,
                     &probe.handler,
                 )
                 .await
