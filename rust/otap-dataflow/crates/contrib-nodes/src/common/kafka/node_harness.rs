@@ -596,6 +596,19 @@ mod receiver_harness {
             cfg: KafkaReceiverConfig,
             pipeline_ctx: PipelineContext,
         ) -> Self {
+            Self::start_with_services(
+                cfg,
+                pipeline_ctx,
+                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+            )
+        }
+
+        /// Starts a receiver with the pipeline-local codecs supplied by the test.
+        pub(crate) fn start_with_services(
+            cfg: KafkaReceiverConfig,
+            pipeline_ctx: PipelineContext,
+            services: otel_arrow_dfe_engine::runtime_services::PipelineRuntimeServices,
+        ) -> Self {
             let receiver =
                 KafkaReceiver::new(pipeline_ctx, cfg).expect("kafka receiver config is valid");
             let rebalance_state = receiver.rebalance_state_for_test();
@@ -619,7 +632,7 @@ mod receiver_harness {
                 None,
                 pipeline_ctrl_msg_tx,
                 metrics_reporter,
-                otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                services,
             );
 
             let keep_alive =

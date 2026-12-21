@@ -70,10 +70,50 @@ pub fn encode(
     if events.len() > usize::from(u16::MAX) {
         return Err("invalid event batch size".into());
     }
-    let mut logs = LogsRecordBatchBuilder::new();
-    let mut attributes = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+    let mut encoder = EventEncoder::new();
     for (index, event) in events.iter().enumerate() {
-        let record_id = u16::try_from(index).map_err(|error| error.to_string())?;
+        encoder.append(
+            event,
+            ctx,
+            ctx.event_originals.map(|originals| originals[index]),
+            observed_time_unix_nano,
+        )?;
+    }
+    encoder.finish(ctx.scope_name)
+}
+
+/// Incremental shared mapping, retaining all output until finalization.
+///
+/// Callers can cooperatively suspend between append calls without publishing
+/// partial records. Dropping the encoder discards all accumulated output.
+pub(crate) struct EventEncoder {
+    logs: LogsRecordBatchBuilder,
+    attributes: StrKeysAttributesRecordBatchBuilder<u16>,
+    count: usize,
+}
+
+impl EventEncoder {
+    pub(crate) fn new() -> Self {
+        Self {
+            logs: LogsRecordBatchBuilder::new(),
+            attributes: StrKeysAttributesRecordBatchBuilder::new(),
+            count: 0,
+        }
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        event: &WindowsEvent,
+        ctx: &MappingContext<'_>,
+        original: Option<&str>,
+        observed_time_unix_nano: i64,
+    ) -> Result<(), String> {
+        if self.count >= usize::from(u16::MAX) {
+            return Err("invalid event batch size".into());
+        }
+        let record_id = u16::try_from(self.count).map_err(|error| error.to_string())?;
+        let logs = &mut self.logs;
+        let attributes = &mut self.attributes;
         logs.append_id(Some(record_id));
         logs.append_time_unix_nano(event.system.time_created_unix_nano);
         logs.append_observed_time_unix_nano(observed_time_unix_nano);
@@ -93,46 +133,58 @@ pub fn encode(
             Some(message) => logs.body.append_str(message.as_bytes()),
             None => logs.body.append_map(&structured_body(event)?),
         }
-        encode_attributes(&mut attributes, record_id, event, ctx)?;
-        if let Some(originals) = ctx.event_originals {
+        encode_attributes(attributes, record_id, event, ctx)?;
+        if let Some(original) = original {
             emit(
-                &mut attributes,
+                attributes,
                 record_id,
                 "event.original",
-                AttrValue::Str(originals[index]),
+                AttrValue::Str(original),
             );
         }
+        self.count += 1;
+        Ok(())
     }
-    let count = events.len();
-    logs.append_flags_n(None, count);
-    logs.append_trace_id_n(None, count)
-        .map_err(|error| error.to_string())?;
-    logs.append_span_id_n(None, count)
-        .map_err(|error| error.to_string())?;
-    logs.resource.append_id_n(0, count);
-    logs.resource.append_schema_url_n(None, count);
-    logs.resource.append_dropped_attributes_count_n(0, count);
-    logs.scope.append_id_n(0, count);
-    logs.scope
-        .append_name_n(Some(ctx.scope_name.as_bytes()), count);
-    logs.scope.append_version_n(None, count);
-    logs.scope.append_dropped_attributes_count_n(0, count);
-    logs.append_schema_url_n(None, count);
-    logs.append_dropped_attributes_count_n(0, count);
-    let mut records = OtapArrowRecords::Logs(Logs::default());
-    records
-        .set(
-            ArrowPayloadType::Logs,
-            logs.finish().map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-    records
-        .set(
-            ArrowPayloadType::LogAttrs,
-            attributes.finish().map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(Some(records))
+
+    /// Final Arrow construction is synchronous and bounded by accumulated input.
+    pub(crate) fn finish(self, scope_name: &str) -> Result<Option<OtapArrowRecords>, String> {
+        let Self {
+            mut logs,
+            mut attributes,
+            count,
+        } = self;
+        if count == 0 {
+            return Ok(None);
+        }
+        logs.append_flags_n(None, count);
+        logs.append_trace_id_n(None, count)
+            .map_err(|error| error.to_string())?;
+        logs.append_span_id_n(None, count)
+            .map_err(|error| error.to_string())?;
+        logs.resource.append_id_n(0, count);
+        logs.resource.append_schema_url_n(None, count);
+        logs.resource.append_dropped_attributes_count_n(0, count);
+        logs.scope.append_id_n(0, count);
+        logs.scope.append_name_n(Some(scope_name.as_bytes()), count);
+        logs.scope.append_version_n(None, count);
+        logs.scope.append_dropped_attributes_count_n(0, count);
+        logs.append_schema_url_n(None, count);
+        logs.append_dropped_attributes_count_n(0, count);
+        let mut records = OtapArrowRecords::Logs(Logs::default());
+        records
+            .set(
+                ArrowPayloadType::Logs,
+                logs.finish().map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        records
+            .set(
+                ArrowPayloadType::LogAttrs,
+                attributes.finish().map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Some(records))
+    }
 }
 
 /// Append one event's attributes: typed `windows.eventlog.*`, context, and EventData.

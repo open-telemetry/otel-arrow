@@ -262,11 +262,7 @@ fn serialize_message(
     }
     if matches!(format, Format::Rfc5424 | Format::CefRfc5424) {
         let body_start = if message.len() > header_end {
-            Some(rfc5424::mark_message(
-                message,
-                structured_data,
-                header_end + 1,
-            )?)
+            Some(rfc5424::mark_message(message, header_end + 1)?)
         } else {
             None
         };

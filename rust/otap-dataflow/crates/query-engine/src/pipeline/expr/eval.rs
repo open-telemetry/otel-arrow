@@ -180,7 +180,11 @@ impl ScopedExpr {
             Self::Eval {
                 eval: LeafEval::BatchEval(batch_eval),
                 ..
-            } => Ok(ColumnarValue::Scalar(batch_eval.evaluate(None, eval_ctx)?)),
+            } => Ok(ColumnarValue::Scalar(
+                batch_eval
+                    .evaluate(None, eval_ctx)?
+                    .unwrap_or(ScalarValue::Null),
+            )),
             Self::JoinAndEval {
                 children,
                 eval,
@@ -492,7 +496,7 @@ pub(super) fn eval_datafusion_expr_value(
 
         LeafEval::BatchEval(eval) => {
             let result = eval.evaluate(Some(otap_batch.signal_type()), eval_ctx)?;
-            Ok(Some(ScopedValue {
+            Ok(result.map(|result| ScopedValue {
                 values: ColumnarValue::Scalar(result),
                 scope: DataScope::StaticScalar,
                 ids: None,

@@ -80,6 +80,50 @@ fn success(_: &[&Candidate]) -> Result<Option<Duration>, Infallible> {
     Ok(Some(Duration::from_secs(12)))
 }
 
+/// Scenario: One retained offer is deferred while both neighbors are admitted in the same transaction.
+/// Guarantees: The next pass offers only the deferred locator, with its original discovery time and a fresh token.
+#[test]
+fn grouped_registration_preserves_deferred_age() {
+    let mut r = reconciler(3);
+    let paths = [(1, "/a"), (2, "/b"), (3, "/c")];
+    begin(&mut r, 1);
+    for (id, path) in paths {
+        observe(&mut r, id, path, false);
+    }
+    assert!(finish(&mut r).complete);
+    let deferred = token(&r, 2);
+    r.acknowledge(
+        deferred,
+        IdentityFeedback::Deferred,
+        Duration::from_secs(11),
+    )
+    .unwrap();
+    let changes = r
+        .offers()
+        .unwrap()
+        .map(|offer| {
+            let inode = offer.candidate.locator.inode;
+            AdmissionChange {
+                token: offer.token,
+                file: file(inode, inode, offer.candidate.path.to_str().unwrap(), true),
+                replace_id: None,
+            }
+        })
+        .collect();
+    assert!(r.admit_batch(changes, success).unwrap());
+    begin(&mut r, 2);
+    for (id, path) in paths {
+        observe(&mut r, id, path, false);
+    }
+    let _ = finish(&mut r);
+    let mut offers = r.offers().unwrap();
+    let retry = offers.next().unwrap();
+    assert_eq!(retry.candidate.locator, locator(2));
+    assert_eq!(retry.candidate.first_seen, Duration::from_secs(10));
+    assert_ne!(retry.token, deferred);
+    assert!(offers.next().is_none());
+}
+
 /// Scenario: One member of a group fails preflight, followed by a valid group using those same offers.
 /// Guarantees: No durable callback or tracking mutation occurs on rejection; success publishes and acknowledges all members together.
 #[test]
@@ -147,6 +191,41 @@ fn batch_preflight_precedes_every_durable_effect() {
         ),
         Err(AdmissionError::Preflight(ReconcileError::Feedback))
     ));
+}
+
+/// Scenario: a durable quarantine is preflighted as an inactive, nonresident identity.
+/// Guarantees: success consumes tracked capacity and releases its offer without claiming a live binding or enabling a reader.
+#[test]
+fn committed_quarantine_tracks_capacity_without_live_binding() {
+    let mut r = reconciler(2);
+    begin(&mut r, 1);
+    observe(&mut r, 1, "/blocked", false);
+    assert!(finish(&mut r).complete);
+    let mut quarantined = file(1, 1, "/blocked", false);
+    quarantined.active = false;
+    quarantined.role = BindingRole::Unverified;
+    assert!(
+        r.admit_batch(
+            vec![AdmissionChange {
+                token: token(&r, 1),
+                file: quarantined,
+                replace_id: None,
+            }],
+            success,
+        )
+        .unwrap()
+    );
+    let tracked = r.tracked(TrackedId(1)).unwrap();
+    assert!(!tracked.active && !tracked.resident);
+    assert_eq!(tracked.role, BindingRole::Unverified);
+    assert_eq!(r.stats(Duration::from_secs(12)).pending, 0);
+    assert!(r.binding_proposal(1, TrackedId(1)).is_err());
+    r.track(file(2, 2, "/blocked", true)).unwrap();
+    assert!(matches!(
+        r.track(file(3, 3, "/healthy", true)),
+        Err(ReconcileError::Capacity)
+    ));
+    assert!(r.tracked(TrackedId(1)).is_some());
 }
 
 /// Scenario: A full tracked table replaces one same-locator identity with a fresh runtime ID.

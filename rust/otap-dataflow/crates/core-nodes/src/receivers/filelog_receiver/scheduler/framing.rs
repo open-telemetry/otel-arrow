@@ -5,7 +5,8 @@ pub(crate) use super::super::partial_state::Partial;
 use super::super::partial_state::{self, Framing};
 use super::*;
 use crate::receivers::filelog_receiver::{
-    framer::{LineConfig, LineError, LineFramer, LineStart},
+    decoder::{Encoding, OnDecodeError},
+    framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
 };
@@ -111,6 +112,14 @@ impl FramingConfig {
             Self::Multiline(_, p) => Some(p.matcher()),
         }
     }
+
+    pub(crate) fn fails_on_decode_error(&self) -> bool {
+        let line = match self {
+            Self::Line(c) => c,
+            Self::Multiline(c, _) => &c.line,
+        };
+        line.encoding != Encoding::Raw && line.on_decode_error == OnDecodeError::Fail
+    }
 }
 
 pub(crate) use super::super::batch::Frame;
@@ -128,10 +137,16 @@ pub(crate) struct Step {
     pub error: Option<FramingFailure>,
 }
 
+pub(crate) struct Completion {
+    pub frame: Option<Frame>,
+    pub complete: bool,
+    pub error: Option<FramingFailure>,
+}
+
 impl Partial {
     pub(crate) fn next(&mut self, input: &[u8], matcher: &mut Option<BoundaryMatcher>) -> Step {
         let step = match &mut self.framer {
-            Framing::Line(f) => match f.next(f.next_expected_input_offset(), input) {
+            Framing::Line(f) => match f.scheduler_step(input) {
                 Ok(s) => Step {
                     consumed: s.consumed,
                     advanced: s.advanced,
@@ -145,40 +160,77 @@ impl Partial {
                     error: Some(FramingFailure::Line(e.error)),
                 },
             },
-            Framing::Multiline(f) => match f.next(
-                f.next_expected_input_offset(),
-                input,
-                matcher.as_mut().expect("multiline matcher"),
-            ) {
-                Ok(s) => Step {
-                    consumed: s.consumed,
-                    advanced: s.advanced,
-                    frame: s.frame.map(Frame::Multiline),
-                    error: None,
-                },
-                Err(e) => Step {
-                    consumed: e.consumed,
-                    advanced: false,
-                    frame: None,
-                    error: Some(FramingFailure::Multiline(e.error)),
-                },
-            },
+            Framing::Multiline(f) => {
+                match f.scheduler_step(input, matcher.as_mut().expect("multiline matcher")) {
+                    Ok(s) => Step {
+                        consumed: s.consumed,
+                        advanced: s.advanced,
+                        frame: s.frame.map(Frame::Multiline),
+                        error: None,
+                    },
+                    Err(e) => Step {
+                        consumed: e.consumed,
+                        advanced: false,
+                        frame: None,
+                        error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
         }
         if step.consumed != 0 {
-            // At most four fresh decoder bytes per call. Reserve the declared
-            // history ceiling once, only when fresh bytes actually arrive.
+            // A bulk UTF-8 prefix may exceed the entire history window.
             if self.history.capacity() < self.history_limit {
                 self.history
                     .reserve_exact(self.history_limit - self.history.len());
             }
-            let excess = (self.history.len() + step.consumed).saturating_sub(self.history_limit);
+            let tail = &input[step.consumed.saturating_sub(self.history_limit)..step.consumed];
+            let excess = (self.history.len() + tail.len()).saturating_sub(self.history_limit);
             drop(self.history.drain(..excess));
-            self.history.extend(&input[..step.consumed]);
+            self.history.extend(tail);
         }
         self.history_end += step.consumed as u64; // Decoder already checks this addition.
+        step
+    }
+
+    pub(crate) fn complete_partial(
+        &mut self,
+        reason: PartialCompletion,
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Completion {
+        let step = match &mut self.framer {
+            Framing::Line(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Line),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(e) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Line(e.error)),
+                },
+            },
+            Framing::Multiline(f) => {
+                match f.complete_partial(reason, matcher.as_mut().expect("multiline matcher")) {
+                    Ok(s) => Completion {
+                        frame: s.frame.map(Frame::Multiline),
+                        complete: s.complete,
+                        error: None,
+                    },
+                    Err(e) => Completion {
+                        frame: None,
+                        complete: true,
+                        error: Some(FramingFailure::Multiline(e.error)),
+                    },
+                }
+            }
+        };
+        if let Some(frame) = &step.frame {
+            self.continuing = !frame.complete_record();
+        }
         step
     }
 
@@ -209,13 +261,16 @@ impl Partial {
         Ok(result)
     }
 
-    pub(crate) fn unfinished(&self) -> bool {
-        self.continuing
-            || self.cursor < self.input.len()
+    pub(crate) fn has_pending_bytes(&self) -> bool {
+        self.cursor < self.input.len()
             || match &self.framer {
                 Framing::Line(f) => f.pending_source_start().is_some(),
                 Framing::Multiline(f) => f.pending_source_start().is_some(),
             }
+    }
+
+    pub(crate) fn unfinished(&self) -> bool {
+        self.continuing || self.has_pending_bytes()
     }
 
     pub(crate) fn used(&self) -> usize {

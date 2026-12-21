@@ -1,16 +1,19 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! OTLP JSON encoding for backend-agnostic pdata views.
+//! OTLP JSON encoding for backend-agnostic pdata views, and decoding into protobuf messages.
 //!
 //! The signal-specific writers traverse pdata view traits directly and stream one compact OTLP
 //! JSON document to a caller-provided writer. This avoids materializing an intermediate protobuf
 //! object while preserving OTLP rules for identifiers, enums, and 64-bit values. Callers remain
 //! responsible for framing, output limits, and recovery from partial writes.
+//!
+//! `OtlpJsonMessage` parses documents in the other direction.
 
 mod common;
 mod logs;
 mod metrics;
+pub mod model;
 mod traces;
 
 use serde::Serialize;
@@ -19,6 +22,7 @@ use thiserror::Error;
 
 pub use logs::write_logs_json;
 pub use metrics::write_metrics_json;
+pub use model::{JsonDecodeError, OtlpJsonMessage};
 pub use traces::write_traces_json;
 
 /// Error returned while encoding one OTLP JSON document.
@@ -538,5 +542,76 @@ mod tests {
         assert!(RawLogsData::try_new(&malformed).is_err());
         assert!(RawMetricsData::try_new(&malformed).is_err());
         assert!(RawTraceData::try_new(&malformed).is_err());
+    }
+
+    /// Scenario: OTAP log attributes carry CBOR arrays or maps with invalid UTF-8 in an array
+    /// element, map key, or map value (including valid entries before the invalid bytes).
+    /// Guarantees: `write_logs_json` returns `Err(JsonEncodeError)` instead of silently
+    /// serializing a truncated array or map.
+    #[test]
+    fn otap_json_rejects_invalid_utf8_in_cbor_attributes() {
+        use arrow::array::{ArrayRef, BinaryArray, RecordBatch};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let cases: [(&str, AnyValue, &[u8]); 4] = [
+            (
+                "array_element",
+                AnyValue::new_array(vec![AnyValue::new_int(1)]),
+                &[0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff],
+            ),
+            (
+                "nested_array_element",
+                AnyValue::new_array(vec![AnyValue::new_array(vec![AnyValue::new_int(1)])]),
+                &[0x81, 0x9f, 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff],
+            ),
+            (
+                "map_key",
+                AnyValue::new_kvlist(vec![KeyValue::new("a", AnyValue::new_int(1))]),
+                &[0xbf, 0x61, b'a', 0x01, 0x62, 0xff, 0xfe, 0x02, 0xff],
+            ),
+            (
+                "map_value",
+                AnyValue::new_kvlist(vec![KeyValue::new("a", AnyValue::new_int(1))]),
+                &[0xbf, 0x61, b'a', 0x01, 0x61, b'b', 0x62, 0xff, 0xfe, 0xff],
+            ),
+        ];
+
+        for (label, seed_value, raw_cbor) in cases {
+            let mut request = sample_logs();
+            request.resource_logs[0].scope_logs[0].log_records[0]
+                .attributes
+                .push(KeyValue::new("payload", seed_value));
+            let mut records = encode_logs_otap_batch(&request).expect("encode logs");
+            let attrs = records
+                .get(ArrowPayloadType::LogAttrs)
+                .expect("log attrs batch");
+            let ser_idx = attrs
+                .schema()
+                .index_of(consts::ATTRIBUTE_SER)
+                .expect("ser column");
+            let mut fields: Vec<Field> = attrs
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone())
+                .collect();
+            let mut columns: Vec<ArrayRef> = attrs.columns().to_vec();
+            fields[ser_idx] = Field::new(consts::ATTRIBUTE_SER, DataType::Binary, true)
+                .with_metadata(fields[ser_idx].metadata().clone());
+            columns[ser_idx] = Arc::new(BinaryArray::from(vec![Some(raw_cbor)]));
+            let patched = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+                .expect("patched log attrs batch");
+            records
+                .set(ArrowPayloadType::LogAttrs, patched)
+                .expect("replace log attrs batch");
+
+            let view = OtapLogsView::try_from(&records).expect("otap logs view");
+            let mut output = Vec::new();
+            assert!(
+                write_logs_json(&view, &mut output).is_err(),
+                "expected JSON error for invalid UTF-8 CBOR case {label}"
+            );
+        }
     }
 }

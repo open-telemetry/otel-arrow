@@ -1,0 +1,42 @@
+file_format: definition/2
+metrics:
+- name: processor.durable_buffer.reclaimed.bytes
+  brief: Full persisted bytes reclaimed from removed segment files.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.durable_buffer.reclaimed
+      availability: feature = "durable-buffer"
+- name: processor.durable_buffer.reclaimed.segments
+  brief: Number of physical segment files removed.
+  instrument: counter
+  unit: '{segment}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.durable_buffer.reclaimed
+      availability: feature = "durable-buffer"

@@ -5,9 +5,9 @@
 
 use super::adapter::{Error, Result};
 use otel_arrow_dfe_scraper::database::{
-    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseSystem, OnNack, OnPermanentNack,
-    OutputConfig, PollingConfig, QueryError, ScalarValue, SourceQuery, TieBreakerCursorConfig,
-    TimestampCursorConfig, WatermarkConfig,
+    CatchUpConfig, CheckpointConfig, CompiledQuery, DatabaseEndpoint, DatabaseSystem,
+    LogicalSourceId, OnNack, OnPermanentNack, OutputConfig, PollingConfig, QueryError, ScalarValue,
+    SourceContext, SourceQuery, TieBreakerCursorConfig, TimestampCursorConfig, WatermarkConfig,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
 use std::{net::IpAddr, path::Path, time::Duration};
@@ -16,6 +16,8 @@ use std::{net::IpAddr, path::Path, time::Duration};
 #[serde(deny_unknown_fields)]
 pub(crate) struct PostgreSqlReceiverConfig {
     pub source_id: String,
+    #[serde(default)]
+    pub source_context: Option<SourceContext>,
     pub connection: Connection,
     pub query: Query,
     pub watermark: Watermark,
@@ -72,8 +74,11 @@ impl Connection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
     pub statement: String,
+    pub event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     pub interval: Duration,
+    #[serde(default = "default_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
     #[serde(default = "default_fetch_size_rows")]
     pub fetch_size_rows: usize,
     pub max_rows_per_poll: usize,
@@ -141,7 +146,9 @@ const fn default_interval() -> Duration {
 const fn default_fetch_size_rows() -> usize {
     300
 }
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const fn default_timeout() -> Duration {
+    Duration::from_secs(30)
+}
 
 fn deserialize_byte_size<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
 where
@@ -172,6 +179,7 @@ pub(crate) struct Validated {
     pub common: CompiledQuery,
     pub source: SourceQuery,
     pub fingerprint: String,
+    pub logical_source_id: LogicalSourceId,
 }
 
 /// Keeps value-free shared validation separate from native adapter failures.
@@ -185,6 +193,8 @@ pub(crate) enum ValidationError {
     Query(#[from] QueryError),
     #[error("postgresql: query.interval must be whole seconds between 60s and 86400s")]
     Interval,
+    #[error("postgresql: query.timeout must be whole seconds between 1s and 300s")]
+    Timeout,
 }
 
 pub(crate) type ValidationResult<T> = std::result::Result<T, ValidationError>;
@@ -258,6 +268,9 @@ impl PostgreSqlReceiverConfig {
         if !(60..=86400).contains(&query.interval.as_secs()) || query.interval.subsec_nanos() != 0 {
             return Err(ValidationError::Interval);
         }
+        if !(1..=300).contains(&query.timeout.as_secs()) || query.timeout.subsec_nanos() != 0 {
+            return Err(ValidationError::Timeout);
+        }
         let watermark = match &mut self.watermark {
             Watermark::Snapshot {} => WatermarkConfig::Snapshot {},
             Watermark::Scalar {
@@ -318,11 +331,11 @@ impl PostgreSqlReceiverConfig {
         };
         // Shared compilation validates the configured page/fetch/byte bounds
         // and catch-up settings, using the same contract as the Oracle receiver.
-        let common = CompiledQuery::compile(
+        let common = CompiledQuery::compile_receiver(
             query.statement.clone(),
             PollingConfig {
                 interval: query.interval,
-                timeout: OPERATION_TIMEOUT,
+                timeout: query.timeout,
                 max_rows_per_poll: query.max_rows_per_poll,
                 fetch_size_rows: query.fetch_size_rows,
                 max_batch_bytes: query.max_batch_bytes,
@@ -331,23 +344,7 @@ impl PostgreSqlReceiverConfig {
             &watermark,
             &checkpoint,
             OutputConfig {
-                timestamp_column: match &watermark {
-                    WatermarkConfig::Composite { timestamp, .. } => Some(timestamp.column.clone()),
-                    WatermarkConfig::Scalar {
-                        column,
-                        initial: ScalarValue::Timestamp(_),
-                        ..
-                    } => Some(column.clone()),
-                    WatermarkConfig::Snapshot {}
-                    | WatermarkConfig::Scalar {
-                        initial: ScalarValue::Int64(_),
-                        ..
-                    }
-                    | WatermarkConfig::Scalar {
-                        initial: ScalarValue::UInt64(_) | ScalarValue::String(_),
-                        ..
-                    } => None,
-                },
+                timestamp_column: query.event_time_column.clone(),
                 validation_columns: vec![],
             },
         )?;
@@ -369,12 +366,28 @@ impl PostgreSqlReceiverConfig {
             "UTC/microseconds/native-v2",
         ))
         .map_err(|_| Error::Config)?;
-        let fingerprint = blake3::hash(&identity).to_hex().to_string();
+        let legacy = blake3::hash(&identity).to_hex().to_string();
+        let fingerprint = self.source_context.as_ref().map_or_else(
+            || legacy.clone(),
+            |context| context.checkpoint_fingerprint(&legacy),
+        );
+        let logical_source_id = LogicalSourceId::new(
+            DatabaseSystem::PostgreSQL,
+            DatabaseEndpoint::Network {
+                host: &self.connection.host,
+                port: self.connection.port,
+                database: &self.connection.database,
+            },
+            source.fingerprint_sql(),
+            common.watermark(),
+            self.source_context.as_ref(),
+        );
         Ok(Validated {
             config: self,
             common,
             source,
             fingerprint,
+            logical_source_id,
         })
     }
 }

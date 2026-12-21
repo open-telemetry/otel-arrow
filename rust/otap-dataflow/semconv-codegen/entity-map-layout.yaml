@@ -1,0 +1,20 @@
+# Presentation only: static card positions, accents and reading order.
+# Types, relationships, membership and counts come from the resolved registry.
+params:
+  nodes:
+  - {type: otap.engine, accent: core, x: 524, y: 166}
+  - {type: otap.controller, accent: core, x: 402, y: 269}
+  - {type: otap.controller.monitor, accent: context, x: 890, y: 269}
+  - {type: otap.pipeline, accent: core, x: 402, y: 372}
+  - {type: otap.extension.scope, accent: extension, x: 36, y: 475}
+  - {type: otap.node, accent: node, x: 524, y: 475}
+  - {type: otap.flow, accent: context, x: 1012, y: 475}
+  - {type: otap.extension, accent: extension, x: 36, y: 578}
+  - {type: otap.node.custom, accent: node, x: 280, y: 578}
+  - {type: otap.node.topic, accent: node, x: 524, y: 578}
+  - {type: otap.node.channel, accent: node, x: 768, y: 578}
+  - {type: otap.node.protocol, accent: node, x: 1012, y: 578}
+  - {type: otap.extension.channel, accent: extension, x: 36, y: 681}
+  - {type: otap.node.custom.topic, accent: node, x: 280, y: 681}
+  - {type: otap.node.custom.protocol, accent: node, x: 524, y: 681}
+  - {type: otap.node.channel.custom, accent: node, x: 768, y: 681}

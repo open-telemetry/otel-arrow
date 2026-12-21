@@ -54,30 +54,30 @@ pub struct Metadata {
 impl Metadata {
     /// Returns a reference to the captured transport headers, if any.
     #[must_use]
-    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
+    pub(crate) fn transport_headers(&self) -> Option<&TransportHeadersData> {
         self.materialized.transport_headers()
     }
 
     /// Takes and returns the captured transport headers, if any.
     #[must_use]
-    pub fn take_transport_headers(&mut self) -> Option<TransportHeaders> {
+    pub(crate) fn take_transport_headers(&mut self) -> Option<TransportHeaders> {
         self.materialized.take_transport_headers()
     }
 
     /// Sets the captured transport headers.
-    pub fn set_transport_headers(&mut self, headers: TransportHeaders) {
+    pub(crate) fn set_transport_headers(&mut self, headers: TransportHeaders) {
         self.materialized.set_transport_headers(headers);
     }
 
     /// Returns the authorization-derived context entries, if any.
     #[must_use]
-    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
+    pub(crate) fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
         (!self.authorized_identity.is_empty()).then_some(&self.authorized_identity)
     }
 
     /// Replaces the authorized identity entries with the claims `policy`
     /// selects from a verified identity.
-    pub fn capture_authorized_identity(
+    pub(crate) fn capture_authorized_identity(
         &mut self,
         policy: &AuthorizedIdentityPolicy,
         identity: &(impl Claims + ?Sized),
@@ -87,6 +87,9 @@ impl Metadata {
     }
 
     /// Materializes selected composite snapshots exactly once.
+    ///
+    /// Used by the send-time context materializer; not a node-facing API.
+    #[doc(hidden)]
     pub fn materialize_context(&mut self, plan: &ContextMaterializationPlan) {
         let source = PdataContextValueSource {
             authorized_identity: &self.authorized_identity,
@@ -97,7 +100,7 @@ impl Metadata {
 
     /// Returns the materialized composite snapshots, if any.
     #[must_use]
-    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
+    pub(crate) fn materialized_context(&self) -> Option<&MaterializedContext> {
         (!self.materialized.is_empty()).then_some(&self.materialized)
     }
 
@@ -106,7 +109,7 @@ impl Metadata {
     /// Returns `Ok(None)` when the entry is not materialized and fails when
     /// the projection does not belong to `plan`; see
     /// [`MaterializedContext::resolve`].
-    pub fn resolve_materialized_context<'a>(
+    pub(crate) fn resolve_materialized_context<'a>(
         &'a self,
         plan: &'a ContextMaterializationPlan,
         projection: &'a ContextProjection,
@@ -116,12 +119,12 @@ impl Metadata {
 
     /// Returns the peer address observed by the receiving socket, if any.
     #[must_use]
-    pub fn peer_addr(&self) -> Option<SocketAddr> {
+    pub(crate) fn peer_addr(&self) -> Option<SocketAddr> {
         self.peer_addr
     }
 
     /// Sets the peer address.
-    pub fn set_peer_addr(&mut self, addr: SocketAddr) {
+    pub(crate) fn set_peer_addr(&mut self, addr: SocketAddr) {
         self.peer_addr = Some(addr);
     }
 }
@@ -131,7 +134,7 @@ const AUTHORIZED_VALUE_LEN: usize = 8;
 
 /// A verified authorization claim stored under a configured context entry name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct AuthorizedIdentityEntry<'a> {
+pub(crate) struct AuthorizedIdentityEntry<'a> {
     name: &'a str,
     value: AuthorizedClaimValue<'a>,
 }
@@ -161,7 +164,7 @@ impl<'a> AuthorizedIdentityEntry<'a> {
 
 /// Borrowed single- or multi-valued authorized claim.
 #[derive(Clone, Copy)]
-pub struct AuthorizedClaimValue<'a> {
+pub(crate) struct AuthorizedClaimValue<'a> {
     storage: &'a PackedAuthorizedIdentity,
     first_value: usize,
     value_count: usize,
@@ -212,6 +215,7 @@ impl<'a> AuthorizedClaimValue<'a> {
     }
 
     /// Returns whether the claim contains no values.
+    #[cfg(test)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.value_count == 0
@@ -233,7 +237,7 @@ struct PackedAuthorizedIdentity {
 
 /// Immutable authorization-derived context entries.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct AuthorizedIdentityEntries {
+pub(crate) struct AuthorizedIdentityEntries {
     packed: Option<Arc<PackedAuthorizedIdentity>>,
 }
 
@@ -292,7 +296,7 @@ impl AuthorizedIdentityEntries {
 }
 
 /// Iterates borrowed authorized identity entries in capture-policy order.
-pub struct AuthorizedIdentityEntriesIter<'a> {
+pub(crate) struct AuthorizedIdentityEntriesIter<'a> {
     packed: Option<&'a PackedAuthorizedIdentity>,
     next: usize,
 }
@@ -533,7 +537,7 @@ impl ContextValueSource for PdataContextValueSource<'_> {
 /// Modeled as an enum so illegal states (e.g. a peer address present
 /// alongside a poisoned flag) cannot be constructed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum PeerAddrMerger {
+pub(crate) enum PeerAddrMerger {
     /// No inputs pushed yet.
     #[default]
     Empty,

@@ -83,13 +83,7 @@ fn supports_event_time(source_type: &str) -> bool {
     // Adapters expose stable vendor type names, while row conversion provides
     // the final value-level check and timestamp parser.
     let source_type = source_type.to_ascii_uppercase();
-    source_type.starts_with("DATE")
-        || source_type.starts_with("TIMESTAMP")
-        || source_type.starts_with("CHAR")
-        || source_type.starts_with("NCHAR")
-        || source_type.starts_with("VARCHAR")
-        || source_type.starts_with("NVARCHAR")
-        || source_type == "TEXT"
+    source_type.starts_with("DATE") || source_type.starts_with("TIMESTAMP")
 }
 
 struct MappingPlan {
@@ -193,7 +187,8 @@ impl OtlpPageEncoder {
         observed_time_unix_nano: u64,
         max_batch_bytes: u64,
     ) -> Result<Option<EncodedPage>, OtlpMappingError> {
-        let QueryPage { columns, rows } = page;
+        validate_page_completion(&page)?;
+        let QueryPage { columns, rows, .. } = page;
         if columns != self.mapping.columns {
             // Validate before replacement so a rejected schema cannot poison
             // the last valid plan. Names, order, source types and nullability matter.
@@ -350,8 +345,11 @@ impl fmt::Debug for EncodedPage {
 /// Snapshots must fit in full; an oversized snapshot returns an error with no
 /// partial payload. For keysets, rows beyond the ceiling are deferred rather than dropped,
 /// and the returned candidate always comes from the last row actually encoded.
-/// An empty page returns `None`; a first row that alone exceeds the ceiling is
-/// an explicit error so no row is silently skipped.
+/// A complete empty page returns `None`; an incomplete empty page returns
+/// [`OtlpMappingError::EmptyIncompletePage`] because it cannot advance a cursor
+/// or prove exhaustion. A first row that alone exceeds the ceiling is an
+/// explicit error so no row is silently skipped.
+/// Incomplete snapshots are rejected before creating a payload or candidate.
 pub fn encode_page(
     page: QueryPage,
     system: DatabaseSystem,
@@ -360,7 +358,8 @@ pub fn encode_page(
     observed_time_unix_nano: u64,
     max_batch_bytes: u64,
 ) -> Result<Option<EncodedPage>, OtlpMappingError> {
-    let QueryPage { columns, rows } = page;
+    validate_page_completion(&page)?;
+    let QueryPage { columns, rows, .. } = page;
     if rows.is_empty() {
         validate_mapping(&columns, output)?;
         return Ok(None);
@@ -370,6 +369,21 @@ pub fn encode_page(
         observed_time_unix_nano,
         max_batch_bytes,
     )
+}
+
+fn validate_page_completion(page: &QueryPage) -> Result<(), OtlpMappingError> {
+    if page.completion == super::QueryCompletion::Incomplete && page.is_empty() {
+        return Err(OtlpMappingError::EmptyIncompletePage);
+    }
+    if page.completion == super::QueryCompletion::Incomplete
+        && page
+            .rows
+            .iter()
+            .any(|row| matches!(row.cursor, Cursor::Snapshot))
+    {
+        return Err(OtlpMappingError::IncompleteSnapshot);
+    }
+    Ok(())
 }
 
 fn row_to_record(
@@ -451,12 +465,14 @@ fn cell_to_any(value: CellValue) -> Result<AnyValue, OtlpMappingError> {
         | CellValue::String(value)
         | CellValue::Timestamp(value)
         | CellValue::TimestampTz(value)
+        | CellValue::NativeTimestampBeforeEpoch(value)
         | CellValue::Interval(value) => string_value(value),
     })
 }
 
 fn parse_event_time(value: &CellValue, column: &str) -> Result<Option<u64>, OtlpMappingError> {
     let text = match value {
+        CellValue::NativeTimestampBeforeEpoch(_) => return Ok(None),
         CellValue::Timestamp(value) | CellValue::TimestampTz(value) | CellValue::String(value) => {
             value
         }
@@ -493,13 +509,13 @@ pub(crate) fn parse_utc_timestamp(text: &str) -> Result<DateTime<Utc>, chrono::P
 }
 
 fn timestamp_to_nanos(timestamp: DateTime<Utc>) -> Option<u64> {
-    // Oracle supports a much wider year range than OTLP's unsigned nanosecond
-    // timestamp. Preserve the source timestamp in the body and fall back to
-    // observation time instead of making one valid row poison the checkpoint.
+    // OTLP reserves zero for an unknown event time. Like out-of-range values,
+    // the exact epoch is preserved in the body and falls back to observation time.
     u64::try_from(timestamp.timestamp())
         .ok()
         .and_then(|seconds| seconds.checked_mul(1_000_000_000))
         .and_then(|nanos| nanos.checked_add(u64::from(timestamp.timestamp_subsec_nanos())))
+        .filter(|&nanos| nanos != 0)
 }
 
 fn string_value(value: impl Into<String>) -> AnyValue {
@@ -517,6 +533,12 @@ fn int_value(value: i64) -> AnyValue {
 /// Database-row to OTLP conversion failure.
 #[derive(Debug, thiserror::Error)]
 pub enum OtlpMappingError {
+    /// An empty page neither proves exhaustion nor retains a resumable cursor.
+    #[error("database query returned an empty incomplete page")]
+    EmptyIncompletePage,
+    /// An adapter returned a snapshot prefix without proving result exhaustion.
+    #[error("database query returned an incomplete snapshot")]
+    IncompleteSnapshot,
     /// A snapshot cannot defer a row prefix without a resumable position.
     #[error("complete snapshot exceeds the {limit}-byte query.max_batch_bytes limit")]
     SnapshotByteLimit {
@@ -607,6 +629,7 @@ mod cache_tests {
 
     fn page(values: Vec<CellValue>) -> QueryPage {
         QueryPage {
+            completion: super::super::QueryCompletion::Complete,
             columns: columns(),
             rows: values
                 .into_iter()

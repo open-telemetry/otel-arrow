@@ -1,0 +1,26 @@
+file_format: definition/2
+metrics:
+- name: exporter.geneva.encoding.duration
+  brief: Time spent encoding and compressing signal data.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: exporter.geneva.encoding
+      rust:
+        instrument: HistogramNormal
+      availability: feature = "geneva"

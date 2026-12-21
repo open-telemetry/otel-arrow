@@ -69,7 +69,8 @@ fn build(
         config.source_id(),
         config.config_fingerprint().to_owned(),
     );
-    let source = SourceBinding::acquire(store).map_err(invalid_source_lease)?;
+    let source = SourceBinding::acquire_for_source(store, config.logical_source_id().clone())
+        .map_err(invalid_source_lease)?;
     let metrics = Some(DatabaseReceiverMetrics::register(pipeline));
     Ok(DatabaseReceiver::new(
         config.adapter(credentials),
@@ -148,6 +149,7 @@ pub static ORACLE_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         ))
     },
     validate_config: validate,
+    work_coordinators: None,
     context_declarations: None,
     wiring_contract: otel_arrow_dfe_engine::wiring_contract::WiringContract::UNRESTRICTED,
 };

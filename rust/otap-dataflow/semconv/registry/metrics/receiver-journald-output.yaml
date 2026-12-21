@@ -1,0 +1,53 @@
+file_format: definition/2
+metrics:
+- name: receiver.journald.output.batches
+  brief: Number of log batches emitted downstream.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.journald.output
+      availability: feature = "journald"
+- name: receiver.journald.output.dropped.fields
+  brief: Number of journald fields dropped by extraction limits.
+  instrument: counter
+  unit: '{field}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.journald.output
+      availability: feature = "journald"
+- name: receiver.journald.output.records
+  brief: Number of log records emitted downstream.
+  instrument: counter
+  unit: '{record}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.journald.output
+      availability: feature = "journald"

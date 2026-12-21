@@ -1,0 +1,188 @@
+file_format: definition/2
+metrics:
+- name: receiver.traffic_generator.completion.drain_deadline_forced
+  brief: Number of drains forced to finish with unresolved batches at the deadline.
+  instrument: counter
+  unit: '{drain}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.completion.pending
+  brief: Number of subscribed batches waiting for Ack/Nack completion.
+  instrument: gauge
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.smooth.batch_interval
+  brief: Smooth-mode configured interval between batches.
+  instrument: gauge
+  unit: ns
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+      rust:
+        field: smooth_batch_interval_ns
+- name: receiver.traffic_generator.smooth.batch_tick_lateness_duration
+  brief: Lateness of smooth-mode batch ticks relative to their scheduled instant.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+      rust:
+        field: smooth_batch_tick_lateness_duration_s
+- name: receiver.traffic_generator.smooth.late_remaining_batches
+  brief: Number of batches remaining when smooth mode detects that a run is late.
+  instrument: histogram
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.smooth.late_remaining_items
+  brief: Number of signal items remaining when smooth mode detects that a run is late.
+  instrument: histogram
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.smooth.payload_generate_duration
+  brief: Wall-clock time spent generating or cloning one smooth-mode payload.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+      rust:
+        field: smooth_payload_generate_duration_s
+        instrument: HistogramNormal
+- name: receiver.traffic_generator.smooth.payload_send_duration
+  brief: Wall-clock time spent sending one smooth-mode payload into the downstream channel.
+  instrument: histogram
+  unit: s
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: double
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+      rust:
+        field: smooth_payload_send_duration_s
+        instrument: HistogramNormal
+- name: receiver.traffic_generator.smooth.run_batches
+  brief: Smooth-mode configured batches per one-second run.
+  instrument: gauge
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.smooth.runs_started
+  brief: Number of smooth-mode production runs started.
+  instrument: counter
+  unit: '{run}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator
+- name: receiver.traffic_generator.smooth.schedule_deadline_misses
+  brief: Number of times smooth mode detects a missed scheduling boundary.
+  instrument: counter
+  unit: '{miss}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator

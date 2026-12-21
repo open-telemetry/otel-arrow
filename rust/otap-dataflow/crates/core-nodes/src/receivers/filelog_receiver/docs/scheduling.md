@@ -17,6 +17,12 @@ worker. It consumes `ReaderSeed` values from the identity component and retains
 their leases independently of open file handles.
 
 Reading and framing have separate turn budgets, including buffered replay.
+Standalone UTF-8 framing scans at most 4 KiB between cancellation and sink
+preflight checks. Each started 512 bytes consumed costs one processing step;
+zero-consumption replay still costs one step. Input is capped to the remaining
+step allowance before framing, so bulk processing cannot overrun the turn
+budget. This preserves the former maximum source bytes per processing step.
+The next turn services batch deadlines and permits another ready reader.
 Readers share one source buffer and reserve capacity before framing. Eviction
 preserves unfinished state; reopening validates source continuity before work
 resumes. Unresolved batch progress and lifecycle pins prevent eviction. A halt
@@ -157,9 +163,13 @@ to the read/checkpoint worker in order. Admission still needs a policy for a
 file that disappears before the first scheduler open, including readers
 resuming from a checkpoint.
 
-Idle partial flush is not wired: this scheduler does not service a nonzero
-`framing.force_flush_period`. Receiver integration also needs source checks for
-idle flush, startup descriptor-budget checks, and admission pauses during global
+When `framing.force_flush_period` is nonzero, an EOF-gated idle timer arms from
+the reader's most recent post-read source activity while pending bytes remain
+buffered and drives `complete_partial(PartialCompletion::Idle)` once the
+deadline expires at EOF; new bytes cancel the timer. Under textual
+`on_decode_error: fail`, idle expiry flushes any open batch before starting
+idle completion so earlier valid records resolve first. Receiver integration
+still needs startup descriptor-budget checks and admission pauses during global
 descriptor backoff.
 
 Before enabling frequent retirement, measure cleanup latency with many tracked

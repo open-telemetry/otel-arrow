@@ -41,6 +41,7 @@ impl MatchPolicy for Policy {
 
 fn config(root: &Path) -> ScanConfig {
     ScanConfig {
+        recursive: true,
         include_roots: vec![root.to_owned()],
         exclusion_roots: vec![],
         symlinks: SymlinkPolicy::Reject,
@@ -1603,6 +1604,50 @@ fn capability_failure_is_clear_and_transient_pressure_recovers() {
     assert!(run(&mut scanner).0.complete);
 }
 
+/// Scenario: Startup probes verification with a missing include root and injected OS errors.
+/// Guarantees: The probe runs independently of traversal, retains permanent errors and retries FD pressure.
+#[test]
+fn startup_verification_is_independent_of_roots_and_preserves_failures() {
+    let dir = fixture();
+    let mut scanner = scanner(&dir.path().join("missing"), false);
+    scanner.check_verification().unwrap();
+    for errno in [
+        libc::EINVAL,
+        libc::ENOSYS,
+        libc::EPERM,
+        libc::EACCES,
+        libc::EMFILE,
+        libc::ENFILE,
+    ] {
+        scanner.inject_capability_result(Err(errno));
+        let error = scanner.check_verification().unwrap_err();
+        assert_eq!(error.source_error().raw_os_error(), Some(errno));
+        match errno {
+            libc::EMFILE | libc::ENFILE => {
+                assert!(matches!(error, VerificationError::Descriptors(..)));
+                scanner.check_verification().unwrap();
+            }
+            _ => {
+                assert!(matches!(
+                    (errno, error),
+                    (
+                        libc::EINVAL | libc::ENOSYS,
+                        VerificationError::Unsupported(..)
+                    ) | (libc::EPERM | libc::EACCES, VerificationError::Denied(..))
+                ));
+                assert_eq!(
+                    scanner
+                        .check_verification()
+                        .unwrap_err()
+                        .source_error()
+                        .raw_os_error(),
+                    Some(errno)
+                );
+            }
+        }
+    }
+}
+
 fn nested_fixture(root: &Path) -> usize {
     let mut count = 0;
     for pod in 0..6 {
@@ -2906,4 +2951,46 @@ fn binding_immediate_contention_does_not_latch() {
     let found = batch.check(&path, Some(parent)).unwrap();
     assert_eq!(found.observation.reason, None);
     assert!(found.context_valid);
+}
+
+/// Scenario: the second of two exclusion roots is a dangling symlink under one valid include root.
+/// Guarantees: both targeted-check entry points report ExclusionUnavailable and name the failing exclusion.
+#[test]
+fn dangling_second_exclusion_reports_its_own_path() {
+    let dir = fixture();
+    let valid = dir.path().join("valid");
+    fs::create_dir(&valid).unwrap();
+    let dangling = dir.path().join("dangling");
+    symlink("missing-target", &dangling).unwrap();
+    let mut cfg = config(dir.path());
+    cfg.exclusion_roots = vec![valid, dangling.clone()];
+    let mut scanner = Scanner::new(
+        cfg,
+        Policy {
+            recursive: true,
+            exclude_secret: false,
+        },
+    )
+    .unwrap();
+    let budget = ProbeBudget::default();
+    let Err(failure) = scanner.binding_batch(&budget, || false) else {
+        panic!("expected exclusion refresh to fail");
+    };
+    assert_eq!(failure.reason, ScanReason::ExclusionUnavailable);
+    assert_eq!(failure.root, Some(dangling.as_path()));
+    scanner
+        .check_binding(
+            &dir.path().join("app.log"),
+            None,
+            &budget,
+            || false,
+            |check| {
+                assert_eq!(
+                    check.observation.reason,
+                    Some(ScanReason::ExclusionUnavailable)
+                );
+                assert_eq!(check.diagnostic_path, dangling);
+            },
+        )
+        .unwrap();
 }

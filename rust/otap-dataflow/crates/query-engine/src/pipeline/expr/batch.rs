@@ -25,7 +25,7 @@ pub(crate) trait BatchEval: std::fmt::Debug {
         &self,
         signal_type: Option<SignalType>,
         eval_ctx: &EvalContext<'_>,
-    ) -> Result<ScalarValue>;
+    ) -> Result<Option<ScalarValue>>;
 }
 
 /// Checks whether the batch contains a specific signal type.
@@ -45,9 +45,9 @@ impl BatchEval for SignalTypePredicate {
         &self,
         signal_type: Option<SignalType>,
         _eval_ctx: &EvalContext<'_>,
-    ) -> Result<ScalarValue> {
-        Ok(ScalarValue::Boolean(Some(
+    ) -> Result<Option<ScalarValue>> {
+        Ok(Some(ScalarValue::Boolean(Some(
             signal_type == Some(self.signal_type),
-        )))
+        ))))
     }
 }

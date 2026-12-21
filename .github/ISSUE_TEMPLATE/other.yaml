@@ -1,6 +1,5 @@
 name: Other Issue
 description: Report an issue that doesn't fit the bug, feature request, or task templates
-labels: ["triage:deciding"]
 body:
   - type: markdown
     attributes:

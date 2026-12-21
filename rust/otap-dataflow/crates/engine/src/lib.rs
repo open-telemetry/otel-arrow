@@ -111,6 +111,7 @@ pub mod testing;
 pub mod topic;
 pub mod topology;
 pub mod wiring_contract;
+pub mod work_coordinator;
 pub use node_local_scheduler::{WakeupError, WakeupSetOutcome};
 pub use processor::{LocalWakeupRequirements, ProcessorRuntimeRequirements};
 pub use route_admission::RouteAdmission;
@@ -167,6 +168,8 @@ pub struct ReceiverFactory<PData> {
     ) -> Result<ReceiverWrapper<PData>, otel_arrow_dfe_config::error::Error>,
     /// Optional context declarations derived from the node configuration.
     pub context_declarations: Option<pdata_context::ContextDeclarationProvider>,
+    /// Optional node-declared coordinators hosted once per logical pipeline.
+    pub work_coordinators: Option<work_coordinator::CoordinatorDeclarationsFn>,
     /// Optional wiring constraints enforced during pipeline build.
     pub wiring_contract: wiring_contract::WiringContract,
     /// Validates the node-specific config statically, without creating the component.
@@ -185,6 +188,7 @@ impl<PData> Clone for ReceiverFactory<PData> {
             name: self.name,
             create: self.create,
             context_declarations: self.context_declarations,
+            work_coordinators: self.work_coordinators,
             wiring_contract: self.wiring_contract,
             validate_config: self.validate_config,
         }
@@ -215,6 +219,8 @@ pub struct ProcessorFactory<PData> {
     ) -> Result<ProcessorWrapper<PData>, otel_arrow_dfe_config::error::Error>,
     /// Optional context declarations derived from the node configuration.
     pub context_declarations: Option<pdata_context::ContextDeclarationProvider>,
+    /// Optional node-declared coordinators hosted once per logical pipeline.
+    pub work_coordinators: Option<work_coordinator::CoordinatorDeclarationsFn>,
     /// Optional wiring constraints enforced during pipeline build.
     pub wiring_contract: wiring_contract::WiringContract,
     /// Validates the node-specific config statically, without creating the component.
@@ -233,6 +239,7 @@ impl<PData> Clone for ProcessorFactory<PData> {
             name: self.name,
             create: self.create,
             context_declarations: self.context_declarations,
+            work_coordinators: self.work_coordinators,
             wiring_contract: self.wiring_contract,
             validate_config: self.validate_config,
         }
@@ -263,6 +270,8 @@ pub struct ExporterFactory<PData> {
     ) -> Result<ExporterWrapper<PData>, otel_arrow_dfe_config::error::Error>,
     /// Optional context declarations derived from the node configuration.
     pub context_declarations: Option<pdata_context::ContextDeclarationProvider>,
+    /// Optional node-declared coordinators hosted once per logical pipeline.
+    pub work_coordinators: Option<work_coordinator::CoordinatorDeclarationsFn>,
     /// Optional wiring constraints enforced during pipeline build.
     pub wiring_contract: wiring_contract::WiringContract,
     /// Validates the node-specific config statically, without creating the component.
@@ -281,6 +290,7 @@ impl<PData> Clone for ExporterFactory<PData> {
             name: self.name,
             create: self.create,
             context_declarations: self.context_declarations,
+            work_coordinators: self.work_coordinators,
             wiring_contract: self.wiring_contract,
             validate_config: self.validate_config,
         }
@@ -745,6 +755,57 @@ fn validate_context_materialization_support<PData>(
 }
 
 impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
+    /// Collect and validate node-declared coordinators without constructing hosts.
+    /// Unconnected nodes are excluded, just as in `build`.
+    pub fn work_coordinator_declarations(
+        &self,
+        config: &PipelineConfig,
+    ) -> Result<
+        Vec<(
+            otel_arrow_dfe_config::NodeId,
+            work_coordinator::CoordinatorDeclaration,
+        )>,
+        work_coordinator::CoordinatorError,
+    > {
+        use otel_arrow_dfe_config::node::NodeKind;
+        use work_coordinator::CoordinatorError;
+        let mut config = config.clone();
+        let _ = config.remove_unconnected_nodes();
+        let mut declarations = Vec::new();
+        for (node, settings) in config.node_iter() {
+            let provider = match settings.kind() {
+                NodeKind::Receiver => self
+                    .get_receiver_factory_map()
+                    .get(settings.r#type.as_str())
+                    .and_then(|f| f.work_coordinators),
+                NodeKind::Processor => self
+                    .get_processor_factory_map()
+                    .get(settings.r#type.as_str())
+                    .and_then(|f| f.work_coordinators),
+                NodeKind::Exporter => self
+                    .get_exporter_factory_map()
+                    .get(settings.r#type.as_str())
+                    .and_then(|f| f.work_coordinators),
+            };
+            if let Some(provider) = provider {
+                let mut roles = HashSet::new();
+                for declaration in
+                    provider(settings).map_err(|e| CoordinatorError::Failed(e.to_string()))?
+                {
+                    declaration.validate()?;
+                    if !roles.insert(declaration.role.clone()) {
+                        return Err(CoordinatorError::Invalid("duplicate coordinator role"));
+                    }
+                    declarations.push((node.clone(), declaration));
+                    if declarations.len() > 32 {
+                        return Err(CoordinatorError::Capacity);
+                    }
+                }
+            }
+        }
+        Ok(declarations)
+    }
+
     /// Creates a new factory registry with the given factory slices.
     #[must_use]
     pub const fn new(
@@ -899,7 +960,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             return Err(Error::EmptyPipeline);
         }
 
-        self.validate_connection_wiring_contracts(&config)?;
+        let topic_requirements = self.resolve_connection_wiring_contracts(&config)?;
 
         let basic_runtime_metrics_enabled = telemetry_policy.runtime_metrics >= MetricLevel::Basic;
 
@@ -1037,6 +1098,9 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 node_config.r#type.clone(),
                 node_kind,
                 node_config.identity_attributes(),
+            );
+            base_ctx.set_input_topic_requirements(
+                topic_requirements.get(name).copied().unwrap_or_default(),
             );
             base_ctx.set_node_interests(Interests::for_node(
                 telemetry_policy.runtime_metrics,
@@ -1355,7 +1419,11 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         Ok(pipeline)
     }
 
-    fn validate_connection_wiring_contracts(&self, config: &PipelineConfig) -> Result<(), Error> {
+    /// Validate output fanout and combine topic requirements for directly connected destinations.
+    pub fn resolve_connection_wiring_contracts(
+        &self,
+        config: &PipelineConfig,
+    ) -> Result<HashMap<NodeName, wiring_contract::TopicRequirements>, Error> {
         let mut contracts_by_node: HashMap<NodeName, wiring_contract::WiringContract> =
             HashMap::new();
 
@@ -1405,6 +1473,14 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             _ = contracts_by_node.insert(node_name.as_ref().to_string().into(), contract);
         }
 
+        // Count distinct connected ports for nodes whose contract spans all outputs.
+        let mut single_outputs: HashMap<_, usize> = contracts_by_node
+            .iter()
+            .filter(|(_, c)| {
+                c.output_fanout == wiring_contract::OutputFanoutRule::ExactlyOneDestination
+            })
+            .map(|(name, _)| (name, 0))
+            .collect();
         let mut destinations_by_source_output: HashMap<(NodeName, PortName), HashSet<NodeName>> =
             HashMap::new();
         for connection in config.connection_iter() {
@@ -1429,16 +1505,37 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             }
         }
 
+        let mut topic_requirements = HashMap::new();
         for ((source, output), destination_set) in destinations_by_source_output {
             let Some(contract) = contracts_by_node.get(&source) else {
                 return Err(Error::UnknownNode { node: source });
             };
             let mut destinations: Vec<NodeName> = destination_set.into_iter().collect();
             destinations.sort_unstable_by(|left, right| left.as_ref().cmp(right.as_ref()));
+            if let Some(count) = single_outputs.get_mut(&source) {
+                *count += 1;
+            }
             contract.validate_output_destinations(&source, &output, &destinations)?;
+            if !contract.topic_requirements.is_empty() {
+                for destination in destinations {
+                    *topic_requirements.entry(destination).or_default() |=
+                        contract.topic_requirements;
+                }
+            }
         }
 
-        Ok(())
+        for (node, count) in single_outputs {
+            if count != 1 {
+                return Err(Error::ConfigError(Box::new(
+                    otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                        error: format!(
+                            "node `{node}` requires exactly one connected output port, found {count}"
+                        ),
+                    },
+                )));
+            }
+        }
+        Ok(topic_requirements)
     }
 
     fn build_node_wrapper<W, F>(
