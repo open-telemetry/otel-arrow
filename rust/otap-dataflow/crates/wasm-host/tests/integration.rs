@@ -819,8 +819,10 @@ async fn wasm_runner_counts_drops_after_decoding_uncountable_payload() {
     );
 }
 
-/// Scenario: The reference guest forwards two ERROR records from a four-record mixed-severity logs batch with flow telemetry enabled.
-/// Guarantees: A partially filtered, nonempty output records the two removed items in both `processor.wasm_processor.dropped.items` and `flow.dropped.items`.
+/// Scenario: The reference guest logs and adds a counter during initialization, then filters a
+/// four-record mixed-severity batch with flow telemetry enabled.
+/// Guarantees: End-to-end metrics report one successful process call, one kernel call, accepted
+/// initialization log and counter-add calls, and two removed items in both drop counters.
 #[tokio::test]
 async fn wasm_runner_counts_partial_filter_drops() {
     let path = build_reference_guest_wasm();
@@ -838,6 +840,33 @@ async fn wasm_runner_counts_partial_filter_drops() {
         2
     );
     assert_eq!(counter(&metrics, "flow.dropped.items", &signal), 2);
+    assert_eq!(
+        counter(
+            &metrics,
+            "processor.wasm_processor.guest.process.calls",
+            &[("outcome", "success")]
+        ),
+        1
+    );
+    assert_eq!(
+        counter(&metrics, "processor.wasm_processor.kernel.calls", &[]),
+        1
+    );
+    for operation in ["log", "counter_add"] {
+        assert_eq!(
+            counter(
+                &metrics,
+                "processor.wasm_processor.guest.host.service.calls",
+                &[
+                    ("operation", operation),
+                    ("outcome", "success"),
+                    ("reason", "accepted")
+                ]
+            ),
+            1,
+            "initialization {operation} call"
+        );
+    }
 }
 
 /// Scenario: Node and flow telemetry are disabled, and the guest drops a two-record logs input.

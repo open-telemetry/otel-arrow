@@ -108,7 +108,7 @@ metrics:
 - name: processor.wasm_processor.kernel.calls
   brief: Total host kernel invocations dispatched by the guest.
   instrument: counter
-  unit: '{item}'
+  unit: '{call}'
   stability: development
   requirement_level: recommended
   entity_associations:

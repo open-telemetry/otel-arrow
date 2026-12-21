@@ -18,7 +18,7 @@ use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 pub struct WasmProcessorMetrics {
     // ---- host kernel call tracking ----
     /// Total host kernel invocations dispatched by the guest.
-    #[metric(unit = "{item}")]
+    #[metric(unit = "{call}")]
     pub kernel_calls: Counter<u64>,
 
     // ---- host-services counter tracking ----

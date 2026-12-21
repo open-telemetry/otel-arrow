@@ -19,4 +19,4 @@ issues: [3530]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Migration: drop `.pdata`; use `guest.process.calls{outcome}`, `guest.host.service.calls{operation,outcome,reason}`, and `dropped.items{signal}` (items, not messages). For `records.in/out`, set `runtime_metrics: detailed` and use `node.input.items`/`node.output.items`.
+  Migration: drop `.pdata`; use `guest.process.calls{outcome}`, `guest.host.service.calls{operation,outcome,reason}`, and `dropped.items{signal}` (items, not messages). For `records.records.in/out`, set `runtime_metrics: detailed` and use `node.input.items`/`node.output.items`.
