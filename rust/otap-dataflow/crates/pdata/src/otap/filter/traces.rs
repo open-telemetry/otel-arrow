@@ -96,6 +96,30 @@ impl TraceFilter {
             return Ok((traces_payload, num_spans as u64, 0));
         }
 
+        // Reject payloads where a child attribute batch is present without its
+        // parent batch. These orphaned attributes have no owning event or link,
+        // so the payload is malformed.
+        if traces_payload
+            .get(ArrowPayloadType::SpanEventAttrs)
+            .is_some()
+            && traces_payload.get(ArrowPayloadType::SpanEvents).is_none()
+        {
+            return Err(Error::UnexpectedRecordBatchState {
+                reason: "Span Event Attribute Record Batch found without Span Event Record Batch"
+                    .to_string(),
+            });
+        }
+        if traces_payload
+            .get(ArrowPayloadType::SpanLinkAttrs)
+            .is_some()
+            && traces_payload.get(ArrowPayloadType::SpanLinks).is_none()
+        {
+            return Err(Error::UnexpectedRecordBatchState {
+                reason: "Span Link Attribute Record Batch found without Span Link Record Batch"
+                    .to_string(),
+            });
+        }
+
         let mut span_filter = BooleanArray::from(BooleanBuffer::new_set(num_spans));
         let mut include_events = None;
         let mut include_links = None;
@@ -859,5 +883,116 @@ mod test {
         }));
 
         assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
+    }
+
+    /// Scenario: A traces payload carries a SpanEventAttrs batch but its parent
+    /// SpanEvents batch is absent, while an exclude rule leaves every span kept.
+    /// Guarantees: The orphan attribute batch is rejected with
+    /// UnexpectedRecordBatchState even though no span would be removed.
+    #[test]
+    fn test_filter_rejects_span_event_attrs_without_span_events() {
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use crate::proto::opentelemetry::trace::v1::span::Event;
+
+        // Exclude a name that no span has, so every span survives filtering.
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            Vec::new(),
+            Pattern::many_exact(&["never_matches"]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let span = Span::build()
+            .name("span_name_1")
+            .events(vec![
+                Event::build()
+                    .name("an_event")
+                    .attributes(vec![KeyValue::new(
+                        "event_attr1",
+                        AnyValue::new_string("hi"),
+                    )])
+                    .finish(),
+            ])
+            .finish();
+
+        let traces_data = TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![span],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(traces_data));
+        // Drop the parent SpanEvents batch, leaving the SpanEventAttrs orphaned.
+        let _ = input.remove(ArrowPayloadType::SpanEvents);
+        assert!(input.get(ArrowPayloadType::SpanEventAttrs).is_some());
+
+        let result = filter.filter(input);
+        assert!(matches!(
+            result,
+            Err(Error::UnexpectedRecordBatchState { .. })
+        ));
+    }
+
+    /// Scenario: A traces payload carries a SpanLinkAttrs batch but its parent
+    /// SpanLinks batch is absent, while an exclude rule leaves every span kept.
+    /// Guarantees: The orphan attribute batch is rejected with
+    /// UnexpectedRecordBatchState even though no span would be removed.
+    #[test]
+    fn test_filter_rejects_span_link_attrs_without_span_links() {
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use crate::proto::opentelemetry::trace::v1::span::Link;
+
+        // Exclude a name that no span has, so every span survives filtering.
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            Vec::new(),
+            Pattern::many_exact(&["never_matches"]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let span = Span::build()
+            .name("span_name_1")
+            .links(vec![
+                Link::build()
+                    .trace_id(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+                    .span_id(vec![17, 18, 19, 20, 21, 22, 23, 24])
+                    .attributes(vec![KeyValue::new(
+                        "link_attr1",
+                        AnyValue::new_string("hello"),
+                    )])
+                    .finish(),
+            ])
+            .finish();
+
+        let traces_data = TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![span],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(traces_data));
+        // Drop the parent SpanLinks batch, leaving the SpanLinkAttrs orphaned.
+        let _ = input.remove(ArrowPayloadType::SpanLinks);
+        assert!(input.get(ArrowPayloadType::SpanLinkAttrs).is_some());
+
+        let result = filter.filter(input);
+        assert!(matches!(
+            result,
+            Err(Error::UnexpectedRecordBatchState { .. })
+        ));
     }
 }
