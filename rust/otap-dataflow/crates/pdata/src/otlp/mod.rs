@@ -21,7 +21,7 @@ pub mod attributes;
 pub mod batching;
 /// Common utilities for protobuf encoding.
 pub mod common;
-/// OTLP JSON encoding over pdata views.
+/// OTLP JSON encoding over pdata views and decoding into protobuf messages.
 pub mod json;
 /// Common methods for OTLP/OTAP logs.
 pub mod logs;

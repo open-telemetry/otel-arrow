@@ -308,6 +308,88 @@ fn basic_receiver_executes_targets_across_pipeline_instances() {
         .expect("provider joined");
 }
 
+/// Scenario: a coordinated pipeline attempts its first launch after global shutdown has closed admission.
+/// Guarantees: the launch is rejected without initializing a provider host.
+#[test]
+fn coordinated_launch_after_shutdown_does_not_start_hosts() {
+    let sink = UdpSocket::bind("127.0.0.1:0").expect("fixture socket");
+    let config = coordinated_config(&sink.local_addr().unwrap().to_string(), 1);
+    let runtime = test_runtime_with_factory(&config, &FACTORY);
+    register_existing_pipeline(&runtime, &config);
+    let deployment = runtime.state.lock().expect("state").logical_pipelines
+        [&PipelineKey::new("g1".into(), "p1".into())]
+        .clone();
+    runtime.request_shutdown_all(5).expect("close admission");
+    let result = runtime.launch_regular_pipeline_instance(
+        &deployment,
+        deployment.placement.cores[0].core_id.id,
+        0,
+    );
+    runtime.shutdown_work_coordinators().expect("join any host");
+    assert!(matches!(result, Err(Error::PipelineLaunchCancelled)));
+    assert!(
+        deployment.work_coordinators.hosts.get().is_none(),
+        "rejected launch initialized coordinator hosts"
+    );
+}
+
+/// Scenario: a coordinated pipeline panics building its receiver before its control sender is registered.
+/// Guarantees: the deployment owns the early failure; registration does not restart the core or fail the engine.
+#[test]
+fn coordinated_launch_failure_before_registration_stays_scoped() {
+    // Fail construction before a participant attaches, so a disconnect cannot be the first cause.
+    static FAILING_RECEIVERS: [ReceiverFactory<()>; 2] = [
+        ReceiverFactory {
+            create: test_receiver_create,
+            ..RECEIVERS[0]
+        },
+        ReceiverFactory { ..RECEIVERS[1] },
+    ];
+    static FAILING: PipelineFactory<()> = PipelineFactory::new(
+        &FAILING_RECEIVERS,
+        TEST_PROCESSOR_FACTORIES,
+        RECOVERY_TEST_EXPORTER_FACTORIES,
+        &[],
+    );
+    let sink = UdpSocket::bind("127.0.0.1:0").expect("fixture socket");
+    let config = coordinated_config(&sink.local_addr().unwrap().to_string(), 1);
+    let runtime = test_runtime_with_factory(&config, &FAILING);
+    register_existing_pipeline(&runtime, &config);
+    let deployment = runtime.state.lock().expect("state").logical_pipelines
+        [&PipelineKey::new("g1".into(), "p1".into())]
+        .clone();
+    let launched = runtime
+        .launch_pipeline_thread(
+            &deployment,
+            deployment.placement.cores[0].core_id.id,
+            0,
+            runtime.engine_tracing_setup.clone(),
+            PipelineLaunch::Regular,
+        )
+        .expect("launch participant");
+    let exited = runtime.wait_until_all_instances_exit_for(Duration::from_secs(30));
+    runtime.register_launched_instance(launched);
+    let engine_failed =
+        runtime.take_runtime_error().is_some() || runtime.global_shutdown_requested();
+    runtime.request_shutdown_all(5).expect("shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    runtime.shutdown_work_coordinators().expect("join host");
+    assert!(exited, "participant should exit before registration");
+    let cause = deployment
+        .work_coordinators
+        .failure
+        .get()
+        .expect("deployment failure");
+    assert!(
+        cause.contains("test receiver factory should not be constructed"),
+        "unexpected failure: {cause}"
+    );
+    assert!(
+        !engine_failed,
+        "a participant panic must not fail the whole engine"
+    );
+}
+
 /// Scenario: Basic has a committed deployment and receives a no-op, resize, or settings replacement.
 /// Guarantees: no-op retains its host identity; unsupported changes fail before generation or rollout counters mutate.
 #[test]
