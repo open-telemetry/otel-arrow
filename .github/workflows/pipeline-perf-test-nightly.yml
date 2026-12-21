@@ -335,7 +335,7 @@ jobs:
           PY
 
       - name: Upload ClickHouse comparison results for processing
-        if: ${{ steps.validate_clickhouse_results.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.validate_clickhouse_results.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clickhouse-nightly-results

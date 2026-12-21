@@ -17,11 +17,9 @@ processors:
   filter:
     error_mode: ignore
     logs:
-      include:
-        match_type: strict
-        record_attributes:
-          - key: ios.app.state
-            value: active
+      log_record:
+        # Keep only records whose ios.app.state is "active"; drop all others.
+        - 'attributes["ios.app.state"] != "active"'
 
 service:
   telemetry:
