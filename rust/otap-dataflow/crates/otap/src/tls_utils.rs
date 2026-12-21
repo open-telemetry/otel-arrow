@@ -2500,8 +2500,10 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let directory = TempDir::new().expect("Create projected Secret directory");
-        let root = directory.path().join("volume");
-        let alias = directory.path().join("volume-alias");
+        // Pinned paths are canonical; temp dirs can sit behind symlinks (macOS `/var`).
+        let base = fs::canonicalize(directory.path()).expect("Canonicalize temp directory");
+        let root = base.join("volume");
+        let alias = base.join("volume-alias");
         fs::create_dir_all(&root).expect("Create projected volume root");
         let first = root.join("..first");
         let second = root.join("..second");
@@ -2542,7 +2544,8 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let directory = TempDir::new().expect("Create projected Secret directory");
-        let root = directory.path();
+        // Pinned paths are canonical; temp dirs can sit behind symlinks (macOS `/var`).
+        let root = &fs::canonicalize(directory.path()).expect("Canonicalize temp directory");
         let first = root.join("..first");
         let second = root.join("..second");
         for generation in [&first, &second] {
