@@ -9630,7 +9630,7 @@ mod test {
 
     /// Scenario: assign `coalesce` over scope (or mixed scope + resource) attributes when the root
     /// batch's `scope.id` column is partially null (`[7, null]`), all-null (`[null, null]`), or
-    /// missing entirely — both when assigning to log attributes and when assigning to scope
+    /// missing entirely, both when assigning to log attributes and when assigning to scope
     /// attributes.
     /// Guarantees: rows with null or missing parent IDs still receive fallback (or present
     /// resource-attribute) values when assigning to log attributes, and non-null scope IDs still

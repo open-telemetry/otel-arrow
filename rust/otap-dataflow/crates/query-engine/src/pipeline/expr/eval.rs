@@ -1487,7 +1487,7 @@ pub(crate) fn align_value_to_record(
 /// Extract the sorted distinct parent IDs for a non-record attribute batch (`ResourceAttrs` or
 /// `ScopeAttrs`) from the root record batch.
 ///
-/// Returns `Ok(None)` if the ID column is absent, empty, or contains any nulls — in those cases
+/// Returns `Ok(None)` if the ID column is absent, empty, or contains any nulls; in those cases
 /// aligning to distinct non-null parent IDs cannot represent fallback values for records whose
 /// parent ID is null, so the caller should fall back to record alignment.
 fn distinct_non_record_parent_ids(
