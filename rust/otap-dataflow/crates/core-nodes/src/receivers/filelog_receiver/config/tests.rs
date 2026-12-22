@@ -1172,7 +1172,7 @@ fn escaped_include_separator_keeps_fixed_root() {
 /// Guarantees: Valid reassemblers bind their profile digest and charge payload peak, lookahead, and record bound; invalid profile IDs or out-of-range max_body_bytes fail closed.
 #[test]
 fn compile_with_reassembler_binds_profile_and_resource_bounds() {
-    use super::super::reassembly::StubFactory;
+    use super::super::reassembly::{ReassemblyError, StubFactory};
     use otel_arrow_dfe_filelog_checkpoint::ReassemblerProfile;
     use std::sync::Arc;
 
@@ -1180,34 +1180,97 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
     let yaml = "framing: {max_line_bytes: 64, max_record_bytes: 256}";
     let baseline = parsed(yaml).compile("g", "p", "n", &base).unwrap();
 
-    let factory = Arc::new(StubFactory {
-        profile: ReassemblerProfile {
-            id: "stub-v1".into(),
-            config_bytes: b"mode=join".to_vec(),
-        },
-        peak_bytes: Ok(4096),
-        lookahead: 128,
-        ..StubFactory::new(256)
-    });
+    let make_factory = |lookahead| {
+        Arc::new(StubFactory {
+            profile: ReassemblerProfile {
+                id: "stub-v1".into(),
+                config_bytes: b"mode=join".to_vec(),
+            },
+            peak_bytes: Ok(4096),
+            lookahead,
+            ..StubFactory::new(160)
+        })
+    };
+    let no_lookahead = parsed(yaml)
+        .compile_with_reassembler("g", "p", "n", &base, Some(make_factory(0)))
+        .unwrap();
     let with_reassembler = parsed(yaml)
-        .compile_with_reassembler("g", "p", "n", &base, Some(factory))
+        .compile_with_reassembler("g", "p", "n", &base, Some(make_factory(128)))
         .unwrap();
 
     assert!(with_reassembler.inputs().reassembler().is_some());
-    assert_eq!(with_reassembler.inputs().max_body_bytes(), 256);
+    assert_eq!(with_reassembler.inputs().max_body_bytes(), 160);
     assert_eq!(baseline.inputs().max_body_bytes(), 64);
     assert_ne!(
         with_reassembler.inputs().profile().digest().unwrap(),
         baseline.inputs().profile().digest().unwrap()
     );
+    let res = with_reassembler.inputs().resources();
+    assert_eq!(res.framer_payload_bytes, 4096);
     assert_eq!(
-        with_reassembler.inputs().resources().framer_payload_bytes,
-        4096
+        res.partial_state_floor_bytes,
+        no_lookahead.inputs().resources().partial_state_floor_bytes + 128
     );
+    assert_eq!(
+        res.record_bytes,
+        baseline.inputs().resources().record_bytes + 96
+    );
+    let settings = with_reassembler.inputs().settings();
+    assert_eq!(
+        res.batch_and_carry_over_bytes,
+        settings.batch.max_bytes * settings.batch.max_in_flight + res.record_bytes
+    );
+
+    // Exact partial-state floor is accepted; one byte below fails closed with reassembler=true.
+    let mut at_floor = parsed(yaml);
+    at_floor.limits.max_partial_state_bytes = res.partial_state_floor_bytes;
     assert!(
-        with_reassembler.inputs().resources().record_bytes
-            > baseline.inputs().resources().record_bytes
+        at_floor
+            .compile_with_reassembler("g", "p", "n", &base, Some(make_factory(128)))
+            .is_ok()
     );
+    let mut below_floor = parsed(yaml);
+    below_floor.limits.max_partial_state_bytes = res.partial_state_floor_bytes - 1;
+    let floor_err = below_floor
+        .compile_with_reassembler("g", "p", "n", &base, Some(make_factory(128)))
+        .unwrap_err();
+    assert_eq!(floor_err.setting, "limits.max_partial_state_bytes");
+    assert!(floor_err.reason.contains("reassembler=true"), "{floor_err}");
+
+    // batch.max_bytes below the reassembler's logical record bound is rejected.
+    let mut small_batch = parsed(yaml);
+    small_batch.batch.max_bytes = res.record_bytes - 1;
+    let batch_err = small_batch
+        .compile_with_reassembler("g", "p", "n", &base, Some(make_factory(128)))
+        .unwrap_err();
+    assert_eq!(batch_err.setting, "batch.max_bytes");
+
+    // Reject payload_peak_bytes errors and slot_bytes overflow (payload or lookahead).
+    let peak_err_factory = Arc::new(StubFactory {
+        peak_bytes: Err(ReassemblyError::InvalidConfig),
+        ..StubFactory::new(64)
+    });
+    assert_eq!(
+        parsed(yaml)
+            .compile_with_reassembler("g", "p", "n", &base, Some(peak_err_factory))
+            .unwrap_err()
+            .setting,
+        "framing"
+    );
+    for (peak, lookahead) in [(usize::MAX, 0), (1024, usize::MAX)] {
+        let overflow = Arc::new(StubFactory {
+            peak_bytes: Ok(peak),
+            lookahead,
+            ..StubFactory::new(64)
+        });
+        assert_eq!(
+            parsed(yaml)
+                .compile_with_reassembler("g", "p", "n", &base, Some(overflow))
+                .unwrap_err()
+                .setting,
+            "limits.max_partial_state_bytes"
+        );
+    }
 
     // Reject empty profile id, zero max_body_bytes, and max_body_bytes > max_record_bytes.
     for (id, max_body) in [("", 64), ("stub-v1", 0), ("stub-v1", 257)] {
@@ -1218,12 +1281,10 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
             },
             ..StubFactory::new(max_body)
         });
-        assert!(
-            parsed(yaml)
-                .compile_with_reassembler("g", "p", "n", &base, Some(bad))
-                .is_err(),
-            "id={id:?}, max_body={max_body}"
-        );
+        let err = parsed(yaml)
+            .compile_with_reassembler("g", "p", "n", &base, Some(bad))
+            .unwrap_err();
+        assert_eq!(err.setting, "framing", "id={id:?}, max_body={max_body}");
     }
 
     // Reject combining a format reassembler with framing.multiline patterns.
