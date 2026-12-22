@@ -97,17 +97,15 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                 let root = &path[0];
                 let path = &path[1..];
 
-                let write_result = execution_context
-                    .get_records_mut()
-                    .expect("has records")
-                    .set_values(
-                        receiver,
-                        expression,
-                        root,
-                        path,
-                        None,
-                        value.into_dictionary(key_data_type, key_count),
-                    );
+                let (records, key_filter) = execution_context.get_records_mut_and_key_filter();
+                let write_result = records.expect("has records").set_values(
+                    receiver,
+                    expression,
+                    root,
+                    path,
+                    key_filter,
+                    value.into_dictionary(key_data_type, key_count),
+                );
 
                 match write_result {
                     ColumnarRecordsWriteResult::Success => {
@@ -157,10 +155,10 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     }
                 };
 
-                let mut variables = execution_context.get_variables().get_variables_mut();
+                let variables = execution_context.get_variables();
 
                 if path.is_empty() {
-                    match variables.entry(variable_name.into()) {
+                    match variables.get_variables_mut().entry(variable_name.into()) {
                         Entry::Vacant(vacant) => {
                             vacant.insert(value);
 
@@ -173,12 +171,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             return;
                         }
                         Entry::Occupied(mut o) => {
-                            // todo: should this respect key filter?
                             o.insert(value);
                         }
                     }
                 } else {
-                    let variable = match variables.get_mut(variable_name) {
+                    let mut variable = match variables.get_variable_for_update(variable_name) {
                         None => {
                             execution_context.add_diagnostic_if_enabled(
                                 ColumnarEngineDiagnosticLevel::Warn,
@@ -189,6 +186,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         }
                         Some(v) => v,
                     };
+                    let variable = &mut *variable;
 
                     match variable {
                         ResolvedSingleOrDictionaryValue::Single(current) => {

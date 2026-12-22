@@ -193,6 +193,10 @@ impl BranchDataExpression {
         &self.branches
     }
 
+    pub fn get_branches_mut(&mut self) -> &mut [DataExpressionBranch] {
+        &mut self.branches
+    }
+
     pub fn branches_consume_records(&self) -> bool {
         self.branches_consume_records
     }
@@ -342,6 +346,10 @@ impl DataExpressionBranch {
 
     pub fn get_expressions(&self) -> &[DataExpression] {
         &self.expressions
+    }
+
+    pub fn get_expressions_mut(&mut self) -> &mut [DataExpression] {
+        &mut self.expressions
     }
 }
 

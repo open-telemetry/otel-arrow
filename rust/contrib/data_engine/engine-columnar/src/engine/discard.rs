@@ -18,6 +18,21 @@ pub(super) struct PendingDiscard<'a, TState> {
     keep_rows: BooleanArray,
 }
 
+impl<'a, TState> PendingDiscard<'a, TState> {
+    /// Consumes the context so the caller can release its borrow of the batches.
+    pub(super) fn new<TRecords: ColumnarRecords<'a> + Into<TState>>(
+        execution_context: ExecutionContext<'_, 'a, TRecords>,
+        keep_rows: BooleanArray,
+    ) -> Self {
+        let (records, local_variables) = execution_context.into_parts();
+        Self {
+            state: records.expect("has records").into(),
+            local_variables,
+            keep_rows,
+        }
+    }
+}
+
 impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     /// Evaluates a discard predicate. Row-wise results consume the context so the
     /// caller can release its borrow of the batches before they are filtered.
@@ -43,12 +58,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     debug_assert!(values.true_count() != values.len());
                     debug_assert!(values.false_count() != values.len());
 
-                    let (records, local_variables) = execution_context.into_parts();
-                    return DiscardOutcome::Filter(PendingDiscard {
-                        state: records.expect("has records").into(),
-                        local_variables,
-                        keep_rows: values,
-                    });
+                    return DiscardOutcome::Filter(PendingDiscard::new(execution_context, values));
                 }
                 ResolvedLogicalValue::Single(_) => {}
             }
@@ -64,7 +74,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     /// Filters the factory state and batches, then rebuilds the scope over the surviving
     /// rows with dictionary locals filtered to match. Pending writes stay in the factory
     /// state until `push_records` applies them once. Returns the new context and the number
-    /// of dropped rows; `current_batch_record_count` is updated in place.
+    /// of dropped rows; `current_batch_record_count` is updated in place. `expression` is
+    /// the discard or branch that produced the keep mask.
     pub(super) fn execute_discard_filter<
         'b,
         'r,
@@ -72,7 +83,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     >(
         scope: &ScopeTemplate<'b, 'a>,
         factory: &TRecordFactory,
-        discard: &'a DiscardDataExpression,
+        expression: &'a dyn Expression,
         pending: PendingDiscard<'a, TRecordFactory::State<'a>>,
         batches: &'r mut [Option<RecordBatch>; BATCH_SIZE],
         current_batch_record_count: &mut usize,
@@ -95,11 +106,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
         let mut execution_context = scope.create(local_variables, new_records);
         if dropped_count != 0 {
-            execution_context.filter_local_variables(discard, &keep_rows);
+            execution_context.filter_local_variables(expression, &keep_rows);
         }
         execution_context.add_diagnostic_if_enabled(
             ColumnarEngineDiagnosticLevel::Info,
-            discard,
+            expression,
             || format!("Dropped {dropped_count} record(s)"),
         );
 

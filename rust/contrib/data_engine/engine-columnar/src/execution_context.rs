@@ -12,6 +12,7 @@ use std::{
 use ahash::AHashMap;
 use arrow::{array::BooleanArray, compute::FilterBuilder};
 use otel_arrow_contrib_data_engine_expressions::*;
+use roaring::RoaringBitmap;
 
 use crate::{engine_diagnostic::*, resolved_value::ResolvedSingleOrDictionaryValue, *};
 
@@ -23,7 +24,8 @@ pub struct ExecutionContext<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
     pipeline: &'pipeline PipelineExpression,
     variables: ExecutionContextVariables<'a, 'pipeline>,
     records: Option<TRecords>,
-    key_filter: Option<&'a BooleanArray>
+    /// Rows the current operation may affect; `None` selects every row.
+    key_filter: Option<RoaringBitmap>,
 }
 
 impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
@@ -42,7 +44,7 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
             pipeline,
             variables: ExecutionContextVariables::new_root(global_variables),
             records,
-            key_filter: None
+            key_filter: None,
         }
     }
 
@@ -60,13 +62,8 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
             pipeline,
             variables: ExecutionContextVariables::new_scope(global_variables, local_variables),
             records,
-            key_filter: None
+            key_filter: None,
         }
-    }
-
-    pub(crate) fn with_key_filter(mut self, key_filter: &'a BooleanArray) -> ExecutionContext<'a, 'pipeline, TRecords> {
-        self.key_filter = Some(key_filter);
-        self
     }
 
     pub(crate) fn get_diagnostic_receiver(
@@ -107,6 +104,16 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         &self.variables
     }
 
+    /// Starts a nested variable scope whose writes shadow outer variables until
+    /// [`Self::end_branch_scope`] discards it.
+    pub(crate) fn begin_branch_scope(&mut self) {
+        self.variables.begin_branch_scope();
+    }
+
+    pub(crate) fn end_branch_scope(&mut self) {
+        self.variables.end_branch_scope();
+    }
+
     pub fn get_records(&self) -> Option<&TRecords> {
         self.records.as_ref()
     }
@@ -115,8 +122,21 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         self.records.as_mut()
     }
 
-    pub fn get_key_filter(&self) -> Option<&'a BooleanArray> {
-        self.key_filter
+    pub fn get_key_filter(&self) -> Option<&RoaringBitmap> {
+        self.key_filter.as_ref()
+    }
+
+    pub(crate) fn replace_key_filter(
+        &mut self,
+        key_filter: Option<RoaringBitmap>,
+    ) -> Option<RoaringBitmap> {
+        std::mem::replace(&mut self.key_filter, key_filter)
+    }
+
+    pub(crate) fn get_records_mut_and_key_filter(
+        &mut self,
+    ) -> (Option<&mut TRecords>, Option<&RoaringBitmap>) {
+        (self.records.as_mut(), self.key_filter.as_ref())
     }
 
     pub(crate) fn filter_local_variables(
@@ -146,6 +166,7 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
     }
 
     pub fn into_parts(self) -> (Option<TRecords>, Option<RefCell<VariableMap<'pipeline>>>) {
+        debug_assert!(self.variables.branch_scopes.is_empty());
         (self.records, self.variables.local_variables)
     }
 }
@@ -166,6 +187,9 @@ impl<'pipeline, TRecords: ColumnarRecords<'pipeline>> Display
 pub struct ExecutionContextVariables<'a, 'pipeline> {
     global_variables: &'a RefCell<VariableMap<'pipeline>>,
     local_variables: Option<RefCell<VariableMap<'pipeline>>>,
+    /// Nested branch scopes, innermost last. They shadow the locals and globals and are
+    /// discarded when their branch ends.
+    branch_scopes: Vec<RefCell<VariableMap<'pipeline>>>,
 }
 
 impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
@@ -173,6 +197,7 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
         Self {
             global_variables,
             local_variables: None,
+            branch_scopes: Vec::new(),
         }
     }
 
@@ -183,24 +208,57 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
         Self {
             global_variables,
             local_variables: Some(local_variables.unwrap_or_else(|| RefCell::new(AHashMap::new()))),
+            branch_scopes: Vec::new(),
         }
     }
 
+    fn begin_branch_scope(&mut self) {
+        self.branch_scopes.push(RefCell::new(AHashMap::new()));
+    }
+
+    fn end_branch_scope(&mut self) {
+        self.branch_scopes.pop().expect("branch scope was started");
+    }
+
+    fn get_innermost_variables(&self) -> &RefCell<VariableMap<'pipeline>> {
+        self.branch_scopes
+            .last()
+            .or(self.local_variables.as_ref())
+            .unwrap_or(self.global_variables)
+    }
+
+    /// Reads a variable from the innermost scope which defines it.
     pub fn get_global_or_local_variable(
         &self,
         name: &str,
     ) -> Option<Ref<'_, ResolvedSingleOrDictionaryValue<'pipeline>>> {
-        if let Some(vars) = self.local_variables.as_ref() {
-            let vars = vars.borrow();
-
-            let var = Ref::filter_map(vars, |v| v.get(name));
-
-            if let Ok(v) = var {
+        for vars in self
+            .branch_scopes
+            .iter()
+            .rev()
+            .chain(self.local_variables.as_ref())
+        {
+            if let Ok(v) = Ref::filter_map(vars.borrow(), |v| v.get(name)) {
                 return Some(v);
             }
         }
 
         Ref::filter_map(self.global_variables.borrow(), |v| v.get(name)).ok()
+    }
+
+    /// Borrows a variable for an in-place update. A variable defined only in an outer scope
+    /// is first copied into the writable scope so the outer value is never changed.
+    pub fn get_variable_for_update(
+        &self,
+        name: &str,
+    ) -> Option<RefMut<'_, ResolvedSingleOrDictionaryValue<'pipeline>>> {
+        let innermost = self.get_innermost_variables();
+        if !innermost.borrow().contains_key(name) {
+            let value = self.get_global_or_local_variable(name)?.clone();
+            innermost.borrow_mut().insert(name.into(), value);
+        }
+
+        RefMut::filter_map(innermost.borrow_mut(), |v| v.get_mut(name)).ok()
     }
 
     #[cfg(test)]
@@ -213,13 +271,10 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
         self.global_variables.borrow()
     }
 
-    /// Borrows the writable map: globals at the root, or locals in a scope.
+    /// Borrows the writable map: the innermost branch scope, else the locals in a scope,
+    /// else the globals at the root.
     pub fn get_variables_mut(&self) -> RefMut<'_, VariableMap<'pipeline>> {
-        if let Some(vars) = self.local_variables.as_ref() {
-            vars.borrow_mut()
-        } else {
-            self.global_variables.borrow_mut()
-        }
+        self.get_innermost_variables().borrow_mut()
     }
 }
 
