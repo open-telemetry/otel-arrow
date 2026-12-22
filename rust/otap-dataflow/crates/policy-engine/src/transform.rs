@@ -10,9 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use arrow_array::{
-    Array, ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StructArray,
-};
+use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchOptions, StructArray};
 use arrow_schema::{Field, Schema};
 use otel_arrow_dfe_pdata::arrays::{
     MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
@@ -394,42 +392,9 @@ impl<'a> RootStrEditor<'a> {
     }
 }
 
-enum OrigSevNum<'a> {
-    Absent,
-    Int32(MaybeDictArrayAccessor<'a, Int32Array>),
-    Int64(MaybeDictArrayAccessor<'a, Int64Array>),
-}
-
-impl<'a> OrigSevNum<'a> {
-    fn try_from_column(col: &'a ArrayRef) -> Result<Self, PolicyError> {
-        if let Ok(acc) = MaybeDictArrayAccessor::<Int32Array>::try_new(col) {
-            Ok(Self::Int32(acc))
-        } else if let Ok(acc) = MaybeDictArrayAccessor::<Int64Array>::try_new(col) {
-            Ok(Self::Int64(acc))
-        } else {
-            Err(PolicyError::Evaluation(format!(
-                "unsupported logs.severity_number column data type: {:?}",
-                col.data_type()
-            )))
-        }
-    }
-
-    #[inline]
-    fn get_non_zero(&self, row: usize) -> Option<i32> {
-        match self {
-            Self::Absent => None,
-            Self::Int32(acc) => acc.value_at(row).filter(|&v| v != 0),
-            Self::Int64(acc) => acc
-                .value_at(row)
-                .filter(|&v| v != 0)
-                .and_then(|v| i32::try_from(v).ok()),
-        }
-    }
-}
-
-/// Zero-copy sparse overlay editor for `logs.severity_number` (native or dictionary `Int32`/`Int64`).
+/// Zero-copy sparse overlay editor for `logs.severity_number` (native or dictionary `Int32`).
 struct RootSevNumEditor<'a> {
-    orig: OrigSevNum<'a>,
+    orig: Option<MaybeDictArrayAccessor<'a, Int32Array>>,
     num_rows: usize,
     overrides: AHashMap<usize, i32>,
     dirty: bool,
@@ -442,8 +407,16 @@ impl<'a> RootSevNumEditor<'a> {
         num_rows: usize,
     ) -> Result<Self, PolicyError> {
         let orig = match root.column_by_name(col_name) {
-            None => OrigSevNum::Absent,
-            Some(col) => OrigSevNum::try_from_column(col)?,
+            None => None,
+            Some(col) => {
+                let acc = MaybeDictArrayAccessor::<Int32Array>::try_new(col).map_err(|_| {
+                    PolicyError::Evaluation(format!(
+                        "unsupported logs.{col_name} column data type: {:?}",
+                        col.data_type()
+                    ))
+                })?;
+                Some(acc)
+            }
         };
         Ok(Self {
             orig,
@@ -458,12 +431,17 @@ impl<'a> RootSevNumEditor<'a> {
         if let Some(&v) = self.overrides.get(&row) {
             return Some(v);
         }
-        self.orig.get_non_zero(row)
+        self.orig.as_ref()?.value_at(row).filter(|&v| v != 0)
     }
 
     #[inline]
     fn is_present(&self, row: usize) -> bool {
-        self.overrides.contains_key(&row) || self.orig.get_non_zero(row).is_some()
+        self.overrides.contains_key(&row)
+            || self
+                .orig
+                .as_ref()
+                .and_then(|acc| acc.value_at(row))
+                .is_some_and(|v| v != 0)
     }
 
     #[inline]

@@ -864,33 +864,18 @@ pub(crate) fn eval_severity_number_columnar(
         }
         other => other,
     };
-    let is_i32 = match leaf_dt {
-        DataType::Int32 => true,
-        DataType::Int64 => false,
-        _ => return,
-    };
+    if !matches!(leaf_dt, DataType::Int32) {
+        return;
+    }
 
-    let op_needs_non_zero = |p: &Predicate| {
-        let op64 = Int64CmpOp::from_predicate(p);
-        if is_i32 {
-            let op32 = op64.narrow_to_i32();
-            !matches!(op32, Int32CmpOp::Eq(0)) && op32.matches_zero()
-        } else {
-            !matches!(op64, Int64CmpOp::Eq(0)) && op64.matches_zero()
-        }
-    };
     let needs_non_zero = exists_pred.is_some()
-        || scalar_and_range_preds
-            .iter()
-            .any(|(_, p)| op_needs_non_zero(p));
+        || scalar_and_range_preds.iter().any(|(_, p)| {
+            let op32 = Int64CmpOp::from_predicate(p).narrow_to_i32();
+            !matches!(op32, Int32CmpOp::Eq(0)) && op32.matches_zero()
+        });
 
     let non_zero = if needs_non_zero {
-        let nz_res = if is_i32 {
-            cmp::neq(col, &Int32Array::new_scalar(0))
-        } else {
-            cmp::neq(col, &Int64Array::new_scalar(0))
-        };
-        let Ok(nz_arr) = nz_res else {
+        let Ok(nz_arr) = cmp::neq(col, &Int32Array::new_scalar(0)) else {
             return;
         };
         let nz = DenseBitset::from_boolean_array(&nz_arr, false, active_rows, pool);
@@ -907,45 +892,24 @@ pub(crate) fn eval_severity_number_columnar(
     };
 
     for (pid, pred) in scalar_and_range_preds {
-        let op64 = Int64CmpOp::from_predicate(pred);
-        let (is_noop, is_all_true, matches_zero, cmp_arr) = if is_i32 {
-            let op32 = op64.narrow_to_i32();
-            match op32 {
-                Int32CmpOp::AllFalse | Int32CmpOp::Eq(0) => (true, false, false, None),
-                Int32CmpOp::AllTrue => (false, true, true, None),
-                _ => (
-                    false,
-                    false,
-                    op32.matches_zero(),
-                    run_i32_cmp_kernel(col.as_ref(), op32),
-                ),
+        let op32 = Int64CmpOp::from_predicate(pred).narrow_to_i32();
+        match op32 {
+            Int32CmpOp::AllFalse | Int32CmpOp::Eq(0) => {}
+            Int32CmpOp::AllTrue => {
+                if let Some(nz) = &non_zero {
+                    pred_bitmaps[*pid].or_assign_with_pool(nz, pool);
+                }
             }
-        } else {
-            match op64 {
-                Int64CmpOp::AllFalse | Int64CmpOp::Eq(0) => (true, false, false, None),
-                Int64CmpOp::AllTrue => (false, true, true, None),
-                _ => (
-                    false,
-                    false,
-                    op64.matches_zero(),
-                    run_i64_cmp_kernel(col.as_ref(), op64),
-                ),
+            _ => {
+                if let Some(arr) = run_i32_cmp_kernel(col.as_ref(), op32) {
+                    let mask = if op32.matches_zero() {
+                        non_zero.as_ref()
+                    } else {
+                        active_rows
+                    };
+                    pred_bitmaps[*pid].or_boolean_array_with_pool(&arr, false, mask, pool);
+                }
             }
-        };
-        if is_noop {
-            continue;
-        }
-        if is_all_true {
-            if let Some(nz) = &non_zero {
-                pred_bitmaps[*pid].or_assign_with_pool(nz, pool);
-            }
-        } else if let Some(arr) = cmp_arr {
-            let mask = if matches_zero {
-                non_zero.as_ref()
-            } else {
-                active_rows
-            };
-            pred_bitmaps[*pid].or_boolean_array_with_pool(&arr, false, mask, pool);
         }
     }
     if let Some(nz) = non_zero {

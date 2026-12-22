@@ -1154,7 +1154,7 @@ fn test_cbor_fail_open_redaction_overflow_and_schema_errors() {
         vec![Arc::new(Int64Array::from(vec![Some(9)]))],
     )
     .unwrap();
-    assert!(validate_root_editors_for_test(&int64_sev_num, false, false, true).is_ok());
+    assert!(validate_root_editors_for_test(&int64_sev_num, false, false, true).is_err());
 }
 
 /// Scenario: Clear all values of an existing root string column via `Redact(replacement="")` (including on a single-column synthetic batch) and transform a high-cardinality (`>256` distinct values) root string column.

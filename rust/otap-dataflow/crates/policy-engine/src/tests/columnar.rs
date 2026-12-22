@@ -200,8 +200,8 @@ fn test_int_cmp_op_reduction_exact_parity_with_cmp_i64_with_f64() {
     ));
 }
 
-/// Scenario: Evaluate `eval_severity_number_columnar` across `Int32`, `Int64`, `Dict<U8, Int32>`, `Dict<U16, Int32>`, `Dict<U16, Int64>` (including null dictionary values), `active_rows` masks, all-zero/null columns, and unrecognized types.
-/// Guarantees: `0` and null (both key and dictionary-value null) stay absent across `Exists`, `Eq(0)`, `Lt`, `Gte`, `AllTrue` (`< +Inf`), and `AllFalse` (`NaN`), and `active_rows` restricts output bits cleanly.
+/// Scenario: Evaluate `eval_severity_number_columnar` across `Int32`, `Dict<U8, Int32>`, `Dict<U16, Int32>` (including null dictionary values), `active_rows` masks, all-zero/null columns, and unrecognized types (`Int64`, `Utf8`).
+/// Guarantees: `0` and null (both key and dictionary-value null) stay absent across `Exists`, `Eq(0)`, `Lt`, `Gte`, `AllTrue` (`< +Inf`), and `AllFalse` (`NaN`), `active_rows` restricts output bits cleanly, and non-`Int32` columns are no-ops.
 #[test]
 fn test_eval_severity_number_columnar_all_encodings_and_masks() {
     let mut pool = BitsetBufferPool::default();
@@ -209,14 +209,6 @@ fn test_eval_severity_number_columnar_all_encodings_and_masks() {
     // Rows: 0=0(absent), 1=null(absent), 2=5, 3=17, 4=21, 5=null-dict-or-null(absent)
     let sev_cols: Vec<ArrayRef> = vec![
         Arc::new(Int32Array::from(vec![
-            Some(0),
-            None,
-            Some(5),
-            Some(17),
-            Some(21),
-            None,
-        ])),
-        Arc::new(Int64Array::from(vec![
             Some(0),
             None,
             Some(5),
@@ -241,19 +233,6 @@ fn test_eval_severity_number_columnar_all_encodings_and_masks() {
             DictionaryArray::<UInt16Type>::try_new(
                 UInt16Array::from(vec![Some(0), None, Some(1), Some(2), Some(3), Some(4)]),
                 Arc::new(Int32Array::from(vec![
-                    Some(0),
-                    Some(5),
-                    Some(17),
-                    Some(21),
-                    None,
-                ])),
-            )
-            .unwrap(),
-        ),
-        Arc::new(
-            DictionaryArray::<UInt16Type>::try_new(
-                UInt16Array::from(vec![Some(0), None, Some(1), Some(2), Some(3), Some(4)]),
-                Arc::new(Int64Array::from(vec![
                     Some(0),
                     Some(5),
                     Some(17),
@@ -347,17 +326,21 @@ fn test_eval_severity_number_columnar_all_encodings_and_masks() {
     assert!(empty_bitmaps[0].is_empty());
     assert!(empty_bitmaps[1].is_empty());
 
-    let wrong_type: ArrayRef = Arc::new(StringArray::from(vec!["17"]));
-    eval_severity_number_columnar(
-        &wrong_type,
-        Some(0),
-        &[(1, Predicate::Gt(NumericValue::Int(0)))],
-        None,
-        &mut pool,
-        &mut empty_bitmaps,
-    );
-    assert!(empty_bitmaps[0].is_empty());
-    assert!(empty_bitmaps[1].is_empty());
+    for wrong_type in [
+        Arc::new(StringArray::from(vec!["17"])) as ArrayRef,
+        Arc::new(Int64Array::from(vec![Some(17)])) as ArrayRef,
+    ] {
+        eval_severity_number_columnar(
+            &wrong_type,
+            Some(0),
+            &[(1, Predicate::Gt(NumericValue::Int(0)))],
+            None,
+            &mut pool,
+            &mut empty_bitmaps,
+        );
+        assert!(empty_bitmaps[0].is_empty());
+        assert!(empty_bitmaps[1].is_empty());
+    }
 }
 
 /// Scenario: Evaluate `eval_fixed_id_columnar` for `TraceId` (`N = 16`) and `SpanId` (`N = 8`) across native `FixedSizeBinary`, `Dict<U8|U16, FixedSizeBinary>` with null dictionary values, small-N `cmp::eq` fast path, large-N `AHashMap` + hex callback path, `empty_id_preds`, `active_rows` masks, and unrecognized column types.
