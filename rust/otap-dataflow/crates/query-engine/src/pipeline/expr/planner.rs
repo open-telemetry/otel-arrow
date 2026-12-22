@@ -805,7 +805,7 @@ impl<'a> ExprPlanner<'a> {
 
         Ok(PlannedOp {
             expr: ScopedExpr::Eval {
-                scope: DataScope::Record(RecordScope::Signal),
+                scope: DataScope::StaticScalar,
                 eval: LeafEval::BatchEval(batch_eval),
             },
             expr_type: batch_eval_func_def.logical_type().clone(),
@@ -1389,7 +1389,7 @@ impl<'a> ExprPlanner<'a> {
                 _ => Ok(Some(ScopedExpr::JoinAndEval {
                     children: vec![value.expr],
                     default_null_children: true,
-                    align_children_to_record: true,
+                    align_children_to_record: false,
                     short_circuit: None,
                     eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
                 })),
