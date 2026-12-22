@@ -159,6 +159,13 @@ impl<'a> ExecutionPlan<'a> {
                 .await
                 .context("reconfiguration consistency timed out")
                 .and_then(|r| r),
+                Scenario::ObserverContinuity => timeout(
+                    Duration::from_secs(45),
+                    reconfiguration::observer_continuity(engine),
+                )
+                .await
+                .context("observer continuity timed out")
+                .and_then(|r| r),
                 Scenario::RejectedUpdate => timeout(
                     Duration::from_secs(60),
                     reconfiguration::rejected_update(engine),
@@ -324,5 +331,6 @@ mod tests {
             plan.contracts.iter().any(|&(check, _)| check == id)
         };
         assert!(selects(&focused, "reconfiguration-noop"));
+        assert!(selects(&full, "observer-continuity") && selects(&focused, "observer-continuity"));
     }
 }

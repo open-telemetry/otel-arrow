@@ -6,7 +6,7 @@
   <desc id="desc">One engine starts main and observer with separate syslog inputs and file
     outputs. In main, adding the subject sets guarantee.phase to add. Changing it sets
     the value to change. Reapplying the changed config is a no-op on the same generation.
-    After removal a fresh record arrives without the key. During and after each rollout,
+    After removal a fresh record arrives without the key. After submission and commit,
     observer delivers its own markers and keeps its original serving generation.</desc>
   <style>
     text { font-family: "DejaVu Sans", sans-serif; fill: #182e37; }
@@ -104,7 +104,7 @@
   <text class="stage" x="44" y="560">Observer pipeline</text>
   <use xlink:href="#direct-route" x="44" y="607"/>
   <path d="M366 581V633" stroke="#b6d5cb"/>
-  <text class="detail" x="389" y="591">During and after each rollout, fresh markers must reach</text>
+  <text class="detail" x="389" y="591">After submission and commit, fresh markers must reach</text>
   <text class="detail" x="389" y="614">the observer's own file. The admin API must still report</text>
   <text class="detail" x="389" y="637">the serving generation recorded at startup.</text>
 </svg>

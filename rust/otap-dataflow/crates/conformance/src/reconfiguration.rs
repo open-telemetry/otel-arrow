@@ -3,7 +3,7 @@
 
 //! Engine-wide checks for rejected updates, no-ops and failed replacements.
 use super::{
-    fixture_session::{FixtureSession, output_path},
+    fixture_session::{FixtureSession, http_probe, output_path},
     pipeline_node,
 };
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,95 @@ use otel_arrow_dfe_admin_api::{
 };
 use otel_arrow_dfe_validation::deployment::Engine;
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Hold the candidate's first OAuth request until the observer has delivered.
+/// This separate deployment avoids adding a dependency or minimum rollout time
+/// to the component being tested. The scenario deadline bounds all socket I/O.
+pub async fn observer_continuity(engine: &Engine) -> Result<()> {
+    let server = pipeline_node::services().await;
+    let session = FixtureSession::start(engine, None, &server, |_, _| {}).await?;
+    let gate = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let mut candidate = session.original.clone();
+    candidate["extensions"] = json!({"auth": {
+        "type": "extension:oauth2_client_auth",
+        "config": {
+            "token_url": format!("http://{}/token/add", gate.local_addr()?),
+            "client_id": "fixture", "client_secret": "fixture-secret"
+        }
+    }});
+    candidate["nodes"]["out"] = json!({
+        "type": "exporter:otlp_http",
+        "config": {"endpoint":server.uri(), "client_pool_size":1, "http":{}},
+        "capabilities": {"bearer_token_provider":"auth"}
+    });
+    let request = serde_json::from_value(json!({"pipeline":candidate, "stepTimeoutSecs":30}))?;
+    let pipelines = session.engine.client().pipelines();
+    let outcome = pipelines
+        .reconfigure("default", "main", &request, &OperationOptions::default())
+        .await?;
+    let ReconfigureOutcome::Accepted(status) = outcome else {
+        anyhow::bail!("expected a pending replacement, got {outcome:?}");
+    };
+    let id = &status.rollout_id;
+    let (mut token, _) = tokio::time::timeout(std::time::Duration::from_secs(12), gate.accept())
+        .await
+        .context("candidate did not request a token during startup")??;
+    observe_while_running(
+        async || {
+            Ok(pipelines
+                .rollout_status("default", "main", id)
+                .await?
+                .context("missing controlled rollout")?
+                .state)
+        },
+        async || session.observer("during-replacement").await,
+    )
+    .await?;
+
+    // Forward the held request to the ordinary token fixture. The connection
+    // may close with the reply or stay open for HTTP keep-alive until commit.
+    let mut upstream = TcpStream::connect(server.address()).await?;
+    let commit = session
+        .engine
+        .wait_for_rollout("default", "main", id, &request);
+    tokio::pin!(commit);
+    tokio::select! {
+        result = &mut commit => result?,
+        forwarded = tokio::io::copy_bidirectional(&mut token, &mut upstream) => {
+            let _ = forwarded?;
+            commit.await?;
+        }
+    }
+    session.observer("after-replacement").await?;
+    http_probe(
+        &server,
+        session.input,
+        "after-commit",
+        Some(("authorization", Some("Bearer add"))),
+    )
+    .await
+}
+
+/// Both samples refer to the same rollout ID. Delivery after commit cannot
+/// establish progress while that replacement was running.
+async fn observe_while_running(
+    state: impl AsyncFn() -> Result<PipelineRolloutState>,
+    observe: impl AsyncFnOnce() -> Result<()>,
+) -> Result<()> {
+    let before = state().await?;
+    ensure!(
+        before == PipelineRolloutState::Running,
+        "rollout was {before:?} before observer delivery"
+    );
+    observe().await?;
+    let after = state().await?;
+    ensure!(
+        after == PipelineRolloutState::Running,
+        "rollout was {after:?} after observer delivery"
+    );
+    Ok(())
+}
 
 /// Commit a new output, submit invalid updates, and verify that traffic still reaches
 /// the committed output with the same serving generation.
@@ -154,4 +243,31 @@ async fn assert_rejection(session: &FixtureSession, committed_prefix: &str) -> R
         .probe(session.input, committed_prefix, "after-rejection", None)
         .await?;
     session.observer("observer-after-rejection").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Scenario: an observer marker is buffered until the candidate commits.
+    /// Guarantees: only delivery bracketed by running states counts as continuity.
+    #[tokio::test]
+    async fn observer_delivery_must_precede_commit() {
+        use PipelineRolloutState::{Running, Succeeded};
+        let committed = Cell::new(false);
+        let state = async || Ok(if committed.get() { Succeeded } else { Running });
+        observe_while_running(state, async || Ok(())).await.unwrap();
+        let late = observe_while_running(state, async || {
+            committed.set(true);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(late.to_string().contains("after observer delivery"));
+        let completed = observe_while_running(state, async || Ok(()))
+            .await
+            .unwrap_err();
+        assert!(completed.to_string().contains("before observer delivery"));
+    }
 }

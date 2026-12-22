@@ -10,9 +10,11 @@ a live rollout.
 The runner starts two pipelines in one engine from the
 [baseline template](baseline-pipeline.yaml). Each has its own syslog receiver
 (`input`). In `main`, the runner adds the fixture's component as `subject`,
-changes its configuration, then removes it. During and after each rollout,
-it sends marked records through `observer` and checks that its file exporter
-still receives them on the original generation.
+changes its configuration, then removes it. After submitting each update
+and again after commit, the runner checks that `observer` delivers a fresh
+record on its original generation. A separate `observer-continuity` check
+holds a replacement open until the observer delivers. This gives fast
+rollouts the same check without making their duration part of the test.
 
 By default, `main` also starts with a file exporter named `out`. For
 [`otlp-http-header` fixtures](#bind-an-extension-to-a-node), `main.out` starts
@@ -65,6 +67,7 @@ The rollout results from a passing run look like this.
 add: passed
 change: passed
 remove: passed
+observer-continuity: passed
 reconfiguration-noop: passed
 ```
 

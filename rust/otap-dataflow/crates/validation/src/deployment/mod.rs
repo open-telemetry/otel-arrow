@@ -91,30 +91,42 @@ impl EngineSession {
             .with_context(|| format!("missing pipeline {group}/{id}"))
     }
 
-    /// Apply a pipeline configuration and verify its committed topology. The caller
-    /// can probe an independent pipeline between submission and rollout completion.
+    /// Probe after submission, then verify convergence. A fast rollout can already
+    /// be complete by the time the callback runs.
     pub async fn rollout(
         &self,
         group: &str,
         id: &str,
         request: &ReconfigureRequest,
-        during: impl AsyncFnOnce() -> Result<()>,
+        after_submission: impl AsyncFnOnce() -> Result<()>,
     ) -> Result<()> {
         let outcome = self
             .client
             .pipelines()
             .reconfigure(group, id, request, &OperationOptions::default())
             .await?;
-        during().await?;
         let status = match outcome {
             ReconfigureOutcome::Accepted(status) | ReconfigureOutcome::Completed(status) => status,
             other => bail!("{group}/{id} rollout: {other:?}"),
         };
-        wait_for(&status.rollout_id, async || {
+        after_submission().await?;
+        self.wait_for_rollout(group, id, &status.rollout_id, request)
+            .await
+    }
+
+    /// Wait for a specific accepted rollout and read back its committed topology.
+    pub async fn wait_for_rollout(
+        &self,
+        group: &str,
+        id: &str,
+        rollout_id: &str,
+        request: &ReconfigureRequest,
+    ) -> Result<()> {
+        wait_for(rollout_id, async || {
             let current = self
                 .client
                 .pipelines()
-                .rollout_status(group, id, &status.rollout_id)
+                .rollout_status(group, id, rollout_id)
                 .await?
                 .context("missing rollout")?;
             match current.state {

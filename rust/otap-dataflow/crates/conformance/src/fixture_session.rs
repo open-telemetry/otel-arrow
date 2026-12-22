@@ -221,7 +221,7 @@ impl FixtureSession {
         let request = serde_json::from_value(json!({"pipeline":pipeline}))?;
         self.engine
             .rollout("default", "main", &request, async || {
-                self.observer(&format!("during-{step}")).await
+                self.observer(&format!("submitted-{step}")).await
             })
             .await
             .with_context(|| format!("{step} rollout"))?;

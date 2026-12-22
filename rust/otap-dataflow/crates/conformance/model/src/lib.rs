@@ -73,6 +73,8 @@ pub enum Scenario {
     FactoryValidation,
     /// Check no-op and failed replacement behavior.
     ReconfigurationConsistency,
+    /// Require successful observer delivery while a replacement is held open.
+    ObserverContinuity,
     /// Exercise pipeline node fixtures.
     LiveRollout,
     /// Exercise pipeline extension fixtures.

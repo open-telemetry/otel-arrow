@@ -21,6 +21,13 @@ live-rollout:
   method: Each fixture reconfigures a running engine, reads back the committed topology and checks its data-plane effect at each step. The syslog, OTLP/gRPC and OTAP receiver fixtures also open a fresh TCP connection to each active address and require connection refusal after retirement. The context-declaring syslog receiver fixture is required. Individual operation results appear below.
   source: crates/conformance/src/live.rs
   functions: [exercise, step, observe]
+observer-continuity:
+  roles: [receiver, processor, exporter, extension]
+  scenario: observer-continuity
+  contract: An unrelated pipeline delivers a fresh record on its original generation while a replacement is in progress.
+  method: Hold the replacement's first OAuth token request. Require the rollout to be running both before and after observer delivery. Release the token and verify both pipelines deliver after commit.
+  source: crates/conformance/src/reconfiguration.rs
+  functions: [observer_continuity]
 extension-rollout:
   roles: [extension]
   scenario: extension-rollout

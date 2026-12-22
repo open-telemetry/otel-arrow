@@ -13,8 +13,11 @@ cargo xtask conformance --base origin/main --metrics target/live.json --html tar
 The validation library starts a native engine. The conformance driver discovers
 registered factories through linkme and selects the same YAML rollout fixture
 for a full run or a single URN. Each fixture changes a running pipeline and
-checks its effect on traffic. An independent observer must keep delivering
-through its original generation. The suite also checks identical updates,
+checks its effect on traffic. An independent observer delivers a marker
+after submission and another after commit on its original generation.
+The `observer-continuity` check holds a separate replacement at startup
+until the observer delivers. It verifies the same rollout is running on
+both sides of that delivery. The suite also checks identical updates,
 rejected configurations and rollback after an accepted replacement fails to start.
 
 The report names failed operations first. A failure stops later stages of that
