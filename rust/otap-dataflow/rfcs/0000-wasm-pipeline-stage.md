@@ -148,8 +148,19 @@ columnar helpers, and budgets:
 
 ### Example 1: metric start time reconstruction
 
-In an OPL pipeline, an operator registered as `normalize_start_time` could be
-invoked after selecting eligible cumulative monotonic sums:
+Here `normalize_start_time` is a WASM operator backed by a `.wasm` component
+and registered with the query-engine operator registry via host configuration,
+for example:
+
+```yaml
+operators:
+  normalize_start_time:
+    wasm_path: /plugins/metric_start_time.wasm
+```
+
+An OPL pipeline then invokes that registered WASM operator by name after
+selecting eligible cumulative monotonic sums, or directly on `metrics` when the
+operator declares its own eligibility predicate:
 
 ```opl
 sums
@@ -158,18 +169,11 @@ sums
 }
 ```
 
-Alternatively, if the operator declares its own eligibility predicate, callers
-could invoke it directly on `metrics`:
-
-```opl
-metrics
-| normalize_start_time(strategy = "subtract_initial_point")
-```
-
-OPL syntax stays optional. Because the WIP DataFrame API in [PR #5183][pr-5183]
-builds the same `PipelineExpression` AST and passes it to `Pipeline::try_new`,
-native processors could invoke the same registered operator programmatically
-without parsing OPL text.
+Because `query-engine` resolves `normalize_start_time` through the registry
+trait, the pipeline syntax stays identical whether the stage runs in WASM or is
+later promoted to a native Rust stage. OPL syntax stays optional: the WIP
+DataFrame API in [PR #5183][pr-5183] builds the same `PipelineExpression` AST
+and can invoke the same registered WASM operator programmatically.
 
 To encourage columnar computation, the proposed operator can work in one of two
 output styles:
