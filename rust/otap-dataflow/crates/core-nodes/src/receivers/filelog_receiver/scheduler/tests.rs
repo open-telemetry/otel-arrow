@@ -3633,12 +3633,9 @@ fn pluggable_format_reassembler_end_to_end() {
         fn complete_partial(
             &mut self,
             reason: PartialCompletion,
-        ) -> Result<RecordCompletion, ReassemblyFailure> {
+        ) -> Result<RecordCompletion, ReassemblyError> {
             if self.fail_on_idle {
-                return Err(ReassemblyFailure {
-                    consumed: 0,
-                    error: ReassemblyError::Format("incomplete token on idle".into()),
-                });
+                return Err(ReassemblyError::Format("incomplete token on idle".into()));
             }
             let Some(start) = self.start_offset.take() else {
                 return Ok(RecordCompletion {

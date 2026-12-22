@@ -1201,7 +1201,7 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
         fn complete_partial(
             &mut self,
             _reason: super::super::framer::PartialCompletion,
-        ) -> Result<RecordCompletion, ReassemblyFailure> {
+        ) -> Result<RecordCompletion, ReassemblyError> {
             Ok(RecordCompletion {
                 frame: None,
                 complete: true,

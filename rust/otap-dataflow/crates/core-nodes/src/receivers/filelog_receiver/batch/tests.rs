@@ -855,7 +855,7 @@ fn reassembler_without_multiline_admits_bodies_up_to_max_body_bytes() {
         fn complete_partial(
             &mut self,
             _reason: super::super::framer::PartialCompletion,
-        ) -> Result<RecordCompletion, ReassemblyFailure> {
+        ) -> Result<RecordCompletion, ReassemblyError> {
             Ok(RecordCompletion {
                 frame: None,
                 complete: true,

@@ -265,10 +265,10 @@ impl Partial {
                     complete: s.complete,
                     error: None,
                 },
-                Err(e) => Completion {
+                Err(error) => Completion {
                     frame: None,
                     complete: true,
-                    error: Some(FramingFailure::Reassembler(e.error)),
+                    error: Some(FramingFailure::Reassembler(error)),
                 },
             },
         };

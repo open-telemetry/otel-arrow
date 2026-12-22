@@ -101,11 +101,12 @@ pub trait FormatReassembler: Send {
     fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure>;
 
     /// Complete buffered state on a caller-authorized EOF-gated idle timeout
-    /// or confirmed permanent rotation EOF.
+    /// or confirmed permanent rotation EOF. Takes no fresh input bytes, so
+    /// failures report `ReassemblyError` directly.
     fn complete_partial(
         &mut self,
         reason: PartialCompletion,
-    ) -> Result<RecordCompletion, ReassemblyFailure>;
+    ) -> Result<RecordCompletion, ReassemblyError>;
 
     /// Earliest source offset of any buffered, unemitted bytes, or `None` when
     /// idle at a clean record boundary.
