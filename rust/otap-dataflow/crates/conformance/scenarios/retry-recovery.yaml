@@ -1,0 +1,55 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The retry-recovery entry in docs/conformance/checks.yaml selects this experiment.
+# Each input log gets its own sequence of backend responses.
+services:
+  backend:
+    kind: otlp-http
+    responses: [503, 200]
+
+pipeline:
+  nodes:
+    input:
+      type: receiver:otlp
+      config:
+        protocols:
+          http:
+            listening_addr: '{{ input_address }}'
+            wait_for_result: true
+    subject:
+      type: processor:retry
+      config:
+        initial_interval: 10ms
+        max_interval: 50ms
+        max_elapsed_time: 5s
+    out:
+      type: exporter:otlp_http
+      config:
+        endpoint: '{{ backend.url }}'
+        client_pool_size: 1
+        http: {}
+  connections:
+    - { from: input, to: subject }
+    - { from: subject, to: out }
+
+traffic:
+  protocol: otlp-http
+  signal: logs
+  records: 1
+  client_retries: false
+
+expect:
+  - kind: delivery-attempts
+    service: backend
+    statuses: [503, 200]
+    same_record: true
+  - kind: accepted-records
+    service: backend
+    delivery: exactly-once
+  - kind: metric-increase
+    node: subject
+    name: processor.retry.retries.scheduled
+  - kind: metric-increase
+    node: subject
+    name: processor.retry.messages.recovered
