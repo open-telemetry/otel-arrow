@@ -89,6 +89,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         current_batch_record_count: &mut usize,
     ) -> (
         ExecutionContext<'b, 'a, TRecordFactory::Records<'a, 'r>>,
+        &'r [Option<RecordBatch>; BATCH_SIZE],
         usize,
     ) {
         let PendingDiscard {
@@ -98,6 +99,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         } = pending;
 
         factory.filter(&mut state, batches, &keep_rows);
+        let batches: &'r [Option<RecordBatch>; BATCH_SIZE] = batches;
 
         let new_records = factory.create(Some(state), batches);
         let remaining_count = new_records.len();
@@ -114,7 +116,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             || format!("Dropped {dropped_count} record(s)"),
         );
 
-        (execution_context, dropped_count)
+        (execution_context, batches, dropped_count)
     }
 }
 

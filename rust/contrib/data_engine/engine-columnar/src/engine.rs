@@ -27,6 +27,7 @@ mod branch;
 mod discard;
 mod set;
 
+use branch::{BranchCopies, keep_mask};
 use discard::{DiscardOutcome, PendingDiscard};
 
 pub struct ColumnarEngineOptions {
@@ -232,7 +233,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     ) {
         let pipeline = &self.engine.pipeline;
 
-        let records = factory.create(None, &batches);
+        let mut current_batches = &batches;
+        let records = factory.create(None, current_batches);
 
         let mut current_batch_record_count = records.len();
 
@@ -270,7 +272,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             DiscardOutcome::Filter(pending) => pending,
                         };
 
-                    let (context, dropped_count) = Self::execute_discard_filter(
+                    let (context, filtered_batches, dropped_count) = Self::execute_discard_filter(
                         &scope,
                         factory,
                         d,
@@ -283,6 +285,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         return;
                     }
                     execution_context = context;
+                    current_batches = filtered_batches;
                 }
                 DataExpression::Summary(_) => todo!(),
                 DataExpression::Transform(t) => match t {
@@ -297,7 +300,23 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     }
                 },
                 DataExpression::Branch(b) => {
-                    let dropped_rows = Self::execute_branch(&mut execution_context, &receiver, b);
+                    let dropped_rows = Self::execute_branch(
+                        &mut execution_context,
+                        &receiver,
+                        &mut BranchCopies {
+                            factory,
+                            batches: current_batches,
+                            included_batches: &mut self.included_batches,
+                            included_record_count: &mut self.included_record_count,
+                            dropped_record_count: &mut self.dropped_record_count,
+                        },
+                        b,
+                    );
+
+                    // Copying branches leave the records untouched, so the pipeline continues.
+                    if !b.branches_consume_records() {
+                        continue;
+                    }
 
                     if dropped_rows.len() as usize == current_batch_record_count {
                         self.dropped_record_count += current_batch_record_count;
@@ -305,17 +324,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     }
 
                     if !dropped_rows.is_empty() {
-                        let mut keep_rows = BooleanBufferBuilder::new(current_batch_record_count);
-                        keep_rows.append_n(current_batch_record_count, true);
-                        for row in &dropped_rows {
-                            keep_rows.set_bit(row as usize, false);
-                        }
-
                         let pending = PendingDiscard::new(
                             execution_context,
-                            BooleanArray::new(keep_rows.finish(), None),
+                            keep_mask(current_batch_record_count, &dropped_rows),
                         );
-                        let (context, dropped_count) = Self::execute_discard_filter(
+                        let (context, _, dropped_count) = Self::execute_discard_filter(
                             &scope,
                             factory,
                             b,

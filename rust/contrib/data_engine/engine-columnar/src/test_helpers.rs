@@ -270,7 +270,7 @@ impl ColumnarRecordsFactory<2> for TestRecordsFactory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct TestRecords<'pipeline> {
     row_count: usize,
     ids: Option<PrimitiveArray<Int64Type>>,

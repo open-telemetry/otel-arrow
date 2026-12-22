@@ -72,6 +72,22 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         &self.diagnostics
     }
 
+    /// Creates a context over a copy of this context's records. The copy sees a snapshot of
+    /// every visible local and branch variable (its writes never reach this context), shares
+    /// the globals, and starts with the same key filter.
+    pub(crate) fn new_copy(&self, records: TRecords) -> ExecutionContext<'a, 'pipeline, TRecords> {
+        Self {
+            diagnostics: self.diagnostics.clone(),
+            pipeline: self.pipeline,
+            variables: ExecutionContextVariables::new_scope(
+                self.variables.global_variables,
+                Some(RefCell::new(self.variables.snapshot_locals())),
+            ),
+            records: Some(records),
+            key_filter: self.key_filter.clone(),
+        }
+    }
+
     pub fn is_diagnostic_level_enabled(
         &self,
         diagnostic_level: ColumnarEngineDiagnosticLevel,
@@ -225,6 +241,23 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
             .last()
             .or(self.local_variables.as_ref())
             .unwrap_or(self.global_variables)
+    }
+
+    /// Flattens the locals and branch scopes into one map; inner scopes win.
+    fn snapshot_locals(&self) -> VariableMap<'pipeline> {
+        let mut snapshot = VariableMap::new();
+        for vars in self
+            .local_variables
+            .iter()
+            .chain(self.branch_scopes.iter())
+        {
+            snapshot.extend(
+                vars.borrow()
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            );
+        }
+        snapshot
     }
 
     /// Reads a variable from the innermost scope which defines it.
