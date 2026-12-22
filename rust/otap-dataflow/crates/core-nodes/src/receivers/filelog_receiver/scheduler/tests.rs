@@ -4675,3 +4675,380 @@ fn reassembler_from_inputs_resume_and_fault_mapping() {
         assert!(saw_accounting, "reported={reported}");
     }
 }
+
+/// Scenario: A FormatReassembler returns Err(ReassemblyFailure) from next(), emits with non-zero lookahead_bytes behind history_end (and beyond history_limit), drains buffered frames with consumed=0/advanced=true, and completes idle state across multiple complete_partial steps.
+/// Guarantees: Partial consumption is preserved on next() errors, lookahead retains exact 64-byte frontier windows while out-of-window frames fail with Fault::Accounting, zero-consumption drains keep offset/input intact, and multi-step idle completion emits all frames and releases the slot only after complete=true.
+#[test]
+fn reassembler_error_lookahead_and_drain_paths() {
+    use super::super::{
+        decoder::SourceRange,
+        framer::{LineBody, PartialCompletion},
+        multiline::{RecordCompletion, RecordEnding, RecordFrame, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    // 1. next() returning Err(ReassemblyFailure) for consumed=0 and partial consumed.
+    #[derive(Debug)]
+    struct ErrFactory(usize);
+    struct ErrReassembler(usize);
+    impl FormatReassembler for ErrReassembler {
+        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            Err(ReassemblyFailure {
+                consumed: self.0,
+                error: ReassemblyError::Format("bad frame".into()),
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for ErrFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "err-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(256)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(ErrReassembler(self.0)))
+        }
+    }
+    for k in [0usize, 3] {
+        let mut s = scheduler(
+            &[b"abcdef"],
+            16,
+            8,
+            1,
+            1,
+            FramingConfig::reassembler(Arc::new(ErrFactory(k))).unwrap(),
+        );
+        let mut sink = Sink::default();
+        let mut failed = None;
+        for _ in 0..8 {
+            let t = tick(&mut s, &mut sink, Instant::now());
+            if matches!(
+                t.reason,
+                Reason::Framing(FramingFailure::Reassembler(ReassemblyError::Format(_)))
+            ) {
+                failed = Some(t.reason);
+                break;
+            }
+        }
+        assert!(failed.is_some(), "k={k}");
+        assert!(sink.frames.is_empty());
+        let partial = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        assert_eq!(partial.history_end, k as u64);
+        assert_eq!(&partial.input[partial.cursor..], &b"abcdef"[k..]);
+    }
+
+    // 2. lookahead_bytes > 0 frontier lookup (behind=120 > 136-64=72) and out-of-window fault.
+    #[derive(Debug)]
+    struct LookaheadFactory(usize);
+    struct LookaheadReassembler {
+        buffered: usize,
+        emitted: bool,
+    }
+    impl FormatReassembler for LookaheadReassembler {
+        fn next(&mut self, _offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            if !input.is_empty() {
+                self.buffered += input.len();
+                return Ok(RecordStep {
+                    consumed: input.len(),
+                    frame: None,
+                    advanced: true,
+                });
+            }
+            if !self.emitted && self.buffered >= 200 {
+                self.emitted = true;
+                return Ok(RecordStep {
+                    consumed: 0,
+                    frame: Some(RecordFrame {
+                        body: LineBody::Text("ok".into()),
+                        body_range: SourceRange { start: 0, end: 80 },
+                        frame_range: SourceRange { start: 0, end: 80 },
+                        ending: RecordEnding::FormatComplete,
+                        pattern_not_matched: false,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    advanced: true,
+                });
+            }
+            Ok(RecordStep {
+                consumed: 0,
+                frame: None,
+                advanced: false,
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            if self.emitted { Some(80) } else { Some(0) }
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for LookaheadFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "lookahead-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn lookahead_bytes(&self) -> usize {
+            self.0
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(LookaheadReassembler {
+                buffered: 0,
+                emitted: false,
+            }))
+        }
+    }
+    let data: Vec<u8> = (0..200u8).map(|i| b'a' + (i % 26)).collect();
+    let mut sl = scheduler(
+        &[&data],
+        256,
+        32,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(LookaheadFactory(128))).unwrap(),
+    );
+    let mut sink = Sink::default();
+    frames(&mut sl, &mut sink, 1, Instant::now());
+    assert_eq!(sink.frames[0].frontier.bytes(), &data[16..80]);
+
+    let mut sl_short = scheduler(
+        &[&data],
+        256,
+        32,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(LookaheadFactory(0))).unwrap(),
+    );
+    let mut saw_accounting = false;
+    for _ in 0..8 {
+        let t = sl_short.turn(
+            Instant::now(),
+            permission(),
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        if matches!(t.reason, Reason::Terminal(Fault::Accounting)) {
+            saw_accounting = true;
+            break;
+        }
+        assert!(matches!(t.reason, Reason::Progress), "{t:?}");
+    }
+    assert!(saw_accounting);
+
+    // 3. Zero-consumption next() drain and 4. multi-step complete_partial(Idle) drain.
+    #[derive(Debug)]
+    struct DrainFactory;
+    struct DrainReassembler {
+        phase: u8,
+        idle_step: u8,
+    }
+    impl FormatReassembler for DrainReassembler {
+        fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            self.phase += 1;
+            match self.phase {
+                1 => {
+                    assert_eq!((offset, input), (0, b"ab\ncd\n".as_slice()));
+                    Ok(RecordStep {
+                        consumed: 3,
+                        frame: None,
+                        advanced: true,
+                    })
+                }
+                2 => {
+                    assert_eq!((offset, input), (3, b"cd\n".as_slice()));
+                    Ok(RecordStep {
+                        consumed: 0,
+                        frame: Some(RecordFrame {
+                            body: LineBody::Text("ab".into()),
+                            body_range: SourceRange { start: 0, end: 2 },
+                            frame_range: SourceRange { start: 0, end: 3 },
+                            ending: RecordEnding::FormatComplete,
+                            pattern_not_matched: false,
+                            fragment: None,
+                            continuation: None,
+                            truncated: false,
+                            discarded_source_bytes: 0,
+                            malformed_units: 0,
+                        }),
+                        advanced: true,
+                    })
+                }
+                3 => {
+                    assert_eq!((offset, input), (3, b"cd\n".as_slice()));
+                    Ok(RecordStep {
+                        consumed: 3,
+                        frame: None,
+                        advanced: true,
+                    })
+                }
+                _ => {
+                    assert!(input.is_empty());
+                    Ok(RecordStep {
+                        consumed: 0,
+                        frame: None,
+                        advanced: false,
+                    })
+                }
+            }
+        }
+        fn complete_partial(
+            &mut self,
+            reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            assert_eq!(reason, PartialCompletion::Idle);
+            self.idle_step += 1;
+            match self.idle_step {
+                1 => Ok(RecordCompletion {
+                    frame: Some(RecordFrame {
+                        body: LineBody::Text("c".into()),
+                        body_range: SourceRange { start: 3, end: 4 },
+                        frame_range: SourceRange { start: 3, end: 4 },
+                        ending: RecordEnding::Idle,
+                        pattern_not_matched: false,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    complete: false,
+                }),
+                _ => Ok(RecordCompletion {
+                    frame: Some(RecordFrame {
+                        body: LineBody::Text("d\n".into()),
+                        body_range: SourceRange { start: 4, end: 6 },
+                        frame_range: SourceRange { start: 4, end: 6 },
+                        ending: RecordEnding::Idle,
+                        pattern_not_matched: false,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    complete: true,
+                }),
+            }
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            if self.idle_step >= 2 { None } else { Some(3) }
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for DrainFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "drain-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(DrainReassembler {
+                phase: 0,
+                idle_step: 0,
+            }))
+        }
+    }
+    let t0 = Instant::now();
+    let mut sd = scheduler_with_timers(
+        &[b"ab\ncd\n"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(DrainFactory)).unwrap(),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+    );
+    let clock = attach_clock(&mut sd, t0);
+    let mut sink = Sink::default();
+    while sd.deadlines.is_empty() {
+        let t = tick(&mut sd, &mut sink, t0);
+        assert!(matches!(t.reason, Reason::Progress | Reason::Eof), "{t:?}");
+    }
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(body(&sink.frames[0]), b"ab");
+    assert_eq!(sd.slots, 1);
+
+    // Pause right after the first idle-completion frame (complete=false) to verify the slot stays held.
+    let due = t0 + Duration::from_millis(50);
+    clock.set(due);
+    sink.stop_at = Some(2);
+    let paused = tick(&mut sd, &mut sink, due);
+    assert!(matches!(paused.reason, Reason::Paused), "{paused:?}");
+    assert_eq!(sink.frames.len(), 2);
+    assert_eq!(body(&sink.frames[1]), b"c");
+    assert_eq!(sd.slots, 1);
+
+    sink.stop_at = None;
+    sink.blocked = false;
+    sd.resume_sink();
+    let t = tick(&mut sd, &mut sink, due);
+    assert!(matches!(t.reason, Reason::Eof), "{t:?}");
+    assert_eq!(sink.frames.len(), 3);
+    assert_eq!(body(&sink.frames[2]), b"d\n");
+    assert_eq!(sd.slots, 0);
+}
