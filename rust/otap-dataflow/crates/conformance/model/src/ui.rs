@@ -158,7 +158,47 @@ pub fn event_pipeline(key: &str) -> Option<&'static str> {
     }
 }
 
+/// Evidence required from the shipped dashboard modules in every deployment.
+pub const READER_CHECK: &str = "explicit telemetry reads match telemetry-signals.yaml";
+
 impl Inputs {
+    /// Does a dashboard selector read a declared set?
+    #[must_use]
+    pub fn has_set(&self, name: &str) -> bool {
+        self.sets.values().any(|set| set.name == name)
+    }
+
+    /// Check a wire name, narrowing to a specific set when the reader identifies one.
+    #[must_use]
+    pub fn has_metric(&self, scope: Option<&str>, name: &str) -> bool {
+        self.sets.values().any(|set| {
+            scope.is_none_or(|s| s == set.name)
+                && set.metrics.values().any(|metric| metric.name == name)
+        })
+    }
+
+    /// Include platform-specific names even if the local engine cannot emit them.
+    pub fn metric_names(&self) -> impl Iterator<Item = &str> {
+        self.sets
+            .values()
+            .flat_map(|set| set.metrics.values().map(|metric| metric.name.as_str()))
+    }
+
+    /// Readers select both resource dimensions and point-level series labels.
+    #[must_use]
+    pub fn has_dimension(&self, name: &str) -> bool {
+        self.sets.values().any(|set| {
+            set.dimensions
+                .iter()
+                .chain(set.fallback_dimensions.keys())
+                .any(|key| self.dimensions.get(key).is_some_and(|d| d == name))
+                || set
+                    .series
+                    .values()
+                    .any(|series| series.attributes.contains_key(name))
+        })
+    }
+
     /// Load the dependency object and validate its internal references.
     pub fn parse(source: &str) -> Result<Self> {
         let inputs: Self =
@@ -516,6 +556,7 @@ impl Inputs {
                 require(&row.consumer, &row.signal, expected)?;
             }
         }
+        require("Dashboard modules", READER_CHECK, "observed")?;
         require(
             "Live logs",
             "log stream and retained event fields",
