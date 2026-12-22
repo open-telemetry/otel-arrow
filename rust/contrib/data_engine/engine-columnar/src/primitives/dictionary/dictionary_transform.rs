@@ -3,7 +3,7 @@
 
 #![allow(unused)]
 
-use std::fmt::Display;
+use std::{fmt::Display, hash::Hash};
 
 use ahash::AHashMap;
 use arrow::{array::*, buffer::*, datatypes::*};
@@ -43,6 +43,7 @@ impl<'a> Dictionary<'a> {
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
     /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
+    /// Newly inserted null replacements rejected by key overflow are not retained.
     /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
     pub(crate) fn evaluate_into_any<
         TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
@@ -378,6 +379,71 @@ impl<'a> Dictionary<'a> {
             }
         }
     }
+
+    /// Materializes one primitive output element per row, returning `None` for empty or all-null output.
+    /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix,
+    /// only when conversion to the engine value representation is infallible.
+    /// Output uses `T::DATA_TYPE`; timestamp timezone metadata is not retained.
+    /// `resolve` is a side-effect-free conversion fallback, not a value transformation.
+    /// It must preserve already-compatible values; its invocation count is unspecified.
+    /// Nulls and failed input conversions produce null output without invoking `resolve`.
+    /// A resolver result of `None` represents an unconvertible output value.
+    /// Input-conversion warnings count distinct referenced entries; disabled warnings skip failure tracking.
+    pub fn into_primitive_array<
+        T: ArrowPrimitiveType,
+        TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+        FResolve,
+    >(
+        self,
+        diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+        resolve: FResolve,
+    ) -> Option<PrimitiveArray<T>>
+    where
+        FResolve: Fn(ValueOrRef) -> Option<T::Native>,
+    {
+        let (keys, values) = self.into_parts();
+        let key_length = keys.len();
+
+        if keys.is_empty() || keys.is_null() {
+            return None;
+        } else if matches!(keys, DictionaryKeyArray::UniqueValues(_))
+            && let DictionaryValueArray::Array(array) = &values
+            && !array.is_fallible_conversion()
+            && let Some(array) = array.as_array().as_primitive_opt()
+        {
+            let array = array.slice(0, key_length);
+            return (array.null_count() < key_length).then(|| array.with_data_type(T::DATA_TYPE));
+        }
+
+        let mut builder = PrimitiveBuilder::<T>::with_capacity(key_length);
+
+        let track_failures =
+            diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+        let mut failures: AHashMap<usize, DictionaryComparisonFailure> = AHashMap::new();
+
+        for key_index in 0..key_length {
+            if let Some(value_index) = keys.get_value_index_for_key_index(key_index) {
+                let value = recover_value_conversion(values.get_value_at(value_index), |error| {
+                    if track_failures {
+                        failures
+                            .entry(value_index)
+                            .or_insert(DictionaryComparisonFailure::Conversion(error));
+                    }
+                });
+                if !matches!(value, ValueOrRef::Null) {
+                    builder.append_option(resolve(value));
+                    continue;
+                }
+            }
+
+            builder.append_null();
+        }
+
+        report_comparison_failures(diagnostic_receiver, failures.into_values());
+
+        let array = builder.finish();
+        (array.null_count() < key_length).then_some(array)
+    }
 }
 
 fn compare_primitive_keys<
@@ -469,7 +535,7 @@ fn record_comparison_result<TResult: Default>(
     })
 }
 
-fn report_referenced_comparison_failures<
+pub(crate) fn report_referenced_comparison_failures<
     'a,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
     TError: Display,
@@ -482,6 +548,15 @@ fn report_referenced_comparison_failures<
     if failures.is_empty()
         || !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
     {
+        return;
+    }
+    if let [failure] = failures.as_slice() {
+        if keys.flatten().any(|index| index == failure.source_index) {
+            report_comparison_failures(
+                diagnostic_receiver,
+                failures.into_iter().map(|failure| failure.error),
+            );
+        }
         return;
     }
     let mut referenced = BooleanBufferBuilder::new(value_count);
@@ -597,7 +672,10 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let outcome = values.evaluate_into_set(
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        &mut transform,
+    );
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(|key| key.as_usize())),
@@ -672,9 +750,8 @@ where
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
                     ),
                     v => {
-                        let (value_index, _) = transformed_values.insert_full(v);
-                        if let Ok(typed_value_index) =
-                            DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index)
+                        if let Some(typed_value_index) =
+                            try_intern_null_replacement::<K>(&mut transformed_values, v)
                         {
                             (true, typed_value_index)
                         } else {
@@ -735,7 +812,10 @@ where
     let key_length = keys.len();
 
     let value_count = values.len();
-    let outcome = values.evaluate_into_set(&mut transform);
+    let outcome = values.evaluate_into_set(
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        &mut transform,
+    );
     report_referenced_comparison_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(usize::from)),
@@ -816,9 +896,8 @@ where
                         <K as ArrowPrimitiveType>::Native::from_usize(0).unwrap(),
                     ),
                     v => {
-                        let (value_index, _) = transformed_values.insert_full(v);
-                        if let Ok(typed_value_index) =
-                            DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index)
+                        if let Some(typed_value_index) =
+                            try_intern_null_replacement::<K>(&mut transformed_values, v)
                         {
                             (true, typed_value_index)
                         } else {
@@ -856,6 +935,22 @@ where
     }
 
     unsafe { Dictionary::new_unvalidated(key_builder.finish().into(), transformed_values.into()) }
+}
+
+// Keep null-value interning and rollback out of the row kernels' stack frames.
+#[inline(never)]
+fn try_intern_null_replacement<'a, K: ArrowDictionaryKeyType>(
+    values: &mut ValueOrRefSet<'a>,
+    value: ValueOrRef<'a>,
+) -> Option<K::Native> {
+    let (value_index, inserted) = values.insert_full(value);
+    let typed_value_index =
+        DictionaryKeyArrayWriter::<'_, K>::get_typed_value_index(value_index).ok();
+    // Only a newly appended entry is ours to roll back.
+    if typed_value_index.is_none() && inserted {
+        values.pop();
+    }
+    typed_value_index
 }
 
 fn transform_unique_values_into_any<
@@ -1147,7 +1242,7 @@ fn transform_keys_into_boolean(
     )
 }
 
-fn dictionary_with_unchanged_keys<'a>(
+pub(crate) fn dictionary_with_unchanged_keys<'a>(
     keys: DictionaryKeyArray,
     values: ValueOrRefSet<'a>,
 ) -> Dictionary<'a> {
@@ -1260,6 +1355,478 @@ mod tests {
         }
     }
 
+    /// Scenario: Implicit keys address empty, all-null, or mixed prefixes of a sliced matching Arrow array.
+    /// Guarantees: Empty and all-null prefixes return None; mixed prefixes retain row count and share storage without invoking the resolver.
+    #[test]
+    fn primitive_output_fast_path_respects_implicit_prefixes() {
+        let values = Int64Array::from(vec![Some(99), None, Some(7), None, Some(10)]).slice(1, 4);
+        for length in [0, 1, 2, 4] {
+            run_bound_diagnostic_test(
+                |receiver| {
+                    let dictionary = Dictionary::new(
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                        values.clone().into(),
+                    )
+                    .expect("valid implicit prefix");
+                    let output = dictionary
+                        .into_primitive_array::<Int64Type, _, _>(receiver, |_| {
+                            panic!("matching Arrow storage must bypass the callback")
+                        });
+                    if length <= 1 {
+                        assert!(output.is_none());
+                        return;
+                    }
+                    let output = output.expect("prefix contains a value");
+                    assert_eq!(
+                        output.iter().collect::<Vec<_>>(),
+                        [None, Some(7), None, Some(10)][..length],
+                    );
+                    assert_eq!(output.values().as_ptr(), values.values().as_ptr());
+                },
+                |diagnostics| assert!(diagnostics.is_empty()),
+            );
+        }
+    }
+
+    /// Scenario: Matching nanosecond timestamp output contains both signed extremes and a null.
+    /// Guarantees: Infallible timestamp input retains zero-copy output without invoking the resolver.
+    #[test]
+    fn primitive_output_nanoseconds_reuses_storage_at_signed_extremes() {
+        let expected = vec![Some(i64::MIN), None, Some(i64::MAX)];
+        let values = TimestampNanosecondArray::from(expected.clone());
+        run_bound_diagnostic_test(
+            |receiver| {
+                let output = Dictionary::new(
+                    DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, values.len()),
+                    values.clone().into(),
+                )
+                .unwrap()
+                .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
+                    panic!("matching nanosecond storage must bypass the resolver")
+                })
+                .expect("output contains values");
+                assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                assert_eq!(output.values().as_ptr(), values.values().as_ptr());
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
+    /// Scenario: Sliced nanosecond timestamp storage has absent, UTC, or non-UTC timezone metadata and implicit or explicit prefix keys.
+    /// Guarantees: Both key representations produce the same timezone-free schema, values, and nulls while implicit output retains shared buffers.
+    #[test]
+    fn primitive_output_timestamp_timezone_matches_key_representations() {
+        let expected = [Some(0), None, Some(7), Some(-7)];
+        for timezone in [None, Some("UTC"), Some("+02:00")] {
+            let values =
+                TimestampNanosecondArray::from(vec![Some(99), Some(0), None, Some(7), Some(-7)])
+                    .with_timezone_opt(timezone)
+                    .slice(1, 4);
+            for length in 0..=expected.len() {
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let explicit = Dictionary::new(
+                            Int8Array::from(vec![0, 1, 2, 3]).slice(0, length).into(),
+                            values.clone().into(),
+                        )
+                        .unwrap()
+                        .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |value| {
+                            match value {
+                                ValueOrRef::DateTime(value) => value.timestamp_nanos_opt(),
+                                value => panic!("expected a non-null timestamp, got {value:?}"),
+                            }
+                        });
+                        let implicit = Dictionary::new(
+                            DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                            values.clone().into(),
+                        )
+                        .unwrap()
+                        .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
+                            panic!("matching nanosecond storage must bypass the resolver")
+                        });
+                        if length == 0 {
+                            assert!(explicit.is_none());
+                            assert!(implicit.is_none());
+                            return;
+                        }
+                        let explicit = explicit.expect("prefix contains a timestamp");
+                        let implicit = implicit.expect("prefix contains a timestamp");
+                        assert_eq!(explicit.data_type(), &TimestampNanosecondType::DATA_TYPE);
+                        assert_eq!(implicit.data_type(), explicit.data_type());
+                        assert_eq!(explicit.iter().collect::<Vec<_>>(), expected[..length]);
+                        assert_eq!(implicit.iter().collect::<Vec<_>>(), expected[..length]);
+                        assert_eq!(implicit.values().as_ptr(), values.values().as_ptr());
+                        if let Some(nulls) = implicit.nulls() {
+                            assert_eq!(
+                                nulls.buffer().as_ptr(),
+                                values.nulls().unwrap().buffer().as_ptr(),
+                            );
+                        }
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty()),
+                );
+            }
+        }
+    }
+
+    /// Scenario: Equivalent sliced Arrow, vector, and interned dictionaries use implicit or materialized keys with nulls and repeated values.
+    /// Guarantees: Output conversion preserves values, nulls, and prefix lengths across representations without passing nulls to the resolver.
+    #[test]
+    fn primitive_output_resolves_equivalent_storage_representations() {
+        let expected = [Some(7), None, Some(9), Some(7)];
+        let arrow_values: DictionaryValueArray<'_> =
+            Int64Array::from(vec![Some(99), Some(7), None, Some(9), Some(7)])
+                .slice(1, 4)
+                .into();
+        let unsigned_values: DictionaryValueArray<'_> = UInt64Array::from(
+            expected
+                .map(|value| value.map(|value| value as u64))
+                .to_vec(),
+        )
+        .into();
+        let vector_values: DictionaryValueArray<'_> = expected
+            .map(|value| value.map_or(ValueOrRef::Null, ValueOrRef::Integer))
+            .to_vec()
+            .into();
+        let interned_values: DictionaryValueArray<'_> =
+            [ValueOrRef::Integer(7), ValueOrRef::Integer(9)]
+                .into_iter()
+                .collect::<ValueOrRefSet<'_>>()
+                .into();
+        for length in [0, 1, 2, 4] {
+            let implicit = DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length);
+            for dictionary in [
+                Dictionary::new(implicit.clone(), arrow_values.clone()).unwrap(),
+                Dictionary::new(
+                    Int8Array::from(vec![0, 1, 2, 3]).slice(0, length).into(),
+                    arrow_values.clone(),
+                )
+                .unwrap(),
+                Dictionary::new(implicit.clone(), unsigned_values.clone()).unwrap(),
+                Dictionary::new(implicit, vector_values.clone()).unwrap(),
+                Dictionary::new(
+                    Int8Array::from(vec![Some(0), None, Some(1), Some(0)])
+                        .slice(0, length)
+                        .into(),
+                    interned_values.clone(),
+                )
+                .unwrap(),
+            ] {
+                run_bound_diagnostic_test(
+                    |receiver| {
+                        let output =
+                            dictionary.into_primitive_array::<Int64Type, _, _>(receiver, |value| {
+                                match value {
+                                    ValueOrRef::Integer(value) => Some(value),
+                                    value => panic!("expected a non-null integer, got {value:?}"),
+                                }
+                            });
+                        assert_eq!(
+                            output.map(|array| array.iter().collect::<Vec<_>>()),
+                            (length != 0).then(|| expected[..length].to_vec()),
+                        );
+                    },
+                    |diagnostics| assert!(diagnostics.is_empty()),
+                );
+            }
+        }
+    }
+
+    fn assert_matching_primitive_output_range<T: ArrowPrimitiveType>(
+        valid: [T::Native; 2],
+        invalid: [T::Native; 2],
+        warning_suffix: &str,
+        resolve: impl Fn(ValueOrRef) -> Option<T::Native>,
+    ) where
+        PrimitiveArray<T>: Into<DictionaryValueArray<'static>>,
+    {
+        let values: DictionaryValueArray<'static> = [
+            Some(invalid[0]),
+            Some(valid[0]),
+            Some(valid[1]),
+            None,
+            Some(invalid[0]),
+            Some(invalid[1]),
+            Some(invalid[1]),
+        ]
+        .into_iter()
+        .collect::<PrimitiveArray<T>>()
+        .slice(1, 6)
+        .into();
+        let expected = [Some(valid[0]), Some(valid[1]), None, None, None, None];
+        let mut cases = Vec::new();
+        for length in 0..=expected.len() {
+            for keys in [
+                DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, length),
+                Int8Array::from(vec![0, 1, 2, 3, 4, 5])
+                    .slice(0, length)
+                    .into(),
+            ] {
+                cases.push((keys, expected[..length].to_vec(), length.saturating_sub(3)));
+            }
+        }
+        cases.push((
+            Int8Array::from(vec![Some(0), Some(3), Some(3), None, Some(4), Some(4)]).into(),
+            vec![Some(valid[0]), None, None, None, None, None],
+            2,
+        ));
+
+        for level in [
+            ColumnarEngineDiagnosticLevel::Warn,
+            ColumnarEngineDiagnosticLevel::Error,
+        ] {
+            for (keys, expected, failure_count) in &cases {
+                run_bound_diagnostic_test_with_level(
+                    level,
+                    |receiver| {
+                        let output = Dictionary::new(keys.clone(), values.clone())
+                            .unwrap()
+                            .into_primitive_array::<T, _, _>(receiver, &resolve);
+                        assert_eq!(
+                            output.map(|array| array.iter().collect::<Vec<_>>()),
+                            (!expected.is_empty()).then(|| expected.clone()),
+                        );
+                    },
+                    |diagnostics| {
+                        if *failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
+                            assert_warning(
+                                diagnostics,
+                                &format!("Encountered {failure_count} {warning_suffix}"),
+                            );
+                        } else {
+                            assert!(diagnostics.is_empty());
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    /// Scenario: Matching UInt64 output references engine integer boundaries and larger values using implicit or explicit keys.
+    /// Guarantees: Both representations preserve valid values and nulls, reject invalid inputs, and report only distinct referenced failures.
+    #[test]
+    fn primitive_output_uint64_enforces_engine_range() {
+        assert_matching_primitive_output_range::<UInt64Type>(
+            [0, i64::MAX as u64],
+            [i64::MAX as u64 + 1, u64::MAX],
+            "UInt64 value(s) which could not be converted into 'Integer'",
+            |value| match value {
+                ValueOrRef::Integer(value) => u64::try_from(value).ok(),
+                value => panic!("expected a non-null integer, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching second timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_seconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp();
+        assert_matching_primitive_output_range::<TimestampSecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching millisecond timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_milliseconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp_millis();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp_millis();
+        assert_matching_primitive_output_range::<TimestampMillisecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp_millis()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Matching microsecond timestamp output references exact Chrono boundaries and adjacent invalid values with either key representation.
+    /// Guarantees: Values, nulls, prefix selection, and enabled or disabled conversion warnings agree across key representations.
+    #[test]
+    fn primitive_output_microseconds_enforces_engine_range() {
+        let min = chrono::DateTime::<Utc>::MIN_UTC.timestamp_micros();
+        let max = chrono::DateTime::<Utc>::MAX_UTC.timestamp_micros();
+        assert_matching_primitive_output_range::<TimestampMicrosecondType>(
+            [min, max],
+            [min - 1, max + 1],
+            "Timestamp value(s) which could not be converted into 'DateTime'",
+            |value| match value {
+                ValueOrRef::DateTime(value) => Some(value.timestamp_micros()),
+                value => panic!("expected a non-null timestamp, got {value:?}"),
+            },
+        );
+    }
+
+    /// Scenario: Primitive, scalar, null, and implicit keys reference repeated UInt64 or timestamp conversion failures with unused suffixes.
+    /// Guarantees: Empty and all-null results return None, but enabled warnings still count distinct referenced conversion failures.
+    #[test]
+    fn primitive_output_reports_distinct_referenced_conversion_failures() {
+        for (values, message_suffix) in [
+            (
+                DictionaryValueArray::from(UInt64Array::from(vec![
+                    u64::MAX,
+                    7,
+                    u64::MAX,
+                    u64::MAX,
+                ])),
+                "UInt64 value(s) which could not be converted into 'Integer'",
+            ),
+            (
+                DictionaryValueArray::from(TimestampSecondArray::from(vec![
+                    i64::MAX,
+                    7,
+                    i64::MAX,
+                    i64::MAX,
+                ])),
+                "Timestamp value(s) which could not be converted into 'DateTime'",
+            ),
+        ] {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                for (keys, expected, failure_count) in [
+                    (
+                        DictionaryKeyArray::from(Int8Array::from(vec![
+                            Some(0),
+                            Some(0),
+                            Some(1),
+                            None,
+                            Some(2),
+                        ])),
+                        vec![None, None, Some(7), None, None],
+                        2,
+                    ),
+                    (
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: 3,
+                            value_index: Some(0),
+                        },
+                        vec![None; 3],
+                        1,
+                    ),
+                    (
+                        DictionaryKeyArray::SingleValue {
+                            data_type: DictionaryKeyType::Int8,
+                            length: 3,
+                            value_index: None,
+                        },
+                        vec![None; 3],
+                        0,
+                    ),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 0),
+                        vec![],
+                        0,
+                    ),
+                    (
+                        DictionaryKeyArray::new_unique_values(DictionaryKeyType::Int8, 3),
+                        vec![None, Some(7), None],
+                        2,
+                    ),
+                ] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let output = Dictionary::new(keys, values.clone())
+                                .expect("valid keys")
+                                .into_primitive_array::<Int64Type, _, _>(receiver, |value| {
+                                    match value {
+                                        ValueOrRef::Integer(value) => Some(value),
+                                        ValueOrRef::DateTime(value) => Some(value.timestamp()),
+                                        ValueOrRef::Null => None,
+                                        value => panic!("unexpected source value: {value:?}"),
+                                    }
+                                });
+                            assert_eq!(
+                                output.map(|array| array.iter().collect::<Vec<_>>()),
+                                expected.iter().any(Option::is_some).then_some(expected),
+                            );
+                        },
+                        |diagnostics| {
+                            if failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
+                                assert_warning(
+                                    diagnostics,
+                                    &format!("Encountered {failure_count} {message_suffix}"),
+                                );
+                            } else {
+                                assert!(diagnostics.is_empty());
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Scenario: Null keys, stored nulls, repeated invalid UInt64 entries, and out-of-range integers are materialized as Int8 output.
+    /// Guarantees: Nulls bypass the resolver, input failures warn once per referenced entry, and native conversion failures remain null without affecting valid values.
+    #[test]
+    fn primitive_output_preserves_nulls_for_failed_conversions() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let dictionary = Dictionary::new(
+                    Int8Array::from(vec![
+                        Some(0),
+                        Some(0),
+                        None,
+                        Some(1),
+                        Some(2),
+                        Some(2),
+                        Some(3),
+                    ])
+                    .into(),
+                    UInt64Array::from(vec![Some(u64::MAX), None, Some(7), Some(128)]).into(),
+                )
+                .expect("valid keys");
+                let output = dictionary
+                    .into_primitive_array::<Int8Type, _, _>(receiver, |value| match value {
+                        ValueOrRef::Integer(value) => i8::try_from(value).ok(),
+                        value => panic!("expected a non-null integer, got {value:?}"),
+                    })
+                    .expect("output contains valid integers");
+                assert_eq!(
+                    output.iter().collect::<Vec<_>>(),
+                    [None, None, None, None, Some(7), Some(7), None],
+                );
+            },
+            |diagnostics| {
+                assert_warning(
+                    diagnostics,
+                    "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
+                );
+            },
+        );
+    }
+
+    /// Scenario: All referenced integers are rejected by the Int8 resolver.
+    /// Guarantees: A nonempty dictionary with no representable output returns None without a source conversion warning.
+    #[test]
+    fn primitive_output_omits_all_resolver_rejections() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let dictionary =
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, 2, ValueOrRef::Integer(128));
+                let output = dictionary
+                    .into_primitive_array::<Int8Type, _, _>(receiver, |value| value.to_int::<i8>());
+                assert!(output.is_none());
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
+        );
+    }
+
     /// Scenario: Shared logical/general failure reporting receives repeated and null keys at every diagnostic level.
     /// Guarantees: Disabled warnings and empty failures never scan keys; enabled warnings scan once and exclude unused failures.
     #[test]
@@ -1307,6 +1874,47 @@ mod tests {
                     },
                 );
             }
+        }
+    }
+
+    /// Scenario: One stored failure is referenced early, late, or never among repeated and null row keys.
+    /// Guarantees: Reporting stops at the first matching reference and never warns for an unused failing entry.
+    #[test]
+    fn referenced_failure_reporting_short_circuits_single_failures() {
+        for (source_index, expected_visits, expected_warning) in
+            [(0, 2, true), (1, 4, true), (2, 4, false)]
+        {
+            let visited = std::cell::Cell::new(0);
+            run_bound_diagnostic_test_with_level(
+                ColumnarEngineDiagnosticLevel::Warn,
+                |receiver| {
+                    let keys = [None, Some(0), Some(0), Some(1)].into_iter().inspect(|_| {
+                        visited.set(visited.get() + 1);
+                    });
+                    report_referenced_comparison_failures(
+                        receiver,
+                        keys,
+                        3,
+                        vec![IndexedFailure {
+                            source_index,
+                            error: DictionaryComparisonFailure::Comparison(
+                                ExpressionError::ValidationFailure(
+                                    QueryLocation::new_fake(),
+                                    "referenced failure".into(),
+                                ),
+                            ),
+                        }],
+                    );
+                    assert_eq!(visited.get(), expected_visits);
+                },
+                |diagnostics| {
+                    if expected_warning {
+                        assert_warning(diagnostics, "referenced failure");
+                    } else {
+                        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                    }
+                },
+            );
         }
     }
 
@@ -3246,6 +3854,7 @@ mod tests {
                             assert_eq!(added.get_value_index(0), Some(capacity - 1));
                             assert_eq!(added.get_value_index(1), None);
                             assert_eq!(added.get_value_index(2), None);
+                            assert_eq!(added.values().len(), capacity);
                         } else {
                             assert_rows(
                                 &added,
@@ -3275,6 +3884,141 @@ mod tests {
         check::<UInt8Type>(256);
         check::<Int16Type>(32_768);
         check::<UInt16Type>(65_536);
+    }
+
+    /// Scenario: Repeated transforms replace nulls with fresh maps at Int8/UInt8 capacity, including sliced keys and deduplicated sources.
+    /// Guarantees: Rejected maps are released, stored-value counts stay bounded, and rows and cached-overflow diagnostics remain unchanged.
+    #[test]
+    fn transform_into_any_releases_overflowing_null_replacements() {
+        fn check<K: ArrowDictionaryKeyType>(capacity: usize)
+        where
+            DictionaryKeyArray: From<PrimitiveArray<K>>,
+        {
+            for level in [
+                ColumnarEngineDiagnosticLevel::Warn,
+                ColumnarEngineDiagnosticLevel::Error,
+            ] {
+                for (interned, duplicate) in [(false, false), (true, false), (false, true)] {
+                    run_bound_diagnostic_test_with_level(
+                        level,
+                        |receiver| {
+                            let wrap = |value| {
+                                ValueOrRef::Map([("x".into(), ValueOrRef::Integer(value))].into())
+                            };
+                            let mut values = (0..capacity)
+                                .map(|index| wrap(index as i64))
+                                .collect::<Vec<_>>();
+                            if duplicate {
+                                values.push(values[0].clone());
+                            }
+                            let values = if interned {
+                                values.into_iter().collect::<ValueOrRefSet<'_>>().into()
+                            } else {
+                                values.into()
+                            };
+                            let keys = PrimitiveArray::<K>::from_iter(
+                                [Some(K::Native::from_usize(0).expect("zero fits")), None]
+                                    .into_iter()
+                                    .chain((0..capacity).map(K::Native::from_usize))
+                                    .chain([None]),
+                            )
+                            .slice(1, capacity + 2);
+                            let mut dictionary = Dictionary::new(keys.into(), values)
+                                .expect("valid capacity fixture");
+                            let key_type = dictionary.keys().data_type();
+                            let expected = [ValueOrRef::Null]
+                                .into_iter()
+                                .chain((0..capacity).map(|index| wrap(index as i64)))
+                                .chain([ValueOrRef::Null])
+                                .collect::<Vec<_>>();
+                            for generation in 1..=4 {
+                                let mut rejected = None;
+                                let mut null_calls = 0;
+                                dictionary = dictionary.transform_into_any(receiver, |value| {
+                                    if matches!(value, ValueOrRef::Null) {
+                                        null_calls += 1;
+                                        let value = wrap(-generation);
+                                        let ValueOrRef::Map(MapValueOrRef::Owned(map)) = &value
+                                        else {
+                                            panic!("fixture must own its map");
+                                        };
+                                        rejected = Some(std::rc::Rc::downgrade(map));
+                                        value
+                                    } else {
+                                        value.clone()
+                                    }
+                                });
+                                assert_eq!(null_calls, 1);
+                                assert!(
+                                    rejected
+                                        .expect("null replacement evaluated")
+                                        .upgrade()
+                                        .is_none()
+                                );
+                                assert_eq!(dictionary.values().len(), capacity);
+                                assert_eq!(dictionary.keys().data_type(), key_type);
+                                assert_rows(&dictionary, &expected);
+                            }
+                        },
+                        |diagnostics| {
+                            if level == ColumnarEngineDiagnosticLevel::Warn {
+                                assert_eq!(diagnostics.len(), 4);
+                                for diagnostic in diagnostics {
+                                    assert_warning(
+                                        std::slice::from_ref(diagnostic),
+                                        "Encountered 1 value(s) which could not be stored due to key overflow",
+                                    );
+                                }
+                            } else {
+                                assert!(diagnostics.is_empty());
+                            }
+                        },
+                    );
+                }
+            }
+        }
+
+        check::<Int8Type>(128);
+        check::<UInt8Type>(256);
+    }
+
+    /// Scenario: A null replacement already exists beyond Int8 key capacity in an oversized source table.
+    /// Guarantees: Rejecting its key does not remove that existing value or a different trailing entry.
+    #[test]
+    fn transform_into_any_preserves_existing_values_on_null_replacement_overflow() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let keys = Int8Array::from(vec![Some(0), None, None]);
+                let dictionary = Dictionary::new(
+                    keys.clone().into(),
+                    (0..130)
+                        .map(ValueOrRef::Integer)
+                        .collect::<ValueOrRefSet<'_>>()
+                        .into(),
+                )
+                .expect("valid oversized table");
+                let transformed = dictionary.transform_into_any(receiver, |value| match value {
+                    ValueOrRef::Null => ValueOrRef::Integer(128),
+                    value => value.clone(),
+                });
+                assert_eq!(transformed.keys(), &DictionaryKeyArray::from(keys));
+                assert_eq!(transformed.values().len(), 130);
+                assert_eq!(
+                    transformed.values().get_value_at(128),
+                    Ok(ValueOrRef::Integer(128)),
+                );
+                assert_eq!(
+                    transformed.values().get_value_at(129),
+                    Ok(ValueOrRef::Integer(129)),
+                );
+            },
+            |diagnostics| {
+                assert_warning(
+                    diagnostics,
+                    "Encountered 1 value(s) which could not be stored due to key overflow",
+                );
+            },
+        );
     }
 
     /// Scenario: Unique-value columns of every key type transform 300 distinct values without changing indexes.

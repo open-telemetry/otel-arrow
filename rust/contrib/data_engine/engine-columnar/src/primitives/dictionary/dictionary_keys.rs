@@ -6,7 +6,9 @@ use std::marker::PhantomData;
 use arrow::{
     array::*,
     buffer::{MutableBuffer, NullBuffer},
+    compute::FilterPredicate,
     datatypes::*,
+    error::ArrowError,
 };
 
 use crate::*;
@@ -56,6 +58,74 @@ impl DictionaryKeyArray {
                 value_index: _,
             } => *length,
         }
+    }
+
+    // The predicate must be built from keep_rows.
+    pub(crate) fn filter_rows(
+        &mut self,
+        keep_rows: &BooleanArray,
+        predicate: &FilterPredicate,
+    ) -> Result<(), ArrowError> {
+        if self.len() != keep_rows.len() {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "dictionary has {} rows, but the keep mask has {}",
+                self.len(),
+                keep_rows.len(),
+            )));
+        }
+        if self.len() == predicate.count() {
+            return Ok(());
+        }
+
+        match self {
+            Self::SingleValue { length, .. } => *length = predicate.count(),
+            Self::BooleanArray { values, .. } => {
+                *values = predicate.filter(values)?.as_boolean().clone();
+            }
+            Self::KeyArray(_) | Self::UniqueValues(_) => {
+                macro_rules! select {
+                    ($ty:ty) => {
+                        self.filter_primitive_keys::<$ty>(keep_rows, predicate)?
+                            .into()
+                    };
+                }
+                *self = match self.data_type() {
+                    DictionaryKeyType::Int8 => select!(Int8Type),
+                    DictionaryKeyType::Int16 => select!(Int16Type),
+                    DictionaryKeyType::Int32 => select!(Int32Type),
+                    DictionaryKeyType::Int64 => select!(Int64Type),
+                    DictionaryKeyType::UInt8 => select!(UInt8Type),
+                    DictionaryKeyType::UInt16 => select!(UInt16Type),
+                    DictionaryKeyType::UInt32 => select!(UInt32Type),
+                    DictionaryKeyType::UInt64 => select!(UInt64Type),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn filter_primitive_keys<K: ArrowDictionaryKeyType>(
+        &self,
+        keep_rows: &BooleanArray,
+        predicate: &FilterPredicate,
+    ) -> Result<PrimitiveArray<K>, ArrowError> {
+        if let Self::KeyArray(keys) = self {
+            return Ok(predicate
+                .filter(keys.as_array())?
+                .as_primitive::<K>()
+                .clone());
+        }
+
+        // Implicit keys become explicit original row indexes without materializing dropped keys.
+        let mut builder = PrimitiveBuilder::<K>::with_capacity(predicate.count());
+        for row in keep_rows.values().set_indices() {
+            if keep_rows.is_valid(row) {
+                builder.append_value(
+                    K::Native::from_usize(row).expect("implicit indexes fit the declared key type"),
+                );
+            }
+        }
+        Ok(builder.finish())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -173,6 +243,39 @@ impl DictionaryKeyArray {
     ) -> PrimitiveArray<KOutput> {
         self.into_key_builder(diagnostic_receiver, value_index_lookup)
             .finish()
+    }
+
+    /// Copies unchanged indexes and validity, materializing implicit unique keys if necessary.
+    /// The output type must match the source key type.
+    pub(crate) fn copy_key_builder<KOutput: ArrowDictionaryKeyType>(
+        &self,
+    ) -> Option<DictionaryKeyArrayBuilder<KOutput>> {
+        if let Self::UniqueValues(keys) = self {
+            let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.length);
+            for (index, value) in builder
+                .key_buffer
+                .typed_data_mut::<KOutput::Native>()
+                .iter_mut()
+                .enumerate()
+            {
+                *value = KOutput::Native::from_usize(index)
+                    .expect("implicit indexes fit the declared key type");
+            }
+            return Some(builder);
+        }
+        let Self::KeyArray(array) = self else {
+            return None;
+        };
+        Some(match array {
+            DictionaryArrowKeyArray::UInt8(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt16(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt32(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::UInt64(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int8(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int16(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int32(array) => copy_key_array::<_, KOutput>(array),
+            DictionaryArrowKeyArray::Int64(array) => copy_key_array::<_, KOutput>(array),
+        })
     }
 
     /// Uses the same checked key conversion and aggregated overflow warnings as transforms.
@@ -313,18 +416,7 @@ fn key_array_into_key_builder<
             DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
         )
     {
-        let mut builder = DictionaryKeyArrayBuilder::<KOutput>::new(keys.len());
-        builder
-            .key_buffer
-            .as_slice_mut()
-            .copy_from_slice(keys.values().inner().as_slice());
-        builder.null_buffer = keys.nulls().map(|nulls| {
-            let validity = nulls.inner().sliced();
-            let mut buffer = MutableBuffer::new(validity.len());
-            buffer.extend_from_slice(validity.as_slice());
-            buffer
-        });
-        return builder;
+        return copy_key_array::<KInput, KOutput>(keys);
     }
     if keys.null_count() == 0 {
         keys_into_key_builder(
@@ -342,6 +434,23 @@ fn key_array_into_key_builder<
             lookup,
         )
     }
+}
+
+fn copy_key_array<KInput: ArrowDictionaryKeyType, KOutput: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<KInput>,
+) -> DictionaryKeyArrayBuilder<KOutput> {
+    assert_eq!(KInput::DATA_TYPE, KOutput::DATA_TYPE);
+    let values = keys.values().inner().as_slice();
+    let mut buffer = MutableBuffer::new(values.len());
+    buffer.extend_from_slice(values);
+    let mut builder = DictionaryKeyArrayBuilder::<KOutput>::from_buffer(keys.len(), buffer);
+    builder.null_buffer = keys.nulls().map(|nulls| {
+        let validity = nulls.inner().sliced();
+        let mut buffer = MutableBuffer::new(validity.len());
+        buffer.extend_from_slice(validity.as_slice());
+        buffer
+    });
+    builder
 }
 
 #[inline]
@@ -366,7 +475,7 @@ fn keys_into_key_builder<
 }
 
 #[inline]
-fn collect_key_indexes<
+pub(crate) fn collect_key_indexes<
     'a,
     KOutput: ArrowDictionaryKeyType,
     TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
@@ -629,12 +738,15 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
         let key_byte_length = size_of::<K::Native>()
             .checked_mul(key_length)
             .expect("dictionary key buffer size overflow");
-        let key_bit_length = arrow::util::bit_util::ceil(key_length, 8);
+        Self::from_buffer(key_length, MutableBuffer::from_len_zeroed(key_byte_length))
+    }
 
+    fn from_buffer(key_length: usize, key_buffer: MutableBuffer) -> Self {
+        debug_assert_eq!(key_buffer.len(), key_length * size_of::<K::Native>());
         Self {
             key_length,
-            key_bit_length,
-            key_buffer: MutableBuffer::from_len_zeroed(key_byte_length),
+            key_bit_length: arrow::util::bit_util::ceil(key_length, 8),
+            key_buffer,
             null_buffer: None,
             marker: Default::default(),
         }
@@ -655,7 +767,16 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayBuilder<K> {
     }
 
     pub fn has_nulls(&self) -> bool {
-        self.null_buffer.is_some()
+        // Sparse replacements can fill every null in a copied bitmap.
+        self.null_buffer.as_ref().is_some_and(|buffer| {
+            arrow::util::bit_chunk_iterator::UnalignedBitChunk::new(
+                buffer.as_slice(),
+                0,
+                self.key_length,
+            )
+            .count_ones()
+                != self.key_length
+        })
     }
 
     pub fn finish(self) -> PrimitiveArray<K> {
@@ -712,6 +833,18 @@ impl<K: ArrowDictionaryKeyType> DictionaryKeyArrayWriter<'_, K> {
         unsafe { *self.key_builder.add(key_index) = value_index }
     }
 
+    /// Marks an existing copied key as valid after assigning its new index.
+    ///
+    /// # Safety
+    ///
+    /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
+    pub unsafe fn set_valid_unchecked(&mut self, key_index: usize) {
+        if let Some(buffer) = self.null_buffer {
+            let ptr = buffer.typed_data_mut::<u8>().as_mut_ptr();
+            unsafe { *ptr.add(key_index / 8) |= 1 << (key_index % 8) };
+        }
+    }
+
     /// # Safety
     ///
     /// Calling this method with an out-of-bounds index is *[undefined behavior]*.
@@ -753,8 +886,8 @@ mod tests {
     use super::*;
     use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
 
-    /// Scenario: Every primitive input width supplies sliced nullable keys with identity or short, nullable remapping tables.
-    /// Guarantees: Materialization preserves row order and nulls, and missing or removed mappings become null without overflow warnings.
+    /// Scenario: Every primitive input width supplies sliced nullable keys for copying or identity and short, nullable remapping tables.
+    /// Guarantees: Copies retain initialized bytes, and materialization preserves row order and nulls without unexpected overflow warnings.
     #[test]
     fn key_builder_preserves_primitive_remaps_and_sliced_nulls() {
         fn check<K: ArrowDictionaryKeyType>()
@@ -769,6 +902,12 @@ mod tests {
                         }),
                     )
                     .slice(1, 5);
+                    let copied = DictionaryKeyArray::from(input.clone())
+                        .copy_key_builder::<K>()
+                        .expect("materialized keys support copying")
+                        .finish();
+                    assert_eq!(copied, input);
+                    assert_eq!(copied.values(), input.values());
                     for (lookup, expected) in [
                         (None, vec![Some(3), None, Some(0), Some(1), Some(4)]),
                         (

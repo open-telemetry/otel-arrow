@@ -13,7 +13,8 @@ use super::{
         },
     },
     identity::{
-        Admission, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
+        Admission, AssociationScan, Candidate, CommittedAdmission, IdentityError, IdentityOwner,
+        PreparedAdmission,
         decision::{Anchor, Context, Decision},
         lease::{LeaseError, LeaseRegistry},
     },
@@ -29,6 +30,7 @@ use super::{
 use futures::FutureExt;
 use otel_arrow_dfe_engine::control::CallData;
 use otel_arrow_dfe_filelog_checkpoint::FileId;
+use smallvec::SmallVec;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -45,6 +47,7 @@ use tokio::sync::oneshot;
 pub(super) type Failure = Box<dyn std::error::Error + Send + Sync>;
 const SCHEDULER_STEPS_PER_TURN: usize = 64;
 const ADMISSION_STALE_LIMIT: u8 = 2;
+pub(super) const REGISTRATION_GROUP: usize = 8;
 const DISCOVERY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const ADMISSION_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -64,7 +67,7 @@ pub(super) enum Command {
     #[cfg(test)]
     Inspect(flume::Sender<(u64, usize)>),
     #[cfg(test)]
-    InspectFiles(flume::Sender<(Vec<(PathBuf, u64)>, usize)>),
+    InspectFiles(flume::Sender<super::runtime_tests::FilesSnapshot>),
     #[cfg(test)]
     InspectProbeBudget(flume::Sender<Arc<ProbeBudget>>),
     #[cfg(test)]
@@ -147,32 +150,265 @@ pub(super) struct DiscoveryState {
     started: Instant,
 }
 
-pub(super) struct Offer {
+struct Member {
     source: Source,
-    state: Box<DiscoveryState>,
     token: OfferToken,
+}
+
+pub(super) struct Offer {
+    members: SmallVec<[Member; 1]>,
+    state: Box<DiscoveryState>,
     reply: oneshot::Sender<Box<DiscoveryState>>,
 }
 
-impl Offer {
-    fn finish(
-        mut self,
-        feedback: IdentityFeedback,
-        capacity_available: bool,
-    ) -> Result<(), Failure> {
-        self.state
+// Worker-only. Plans correspond to the leading members in discovery order.
+// At most one further member is scanning; no lease crosses the handoff.
+struct Pending {
+    offer: Offer,
+    plans: Vec<PreparedAdmission>,
+    scan: Option<AssociationScan>,
+    commit: bool,
+    stale_admissions: u8,
+    at: Instant,
+}
+
+impl Pending {
+    fn new(offer: Offer, at: Instant) -> Self {
+        Self {
+            plans: Vec::new(),
+            offer,
+            scan: None,
+            commit: false,
+            stale_admissions: 0,
+            at,
+        }
+    }
+
+    fn needs_empty_window(&self) -> bool {
+        self.commit || self.stale_admissions >= ADMISSION_STALE_LIMIT
+    }
+
+    fn feedback(&mut self, index: usize, feedback: IdentityFeedback) -> Result<(), Failure> {
+        let member = self.offer.members.remove(index);
+        let state = &mut self.offer.state;
+        state
             .reconcile
-            .set_identity_capacity_available(capacity_available);
-        self.state
-            .reconcile
-            .acknowledge(self.token, feedback, self.state.started.elapsed())?;
-        let _ = self.reply.send(self.state);
+            .acknowledge(member.token, feedback, state.started.elapsed())?;
         Ok(())
+    }
+
+    fn stage(&mut self, plan: PreparedAdmission) {
+        let independent = plan.independent_registration(&self.plans);
+        if independent || self.plans.is_empty() {
+            if self.plans.capacity() == 0 {
+                self.plans.reserve_exact(self.offer.members.len());
+            }
+            self.plans.push(plan);
+        }
+        // Leave a dependent member unacknowledged and prepare it again
+        // against the committed prefix. Resumes and resets run alone.
+        self.commit = !independent || self.plans.len() == self.offer.members.len();
+    }
+
+    /// One open, association step or revalidation per turn, just as for a
+    /// singleton. A stale cursor invalidates the entire speculative prefix.
+    fn prepare(
+        &mut self,
+        owner: &mut IdentityOwner,
+        intake: &Intake,
+        cancel: &Cancellation,
+        settings: &ValidatedInputs,
+        warnings: &mut AdmissionWarnings,
+        #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+    ) -> Result<(), Failure> {
+        let index = self.plans.len();
+        let source = &self.offer.members[index].source;
+        let open = || source.open(&mut self.offer.state.scanner, cancel);
+        #[cfg(test)]
+        let advancing = self.scan.as_ref().is_some_and(|scan| !scan.is_complete());
+        let result = match self.scan.take() {
+            None => {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.before_admission();
+                }
+                owner.prepare(
+                    Candidate {
+                        path: &source.path,
+                        locator: source.locator,
+                        size: source.size,
+                        fingerprint: &source.fingerprint,
+                        context: Context::Unrelated,
+                    },
+                    &intake.budget,
+                    SystemTime::now(),
+                    open,
+                    || cancel.is_cancelled(),
+                )
+            }
+            Some(mut scan) if !scan.is_complete() => owner
+                .advance_association(&mut scan, || cancel.is_cancelled())
+                .map(|_| {
+                    #[cfg(test)]
+                    if !scan.is_complete()
+                        && let Some(probe) = probe
+                    {
+                        probe.before_admission();
+                    }
+                    Admission::Scanning(scan)
+                }),
+            Some(scan) => {
+                let result =
+                    owner.finish_prepare(scan, &intake.budget, SystemTime::now(), open, || {
+                        cancel.is_cancelled()
+                    });
+                if matches!(result, Ok(Admission::Scanning(_))) {
+                    self.at = self
+                        .at
+                        .checked_add(settings.settings().discovery.reconcile_interval)
+                        .ok_or("admission deadline overflow")?;
+                }
+                result
+            }
+        };
+        #[cfg(test)]
+        if matches!(result, Err(IdentityError::StalePlan))
+            && let Some(probe) = probe
+        {
+            use super::runtime_tests::AdmissionStage;
+            probe.stale_plan(if advancing {
+                AdmissionStage::Advance
+            } else {
+                AdmissionStage::Finish
+            });
+        }
+        let admission = classify_lease(
+            classify_admission_open(result),
+            source.locator,
+            settings.checkpoint_id(),
+            warnings,
+            self.at,
+        )?;
+        let feedback = match admission {
+            Some(Admission::Scanning(scan)) => {
+                self.scan = Some(scan);
+                return Ok(());
+            }
+            Some(Admission::Ready(plan)) => {
+                self.stage(plan);
+                return Ok(());
+            }
+            // An earlier registration can turn an age-filtered candidate
+            // into an association. Do not reject it on the old revision.
+            Some(Admission::Ignored) if index != 0 => {
+                self.commit = true;
+                return Ok(());
+            }
+            None | Some(Admission::Ignored) => IdentityFeedback::Rejected,
+            Some(Admission::Deferred) => IdentityFeedback::Deferred,
+            Some(Admission::NeedsCapacity) => IdentityFeedback::NeedsCapacity,
+            Some(Admission::Quarantined(id)) => {
+                warn_admission_blocked(warnings, self.at, id, "Quarantined");
+                IdentityFeedback::Rejected
+            }
+            Some(Admission::ProfileBlocked(id)) => {
+                warn_admission_blocked(warnings, self.at, id, "ProfileIncompatible");
+                IdentityFeedback::Rejected
+            }
+        };
+        self.feedback(index, feedback)?;
+        self.commit = index != 0 && index == self.offer.members.len();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            probe.rescan_requested();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    fn register(
+        &mut self,
+        owner: &mut IdentityOwner,
+        next_tracked: &mut u64,
+        endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
+        cancel: &Cancellation,
+        backoff: Duration,
+        on_drain: impl FnMut(),
+        #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
+    ) -> Result<Vec<CommittedAdmission>, Failure> {
+        let selected = owner.select_batch(std::mem::take(&mut self.plans))?;
+        // A multi-member group consists only of net-new registrations.
+        // Hence capacity can reject only a suffix, never a hole in the group.
+        for _ in selected.needs_capacity {
+            self.feedback(selected.ready.len(), IdentityFeedback::NeedsCapacity)?;
+        }
+        if selected.ready.is_empty() {
+            self.commit = false;
+            return Ok(Vec::new());
+        }
+        let mut changes = Vec::with_capacity(selected.ready.len());
+        for (member, plan) in self.offer.members.iter().zip(&selected.ready) {
+            let quarantine = matches!(
+                plan.decision(),
+                Decision::Register {
+                    anchor: Anchor::Quarantine,
+                    ..
+                }
+            );
+            changes.push(AdmissionChange {
+                token: member.token,
+                file: TrackedFile {
+                    id: TrackedId(*next_tracked),
+                    locator: member.source.locator,
+                    binding: Some(member.source.path.clone()),
+                    role: if quarantine {
+                        BindingRole::Unverified
+                    } else {
+                        BindingRole::Live
+                    },
+                    active: !quarantine,
+                    resident: !quarantine,
+                },
+                replace_id: None,
+            });
+            *next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
+        }
+        let state = &mut self.offer.state;
+        let mut outcomes = Vec::new();
+        let _ = state
+            .reconcile
+            .admit_batch(changes, |_candidates| {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    for candidate in _candidates {
+                        probe.before_registration(owner, &candidate.path);
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Err(super::workers::ChannelError::Cancelled.into());
+                }
+                outcomes = commit_registration(
+                    owner,
+                    selected.ready,
+                    endpoint,
+                    backoff,
+                    on_drain,
+                    #[cfg(test)]
+                    probe.map(|probe| (probe, cancel)),
+                )?;
+                Ok::<_, Failure>(Some(state.started.elapsed()))
+            })
+            .map_err(|error| match error {
+                AdmissionError::Preflight(error) => Failure::from(error),
+                AdmissionError::Commit(error) => error,
+            })?;
+        Ok(outcomes)
     }
 }
 
 pub(super) struct ScannerSetup {
     state: Box<DiscoveryState>,
+    group_limit: usize,
     interval: Duration,
     jitter: u8,
     delivery_paused: tokio::sync::watch::Receiver<bool>,
@@ -186,6 +422,7 @@ impl ScannerSetup {
         settings: &ValidatedInputs,
         delivery_paused: tokio::sync::watch::Receiver<bool>,
         capacity_available: bool,
+        admission_limit: usize,
     ) -> Result<Self, Failure> {
         let config = settings.settings();
         let literal = if config.include.len() == 1 {
@@ -205,6 +442,7 @@ impl ScannerSetup {
         })?;
         reconcile.set_identity_capacity_available(capacity_available);
         Ok(Self {
+            group_limit: REGISTRATION_GROUP.min(admission_limit),
             state: Box::new(DiscoveryState {
                 scanner,
                 reconcile,
@@ -295,6 +533,7 @@ pub(super) fn discover(
 ) -> Result<(), Failure> {
     let ScannerSetup {
         mut state,
+        group_limit,
         interval,
         jitter,
         delivery_paused,
@@ -434,21 +673,44 @@ pub(super) fn discover(
             if !discovery_ready() {
                 return Ok(());
             }
-            let next = state.reconcile.offers()?.next().map(|offer| {
-                (
-                    offer.token,
-                    offer.candidate.path.clone(),
-                    offer.candidate.locator,
-                    offer.candidate.replacement,
-                )
-            });
-            let Some((token, path, locator, replacement)) = next else {
-                break;
-            };
-            // Rotation/lifecycle integration is not enabled by this stable-file slice.
-            if replacement != Replacement::Unrelated {
-                if last_replacement_warning
-                    .is_none_or(|last| last.elapsed() >= DISCOVERY_WARNING_INTERVAL)
+            let mut members = SmallVec::<[Member; 1]>::new();
+            let mut skipped = None;
+            let mut interrupted = false;
+            for offer in state.reconcile.offers()?.take(group_limit) {
+                if source_cancelled() {
+                    interrupted = true;
+                    break;
+                }
+                let candidate = offer.candidate;
+                if candidate.replacement != Replacement::Unrelated {
+                    skipped = Some((offer.token, IdentityFeedback::Rejected));
+                    break;
+                }
+                let source = match lookup_literal(
+                    &mut state.scanner,
+                    &intake.budget,
+                    source_cancelled,
+                    &candidate.path,
+                ) {
+                    Ok(source) if source.locator == candidate.locator => source,
+                    _ => {
+                        skipped = Some((offer.token, IdentityFeedback::Deferred));
+                        break;
+                    }
+                };
+                if members.len() == 1 {
+                    members.reserve_exact(group_limit - 1);
+                }
+                members.push(Member {
+                    source,
+                    token: offer.token,
+                });
+            }
+            if let Some((token, feedback)) = skipped {
+                // Rotation/lifecycle integration is not enabled by this stable-file slice.
+                if feedback == IdentityFeedback::Rejected
+                    && last_replacement_warning
+                        .is_none_or(|last| last.elapsed() >= DISCOVERY_WARNING_INTERVAL)
                 {
                     last_replacement_warning = Some(Instant::now());
                     otel_warn!(
@@ -459,31 +721,21 @@ pub(super) fn discover(
                         message = "Filelog ignored a replacement at an admitted path; this experimental receiver supports stable files only"
                     );
                 }
-                state.reconcile.acknowledge(
-                    token,
-                    IdentityFeedback::Rejected,
-                    state.started.elapsed(),
-                )?;
-                continue;
+                state
+                    .reconcile
+                    .acknowledge(token, feedback, state.started.elapsed())?;
             }
-            let source =
-                match lookup_literal(&mut state.scanner, &intake.budget, source_cancelled, &path) {
-                    Ok(source) if source.locator == locator => source,
-                    _ => {
-                        state.reconcile.acknowledge(
-                            token,
-                            IdentityFeedback::Deferred,
-                            state.started.elapsed(),
-                        )?;
-                        continue;
-                    }
-                };
+            if members.is_empty() {
+                if skipped.is_some() || interrupted {
+                    continue;
+                }
+                break;
+            }
             let (reply, result) = oneshot::channel();
             if channels
                 .observe(Offer {
-                    source,
+                    members,
                     state,
-                    token,
                     reply,
                 })
                 .is_err()
@@ -664,7 +916,6 @@ pub(super) fn run(
         worker_now(),
     )
     .map_err(|e| format!("scheduler setup: {e:?}"))?;
-    let reconcile_interval = settings.settings().discovery.reconcile_interval;
     let tracked_limit = usize::try_from(settings.settings().limits.max_tracked_files)?;
     let (discovery_pause, delivery_paused) = tokio::sync::watch::channel(false);
     let setup = ScannerSetup::new(
@@ -672,6 +923,7 @@ pub(super) fn run(
         &settings,
         delivery_paused,
         owner.state()?.records().len() < tracked_limit,
+        owner.admission_limit(),
     )?;
     #[cfg(test)]
     let setup = {
@@ -689,15 +941,15 @@ pub(super) fn run(
     }
     #[cfg(test)]
     {
-        endpoint.test_clock = probe
-            .as_ref()
-            .and_then(|p| p.sync_clock.as_ref())
-            .map(|clock| clock.now.clone());
+        if let Some(clock) = probe.as_ref().and_then(|p| p.sync_clock.as_ref()) {
+            let now = clock.now.clone();
+            scheduler.set_monotonic_clock(Box::new(move || *now.borrow()));
+            endpoint.test_clock = Some(clock.now.clone());
+        }
     }
     let mut readers = HashMap::<FileId, ReaderKey>::new();
     let mut next_tracked = 0u64;
-    let mut pending: Option<(Offer, Option<Admission>, Instant)> = None;
-    let mut stale_admissions = 0u8;
+    let mut pending: Option<Pending> = None;
     let mut warnings = AdmissionWarnings::default();
     let probe_wake = Arc::new(ReaderWake(tokio::sync::Notify::new()));
     let waker = Waker::from(Arc::clone(&probe_wake));
@@ -754,10 +1006,10 @@ pub(super) fn run(
             }
             scheduler.resume_sink();
         }
-        let admission_needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
-            || pending
-                .as_ref()
-                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))));
+        // Refresh after checkpoint sync/apply so slow fsync does not carry pre-I/O time into this turn.
+        let now = worker_now();
+        let admission_needs_empty_window =
+            pending.as_ref().is_some_and(Pending::needs_empty_window);
         set_discovery_blocked(
             delivery.is_draining()
                 || delivery.builder_mut(now).is_none()
@@ -769,185 +1021,86 @@ pub(super) fn run(
             && pending.is_none()
             && let Some(offer) = endpoint.try_observation()
         {
-            pending = Some((offer, None, now));
-            stale_admissions = 0;
+            pending = Some(Pending::new(offer, now));
         }
         if intake_allowed
-            && pending.as_ref().is_some_and(|(_, _, at)| *at <= now)
+            && let Some(group) = pending.as_ref()
+            && group.at <= now
             && let Some(sink) = delivery.builder_mut(now)
         {
             // Normally interleave scans with readers. Repeated compaction can
             // invalidate every scan, so settle delivery and briefly prioritize
             // this offer without removing bounded steps or control handling.
-            let needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
-                || pending.as_ref().is_some_and(|(_, admission, _)| {
-                    matches!(admission, Some(Admission::Ready(_)))
-                });
+            let needs_empty_window = group.needs_empty_window();
             if needs_empty_window {
                 sink.builder.seal()?;
             }
             if !needs_empty_window || sink.builder.retained().is_none() {
-                let (mut offer, admission, _) = pending.take().expect("pending admission");
-                match admission {
-                    None => {
+                let mut group = pending.take().expect("pending admission");
+                group.at = now;
+                let step = if group.commit {
+                    group.register(
+                        &mut owner,
+                        &mut next_tracked,
+                        &mut endpoint,
+                        &cancel,
+                        settings.settings().retry.max_backoff,
+                        || {
+                            begin_drain(
+                                &mut scheduler,
+                                &mut delivery,
+                                &mut pending,
+                                &mut set_discovery_blocked,
+                                #[cfg(test)]
+                                probe.as_ref(),
+                            )
+                        },
                         #[cfg(test)]
-                        if let Some(probe) = &probe {
-                            probe.before_admission();
-                        }
-                        let source = &offer.source;
-                        let result = owner.prepare(
-                            Candidate {
-                                path: &source.path,
-                                locator: source.locator,
-                                size: source.size,
-                                fingerprint: &source.fingerprint,
-                                context: Context::Unrelated,
-                            },
-                            &intake.budget,
-                            SystemTime::now(),
-                            || source.open(&mut offer.state.scanner, &cancel),
-                            || cancel.is_cancelled(),
-                        );
-                        let admission = classify_lease(
-                            classify_admission_open(result),
-                            source.locator,
-                            settings.checkpoint_id(),
+                        probe.as_ref(),
+                    )
+                } else {
+                    group
+                        .prepare(
+                            &mut owner,
+                            &intake,
+                            &cancel,
+                            &settings,
                             &mut warnings,
-                            now,
-                        )?;
-                        if let Some(admission) = admission {
-                            pending = Some((offer, Some(admission), now));
-                        } else {
-                            offer.finish(
-                                IdentityFeedback::Rejected,
-                                owner.state()?.records().len() < tracked_limit,
-                            )?;
                             #[cfg(test)]
-                            if let Some(probe) = &probe {
-                                probe.rescan_requested();
-                            }
-                        }
-                    }
-                    Some(Admission::Scanning(mut scan)) if !scan.is_complete() => {
-                        match owner.advance_association(&mut scan, || cancel.is_cancelled()) {
-                            Ok(_) => {
-                                #[cfg(test)]
-                                if !scan.is_complete()
-                                    && let Some(probe) = &probe
-                                {
-                                    probe.before_admission();
-                                }
-                                pending = Some((offer, Some(Admission::Scanning(scan)), now));
-                            }
-                            Err(IdentityError::StalePlan) => {
-                                #[cfg(test)]
-                                if let Some(probe) = &probe {
-                                    probe.stale_plan(super::runtime_tests::AdmissionStage::Advance);
-                                }
-                                stale_admissions = stale_admissions.saturating_add(1);
-                                pending = Some((offer, None, now));
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    Some(Admission::Scanning(scan)) => {
-                        let admission = classify_admission_open(owner.finish_prepare(
-                            scan,
-                            &intake.budget,
-                            SystemTime::now(),
-                            || offer.source.open(&mut offer.state.scanner, &cancel),
-                            || cancel.is_cancelled(),
-                        ));
-                        let admission = match admission {
-                            Ok(admission) => Some(admission),
-                            Err(IdentityError::StalePlan) => {
-                                #[cfg(test)]
-                                if let Some(probe) = &probe {
-                                    probe.stale_plan(super::runtime_tests::AdmissionStage::Finish);
-                                }
-                                stale_admissions = stale_admissions.saturating_add(1);
-                                None
-                            }
-                            Err(error) => return Err(error.into()),
-                        };
-                        let at = if matches!(admission, Some(Admission::Scanning(_))) {
-                            now.checked_add(reconcile_interval)
-                                .ok_or("admission deadline overflow")?
-                        } else {
-                            now
-                        };
-                        pending = Some((offer, admission, at));
-                    }
-                    Some(Admission::Ready(plan)) => {
-                        let quarantine = matches!(
-                            plan.decision(),
-                            Decision::Register {
-                                anchor: Anchor::Quarantine,
-                                ..
-                            }
-                        );
-                        let mut outcome = None;
-                        let tracked = TrackedFile {
-                            id: TrackedId(next_tracked),
-                            locator: offer.source.locator,
-                            binding: Some(offer.source.path.clone()),
-                            role: if quarantine {
-                                BindingRole::Unverified
-                            } else {
-                                BindingRole::Live
-                            },
-                            active: !quarantine,
-                            resident: !quarantine,
-                        };
-                        next_tracked = next_tracked.checked_add(1).ok_or("tracked ID exhausted")?;
-                        let committed = offer.state.reconcile.admit_batch(
-                            vec![AdmissionChange {
-                                token: offer.token,
-                                file: tracked,
-                                replace_id: None,
-                            }],
-                            |_| {
-                                #[cfg(test)]
-                                if let Some(probe) = &probe {
-                                    probe.before_registration(&mut owner, &offer.source.path);
-                                }
-                                outcome = Some(commit_registration(
-                                    &mut owner,
-                                    plan,
-                                    &mut endpoint,
-                                    settings.settings().retry.max_backoff,
-                                    || {
-                                        begin_drain(
-                                            &mut scheduler,
-                                            &mut delivery,
-                                            &mut pending,
-                                            &mut set_discovery_blocked,
-                                            #[cfg(test)]
-                                            probe.as_ref(),
-                                        )
-                                    },
-                                    #[cfg(test)]
-                                    probe.as_ref(),
-                                )?);
-                                Ok::<_, Failure>(Some(offer.state.started.elapsed()))
-                            },
-                        );
-                        if matches!(&committed, Err(AdmissionError::Commit(error))
-                            if matches!(error.downcast_ref::<IdentityError>(), Some(IdentityError::StalePlan)))
+                            probe.as_ref(),
+                        )
+                        .map(|()| Vec::new())
+                };
+                match step {
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<IdentityError>(),
+                            Some(IdentityError::StalePlan)
+                        ) =>
+                    {
+                        #[cfg(test)]
+                        if group.commit
+                            && let Some(probe) = &probe
                         {
-                            #[cfg(test)]
-                            if let Some(probe) = &probe {
-                                probe.stale_plan(super::runtime_tests::AdmissionStage::Commit);
-                            }
-                            stale_admissions = stale_admissions.saturating_add(1);
-                            pending = Some((offer, None, now));
-                        } else {
-                            let _ = committed.map_err(|error| match error {
-                                AdmissionError::Preflight(error) => Failure::from(error),
-                                AdmissionError::Commit(error) => error,
-                            })?;
-                            match outcome.expect("successful registration outcome") {
-                                CommittedAdmission::Reader(seed) if !delivery.is_draining() => {
+                            probe.stale_plan(super::runtime_tests::AdmissionStage::Commit);
+                        }
+                        pending = Some(Pending {
+                            stale_admissions: group.stale_admissions.saturating_add(1),
+                            ..Pending::new(group.offer, now)
+                        });
+                    }
+                    Err(error) => return Err(error),
+                    Ok(_) if delivery.is_draining() || cancel.is_cancelled() => {}
+                    Ok(outcomes) => {
+                        if !outcomes.is_empty() {
+                            group.stale_admissions = 0;
+                            group.commit = false;
+                        }
+                        for (mut member, outcome) in
+                            group.offer.members.drain(..outcomes.len()).zip(outcomes)
+                        {
+                            match outcome {
+                                CommittedAdmission::Reader(seed) => {
                                     let id = seed.file_id;
                                     let record =
                                         owner.state()?.get(&id).ok_or("missing registered file")?;
@@ -966,10 +1119,9 @@ pub(super) fn run(
                                             &record.advisory_path,
                                         )?;
                                     let _ = readers.insert(id, key);
-                                    offer.source.fingerprint = Vec::new();
-                                    let _ = sources.borrow_mut().insert(key, offer.source);
+                                    member.source.fingerprint = Vec::new();
+                                    let _ = sources.borrow_mut().insert(key, member.source);
                                 }
-                                CommittedAdmission::Reader(_) => {}
                                 CommittedAdmission::Quarantined { file_id, .. } => {
                                     warn_admission_blocked(
                                         &mut warnings,
@@ -979,50 +1131,15 @@ pub(super) fn run(
                                     );
                                 }
                             }
-                            // During drain, cancel the handoff instead of publishing a reader
-                            // that will not start. Otherwise durable quarantine also returns it.
-                            if !delivery.is_draining() {
-                                offer.state.reconcile.set_identity_capacity_available(
-                                    owner.state()?.records().len() < tracked_limit,
-                                );
-                                let _ = offer.reply.send(offer.state);
-                            }
                         }
-                    }
-                    Some(
-                        admission @ (Admission::Ignored
-                        | Admission::Deferred
-                        | Admission::NeedsCapacity
-                        | Admission::Quarantined(_)
-                        | Admission::ProfileBlocked(_)),
-                    ) => {
-                        let feedback = match admission {
-                            Admission::Quarantined(file_id) => {
-                                warn_admission_blocked(
-                                    &mut warnings,
-                                    worker_now(),
-                                    file_id,
-                                    "Quarantined",
-                                );
-                                IdentityFeedback::Rejected
-                            }
-                            Admission::ProfileBlocked(file_id) => {
-                                warn_admission_blocked(
-                                    &mut warnings,
-                                    worker_now(),
-                                    file_id,
-                                    "ProfileIncompatible",
-                                );
-                                IdentityFeedback::Rejected
-                            }
-                            Admission::Ignored => IdentityFeedback::Rejected,
-                            Admission::NeedsCapacity => IdentityFeedback::NeedsCapacity,
-                            _ => IdentityFeedback::Deferred,
-                        };
-                        offer.finish(feedback, owner.state()?.records().len() < tracked_limit)?;
-                        #[cfg(test)]
-                        if let Some(probe) = &probe {
-                            probe.rescan_requested();
+                        if group.offer.members.is_empty() {
+                            let mut offer = group.offer;
+                            offer.state.reconcile.set_identity_capacity_available(
+                                owner.state()?.records().len() < tracked_limit,
+                            );
+                            let _ = offer.reply.send(offer.state);
+                        } else {
+                            pending = Some(group);
                         }
                     }
                 }
@@ -1030,11 +1147,8 @@ pub(super) fn run(
         }
         let mut deadline = None;
         let draining = delivery.is_draining();
+        let admission_priority = pending.as_ref().is_some_and(Pending::needs_empty_window);
         if let Some(sink) = delivery.builder_mut(now) {
-            let admission_priority = pending.as_ref().is_some_and(|(_, admission, _)| {
-                stale_admissions >= ADMISSION_STALE_LIMIT
-                    || matches!(admission, Some(Admission::Ready(_)))
-            });
             let scheduling = Permission {
                 read: permission.read && !admission_priority,
                 process: permission.process && !admission_priority,
@@ -1086,24 +1200,19 @@ pub(super) fn run(
                 other => return Err(format!("stable file reader stopped: {other:?}").into()),
             };
         }
-        let admission_needs_empty_window = stale_admissions >= ADMISSION_STALE_LIMIT
-            || pending
-                .as_ref()
-                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_))));
+        let admission_waiting_on_window =
+            admission_priority && delivery.builder().builder.retained().is_some();
         set_discovery_blocked(
             delivery.is_draining()
                 || delivery.builder_mut(now).is_none()
-                || (admission_needs_empty_window
-                    && delivery.builder().builder.retained().is_some()),
+                || admission_waiting_on_window,
         );
         // A drain never waits out a retry backoff to start another attempt.
         let mut handled_command = false;
         while let Some(attempt) = delivery.next_attempt(now)? {
             #[cfg(test)]
             if let Some(probe) = &probe {
-                probe.before_publication(pending.as_ref().is_some_and(|(_, admission, _)| {
-                    matches!(admission, Some(Admission::Ready(_)))
-                }));
+                probe.before_publication(pending.as_ref().is_some_and(|group| group.commit));
             }
             let mut pending_attempt = attempt;
             loop {
@@ -1159,11 +1268,6 @@ pub(super) fn run(
             });
         }
         let intake_allowed = intake_allowed && !delivery.is_draining();
-        let admission_waiting_on_window = (stale_admissions >= ADMISSION_STALE_LIMIT
-            || pending
-                .as_ref()
-                .is_some_and(|(_, admission, _)| matches!(admission, Some(Admission::Ready(_)))))
-            && delivery.builder().builder.retained().is_some();
         let admission_deadline = pending
             .as_ref()
             .filter(|_| {
@@ -1171,10 +1275,20 @@ pub(super) fn run(
                     && delivery.builder_mut(now).is_some()
                     && !admission_waiting_on_window
             })
-            .map(|(_, _, at)| *at);
+            .map(|group| group.at);
         #[cfg(test)]
         if let Some(probe) = &probe {
             probe.retry_deadline(delivery.retry_deadline());
+            if admission_waiting_on_window
+                && let Some(group) = &pending
+                && group.commit
+            {
+                assert!(
+                    admission_deadline.is_none(),
+                    "registration must park behind delivery"
+                );
+                probe.registration_waiting(group.plans.len());
+            }
         }
         let next = deadline
             .into_iter()
@@ -1219,8 +1333,7 @@ pub(super) fn run(
             )?,
             Ok(Input::Deadline) => {}
             Ok(Input::Observation(offer)) => {
-                pending = Some((offer, None, worker_now()));
-                stale_admissions = 0;
+                pending = Some(Pending::new(offer, worker_now()));
             }
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => return Err(e.into()),
@@ -1235,7 +1348,7 @@ fn apply_command<I, C>(
     command: Command,
     delivery: &mut Delivery<Batcher<C>>,
     scheduler: &mut Scheduler<I>,
-    pending: &mut Option<(Offer, Option<Admission>, Instant)>,
+    pending: &mut Option<Pending>,
     pause_discovery: &mut impl FnMut(bool),
     now: Instant,
     #[cfg(test)] during_publication: bool,
@@ -1293,6 +1406,7 @@ where
                 .map(|(id, key)| {
                     Ok((
                         sources[key].path.clone(),
+                        *id,
                         owner
                             .state()?
                             .get(id)
@@ -1339,7 +1453,7 @@ where
 fn begin_drain(
     scheduler: &mut Scheduler<impl ReaderIo>,
     delivery: &mut Delivery<impl RetainedBatch>,
-    pending: &mut Option<(Offer, Option<Admission>, Instant)>,
+    pending: &mut Option<Pending>,
     pause_discovery: &mut impl FnMut(bool),
     #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
 ) {
@@ -1353,23 +1467,24 @@ fn begin_drain(
     }
 }
 
-/// Commit once. A pending registration and its lease remain with this owner until resolution.
+/// Commit once. Pending outcomes and leases stay with the owner until resolution.
 fn commit_registration(
     owner: &mut IdentityOwner,
-    plan: super::identity::PreparedAdmission,
+    plans: Vec<PreparedAdmission>,
     endpoint: &mut ReadCheckpoint<Offer, Attempt, Command>,
     backoff: Duration,
     mut on_drain: impl FnMut(),
-    #[cfg(test)] probe: Option<&super::runtime_tests::Probe>,
-) -> Result<CommittedAdmission, Failure> {
-    let mut result = owner.commit(plan);
+    #[cfg(test)] probe: Option<(&super::runtime_tests::Probe, &Cancellation)>,
+) -> Result<Vec<CommittedAdmission>, Failure> {
+    let count = plans.len();
+    let mut result = owner.commit_batch(plans);
     while matches!(result, Err(IdentityError::PendingWrite(_))) {
         let retry_at = Instant::now()
             .checked_add(backoff)
             .ok_or("registration retry deadline overflow")?;
         #[cfg(test)]
-        if let Some(probe) = probe {
-            probe.pending_registration();
+        if let Some((probe, cancel)) = probe {
+            probe.pending_registration(cancel);
         }
         match endpoint.next_until(false, Some(retry_at))? {
             // Settle the outstanding WAL operation, but do not start its reader.
@@ -1379,21 +1494,51 @@ fn commit_registration(
             Input::Deadline => {}
             _ => return Err("unexpected input while resolving registration".into()),
         }
-        result = owner.resolve_pending().and_then(|resolved| {
-            let [admission] = resolved
-                .admissions
-                .try_into()
-                .map_err(|_| IdentityError::StalePlan)?;
-            Ok(admission)
-        });
+        result = owner.resolve_pending().map(|resolved| resolved.admissions);
     }
-    match result? {
-        CommittedAdmission::Quarantined {
-            release_error: Some(error),
-            ..
-        } => Err(error.into()),
-        outcome => Ok(outcome),
+    validate_registration(result?, count, owner.is_stopped())
+}
+
+fn validate_registration(
+    mut outcomes: Vec<CommittedAdmission>,
+    count: usize,
+    stopped: bool,
+) -> Result<Vec<CommittedAdmission>, Failure> {
+    for outcome in &mut outcomes {
+        if let CommittedAdmission::Quarantined { release_error, .. } = outcome
+            && let Some(error) = release_error.take()
+        {
+            return Err(error.into());
+        }
     }
+    if outcomes.len() != count || stopped {
+        return Err("invalid registration completion".into());
+    }
+    Ok(outcomes)
+}
+
+/// Scenario: Quarantine committed but releasing the locator lease stopped the owner.
+/// Guarantees: The original registry error reaches the receiver, and stopped or incomplete results cannot publish.
+#[cfg(test)]
+#[test]
+fn grouped_registration_preserves_quarantine_release_error() {
+    let quarantine = |release_error| CommittedAdmission::Quarantined {
+        decision: Decision::Register {
+            anchor: Anchor::Quarantine,
+            superseded: None,
+            reset: true,
+        },
+        file_id: FileId::from_bytes([1; 16]),
+        release_error,
+    };
+    let error = validate_registration(vec![quarantine(Some(LeaseError::Integrity))], 1, true)
+        .expect_err("cleanup stopped the owner");
+    assert!(matches!(
+        error.downcast_ref::<LeaseError>(),
+        Some(LeaseError::Integrity)
+    ));
+    assert!(validate_registration(vec![quarantine(None)], 1, true).is_err());
+    assert!(validate_registration(vec![quarantine(None)], 2, false).is_err());
 }
 
 #[derive(Default)]
@@ -1699,7 +1844,7 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
     .compile("group", "main", "logs", dir.path())
     .unwrap();
     let (_delivery_pause, delivery_paused) = tokio::sync::watch::channel(false);
-    let setup = ScannerSetup::new(scanner, settings.inputs(), delivery_paused, true).unwrap();
+    let setup = ScannerSetup::new(scanner, settings.inputs(), delivery_paused, true, 1).unwrap();
     std::thread::scope(|scope| {
         let stop = cancel.clone();
         let _worker = scope.spawn(move || discover(setup, out, intake, stop).unwrap());
@@ -1709,10 +1854,10 @@ fn literal_lookup_does_not_consume_directory_enumeration_budget() {
             panic!("expected verified literal file");
         };
         assert_eq!(
-            offer.source.locator,
+            offer.members[0].source.locator,
             FileLocator::from_metadata(&std::fs::metadata(&file).unwrap())
         );
-        assert_eq!(offer.source.fingerprint, b"hello\n");
+        assert_eq!(offer.members[0].source.fingerprint, b"hello\n");
     });
 }
 

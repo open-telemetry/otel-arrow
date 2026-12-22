@@ -94,6 +94,7 @@ struct Limits {
     steps: usize,
     partial_bytes: usize,
     eof_interval: Duration,
+    force_flush_period: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +131,9 @@ impl Window {
     fn guard(&self) -> CommittedFrontierGuard {
         CommittedFrontierGuard::compute(self.end, self.bytes()).expect("exact frontier window")
     }
+    fn checkpoint_window(&self) -> cp::CommittedFrontierWindow {
+        cp::CommittedFrontierWindow::new(self.end, self.bytes()).expect("exact frontier window")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +165,12 @@ struct Reader<H> {
     read_state: ReadState,
     // A completed probe handoff is waiting for its first partial-state slot.
     awaiting_slot_after_open: bool,
+    // Most recent source read activity while partial framing state is pending.
+    last_activity: Option<Instant>,
+    // EOF-gated idle flush deadline derived from last_activity + force_flush_period.
+    idle_deadline: Option<Instant>,
+    // Active explicit partial completion triggered by idle deadline expiry at EOF.
+    idle_completing: bool,
     lease: LeaseGuard,
 }
 
@@ -194,7 +204,7 @@ pub(crate) struct Scheduler<I: ReaderIo> {
     deadlines: BTreeSet<(Instant, usize)>,
     resident: BTreeSet<(u64, usize)>,
     clock: u64,
-    eof_clock: Box<dyn Fn() -> Instant>,
+    monotonic_clock: Box<dyn Fn() -> Instant>,
     slots: usize,
     grants: BTreeSet<usize>,
     slot_bytes: usize,
@@ -277,6 +287,7 @@ impl<I: ReaderIo> Scheduler<I> {
             partial_bytes: usize::try_from(config.limits.max_partial_state_bytes)
                 .map_err(|_| Fault::Configuration)?,
             eof_interval: config.reader.eof_reprobe_interval,
+            force_flush_period: config.framing.force_flush_period,
         };
         let mut scheduler = Self::new(io, limits, framing, probe_budget, now)?;
         scheduler.fingerprint_offset = config.identity.ignored_header_bytes;
@@ -352,6 +363,9 @@ impl<I: ReaderIo> Scheduler<I> {
             pinned: false,
             read_state: ReadState::Running,
             awaiting_slot_after_open: false,
+            last_activity: None,
+            idle_deadline: None,
+            idle_completing: false,
             lease: seed.lease,
         });
         self.ready.push_back(id);
@@ -552,6 +566,8 @@ impl<I: ReaderIo> Scheduler<I> {
             || limits.partial_bytes < slot_bytes
             || limits.eof_interval.is_zero()
             || now.checked_add(limits.eof_interval).is_none()
+            || (!limits.force_flush_period.is_zero()
+                && now.checked_add(limits.force_flush_period).is_none())
         {
             return Err(Fault::Configuration);
         }
@@ -572,7 +588,7 @@ impl<I: ReaderIo> Scheduler<I> {
             deadlines: BTreeSet::new(),
             resident: BTreeSet::new(),
             clock: 0,
-            eof_clock: Box::new(Instant::now),
+            monotonic_clock: Box::new(Instant::now),
             slots: 0,
             grants: BTreeSet::new(),
             slot_bytes,
@@ -598,6 +614,11 @@ impl<I: ReaderIo> Scheduler<I> {
             self.drain_cursor = Some(0);
             self.clear_probe(None);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_monotonic_clock(&mut self, clock: Box<dyn Fn() -> Instant>) {
+        self.monotonic_clock = clock;
     }
 
     /// Explicit composition notification after batch resolution. Independent
@@ -663,6 +684,9 @@ impl<I: ReaderIo> Scheduler<I> {
         true
     }
     fn release_slot(&mut self, id: usize, reader: &mut Reader<I::Handle>) {
+        reader.idle_deadline = None;
+        reader.idle_completing = false;
+        reader.last_activity = None;
         let partial = reader.partial.take();
         let granted = self.grants.remove(&id);
         if partial.is_none() && !granted {
@@ -733,7 +757,9 @@ impl<I: ReaderIo> Scheduler<I> {
             while id < self.readers.len() && turn.steps < self.limits.steps {
                 turn.steps += 1;
                 if self.readers[id].as_ref().is_some_and(|r| {
-                    r.read_state == ReadState::Running && r.partial.is_some() && !r.needs_input
+                    r.read_state == ReadState::Running
+                        && r.partial.is_some()
+                        && (!r.needs_input || r.idle_completing)
                 }) {
                     let mut reader = self.readers[id].take().expect("buffered reader");
                     turn.key = Some(reader.key);
@@ -843,7 +869,7 @@ impl<I: ReaderIo> Scheduler<I> {
         if matches!(reason, Reason::Eof) {
             reader
                 .disappearance
-                .observe_eof(reader.window.end, now, &self.eof_clock);
+                .observe_eof(reader.window.end, now, &self.monotonic_clock);
         }
         // A capacity wait does not abandon another reader's probe handoff:
         // that reader can finish opening before reacquiring a partial slot.
@@ -1206,28 +1232,45 @@ impl<I: ReaderIo> Scheduler<I> {
             if sink.preflight(reader.key, reader.epoch) == Flow::Stop {
                 break Ok(Reason::Paused);
             }
-            if !reader.needs_input {
-                let input = if fresh {
-                    &self.buffer[cursor..fresh_len]
+            if reader.idle_completing || !reader.needs_input {
+                let (frame, error, advanced, completed_idle) = if reader.idle_completing {
+                    turn.steps += 1;
+                    let step = reader.partial.as_mut().expect("slot").complete_partial(
+                        super::framer::PartialCompletion::Idle,
+                        &mut self.matcher,
+                    );
+                    (step.frame, step.error, !step.complete, step.complete)
                 } else {
-                    &owned[cursor..]
+                    let input = if fresh {
+                        &self.buffer[cursor..fresh_len]
+                    } else {
+                        &owned[cursor..]
+                    };
+                    // Preserve the former 512-byte maximum per processing-budget unit,
+                    // while allowing larger UTF-8 prefixes between cancellation checks.
+                    const BYTES_PER_STEP: usize = 512;
+                    let allowed = (self.limits.steps - turn.steps).saturating_mul(BYTES_PER_STEP);
+                    let input = &input[..input.len().min(allowed)];
+                    let step = reader
+                        .partial
+                        .as_mut()
+                        .expect("slot")
+                        .next(input, &mut self.matcher);
+                    turn.steps += step.consumed.div_ceil(BYTES_PER_STEP).max(1);
+                    cursor += step.consumed;
+                    (step.frame, step.error, step.advanced, false)
                 };
-                // Preserve the former 512-byte maximum per processing-budget unit,
-                // while allowing larger UTF-8 prefixes between cancellation checks.
-                const BYTES_PER_STEP: usize = 512;
-                let allowed = (self.limits.steps - turn.steps).saturating_mul(BYTES_PER_STEP);
-                let input = &input[..input.len().min(allowed)];
-                let step = reader
-                    .partial
-                    .as_mut()
-                    .expect("slot")
-                    .next(input, &mut self.matcher);
-                turn.steps += step.consumed.div_ceil(BYTES_PER_STEP).max(1);
-                cursor += step.consumed;
-                if let Some(error) = step.error {
+                if let Some(error) = error {
+                    reader.idle_completing = false;
                     break Ok(Reason::Framing(error));
                 }
-                if let Some(frame) = step.frame {
+                if completed_idle {
+                    reader.idle_completing = false;
+                    reader.idle_deadline = None;
+                    reader.last_activity = None;
+                }
+                let mut sink_paused = false;
+                if let Some(frame) = frame {
                     let end = frame.range().end;
                     let boundary = reader.partial.as_ref().expect("slot").boundary(end)?;
                     let complete = frame.complete_record();
@@ -1247,7 +1290,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         key: reader.key,
                         epoch: reader.epoch,
                         frame,
-                        guard: boundary.guard(),
+                        frontier: boundary.checkpoint_window(),
                     };
                     let offered = sink.offer(output);
                     let flow = match offered {
@@ -1282,10 +1325,31 @@ impl<I: ReaderIo> Scheduler<I> {
                         });
                     }
                     if flow == Flow::Stop {
-                        break Ok(Reason::Paused);
+                        sink_paused = true;
                     }
                 }
-                if step.advanced {
+                if completed_idle {
+                    owned = Vec::new();
+                    cursor = 0;
+                    reader.partial.as_mut().expect("slot").cursor = 0;
+                    if !reader.partial.as_ref().expect("slot").unfinished() {
+                        self.release_slot(id, reader);
+                    }
+                    reader.check_size = true;
+                    reader.failures = 0;
+                    if sink_paused {
+                        break Ok(Reason::Paused);
+                    }
+                    if self.drain_cursor.is_some() {
+                        break Ok(Reason::Idle);
+                    }
+                    self.park_until(id, now, self.limits.eof_interval)?;
+                    break Ok(Reason::Eof);
+                }
+                if sink_paused {
+                    break Ok(Reason::Paused);
+                }
+                if advanced {
                     continue;
                 }
                 reader.needs_input = true;
@@ -1315,12 +1379,46 @@ impl<I: ReaderIo> Scheduler<I> {
             ) {
                 Ok(0) => {
                     // Empty Vec capacities must actually be released before the
-                    // reservation becomes available. No idle flush is authorized.
+                    // reservation becomes available.
                     owned = Vec::new();
                     cursor = 0;
                     reader.partial.as_mut().expect("slot").cursor = 0;
-                    if !reader.partial.as_ref().expect("slot").unfinished() {
+                    let partial = reader.partial.as_ref().expect("slot");
+                    let has_pending = partial.has_pending_bytes();
+                    if !partial.unfinished() {
                         self.release_slot(id, reader);
+                    } else if !self.limits.force_flush_period.is_zero() && has_pending {
+                        // EOF arms the deadline measured from the most recent source activity.
+                        let deadline = match reader.idle_deadline {
+                            Some(existing) => existing,
+                            None => {
+                                let at = reader
+                                    .last_activity
+                                    .unwrap_or_else(|| (self.monotonic_clock)())
+                                    .checked_add(self.limits.force_flush_period)
+                                    .ok_or(Fault::DeadlineOverflow)?;
+                                reader.idle_deadline = Some(at);
+                                at
+                            }
+                        };
+                        if now >= deadline {
+                            if self.framing.fails_on_decode_error() && sink.flush() == Flow::Stop {
+                                // Resolve earlier valid records in the open batch before idle
+                                // completion can fail on an incomplete unit under fail policy.
+                                reader.check_size = true;
+                                reader.failures = 0;
+                                break Ok(Reason::Paused);
+                            }
+                            reader.idle_completing = true;
+                            reader.idle_deadline = None;
+                            reader.failures = 0;
+                            continue;
+                        }
+                        let delay = self.limits.eof_interval.min(deadline.duration_since(now));
+                        reader.check_size = true;
+                        self.park_until(id, now, delay)?;
+                        reader.failures = 0;
+                        break Ok(Reason::Eof);
                     }
                     reader.check_size = true;
                     self.park_until(id, now, self.limits.eof_interval)?;
@@ -1331,6 +1429,9 @@ impl<I: ReaderIo> Scheduler<I> {
                     reader.disappearance.observe_growth();
                     reader.window.append(&self.buffer[..bytes])?;
                     reader.failures = 0;
+                    // Sample after the read completes so slow pre-read I/O cannot consume force_flush_period.
+                    reader.last_activity = Some((self.monotonic_clock)());
+                    reader.idle_deadline = None;
                     turn.bytes += bytes;
                     reader.needs_input = false;
                     fresh_len = bytes;
