@@ -1356,6 +1356,10 @@ impl<I: ReaderIo> Scheduler<I> {
                 if advanced {
                     continue;
                 }
+                let buffered_len = if fresh { fresh_len } else { owned.len() };
+                if cursor < buffered_len {
+                    break Err(Fault::SourceContract);
+                }
                 reader.needs_input = true;
             }
             if self.drain_cursor.is_some() {

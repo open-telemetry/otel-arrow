@@ -116,11 +116,31 @@ pub trait FormatReassembler {
     /// Advance reassembly with fresh source bytes starting at `offset` (or
     /// empty `input` to drain buffered output). Emits at most one frame and
     /// retains no borrowed reference to `input`.
+    ///
+    /// Contract invariants enforced or relied upon by the scheduler and batcher:
+    /// - `consumed` must satisfy `consumed <= input.len()` and `offset + consumed`
+    ///   must not overflow `u64` (on both `Ok` and `Err`).
+    /// - `advanced` must be `true` whenever `input` is non-empty, `consumed > 0`,
+    ///   or `frame.is_some()`. Implementations must buffer incomplete input
+    ///   internally; returning `advanced: false` with remaining bytes fails closed
+    ///   because the scheduler discards the read buffer before the next read.
+    /// - Emitted `frame_range` values must be contiguous (`start == prev.end` and
+    ///   `start < end`). Split fragments (`fragment: Some(...)`) may be emitted
+    ///   only when `framing.max_log_size_behavior` is `Split`.
+    /// - The scheduler may drop this instance immediately after any complete
+    ///   record (or at EOF when `pending_source_start()` is `None`) and later
+    ///   recreate it at `RecordStart::ResumeAt(end)`.
     fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure>;
 
     /// Complete buffered state on a caller-authorized EOF-gated idle timeout
     /// or confirmed permanent rotation EOF. Takes no fresh input bytes, so
     /// failures report `ReassemblyError` directly.
+    ///
+    /// Callers repeat `complete_partial` with the same `reason` until
+    /// `complete == true`; interleaved `next` calls or a mismatched `reason`
+    /// should return `ReassemblyError::CompletionInProgress`. Flushed outputs
+    /// must report `RecordEnding::Idle` or `RecordEnding::PermanentEof` rather
+    /// than `RecordEnding::FormatComplete`.
     fn complete_partial(
         &mut self,
         reason: PartialCompletion,

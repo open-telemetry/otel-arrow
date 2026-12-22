@@ -3922,3 +3922,128 @@ fn reassembler_overconsume_and_offset_overflow_fail_closed() {
     assert_eq!(partial.history_end, u64::MAX);
     assert!(partial.history.is_empty());
 }
+
+/// Scenario: A FormatReassembler returns advanced=false while input is non-empty, bytes were consumed, or a frame was emitted.
+/// Guarantees: Scheduler and Partial::next fail closed with Fault::SourceContract instead of setting needs_input and dropping bytes.
+#[test]
+fn reassembler_advanced_false_with_work_fails_closed() {
+    use super::super::{
+        decoder::SourceRange,
+        framer::{LineBody, PartialCompletion},
+        multiline::{RecordCompletion, RecordEnding, RecordFrame, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+            StubFactory,
+        },
+    };
+    use std::sync::Arc;
+
+    // 1. Non-empty input with consumed=0, frame=None, advanced=false (NoopReassembler) via Scheduler.
+    let mut s = scheduler(
+        &[b"hello"],
+        16,
+        8,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(StubFactory::new(64))).unwrap(),
+    );
+    let mut sink = Sink::default();
+    let mut saw_fault = false;
+    for _ in 0..8 {
+        let turn = s.turn(
+            Instant::now(),
+            permission(),
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        if matches!(turn.reason, Reason::Terminal(Fault::SourceContract)) {
+            saw_fault = true;
+            break;
+        }
+        assert!(matches!(turn.reason, Reason::Progress), "{turn:?}");
+    }
+    assert!(saw_fault, "expected Fault::SourceContract");
+    assert!(sink.frames.is_empty());
+
+    // 2. Empty input with frame=Some(_) and advanced=false, and non-empty input with consumed=len and advanced=false.
+    #[derive(Debug)]
+    struct StallFactory(bool);
+    struct StallReassembler(bool);
+    impl FormatReassembler for StallReassembler {
+        fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            if self.0 {
+                Ok(RecordStep {
+                    consumed: 0,
+                    frame: Some(RecordFrame {
+                        body: LineBody::Text("x".into()),
+                        body_range: SourceRange { start: 0, end: 1 },
+                        frame_range: SourceRange { start: 0, end: 1 },
+                        ending: RecordEnding::FormatComplete,
+                        pattern_not_matched: false,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    advanced: false,
+                })
+            } else {
+                let _ = offset;
+                Ok(RecordStep {
+                    consumed: input.len(),
+                    frame: None,
+                    advanced: false,
+                })
+            }
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for StallFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "stall-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(256)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(StallReassembler(self.0)))
+        }
+    }
+
+    for (emit_frame, input) in [(true, b"".as_slice()), (false, b"ab".as_slice())] {
+        let cfg = FramingConfig::reassembler(Arc::new(StallFactory(emit_frame))).unwrap();
+        let mut partial = cfg
+            .create(0, true, &Window::empty(), cp::FramingResume::Clean)
+            .unwrap();
+        assert!(matches!(
+            partial.next(input, &mut None),
+            Err(Fault::SourceContract)
+        ));
+        assert_eq!(partial.history_end, 0);
+    }
+}

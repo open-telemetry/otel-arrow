@@ -233,6 +233,14 @@ impl Partial {
         if step.consumed > input.len() {
             return Err(Fault::SourceContract);
         }
+        // Returning `advanced == false` tells the scheduler to stop draining and
+        // read fresh bytes, overwriting any unconsumed buffer slice.
+        if step.error.is_none()
+            && !step.advanced
+            && (!input.is_empty() || step.consumed != 0 || step.frame.is_some())
+        {
+            return Err(Fault::SourceContract);
+        }
         let next_history_end = self
             .history_end
             .checked_add(step.consumed as u64)
