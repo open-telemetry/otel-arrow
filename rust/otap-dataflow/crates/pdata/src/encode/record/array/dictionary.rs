@@ -193,12 +193,22 @@ where
     T16: ArrayBuilderConstructor<Args = T>,
 {
     pub fn new(options: &DictionaryOptions, constructor_args: T) -> Self {
+        Self::with_entries_hint(options, constructor_args, 0)
+    }
+
+    /// Like [`Self::new`], but sizes a builder that starts with u16 keys for about
+    /// `entries_hint` distinct values.
+    pub fn with_entries_hint(
+        options: &DictionaryOptions,
+        constructor_args: T,
+        entries_hint: usize,
+    ) -> Self {
         // choose the default dictionary index type to be the smallest that can
         // hold the min cardinality
         let variant = if options.min_cardinality <= u8::MAX.into() {
             DictIndexVariant::UInt8(T8::new(constructor_args))
         } else {
-            DictIndexVariant::UInt16(T16::new(constructor_args))
+            DictIndexVariant::UInt16(T16::with_entries_hint(constructor_args, entries_hint))
         };
 
         Self {

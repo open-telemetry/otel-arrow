@@ -973,7 +973,7 @@ impl BatchBuilder {
             records.set(ArrowPayloadType::LogAttrs, attrs)?;
         }
         // Omitted adaptive columns retain their null prefixes across finish().
-        self.logs = LogsRecordBatchBuilder::new();
+        self.logs.reset_for_next_batch();
         self.attrs = StrKeysAttributesRecordBatchBuilder::new_with_known_keys(&ATTRIBUTE_KEYS);
         Ok(records)
     }
