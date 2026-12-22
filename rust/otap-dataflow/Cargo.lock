@@ -7796,6 +7796,7 @@ dependencies = [
  "core_affinity",
  "crc32fast",
  "criterion",
+ "datafusion",
  "eventheader_dynamic",
  "flate2",
  "futures",

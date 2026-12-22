@@ -3371,6 +3371,66 @@ events:
         - crates/contrib-nodes/src/processors/recordset_kql_processor/processor.rs
         availability:
         - feature = "recordset-kql"
+- name: resource_enricher_processor.enrich_error
+  brief: The resource_enricher_processor.enrich_error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.resource_enricher
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/processors/resource_enricher_processor/mod.rs
+        availability:
+        - feature = "resource-enricher"
+- name: resource_enricher_processor.reconfigure_error
+  brief: The resource_enricher_processor.reconfigure_error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.resource_enricher
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/processors/resource_enricher_processor/mod.rs
+        availability:
+        - feature = "resource-enricher"
+- name: resource_enricher_processor.reconfigured
+  brief: The resource_enricher_processor.reconfigured internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.processor.resource_enricher
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/processors/resource_enricher_processor/mod.rs
+        availability:
+        - feature = "resource-enricher"
 - name: resource_validator_processor.validation.fail
   brief: The resource_validator_processor.validation.fail internal telemetry event occurred.
   stability: development

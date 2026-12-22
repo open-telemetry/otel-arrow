@@ -399,6 +399,7 @@ windows-perf-counters = ["otel-arrow-dfe-contrib-nodes/windows-perf-counters"]
 # Contrib processors.
 condense-attributes = ["otel-arrow-dfe-contrib-nodes/condense-attributes"]
 recordset-kql = ["otel-arrow-dfe-contrib-nodes/recordset-kql"]
+resource-enricher = ["otel-arrow-dfe-contrib-nodes/resource-enricher"]
 resource-validator = ["otel-arrow-dfe-contrib-nodes/resource-validator"]
 
 # Contrib exporters.

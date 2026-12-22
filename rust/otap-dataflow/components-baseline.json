@@ -265,6 +265,12 @@
     "attributes": {}
   },
   {
+    "id": "urn:otel:processor:resource_enricher",
+    "category": "Processor",
+    "description": null,
+    "attributes": {}
+  },
+  {
     "id": "urn:otel:processor:resource_validator",
     "category": "Processor",
     "description": null,

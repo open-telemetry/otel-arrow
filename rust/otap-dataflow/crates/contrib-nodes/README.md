@@ -73,6 +73,7 @@ Processors transform or validate data already moving through a pipeline.
 | --- | --- | --- | --- |
 | [`processor:condense_attributes`](src/processors/condense_attributes_processor/README.md) | `condense-attributes` | WIP | Condenses multiple log attributes into one string attribute. |
 | [`urn:microsoft:processor:recordset_kql`](src/processors/recordset_kql_processor/README.md) | `recordset-kql` | Experimental | Runs KQL expressions over OTAP data in an opinionated shape. |
+| [`urn:otel:processor:resource_enricher`](src/processors/resource_enricher_processor/README.md) | `resource-enricher` | Development | Adds resource attributes from a metadata provider extension (none ships yet). |
 | [`processor:resource_validator`](src/processors/resource_validator_processor/README.md) | `resource-validator` | Experimental | NACKs data missing required resource attribute values. |
 
 ## Exporters

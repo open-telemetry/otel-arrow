@@ -1,0 +1,42 @@
+file_format: definition/2
+metrics:
+- name: processor.resource_enricher.lookups
+  brief: Number of resources inspected, by lookup outcome.
+  instrument: counter
+  unit: '{resource}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.resource_enricher
+      availability: feature = "resource-enricher"
+- name: processor.resource_enricher.attribute.writes
+  brief: Number of attribute writes from matched records, by outcome.
+  instrument: counter
+  unit: '{attribute}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.resource_enricher.attribute
+      availability: feature = "resource-enricher"
