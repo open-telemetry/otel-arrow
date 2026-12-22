@@ -200,8 +200,8 @@ that plugin configuration cannot override.
 
 The operator runs custom scanning logic and returns sorted, non-overlapping
 UTF-8 byte-range edits specifying replacement text or an ASCII mask byte. The
-host rewrites the edited columns atomically and discards the batch on failure
-so unredacted bytes are never forwarded.
+host rewrites the edited columns atomically and rejects the batch with an
+upstream NACK on failure so unredacted bytes are never forwarded.
 
 ### What plugin authors see
 
@@ -473,13 +473,35 @@ Sensitive payload access follows [AaronRM/otel-arrow#4][aaron-pr-4]: reading
 raw log or attribute strings requires an explicit node-level host setting that
 plugin configuration cannot grant.
 
-Failure handling is fail-closed. Traps poison the WASM instance and propagate a
-stage error. Recoverable `operator-error` results discard the batch and report
-a stage error without emitting partial or unedited output, preventing
-unredacted data from leaking past a failed redaction operator. No host batch
-handles may be retained across calls. Guest linear memory stays bounded by
-Wasmtime store limits; per-series eviction, such as a max-entry cap or TTL, is
-enforced inside the operator against that memory cap.
+Failure handling is fail-closed, with a clear split between node-fatal errors
+and per-batch rejections. Traps, execution-guard exhaustion, and host-invariant
+violations poison the WASM instance and return a fatal stage error so the
+hosting processor terminates the node instead of re-entering a damaged
+instance.
+
+Today `transform_processor` propagates every `query-engine` error as a
+node-fatal `EngineError::ProcessorError`, which exits the engine receive loop.
+To keep clean `operator-error` results from stopping subsequent batches, this
+proposal adds a distinct batch-rejection error variant in `query-engine` that
+the hosting processor catches explicitly.
+
+On batch rejection, the hosting processor clears any buffered routed outputs,
+forwards nothing downstream so unredacted or partial data never leaks, records
+a failure metric, sends an upstream NACK instead of an ACK, and returns
+`Ok(())` to continue processing later batches:
+
+- `invalid-config` fails pipeline startup during planning and never reaches
+  per-batch execution.
+- `invalid-input` and `failed` emit a permanent `NackMsg::new_permanent` so
+  upstream does not replay a rejected batch.
+- `state-limit-exceeded` emits a retryable `NackMsg::new` so upstream can retry
+  after capacity frees up through eviction or TTL expiry.
+
+Hosting processors that do not handle batch rejection fall back to the existing
+node-fatal error path. No host batch handles may be retained across calls.
+Guest linear memory stays bounded by Wasmtime store limits; per-series
+eviction, such as a max-entry cap or TTL, is enforced inside the operator
+against that memory cap.
 
 ## Drawbacks
 
