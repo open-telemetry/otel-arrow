@@ -105,6 +105,13 @@ pub trait FormatReassemblerFactory: Debug + Send + Sync {
 /// split/truncated/idle/EOF) logical `RecordFrame`s whose `frame_range`
 /// covers the contributing source bytes. Source progress, retries, multiline
 /// composition, and Ack-gated checkpoints stay outside the reassembler.
+///
+/// This initial contract operates as a raw-byte peer to `LineFramer` and
+/// `MultilineFramer` and is limited to contiguous, single-stream reassembly
+/// (`RecordFrame` carries one contiguous `frame_range`). Interleaved streams
+/// requiring non-contiguous contributing range sets and downstream multiline
+/// composition are outside this initial boundary (see
+/// `docs/filelog-receiver.md#future-format-level-reassembly`).
 pub trait FormatReassembler {
     /// Advance reassembly with fresh source bytes starting at `offset` (or
     /// empty `input` to drain buffered output). Emits at most one frame and

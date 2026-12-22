@@ -79,7 +79,7 @@ pub(super) fn fragment_attribute_size() -> u64 {
 pub enum Frame {
     /// One physical line or fragment.
     Line(LineFrame),
-    /// One grouped record or fragment.
+    /// One grouped or format-reassembled record or fragment.
     Multiline(RecordFrame),
 }
 
