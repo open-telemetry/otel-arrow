@@ -11,8 +11,8 @@ factory-validation:
 released-inputs:
   roles: [receiver, processor, exporter, extension, controller-extension]
   scenario: released-inputs
-  contract: Pinned release configurations retain their validation outcome and approved migration diagnostics.
-  method: The candidate validates pinned pipelines containing the selected component and checks approved migrations against their replacements. The full run also validates generated JSON and rejects an edge pointing at a missing node.
+  contract: Pinned release configurations retain their validation outcome and expected migration diagnostics.
+  method: The candidate validates pinned pipelines containing the selected component and checks documented migrations against their replacements. The full run also validates generated JSON and rejects an edge pointing at a missing node.
   source: crates/conformance/src/released.rs
   functions: [run]
 embedded-ui:

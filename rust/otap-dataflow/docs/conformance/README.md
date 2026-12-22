@@ -185,11 +185,10 @@ for a change to a default or behavior that still parses successfully.
 To retire an accepted input at the approved release boundary,
 add an entry to `release-migrations.json` in this guide's directory. Key it
 by the old release-relative filename (for example, `v0.60.0/example.yaml`).
-Set `replacement` to an accepted fixture, `diagnostic` to the expected
-rejection text, and `decision` to a protected decision already on the base.
-Its scope names `configuration` and `configuration v0.60.0/example.yaml`.
-The local preflight exercises the old input and the proposed replacement
-on the same binary.
+Set `replacement` to an accepted fixture and `diagnostic` to the expected
+rejection text. The local preflight exercises the old input and the proposed
+replacement on the same binary. Maintainers review the rationale, release
+timing and operator migration instructions in the change.
 
 [release-inputs]: ../../crates/conformance/fixtures/releases/
 [release60]: https://github.com/open-telemetry/otel-arrow/tree/c9d3a4d507c7a2aced1148eb9a6eca9cf34b5981/rust/otap-dataflow/configs
