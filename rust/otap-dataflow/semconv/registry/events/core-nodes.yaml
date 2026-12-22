@@ -3059,6 +3059,31 @@ events:
         - crates/core-nodes/src/receivers/prometheus_receiver/mod.rs
         availability:
         - feature = "prometheus"
+- name: prometheus_receiver.content_type_fallback
+  brief: The Prometheus receiver fell back to Prometheus text 0.0.4 after a Content-Type header warning.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: target
+    requirement_level: required
+  - ref: warning
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.prometheus
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/prometheus_receiver/mod.rs
+        availability:
+        - feature = "prometheus"
 - name: prometheus_receiver.decode_error
   brief: Emitted by OTAP Dataflow as `prometheus_receiver.decode_error`.
   stability: development
