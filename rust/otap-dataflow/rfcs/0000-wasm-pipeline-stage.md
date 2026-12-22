@@ -9,6 +9,8 @@ Tracking Issue: Pending; related open-telemetry/otel-arrow#2973, open-telemetry/
 
 ## Summary
 
+![Query Engine to WASM PipelineStage](assets/wasm-pipeline-stage.png)
+
 This RFC proposes a user-defined operator contract inside
 `otel-arrow-dfe-query-engine` backed by `PipelineStage`, with synchronous
 WASI P2 WebAssembly operators hosted by `otel-arrow-dfe-wasm-host` as the first
