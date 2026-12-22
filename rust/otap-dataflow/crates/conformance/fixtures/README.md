@@ -228,6 +228,10 @@ For the reverse example, see the Kafka exporter in [fixtures.yaml](fixtures.yaml
 The exporter is `subject`, and a Kafka receiver peer named `reader` delivers
 the exported record to `out`.
 
+For a processor, the injected input must reach `out` through `subject`.
+The runner rejects a second route that could carry the marker around the
+processor, including a bypass through a peer or a named output.
+
 ### Check a TCP receiver's listener
 
 The syslog, OTLP/gRPC, and OTAP receiver fixtures set

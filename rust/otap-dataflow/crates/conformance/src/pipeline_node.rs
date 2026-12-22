@@ -7,6 +7,7 @@ mod tests;
 
 use super::fixtures::{ByOperation, ExpectedText, rendered};
 use anyhow::{Context, Result, ensure};
+use otel_arrow_dfe_admin_api::config::{NodeId, pipeline::PipelineConnection};
 use otel_arrow_dfe_conformance_model::Operation;
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
     collector::{
@@ -27,7 +28,11 @@ use otel_arrow_dfe_validation::deployment::{
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -168,6 +173,42 @@ pub fn otlp_feed(address: &str) -> Value {
     })
 }
 
+/// Ignore port names for reachability, but keep every branch of a fan-in or fan-out.
+/// A processor must be on every route from the injected marker to the file sink.
+fn check_processor_route(input: &str, edges: &[PipelineConnection]) -> Result<()> {
+    let mut next = BTreeMap::<NodeId, Vec<NodeId>>::new();
+    for edge in edges {
+        for source in edge.from_nodes() {
+            next.entry(source).or_default().extend(edge.to_nodes());
+        }
+    }
+    let reaches_output = |skip_subject: bool| {
+        let mut pending = vec![input];
+        let mut seen = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            if node == "out" {
+                return true;
+            }
+            if (skip_subject && node == "subject") || !seen.insert(node) {
+                continue;
+            }
+            if let Some(targets) = next.get(node) {
+                pending.extend(targets.iter().map(|target| target.as_ref()));
+            }
+        }
+        false
+    };
+    ensure!(
+        reaches_output(false),
+        "no route from {input} to out through the processor"
+    );
+    ensure!(
+        !reaches_output(true),
+        "a route from {input} to out bypasses subject"
+    );
+    Ok(())
+}
+
 impl PipelineNodeProbe {
     /// Wire the subject and its peers into the baseline graph. The default route is
     /// `input -> subject -> out`. A fixture using a separate feed keeps a baseline syslog route.
@@ -215,20 +256,25 @@ impl PipelineNodeProbe {
             let _ = nodes.insert("baseline".into(), original["nodes"]["out"].clone());
             edges.push(json!({"from":"input","to":"baseline"}));
         }
-        nodes.retain(|name, _| {
-            edges.iter().any(|edge| {
-                ["from", "to"].iter().any(|key| {
-                    edge[key]
-                        .as_str()
-                        .is_some_and(|end| end.split('[').next() == Some(name.as_str()))
-                })
-            })
-        });
+        let connections: Vec<PipelineConnection> = serde_json::from_value(Value::Array(edges))?;
+        if self.role == "processor" {
+            let source = match self.input {
+                Input::Syslog => "input",
+                Input::OtlpLogs | Input::OtlpMetrics => "feed",
+                Input::Autonomous => anyhow::bail!("a processor requires an injected input"),
+            };
+            check_processor_route(source, &connections)?;
+        }
+        let connected: BTreeSet<_> = connections
+            .iter()
+            .flat_map(|edge| edge.from_nodes().into_iter().chain(edge.to_nodes()))
+            .collect();
+        nodes.retain(|name, _| connected.contains(name.as_str()));
         ensure!(
             nodes.contains_key("subject"),
             "fixture must wire the subject into its pipeline"
         );
-        pipeline["connections"] = json!(edges);
+        pipeline["connections"] = json!(connections);
         if let Some(extensions) = &self.extensions {
             pipeline["extensions"] = rendered(extensions, vars)?;
         }

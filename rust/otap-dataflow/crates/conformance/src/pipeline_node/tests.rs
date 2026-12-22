@@ -6,6 +6,49 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::collector::{
     logs::v1::ExportLogsPartialSuccess, metrics::v1::ExportMetricsPartialSuccess,
 };
 
+/// Scenario: a silent peer feeds the processor while the injected record reaches out directly.
+/// Guarantees: both syslog and OTLP probes reject disconnected and parallel bypasses before rollout.
+#[test]
+fn processor_must_own_the_observed_path() -> Result<()> {
+    let baseline: Value =
+        serde_yaml::from_str(include_str!("../../fixtures/baseline-pipeline.yaml"))?;
+    for input in ["syslog", "otlp-logs"] {
+        for connections in [
+            json!([{"from":"input","to":"out"},{"from":"silent","to":"subject"},{"from":"subject","to":"discard"}]),
+            json!([{"from":"input","to":["subject","helper"]},{"from":["subject","helper"],"to":"out"}]),
+        ] {
+            let probe: PipelineNodeProbe = serde_json::from_value(json!({
+                "role":"processor", "input":input, "connections":connections,
+            }))?;
+            let error = probe
+                .configure(
+                    false,
+                    &baseline,
+                    json!({}),
+                    &minijinja::context!(address => "127.0.0.1:4318"),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("bypasses subject"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+/// Scenario: the marker traverses a helper and a named processor port, or only reaches a discard sink.
+/// Guarantees: intermediate peers and side branches are valid only with a complete route to out.
+#[test]
+fn processor_requires_a_complete_route() -> Result<()> {
+    let mut edges: Vec<PipelineConnection> = serde_json::from_value(json!([
+        {"from":"input","to":"helper"}, {"from":"helper","to":"subject"},
+        {"from":"subject[\"miss\"]","to":"discard"}
+    ]))?;
+    assert!(check_processor_route("input", &edges).is_err());
+    edges.push(serde_json::from_value(
+        json!({"from":"subject[\"hit\"]","to":"out"}),
+    )?);
+    check_processor_route("input", &edges)
+}
+
 /// Scenario: a content router uses an OTLP feed, a discard peer, and two named outputs.
 /// Guarantees: the fresh marker can reach the observed exporter only by the hit branch and the baseline input stays wired independently.
 #[test]
