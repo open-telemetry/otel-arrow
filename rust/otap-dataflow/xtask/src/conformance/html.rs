@@ -103,7 +103,7 @@ impl<'a> FindingGroups<'a> {
 
 pub(super) fn component_context(report: &ComponentReport, passed: bool) -> Value {
     minijinja::context!(
-        commit => &report.commit, passed, component => &report.component, focused => report, findings => report.blocking_findings(),
+        commit => &report.commit, passed, component => &report.component, focused => report, experiments => super::experiment::rows(&report.experiments), findings => report.blocking_findings(),
     )
 }
 
@@ -213,6 +213,52 @@ mod tests {
         let (overview, _) = page.split_once("<section id=\"evidence\"").unwrap();
         assert!(overview.contains("finite-id-drain") && overview.contains("missing record 7"));
         assert!(!overview.contains("<details"));
+    }
+
+    /// Scenario: a component run cannot establish pressure and the next run succeeds.
+    /// Guarantees: unresolved rules are visible immediately and zero is distinct from a missing reading.
+    #[test]
+    fn pressure_conditions_and_diagnostics_have_distinct_report_sections() -> Result<()> {
+        let mut report: ComponentReport = serde_json::from_value(json!({
+            "component":"urn:otel:processor:type_router", "commit":"abc", "factory_validation":true,
+            "operations":{}, "finding":null, "behavior_checks":{"backpressure-type-router":false},
+            "check_errors":{"backpressure-type-router":"no backlog"}, "unexercised_checks":[], "deployment_gaps":{},
+            "experiments":{"backpressure-type-router":{
+                "verdict":"inconclusive",
+                "establish":[{"phase":"saturated","rule":{"kind":"upstream-backlog","node":"subject","minimum":1},"status":"inconclusive"}],
+                "expect":[{"phase":"saturated","rule":{"kind":"no-upstream-nack"},"status":"unexercised"}],
+                "observe":[{"phase":"saturated","signal":{"kind":"queue-depth","node":"subject"},"value":0},
+                           {"phase":"recovered","signal":{"kind":"recovery-duration"},"value":null}]
+            }}
+        }))?;
+        let id = "backpressure-type-router";
+        let terminal = super::super::experiment::terminal(&report.experiments[id]);
+        assert!(terminal.contains("Queue depth at subject: 0"));
+        assert!(terminal.contains("Unavailable") && terminal.contains("unexercised"));
+        let page = render(Path::new("/"), component_context(&report, false))?;
+        let (overview, _) = page.split_once("<section id=\"evidence\"").unwrap();
+        assert_eq!(overview.matches("class=\"experiment\" open").count(), 3);
+        assert!(overview.contains("badge uncertain\">inconclusive"));
+        for text in [
+            "no backlog",
+            "inconclusive",
+            "unexercised",
+            "Unavailable",
+            "diagnostics only",
+        ] {
+            assert!(overview.contains(text), "{text}");
+        }
+        use otel_arrow_dfe_conformance_model::experiment::Status;
+        let proof = report.experiments.get_mut(id).unwrap();
+        proof.establish[0].status = Status::Established;
+        proof.expect[0].status = Status::Passed;
+        proof.verdict = proof.assessed_status();
+        report.check_errors.clear();
+        *report.behavior_checks.get_mut(id).unwrap() = true;
+        let page = render(Path::new("/"), component_context(&report, true))?;
+        assert_eq!(page.matches("class=\"experiment\"").count(), 3);
+        assert!(!page.contains("class=\"experiment\" open"));
+        Ok(())
     }
 
     /// Scenario: a dashboard deployment reports one failure among successful and platform-specific rows.

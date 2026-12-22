@@ -229,6 +229,23 @@ runs in the full suite and under `--component` for the listed subjects.
 The [scenario guide](../../crates/conformance/scenarios/README.md) explains
 the observations and how to add a new workload using only YAML.
 
+Read the report in three parts. `establish` shows whether the deployment
+reached the required conditions, `expect` shows which promises held, and
+`observe` gives optional diagnostic readings. An unmet condition is
+**inconclusive**. A witnessed violation is **failed**, even if it happened
+before the intended condition was reached. Both produce a nonzero exit.
+Unreached rules stay **unexercised**. A diagnostic value never decides
+the result.
+
+The HTML report opens the evidence for blocking findings. To inspect the
+same data programmatically, use `--metrics target/report.json` and look
+under `experiments[check_id]`. Each entry contains `verdict`, `establish`,
+`expect` and `observe`. Rules carry a phase, target where applicable and
+status. Diagnostic values are counts or milliseconds, with `null` for an
+unavailable sample. The [type router example](../../crates/conformance/scenarios/README.md#example-with-the-type-router)
+shows how the same queue can provide evidence of a backlog and a diagnostic
+depth reading.
+
 | Check ID | Subjects | Required observation |
 | --- | --- | --- |
 | `wire-fidelity` | OTAP exporter and receiver | Structured logs survive the gRPC hop with their IDs, typed values, ordered arrays, attributes, resource and scope. |
@@ -258,7 +275,9 @@ component checks. The full suite runs the same recovery experiment.
 | `services` | Start a private loopback backend. Its response sequence for each log is HTTP 503 followed by 200. |
 | `pipeline` | Render `{{ input_address }}` and `{{ backend.url }}` in a DFE pipeline connecting an OTLP receiver, the retry processor and an OTLP HTTP exporter. |
 | `traffic` | Send each uniquely marked log once, with client retries disabled. Wait for downstream acknowledgement before sending the next log. |
+| `establish` | Confirm the backend recorded the initial transient refusal. |
 | `expect` | Compare the decoded logs across attempts, verify the response sequence and check that the processor scheduled retries and recovered messages for the logs signal. |
+| `observe` | Record the total number of export requests for diagnosis. |
 
 The runner takes a counter baseline before sending traffic. After recovery it
 shuts down the pipeline and counts all attempts, including late duplicates.

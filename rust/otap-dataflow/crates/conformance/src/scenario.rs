@@ -8,13 +8,16 @@ mod backend;
 mod expect;
 mod pipeline;
 pub use backend::{Backend, Service};
-pub use expect::{Delivery, Expect, Rules};
+use expect::Phases;
+pub use expect::Trace;
+use otel_arrow_dfe_conformance_model::experiment::Status;
+pub use otel_arrow_dfe_conformance_model::experiment::{Delivery, Diagnostic, Phase, Rule};
 pub use pipeline::Pipeline;
 
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::Scenario;
 use otel_arrow_dfe_validation::deployment::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 /// An ID names the workload file. Its catalog scenario selects the reusable
@@ -29,34 +32,64 @@ pub fn recipe(id: &str) -> Result<&'static str> {
 }
 
 /// Bound the whole deployment, including service setup, traffic and shutdown.
-pub async fn run(engine: &Engine, id: &str, scenario: Scenario) -> Result<String> {
+pub async fn run(
+    engine: &Engine,
+    id: &str,
+    scenario: Scenario,
+    trace: &mut Trace,
+) -> Result<String> {
     let yaml = recipe(id)?;
-    tokio::time::timeout(std::time::Duration::from_secs(45), async {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(45), async {
         match scenario {
-            Scenario::FiniteIdDrain => crate::drain::finite_id_drain(engine, yaml).await,
-            Scenario::WireFidelity => crate::wire_fidelity::run(engine, yaml).await,
-            Scenario::RetryRecovery => crate::retry_recovery::run(engine, yaml).await,
+            Scenario::FiniteIdDrain => crate::drain::finite_id_drain(engine, yaml, trace).await,
+            Scenario::WireFidelity => crate::wire_fidelity::run(engine, yaml, trace).await,
+            Scenario::RetryRecovery => crate::retry_recovery::run(engine, yaml, trace).await,
             Scenario::BackpressureFanout
             | Scenario::BackpressureContentRouter
             | Scenario::BackpressureTypeRouter => {
-                crate::backpressure::run(engine, scenario, yaml).await
+                crate::backpressure::run(engine, scenario, yaml, trace).await
             }
             _ => bail!("no YAML runner for {scenario:?}"),
         }
     })
     .await
-    .with_context(|| format!("{id} timed out"))?
-    .with_context(|| format!("scenarios/{id}.yaml"))
+    .with_context(|| format!("{id} timed out"))
+    .and_then(|r| r);
+    // An interrupted run cannot earn a pass, even if cleanup was the
+    // only remaining step. Reserve failure for an observed violation.
+    trace.0.verdict = match trace.0.assessed_status() {
+        Status::Passed if result.is_err() => Status::Inconclusive,
+        status => status,
+    };
+    result
+        .and_then(|summary| {
+            ensure!(
+                trace.0.verdict == Status::Passed,
+                "required scenario evidence missing"
+            );
+            Ok(summary)
+        })
+        .with_context(|| format!("scenarios/{id}.yaml"))
 }
 
-/// Every experiment has the same four sections. Only the pipeline is interpreted by DFE.
+/// All recipes use the same phase vocabulary. Only the pipeline is interpreted by DFE.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Experiment<Services, Traffic, Expectations> {
+pub struct Experiment<Services, Traffic> {
     pub services: Services,
     pub pipeline: Value,
     pub traffic: Traffic,
-    pub expect: Expectations,
+    pub establish: Phases<Rule>,
+    pub expect: Phases<Rule>,
+    #[serde(default)]
+    pub observe: Phases<Diagnostic>,
+}
+
+impl<S: DeserializeOwned, T: DeserializeOwned> Experiment<S, T> {
+    /// Decode through a YAML value so duplicate phase keys cannot replace earlier rules.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        Ok(serde_yaml::from_value(serde_yaml::from_str(yaml)?)?)
+    }
 }
 
 /// Shared OTLP log workload. A recipe specifies either a count or structured examples.

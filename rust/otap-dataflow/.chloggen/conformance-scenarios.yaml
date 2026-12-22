@@ -18,4 +18,4 @@ issues: [4879]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Select a deployment with `--check ID` or run all applicable checks with `--component FULL_URN`. Existing live fixtures remain supported."
+subtext: "Select a deployment with `--check ID` or run all applicable checks with `--component FULL_URN`. Reports separate operating conditions (`establish`), required assertions (`expect`) and optional diagnostics (`observe`)."

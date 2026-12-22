@@ -1,10 +1,25 @@
 {# Copyright The OpenTelemetry Authors
    SPDX-License-Identifier: Apache-2.0 #}
 {% macro badge(status) -%}
-  {% if status in ['passed', 'tested', 'preflight passed'] %}{% set tone = 'good' %}
+  {% if status in ['passed', 'tested', 'preflight passed', 'established'] %}{% set tone = 'good' %}
+  {% elif status == 'inconclusive' %}{% set tone = 'uncertain' %}
   {% elif status in ['failed', 'evidence missing'] %}{% set tone = 'bad' %}
   {% endif %}
   <span class="badge {{ tone }}">{{ status }}</span>
+{%- endmacro %}
+
+{% macro experiment_rows(proof) -%}
+  {% for title, rows, diagnostic in [('Establish · operating conditions', proof.establish, false), ('Expect · contractual assertions', proof.expect, false), ('Observe · diagnostics only', proof.observe, true)] if rows %}
+    <details class="experiment"{% if proof.verdict != 'passed' or (standalone and not diagnostic) %} open{% endif %}>
+      <summary>{{ title }} <span class="count">{{ rows|length }}</span></summary>
+      <table>
+        <thead><tr><th scope="col">Phase</th><th scope="col">Observation</th><th scope="col">{{ 'Value' if diagnostic else 'Result' }}</th></tr></thead>
+        <tbody>{% for row in rows %}
+          <tr><td>{{ row.phase }}</td><td>{{ row.description }}</td><td>{{ row.result if diagnostic else badge(row.result) }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </details>
+  {% endfor %}
 {%- endmacro %}
 
 {% macro link(label, target) -%}
@@ -52,7 +67,7 @@
   {% else %}No released configuration checked{% endfor %}
 {%- endmacro %}
 {% macro panel(title, count=none, note=none) -%}
-  <details class="panel">
+  <details class="panel"{% if experiments and standalone and title == 'Conformance checks' %} open{% endif %}>
     <summary><span class="panel-title">{{ title }}{% if count is not none %} <span class="count">{{ count }}</span>{% endif %}</span>{% if note %}<span class="summary-note">{{ note }}</span>{% endif %}</summary>
     <div class="panel-body">{{ caller() }}</div>
   </details>
@@ -65,6 +80,7 @@
   </table>
 {%- endmacro %}
 
+{% set experiments = experiments|default({}) %}
 {% set checks = checks|default([]) %}
 {% set issues = issues|default({}) %}
 {% set findings = issues.other|default(findings|default([])) %}
@@ -125,6 +141,10 @@
     {% endfor %}
     </ul>
   {% endif %}
+  {% for name, proof in experiments|items if proof.verdict != 'passed' %}
+    <h3><code>{{ name }}</code> {{ badge(proof.verdict) }}</h3>
+    {{ experiment_rows(proof) }}
+  {% endfor %}
   {% if issues.missing_operations %}
     {% if issues.missing_operations|length > 1 %}
       <details class="missing-operations"{% if not issues.rollouts %} open{% endif %}>
@@ -144,7 +164,8 @@
     {% call panel('Component checks', 1 + focused.behavior_checks|length + focused.unexercised_checks|length) %}
       {{ check_row('factory-validation', 'unexercised' if focused.factory_validation is none else 'passed' if focused.factory_validation else 'failed', label='Factory configuration preflight') }}
       {% for name, observed in focused.behavior_checks|items %}
-        {{ check_row(name, 'passed' if observed else 'failed', focused.check_details[name] if observed and focused.check_details else focused.check_errors[name] if focused.check_errors) }}
+        {{ check_row(name, experiments[name].verdict if experiments[name] else 'passed' if observed else 'failed', focused.check_details[name] if observed and focused.check_details else focused.check_errors[name] if focused.check_errors) }}
+        {% if experiments[name] and observed %}{{ experiment_rows(experiments[name]) }}{% endif %}
       {% endfor %}
       {% for name in focused.unexercised_checks %}{{ check_row(name, 'unexercised') }}{% endfor %}
     {% endcall %}
@@ -169,6 +190,7 @@
             {{ check_row(check.name, check.status, check.registry.metrics ~ ' metrics, ' ~ check.registry.attribute_sets ~ ' attribute sets, ' ~ check.registry.events ~ ' events') }}
           {% else %}
             {{ check_row(check.name, check.status, check.error or check.detail) }}
+            {% if experiments[check.name] and check.passed %}{{ experiment_rows(experiments[check.name]) }}{% endif %}
           {% endif %}
         {% endfor %}
       {% endcall %}

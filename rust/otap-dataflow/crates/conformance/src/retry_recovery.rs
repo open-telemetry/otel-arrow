@@ -8,7 +8,11 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
-use super::scenario::{Backend, Pipeline};
+use super::scenario::{
+    Delivery, Diagnostic,
+    Phase::{Recovered, Refused},
+    Pipeline, Rule, Trace, verify_delivery,
+};
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_admin_api::telemetry::{
     AttributeValue, MetricValue, MetricsOptions, MetricsResponse,
@@ -20,6 +24,7 @@ use otel_arrow_dfe_validation::deployment::{Engine, EngineSession, wait_for};
 use prost::Message;
 use recipe::Recipe;
 use serde_json::json;
+
 /// Record both the backend decision and the single log that caused it.
 struct Attempt {
     status: u16,
@@ -105,76 +110,56 @@ async fn increases(
     session: &EngineSession,
     before: &MetricsResponse,
     counters: &[(&str, u64)],
+    trace: &mut Trace,
 ) -> Result<Vec<String>> {
-    let mut evidence = Vec::new();
-    let mut pending = Vec::new();
-    wait_for("retry processor counters to increase", async || {
+    let initial = counters
+        .iter()
+        .map(|(name, _)| Ok(counter(before, name)?.unwrap_or(0)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut samples = Vec::new();
+    let result = wait_for("retry processor counters to increase", async || {
         let after = session
             .client()
             .telemetry()
             .metrics(&MetricsOptions::default())
             .await?;
-        evidence.clear();
-        pending.clear();
-        for &(name, expected) in counters {
-            let initial = counter(before, name)?.unwrap_or(0);
-            match counter(&after, name)? {
-                Some(value) if value.checked_sub(initial) == Some(expected) => {
-                    evidence.push(format!("{name} +{}", value - initial))
-                }
-                Some(value) => pending.push(format!(
-                    "{name} expected +{expected} ({initial} -> {value})"
-                )),
-                None => pending.push(format!("{name} has no logs sample on subject")),
-            }
-        }
-        Ok(pending.is_empty())
+        samples = counters
+            .iter()
+            .zip(&initial)
+            .map(|(&(name, expected), &base)| {
+                let current = counter(&after, name)?;
+                Ok((name, expected, base, current))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(samples.iter().all(|&(_, expected, base, current)| {
+            current.and_then(|n| n.checked_sub(base)) == Some(expected)
+        }))
     })
-    .await
-    .with_context(|| format!("retry evidence missing: {}", pending.join(", ")))?;
+    .await;
+    let mut evidence = Vec::new();
+    let mut missing = Vec::new();
+    for (name, expected, base, current) in samples {
+        let measured = current.and_then(|n| n.checked_sub(base));
+        let proof = if measured == Some(expected) {
+            evidence.push(format!("{name} +{expected}"));
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "{name} expected +{expected} from {base}, observed {current:?}"
+            ))
+        };
+        if let Err(error) = trace.assertion(Recovered, recipe::metric(name), proof) {
+            missing.push(error.to_string());
+        }
+    }
+    result.with_context(|| format!("retry evidence missing: {}", missing.join(", ")))?;
     Ok(evidence)
 }
 
 /// Run the same bounded experiment in full, component and standalone plans.
-pub(super) async fn run(engine: &Engine, yaml: &str) -> Result<String> {
-    let recipe = Recipe::parse(yaml)?;
+pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+    let recipe = Recipe::parse(yaml, trace)?;
     let server = recipe.backend.start(usize::from(recipe.records)).await?;
-    let result = deploy(engine, &recipe, &server).await;
-    let attempts: Vec<_> = server
-        .attempts()
-        .await?
-        .into_iter()
-        .map(|(status, body)| Attempt {
-            status,
-            record: decode_log(&body),
-        })
-        .collect();
-    let (ids, evidence) = result.with_context(|| {
-        let actual: Vec<_> = attempts.iter().map(|a| a.status).collect();
-        if actual == recipe.statuses.repeat(usize::from(recipe.records)) {
-            format!("backend returned HTTP {actual:?}")
-        } else {
-            format!(
-                "backend returned HTTP {actual:?}, expected {:?} per log",
-                recipe.statuses
-            )
-        }
-    })?;
-    verify_attempts(&attempts, &ids, &recipe.statuses)?;
-    Ok(format!(
-        "Backend HTTP {:?} per log, {} accepted exactly once. {}.",
-        recipe.statuses,
-        ids.len(),
-        evidence.join(", ")
-    ))
-}
-
-/// Start only the pipeline under test, then stop it before evaluating the final capture.
-async fn deploy(
-    engine: &Engine,
-    recipe: &Recipe,
-    server: &Backend,
-) -> Result<(Vec<String>, Vec<String>)> {
     let pipeline = Pipeline::start(
         engine,
         "retry",
@@ -188,8 +173,67 @@ async fn deploy(
         .telemetry()
         .metrics(&MetricsOptions::default())
         .await?;
-    let ids = pipeline.send_ids(recipe.records).await?;
-    let evidence = increases(&pipeline.session, &before, &recipe.counters).await?;
-    pipeline.shutdown().await?;
-    Ok((ids, evidence))
+    let ids = (0..usize::from(recipe.records))
+        .map(|i| pipeline.marker(i))
+        .collect::<Vec<_>>();
+    let sent = pipeline.send_ids(recipe.records).await;
+    let counters = match sent {
+        Ok(_) => increases(&pipeline.session, &before, &recipe.counters, trace).await,
+        Err(error) => Err(error),
+    };
+    let shutdown = pipeline.shutdown().await;
+    let attempts: Vec<_> = server
+        .attempts()
+        .await?
+        .into_iter()
+        .map(|(status, body)| Attempt {
+            status,
+            record: decode_log(&body),
+        })
+        .collect();
+    trace.sample(
+        Recovered,
+        Diagnostic::ExportRequests {
+            service: "backend".into(),
+        },
+        Some(attempts.len() as u64),
+    );
+    let refused = attempts
+        .first()
+        .is_some_and(|a| a.status == recipe.statuses[0]);
+    trace.condition(Refused, recipe::refusal(), refused)?;
+    ensure!(
+        refused,
+        "backend did not record the initial refusal, expected HTTP {}",
+        recipe.statuses[0]
+    );
+    let sequence = trace.assertion(
+        Recovered,
+        recipe::sequence(&recipe.statuses),
+        verify_attempts(&attempts, &ids, &recipe.statuses),
+    );
+    let accepted = attempts
+        .iter()
+        .filter(|a| a.status == 200)
+        .filter_map(|a| a.record.as_ref().ok())
+        .filter_map(|log| match log.body.as_ref()?.value.as_ref()? {
+            any_value::Value::StringValue(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    let delivery = trace.assertion(
+        Recovered,
+        Rule::delivery("backend", Delivery::ExactlyOnce),
+        verify_delivery(ids, accepted),
+    );
+    sequence?;
+    delivery?;
+    shutdown?;
+    let evidence = counters?;
+    Ok(format!(
+        "Backend HTTP {:?} per log, {} accepted exactly once. {}.",
+        recipe.statuses,
+        recipe.records,
+        evidence.join(", ")
+    ))
 }

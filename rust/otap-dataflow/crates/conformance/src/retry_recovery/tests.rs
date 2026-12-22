@@ -12,7 +12,7 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
     let extended = yaml
         .replace("[503, 200]", "[429, 503, 200]")
         .replace("records: 1", "records: 2");
-    let parsed = Recipe::parse(&extended)?;
+    let parsed = Recipe::parse(&extended, &mut Trace::default())?;
     assert_eq!(parsed.statuses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
     assert_eq!(
@@ -37,7 +37,10 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
         ),
         ("wait_for_result: true", "wait_for_result: false"),
     ] {
-        assert!(Recipe::parse(&yaml.replace(from, to)).is_err(), "{from}");
+        assert!(
+            Recipe::parse(&yaml.replace(from, to), &mut Trace::default()).is_err(),
+            "{from}"
+        );
     }
     Ok(())
 }

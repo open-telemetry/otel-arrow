@@ -16,7 +16,9 @@ The [scenario guide](scenarios/README.md) covers YAML workloads for retry
 recovery, wire fidelity, backpressure and graceful drain.
 [The runner](src/scenario.rs) binds each catalog ID to
 its recipe, [deployment](src/scenario/pipeline.rs), [controlled services](src/scenario/backend.rs)
-and [expectations](src/scenario/expect.rs).
+and [evidence collection](src/scenario/expect.rs). The [shared model](model/src/experiment.rs)
+defines the conditions (`establish`), contractual assertions (`expect`)
+and optional readings (`observe`) reported for each phase.
 The [release fixtures](fixtures/releases/) preserve historical configurations for
 validation with the candidate engine. The driver uses the validation library's
 [engine session](../validation/src/deployment/mod.rs) to deploy the

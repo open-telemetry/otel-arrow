@@ -4,6 +4,7 @@
 //! Development-only protocol shared by the conformance driver and cargo xtask.
 //! [`Catalog`] describes the promises to check. The driver records what happened
 //! in [`Observations`] or a focused [`ComponentReport`], which xtask reads for reporting.
+pub mod experiment;
 mod fixture;
 pub mod releases;
 mod rollout;
@@ -215,6 +216,9 @@ pub struct Observations {
     /// Measured outcomes for successful deployments, keyed by check ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_details: BTreeMap<String, String>,
+    /// Phase results and optional diagnostics keyed by YAML check ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experiments: BTreeMap<String, experiment::Evidence>,
     /// Diagnostics keyed by failed check ID.
     #[serde(default)]
     pub check_errors: BTreeMap<String, String>,
@@ -255,6 +259,9 @@ pub struct ComponentReport {
     /// Measured outcomes for the selected behavior checks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_details: BTreeMap<String, String>,
+    /// Phase results and optional diagnostics keyed by YAML check ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experiments: BTreeMap<String, experiment::Evidence>,
     /// Diagnostics keyed by failed check ID.
     pub check_errors: BTreeMap<String, String>,
     /// Inherited gaps applicable to this component.

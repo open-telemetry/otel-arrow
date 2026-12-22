@@ -4,7 +4,11 @@
 //! Round-trip structured logs through a real OTAP exporter and receiver.
 //! Compare decoded OTLP values, independent of transport batching and map order.
 
-use crate::scenario::{Delivery, Expect, Experiment, Pipeline, Rules, Service, Services, Traffic};
+use crate::scenario::{
+    Delivery, Diagnostic, Experiment,
+    Phase::{Delivered, Ready},
+    Pipeline, Rule, Service, Services, Trace, Traffic,
+};
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
     collector::logs::v1::ExportLogsServiceRequest as Batch,
@@ -32,11 +36,23 @@ struct Record {
     body: Value,
 }
 
-type Recipe = Experiment<Services, Traffic<Vec<Record>>, Rules>;
+type Recipe = Experiment<Services, Traffic<Vec<Record>>>;
+
+fn fidelity() -> Rule {
+    Rule::RecordFidelity {
+        match_by: "id".into(),
+        preserve: ["attributes", "body", "resource", "scope"]
+            .map(String::from)
+            .into(),
+        preserve_types: true,
+        preserve_array_order: true,
+        ignore_record_order: true,
+    }
+}
 
 /// Reject a shortcut around the wire, an ambiguous identity or a weakened corpus.
-fn parse(yaml: &str) -> Result<Recipe> {
-    let recipe: Recipe = serde_yaml::from_str(yaml)?;
+fn parse(yaml: &str, trace: &mut Trace) -> Result<Recipe> {
+    let recipe: Recipe = Experiment::parse(yaml)?;
     recipe.traffic.validate()?;
     ensure!(
         recipe.services.backend == Service::Accept,
@@ -75,20 +91,19 @@ fn parse(yaml: &str) -> Result<Recipe> {
                 .any(|r| r.body.as_array().is_some_and(|a| a.len() >= 2)),
         "wire workload requires distinct IDs, a map and an ordered array (128 records max)"
     );
-    recipe.expect.require(
-        "wire fidelity",
+    *trace = recipe.validate(
+        [(Ready, Rule::PipelineReady {})],
         [
-            Expect::RecordFidelity {
-                match_by: "id".into(),
-                preserve: ["attributes", "body", "resource", "scope"]
-                    .map(String::from)
-                    .into(),
-                preserve_types: true,
-                preserve_array_order: true,
-                ignore_record_order: true,
-            },
-            Expect::delivery("backend", Delivery::ExactlyOnce),
+            (Delivered, Rule::AllInputsAcknowledged {}),
+            (Delivered, fidelity()),
+            (Delivered, Rule::delivery("backend", Delivery::ExactlyOnce)),
         ],
+        &[(
+            Delivered,
+            Diagnostic::ExportRequests {
+                service: "backend".into(),
+            },
+        )],
     )?;
     Ok(recipe)
 }
@@ -229,12 +244,31 @@ fn index(batches: Vec<Batch>) -> Result<BTreeMap<String, Fields>> {
     Ok(indexed)
 }
 
-fn verify(sent: Batch, received: Vec<Batch>) -> Result<()> {
-    let mut actual = index(received)?;
-    for (id, expected) in index(vec![sent])? {
-        let record = actual
-            .remove(&id)
-            .with_context(|| format!("missing log {id}"))?;
+fn verify(sent: Batch, received: Result<Vec<Batch>>, trace: &mut Trace) -> Result<()> {
+    let expected = index(vec![sent])?;
+    let actual = trace.assertion(
+        Delivered,
+        Rule::delivery("backend", Delivery::ExactlyOnce),
+        received.and_then(index).and_then(|actual| {
+            ensure!(
+                expected.keys().eq(actual.keys()),
+                "expected log IDs {:?}, received {:?}",
+                expected.keys(),
+                actual.keys()
+            );
+            Ok(actual)
+        }),
+    )?;
+    trace.assertion(Delivered, fidelity(), compare_fields(expected, actual))
+}
+
+/// Compare only after proving an exact, duplicate-free match of the ID sets.
+fn compare_fields(
+    expected: BTreeMap<String, Fields>,
+    actual: BTreeMap<String, Fields>,
+) -> Result<()> {
+    for (id, expected) in expected {
+        let record = &actual[&id];
         ensure!(
             record.body == expected.body,
             "log {id}: changed body, value type or array order"
@@ -249,13 +283,12 @@ fn verify(sent: Batch, received: Vec<Batch>) -> Result<()> {
         );
         ensure!(record.scope == expected.scope, "log {id}: changed scope");
     }
-    ensure!(actual.is_empty(), "unexpected logs: {:?}", actual.keys());
     Ok(())
 }
 
 /// Inject one mixed batch and compare the entire captured stream after shutdown.
-pub(super) async fn run(engine: &Engine, yaml: &str) -> Result<String> {
-    let recipe = parse(yaml)?;
+pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+    let recipe = parse(yaml, trace)?;
     let records = recipe.traffic.records;
     let count = records.len();
     let backend = recipe.services.backend.start(count).await?;
@@ -265,13 +298,26 @@ pub(super) async fn run(engine: &Engine, yaml: &str) -> Result<String> {
         &recipe.pipeline,
         json!({"backend":{"url":backend.url}}),
     )
-    .await?;
+    .await;
+    trace.condition(Ready, Rule::PipelineReady {}, pipeline.is_ok())?;
+    let pipeline = pipeline?;
     let batch = workload(&records, &pipeline.marker(0))?;
-    pipeline
-        .send("structured logs", batch.encode_to_vec())
-        .await?;
+    trace.assertion(
+        Delivered,
+        Rule::AllInputsAcknowledged {},
+        pipeline
+            .send("structured logs", batch.encode_to_vec())
+            .await,
+    )?;
     pipeline.shutdown().await?;
-    verify(batch, backend.batches().await?)?;
+    trace.sample(
+        Delivered,
+        Diagnostic::ExportRequests {
+            service: "backend".into(),
+        },
+        Some(backend.requests() as u64),
+    );
+    verify(batch, backend.batches().await, trace)?;
     Ok(format!(
         "{count} structured logs crossed OTAP once each. Typed bodies, array order, attributes, resource and scope matched."
     ))
@@ -285,7 +331,7 @@ mod tests {
     /// Guarantees: the shortcut is refused before starting the engine.
     #[test]
     fn protects_the_wire_boundary() -> Result<()> {
-        let _ = parse(YAML)?;
+        let _ = parse(YAML, &mut Trace::default())?;
         for (from, to) in [
             ("to: writer", "to: out"),
             ("id: array", "id: map"),
@@ -293,7 +339,10 @@ mod tests {
             ("body: [a, 1, true]", "body: 1"),
             ("delivery: exactly-once", "delivery: any"),
         ] {
-            assert!(parse(&YAML.replace(from, to)).is_err(), "{from}");
+            assert!(
+                parse(&YAML.replace(from, to), &mut Trace::default()).is_err(),
+                "{from}"
+            );
         }
         Ok(())
     }
@@ -302,7 +351,8 @@ mod tests {
     /// Guarantees: only semantically equivalent records pass, including array order and integer types.
     #[test]
     fn compares_by_id_and_preserves_typed_values() -> Result<()> {
-        let original = workload(&parse(YAML)?.traffic.records, "run")?;
+        let mut trace = Trace::default();
+        let original = workload(&parse(YAML, &mut trace)?.traffic.records, "run")?;
         let mut observed = original.clone();
         let scope = &mut observed.resource_logs[0].scope_logs[0];
         let Some(Field::KvlistValue(map)) = &mut scope.log_records[0].body.as_mut().unwrap().value
@@ -311,7 +361,7 @@ mod tests {
         };
         map.values.reverse();
         scope.log_records.reverse();
-        verify(original.clone(), vec![observed])?;
+        verify(original.clone(), Ok(vec![observed]), &mut trace)?;
         for mutation in [
             "missing",
             "duplicate",
@@ -337,7 +387,7 @@ mod tests {
                 _ => scope.scope = None,
             }
             assert!(
-                verify(original.clone(), vec![observed]).is_err(),
+                verify(original.clone(), Ok(vec![observed]), &mut trace).is_err(),
                 "{mutation}"
             );
         }

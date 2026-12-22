@@ -4,27 +4,29 @@
 //! Account for a finite, admitted partial batch after graceful pipeline shutdown.
 
 use crate::scenario::{
-    Delivery, Expect, Experiment, Pipeline, Rules, Service, Services, Traffic, verify_delivery,
+    Delivery, Diagnostic, Experiment,
+    Phase::{AfterShutdown, BeforeShutdown},
+    Pipeline, Rule, Service, Services, Trace, Traffic, verify_delivery,
 };
 use anyhow::{Result, ensure};
 use otel_arrow_dfe_admin_api::telemetry::{AttributeValue, MetricValue, MetricsOptions};
 use otel_arrow_dfe_validation::deployment::{Engine, wait_for as until};
-use serde::Deserialize;
 use serde_json::json;
+use std::time::Instant;
 
 #[cfg(test)]
 const YAML: &str = include_str!("../scenarios/finite-id-drain.yaml");
-type Recipe = Experiment<Services, Traffic<u8>, Phases>;
+type Recipe = Experiment<Services, Traffic<u8>>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Phases {
-    before_shutdown: Rules,
-    after_shutdown: Rules,
+fn admission() -> Rule {
+    Rule::AdmittedRecords {
+        node: "batch".into(),
+        count: "all".into(),
+    }
 }
 
-fn parse(yaml: &str) -> Result<Recipe> {
-    let recipe: Recipe = serde_yaml::from_str(yaml)?;
+fn parse(yaml: &str, trace: &mut Trace) -> Result<Recipe> {
+    let recipe: Recipe = Experiment::parse(yaml)?;
     recipe.traffic.validate()?;
     ensure!(
         recipe.services.backend == Service::Accept,
@@ -49,29 +51,39 @@ fn parse(yaml: &str) -> Result<Recipe> {
                 == json!([{"from":"input","to":"batch"},{"from":"batch","to":"buffer"},{"from":"buffer","to":"out"}]),
         "expected a nonempty partial batch through the durable buffer with ingress acknowledgements"
     );
-    recipe.expect.before_shutdown.require(
-        "before shutdown",
+    *trace = recipe.validate(
+        [(BeforeShutdown, admission())],
         [
-            Expect::AdmittedRecords {
-                node: "batch".into(),
-                count: "all".into(),
-            },
-            Expect::delivery("backend", Delivery::None),
+            (BeforeShutdown, Rule::delivery("backend", Delivery::None)),
+            (AfterShutdown, Rule::ShutdownCompleted {}),
+            (
+                AfterShutdown,
+                Rule::delivery("backend", Delivery::ExactlyOnce),
+            ),
+            (AfterShutdown, Rule::ObserverContinuity {}),
         ],
-    )?;
-    recipe.expect.after_shutdown.require(
-        "after shutdown",
-        [
-            Expect::delivery("backend", Delivery::ExactlyOnce),
-            Expect::ObserverContinuity {},
+        &[
+            (
+                BeforeShutdown,
+                Diagnostic::AdmittedRecords {
+                    node: "batch".into(),
+                },
+            ),
+            (AfterShutdown, Diagnostic::ShutdownDuration {}),
+            (
+                AfterShutdown,
+                Diagnostic::ExportRequests {
+                    service: "backend".into(),
+                },
+            ),
         ],
     )?;
     Ok(recipe)
 }
 
 /// Count every admitted ID after shutdown. A partial batch must remain buffered until then.
-pub async fn finite_id_drain(engine: &Engine, yaml: &str) -> Result<String> {
-    let recipe = parse(yaml)?;
+pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+    let recipe = parse(yaml, trace)?;
     let count = recipe.traffic.records;
     let sink = recipe.services.backend.start(usize::from(count)).await?;
     let pipeline = Pipeline::start_observed(
@@ -84,7 +96,8 @@ pub async fn finite_id_drain(engine: &Engine, yaml: &str) -> Result<String> {
     let admitted = pipeline.send_ids(count).await?;
     // A successful HTTP response acknowledges ingress. Also wait for the batch
     // processor to consume every request so the test actually drains buffered work.
-    until(
+    let mut consumed = None;
+    let ready = until(
         "batch processor to consume every admitted log",
         async || {
             let metrics = pipeline
@@ -105,18 +118,60 @@ pub async fn finite_id_drain(engine: &Engine, yaml: &str) -> Result<String> {
                     && set.metrics.iter().any(|m| {
                         m.metadata.name == "messages"
                             && matches!(m.attributes.get("signal"), Some(AttributeValue::String(s)) if s == "logs")
-                            && m.value == MetricValue::U64(admitted.len() as u64)
+                            && matches!(m.value, MetricValue::U64(n) if {
+                                consumed = Some(n);
+                                n == admitted.len() as u64
+                            })
                     })
             }))
         },
     )
-    .await?;
-    ensure!(
-        sink.requests() == 0,
-        "partial batch escaped before shutdown"
+    .await;
+    trace.sample(
+        BeforeShutdown,
+        Diagnostic::AdmittedRecords {
+            node: "batch".into(),
+        },
+        consumed,
     );
-    pipeline.shutdown().await?;
-    verify_delivery(admitted, sink.ids().await?)?;
+    trace.condition(BeforeShutdown, admission(), ready.is_ok())?;
+    ready?;
+    trace.assertion(
+        BeforeShutdown,
+        Rule::delivery("backend", Delivery::None),
+        if sink.requests() == 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("partial batch escaped before shutdown"))
+        },
+    )?;
+    let start = Instant::now();
+    let shutdown = pipeline.shutdown().await;
+    trace.sample(
+        AfterShutdown,
+        Diagnostic::ShutdownDuration {},
+        Some(start.elapsed().as_millis() as u64),
+    );
+    trace.assertion(AfterShutdown, Rule::ShutdownCompleted {}, shutdown)?;
+    let observer = trace.assertion(
+        AfterShutdown,
+        Rule::ObserverContinuity {},
+        pipeline.verify_observer().await,
+    );
+    trace.sample(
+        AfterShutdown,
+        Diagnostic::ExportRequests {
+            service: "backend".into(),
+        },
+        Some(sink.requests() as u64),
+    );
+    let ids = sink.ids().await;
+    trace.assertion(
+        AfterShutdown,
+        Rule::delivery("backend", Delivery::ExactlyOnce),
+        ids.and_then(|ids| verify_delivery(admitted, ids)),
+    )?;
+    observer?;
     Ok(format!(
         "{count} admitted logs stayed buffered until shutdown. Each arrived once and the observer kept its generation."
     ))
@@ -130,7 +185,7 @@ mod tests {
     /// Guarantees: the drain check cannot run on a full batch or skip a required observation.
     #[test]
     fn drain_requires_a_partial_batch_and_both_phases() -> Result<()> {
-        let _ = parse(YAML)?;
+        let _ = parse(YAML, &mut Trace::default())?;
         for (from, to) in [
             ("records: 7", "records: 64"),
             ("to: buffer", "to: out"),
@@ -138,7 +193,10 @@ mod tests {
             ("delivery: none", "delivery: exactly-once"),
             ("kind: observer-continuity", "kind: ignored"),
         ] {
-            assert!(parse(&YAML.replace(from, to)).is_err(), "{from}");
+            assert!(
+                parse(&YAML.replace(from, to), &mut Trace::default()).is_err(),
+                "{from}"
+            );
         }
         Ok(())
     }

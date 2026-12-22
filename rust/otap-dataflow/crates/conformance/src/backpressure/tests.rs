@@ -4,42 +4,38 @@
 use super::*;
 use crate::scenario::recipe as yaml;
 
-/// Scenario: the input queue or an idle route is mistaken for evidence of saturation.
-/// Guarantees: the admission count, queue depths and processor-specific limit must agree simultaneously.
+/// Scenario: different buffering strategies leave different amounts of data upstream.
+/// Guarantees: a full output and pending input are necessary, but the internal distribution is diagnostic.
 #[test]
 fn requires_pending_work_at_the_admission_boundary() {
-    let fanout = Condition::Fanout { limit: 2 };
-    let mut state = State {
-        admitted: Some(2),
-        queued: Some(6),
-        active: Some(2),
-        throttled: Some(1),
-        ..State::default()
-    };
-    assert!(state.at_limit(fanout, 8));
-    state.throttled = Some(0);
-    assert!(!state.at_limit(fanout, 8));
     let router = Condition::Router { capacity: 4 };
     let mut state = State {
         admitted: Some(6),
         queued: Some(2),
         slow: Some(4),
-        healthy: Some(0),
         slow_capacity: Some(4),
-        healthy_capacity: Some(4),
         ..State::default()
     };
-    assert!(state.at_limit(router, 8));
-    state.healthy = Some(4);
-    assert!(!state.at_limit(router, 8));
-    state.healthy = None;
-    assert!(!state.at_limit(router, 8));
-    state.healthy = Some(0);
-    state.queued = Some(0);
-    assert!(!state.at_limit(router, 8));
-    state.queued = Some(2);
+    assert!(state.at_limit(router) && state.backlog());
+    assert!(state.paused(router, Some(6)));
+    assert!(!state.paused(router, Some(5)));
+    assert!(!state.paused(router, None));
+    state.queued = Some(3);
     state.admitted = Some(5);
-    assert!(!state.at_limit(router, 8));
+    assert!(state.at_limit(router) && state.backlog());
+    state.queued = Some(0);
+    assert!(!state.backlog());
+    state.queued = None;
+    assert!(!state.backlog());
+    state.slow = Some(3);
+    assert!(!state.at_limit(router));
+    state.active = Some(2);
+    assert!(state.at_limit(Condition::Fanout { limit: 2 }));
+}
+
+/// Parse into a fresh report in each validation test.
+fn parse(scenario: Scenario, source: &str) -> Result<recipe::Recipe> {
+    recipe::parse(scenario, source, &mut Trace::default())
 }
 
 /// Scenario: a workload no longer fills the selected route or accepts errors as successful admission.
@@ -55,7 +51,7 @@ fn protects_both_backpressure_phases() -> Result<()> {
         ),
     ] {
         let source = yaml(id)?;
-        let _ = recipe::parse(scenario, source)?;
+        let _ = parse(scenario, source)?;
         for (from, to) in [
             ("concurrency: 8", "concurrency: 2"),
             ("client_retries: false", "client_retries: true"),
@@ -69,24 +65,24 @@ fn protects_both_backpressure_phases() -> Result<()> {
             ("no-upstream-nack", "unknown"),
         ] {
             assert!(
-                recipe::parse(scenario, &source.replace(from, to)).is_err(),
+                parse(scenario, &source.replace(from, to)).is_err(),
                 "{id} {from}"
             );
         }
         if scenario != Scenario::BackpressureFanout {
             for (from, to) in [
-                ("pdata: 4", "pdata: 6"),
+                ("pdata: 4", "pdata: 8"),
                 ("on_full: backpressure", "on_full: reject_immediately"),
                 ("route-idle", "route-full"),
             ] {
                 assert!(
-                    recipe::parse(scenario, &source.replace(from, to)).is_err(),
+                    parse(scenario, &source.replace(from, to)).is_err(),
                     "{id} {from}"
                 );
             }
         } else {
             assert!(
-                recipe::parse(
+                parse(
                     scenario,
                     &source.replace("max_inflight: 2", "max_inflight: 8")
                 )
@@ -96,10 +92,84 @@ fn protects_both_backpressure_phases() -> Result<()> {
                 .replace("max_inflight: 2", "max_inflight: 3")
                 .replace("equals: 2", "equals: 3");
             assert!(matches!(
-                recipe::parse(scenario, &more)?.condition,
+                parse(scenario, &more)?.condition,
                 Condition::Fanout { limit: 3 }
             ));
         }
+    }
+    Ok(())
+}
+
+/// Scenario: an author edits the type router recipe and tries to downgrade an assertion.
+/// Guarantees: only optional readings can be removed, and they cannot contain predicates.
+#[test]
+fn separates_pressure_conditions_assertions_and_readings() -> Result<()> {
+    let yaml = yaml("backpressure-type-router")?;
+    let scenario = Scenario::BackpressureTypeRouter;
+    let (required, _) = yaml.split_once("observe:").unwrap();
+    let mut trace = Trace::default();
+    let _ = recipe::parse(scenario, required, &mut trace)?;
+    assert!(trace.0.observe.is_empty());
+    for (old, new) in [
+        ("    - {kind: route-full, node: slow}\n", ""),
+        ("establish:", "establish:\n  saturated: []"),
+        ("minimum: 1", "minimum: 0"),
+        ("    - {kind: no-upstream-nack}\n", ""),
+        ("kind: queue-depth, node: slow", "kind: no-upstream-nack"),
+        (
+            "kind: queue-depth, node: slow",
+            "kind: queue-depth, node: slow, equals: 4",
+        ),
+        ("queue-depth, node: slow", "queue-depth, node: subject"),
+        ("observe:\n  saturated:", "observe:\n  delivered:"),
+    ] {
+        assert!(
+            parse(scenario, &yaml.replace(old, new)).is_err(),
+            "{old} -> {new}"
+        );
+    }
+    Ok(())
+}
+
+/// Scenario: the probe times out, records a violation early, or samples a different queue depth.
+/// Guarantees: diagnostics never decide the verdict and incomplete evidence cannot pass.
+#[test]
+fn pressure_verdict_requires_evidence_even_without_diagnostics() -> Result<()> {
+    use otel_arrow_dfe_conformance_model::experiment::{Evidence, Status};
+    let mut trace = Trace::default();
+    let _ = recipe::parse(
+        Scenario::BackpressureTypeRouter,
+        yaml("backpressure-type-router")?,
+        &mut trace,
+    )?;
+    assert_eq!(trace.0.assessed_status(), Status::Inconclusive);
+    let nack = Rule::NoUpstreamNack {};
+    assert!(
+        trace
+            .assertion(Saturated, nack, require(false, "refused"))
+            .is_err()
+    );
+    assert_eq!(trace.0.assessed_status(), Status::Failed);
+    for step in &mut trace.0.expect {
+        step.status = Status::Passed;
+    }
+    assert_eq!(trace.0.assessed_status(), Status::Inconclusive);
+    for step in &mut trace.0.establish {
+        step.status = Status::Established;
+    }
+    for value in [None, Some(0), Some(13)] {
+        trace.sample(
+            Saturated,
+            Diagnostic::QueueDepth {
+                node: "subject".into(),
+            },
+            value,
+        );
+        trace.0.verdict = trace.0.assessed_status();
+        let report: Evidence = serde_json::from_slice(&serde_json::to_vec(&trace.0)?)?;
+        assert_eq!(report.observe[0].value, value);
+        assert_eq!(report.verdict, Status::Passed);
+        assert_eq!(report.assessed_status(), Status::Passed);
     }
     Ok(())
 }

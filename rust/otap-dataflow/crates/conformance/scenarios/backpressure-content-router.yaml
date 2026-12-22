@@ -48,13 +48,31 @@ traffic:
   concurrency: 8
   client_retries: false
 
+establish:
+  saturated:
+    - {kind: response-held, service: slow}
+    - {kind: upstream-backlog, node: subject, minimum: 1}
+    - {kind: route-full, node: slow}
+
 expect:
   saturated:
-    - {kind: route-full, node: slow}
     - {kind: route-idle, node: healthy}
     - {kind: admission-paused, node: subject}
     - {kind: control-responsive, node: subject}
     - {kind: no-upstream-nack}
+    - {kind: no-premature-ack}
   recovered:
+    - {kind: all-inputs-acknowledged}
+    - {kind: admission-resumed, node: subject}
     - {kind: accepted-records, service: slow, delivery: exactly-once}
     - {kind: accepted-records, service: healthy, delivery: none}
+
+observe:
+  saturated:
+    - {kind: queue-depth, node: subject}
+    - {kind: queue-depth, node: slow}
+    - {kind: admitted-records, node: subject}
+    - {kind: pending-requests, service: slow}
+  recovered:
+    - {kind: recovery-duration}
+    - {kind: queue-depth, node: subject}

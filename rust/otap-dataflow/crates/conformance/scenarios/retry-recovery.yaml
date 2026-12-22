@@ -39,17 +39,26 @@ traffic:
   records: 1
   client_retries: false
 
+establish:
+  refused:
+    - {kind: transient-refusal, service: backend}
+
 expect:
-  - kind: delivery-attempts
-    service: backend
-    statuses: [503, 200]
-    same_record: true
-  - kind: accepted-records
-    service: backend
-    delivery: exactly-once
-  - kind: metric-increase
-    node: subject
-    name: processor.retry.retries.scheduled
-  - kind: metric-increase
-    node: subject
-    name: processor.retry.messages.recovered
+  recovered:
+    - kind: delivery-attempts
+      service: backend
+      statuses: [503, 200]
+      same_record: true
+    - kind: accepted-records
+      service: backend
+      delivery: exactly-once
+    - kind: metric-increase
+      node: subject
+      name: processor.retry.retries.scheduled
+    - kind: metric-increase
+      node: subject
+      name: processor.retry.messages.recovered
+
+observe:
+  recovered:
+    - {kind: export-requests, service: backend}
