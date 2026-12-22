@@ -3749,8 +3749,14 @@ fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
     assert_eq!(ring.unread_messages_from(1), 1);
 }
 
+/// Scenario: A publisher pauses inside `commit_slot` at `seq_state` after writing the slot, while a
+/// concurrent reader calls `try_read` and then `unread_messages_from`.
+/// Guarantees: The slot lock stays held until sequence bookkeeping updates, preventing any reader
+/// from observing `Ready` while `unread_messages_from` still reports zero unread.
 #[test]
 fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
+    const WAIT_DEADLINE: Duration = Duration::from_secs(5);
+
     let ring = Arc::new(FastBroadcastRing::<u64>::new(4));
     let env = |id| Envelope {
         id,
@@ -3762,66 +3768,115 @@ fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
     assert_eq!(seq, 1);
 
     // Hold `seq_state` so the publisher stalls at sequence bookkeeping inside `commit_slot`.
-    let seq_guard = ring.lock_seq_state_for_test();
-    assert_eq!(seq_guard.committed_seq(), 0);
-    assert!(seq_guard.is_seq_pending(seq));
+    let mut seq_guard = Some(ring.lock_seq_state_for_test());
+    let mut pub_handle = None;
+    let mut sub_handle = None;
 
-    let pub_started = Arc::new(AtomicBool::new(false));
-    let pub_ring = Arc::clone(&ring);
-    let pub_started_flag = Arc::clone(&pub_started);
-    let pub_handle = std::thread::spawn(move || {
-        pub_started_flag.store(true, Ordering::Release);
-        pub_ring.commit_slot(seq, env(1))
-    });
-
-    while !pub_started.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-
-    // Wait until the publisher acquires the slot lock inside `commit_slot`.
-    loop {
-        match ring.is_slot_populated_if_unlocked_for_test(seq) {
-            None => break,
-            Some(true) => {
-                panic!("slot lock was released while sequence bookkeeping was still pending")
-            }
-            Some(false) => std::thread::yield_now(),
+    let outcome: Result<(), String> = (|| {
+        let guard = seq_guard.as_ref().expect("seq_guard is held");
+        if guard.committed_seq() != 0 || !guard.is_seq_pending(seq) {
+            return Err(format!(
+                "expected seq {seq} pending with committed_seq == 0, got committed_seq={}, pending={}",
+                guard.committed_seq(),
+                guard.is_seq_pending(seq),
+            ));
         }
-    }
 
-    // Spawn a reader while `seq_state` (and the slot lock) are still held.
-    let reader_started = Arc::new(AtomicBool::new(false));
-    let reader_finished = Arc::new(AtomicBool::new(false));
-    let reader_ring = Arc::clone(&ring);
-    let reader_started_flag = Arc::clone(&reader_started);
-    let reader_finished_flag = Arc::clone(&reader_finished);
-    let sub_handle = std::thread::spawn(move || {
-        reader_started_flag.store(true, Ordering::Release);
-        let read = reader_ring.try_read(seq);
-        reader_finished_flag.store(true, Ordering::Release);
-        let unread = reader_ring.unread_messages_from(seq);
-        (read, unread)
-    });
+        let (pub_started_tx, pub_started_rx) = std::sync::mpsc::sync_channel(1);
+        let pub_ring = Arc::clone(&ring);
+        pub_handle = Some(std::thread::spawn(move || {
+            let _ = pub_started_tx.send(());
+            pub_ring.commit_slot(seq, env(1))
+        }));
 
-    while !reader_started.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
-    for _ in 0..64 {
-        assert!(
-            ring.is_slot_populated_if_unlocked_for_test(seq).is_none(),
-            "slot lock was released before sequence bookkeeping completed"
+        pub_started_rx.recv_timeout(WAIT_DEADLINE).map_err(|err| {
+            format!("publisher failed to signal start within {WAIT_DEADLINE:?}: {err}")
+        })?;
+
+        // Wait with a bounded deadline for the publisher to acquire the slot lock inside `commit_slot`.
+        let deadline = std::time::Instant::now() + WAIT_DEADLINE;
+        let mut polls = 0u32;
+        loop {
+            let slot_state = ring.is_slot_populated_if_unlocked_for_test(seq);
+            match slot_state {
+                None => break,
+                Some(true) => {
+                    return Err(
+                        "slot lock was released while sequence bookkeeping was still pending"
+                            .to_string(),
+                    );
+                }
+                Some(false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out after {WAIT_DEADLINE:?} waiting for publisher to hold slot \
+                             lock while seq_state was locked (last unlocked slot populated state: \
+                             {slot_state:?})"
+                        ));
+                    }
+                    if polls < 64 {
+                        polls += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
+        // Spawn a reader while `seq_state` (and the slot lock) are still held.
+        let (reader_started_tx, reader_started_rx) = std::sync::mpsc::sync_channel(1);
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_ring = Arc::clone(&ring);
+        let reader_finished_flag = Arc::clone(&reader_finished);
+        sub_handle = Some(std::thread::spawn(move || {
+            let _ = reader_started_tx.send(());
+            let read = reader_ring.try_read(seq);
+            reader_finished_flag.store(true, Ordering::Release);
+            let unread = reader_ring.unread_messages_from(seq);
+            (read, unread)
+        }));
+
+        reader_started_rx
+            .recv_timeout(WAIT_DEADLINE)
+            .map_err(|err| {
+                format!("reader failed to signal start within {WAIT_DEADLINE:?}: {err}")
+            })?;
+
+        for _ in 0..64 {
+            let slot_state = ring.is_slot_populated_if_unlocked_for_test(seq);
+            if slot_state.is_some() {
+                return Err(format!(
+                    "slot lock was released before sequence bookkeeping completed \
+                     (observed unlocked slot populated state: {slot_state:?})"
+                ));
+            }
+            if reader_finished.load(Ordering::Acquire) {
+                return Err(
+                    "subscriber read succeeded before sequence bookkeeping was updated".to_string(),
+                );
+            }
+            std::thread::yield_now();
+        }
+
+        Ok(())
+    })();
+
+    // Release `seq_guard` and join all spawned workers before reporting any assertion failure.
+    drop(seq_guard.take());
+    let pub_result = pub_handle.map(|h| h.join());
+    let sub_result = sub_handle.map(|h| h.join());
+
+    if let Err(err) = outcome {
+        panic!(
+            "{err} (pub_join_ok={}, sub_join_ok={})",
+            pub_result.as_ref().is_none_or(|r| r.is_ok()),
+            sub_result.as_ref().is_none_or(|r| r.is_ok()),
         );
-        assert!(
-            !reader_finished.load(Ordering::Acquire),
-            "subscriber read succeeded before sequence bookkeeping was updated"
-        );
-        std::thread::yield_now();
     }
 
-    drop(seq_guard);
-
-    assert!(pub_handle.join().unwrap());
-    let (read, unread) = sub_handle.join().unwrap();
+    assert!(pub_result.expect("publisher thread was spawned").unwrap());
+    let (read, unread) = sub_result.expect("subscriber thread was spawned").unwrap();
     assert!(matches!(read, BroadcastReadResult::Ready(e) if *e.payload == 1));
     assert_eq!(unread, 1);
 }
