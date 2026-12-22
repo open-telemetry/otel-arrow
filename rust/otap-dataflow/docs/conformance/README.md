@@ -32,6 +32,10 @@ and lost coverage. Documented inherited gaps remain visible. The command writes
 requested reports before exiting unsuccessfully for a regression. Local runs
 require the normal Rust build prerequisites. Python and Docker are unnecessary.
 
+The Linux `filelog` fixture needs a [trusted parent directory](../state-directory.md)
+for temporary checkpoints. Set `OTAP_STATE_DIR_TEST_PARENT` if the default
+(`HOME`) is unsuitable.
+
 The Linux coverage job runs this same native suite alongside the workspace
 tests so Codecov includes the paths exercised by a live deployment.
 

@@ -9,6 +9,26 @@
 # Each entry's URN supplies subject. See README.md here for fixture and asset examples.
 
 # Receivers
+- urn: urn:otel:receiver:filelog
+  requires: [linux]
+  services: [state-directory]
+  probe:
+    kind: pipeline-node
+    role: receiver
+    input: autonomous
+    connections:
+      - { from: subject, to: out }
+    expect:
+      kind: log-body
+      value: 'fixture-{{ phase }}-record'
+  prepare:
+    files:
+      app.log: { text: "fixture-{{ phase }}-record\n" }
+  config:
+    include: ['{{ dir }}/{{ phase }}/app.log']
+    start_at: beginning
+    batch: { max_records: 1 }
+    checkpoint: { id: 'fixture-{{ phase }}' }
 - urn: urn:otel:receiver:host_metrics
   probe:
     kind: pipeline-node

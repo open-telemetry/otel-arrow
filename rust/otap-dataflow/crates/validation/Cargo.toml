@@ -41,6 +41,7 @@ prost = { workspace = true }
 
 [features]
 integration-tests = []
+experimental-filelog = ["otel-arrow-dfe-core-nodes/experimental-filelog"]
 # Offline real-factory coverage; keep Azure and database features opt-in.
 akv-database-bindings = [
     "otel-arrow-dfe-contrib-extensions/azure-key-vault-user-pass-auth",

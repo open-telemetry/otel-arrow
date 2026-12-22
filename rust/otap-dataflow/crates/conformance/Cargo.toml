@@ -19,6 +19,7 @@ path = "src/main.rs"
 [features]
 default = ["crypto-ring"]
 offline-fixtures = [
+    "otel-arrow-dfe-validation/experimental-filelog",
     "otel-arrow-dfe-contrib-extensions/contrib-extensions",
     "otel-arrow-dfe-contrib-nodes/contrib-processors",
     "otel-arrow-dfe-contrib-nodes/kafka", "otel-arrow-dfe-contrib-nodes/clickhouse",

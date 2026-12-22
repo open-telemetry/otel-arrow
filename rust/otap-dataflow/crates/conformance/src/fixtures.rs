@@ -35,6 +35,7 @@ pub struct Fixture {
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
+    StateDirectory,
     Topics,
     AzureIdentity,
     Geneva,
@@ -172,6 +173,8 @@ impl Fixture {
 fn template_environment() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
+    // A final newline can be the record delimiter in a prepared input file.
+    env.set_keep_trailing_newline(true);
     env
 }
 
@@ -208,6 +211,28 @@ pub fn rendered(template: &Value, vars: impl Serialize) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Scenario: the filelog receiver switches to a different input file on change.
+    /// Guarantees: both paths contain the expected complete line, including the framing delimiter.
+    #[test]
+    fn filelog_prepares_a_complete_record_per_phase() -> Result<()> {
+        let catalog = catalog()?;
+        let fixture = &catalog["urn:otel:receiver:filelog"];
+        assert!(fixture.services.contains(&Service::StateDirectory));
+        assert_eq!(fixture.requires, ["linux"]);
+        let dir = tempfile::tempdir()?;
+        for phase in ["add", "change"] {
+            let vars = minijinja::context!(dir => dir.path(), phase);
+            fixture.prepare.install(&dir.path().join(phase), &vars)?;
+            let config = fixture.configuration(phase == "change", &vars)?;
+            let path = config["include"][0].as_str().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(path)?,
+                format!("fixture-{phase}-record\n")
+            );
+        }
+        Ok(())
+    }
 
     /// Scenario: load every catalog entry, including fixtures unavailable on this host.
     /// Guarantees: URNs are unique and each probe targets the declared component role.

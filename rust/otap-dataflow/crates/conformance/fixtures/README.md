@@ -354,6 +354,14 @@ with `impl_selection: force_mixed`, `azure-identity` for a local identity
 endpoint, and `geneva` for local Geneva endpoints. Use `requires` to declare a
 prerequisite that the environment must already provide.
 
+The experimental Linux `filelog` receiver uses `services: [state-directory]`.
+The runner provisions a private temporary directory under
+`OTAP_STATE_DIR_TEST_PARENT` or, by default, `HOME`. Choose a parent that
+meets the [engine state directory requirements](../../../docs/state-directory.md).
+Each stage prepares a complete line in a different `app.log` and selects
+that file and a separate checkpoint ID. The exported log body must match
+the stage marker. The runner removes the directory when the engine stops.
+
 ## Prepare files and assets
 
 The runner creates a temporary directory for each fixture. Before applying

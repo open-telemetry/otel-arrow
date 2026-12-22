@@ -79,7 +79,23 @@ impl FixtureSession {
         services: &MockServer,
         configure: impl FnOnce(&mut Value, &Path),
     ) -> Result<Self> {
-        let temp = tempfile::tempdir()?;
+        // The engine rejects state under shared writable ancestors such as /tmp.
+        // Keep checkpoints and inputs in the same private, per-run directory.
+        let needs_state = fixture.is_some_and(|f| f.services.contains(&Service::StateDirectory));
+        let temp = if needs_state {
+            let parent = std::env::var_os("OTAP_STATE_DIR_TEST_PARENT")
+                .or_else(|| std::env::var_os("HOME"))
+                .context("set OTAP_STATE_DIR_TEST_PARENT to a trusted directory")?;
+            let mut builder = tempfile::Builder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = builder.permissions(fs::Permissions::from_mode(0o700));
+            }
+            builder.prefix("otap-conformance-").tempdir_in(parent)?
+        } else {
+            tempfile::tempdir()?
+        };
         let header_probe = fixture.and_then(|fixture| match &fixture.probe {
             Probe::OtlpHttpHeader(probe) => Some(probe),
             _ => None,
@@ -131,6 +147,9 @@ impl FixtureSession {
         let mut config = json!({"version":"otel_dataflow/v1","engine":{"http_admin":{"bind_address":format!("127.0.0.1:{admin}")}},
         "policies":{"resources":{"core_allocation":{"type":"core_count","count":1}}},
         "groups":{"default":{"pipelines":{"main":main,"observer":observer_pipeline}}}});
+        if needs_state {
+            config["engine"]["state_dir"] = json!(temp.path().join("state"));
+        }
         if fixture.is_some_and(|f| f.services.contains(&Service::Topics)) {
             config["groups"]["default"]["topics"] = json!({"add":{"impl_selection":"force_mixed"},"change":{"impl_selection":"force_mixed"}});
         }
