@@ -107,7 +107,6 @@ The following items are out of scope for this RFC:
   routing or orchestration.
 - Adding generic grouping, windowing, or reduction syntax to OPL.
 - Allowing recursive `WASM -> OPL -> WASM` execution.
-- Supporting asynchronous WASI P3 operator exports in the first milestone.
 - Defining receiver, exporter, or extension plugin worlds.
 
 ## Guide-level explanation
@@ -603,12 +602,11 @@ against that memory cap.
 
 1. Full `WASM processor -> query engine` integration for multi-port routing.
 2. Pure scalar WASM UDFs inside OPL expressions.
-3. Asynchronous WASI P3 operator exports.
-4. Sharing an epoch ticker or Wasmtime `Engine` across cores, tracked as a
+3. Sharing an epoch ticker or Wasmtime `Engine` across cores, tracked as a
    follow-up to [PR #5222][pr-5222].
-5. Cross-core state sharing, checkpointing, or migration across live
+4. Cross-core state sharing, checkpointing, or migration across live
    reconfiguration.
-6. Receiver, exporter, and extension plugin worlds.
+5. Receiver, exporter, and extension plugin worlds.
 
 ## Future possibilities
 
