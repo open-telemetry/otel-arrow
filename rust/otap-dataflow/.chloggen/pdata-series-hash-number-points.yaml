@@ -1,9 +1,8 @@
 change_type: enhancement
 component: pdata
-note: Add reusable 128-bit attribute multiset hashing and NumberDataPoints columnar projection/mutation helpers.
+note: Add reusable 128-bit metric stream identity hashing and NumberDataPoints columnar selection/mutation helpers.
 issues: [2973, 3227]
 subtext: >-
-  Adds otap::attr_hash (AttrHasher and mix_series_hash) and otap::number_points
-  (mask-based typed slice projection and validated Arc::clone + IdBitmapPool
-  columnar mutation) in otel-arrow-dfe-pdata for sharing across native processors,
-  OPL expressions, and WASM plugins.
+  Adds otap::attr_hash (AttrHasher, MetricIdentityHasher, mix_series_hash) and
+  otap::number_points (zero-copy NumberPointSelection, flat materialization, and
+  validated Arc::clone + IdBitmapPool cascading mutation) in otel-arrow-dfe-pdata.
