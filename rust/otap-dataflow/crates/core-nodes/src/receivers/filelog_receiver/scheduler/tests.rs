@@ -3670,7 +3670,7 @@ fn pluggable_format_reassembler_end_to_end() {
         }
 
         fn retained_capacity(&self) -> usize {
-            self.buf.capacity()
+            size_of::<Self>() + self.buf.capacity()
         }
     }
 
@@ -3718,9 +3718,10 @@ fn pluggable_format_reassembler_end_to_end() {
         32,
         1,
         1,
-        FramingConfig::Reassembler(Arc::new(JoinFactory {
+        FramingConfig::reassembler(Arc::new(JoinFactory {
             fail_on_idle: false,
-        })),
+        }))
+        .unwrap(),
         eof_interval,
         flush_period,
     );
@@ -3759,7 +3760,7 @@ fn pluggable_format_reassembler_end_to_end() {
         32,
         1,
         1,
-        FramingConfig::Reassembler(Arc::new(JoinFactory { fail_on_idle: true })),
+        FramingConfig::reassembler(Arc::new(JoinFactory { fail_on_idle: true })).unwrap(),
         Duration::from_millis(200),
         Duration::from_millis(50),
     );

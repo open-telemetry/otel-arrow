@@ -6,7 +6,7 @@ use super::super::{
     framer::LineConfig,
     multiline::{GroupingMode, MultilineConfig},
     multiline_pattern::{BoundaryPattern, PatternMode},
-    reassembly::FormatReassemblerFactory,
+    reassembly::{FormatReassemblerFactory, ReassemblerConfig},
 };
 use super::*;
 use otel_arrow_dfe_filelog_checkpoint as checkpoint;
@@ -88,7 +88,7 @@ pub struct ValidatedInputs {
     line: LineConfig,
     grouping: Option<GroupingMode>,
     boundary: Option<BoundaryPattern>,
-    reassembler: Option<Arc<dyn FormatReassemblerFactory>>,
+    reassembler: Option<ReassemblerConfig>,
     max_body_bytes: usize,
     profile: checkpoint::FramingProfileParams,
     resources: ResourceEstimates,
@@ -144,10 +144,10 @@ impl ValidatedInputs {
     pub fn boundary(&self) -> Option<&BoundaryPattern> {
         self.boundary.as_ref()
     }
-    /// Optional pluggable format-level reassembler factory.
+    /// Optional validated format-level reassembler configuration.
     #[must_use]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn reassembler(&self) -> Option<&Arc<dyn FormatReassemblerFactory>> {
+    pub(crate) fn reassembler(&self) -> Option<&ReassemblerConfig> {
         self.reassembler.as_ref()
     }
     /// Maximum emitted record body size in bytes admitted into batches.
@@ -333,13 +333,17 @@ impl Config {
         } else {
             line.max_line_bytes.min(line.max_record_bytes)
         };
+        let reassembler = reassembler
+            .map(ReassemblerConfig::new)
+            .transpose()
+            .map_err(|e| ConfigError::new("framing", e.to_string()))?;
         let paths = PathPolicy::compile(&self.include, &self.exclude, base)?;
         let resources = self.resources(
             line,
             grouping,
             &paths,
             boundary.as_ref(),
-            reassembler.as_deref(),
+            reassembler.as_ref(),
             max_body_bytes,
         )?;
         #[cfg(target_os = "linux")]
@@ -580,7 +584,7 @@ impl Config {
         grouping: Option<GroupingMode>,
         paths: &PathPolicy,
         boundary: Option<&BoundaryPattern>,
-        reassembler: Option<&dyn FormatReassemblerFactory>,
+        reassembler: Option<&ReassemblerConfig>,
         max_body_bytes: usize,
     ) -> Result<ResourceEstimates, ConfigError> {
         let f = self.identity.fingerprint_bytes;
@@ -684,8 +688,7 @@ impl Config {
         .map_err(|e| ConfigError::new("checkpoint", format!("{e}; {checkpoint_inputs}")))?;
         let snapshot = checkpoint.snapshot_bytes;
         let payload = if let Some(r) = reassembler {
-            r.payload_peak_bytes()
-                .map_err(|e| ConfigError::new("framing", e.to_string()))?
+            r.payload_peak_bytes
         } else if let Some(mode) = grouping {
             MultilineConfig {
                 line,
@@ -699,7 +702,7 @@ impl Config {
                 .map_err(|e| ConfigError::new("framing", e.to_string()))?
         } as u64;
         let lookahead = if let Some(r) = reassembler {
-            r.lookahead_bytes()
+            r.lookahead_bytes
         } else if grouping.is_some() {
             // UTF-16 source uses at most two raw bytes per decoded line byte.
             line.max_line_bytes.checked_mul(2).ok_or_else(|| {

@@ -9,7 +9,7 @@
 //! state. The receiver keeps ownership of source offsets, bounded partial-state
 //! slots, timers, backpressure, and Ack-gated checkpoint persistence.
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use otel_arrow_dfe_filelog_checkpoint::ReassemblerProfile;
 use thiserror::Error;
@@ -65,8 +65,10 @@ pub trait FormatReassemblerFactory: Debug + Send + Sync {
     fn profile(&self) -> ReassemblerProfile;
 
     /// Conservative peak heap bytes retained by one reassembler instance,
-    /// including `Box<dyn FormatReassembler>` storage and internal buffers,
-    /// charged against partial-state slot admission.
+    /// including `size_of::<Self>()` for the boxed state, transient buffer
+    /// growth overlap, and the retained body capacity of one concurrently
+    /// rejected `RecordFrame`, charged against partial-state slot admission.
+    /// Must return a constant value for the lifetime of the factory.
     fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError>;
 
     /// Extra raw source-byte lookahead the receiver must retain in its source
@@ -121,9 +123,36 @@ pub trait FormatReassembler {
     /// idle at a clean record boundary.
     fn pending_source_start(&self) -> Option<u64>;
 
-    /// Heap capacity currently retained by this reassembler instance, including
-    /// its boxed state if charged in `payload_peak_bytes`.
+    /// Heap capacity currently retained by this reassembler instance,
+    /// unconditionally including `size_of::<Self>()` for its boxed state (the
+    /// scheduler's `Partial::used` accounts only for the fat pointer).
     fn retained_capacity(&self) -> usize;
+}
+
+/// Validated, frozen factory handle and resource parameters captured once at
+/// configuration time so compile-time admission and scheduler slot accounting
+/// cannot drift across repeated calls.
+#[derive(Clone, Debug)]
+pub(crate) struct ReassemblerConfig {
+    pub(crate) factory: Arc<dyn FormatReassemblerFactory>,
+    pub(crate) payload_peak_bytes: usize,
+    pub(crate) lookahead_bytes: usize,
+    pub(crate) can_fail_on_idle_completion: bool,
+}
+
+impl ReassemblerConfig {
+    /// Snapshot a factory's static resource parameters once.
+    pub(crate) fn new(factory: Arc<dyn FormatReassemblerFactory>) -> Result<Self, ReassemblyError> {
+        let payload_peak_bytes = factory.payload_peak_bytes()?;
+        let lookahead_bytes = factory.lookahead_bytes();
+        let can_fail_on_idle_completion = factory.can_fail_on_idle_completion();
+        Ok(Self {
+            factory,
+            payload_peak_bytes,
+            lookahead_bytes,
+            can_fail_on_idle_completion,
+        })
+    }
 }
 
 #[cfg(test)]

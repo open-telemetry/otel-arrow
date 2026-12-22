@@ -9,17 +9,26 @@ use crate::receivers::filelog_receiver::{
     framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
-    reassembly::{FormatReassemblerFactory, ReassemblyError},
+    reassembly::{ReassemblerConfig, ReassemblyError},
 };
 
 #[derive(Clone, Debug)]
 pub(crate) enum FramingConfig {
     Line(LineConfig),
     Multiline(MultilineConfig, BoundaryPattern),
-    Reassembler(Arc<dyn FormatReassemblerFactory>),
+    Reassembler(ReassemblerConfig),
 }
 
 impl FramingConfig {
+    #[cfg(test)]
+    pub(crate) fn reassembler(
+        factory: Arc<dyn super::super::reassembly::FormatReassemblerFactory>,
+    ) -> Result<Self, Fault> {
+        ReassemblerConfig::new(factory)
+            .map(Self::Reassembler)
+            .map_err(|_| Fault::Configuration)
+    }
+
     fn history_bytes(&self) -> Result<usize, Fault> {
         partial_state::history_bytes(self.lookahead_bytes()?).ok_or(Fault::Configuration)
     }
@@ -33,7 +42,7 @@ impl FramingConfig {
                 .max_line_bytes
                 .checked_mul(2)
                 .ok_or(Fault::Configuration),
-            Self::Reassembler(f) => Ok(f.lookahead_bytes()),
+            Self::Reassembler(c) => Ok(c.lookahead_bytes),
         }
     }
 
@@ -41,7 +50,7 @@ impl FramingConfig {
         let payload = match self {
             Self::Line(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
-            Self::Reassembler(f) => f.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
+            Self::Reassembler(c) => c.payload_peak_bytes,
         };
         partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes()?)
             .ok_or(Fault::Configuration)
@@ -81,8 +90,8 @@ impl FramingConfig {
                 MultilineFramer::new(*c, pattern.clone(), record_start(offset, initial, resume))
                     .map_err(|_| Fault::Configuration)?,
             ),
-            Self::Reassembler(factory) => Framing::Reassembler(
-                factory
+            Self::Reassembler(c) => Framing::Reassembler(
+                c.factory
                     .create(record_start(offset, initial, resume))
                     .map_err(|_| Fault::Configuration)?,
             ),
@@ -116,7 +125,7 @@ impl FramingConfig {
             Self::Multiline(c, _) => {
                 c.line.encoding != Encoding::Raw && c.line.on_decode_error == OnDecodeError::Fail
             }
-            Self::Reassembler(f) => f.can_fail_on_idle_completion(),
+            Self::Reassembler(c) => c.can_fail_on_idle_completion,
         }
     }
 }

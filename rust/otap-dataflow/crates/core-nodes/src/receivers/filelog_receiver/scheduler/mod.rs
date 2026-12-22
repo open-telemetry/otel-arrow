@@ -266,7 +266,7 @@ impl<I: ReaderIo> Scheduler<I> {
     ) -> Result<Self, Fault> {
         let config = inputs.settings();
         let framing = if let Some(reassembler) = inputs.reassembler() {
-            FramingConfig::Reassembler(Arc::clone(reassembler))
+            FramingConfig::Reassembler(reassembler.clone())
         } else {
             match inputs.grouping() {
                 Some(mode) => FramingConfig::Multiline(
