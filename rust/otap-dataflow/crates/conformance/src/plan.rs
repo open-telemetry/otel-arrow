@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Select fixtures and contracts once, then collect the same observations in either scope.
-use super::{dashboard, drain, fixtures::Fixture, live, reconfiguration, released};
+use super::{dashboard, drain, fixtures::Fixture, live, reconfiguration, released, retry_recovery};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use otel_arrow_dfe_conformance_model::{
@@ -30,14 +30,20 @@ pub(super) struct ExecutionPlan<'a> {
 }
 
 impl<'a> ExecutionPlan<'a> {
-    /// Select only the dashboard deployment for a standalone UI check.
-    pub fn embedded_ui(catalog: &'a Catalog, prerequisites: &'a BTreeSet<String>) -> Result<Self> {
+    /// Use the same deployment as the full suite without scheduling any rollout fixtures.
+    pub fn standalone(
+        id: &str,
+        catalog: &'a Catalog,
+        prerequisites: &'a BTreeSet<String>,
+    ) -> Result<Self> {
+        let scenario =
+            Scenario::standalone(id).with_context(|| format!("unknown standalone check {id}"))?;
         let (id, check) = catalog
-            .get_key_value("embedded-ui")
-            .context("embedded-ui missing from catalog")?;
+            .get_key_value(id)
+            .with_context(|| format!("{id} missing from catalog"))?;
         ensure!(
-            check.scenario == Some(Scenario::EmbeddedUi),
-            "embedded-ui requires its deployment scenario"
+            check.scenario == Some(scenario),
+            "{id} requires its deployment scenario"
         );
         Ok(Self {
             component: None,
@@ -176,6 +182,9 @@ impl<'a> ExecutionPlan<'a> {
                     }
                 }
                 Scenario::FiniteIdDrain => drain::finite_id_drain(engine).await,
+                Scenario::RetryRecovery => retry_recovery::run(engine).await.map(|summary| {
+                    let _ = observed.check_details.insert(id.to_owned(), summary);
+                }),
                 Scenario::EmbeddedUi => timeout(
                     Duration::from_secs(35),
                     dashboard::run(engine, &mut observed.ui_signals),
@@ -303,6 +312,7 @@ impl<'a> ExecutionPlan<'a> {
             operations: (!startup_only).then_some(rollout.operations),
             finding,
             behavior_checks: Default::default(),
+            check_details: observed.check_details,
             check_errors: Default::default(),
             deployment_gaps: Default::default(),
             unexercised_checks: Vec::new(),
@@ -344,6 +354,39 @@ mod tests {
     use otel_arrow_dfe_validation::{
         fanout_processor::FANOUT_PROCESSOR_URN, validation_exporter::VALIDATION_EXPORTER_URN,
     };
+
+    /// Scenario: select recovery alone, with the retry processor or in the full suite.
+    /// Guarantees: all three scopes use the same deployment, independent of live fixtures and other components.
+    #[test]
+    fn retry_recovery_is_selected_independently_of_rollout() -> Result<()> {
+        let contracts = otel_arrow_dfe_conformance_model::catalog()?;
+        let fixtures = super::super::fixtures::catalog()?;
+        let enabled = BTreeSet::new();
+        let only = ExecutionPlan::standalone("retry-recovery", &contracts, &enabled)?;
+        let full = ExecutionPlan::new(None, &contracts, &fixtures, &enabled)?;
+        let retry = ExecutionPlan::new(
+            Some("urn:otel:processor:retry"),
+            &contracts,
+            &fixtures,
+            &enabled,
+        )?;
+        let other = ExecutionPlan::new(
+            Some("urn:otel:processor:batch"),
+            &contracts,
+            &fixtures,
+            &enabled,
+        )?;
+        let has_recovery = |plan: &ExecutionPlan<'_>| {
+            plan.contracts.iter().any(|(id, contract)| {
+                *id == "retry-recovery" && contract.scenario == Some(Scenario::RetryRecovery)
+            })
+        };
+        assert!(has_recovery(&only) && has_recovery(&retry) && has_recovery(&full));
+        assert!(!has_recovery(&other));
+        assert!(only.fixtures.is_empty() && only.contracts.len() == 1);
+        assert_eq!(retry.fixtures.len(), 1);
+        Ok(())
+    }
 
     /// Scenario: an author narrows a full suite to the durable buffer processor.
     /// Guarantees: both plans select the same fixture and drain probe; the focused plan

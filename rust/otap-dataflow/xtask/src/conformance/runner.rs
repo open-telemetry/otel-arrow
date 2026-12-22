@@ -89,8 +89,8 @@ fn native_command(
     for name in &opt.prerequisites {
         let _ = cmd.args(["--with", name]);
     }
-    if opt.check == Some(Check::EmbeddedUi) {
-        let _ = cmd.args(["--check", "embedded-ui"]);
+    if let Some(Check::Deployment(id)) = &opt.check {
+        let _ = cmd.args(["--check", id]);
     }
     cmd
 }

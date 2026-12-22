@@ -59,6 +59,8 @@ struct Check<'a> {
     gap: Option<&'a otel_arrow_dfe_conformance_model::DeploymentGap>,
     error: Option<&'a String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     registry: Option<&'a RegistrySummary>,
 }
 
@@ -96,6 +98,9 @@ pub(super) fn print_component(report: &ComponentReport) {
     }
     for (id, passed) in &report.behavior_checks {
         println!("{id}: {}", if *passed { "passed" } else { "failed" });
+        if let Some(detail) = report.check_details.get(id) {
+            println!("  {detail}");
+        }
         if let Some(reason) = report.check_errors.get(id) {
             println!("{reason}");
         }
@@ -140,6 +145,7 @@ impl Report<'_> {
                 name: id,
                 passed: self.observed.checks.get(id).copied(),
                 error: self.observed.check_errors.get(id),
+                detail: self.observed.check_details.get(id),
                 registry: None,
             })
             .collect();
@@ -154,6 +160,7 @@ impl Report<'_> {
                 },
                 gap: None,
                 error: result.as_ref().err(),
+                detail: None,
                 registry: result.as_ref().ok(),
             });
         }
@@ -167,6 +174,9 @@ impl Report<'_> {
         summary.push_str("\n## Conformance checks\n\n");
         for check in &checks {
             writeln!(summary, "- **{}** {}", check.status, check.name)?;
+            if let Some(detail) = check.detail {
+                writeln!(summary, "  - {detail}")?;
+            }
             if let Some(registry) = check.registry {
                 writeln!(summary, "  - {registry}")?;
             }

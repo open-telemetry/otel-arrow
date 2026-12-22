@@ -73,7 +73,8 @@
 {% set dashboard = dashboard|default({}) %}
 {% set dashboard_only = checks|length == 1 and checks[0].name == 'embedded-ui' %}
 {% set registry_only = checks|length == 1 and checks[0].name == 'semconv' %}
-{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Semantic-convention preflight' if registry_only else 'Engine conformance' %}
+{% set retry_only = checks|length == 1 and checks[0].name == 'retry-recovery' %}
+{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Retry recovery' if retry_only else 'Semantic-convention preflight' if registry_only else 'Engine conformance' %}
 {% set gaps = checks|selectattr('gap')|list %}
 <!doctype html>
 <html lang="en">
@@ -143,7 +144,7 @@
     {% call panel('Component checks', 1 + focused.behavior_checks|length + focused.unexercised_checks|length) %}
       {{ check_row('factory-validation', 'unexercised' if focused.factory_validation is none else 'passed' if focused.factory_validation else 'failed', label='Factory configuration preflight') }}
       {% for name, observed in focused.behavior_checks|items %}
-        {{ check_row(name, 'passed' if observed else 'failed', focused.check_errors[name] if focused.check_errors) }}
+        {{ check_row(name, 'passed' if observed else 'failed', focused.check_details[name] if observed and focused.check_details else focused.check_errors[name] if focused.check_errors) }}
       {% endfor %}
       {% for name in focused.unexercised_checks %}{{ check_row(name, 'unexercised') }}{% endfor %}
     {% endcall %}
@@ -167,7 +168,7 @@
           {% if check.registry %}
             {{ check_row(check.name, check.status, check.registry.metrics ~ ' metrics, ' ~ check.registry.attribute_sets ~ ' attribute sets, ' ~ check.registry.events ~ ' events') }}
           {% else %}
-            {{ check_row(check.name, check.status, check.error) }}
+            {{ check_row(check.name, check.status, check.error or check.detail) }}
           {% endif %}
         {% endfor %}
       {% endcall %}
