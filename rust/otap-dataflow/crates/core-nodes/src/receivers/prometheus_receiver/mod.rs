@@ -4,9 +4,9 @@
 //! Prometheus scrape receiver backed by `prometheus_expfmt::arrow::ArrowDecoder`.
 //!
 //! Scrapes configured HTTP `/metrics` endpoints (static URLs and optional headless DNS service
-//! endpoints) in a one-core source pipeline and decodes Prometheus text (`0.0.4` / `1.0.0`) and
-//! OpenMetrics (`1.0.0`) payloads directly into OTAP Arrow record batches on the core's local
-//! runtime without intermediate protobuf materialization.
+//! endpoints) in a one-core source pipeline and decodes Prometheus text (`0.0.4` / `1.0.0`),
+//! OpenMetrics (`1.0.0` / `2.0.0`), and Prometheus protobuf payloads directly into OTAP Arrow
+//! record batches on the core's local runtime without intermediate protobuf materialization.
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = PROMETHEUS_RECEIVER_URN,
@@ -38,7 +38,10 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use prometheus_expfmt::arrow::{ArrowDecoder, DecodeOptions, OtapMetricRecords};
-use prometheus_expfmt::format::{Format, FormatType, response_format};
+use prometheus_expfmt::format::{
+    DEFAULT_SCRAPE_PROTOCOLS, EscapingScheme, ResolvedScrapeFormat, ScrapeProtocol, accept_header,
+    resolve_scrape_format,
+};
 use reqwest::Url;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::Value;
@@ -248,37 +251,30 @@ fn terminal_state(
     }
 }
 
-// TODO(bwplotka): Upstream scraper Accept header construction, text 1.0.0 handling, and fallback
-// Content-Type resolution to expfmt::format in https://github.com/prometheus/scrape.rs/issues/34.
 /// Resolves the HTTP `Accept` header value advertised during scrapes.
-pub(crate) fn build_accept_header(enable_open_metrics: bool) -> &'static str {
-    if enable_open_metrics {
-        "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,application/openmetrics-text;version=0.0.1;q=0.5,text/plain;version=1.0.0;escaping=allow-utf-8;q=0.4,text/plain;version=0.0.4;q=0.3"
+pub(crate) fn build_accept_header(enable_open_metrics: bool) -> String {
+    let protocols: &[ScrapeProtocol] = if enable_open_metrics {
+        DEFAULT_SCRAPE_PROTOCOLS
     } else {
-        "text/plain;version=1.0.0;escaping=allow-utf-8;q=0.5,text/plain;version=0.0.4;q=0.4"
-    }
+        &[
+            ScrapeProtocol::PrometheusText1_0_0,
+            ScrapeProtocol::PrometheusText0_0_4,
+        ]
+    };
+    accept_header(protocols, EscapingScheme::AllowUtf8)
 }
 
-// TODO(bwplotka): Replace fallback Content-Type resolution with expfmt::format scraper
-// negotiation once https://github.com/prometheus/scrape.rs/issues/34 lands.
-/// Determines the exposition [`Format`] from an HTTP `Content-Type` header.
-///
-/// Falls back to OpenMetrics 1.0 when the media type starts with `application/openmetrics-text`
-/// and to Prometheus text (`0.0.4`) when the header is missing or omits version parameters.
-pub(crate) fn resolve_response_format(content_type: Option<&str>) -> Format {
-    let Some(raw) = content_type else {
-        return Format::TEXT;
-    };
-    let fmt = response_format(raw);
-    if fmt.format_type() != FormatType::Unknown {
-        return fmt;
-    }
-    let media_type = raw.split(';').next().unwrap_or("").trim();
-    if media_type.eq_ignore_ascii_case("application/openmetrics-text") {
-        Format::OPEN_METRICS_1_0_0
-    } else {
-        Format::TEXT
-    }
+/// Determines the exposition [`prometheus_expfmt::format::Format`] from an HTTP `Content-Type`
+/// header using scraper-side resolution, falling back to Prometheus text `0.0.4` with a warning
+/// when missing or unsupported.
+pub(crate) fn resolve_response_format(content_type: Option<&str>) -> ResolvedScrapeFormat {
+    // Fallback is always `Some(...)`, so `resolve_scrape_format` cannot return `Err`.
+    resolve_scrape_format(
+        content_type,
+        Some(ScrapeProtocol::PrometheusText0_0_4),
+        true,
+    )
+    .expect("resolve_scrape_format with fallback protocol never fails")
 }
 
 // TODO(bwplotka): Construct OtapArrowRecords::Metrics through otel-arrow-dfe-pdata-views
@@ -533,7 +529,7 @@ fn override_time_unix_nano(
 struct TargetScraper {
     client: reqwest::Client,
     job_name: String,
-    accept_header: &'static str,
+    accept_header: String,
     honor_timestamps: bool,
     max_data_points_per_batch: usize,
     start_timestamp_ns: i64,
@@ -585,7 +581,7 @@ impl TargetScraper {
         let send_res = match poll_with_control(
             self.client
                 .get(target_url.clone())
-                .header(ACCEPT, self.accept_header)
+                .header(ACCEPT, self.accept_header.as_str())
                 .send(),
             ctrl_msg_recv,
             effect_handler,
@@ -627,12 +623,21 @@ impl TargetScraper {
             return ControlFlow::Continue(());
         }
 
-        let format = resolve_response_format(
+        let resolved = resolve_response_format(
             response
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|val| val.to_str().ok()),
         );
+        if let Some(warning) = resolved.warning {
+            otel_warn!(
+                "prometheus_receiver.content_type_fallback",
+                target = target_url.as_str(),
+                warning = warning.to_string(),
+                message = "falling back to Prometheus text 0.0.4 after Content-Type warning"
+            );
+        }
+        let format = resolved.format;
 
         let body_res =
             match poll_with_control(response.bytes(), ctrl_msg_recv, effect_handler, metrics).await
@@ -1037,6 +1042,7 @@ mod tests {
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::testing::round_trip::otap_to_otlp;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+    use prometheus_expfmt::format::Format;
     use std::collections::HashMap;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1275,7 +1281,8 @@ mod tests {
             resp.headers()
                 .get(CONTENT_TYPE)
                 .and_then(|val| val.to_str().ok()),
-        );
+        )
+        .format;
         let body = resp.bytes().await.expect("body reads");
         let _ = server.await;
 
@@ -1833,5 +1840,125 @@ mod tests {
             ));
             server.abort();
         });
+    }
+
+    /// Scenario: scraper HTTP negotiation builds `Accept` headers and resolves response
+    /// `Content-Type` headers across Prometheus text, OpenMetrics 1.0/2.0, protobuf, and
+    /// missing/unknown headers.
+    /// Guarantees: `build_accept_header` and `resolve_response_format` delegate to
+    /// `prometheus_expfmt::format` without warnings for supported types and fall back to text
+    /// `0.0.4` with a warning otherwise.
+    #[test]
+    fn negotiates_accept_and_resolves_scrape_formats() {
+        use prometheus_expfmt::format::FormatType;
+
+        let om_accept = build_accept_header(true);
+        assert!(om_accept.contains("application/openmetrics-text;version=1.0.0"));
+        assert!(om_accept.contains("text/plain;version=1.0.0"));
+        assert!(om_accept.contains("*/*;q="));
+
+        let text_accept = build_accept_header(false);
+        assert!(!text_accept.contains("application/openmetrics-text"));
+        assert!(text_accept.contains("text/plain;version=1.0.0"));
+        assert!(text_accept.contains("text/plain;version=0.0.4"));
+
+        for (header, expected_type) in [
+            ("text/plain; version=0.0.4", FormatType::TextPlain),
+            (
+                "text/plain; version=1.0.0; escaping=allow-utf-8",
+                FormatType::TextPlain,
+            ),
+            (
+                "application/openmetrics-text; version=1.0.0",
+                FormatType::OpenMetrics,
+            ),
+            (
+                "application/openmetrics-text; version=2.0.0",
+                FormatType::OpenMetrics,
+            ),
+            (
+                "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited",
+                FormatType::ProtoDelim,
+            ),
+        ] {
+            let resolved = resolve_response_format(Some(header));
+            assert_eq!(
+                resolved.format.format_type(),
+                expected_type,
+                "header={header}"
+            );
+            assert!(resolved.warning.is_none(), "header={header}");
+        }
+
+        for missing_or_unknown in [None, Some(""), Some("application/json")] {
+            let resolved = resolve_response_format(missing_or_unknown);
+            assert_eq!(resolved.format, Format::TEXT);
+            assert!(resolved.warning.is_some(), "header={missing_or_unknown:?}");
+        }
+    }
+
+    /// Scenario: a target serves an OpenMetrics 2.0 payload with a counter (`st@`) and an integer
+    /// native histogram.
+    /// Guarantees: `resolve_response_format` + `ArrowDecoder` + `records_to_otap` produces valid
+    /// OTAP batches that round-trip into OTLP `Sum` and `ExponentialHistogram` metrics.
+    #[test]
+    fn decodes_openmetrics_2_0_native_histogram_to_otap_and_otlp() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::metric::Data;
+
+        let payload = concat!(
+            "# TYPE requests counter\n",
+            "requests{method=\"GET\"} 42 st@1700000000\n",
+            "# TYPE latency histogram\n",
+            "latency{service=\"api\"} {schema:0,count:3,sum:2.5,zero_count:1,zero_threshold:0.001,positive_spans:[0:2],positive_buckets:[1,1]} st@1700000000\n",
+            "# EOF\n",
+        );
+
+        let resolved = resolve_response_format(Some(
+            "application/openmetrics-text; version=2.0.0; charset=utf-8",
+        ));
+        assert!(resolved.warning.is_none());
+
+        let mut decoder = ArrowDecoder::new();
+        let scrape_ts_ms = 1_700_000_005_000_i64;
+        let opts = DecodeOptions::new().with_timestamp_ms(scrape_ts_ms);
+        let decoded = decoder
+            .decode(payload.as_bytes(), &resolved.format, &opts)
+            .expect("OpenMetrics 2.0 decode succeeds");
+        assert_eq!(decoded.num_metrics(), 2);
+        assert_eq!(decoded.num_data_points(), 2);
+
+        let otap = records_to_otap(&decoded, true, scrape_ts_ms).expect("records_to_otap succeeds");
+        let OtlpProtoMessage::Metrics(metrics_data) = otap_to_otlp(&otap) else {
+            panic!("expected OtlpProtoMessage::Metrics");
+        };
+
+        let mut saw_sum = false;
+        let mut saw_exp_hist = false;
+        for metric in metrics_data
+            .resource_metrics
+            .iter()
+            .flat_map(|rm| &rm.scope_metrics)
+            .flat_map(|sm| &sm.metrics)
+        {
+            match metric.data.as_ref().expect("metric data") {
+                Data::Sum(sum) => {
+                    saw_sum = true;
+                    assert_eq!(sum.data_points.len(), 1);
+                    assert_eq!(
+                        sum.data_points[0].start_time_unix_nano,
+                        1_700_000_000_000_000_000
+                    );
+                }
+                Data::ExponentialHistogram(hist) => {
+                    saw_exp_hist = true;
+                    assert_eq!(hist.data_points.len(), 1);
+                    assert_eq!(hist.data_points[0].count, 3);
+                    assert_eq!(hist.data_points[0].zero_count, 1);
+                }
+                other => panic!("unexpected metric data variant: {other:?}"),
+            }
+        }
+        assert!(saw_sum, "expected decoded Sum metric");
+        assert!(saw_exp_hist, "expected decoded ExponentialHistogram metric");
     }
 }
