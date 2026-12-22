@@ -682,9 +682,12 @@ mod tests {
         let doc: toml::Table = toml::from_str(&cargo).expect("Cargo.toml parses");
         let patches = doc["patch"]["crates-io"].as_table().expect("patch table");
         assert_eq!(patches.len(), 1);
+        // Compared as paths: Windows rewrites the separators.
         assert_eq!(
-            patches["otel-arrow-dfe-pdata-views"]["path"].as_str(),
-            Some(&*dir.path().join("crates/pdata-views").to_string_lossy())
+            patches["otel-arrow-dfe-pdata-views"]["path"]
+                .as_str()
+                .map(Path::new),
+            Some(&*dir.path().join("crates/pdata-views"))
         );
 
         let (plain, _) =
