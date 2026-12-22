@@ -4047,3 +4047,145 @@ fn reassembler_advanced_false_with_work_fails_closed() {
         assert_eq!(partial.history_end, 0);
     }
 }
+
+/// Scenario: A multi-step idle completion with can_fail_on_idle_completion emits a valid frame with complete=false and fails on the following step.
+/// Guarantees: Scheduler flushes and pauses on the open batch containing the first frame before invoking the failing second complete_partial(Idle) call.
+#[test]
+fn reassembler_multistep_idle_completion_flushes_before_failing_step() {
+    use super::super::{
+        config::FileMetadata,
+        decoder::SourceRange,
+        framer::{LineBody, PartialCompletion},
+        multiline::{RecordCompletion, RecordEnding, RecordFrame, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct MultiStepFailFactory;
+    struct MultiStepFailReassembler {
+        pending: bool,
+        step: u8,
+    }
+    impl FormatReassembler for MultiStepFailReassembler {
+        fn next(&mut self, _offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            if input.is_empty() {
+                return Ok(RecordStep {
+                    consumed: 0,
+                    frame: None,
+                    advanced: false,
+                });
+            }
+            self.pending = true;
+            Ok(RecordStep {
+                consumed: input.len(),
+                frame: None,
+                advanced: true,
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            assert_eq!(reason, PartialCompletion::Idle);
+            self.step += 1;
+            if self.step == 1 {
+                Ok(RecordCompletion {
+                    frame: Some(RecordFrame {
+                        body: LineBody::Text("first".into()),
+                        body_range: SourceRange { start: 0, end: 5 },
+                        frame_range: SourceRange { start: 0, end: 6 },
+                        ending: RecordEnding::FormatBoundary,
+                        pattern_not_matched: false,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    complete: false,
+                })
+            } else {
+                Err(ReassemblyError::Format("second step failed".into()))
+            }
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            self.pending.then_some(if self.step == 0 { 0 } else { 6 })
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for MultiStepFailFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "multi-fail-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn lookahead_bytes(&self) -> usize {
+            16
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn can_fail_on_idle_completion(&self) -> bool {
+            true
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(MultiStepFailReassembler {
+                pending: false,
+                step: 0,
+            }))
+        }
+    }
+
+    let mut s = scheduler_with_timers(
+        &[b"first\nbad"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(MultiStepFailFactory)).unwrap(),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = batcher(&s, Rc::clone(&clock), 1024, FileMetadata::None);
+    while s.deadlines.is_empty() {
+        let turn = s.turn(t0, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+
+    let due = t0 + Duration::from_millis(50);
+    clock.set(due);
+    let paused = s.turn(due, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(paused.reason, Reason::Paused), "{paused:?}");
+    let sealed = sink.builder.retained().expect("first idle frame sealed");
+    assert_eq!(sealed.record_count, 1);
+    let applied = sealed.progress.clone();
+    assert_eq!(applied[0].new_committed_offset, 6);
+    sink.builder.release_applied(&applied, due).unwrap();
+    s.resume_sink();
+
+    let failed = s.turn(due, permission(), &mut sink, Waker::noop(), || false);
+    assert!(
+        matches!(
+            failed.reason,
+            Reason::Framing(FramingFailure::Reassembler(ReassemblyError::Format(_)))
+        ),
+        "{failed:?}"
+    );
+}

@@ -1238,6 +1238,11 @@ impl<I: ReaderIo> Scheduler<I> {
             }
             if reader.idle_completing || !reader.needs_input {
                 let (frame, error, advanced, completed_idle) = if reader.idle_completing {
+                    if self.framing.fails_on_decode_error() && sink.flush() == Flow::Stop {
+                        // Resolve records buffered by a prior completion step or a peer
+                        // reader across a yield before the next step can fail.
+                        break Ok(Reason::Paused);
+                    }
                     turn.steps += 1;
                     let step = reader.partial.as_mut().expect("slot").complete_partial(
                         super::framer::PartialCompletion::Idle,
