@@ -284,12 +284,12 @@ impl TraceMatchProperties {
                 resource_ids,
                 num_spans,
             )?;
-            span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+            span_mask = Some(mode.fold(span_mask, criterion)?);
         }
 
         if !self.span_names.is_empty() {
             let criterion = self.get_span_filter(spans)?;
-            span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+            span_mask = Some(mode.fold(span_mask, criterion)?);
         }
 
         if !self.span_attributes.is_empty() {
@@ -300,7 +300,7 @@ impl TraceMatchProperties {
                 span_ids,
                 num_spans,
             )?;
-            span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+            span_mask = Some(mode.fold(span_mask, criterion)?);
         }
 
         let mut events = None;
@@ -311,13 +311,13 @@ impl TraceMatchProperties {
                 if mode == MatchMode::All {
                     let criterion =
                         spans_with_matching_children(span_events, span_ids, &event_matches)?;
-                    span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+                    span_mask = Some(mode.fold(span_mask, criterion)?);
                 }
                 events = Some(event_matches);
             } else if mode == MatchMode::All {
                 // No events exist, so no span can own a matching event.
                 let criterion = BooleanArray::from(BooleanBuffer::new_unset(num_spans));
-                span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+                span_mask = Some(mode.fold(span_mask, criterion)?);
             }
         }
 
@@ -334,12 +334,12 @@ impl TraceMatchProperties {
                 if mode == MatchMode::All {
                     let criterion =
                         spans_with_matching_children(span_links, span_ids, &link_matches)?;
-                    span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+                    span_mask = Some(mode.fold(span_mask, criterion)?);
                 }
                 links = Some(link_matches);
             } else if mode == MatchMode::All {
                 let criterion = BooleanArray::from(BooleanBuffer::new_unset(num_spans));
-                span_mask = Some(mode.fold(span_mask, criterion, num_spans)?);
+                span_mask = Some(mode.fold(span_mask, criterion)?);
             }
         }
 
@@ -364,7 +364,7 @@ impl TraceMatchProperties {
 
         if !self.event_names.is_empty() {
             let criterion = self.get_span_event_filter(span_events)?;
-            matched = Some(mode.fold(matched, criterion, num_events)?);
+            matched = Some(mode.fold(matched, criterion)?);
         }
 
         if !self.event_attributes.is_empty() {
@@ -375,7 +375,7 @@ impl TraceMatchProperties {
                 span_events.column_by_name(consts::ID),
                 num_events,
             )?;
-            matched = Some(mode.fold(matched, criterion, num_events)?);
+            matched = Some(mode.fold(matched, criterion)?);
         }
 
         Ok(matched.unwrap_or_else(|| mode.empty(num_events)))

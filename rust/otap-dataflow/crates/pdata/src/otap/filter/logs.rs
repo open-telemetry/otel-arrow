@@ -157,7 +157,7 @@ impl LogMatchProperties {
             .get(ArrowPayloadType::Logs)
             .ok_or_else(|| Error::LogRecordNotFound {})?;
         let num_logs = log_records.num_rows();
-        let mut matched = mode.empty(num_logs);
+        let mut matched: Option<BooleanArray> = None;
 
         if !self.resource_attributes.is_empty() {
             let resource_ids = get_optional_array_from_struct_array_from_record_batch(
@@ -171,14 +171,15 @@ impl LogMatchProperties {
                 resource_ids,
                 num_logs,
             )?;
-            matched = mode.combine(&matched, &criterion)?;
+            matched = Some(mode.fold(matched, criterion)?);
         }
 
         if !self.bodies.is_empty()
             || !self.severity_texts.is_empty()
             || self.severity_number.is_some()
         {
-            matched = mode.combine(&matched, &self.get_log_record_filter(log_records)?)?;
+            let criterion = self.get_log_record_filter(log_records)?;
+            matched = Some(mode.fold(matched, criterion)?);
         }
 
         if !self.record_attributes.is_empty() {
@@ -189,10 +190,10 @@ impl LogMatchProperties {
                 log_records.column_by_name(consts::ID),
                 num_logs,
             )?;
-            matched = mode.combine(&matched, &criterion)?;
+            matched = Some(mode.fold(matched, criterion)?);
         }
 
-        Ok(matched)
+        Ok(matched.unwrap_or_else(|| mode.empty(num_logs)))
     }
 
     /// Creates a booleanarray that will filter a log record record batch based on the

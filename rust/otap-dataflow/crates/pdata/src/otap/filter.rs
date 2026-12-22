@@ -1146,20 +1146,13 @@ impl MatchMode {
         combined.map_err(|e| Error::ColumnLengthMismatch { source: e })
     }
 
-    /// Fold one criterion into an optional running match, seeding the running
-    /// match with [`empty`](Self::empty) on the first criterion. This avoids
-    /// allocating the seed mask when the rule configures no criteria.
-    fn fold(
-        self,
-        matched: Option<BooleanArray>,
-        criterion: BooleanArray,
-        num_records: usize,
-    ) -> Result<BooleanArray> {
+    /// Fold one criterion into an optional running match. The first criterion
+    /// becomes the running match as-is (combining it with
+    /// [`empty`](Self::empty) would be the identity), so no seed mask is
+    /// allocated.
+    fn fold(self, matched: Option<BooleanArray>, criterion: BooleanArray) -> Result<BooleanArray> {
         match matched {
-            None => {
-                debug_assert_eq!(criterion.len(), num_records);
-                self.combine(&self.empty(num_records), &criterion)
-            }
+            None => Ok(criterion),
             Some(matched) => self.combine(&matched, &criterion),
         }
     }

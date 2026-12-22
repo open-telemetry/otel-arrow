@@ -19,4 +19,4 @@ issues: [5181]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Exclude rules on attributes dropped records that had no attributes at all, and spans without events were dropped whenever another span in the batch had events, even for rules with no event criteria.
+  Exclude rules on attributes dropped records with no attributes, and spans without events were dropped when another span in the batch had events. Exclude rules on event_names, event_attributes, or link_attributes now remove only the matching events or links and keep the span.
