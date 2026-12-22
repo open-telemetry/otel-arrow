@@ -80,6 +80,50 @@ fn success(_: &[&Candidate]) -> Result<Option<Duration>, Infallible> {
     Ok(Some(Duration::from_secs(12)))
 }
 
+/// Scenario: One retained offer is deferred while both neighbors are admitted in the same transaction.
+/// Guarantees: The next pass offers only the deferred locator, with its original discovery time and a fresh token.
+#[test]
+fn grouped_registration_preserves_deferred_age() {
+    let mut r = reconciler(3);
+    let paths = [(1, "/a"), (2, "/b"), (3, "/c")];
+    begin(&mut r, 1);
+    for (id, path) in paths {
+        observe(&mut r, id, path, false);
+    }
+    assert!(finish(&mut r).complete);
+    let deferred = token(&r, 2);
+    r.acknowledge(
+        deferred,
+        IdentityFeedback::Deferred,
+        Duration::from_secs(11),
+    )
+    .unwrap();
+    let changes = r
+        .offers()
+        .unwrap()
+        .map(|offer| {
+            let inode = offer.candidate.locator.inode;
+            AdmissionChange {
+                token: offer.token,
+                file: file(inode, inode, offer.candidate.path.to_str().unwrap(), true),
+                replace_id: None,
+            }
+        })
+        .collect();
+    assert!(r.admit_batch(changes, success).unwrap());
+    begin(&mut r, 2);
+    for (id, path) in paths {
+        observe(&mut r, id, path, false);
+    }
+    let _ = finish(&mut r);
+    let mut offers = r.offers().unwrap();
+    let retry = offers.next().unwrap();
+    assert_eq!(retry.candidate.locator, locator(2));
+    assert_eq!(retry.candidate.first_seen, Duration::from_secs(10));
+    assert_ne!(retry.token, deferred);
+    assert!(offers.next().is_none());
+}
+
 /// Scenario: One member of a group fails preflight, followed by a valid group using those same offers.
 /// Guarantees: No durable callback or tracking mutation occurs on rejection; success publishes and acknowledges all members together.
 #[test]

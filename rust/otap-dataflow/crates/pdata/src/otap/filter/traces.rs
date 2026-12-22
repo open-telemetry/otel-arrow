@@ -782,6 +782,100 @@ mod test {
         assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
     }
 
+    /// Scenario: One exclude filter runs over two batches built from the same two
+    /// span templates (one matching `url.path=/health`, one not), repeated a
+    /// different number of times. Each span has exactly one attribute and no
+    /// events, so only the batch size differs. The small batch stays below
+    /// ID_COLUMN_LENGTH_MIN_THRESHOLD attribute rows; the large batch crosses it
+    /// while keeping matches rare (<= ID_SET_MAX_LENGTH_THRESHOLD and
+    /// <= IDS_PERCENTAGE_MAX_THRESHOLD), which selects the id-filter fast path.
+    /// Guarantees: Filtering does not depend on batch size: in both batches
+    /// exactly the matching spans are removed and every other span is kept.
+    #[test]
+    fn test_filter_exclude_span_attribute_same_result_for_any_batch_size() {
+        use crate::otap::filter::{
+            ID_COLUMN_LENGTH_MIN_THRESHOLD, ID_SET_MAX_LENGTH_THRESHOLD,
+            IDS_PERCENTAGE_MAX_THRESHOLD, ValueMatcher,
+        };
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            vec![AttrMatcher {
+                key: "url.path".into(),
+                value: ValueMatcher::String(Pattern::Exact("/health".into())),
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let matching = Span::build()
+            .name("health")
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/health"),
+            )])
+            .finish();
+        let non_matching = Span::build()
+            .name("work")
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/foo"),
+            )])
+            .finish();
+
+        // Returns (spans consumed, spans removed) for a batch of repeated templates.
+        let run = |num_matching: usize, num_non_matching: usize| -> (u64, u64) {
+            let spans: Vec<Span> = std::iter::repeat_n(non_matching.clone(), num_non_matching)
+                .chain(std::iter::repeat_n(matching.clone(), num_matching))
+                .collect();
+            let traces_data = TracesData {
+                resource_spans: vec![ResourceSpans {
+                    scope_spans: vec![ScopeSpans {
+                        spans,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(traces_data));
+            input.decode_transport_optimized_ids().unwrap();
+            let (_, consumed, removed) = filter.filter(input).unwrap();
+            (consumed, removed)
+        };
+
+        // Small batch: well below the fast-path threshold.
+        const SMALL_MATCHING: usize = 10;
+        const SMALL_NON_MATCHING: usize = 90;
+        // Large batch: above the threshold, with matches still rare enough to
+        // select the fast path.
+        const LARGE_MATCHING: usize = 10;
+        let large_non_matching = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let large_total = LARGE_MATCHING + large_non_matching;
+        const { assert!(SMALL_MATCHING + SMALL_NON_MATCHING < ID_COLUMN_LENGTH_MIN_THRESHOLD) };
+        const { assert!(LARGE_MATCHING <= ID_SET_MAX_LENGTH_THRESHOLD) };
+        assert!(LARGE_MATCHING as f64 / large_total as f64 <= IDS_PERCENTAGE_MAX_THRESHOLD);
+
+        let (small_consumed, small_removed) = run(SMALL_MATCHING, SMALL_NON_MATCHING);
+        let (large_consumed, large_removed) = run(LARGE_MATCHING, large_non_matching);
+        assert_eq!(small_consumed, (SMALL_MATCHING + SMALL_NON_MATCHING) as u64);
+        assert_eq!(large_consumed, large_total as u64);
+
+        // Spans kept after filtering, (small batch, large batch).
+        let kept = (
+            small_consumed - small_removed,
+            large_consumed - large_removed,
+        );
+        assert_eq!(
+            kept,
+            (SMALL_NON_MATCHING as u64, large_non_matching as u64),
+            "spans kept (small batch, large batch)"
+        );
+    }
+
     /// Scenario: A trace filter has neither an include nor an exclude rule.
     /// Guarantees: All spans pass through and the reported filtered count is zero.
     #[test]

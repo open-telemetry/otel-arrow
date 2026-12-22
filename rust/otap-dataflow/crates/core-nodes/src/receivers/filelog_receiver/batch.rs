@@ -178,7 +178,7 @@ pub struct Record {
     /// Original primitive output, including ranges and continuation.
     pub frame: Frame,
     /// Evidence at the frame's resulting frontier.
-    pub guard: cp::CommittedFrontierGuard,
+    pub frontier: cp::CommittedFrontierWindow,
     /// Wall-clock timestamp captured when this frame becomes ready.
     pub observed_time_unix_nano: u64,
     /// Selected metadata at acceptance; later path updates cannot rewrite it.
@@ -210,6 +210,7 @@ impl Record {
         let range = self.frame.range();
         let body = self.frame.body_range();
         if range.start >= range.end
+            || self.frontier.end_offset() != range.end
             || body.start < range.start
             || body.end > range.end
             || body.start > body.end
@@ -391,6 +392,9 @@ pub struct BatchBuilder {
     logs: LogsRecordBatchBuilder,
     attrs: StrKeysAttributesRecordBatchBuilder<u16, KnownKeyArrayBuilder<14>>,
     progress: Vec<cp::UpdateProgress>,
+    frontiers: Vec<cp::CommittedFrontierWindow>,
+    #[cfg(test)]
+    guard_computations: usize,
     provenance: Vec<Provenance>,
     spare_progress: Vec<cp::UpdateProgress>,
     spare_provenance: Vec<Provenance>,
@@ -426,6 +430,9 @@ impl BatchBuilder {
             logs: LogsRecordBatchBuilder::new(),
             attrs: StrKeysAttributesRecordBatchBuilder::new_with_known_keys(&ATTRIBUTE_KEYS),
             progress: Vec::new(),
+            frontiers: Vec::new(),
+            #[cfg(test)]
+            guard_computations: 0,
             provenance: Vec::new(),
             spare_progress: Vec::new(),
             spare_provenance: Vec::new(),
@@ -643,7 +650,7 @@ impl BatchBuilder {
             if !self.is_full()
                 && let Some(carry) = self.carry.take()
             {
-                self.append(&carry, size, now);
+                self.append(carry, size, now);
                 if self.count == self.max_records || self.bytes == self.max_bytes {
                     let _ = self.seal();
                 }
@@ -654,7 +661,7 @@ impl BatchBuilder {
                 Flow::Continue
             });
         }
-        self.append(&record, size, now);
+        self.append(record, size, now);
         if self.count == self.max_records || self.bytes == self.max_bytes {
             // The frame is already in Arrow storage, so a failed seal is reported via failure().
             let _ = self.seal();
@@ -673,6 +680,26 @@ impl BatchBuilder {
         }
         if self.is_full() || self.count == 0 {
             return Ok(());
+        }
+        if self.frontiers.len() != self.progress.len()
+            || self
+                .frontiers
+                .iter()
+                .zip(&self.progress)
+                .any(|(frontier, progress)| frontier.end_offset() != progress.new_committed_offset)
+        {
+            return self.fail(BatchError::Progress);
+        }
+        for index in 0..self.frontiers.len() {
+            let guard = match self.frontiers[index].guard() {
+                Ok(guard) => guard,
+                Err(_) => return self.fail(BatchError::Progress),
+            };
+            self.progress[index].new_committed_frontier_guard = guard;
+            #[cfg(test)]
+            {
+                self.guard_computations += 1;
+            }
         }
         let result = self.finish_records();
         let records = match result {
@@ -706,6 +733,7 @@ impl BatchBuilder {
                 }
             }
         }
+        self.frontiers.clear();
         self.retained.push_back(Batch {
             records,
             progress,
@@ -756,7 +784,7 @@ impl BatchBuilder {
         drop(batch);
         if let Some(record) = self.carry.take() {
             let size = record.logical_size()?;
-            self.append(&record, size, now);
+            self.append(record, size, now);
             if self.count == self.max_records || self.bytes == self.max_bytes {
                 self.seal()?;
             }
@@ -809,7 +837,7 @@ impl BatchBuilder {
         }
     }
 
-    fn append(&mut self, record: &Record, size: u64, now: Instant) {
+    fn append(&mut self, record: Record, size: u64, now: Instant) {
         let id = self.count as u16;
         self.logs.append_id(Some(id));
         self.logs.append_time_unix_nano(0);
@@ -893,7 +921,7 @@ impl BatchBuilder {
         if let Some(&index) = self.indices.get(&record.file_id) {
             let p = &mut self.progress[index];
             p.new_committed_offset = range.end;
-            p.new_committed_frontier_guard = record.guard;
+            self.frontiers[index] = record.frontier;
             p.new_framing_resume = record.frame.resume();
             p.new_last_seen_time_unix_nano = p
                 .new_last_seen_time_unix_nano
@@ -905,11 +933,13 @@ impl BatchBuilder {
                 expected_committed_offset: range.start,
                 expected_file_epoch: record.epoch,
                 new_committed_offset: range.end,
-                new_committed_frontier_guard: record.guard,
+                // Filled from the latest exact boundary when this batch is sealed.
+                new_committed_frontier_guard: cp::CommittedFrontierGuard::empty(),
                 new_framing_resume: record.frame.resume(),
                 new_last_seen_time_unix_nano: record.observed_time_unix_nano,
                 finalize: false,
             });
+            self.frontiers.push(record.frontier);
         }
         if self.count == 0 {
             self.deadline = now.checked_add(self.flush_period);

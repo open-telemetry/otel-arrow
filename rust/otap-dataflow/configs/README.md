@@ -19,6 +19,12 @@ Generates logs, metrics, and traces and writes each signal to an exclusive OTLP
 JSON Lines file under `/tmp` using the experimental file exporter. The resolved
 filenames include the signal, core ID, and deployment generation.
 
+### `trafficgen-file-replay.yaml`
+
+Replays logs, metrics, and traces recorded by the OpenTelemetry Collector file
+exporter from `/tmp/otel-capture`, with current timestamps, at 1000 items per
+second in a loop.
+
 ### `internal-telemetry-logs.yaml`
 
 Routes only the engine's own logs through the Internal Telemetry System:
