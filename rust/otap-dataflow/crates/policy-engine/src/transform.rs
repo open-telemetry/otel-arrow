@@ -122,11 +122,10 @@ enum OrigBody<'a> {
         sa: &'a StructArray,
         arrays: AnyValueArrays<'a>,
     },
-    StrCol(StringArrayAccessor<'a>),
 }
 
 /// Zero-copy sparse overlay editor for `logs.body`, borrowing untouched rows from the input batch
-/// and writing directly into lazy Arrow builders when rebuilding.
+/// and writing directly into `LogsBodyBuilder` when rebuilding.
 struct BodyEditor<'a> {
     orig: OrigBody<'a>,
     num_rows: usize,
@@ -139,18 +138,15 @@ impl<'a> BodyEditor<'a> {
         let orig = match root.column_by_name(consts::BODY) {
             None => OrigBody::Absent,
             Some(col) => {
-                if let Some(sa) = col.as_any().downcast_ref::<StructArray>() {
-                    let arrays = AnyValueArrays::try_from(sa)
-                        .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
-                    OrigBody::Struct { sa, arrays }
-                } else if let Ok(acc) = StringArrayAccessor::try_new(col) {
-                    OrigBody::StrCol(acc)
-                } else {
+                let Some(sa) = col.as_any().downcast_ref::<StructArray>() else {
                     return Err(PolicyError::Evaluation(format!(
                         "unsupported logs.body column data type: {:?}",
                         col.data_type()
                     )));
-                }
+                };
+                let arrays = AnyValueArrays::try_from(sa)
+                    .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+                OrigBody::Struct { sa, arrays }
             }
         };
         Ok(Self {
@@ -193,7 +189,6 @@ impl<'a> BodyEditor<'a> {
                     ) => true,
                 }
             }
-            OrigBody::StrCol(acc) => acc.str_at(row).is_some_and(|s| !s.is_empty()),
         }
     }
 
@@ -222,7 +217,6 @@ impl<'a> BodyEditor<'a> {
                     .filter(|s| !s.is_empty())
                     .map(Cow::Borrowed)
             }
-            OrigBody::StrCol(acc) => acc.str_at(row).filter(|s| !s.is_empty()).map(Cow::Borrowed),
         }
     }
 
@@ -312,13 +306,6 @@ impl<'a> BodyEditor<'a> {
                             }
                             Ok(AttributeValueType::Empty) | Err(_) => builder.append_null(),
                         }
-                    }
-                }
-                OrigBody::StrCol(acc) => {
-                    if let Some(s) = acc.str_at(r) {
-                        builder.append_str(s.as_bytes());
-                    } else {
-                        builder.append_null();
                     }
                 }
             }

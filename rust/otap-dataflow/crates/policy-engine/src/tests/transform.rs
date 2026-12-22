@@ -1100,7 +1100,7 @@ fn test_cbor_fail_open_redaction_overflow_and_schema_errors() {
     assert_str(&overflow_out, Body, 0, &huge_body);
     assert_str(&overflow_out, Body, 1, &huge_repl);
 
-    // Unsupported root column types rejected cleanly by root editors, while String body and Int64 severity are accepted.
+    // Unsupported root column types (including non-Struct `logs.body`) are rejected cleanly.
     let bad_body = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
             consts::BODY,
@@ -1121,7 +1121,7 @@ fn test_cbor_fail_open_redaction_overflow_and_schema_errors() {
         vec![Arc::new(StringArray::from(vec![Some("ok")]))],
     )
     .unwrap();
-    assert!(validate_root_editors_for_test(&str_body, true, false, false).is_ok());
+    assert!(validate_root_editors_for_test(&str_body, true, false, false).is_err());
 
     let bad_sev_text = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
