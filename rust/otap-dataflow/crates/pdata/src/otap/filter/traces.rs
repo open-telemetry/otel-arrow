@@ -11,12 +11,14 @@ use crate::otap::error::{Error, Result};
 use crate::otap::filter::{
     AttrMatcher, IdBitmapPool, MatchMode, Pattern, combine_masks, filter_otap_batch,
     nulls_to_false, parents_with_matching_attrs, records_with_matching_resource,
+    selected_child_rows,
 };
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts;
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::filter_record_batch;
+use arrow::datatypes::UInt32Type;
 
 /// Compiled filter that describes the overall requirements used to filter traces.
 #[derive(Debug, Clone)]
@@ -167,15 +169,23 @@ impl TraceFilter {
             exclude.as_ref().and_then(|m| m.links.as_ref()),
         )?;
 
-        // Pre-prune event and link rows by their own criteria before the parent
-        // propagation. filter_otap_batch then removes events/links of dropped
-        // spans and their attributes.
+        // Pre-prune event and link rows (and their attributes) by their own
+        // criteria before the parent propagation. filter_otap_batch then
+        // removes events/links of dropped spans and their attributes.
         prune_child_rows(
             &mut traces_payload,
             ArrowPayloadType::SpanEvents,
+            ArrowPayloadType::SpanEventAttrs,
             event_keep,
+            pool,
         )?;
-        prune_child_rows(&mut traces_payload, ArrowPayloadType::SpanLinks, link_keep)?;
+        prune_child_rows(
+            &mut traces_payload,
+            ArrowPayloadType::SpanLinks,
+            ArrowPayloadType::SpanLinkAttrs,
+            link_keep,
+            pool,
+        )?;
 
         let filtered_count = num_spans as u64 - span_filter.true_count() as u64;
         let filtered = filter_otap_batch(&span_filter, &traces_payload, pool)?;
@@ -200,12 +210,20 @@ fn row_keep_mask(
     Ok(keep)
 }
 
-/// Applies a row-level keep mask to a child batch in place, if the batch and the
-/// mask are both present. A no-op when the mask keeps every row.
+/// Applies a row-level keep mask to a child batch (events or links) in place,
+/// along with its attribute batch, if the batch and the mask are both present.
+/// A no-op when the mask keeps every row.
+///
+/// The attribute batch is pruned here because `filter_otap_batch` only
+/// propagates removals from the root; when every span survives it returns the
+/// payload unchanged and would leave attributes of the pruned rows behind.
+/// Batches left with no rows are removed rather than stored empty.
 fn prune_child_rows(
     payload: &mut OtapArrowRecords,
     payload_type: ArrowPayloadType,
+    attrs_payload_type: ArrowPayloadType,
     keep: Option<BooleanArray>,
+    pool: &mut IdBitmapPool,
 ) -> Result<()> {
     let Some(keep) = keep else {
         return Ok(());
@@ -216,13 +234,46 @@ fn prune_child_rows(
     if keep.false_count() == 0 {
         return Ok(());
     }
+
+    let pruned_attrs = match payload.get(attrs_payload_type) {
+        Some(attrs) => {
+            let mut bitmap = pool.acquire();
+            let selection = selected_child_rows::<UInt32Type>(
+                batch,
+                attrs,
+                attrs_payload_type,
+                &keep,
+                &mut bitmap,
+            );
+            pool.release(bitmap);
+            let selection = selection?;
+            Some(
+                filter_record_batch(attrs, &selection)
+                    .map_err(|e| Error::ColumnLengthMismatch { source: e })?,
+            )
+        }
+        None => None,
+    };
     let pruned =
         filter_record_batch(batch, &keep).map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-    // Safety: removing rows from a valid child batch yields a valid child batch.
-    payload
-        .set(payload_type, pruned)
-        .expect("filter did not change validity");
+
+    set_or_remove(payload, payload_type, pruned);
+    if let Some(pruned_attrs) = pruned_attrs {
+        set_or_remove(payload, attrs_payload_type, pruned_attrs);
+    }
     Ok(())
+}
+
+/// Stores a pruned child batch, or removes the payload type when no rows remain.
+fn set_or_remove(payload: &mut OtapArrowRecords, payload_type: ArrowPayloadType, rb: RecordBatch) {
+    if rb.num_rows() == 0 {
+        let _ = payload.remove(payload_type);
+    } else {
+        // Safety: removing rows from a valid child batch yields a valid child batch.
+        payload
+            .set(payload_type, rb)
+            .expect("filter did not change validity");
+    }
 }
 
 impl TraceMatchProperties {
@@ -1161,6 +1212,180 @@ mod test {
             }],
         }));
         assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
+
+        // Checked directly on OTAP: OTLP conversion hides dangling attribute rows.
+        assert_attrs_reference_children(
+            &result,
+            ArrowPayloadType::SpanLinks,
+            ArrowPayloadType::SpanLinkAttrs,
+            1,
+        );
+    }
+
+    /// Collects a u32 (possibly dictionary-encoded) id column as plain values.
+    fn u32_column(rb: &RecordBatch, name: &str) -> Vec<u32> {
+        use arrow::array::AsArray;
+        let col = rb.column_by_name(name).expect("id column present");
+        let col = arrow::compute::cast(col, &arrow::datatypes::DataType::UInt32).unwrap();
+        col.as_primitive::<UInt32Type>()
+            .iter()
+            .map(|v| v.expect("non-null id"))
+            .collect()
+    }
+
+    /// Asserts the attribute batch has `expected_rows` rows and every row's
+    /// `parent_id` references a row that still exists in the child batch.
+    fn assert_attrs_reference_children(
+        result: &OtapArrowRecords,
+        child_type: ArrowPayloadType,
+        attrs_type: ArrowPayloadType,
+        expected_rows: usize,
+    ) {
+        let attrs = result.get(attrs_type).expect("attribute batch present");
+        assert_eq!(attrs.num_rows(), expected_rows);
+        let child = result.get(child_type).expect("child batch present");
+        let child_ids = u32_column(child, consts::ID);
+        for parent_id in u32_column(attrs, consts::PARENT_ID) {
+            assert!(
+                child_ids.contains(&parent_id),
+                "attribute parent_id {parent_id} has no matching {child_type:?} row"
+            );
+        }
+    }
+
+    /// Scenario: A single span has two events that each carry one attribute,
+    /// and an exclude rule matches one event by name, so every span survives.
+    /// Guarantees: The pruned event's attribute row is removed from the
+    /// SpanEventAttrs batch and every remaining attribute row references a
+    /// surviving event, even though no span is dropped.
+    #[test]
+    fn test_filter_exclude_event_name_prunes_event_attrs_when_all_spans_kept() {
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use crate::proto::opentelemetry::trace::v1::span::Event;
+
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Pattern::many_exact(&["B"]),
+            Vec::new(),
+            Vec::new(),
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let event = |name: &str| {
+            Event::build()
+                .name(name)
+                .attributes(vec![KeyValue::new("event", AnyValue::new_string(name))])
+                .finish()
+        };
+        let span = Span::build()
+            .name("span_1")
+            .events(vec![event("A"), event("B")])
+            .finish();
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![span],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+        input.decode_transport_optimized_ids().unwrap();
+        assert_eq!(
+            input
+                .get(ArrowPayloadType::SpanEventAttrs)
+                .unwrap()
+                .num_rows(),
+            2
+        );
+        let (result, _, spans_filtered) = filter.filter(input, &mut IdBitmapPool::new()).unwrap();
+        assert_eq!(spans_filtered, 0);
+
+        assert_eq!(
+            result.get(ArrowPayloadType::SpanEvents).unwrap().num_rows(),
+            1
+        );
+        assert_attrs_reference_children(
+            &result,
+            ArrowPayloadType::SpanEvents,
+            ArrowPayloadType::SpanEventAttrs,
+            1,
+        );
+    }
+
+    /// Scenario: A span's only events and links all match an exclude rule's
+    /// event-name and link-attribute criteria, and every one carries an
+    /// attribute, so the span survives with no events or links.
+    /// Guarantees: The SpanEvents, SpanEventAttrs, SpanLinks, and SpanLinkAttrs
+    /// batches are removed entirely rather than left empty or holding
+    /// attributes of pruned rows, and the span itself is kept.
+    #[test]
+    fn test_filter_exclude_prunes_all_events_and_links_removes_attr_batches() {
+        use crate::otap::filter::ValueMatcher;
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use crate::proto::opentelemetry::trace::v1::span::{Event, Link};
+
+        let exclude = TraceMatchProperties::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Pattern::many_exact(&["B"]),
+            Vec::new(),
+            vec![AttrMatcher {
+                key: "tier".into(),
+                value: ValueMatcher::String(Pattern::Exact("external".into())),
+            }],
+        );
+        let filter = TraceFilter::new(None, Some(exclude));
+
+        let span = Span::build()
+            .name("span_1")
+            .events(vec![
+                Event::build()
+                    .name("B")
+                    .attributes(vec![KeyValue::new("k", AnyValue::new_string("v"))])
+                    .finish(),
+            ])
+            .links(vec![
+                Link::build()
+                    .trace_id([1u8; 16])
+                    .span_id([1u8; 8])
+                    .attributes(vec![KeyValue::new(
+                        "tier",
+                        AnyValue::new_string("external"),
+                    )])
+                    .finish(),
+            ])
+            .finish();
+
+        let mut input = otlp_to_otap(&OtlpProtoMessage::Traces(TracesData {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![span],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+        input.decode_transport_optimized_ids().unwrap();
+        let (result, _, spans_filtered) = filter.filter(input, &mut IdBitmapPool::new()).unwrap();
+        assert_eq!(spans_filtered, 0);
+
+        assert_eq!(result.get(ArrowPayloadType::Spans).unwrap().num_rows(), 1);
+        for payload_type in [
+            ArrowPayloadType::SpanEvents,
+            ArrowPayloadType::SpanEventAttrs,
+            ArrowPayloadType::SpanLinks,
+            ArrowPayloadType::SpanLinkAttrs,
+        ] {
+            assert!(
+                result.get(payload_type).is_none(),
+                "{payload_type:?} should be removed"
+            );
+        }
     }
 
     /// Scenario: Both include and exclude rules configure event name criteria.
