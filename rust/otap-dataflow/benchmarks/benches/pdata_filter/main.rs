@@ -340,7 +340,7 @@ fn bench_traces_filter(c: &mut Criterion) {
         None,
     );
 
-    // Drop spans with an exception event (a fifth of the batch).
+    // Remove exception events (present on a fifth of the spans); spans are kept.
     let exclude = TraceMatchProperties::new(
         Vec::new(),
         Vec::new(),

@@ -140,21 +140,11 @@ impl TraceFilter {
         // only spans it matched; exclude drops spans it matched. Event and link
         // criteria already fed into the include span mask (presence required),
         // but never into the exclude span mask (prune only).
-        let mut keep: Option<BooleanArray> = None;
-        if let Some(include) = &include
-            && let Some(spans) = &include.spans
-        {
-            keep = Some(spans.clone());
-        }
-        if let Some(exclude) = &exclude
-            && let Some(spans) = &exclude.spans
-        {
-            let not_excluded = arrow::compute::not(spans)
-                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            keep = Some(combine_masks(keep, not_excluded)?);
-        }
-        let span_filter =
-            keep.unwrap_or_else(|| BooleanArray::from(BooleanBuffer::new_set(num_spans)));
+        let span_filter = row_keep_mask(
+            include.as_ref().and_then(|m| m.spans.as_ref()),
+            exclude.as_ref().and_then(|m| m.spans.as_ref()),
+        )?
+        .unwrap_or_else(|| BooleanArray::from(BooleanBuffer::new_set(num_spans)));
         debug_assert_eq!(span_filter.len(), num_spans);
 
         // Row-level keep masks for events and links: keep events the include rule
