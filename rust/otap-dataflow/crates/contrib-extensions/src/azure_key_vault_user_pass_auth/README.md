@@ -116,10 +116,9 @@ Later vault updates, expiry, deletion, or disablement do **not** refresh or
 revoke the cached pair, nor replace a healthy database session.
 
 Readiness means a valid pair is available, **not** that a database accepted it.
-The metric set `extension.azure_key_vault_user_pass_auth` reports acquisition
-successes/failures, complete credential publications, and successful acquisition
-latency in milliseconds, separately from database receiver telemetry. These
-follow the shared provider's existing metrics contract.
+Credential acquisitions and acquisition duration in seconds are reported
+separately from database receiver telemetry via the shared `extension.auth`
+metric set (see [Metrics](#metrics)).
 
 Shared `azure_key_vault.acquisition_failed` events carry only a bounded stage
 (`identity`, `client`, `username`, `password`, `acquisition`) and failure category.
@@ -158,11 +157,12 @@ file-backed provider features. Existing root database feature bundles also
 register the file provider for backward compatibility; this does not make AKV
 use it or permit fallback.
 
-Enable exactly one workspace crypto provider: `crypto-ring`, `crypto-aws-lc`,
-`crypto-openssl` (Linux), or `crypto-symcrypt` (Windows). Azure dependencies keep
-default crypto features disabled and reuse the selected provider. SQL Server's
-existing native TLS transport is separate. The shared Azure SDK packages are
-published preview versions, not a product/FIPS qualification claim.
+Enable exactly one workspace crypto provider.
+Azure dependencies keep default crypto features disabled and reuse the selected
+provider. SQL Server's existing native TLS transport is separate. The shared
+Azure SDK packages are published preview versions, not a product/FIPS
+qualification claim.
+Learn more about [crypto features](../../../../docs/crypto.md).
 
 ## Validation and live qualification
 
@@ -209,3 +209,13 @@ For each database, an authorized operator must:
    row and checkpoint evidence, failure/reconnect evidence, and pass/fail/blocked
    status. Do not infer combined AKV qualification from file-provider database
    fixtures or standalone SDK tests.
+
+## Metrics
+
+The `extension.auth` telemetry scope records (with
+`extension.type="urn:otel:extension:azure_key_vault_user_pass_auth"`):
+
+- `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
+  unit `{acquisition}`.
+- `duration`: Acquisition duration in seconds partitioned by `outcome`
+  (`s`, min/max/sum/count).

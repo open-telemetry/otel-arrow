@@ -1924,27 +1924,24 @@ fn create_upsert_attrs_values_buffer_from_iter<
 where
     u32: From<T::Native>,
 {
-    let mut upsert_attr_parent_ids = vec![
-        T::Native::default();
+    // update_parent_id_set may hold IDs absent from all_parent_id_set (e.g. resources with no
+    // logs), so the insert count is only estimated here; push instead of indexing.
+    let mut upsert_attr_parent_ids = Vec::with_capacity(
         update_parent_id_col.len()
-            + (all_parent_id_set.len() - update_parent_id_set.len())
-                as usize
-    ];
-    let mut curr_idx = 0;
+            + all_parent_id_set
+                .len()
+                .saturating_sub(update_parent_id_set.len()) as usize,
+    );
 
     // insert all the IDs to upsert first, which will be those from the existing parent_id column
-    for id in update_parent_id_col.flatten() {
-        upsert_attr_parent_ids[curr_idx] = id;
-        curr_idx += 1
-    }
+    upsert_attr_parent_ids.extend(update_parent_id_col.flatten());
 
     for id in all_parent_id_set.iter() {
         if update_parent_id_set.contains(id) {
             continue;
         }
 
-        upsert_attr_parent_ids[curr_idx] = T::Native::usize_as(id as usize);
-        curr_idx += 1;
+        upsert_attr_parent_ids.push(T::Native::usize_as(id as usize));
     }
 
     ScalarBuffer::from(upsert_attr_parent_ids)
@@ -5748,6 +5745,48 @@ mod test {
         assert_eq!(
             resource.attributes,
             vec![KeyValue::new("y", AnyValue::new_string("b")),]
+        );
+    }
+
+    /// Scenario: resources with no logs carry the target attribute while the only populated
+    /// resource lacks it (#5147), so more resources have the key than appear in the logs batch.
+    /// Guarantees: the assignment does not underflow or index out of bounds, and the populated
+    /// resource receives the attribute.
+    #[tokio::test]
+    async fn test_upsert_resource_attribute_with_empty_resources() {
+        let empty_with_x = |v: &str| {
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("x", AnyValue::new_string(v))])
+                    .finish(),
+                vec![],
+            )
+        };
+        let logs_data = LogsData::new(vec![
+            empty_with_x("a0"),
+            empty_with_x("a1"),
+            ResourceLogs::new(
+                Resource::build().finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![LogRecord::build().finish()],
+                )],
+            ),
+        ]);
+
+        let query = "logs | extend resource.attributes[\"x\"] = \"b\"";
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+
+        let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
+        let result = pipeline.execute(input).await.unwrap();
+        let OtlpProtoMessage::Logs(result_logs_data) = otap_to_otlp(&result) else {
+            panic!("invalid signal type");
+        };
+        let resource = result_logs_data.resource_logs.last().unwrap();
+        assert_eq!(
+            resource.resource.as_ref().unwrap().attributes,
+            vec![KeyValue::new("x", AnyValue::new_string("b"))]
         );
     }
 

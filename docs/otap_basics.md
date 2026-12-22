@@ -16,7 +16,7 @@ while reading this document or vice versa:
 This document does not revisit the motivations of technology choices like Apache
 Arrow in detail. For that information, the following may be helpful:
 
-- [OTEP 0156: Columnar Encoding](https://github.com/open-telemetry/oteps/blob/main/text/0156-columnar-encoding.md)
+- [OTEP 0156: Columnar Encoding](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/0156-columnar-encoding.md)
 - [OTAP Validation Process](https://github.com/open-telemetry/otel-arrow/blob/main/docs/validation_process.md)
 - [OTAP Benchmarks](https://github.com/open-telemetry/otel-arrow/blob/main/docs/benchmarks.md)
 - F5 Journey with Arrow

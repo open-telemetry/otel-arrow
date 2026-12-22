@@ -41,7 +41,8 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
 ## Apply repository policy
 
 - Triage records decisions; native Status records progress. Use the actual
-  Project fields, not invented `triage:*` labels. Blank Triage is not Accepted.
+  Project fields, not invented `triage:*` labels. Blank Triage means awaiting
+  a decision, not Accepted.
 - Priority uses the organization issue field (Urgent, High, Medium, Low), not
   legacy Project Status priority values. Base it on impact and urgency, not age.
 - Type is the native issue type, not a label. Select the live supported type
@@ -79,9 +80,9 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
   value for each field, retaining justified existing values. Do not invent
   options or certainty; explain missing evidence and when leaving a field
   unset is appropriate.
-- End with **Next action:** a concrete recommendation and reason. Use policy
-  values: Needs information for missing reporter details, Needs decision for
-  unresolved scope/acceptance. If recommending Needs discussion, name the
+- End with **Next action:** a concrete recommendation and reason. Recommend
+  blank Triage for unresolved scope/acceptance or Needs information for missing
+  reporter details. If recommending Needs discussion, name the
   blocking question and appropriate audience. For partial fixes, name the
   remaining work and appropriate existing state.
 - If investigation is incomplete, recommend the verification needed rather

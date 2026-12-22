@@ -963,6 +963,10 @@ attributes:
   type: string
   stability: development
   brief: Extension unique identifier within its host scope.
+- key: extension.type
+  type: string
+  stability: development
+  brief: Registered extension type URN (for example, `urn:otel:extension:gcp_auth`).
 - key: extension.variant
   type: string
   stability: development
@@ -1018,6 +1022,10 @@ attributes:
   type: string
   stability: development
   brief: The file value recorded by OTAP Dataflow internal telemetry.
+- key: file_id
+  type: string
+  stability: development
+  brief: The opaque checkpoint file identity encoded as 32 hexadecimal characters.
 - key: file_size
   type: int
   stability: development
@@ -1026,6 +1034,18 @@ attributes:
   type: string
   stability: development
   brief: The file_type value recorded by OTAP Dataflow internal telemetry.
+- key: filelog_lease_owner
+  type: string
+  stability: development
+  brief: The bounded checkpoint ID of the Filelog receiver holding the locator lease.
+- key: filelog_lease_requester
+  type: string
+  stability: development
+  brief: The bounded checkpoint ID of the Filelog receiver requesting the locator lease.
+- key: filelog_locator
+  type: string
+  stability: development
+  brief: The local device and inode identifying a Filelog source, separated by a colon.
 - key: first
   type: string
   stability: development
@@ -1034,6 +1054,10 @@ attributes:
   type: string
   stability: development
   brief: The first_cursor value recorded by OTAP Dataflow internal telemetry.
+- key: first_line
+  type: int
+  stability: development
+  brief: The line number of the first line that was skipped in a file.
 - key: flow.id
   type: string
   stability: development
@@ -1197,6 +1221,10 @@ attributes:
   type: int
   stability: development
   brief: The input_items value recorded by OTAP Dataflow internal telemetry.
+- key: instance
+  type: string
+  stability: development
+  brief: The pipeline group, pipeline ID, core, and deployment generation of the targeted instance.
 - key: interval
   type: string
   stability: development
@@ -2317,6 +2345,10 @@ attributes:
   type: int
   stability: development
   brief: The size_hint value recorded by OTAP Dataflow internal telemetry.
+- key: skipped
+  type: int
+  stability: development
+  brief: The number of lines that were skipped in a file.
 - key: skipped_expired
   type: int
   stability: development

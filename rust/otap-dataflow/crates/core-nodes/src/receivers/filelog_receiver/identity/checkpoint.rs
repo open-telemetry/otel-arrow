@@ -245,28 +245,31 @@ impl IdentityOwner {
             .tracked_limit
             .checked_sub(self.store.state()?.records().len())
             .ok_or(IdentityError::BatchCapacity)?;
-        let mut selection = AdmissionSelection {
-            ready: Vec::with_capacity(plans.len()),
-            needs_capacity: Vec::new(),
-        };
-        for plan in plans {
-            self.validate_plan(&plan)?;
-            if matches!(
-                plan.decision(),
-                Decision::Register {
-                    superseded: None,
-                    ..
-                }
-            ) {
-                if remaining == 0 {
-                    selection.needs_capacity.push(plan);
-                    continue;
-                }
-                remaining -= 1;
-            }
-            selection.ready.push(plan);
+        for plan in &plans {
+            self.validate_plan(plan)?;
         }
-        Ok(selection)
+        let mut ready = plans;
+        let needs_capacity = ready
+            .extract_if(.., |plan| {
+                if matches!(
+                    plan.decision(),
+                    Decision::Register {
+                        superseded: None,
+                        ..
+                    }
+                ) {
+                    if remaining == 0 {
+                        return true;
+                    }
+                    remaining -= 1;
+                }
+                false
+            })
+            .collect();
+        Ok(AdmissionSelection {
+            ready,
+            needs_capacity,
+        })
     }
 
     /// Commit one preflighted admission. On `PendingWrite` the owner, not the caller,
