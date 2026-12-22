@@ -12,18 +12,17 @@ use std::ops::BitOr;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
-    TimestampNanosecondArray, UInt16Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray,
+    UInt16Array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt16Type, UInt32Type};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
 use arrow::error::ArrowError;
-use xxhash_rust::xxh3::xxh3_128;
 
 use crate::OtapArrowRecords;
-use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor, get_required_array};
+use crate::arrays::{NullableArrayAccessor, get_required_array};
 use crate::error::Error as PdataError;
-use crate::otap::attr_hash::{AttrHash, AttrHasher, mix_series_hash};
+use crate::otap::attr_hash::{AttrHasher, MetricIdentityHasher, mix_series_hash};
 use crate::otap::filter::{ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool};
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts;
@@ -104,16 +103,16 @@ pub struct NumberPointMutation {
 /// Reusable scratch buffers for [`project_number_points_with_masks`].
 #[derive(Debug, Default)]
 pub struct NumberPointScratch {
-    res_attr_hasher: AttrHasher,
+    metric_hasher: MetricIdentityHasher,
     dp_attr_hasher: AttrHasher,
-    eligible_slots: Vec<Option<(AttrHash, u128)>>,
+    eligible_slots: Vec<bool>,
     populated_ids: Vec<u16>,
 }
 
 impl NumberPointScratch {
     fn clear_slots(&mut self) {
         for id in self.populated_ids.drain(..) {
-            self.eligible_slots[id as usize] = None;
+            self.eligible_slots[id as usize] = false;
         }
     }
 }
@@ -131,10 +130,15 @@ pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
     for pt in [
         ArrowPayloadType::UnivariateMetrics,
         ArrowPayloadType::ResourceAttrs,
+        ArrowPayloadType::ScopeAttrs,
+        ArrowPayloadType::MetricAttrs,
         ArrowPayloadType::NumberDataPoints,
         ArrowPayloadType::NumberDpAttrs,
         ArrowPayloadType::NumberDpExemplars,
         ArrowPayloadType::NumberDpExemplarAttrs,
+        ArrowPayloadType::SummaryDataPoints,
+        ArrowPayloadType::HistogramDataPoints,
+        ArrowPayloadType::ExpHistogramDataPoints,
     ] {
         let Some(rb) = records.get(pt) else {
             continue;
@@ -147,13 +151,16 @@ pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
                 return false;
             }
         }
-        if pt == ArrowPayloadType::UnivariateMetrics
-            && let Ok(idx) = schema.index_of(consts::RESOURCE)
-            && let DataType::Struct(fields) = schema.field(idx).data_type()
-            && let Some(id_f) = fields.iter().find(|f| f.name() == consts::ID)
-            && !is_plain_field(id_f)
-        {
-            return false;
+        if pt == ArrowPayloadType::UnivariateMetrics {
+            for struct_col in [consts::RESOURCE, consts::SCOPE] {
+                if let Ok(idx) = schema.index_of(struct_col)
+                    && let DataType::Struct(fields) = schema.field(idx).data_type()
+                    && let Some(id_f) = fields.iter().find(|f| f.name() == consts::ID)
+                    && !is_plain_field(id_f)
+                {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -225,78 +232,42 @@ pub fn project_number_points_with_masks(
     let want_start = fields.contains(NumberPointFields::START_TIME_UNIX_NANO);
     let want_value = fields.contains(NumberPointFields::VALUE);
 
-    scratch.clear_slots();
     if want_hash {
-        scratch
-            .res_attr_hasher
-            .populate::<UInt16Type>(records.get(ArrowPayloadType::ResourceAttrs))?;
-    }
-
-    let m_ids = get_required_array(metrics_rb, consts::ID)?
-        .as_any()
-        .downcast_ref::<UInt16Array>()
-        .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
-            name: consts::ID.into(),
-            actual: DataType::Null,
-            expect: DataType::UInt16,
-        })?;
-    let m_names = want_hash
-        .then(|| {
-            get_required_array(metrics_rb, consts::NAME)
-                .and_then(MaybeDictArrayAccessor::<StringArray>::try_new)
-        })
-        .transpose()?;
-    let res_struct = want_hash
-        .then(|| {
-            metrics_rb
-                .column_by_name(consts::RESOURCE)
-                .and_then(|c| c.as_any().downcast_ref::<StructArray>())
-        })
-        .flatten();
-    let res_ids = res_struct
-        .and_then(|s| s.column_by_name(consts::ID))
-        .and_then(|c| c.as_any().downcast_ref::<UInt16Array>());
-
-    for row in 0..metrics_rb.num_rows() {
-        let metric_ok = metric_mask.is_none_or(|m| m.is_valid(row) && m.value(row));
-        if !metric_ok || !m_ids.is_valid(row) {
-            continue;
+        scratch.metric_hasher.populate(records, metric_mask)?;
+        if scratch.metric_hasher.is_empty() {
+            return Ok(NumberPointSlice::default());
         }
-        let metric_id = m_ids.value(row);
-        let idx = metric_id as usize;
-        if idx >= MAX_DENSE_METRIC_ID {
-            continue;
-        }
-        let (res_hash, name_hash) = if want_hash {
-            let rh = if res_struct.is_none_or(|s| s.is_valid(row))
-                && let Some(r_ids) = res_ids
-                && r_ids.is_valid(row)
-            {
-                scratch.res_attr_hasher.get(u32::from(r_ids.value(row)))
-            } else {
-                [0, 0]
-            };
-            let name = m_names.as_ref().and_then(|n| n.str_at(row)).unwrap_or("");
-            (rh, xxh3_128(name.as_bytes()))
-        } else {
-            ([0, 0], 0)
-        };
-        if idx >= scratch.eligible_slots.len() {
-            let next_len = (idx + 1).next_power_of_two().min(MAX_DENSE_METRIC_ID);
-            scratch.eligible_slots.resize(next_len, None);
-        }
-        scratch.eligible_slots[idx] = Some((res_hash, name_hash));
-        scratch.populated_ids.push(metric_id);
-    }
-
-    if scratch.populated_ids.is_empty() {
-        return Ok(NumberPointSlice::default());
-    }
-
-    if want_hash {
         scratch
             .dp_attr_hasher
             .populate::<UInt32Type>(records.get(ArrowPayloadType::NumberDpAttrs))?;
+    } else {
+        scratch.clear_slots();
+        let id_arr = get_required_array(metrics_rb, consts::ID)?;
+        let m_ids = id_arr
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+                name: consts::ID.into(),
+                actual: id_arr.data_type().clone(),
+                expect: DataType::UInt16,
+            })?;
+        for row in 0..metrics_rb.num_rows() {
+            let metric_ok = metric_mask.is_none_or(|m| m.is_valid(row) && m.value(row));
+            if !metric_ok || !m_ids.is_valid(row) {
+                continue;
+            }
+            let metric_id = m_ids.value(row);
+            let idx = metric_id as usize;
+            if idx >= scratch.eligible_slots.len() {
+                let next_len = (idx + 1).next_power_of_two().min(MAX_DENSE_METRIC_ID);
+                scratch.eligible_slots.resize(next_len, false);
+            }
+            scratch.eligible_slots[idx] = true;
+            scratch.populated_ids.push(metric_id);
+        }
+        if scratch.populated_ids.is_empty() {
+            return Ok(NumberPointSlice::default());
+        }
     }
 
     let num_rows = dp_rb.num_rows();
@@ -358,9 +329,22 @@ pub fn project_number_points_with_masks(
         if !parent_ids.is_valid(row) {
             continue;
         }
-        let pid = parent_ids.value(row) as usize;
-        let Some((res_hash, name_hash)) = scratch.eligible_slots.get(pid).copied().flatten() else {
-            continue;
+        let pid = parent_ids.value(row);
+        let metric_hash = if want_hash {
+            let Some(h) = scratch.metric_hasher.get(pid) else {
+                continue;
+            };
+            h
+        } else {
+            if !scratch
+                .eligible_slots
+                .get(pid as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            [0, 0]
         };
         if dp_mask.is_some_and(|m| !m.is_valid(row) || !m.value(row)) {
             continue;
@@ -372,7 +356,7 @@ pub fn project_number_points_with_masks(
                 .as_ref()
                 .and_then(|c| c.value_at(row))
                 .map_or([0, 0], |id| scratch.dp_attr_hasher.get(id));
-            let (lo, hi) = mix_series_hash(res_hash, name_hash, dp_hash);
+            let (lo, hi) = mix_series_hash(metric_hash, dp_hash);
             series_hash_lo.push(lo);
             series_hash_hi.push(hi);
         }
@@ -911,5 +895,94 @@ mod tests {
         assert!(out.get(ArrowPayloadType::NumberDpAttrs).is_none());
         assert!(out.get(ArrowPayloadType::UnivariateMetrics).is_none());
         assert!(out.get(ArrowPayloadType::ResourceAttrs).is_none());
+    }
+
+    /// Scenario: Two NumberDataPoints share the same resource attributes, metric name, and
+    /// datapoint attributes, but belong to different instrumentation scopes or metric units.
+    /// Guarantees: Projected series hashes distinguish them rather than colliding on name alone.
+    #[test]
+    fn project_series_hash_distinguishes_scope_and_unit() {
+        let dp = || {
+            NumberDataPoint::build()
+                .time_unix_nano(1_000u64)
+                .attributes(vec![KeyValue::new("k", AnyValue::new_string("v"))])
+                .value_int(1)
+                .finish()
+        };
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::build()
+                .attributes(vec![KeyValue::new("svc", AnyValue::new_string("api"))])
+                .finish(),
+            vec![
+                ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-a")
+                        .version("1.0")
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("requests")
+                            .unit("1")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                        Metric::build()
+                            .name("requests")
+                            .unit("ms")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                    ],
+                ),
+                ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-b")
+                        .version("1.0")
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("requests")
+                            .unit("1")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                    ],
+                ),
+            ],
+        )]);
+
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut scratch = NumberPointScratch::default();
+        let slice = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH,
+            &mut scratch,
+        )
+        .expect("project");
+
+        assert_eq!(slice.row_indices.len(), 3);
+        let s0 = (slice.series_hash_lo[0], slice.series_hash_hi[0]);
+        let s1 = (slice.series_hash_lo[1], slice.series_hash_hi[1]);
+        let s2 = (slice.series_hash_lo[2], slice.series_hash_hi[2]);
+        assert_ne!(
+            s0, s1,
+            "different units must produce distinct series hashes"
+        );
+        assert_ne!(
+            s0, s2,
+            "different scopes must produce distinct series hashes"
+        );
+        assert_ne!(s1, s2);
     }
 }

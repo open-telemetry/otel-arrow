@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Order-independent 128-bit multiset attribute hashing over OTAP attribute
-//! record batches (`AttrHasher`) and series-identity mixing (`mix_series_hash`).
+//! record batches (`AttrHasher`) and reconciled OpenTelemetry metric stream
+//! identity hashing (`MetricIdentityHasher`, `mix_metric_identity`,
+//! `mix_series_hash`).
 
+use crate::OtapArrowRecords;
 use crate::arrays::{
     ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, get_required_array,
 };
@@ -14,13 +17,16 @@ use crate::cbor::{
 };
 use crate::error::Error as PdataError;
 use crate::otlp::attributes::AttributeValueType;
+use crate::otlp::metrics::MetricType;
+use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts;
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, Float64Array, Int64Array,
-    PrimitiveArray, RecordBatch, StringArray, UInt8Array,
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, DictionaryArray, Float64Array, Int32Array,
+    Int64Array, PrimitiveArray, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, UInt8Type, UInt16Type};
+use arrow::error::ArrowError;
 use hashbrown::HashMap;
 use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
@@ -618,19 +624,362 @@ fn fill_str_hashes(vals: &StringArray, out: &mut Vec<u128>) {
     }
 }
 
-/// Mix a resource attribute hash, a metric name hash, and a datapoint attribute
-/// hash into a stable 128-bit `(lo, hi)` series identity.
+/// Normalize `(metric_type, aggregation_temporality, is_monotonic)` to match
+/// OpenTelemetry Metrics Data Model stream identity (and
+/// `temporal_reaggregation_processor::identity`):
+/// - `Sum`: preserves `aggregation_temporality` and `is_monotonic`.
+/// - `Histogram` and `ExponentialHistogram`: preserves `aggregation_temporality`
+///   and normalizes `is_monotonic` to `true`.
+/// - `Gauge`, `Summary`, and other types: normalizes `aggregation_temporality` to
+///   `0` (`Unspecified`) and `is_monotonic` to `false`.
 #[inline]
 #[must_use]
-pub fn mix_series_hash(res: AttrHash, metric_name_hash: u128, dp: AttrHash) -> (u64, u64) {
-    let mut buf = [0u8; 48];
-    buf[0..8].copy_from_slice(&res[0].to_le_bytes());
-    buf[8..16].copy_from_slice(&res[1].to_le_bytes());
-    buf[16..32].copy_from_slice(&metric_name_hash.to_le_bytes());
-    buf[32..40].copy_from_slice(&dp[0].to_le_bytes());
-    buf[40..48].copy_from_slice(&dp[1].to_le_bytes());
+pub fn normalize_metric_type_info(
+    metric_type: u8,
+    aggregation_temporality: i32,
+    is_monotonic: bool,
+) -> (u8, u8, bool) {
+    match MetricType::try_from(metric_type) {
+        Ok(MetricType::Sum) => (
+            metric_type,
+            u8::try_from(aggregation_temporality).unwrap_or(0),
+            is_monotonic,
+        ),
+        Ok(MetricType::Histogram | MetricType::ExponentialHistogram) => (
+            metric_type,
+            u8::try_from(aggregation_temporality).unwrap_or(0),
+            true,
+        ),
+        _ => (metric_type, 0, false),
+    }
+}
+
+/// Pre-hashed metric-level identity components (resource, instrumentation scope,
+/// and metric descriptor), excluding data-point attributes.
+///
+/// Aligns with the OpenTelemetry Metrics Data Model stream identity definition:
+/// resource attributes, scope name/version/attributes, metric name, unit, metric
+/// type, normalized monotonicity, and normalized aggregation temporality.
+/// Non-identifying metadata (`description`, `schema_url`, `Metric.metadata`) is
+/// intentionally excluded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetricIdentityHashes {
+    /// 128-bit multiset hash of resource attributes.
+    pub resource_attrs: AttrHash,
+    /// 128-bit multiset hash of instrumentation scope attributes.
+    pub scope_attrs: AttrHash,
+    /// 128-bit `xxh3_128` hash of scope name (`xxh3_128(b"")` when absent).
+    pub scope_name_hash: u128,
+    /// 128-bit `xxh3_128` hash of scope version (`xxh3_128(b"")` when absent).
+    pub scope_version_hash: u128,
+    /// 128-bit `xxh3_128` hash of metric name (`xxh3_128(b"")` when absent).
+    pub metric_name_hash: u128,
+    /// 128-bit `xxh3_128` hash of metric unit (`xxh3_128(b"")` when absent).
+    pub metric_unit_hash: u128,
+    /// OTAP `MetricType` discriminant.
+    pub metric_type: u8,
+    /// OTAP `AggregationTemporality` discriminant (normalized by [`mix_metric_identity`]).
+    pub aggregation_temporality: i32,
+    /// Sum monotonicity flag (normalized by [`mix_metric_identity`]).
+    pub is_monotonic: bool,
+}
+
+impl MetricIdentityHashes {
+    /// Construct [`MetricIdentityHashes`] from plain string fields and precomputed
+    /// resource/scope attribute hashes.
+    #[inline]
+    #[must_use]
+    pub fn from_strs(
+        resource_attrs: AttrHash,
+        scope_name: &str,
+        scope_version: &str,
+        scope_attrs: AttrHash,
+        name: &str,
+        unit: &str,
+        metric_type: u8,
+        aggregation_temporality: i32,
+        is_monotonic: bool,
+    ) -> Self {
+        Self {
+            resource_attrs,
+            scope_attrs,
+            scope_name_hash: xxh3_128(scope_name.as_bytes()),
+            scope_version_hash: xxh3_128(scope_version.as_bytes()),
+            metric_name_hash: xxh3_128(name.as_bytes()),
+            metric_unit_hash: xxh3_128(unit.as_bytes()),
+            metric_type,
+            aggregation_temporality,
+            is_monotonic,
+        }
+    }
+}
+
+/// Mix resource attributes, instrumentation scope (name, version, attributes),
+/// and metric descriptor fields (name, unit, metric type, normalized aggregation
+/// temporality and monotonicity) into a stable 128-bit metric identity hash.
+#[inline]
+#[must_use]
+pub fn mix_metric_identity(fields: &MetricIdentityHashes) -> AttrHash {
+    let (metric_type, temporality, is_monotonic) = normalize_metric_type_info(
+        fields.metric_type,
+        fields.aggregation_temporality,
+        fields.is_monotonic,
+    );
+    let mut buf = [0u8; 99];
+    buf[0..8].copy_from_slice(&fields.resource_attrs[0].to_le_bytes());
+    buf[8..16].copy_from_slice(&fields.resource_attrs[1].to_le_bytes());
+    buf[16..24].copy_from_slice(&fields.scope_attrs[0].to_le_bytes());
+    buf[24..32].copy_from_slice(&fields.scope_attrs[1].to_le_bytes());
+    buf[32..48].copy_from_slice(&fields.scope_name_hash.to_le_bytes());
+    buf[48..64].copy_from_slice(&fields.scope_version_hash.to_le_bytes());
+    buf[64..80].copy_from_slice(&fields.metric_name_hash.to_le_bytes());
+    buf[80..96].copy_from_slice(&fields.metric_unit_hash.to_le_bytes());
+    buf[96] = metric_type;
+    buf[97] = temporality;
+    buf[98] = u8::from(is_monotonic);
+    let h = xxh3_128(&buf);
+    [h as u64, (h >> 64) as u64]
+}
+
+/// Mix a metric-level identity hash (from [`mix_metric_identity`]) and a
+/// datapoint attribute multiset hash into a stable 128-bit `(lo, hi)` series
+/// identity.
+#[inline]
+#[must_use]
+pub fn mix_series_hash(metric: AttrHash, dp: AttrHash) -> (u64, u64) {
+    let mut buf = [0u8; 32];
+    buf[0..8].copy_from_slice(&metric[0].to_le_bytes());
+    buf[8..16].copy_from_slice(&metric[1].to_le_bytes());
+    buf[16..24].copy_from_slice(&dp[0].to_le_bytes());
+    buf[24..32].copy_from_slice(&dp[1].to_le_bytes());
     let h = xxh3_128(&buf);
     (h as u64, (h >> 64) as u64)
+}
+
+/// Reusable columnar hasher for OTAP `UnivariateMetrics` metric-level identities.
+///
+/// Pre-hashes dictionary string columns (`name`, `unit`, `scope.name`,
+/// `scope.version`) and resource/scope attribute tables once per batch, storing
+/// each selected metric's 128-bit [`AttrHash`] indexed by `UnivariateMetrics.id`.
+/// Callers must ensure transport-optimized IDs are decoded to plain encoding first.
+#[derive(Debug, Default)]
+pub struct MetricIdentityHasher {
+    res_attr_hasher: AttrHasher,
+    scope_attr_hasher: AttrHasher,
+    name_dict_hashes: Vec<u128>,
+    unit_dict_hashes: Vec<u128>,
+    scope_name_dict_hashes: Vec<u128>,
+    scope_ver_dict_hashes: Vec<u128>,
+    metric_hashes: Vec<Option<AttrHash>>,
+    populated_ids: Vec<u16>,
+}
+
+impl MetricIdentityHasher {
+    /// Clear all populated metric hashes while retaining backing allocations.
+    pub fn clear(&mut self) {
+        for id in self.populated_ids.drain(..) {
+            self.metric_hashes[id as usize] = None;
+        }
+    }
+
+    /// Return `true` when no metric rows were populated in the last [`Self::populate`] call.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.populated_ids.is_empty()
+    }
+
+    /// Return the 128-bit metric identity hash for `metric_id`, or `None` if absent
+    /// or filtered out by `metric_mask`.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, metric_id: u16) -> Option<AttrHash> {
+        self.metric_hashes
+            .get(metric_id as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// Populate metric-level identity hashes for `UnivariateMetrics` rows passing
+    /// `metric_mask` (or all rows when `metric_mask` is `None`).
+    pub fn populate(
+        &mut self,
+        records: &OtapArrowRecords,
+        metric_mask: Option<&BooleanArray>,
+    ) -> Result<(), PdataError> {
+        self.clear();
+        let Some(metrics_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
+            return Ok(());
+        };
+        let num_rows = metrics_rb.num_rows();
+        if let Some(m) = metric_mask
+            && m.len() != num_rows
+        {
+            return Err(PdataError::ColumnLengthMismatch {
+                source: ArrowError::InvalidArgumentError(format!(
+                    "metric_mask length {} does not match UnivariateMetrics rows {}",
+                    m.len(),
+                    num_rows
+                )),
+            });
+        }
+        if num_rows == 0 || metric_mask.is_some_and(|m| m.true_count() == 0) {
+            return Ok(());
+        }
+
+        let id_arr = get_required_array(metrics_rb, consts::ID)?;
+        let m_ids = id_arr
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+                name: consts::ID.into(),
+                actual: id_arr.data_type().clone(),
+                expect: DataType::UInt16,
+            })?;
+        let type_arr = get_required_array(metrics_rb, consts::METRIC_TYPE)?;
+        let m_types = type_arr
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+                name: consts::METRIC_TYPE.into(),
+                actual: type_arr.data_type().clone(),
+                expect: DataType::UInt8,
+            })?;
+
+        let m_names = StrColHash::try_new(
+            get_required_array(metrics_rb, consts::NAME)?,
+            &mut self.name_dict_hashes,
+        )?;
+        let m_units = metrics_rb
+            .column_by_name(consts::UNIT)
+            .map(|c| StrColHash::try_new(c, &mut self.unit_dict_hashes))
+            .transpose()?;
+        let m_temps = metrics_rb
+            .column_by_name(consts::AGGREGATION_TEMPORALITY)
+            .map(MaybeDictArrayAccessor::<Int32Array>::try_new)
+            .transpose()?;
+        let m_monos = metrics_rb
+            .column_by_name(consts::IS_MONOTONIC)
+            .map(|c| {
+                c.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| {
+                    PdataError::ColumnDataTypeMismatch {
+                        name: consts::IS_MONOTONIC.into(),
+                        actual: c.data_type().clone(),
+                        expect: DataType::Boolean,
+                    }
+                })
+            })
+            .transpose()?;
+
+        let res_struct = metrics_rb
+            .column_by_name(consts::RESOURCE)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+        let res_ids = res_struct
+            .and_then(|s| s.column_by_name(consts::ID))
+            .and_then(|c| c.as_any().downcast_ref::<UInt16Array>());
+        if res_ids.is_some() {
+            self.res_attr_hasher
+                .populate::<UInt16Type>(records.get(ArrowPayloadType::ResourceAttrs))?;
+        }
+
+        let scope_struct = metrics_rb
+            .column_by_name(consts::SCOPE)
+            .and_then(|c| c.as_any().downcast_ref::<StructArray>());
+        let scope_ids = scope_struct
+            .and_then(|s| s.column_by_name(consts::ID))
+            .and_then(|c| c.as_any().downcast_ref::<UInt16Array>());
+        let scope_names = scope_struct
+            .and_then(|s| s.column_by_name(consts::NAME))
+            .map(|c| StrColHash::try_new(c, &mut self.scope_name_dict_hashes))
+            .transpose()?;
+        let scope_versions = scope_struct
+            .and_then(|s| s.column_by_name(consts::VERSION))
+            .map(|c| StrColHash::try_new(c, &mut self.scope_ver_dict_hashes))
+            .transpose()?;
+        if scope_ids.is_some() {
+            self.scope_attr_hasher
+                .populate::<UInt16Type>(records.get(ArrowPayloadType::ScopeAttrs))?;
+        }
+
+        let empty_str_hash = xxh3_128(b"");
+        for row in 0..num_rows {
+            if metric_mask.is_some_and(|m| !m.is_valid(row) || !m.value(row))
+                || !m_ids.is_valid(row)
+            {
+                continue;
+            }
+            let metric_id = m_ids.value(row);
+            let idx = metric_id as usize;
+
+            let resource_attrs = if res_struct.is_none_or(|s| s.is_valid(row))
+                && let Some(r_ids) = res_ids
+                && r_ids.is_valid(row)
+            {
+                self.res_attr_hasher.get(u32::from(r_ids.value(row)))
+            } else {
+                [0, 0]
+            };
+
+            let scope_valid = scope_struct.is_some_and(|s| s.is_valid(row));
+            let scope_attrs = if scope_valid
+                && let Some(s_ids) = scope_ids
+                && s_ids.is_valid(row)
+            {
+                self.scope_attr_hasher.get(u32::from(s_ids.value(row)))
+            } else {
+                [0, 0]
+            };
+            let scope_name_hash = if scope_valid {
+                scope_names
+                    .as_ref()
+                    .map_or(empty_str_hash, |c| c.hash_at(row, empty_str_hash))
+            } else {
+                empty_str_hash
+            };
+            let scope_version_hash = if scope_valid {
+                scope_versions
+                    .as_ref()
+                    .map_or(empty_str_hash, |c| c.hash_at(row, empty_str_hash))
+            } else {
+                empty_str_hash
+            };
+
+            let metric_name_hash = m_names.hash_at(row, empty_str_hash);
+            let metric_unit_hash = m_units
+                .as_ref()
+                .map_or(empty_str_hash, |c| c.hash_at(row, empty_str_hash));
+            let metric_type = if m_types.is_valid(row) {
+                m_types.value(row)
+            } else {
+                0
+            };
+            let aggregation_temporality =
+                m_temps.as_ref().and_then(|c| c.value_at(row)).unwrap_or(0);
+            let is_monotonic = m_monos
+                .and_then(|c| c.is_valid(row).then(|| c.value(row)))
+                .unwrap_or(false);
+
+            let hash = mix_metric_identity(&MetricIdentityHashes {
+                resource_attrs,
+                scope_attrs,
+                scope_name_hash,
+                scope_version_hash,
+                metric_name_hash,
+                metric_unit_hash,
+                metric_type,
+                aggregation_temporality,
+                is_monotonic,
+            });
+            if idx >= self.metric_hashes.len() {
+                let next_len = (idx + 1).next_power_of_two().min(DENSE_ID_LIMIT);
+                self.metric_hashes.resize(next_len, None);
+            }
+            self.metric_hashes[idx] = Some(hash);
+            self.populated_ids.push(metric_id);
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1058,5 +1407,287 @@ mod tests {
         let mut hasher = AttrHasher::default();
         hasher.populate::<UInt16Type>(Some(&ser_rb)).expect("ser");
         assert_eq!(hasher.get(0), hasher.get(1));
+    }
+
+    /// Scenario: Metric type info normalization is called for Sum, Histogram,
+    /// ExponentialHistogram, Gauge, Summary, and unknown/out-of-range discriminants.
+    /// Guarantees: Normalization matches OpenTelemetry Metrics Data Model and
+    /// temporal_reaggregation_processor stream identity rules.
+    #[test]
+    fn normalize_metric_type_info_matches_otel_stream_identity() {
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Sum as u8, 2, true),
+            (MetricType::Sum as u8, 2, true)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Sum as u8, 1, false),
+            (MetricType::Sum as u8, 1, false)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Sum as u8, -1, true),
+            (MetricType::Sum as u8, 0, true)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Histogram as u8, 2, false),
+            (MetricType::Histogram as u8, 2, true)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::ExponentialHistogram as u8, 1, false),
+            (MetricType::ExponentialHistogram as u8, 1, true)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Gauge as u8, 2, true),
+            (MetricType::Gauge as u8, 0, false)
+        );
+        assert_eq!(
+            normalize_metric_type_info(MetricType::Summary as u8, 2, true),
+            (MetricType::Summary as u8, 0, false)
+        );
+        assert_eq!(normalize_metric_type_info(99, 2, true), (99, 0, false));
+    }
+
+    /// Scenario: OTAP metrics batches vary one identifying field at a time across resource
+    /// attributes, scope name/version/attributes, metric name, unit, metric type, monotonicity,
+    /// and aggregation temporality, as well as non-identifying description.
+    /// Guarantees: Every identifying dimension yields a distinct metric identity hash matching
+    /// mix_metric_identity, while non-identifying description changes produce the same hash
+    /// and metric_mask filters rows accurately.
+    #[test]
+    fn metric_identity_hasher_distinguishes_all_stream_identity_fields() {
+        use crate::proto::OtlpProtoMessage;
+        use crate::proto::opentelemetry::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+        use crate::proto::opentelemetry::metrics::v1::{
+            AggregationTemporality, Gauge, Metric, MetricsData, NumberDataPoint, ResourceMetrics,
+            ScopeMetrics, Sum,
+        };
+        use crate::proto::opentelemetry::resource::v1::Resource;
+        use crate::testing::round_trip::otlp_to_otap;
+
+        let make_dp = || {
+            NumberDataPoint::build()
+                .time_unix_nano(1_000u64)
+                .value_int(1)
+                .finish()
+        };
+
+        let base_metric = Metric::build()
+            .name("requests")
+            .unit("1")
+            .description("desc A")
+            .data_sum(Sum::new(
+                AggregationTemporality::Cumulative,
+                true,
+                vec![make_dp()],
+            ))
+            .finish();
+        let diff_desc = Metric::build()
+            .name("requests")
+            .unit("1")
+            .description("desc B")
+            .data_sum(Sum::new(
+                AggregationTemporality::Cumulative,
+                true,
+                vec![make_dp()],
+            ))
+            .finish();
+        let diff_unit = Metric::build()
+            .name("requests")
+            .unit("ms")
+            .data_sum(Sum::new(
+                AggregationTemporality::Cumulative,
+                true,
+                vec![make_dp()],
+            ))
+            .finish();
+        let diff_mono = Metric::build()
+            .name("requests")
+            .unit("1")
+            .data_sum(Sum::new(
+                AggregationTemporality::Cumulative,
+                false,
+                vec![make_dp()],
+            ))
+            .finish();
+        let diff_temp = Metric::build()
+            .name("requests")
+            .unit("1")
+            .data_sum(Sum::new(
+                AggregationTemporality::Delta,
+                true,
+                vec![make_dp()],
+            ))
+            .finish();
+        let diff_type = Metric::build()
+            .name("requests")
+            .unit("1")
+            .data_gauge(Gauge::new(vec![make_dp()]))
+            .finish();
+        let diff_name = Metric::build()
+            .name("errors")
+            .unit("1")
+            .data_sum(Sum::new(
+                AggregationTemporality::Cumulative,
+                true,
+                vec![make_dp()],
+            ))
+            .finish();
+
+        let scope_base = InstrumentationScope::build()
+            .name("lib")
+            .version("1.0")
+            .attributes(vec![KeyValue::new("sk", AnyValue::new_string("v1"))])
+            .finish();
+        let scope_diff_name = InstrumentationScope::build()
+            .name("other-lib")
+            .version("1.0")
+            .attributes(vec![KeyValue::new("sk", AnyValue::new_string("v1"))])
+            .finish();
+        let scope_diff_ver = InstrumentationScope::build()
+            .name("lib")
+            .version("2.0")
+            .attributes(vec![KeyValue::new("sk", AnyValue::new_string("v1"))])
+            .finish();
+        let scope_diff_attr = InstrumentationScope::build()
+            .name("lib")
+            .version("1.0")
+            .attributes(vec![KeyValue::new("sk", AnyValue::new_string("v2"))])
+            .finish();
+
+        let res_a = Resource::build()
+            .attributes(vec![KeyValue::new("svc", AnyValue::new_string("a"))])
+            .finish();
+        let res_b = Resource::build()
+            .attributes(vec![KeyValue::new("svc", AnyValue::new_string("b"))])
+            .finish();
+
+        let md = MetricsData::new(vec![
+            ResourceMetrics::new(
+                res_a,
+                vec![
+                    ScopeMetrics::new(
+                        scope_base.clone(),
+                        vec![
+                            base_metric.clone(),
+                            diff_desc,
+                            diff_unit,
+                            diff_mono,
+                            diff_temp,
+                            diff_type,
+                            diff_name,
+                        ],
+                    ),
+                    ScopeMetrics::new(scope_diff_name, vec![base_metric.clone()]),
+                    ScopeMetrics::new(scope_diff_ver, vec![base_metric.clone()]),
+                    ScopeMetrics::new(scope_diff_attr, vec![base_metric.clone()]),
+                ],
+            ),
+            ResourceMetrics::new(
+                res_b,
+                vec![ScopeMetrics::new(scope_base, vec![base_metric])],
+            ),
+        ]);
+
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        records.decode_transport_optimized_ids().expect("decode");
+
+        let mut hasher = MetricIdentityHasher::default();
+        hasher.populate(&records, None).expect("populate");
+        assert!(!hasher.is_empty());
+
+        let metrics_rb = records
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("metrics");
+        let m_ids = metrics_rb
+            .column_by_name(consts::ID)
+            .expect("id")
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .expect("u16");
+        let hashes: Vec<AttrHash> = (0..metrics_rb.num_rows())
+            .map(|r| hasher.get(m_ids.value(r)).expect("metric hash"))
+            .collect();
+        assert_eq!(hashes.len(), 11);
+
+        // Row 0 (base) and row 1 (diff_desc) differ only in non-identifying description.
+        assert_eq!(hashes[0], hashes[1]);
+
+        // Rows 0 and 2..11 each differ in a distinct identifying field.
+        let distinct_indices = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        for (i, &a) in distinct_indices.iter().enumerate() {
+            for &b in &distinct_indices[(i + 1)..] {
+                assert_ne!(
+                    hashes[a], hashes[b],
+                    "expected distinct hashes for rows {a} and {b}"
+                );
+            }
+        }
+
+        // Verify direct mix_metric_identity matches the columnar hasher for row 0.
+        let mut res_h = AttrHasher::default();
+        res_h
+            .populate::<UInt16Type>(records.get(ArrowPayloadType::ResourceAttrs))
+            .expect("res");
+        let mut scope_h = AttrHasher::default();
+        scope_h
+            .populate::<UInt16Type>(records.get(ArrowPayloadType::ScopeAttrs))
+            .expect("scope");
+        let res_id = metrics_rb
+            .column_by_name(consts::RESOURCE)
+            .expect("res")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("struct")
+            .column_by_name(consts::ID)
+            .expect("res.id")
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .expect("u16")
+            .value(0);
+        let scope_id = metrics_rb
+            .column_by_name(consts::SCOPE)
+            .expect("scope")
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("struct")
+            .column_by_name(consts::ID)
+            .expect("scope.id")
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .expect("u16")
+            .value(0);
+        let direct = mix_metric_identity(&MetricIdentityHashes::from_strs(
+            res_h.get(u32::from(res_id)),
+            "lib",
+            "1.0",
+            scope_h.get(u32::from(scope_id)),
+            "requests",
+            "1",
+            MetricType::Sum as u8,
+            2,
+            true,
+        ));
+        assert_eq!(hashes[0], direct);
+
+        // Verify mix_series_hash mixes metric identity and datapoint attributes.
+        let s_empty = mix_series_hash(direct, [0, 0]);
+        let s_nonempty = mix_series_hash(direct, [1, 2]);
+        assert_ne!(s_empty, s_nonempty);
+
+        // Verify metric_mask filtering and length validation.
+        let mut mask_vals = vec![false; metrics_rb.num_rows()];
+        mask_vals[0] = true;
+        let mask = BooleanArray::from(mask_vals);
+        hasher.populate(&records, Some(&mask)).expect("masked");
+        assert_eq!(hasher.get(m_ids.value(0)), Some(hashes[0]));
+        assert_eq!(hasher.get(m_ids.value(2)), None);
+
+        let all_false = BooleanArray::from(vec![false; metrics_rb.num_rows()]);
+        hasher
+            .populate(&records, Some(&all_false))
+            .expect("all false");
+        assert!(hasher.is_empty());
+
+        let bad_mask = BooleanArray::from(vec![true]);
+        assert!(hasher.populate(&records, Some(&bad_mask)).is_err());
     }
 }
