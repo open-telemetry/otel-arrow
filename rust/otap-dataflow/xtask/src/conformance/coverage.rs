@@ -91,9 +91,24 @@ struct Fixture {
     requires: BTreeSet<String>,
     #[serde(default)]
     services: BTreeSet<String>,
+    prepare: Option<serde_json::Value>,
     probe: serde_json::Value,
     config: serde_json::Value,
     change_config: Option<serde_json::Value>,
+}
+
+impl Fixture {
+    /// Eligibility comes from the catalog and host, independently of what
+    /// Cargo linked into this particular driver.
+    fn eligible(&self, observed: &Observations) -> bool {
+        self.requires.is_subset(&observed.prerequisites)
+    }
+
+    /// A missing factory cannot schedule a rollout. Compare the catalog's
+    /// eligible subjects independently so dropping a Cargo feature is visible.
+    fn missing_factory(&self, observed: &Observations) -> bool {
+        self.eligible(observed) && !observed.linked_validators.contains_key(&self.urn)
+    }
 }
 
 /// The runtime inventory and enabled prerequisites determine which rows each run must report.
@@ -101,10 +116,7 @@ pub(super) fn scheduled_fixtures(root: &Path, report: &Observations) -> Result<B
     let fixtures: Vec<Fixture> = serde_yaml::from_slice(&fs::read(root.join(CATALOG))?)?;
     Ok(fixtures
         .into_iter()
-        .filter(|f| {
-            report.linked_validators.contains_key(&f.urn)
-                && f.requires.is_subset(&report.prerequisites)
-        })
+        .filter(|f| report.linked_validators.contains_key(&f.urn) && f.eligible(report))
         .map(|f| f.urn)
         .collect())
 }
@@ -377,9 +389,16 @@ pub fn check(
                             || (has_prior_records
                                 && (prior != Some(key)
                                     || previous.evidence.get(key) != Some(reference)));
-                        let linked_fixture = key == "component-rollout" && scheduled;
-                        if !write && !passed && (linked_fixture || (base.is_some() && new_claim)) {
-                            gaps.push(format!("{id} {op}: missing passing {key}"));
+                        if !write && !passed {
+                            if base.is_some()
+                                && fixture.is_some_and(|f| f.missing_factory(observed))
+                            {
+                                gaps.push(format!(
+                                    "{id} {op}: eligible fixture has no linked factory"
+                                ));
+                            } else if scheduled || (base.is_some() && new_claim) {
+                                gaps.push(format!("{id} {op}: missing passing {key}"));
+                            }
                         }
                     }
                     "manual" | "deployment gap" => (),
@@ -488,6 +507,26 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: the driver loses Kafka support with its source and both fixture entries unchanged.
+    /// Guarantees: both missing factories are detected while Linux-only fixtures depend on host eligibility.
+    #[test]
+    fn missing_factory_is_independent_of_the_linked_inventory() -> Result<()> {
+        let fixtures = Coverage::default().add_fixtures(include_bytes!(
+            "../../../crates/conformance/fixtures/fixtures.yaml"
+        ))?;
+        let mut observed = Observations::default();
+        for urn in ["urn:otel:receiver:kafka", "urn:otel:exporter:kafka"] {
+            assert!(fixtures[urn].missing_factory(&observed));
+            let _ = observed.linked_validators.insert(urn.into(), true);
+            assert!(!fixtures[urn].missing_factory(&observed));
+        }
+        let filelog = &fixtures["urn:otel:receiver:filelog"];
+        assert!(!filelog.missing_factory(&observed));
+        let _ = observed.prerequisites.insert("linux".into());
+        assert!(filelog.missing_factory(&observed));
+        Ok(())
+    }
 
     /// Scenario: two entries claim coverage for the same component.
     /// Guarantees: conflicting claims fail to deserialize instead of replacing one another.

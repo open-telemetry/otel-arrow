@@ -57,8 +57,8 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap().trim().to_owned()
 }
 
-/// Scenario: an uncommitted edit drops a previously covered fixture and the candidate cannot build.
-/// Guarantees: a branch, tag and SHA detect the same lost operations and export findings before exiting.
+/// Scenario: a candidate lacks the factory for an unchanged fixture, then drops the fixture itself.
+/// Guarantees: the base comparison reports every lost operation in both cases, even if the build fails.
 #[test]
 fn base_comparison_reports_lost_coverage_from_the_working_tree() {
     let dir = tempfile::tempdir().unwrap();
@@ -114,6 +114,32 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
     git(root, &["commit", "-m", "released coverage"]);
     git(root, &["tag", "released"]);
     let revision = git(root, &["rev-parse", "HEAD"]);
+    // The source and catalog are unchanged, but no linked factory is available.
+    let missing = xtask()
+        .current_dir(root)
+        .args([
+            "conformance",
+            "--base",
+            "baseline",
+            "--metrics",
+            "missing.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("missing.json")).unwrap()).unwrap();
+    let findings = report["blocking_findings"].as_array().unwrap();
+    for op in ["add", "change", "remove"] {
+        let gap = format!("{URN} {op}: eligible fixture has no linked factory");
+        assert!(
+            findings
+                .iter()
+                .any(|entry| entry.as_str().unwrap().contains(&gap)),
+            "{findings:?}"
+        );
+    }
+
     fs::write(catalog, "[]\n").unwrap();
     fs::write(
         fixtures.join("prerequisites.yaml"),

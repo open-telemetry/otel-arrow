@@ -28,7 +28,9 @@ Use `--base REF` to compare the current working tree, including uncommitted
 changes, with any revision that resolves locally to a commit. For example,
 `--base origin/main` uses your local remote-tracking branch. A tag or a commit
 SHA also works. The comparison identifies new nodes without rollout evidence
-and lost coverage. Documented inherited gaps remain visible. The command writes
+and lost coverage. An eligible fixture whose factory disappears from the
+driver fails the comparison. Fixtures with unmet platform prerequisites
+remain visible. The command writes
 requested reports before exiting unsuccessfully for a regression. Local runs
 require the normal Rust build prerequisites. Python and Docker are unnecessary.
 
