@@ -1,0 +1,45 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Ingress acknowledges admission. The sink must stay empty until shutdown.
+services:
+  backend: {kind: otlp-http}
+pipeline:
+  policies:
+    telemetry: {runtime_metrics: detailed}
+  nodes:
+    input:
+      type: receiver:otlp
+      config:
+        protocols:
+          http: {listening_addr: '{{ input_address }}', wait_for_result: false}
+    batch:
+      type: processor:batch
+      config:
+        format: otap
+        max_batch_duration: 1h
+        otap: {sizer: items, min_size: 64, max_size: 64}
+    buffer:
+      type: processor:durable_buffer
+      config:
+        path: '{{ dir }}/durable'
+        retention_size_cap: 256 MiB
+    out:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ backend.url }}', client_pool_size: 1, http: {}}
+  connections:
+    - {from: input, to: batch}
+    - {from: batch, to: buffer}
+    - {from: buffer, to: out}
+traffic:
+  protocol: otlp-http
+  signal: logs
+  records: 7
+  client_retries: false
+expect:
+  before_shutdown:
+    - {kind: admitted-records, node: batch, count: all}
+    - {kind: accepted-records, service: backend, delivery: none}
+  after_shutdown:
+    - {kind: accepted-records, service: backend, delivery: exactly-once}
+    - {kind: observer-continuity}

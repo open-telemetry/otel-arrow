@@ -1,0 +1,60 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  healthy: {kind: otlp-http}
+  slow: {kind: otlp-http, behavior: hold-response}
+
+pipeline:
+  policies:
+    channel_capacity: {pdata: 4}
+    telemetry: {runtime_metrics: detailed}
+  nodes:
+    input:
+      type: receiver:otlp
+      config:
+        protocols:
+          http: {listening_addr: '{{ input_address }}', wait_for_result: true}
+    # An OTLP receiver caps concurrent requests at the channel capacity.
+    # Two inputs feed the same router so the selected output can actually fill.
+    second:
+      type: receiver:otlp
+      config:
+        protocols:
+          http: {listening_addr: '{{ second_address }}', wait_for_result: true}
+    subject:
+      type: processor:content_router
+      outputs: [miss, hit]
+      config:
+        routing_key: {resource_attribute: service.name}
+        routes: {pressure: hit}
+        default_output: miss
+        admission_policy: {on_full: backpressure}
+    healthy:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ healthy.url }}', client_pool_size: 1, http: {}}
+    slow:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ slow.url }}', max_in_flight: 1, client_pool_size: 1, http: {}}
+  connections:
+    - {from: [input, second], to: subject}
+    - {from: 'subject["miss"]', to: healthy}
+    - {from: 'subject["hit"]', to: slow}
+
+traffic:
+  protocol: otlp-http
+  signal: logs
+  records: 8
+  concurrency: 8
+  client_retries: false
+
+expect:
+  saturated:
+    - {kind: route-full, node: slow}
+    - {kind: route-idle, node: healthy}
+    - {kind: admission-paused, node: subject}
+    - {kind: control-responsive, node: subject}
+    - {kind: no-upstream-nack}
+  recovered:
+    - {kind: accepted-records, service: slow, delivery: exactly-once}
+    - {kind: accepted-records, service: healthy, delivery: none}

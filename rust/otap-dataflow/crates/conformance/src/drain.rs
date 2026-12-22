@@ -3,201 +3,143 @@
 
 //! Account for a finite, admitted partial batch after graceful pipeline shutdown.
 
-use super::{fixture_session::FixtureSession, pipeline_node};
-use anyhow::{Context, Result, ensure};
-use otel_arrow_dfe_admin_api::{
-    operations::OperationOptions,
-    pipelines::ShutdownOutcome,
-    telemetry::{AttributeValue, MetricValue, MetricsOptions},
+use crate::scenario::{
+    Delivery, Expect, Experiment, Pipeline, Rules, Service, Services, Traffic, verify_delivery,
 };
-use otel_arrow_dfe_pdata::proto::opentelemetry::{
-    collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
-    common::v1::any_value,
-};
-use otel_arrow_dfe_validation::deployment::Engine;
-use prost::Message;
+use anyhow::{Result, ensure};
+use otel_arrow_dfe_admin_api::telemetry::{AttributeValue, MetricValue, MetricsOptions};
+use otel_arrow_dfe_validation::deployment::{Engine, wait_for as until};
+use serde::Deserialize;
 use serde_json::json;
 
-use wiremock::MockServer;
+#[cfg(test)]
+const YAML: &str = include_str!("../scenarios/finite-id-drain.yaml");
+type Recipe = Experiment<Services, Traffic<u8>, Phases>;
 
-/// Decode every OTLP log in arrival order, preserving duplicates across requests.
-async fn captured_ids(server: &MockServer) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for request in server
-        .received_requests()
-        .await
-        .context("capture disabled")?
-    {
-        if request.url.path() != "/v1/logs" {
-            continue;
-        }
-        ensure!(request.method == "POST", "expected an OTLP log export");
-        let batch = ExportLogsServiceRequest::decode(&request.body[..])?;
-        for record in batch
-            .resource_logs
-            .into_iter()
-            .flat_map(|r| r.scope_logs)
-            .flat_map(|s| s.log_records)
-        {
-            let Some(any_value::Value::StringValue(id)) = record.body.and_then(|b| b.value) else {
-                anyhow::bail!("drained log has no string ID");
-            };
-            ids.push(id);
-        }
-    }
-    Ok(ids)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phases {
+    before_shutdown: Rules,
+    after_shutdown: Rules,
 }
 
-/// Dequeue precedes batch processing. Wait for a later control observation
-/// before asserting that no log has crossed the batch -> buffer boundary.
-async fn retained_batch(
-    engine: &otel_arrow_dfe_validation::deployment::EngineSession,
-    pipeline: &str,
-    count: u64,
-) -> Result<()> {
-    let mut before = None;
-    otel_arrow_dfe_validation::deployment::wait_for("batch control progress after admission", async || {
-        let snapshot = engine.client().telemetry().metrics(&MetricsOptions{
-            keep_all_zeroes: true, reset: false
-        }).await?;
-        let mut admitted = None;
-        let mut control = None;
-        let mut forwarded = None;
-        for set in &snapshot.metric_sets {
-            let attr = |key: &str| match set.attributes.get(key) {
-                Some(AttributeValue::String(s)) => s.as_str(),
-                _ => "",
-            };
-            if attr("pipeline.id") != pipeline { continue; }
-            for point in &set.metrics {
-                if point.metadata.name != "messages" { continue; }
-                let MetricValue::U64(n) = point.value else { continue; };
-                let kind = attr("channel.kind");
-                if kind == "pdata" && !matches!(point.attributes.get("signal"), Some(AttributeValue::String(s)) if s=="logs") {
-                    continue;
-                }
-                match (set.name.as_str(),attr("node.id"),kind) {
-                    ("channel.receiver","batch","pdata") => admitted = Some(n),
-                    ("channel.receiver","batch","control") => control = Some(n),
-                    ("channel.sender","batch","pdata") if matches!(point.attributes.get("outcome"), Some(AttributeValue::String(s)) if s=="success") => forwarded = Some(n),
-                    _ => (),
-                }
-            }
-        }
-        ensure!(forwarded.unwrap_or_default() == 0, "batch forwarded logs to the durable buffer before shutdown");
-        let Some(tick) = control else { return Ok(false) };
-        Ok(admitted == Some(count) && forwarded == Some(0) && tick > *before.get_or_insert(tick))
-    }).await
-}
-
-/// Check graceful shutdown with a batch too small to flush on its own. Require
-/// every admitted ID to reach the OTLP sink exactly once and the observer to keep serving.
-pub async fn finite_id_drain(engine: &Engine) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
-    let sink = pipeline_node::services().await;
-    let mut session = FixtureSession::start(engine, None, &sink, |config, _| {
-        config["engine"]["telemetry"] = json!({"reporting_interval":"100ms"});
-        config["policies"]["telemetry"] = json!({"runtime_metrics":"detailed"});
-    })
-    .await?;
-    let result = tokio::time::timeout_at(deadline, exercise(&mut session, &sink))
-        .await
-        .context("finite-ID drain timed out")
-        .and_then(|r| r);
-    session.finish(result).await
-}
-
-/// Keep the observer serving until the main pipeline's drain has been verified.
-async fn exercise(session: &mut FixtureSession, sink: &MockServer) -> Result<()> {
-    // Replace main so the observer and the workload fit on a two-core host.
-    let port = session.add_listener.port;
-    let dir = session.directory.path();
-    let pipeline = json!({
-        "nodes":{
-            "input":{"type":"receiver:otlp","config":{"protocols":{"http":{
-                "listening_addr":format!("127.0.0.1:{port}"),"wait_for_result":false}}}},
-            "batch":{"type":"processor:batch","config":{"format":"otap","max_batch_duration":"1h",
-                "otap":{"sizer":"items","min_size":64,"max_size":64}}},
-            "buffer":{"type":"processor:durable_buffer","config":{
-                "path":dir.join("durable"),"retention_size_cap":"256 MiB"}},
-            "out":{"type":"exporter:otlp_http","config":{"endpoint":sink.uri(),"client_pool_size":1,"http":{}}}
-        },
-        "connections":[{"from":"input","to":"batch"},{"from":"batch","to":"buffer"},{"from":"buffer","to":"out"}]
-    });
-    session.add_listener.release();
-    let _ = session.rollout(&pipeline, "prepare-drain").await?;
-    let mut admitted = Vec::new();
-    for i in 0..7 {
-        let id = session.marker(&format!("drain-{i}"));
-        let response = pipeline_node::post_otlp(port, &id, "drain", false, None)
-            .await?
-            .error_for_status()?;
-        let reply = ExportLogsServiceResponse::decode(response.bytes().await?)?;
-        ensure!(
-            reply
-                .partial_success
-                .is_none_or(|p| p.rejected_log_records == 0),
-            "receiver rejected {id}"
-        );
-        admitted.push(id);
-    }
-
-    retained_batch(&session.engine, "main", admitted.len() as u64).await?;
+fn parse(yaml: &str) -> Result<Recipe> {
+    let recipe: Recipe = serde_yaml::from_str(yaml)?;
+    recipe.traffic.validate()?;
     ensure!(
-        captured_ids(sink).await?.is_empty(),
+        recipe.services.backend == Service::Accept,
+        "expected an accepting OTLP backend"
+    );
+    let count = u64::from(recipe.traffic.records);
+    let nodes = &recipe.pipeline["nodes"];
+    let batch = &nodes["batch"]["config"];
+    ensure!(
+        count > 0
+            && batch["otap"]["min_size"]
+                .as_u64()
+                .is_some_and(|n| n > count)
+            && batch["otap"]["sizer"] == "items"
+            && nodes["batch"]["type"] == "processor:batch"
+            && nodes["buffer"]["type"] == "processor:durable_buffer"
+            && nodes["buffer"]["config"]["path"] == "{{ dir }}/durable"
+            && nodes["input"]["config"]["protocols"]["http"]["wait_for_result"] == false
+            && nodes["out"]["type"] == "exporter:otlp_http"
+            && nodes["out"]["config"]["endpoint"] == "{{ backend.url }}"
+            && recipe.pipeline["connections"]
+                == json!([{"from":"input","to":"batch"},{"from":"batch","to":"buffer"},{"from":"buffer","to":"out"}]),
+        "expected a nonempty partial batch through the durable buffer with ingress acknowledgements"
+    );
+    recipe.expect.before_shutdown.require(
+        "before shutdown",
+        [
+            Expect::AdmittedRecords {
+                node: "batch".into(),
+                count: "all".into(),
+            },
+            Expect::delivery("backend", Delivery::None),
+        ],
+    )?;
+    recipe.expect.after_shutdown.require(
+        "after shutdown",
+        [
+            Expect::delivery("backend", Delivery::ExactlyOnce),
+            Expect::ObserverContinuity {},
+        ],
+    )?;
+    Ok(recipe)
+}
+
+/// Count every admitted ID after shutdown. A partial batch must remain buffered until then.
+pub async fn finite_id_drain(engine: &Engine, yaml: &str) -> Result<String> {
+    let recipe = parse(yaml)?;
+    let count = recipe.traffic.records;
+    let sink = recipe.services.backend.start(usize::from(count)).await?;
+    let pipeline = Pipeline::start_observed(
+        engine,
+        "drain",
+        &recipe.pipeline,
+        json!({"backend":{"url":sink.url}}),
+    )
+    .await?;
+    let admitted = pipeline.send_ids(count).await?;
+    // A successful HTTP response acknowledges ingress. Also wait for the batch
+    // processor to consume every request so the test actually drains buffered work.
+    until(
+        "batch processor to consume every admitted log",
+        async || {
+            let metrics = pipeline
+                .session
+                .client()
+                .telemetry()
+                .metrics(&MetricsOptions::default())
+                .await?;
+            Ok(metrics.metric_sets.iter().any(|set| {
+                let attr = |key: &str| match set.attributes.get(key) {
+                    Some(AttributeValue::String(s)) => Some(s.as_str()),
+                    _ => None,
+                };
+                set.name == "channel.receiver"
+                    && attr("pipeline.id") == Some("drain")
+                    && attr("node.id") == Some("batch")
+                    && attr("channel.kind") == Some("pdata")
+                    && set.metrics.iter().any(|m| {
+                        m.metadata.name == "messages"
+                            && matches!(m.attributes.get("signal"), Some(AttributeValue::String(s)) if s == "logs")
+                            && m.value == MetricValue::U64(admitted.len() as u64)
+                    })
+            }))
+        },
+    )
+    .await?;
+    ensure!(
+        sink.requests() == 0,
         "partial batch escaped before shutdown"
     );
-    let shutdown = session
-        .engine
-        .client()
-        .pipelines()
-        .shutdown(
-            "default",
-            "main",
-            &OperationOptions {
-                wait: true,
-                timeout_secs: 15,
-            },
-        )
-        .await?;
-    ensure!(
-        matches!(shutdown, ShutdownOutcome::Completed(_)),
-        "drain did not complete: {shutdown:?}"
-    );
-    verify_delivery(admitted, captured_ids(sink).await?)?;
-    session.observer("after-finite-id-drain").await
-}
-
-/// Compare IDs with multiplicity. Reordering is allowed, while a duplicate cannot stand in for a lost record.
-fn verify_delivery(mut admitted: Vec<String>, mut delivered: Vec<String>) -> Result<()> {
-    delivered.sort_unstable();
-    admitted.sort_unstable();
-    ensure!(
-        delivered == admitted,
-        "admitted {admitted:?}, delivered {delivered:?}"
-    );
-    Ok(())
+    pipeline.shutdown().await?;
+    verify_delivery(admitted, sink.ids().await?)?;
+    Ok(format!(
+        "{count} admitted logs stayed buffered until shutdown. Each arrived once and the observer kept its generation."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Scenario: The sink captures an unrelated request, duplicate exports and a malformed export.
-    /// Guarantees: Capture preserves duplicates, ignores other routes and rejects invalid requests.
-    #[tokio::test]
-    async fn capture_keeps_log_multiplicity() -> Result<()> {
-        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
-        let server = pipeline_node::services().await;
-        let http = reqwest::Client::new();
-        let _ = http.get(format!("{}/other", server.uri())).send().await?;
-        for _ in 0..2 {
-            let _ = pipeline_node::post_otlp(server.address().port(), "same", "drain", false, None)
-                .await?;
+    /// Scenario: an edit bypasses the durable buffer or lets the batch flush at the workload size.
+    /// Guarantees: the drain check cannot run on a full batch or skip a required observation.
+    #[test]
+    fn drain_requires_a_partial_batch_and_both_phases() -> Result<()> {
+        let _ = parse(YAML)?;
+        for (from, to) in [
+            ("records: 7", "records: 64"),
+            ("to: buffer", "to: out"),
+            ("wait_for_result: false", "wait_for_result: true"),
+            ("delivery: none", "delivery: exactly-once"),
+            ("kind: observer-continuity", "kind: ignored"),
+        ] {
+            assert!(parse(&YAML.replace(from, to)).is_err(), "{from}");
         }
-        assert_eq!(captured_ids(&server).await?, ["same", "same"]);
-        let _ = http.get(format!("{}/v1/logs", server.uri())).send().await?;
-        assert!(captured_ids(&server).await.is_err());
         Ok(())
     }
 

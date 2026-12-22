@@ -2,25 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::pipeline_node::otlp_payload;
 
 /// Scenario: an author changes the workload or adds a second transient refusal.
 /// Guarantees: the recipe controls the workload, while missing evidence, retries at ingress and unknown fields fail closed.
 #[test]
 fn recipe_preserves_the_recovery_contract() -> Result<()> {
-    let yaml: serde_json::Value = serde_yaml::from_str(recipe::YAML)?;
-    let mut extended = yaml.clone();
-    extended["services"]["backend"]["responses"] = json!([429, 503, 200]);
-    extended["traffic"]["records"] = json!(2);
-    let parsed = Recipe::parse(&extended.to_string())?;
-    assert_eq!(parsed.responses, [429, 503, 200]);
+    let yaml = recipe::YAML;
+    let extended = yaml
+        .replace("[503, 200]", "[429, 503, 200]")
+        .replace("records: 1", "records: 2");
+    let parsed = Recipe::parse(&extended)?;
+    assert_eq!(parsed.statuses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
-    for (path, value) in [
-        ("/traffic/client_retries", json!(true)),
-        ("/traffic/records", json!(0)),
-        ("/expect/0/same_record", json!(false)),
-        ("/services/backend/responses", json!([200])),
-        ("/services/backend/responses", json!([400, 200])),
-        ("/expect/1/delivery", json!("any")),
+    assert_eq!(
+        parsed.counters,
+        [
+            ("processor.retry.messages.recovered", 2),
+            ("processor.retry.retries.scheduled", 4),
+        ]
+    );
+    for (from, to) in [
+        ("client_retries: false", "client_retries: true"),
+        ("same_record: true", "same_record: false"),
+        ("records: 1", "records: 0"),
+        ("records: 1", "records: 1\n  typo: 1"),
+        ("[503, 200]", "[200]"),
+        ("[503, 200]", "[400, 200]"),
+        ("statuses: [503, 200]", "statuses: [502, 200]"),
+        ("delivery: exactly-once", "delivery: any"),
         (
             "/expect/2/name",
             json!("processor.retry.messages.recovered"),

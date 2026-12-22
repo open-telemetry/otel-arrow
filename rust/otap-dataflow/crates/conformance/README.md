@@ -12,9 +12,11 @@ run `cargo build -p otel-arrow-dfe-conformance --bin conformance --features offl
 The [execution plan](src/plan.rs) selects scenarios and
 [live component fixtures](fixtures/fixtures.yaml). To configure a fixture or
 add test data, follow the [fixture authoring guide](fixtures/README.md).
-The [retry recovery scenario](scenarios/retry-recovery.yaml) describes the
-backend, pipeline, traffic and expectations for a transient refusal.
-Run it alone with `cargo xtask conformance --check retry-recovery`.
+The [scenario guide](scenarios/README.md) covers YAML workloads for retry
+recovery, wire fidelity, backpressure and graceful drain.
+[The runner](src/scenario.rs) binds each catalog ID to
+its recipe, [deployment](src/scenario/pipeline.rs), [controlled services](src/scenario/backend.rs)
+and [expectations](src/scenario/expect.rs).
 The [release fixtures](fixtures/releases/) preserve historical configurations for
 validation with the candidate engine. The driver uses the validation library's
 [engine session](../validation/src/deployment/mod.rs) to deploy the

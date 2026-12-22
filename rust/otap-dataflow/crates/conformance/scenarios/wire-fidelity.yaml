@@ -1,0 +1,60 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# The only path between writer and reader is OTAP over loopback gRPC.
+services:
+  backend: {kind: otlp-http}
+pipeline:
+  nodes:
+    input:
+      type: receiver:otlp
+      config:
+        protocols:
+          http:
+            listening_addr: '{{ input_address }}'
+            wait_for_result: true
+    writer:
+      type: exporter:otap
+      config: {grpc_endpoint: 'http://{{ otap_address }}'}
+    reader:
+      type: receiver:otap
+      config:
+        listening_addr: '{{ otap_address }}'
+        response_stream_channel_size: 128
+        wait_for_result: true
+    out:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ backend.url }}', client_pool_size: 1, http: {}}
+  connections:
+    - {from: input, to: writer}
+    - {from: reader, to: out}
+
+traffic:
+  protocol: otlp-http
+  signal: logs
+  client_retries: false
+  records:
+    - id: map
+      body:
+        EVENT_ID: "19"
+        MESSAGE: oracle event
+        EVENT_TIME: "2026-09-18T20:51:05Z"
+    - id: array
+      body: [a, 1, true]
+    - id: nested
+      body:
+        request:
+          method: GET
+          duration_ms: 42
+          success: true
+          tags: [production, frontend]
+expect:
+  - kind: record-fidelity
+    match_by: id
+    preserve: [body, attributes, resource, scope]
+    preserve_types: true
+    preserve_array_order: true
+    ignore_record_order: true
+  - kind: accepted-records
+    service: backend
+    delivery: exactly-once
