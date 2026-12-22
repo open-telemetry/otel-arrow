@@ -242,6 +242,11 @@ fn sort_two_columns(
         Dictionary[KType, VType] => {
             // safety: id_column_dispatch! matched the dictionary key/value types
             let dict = parent_id_col.as_dictionary::<KType>();
+            // `null_count` above only sees null keys; a valid key can still reference a null
+            // value. Resolve logical nulls only when the dictionary actually holds one.
+            if dict.values().null_count() != 0 && dict.logical_null_count() != 0 {
+                return Err(Error::NullParentId);
+            }
             let pid_keys = dict.keys().values();
             let pid_vals = dict.values().as_primitive::<VType>().values();
             dispatch_id_and_pack(
@@ -923,6 +928,34 @@ mod tests {
         let sorted = sort_by_parent_then_id(rb).expect("sort failed");
         let nulls = sorted.column(0).logical_nulls().expect("nulls");
         assert!(nulls.is_null(0) && nulls.is_valid(1));
+    }
+
+    #[test]
+    fn test_dict_parent_id_with_null_dictionary_value_returns_error() {
+        // Keys are all valid, but key 1 points at a null dictionary value.
+        let values = UInt16Array::new(vec![1u16, 9].into(), Some(vec![true, false].into()));
+        let pid: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+            arrow::array::UInt8Array::from(vec![0, 1]),
+            Arc::new(values),
+        ));
+        assert_eq!(pid.null_count(), 0);
+        let id: ArrayRef = Arc::new(UInt16Array::from(vec![2, 1]));
+        let rb = batch_from_arrays(vec![("parent_id", pid), ("id", id)]);
+
+        let result = sort_by_parent_then_id(rb);
+        assert!(matches!(result, Err(Error::NullParentId)));
+    }
+
+    #[test]
+    fn test_dict_parent_id_with_unreferenced_null_dictionary_value() {
+        // A null dictionary value that no key references is not a null parent id.
+        let values = UInt16Array::new(vec![1u16, 9].into(), Some(vec![true, false].into()));
+        let pid: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+            arrow::array::UInt8Array::from(vec![0, 0]),
+            Arc::new(values),
+        ));
+        let id: ArrayRef = Arc::new(UInt16Array::from(vec![2, 1]));
+        assert_matches_oracle(batch_from_arrays(vec![("parent_id", pid), ("id", id)]));
     }
 
     #[test]
