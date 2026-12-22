@@ -51,8 +51,9 @@ unrelated rows, followed by copying only matched raw strings into WASM for
 custom scanning and applying byte-range edits atomically on the host without
 leaking original bytes.
 
-This proposal builds on the four binary-plugin goals recorded in
-[#2973][issue-2973] and [#3227][issue-3227]:
+This proposal builds on the four binary-plugin goals and the valid-OTel-data
+contract defined by [@AaronRM][aaronrm] (Aaron Marten) in [#2973][issue-2973]
+and [#3227][issue-3227]:
 
 - Keep telemetry data on the host side as much as possible.
 - Preserve the performance benefits of columnar processing.
@@ -283,11 +284,11 @@ separate standalone `PreparedMetricSelection` abstraction as in
 - When the selection mask is empty, the stage returns the input
   `OtapArrowRecords` immediately with zero WASM crossings.
 - When the mask selects a subset, logical projection stays separate from
-  physical materialization, addressing the feedback on [PR #5223][pr-5223].
-  Native operators can borrow existing Arrow buffers and the selection mask
-  directly. The `WasmPipelineStage` adapter materializes only requested columns
-  for selected rows into contiguous typed slices, keeping untouched columns
-  shared via `Arc::clone`.
+  physical materialization, addressing the feedback on [PR #5223][pr-5223] (now
+  split into draft [PR #5245][pr-5245]). Native operators can borrow existing
+  Arrow buffers and the selection mask directly. The `WasmPipelineStage`
+  adapter materializes only requested columns for selected rows into contiguous
+  typed slices, keeping untouched columns shared via `Arc::clone`.
 - Delta-encoded OTAP IDs are decoded before predicate evaluation and projection
   so ID lookups stay exact, and timestamp comparisons follow OTAP's
   `Timestamp(ns, "UTC")` representation rather than raw integer zero.
@@ -345,13 +346,21 @@ processor key includes resource attributes, scope name, scope version, scope
 attributes, metric name, unit, metric type, monotonicity, aggregation
 temporality, and data point attributes.
 
-[PR #5223][pr-5223] also computes 128-bit `xxh3_128` attribute hashes in a
-columnar, dictionary-aware way, but currently covers only resource attributes,
-metric name, and data point attributes. Before exposing a shared series
-identifier, this proposal requires reconciling those two definitions into one
-canonical, columnar implementation in `otel-arrow-dfe-pdata` that can back
-`temporal_reaggregation_processor`, a future OPL `series_id()` `ScalarUDF`, and
-WASM operators alike.
+[PR #5223][pr-5223] adds a columnar, dictionary-aware `otap::attr_hash` module
+in `otel-arrow-dfe-pdata` whose `MetricIdentityHasher` covers the same logical
+fields as [`identity.rs`][identity-rs] (resource attributes, scope name,
+version, and attributes, metric name, unit, metric type, normalized
+monotonicity, and normalized aggregation temporality), paired with data point
+attributes via `mix_series_hash`. Migrating `temporal_reaggregation_processor`
+to reuse it is left to a follow-up PR; until then, two differences remain:
+`attr_hash.rs` sums per-entry mixed hashes with wrapping 64-bit addition into
+`[u64; 2]` and digests all metric fields into 128 bits instead of sorting keys
+into one `xxh3_128` call with raw string slices on `ScopeId` and `MetricId`,
+and it hashes CBOR `Map` and `Slice` values whereas [`identity.rs`][identity-rs]
+currently skips `Array` and `KeyValueList` attributes. Before exposing a shared
+series identifier across callers, reconcile those differences so one canonical
+implementation backs `temporal_reaggregation_processor`, a future OPL
+`series_id()` `ScalarUDF`, and WASM operators alike.
 
 ### 6. Illustrative WIT interface and synchronous WASI P2
 
@@ -512,11 +521,16 @@ enforced inside the operator against that memory cap.
 
 ## Prior art
 
-- [AaronRM/otel-arrow#4][aaron-pr-4] prototypes string value selection and
-  editing for logs over `plugin.wit`, introducing host-compiled regex
-  prefilters, node-level `allow_log_value_access`, chunked edit staging for the
-  16 KiB lift budget, UTF-8 byte-range replacements, and non-overlap buffer
-  verification.
+- [#2973][issue-2973] and [#3227][issue-3227] by [@AaronRM][aaronrm] (Aaron
+  Marten) define the binary-plugin epic, the four design goals, the
+  valid-OTel-data constraint, and the initial `otel:otap-dataflow-plugin` WIT
+  package layout, including `initialize` lifecycle hooks and OTel-semantic
+  kernels.
+- [AaronRM/otel-arrow#4][aaron-pr-4] by [@AaronRM][aaronrm] prototypes string
+  value selection and editing for logs over `plugin.wit`, introducing
+  host-compiled regex prefilters, node-level `allow_log_value_access`, chunked
+  edit staging for the 16 KiB lift budget, UTF-8 byte-range replacements, and
+  non-overlap buffer verification.
 - [PR #5171][pr-5171], [PR #5173][pr-5173], [PR #5193][pr-5193], and
   [PR #5194][pr-5194] explored Track A, B, and C, `WASM -> OPL`, and
   `OPL -> WASM` on `metric_start_time`.
@@ -554,9 +568,10 @@ enforced inside the operator against that memory cap.
 6. **Shared parent attributes.** How should scope-level and resource-level
    attribute edits, which affect every record sharing the attribute, be
    declared and reflected in `parent_behavior`?
-7. **Series identity parity.** Confirm exact field order, hashing, and missing
-   value defaults when reconciling [`identity.rs`][identity-rs] with the
-   columnar hasher in [PR #5223][pr-5223].
+7. **Series identity parity.** Confirm digest representation,
+   `Array`/`KeyValueList` handling, and missing-value defaults when migrating
+   [`identity.rs`][identity-rs] onto the columnar hasher in
+   [PR #5223][pr-5223].
 8. **Drop counter accounting.** Should rows dropped by an operator increment
    `ExecutionCounters::filtered` or a new counter field?
 
@@ -582,13 +597,14 @@ enforced inside the operator against that memory cap.
 - Add `WASM processor -> query engine` reusing the same columnar projection and
   mutation helpers, paired with the DataFrame API from [PR #5183][pr-5183] so
   OPL stays optional.
-- Revisit the existing foundation draft PRs once this RFC settles: land
-  [PR #5222][pr-5222] independently, split and reconcile the columnar series
-  hasher from [PR #5223][pr-5223], and fold or retire [PR #5221][pr-5221] and
-  the `number_points.rs` portion of [PR #5223][pr-5223] according to the
-  accepted planner contract.
+- Track the related foundation PRs alongside this RFC: [PR #5221][pr-5221] is
+  closed, [PR #5222][pr-5222] and [PR #5223][pr-5223] (scoped to `attr_hash.rs`)
+  are open ready-for-review PRs, and `number_points.rs` is split into draft
+  [PR #5245][pr-5245] (stacked on `#5223`) to fold, adjust, or retire once the
+  planner and mutation contracts settle.
 
 [aaron-pr-4]: https://github.com/AaronRM/otel-arrow/pull/4
+[aaronrm]: https://github.com/AaronRM
 [conditional-rs]: ../crates/query-engine/src/pipeline/conditional.rs
 [data-exprs]: ../../contrib/data_engine/expressions/src/data_expressions.rs
 [id-mask-rs]: ../crates/query-engine/src/pipeline/id_mask.rs
@@ -610,6 +626,7 @@ enforced inside the operator against that memory cap.
 [pr-5221]: https://github.com/open-telemetry/otel-arrow/pull/5221
 [pr-5222]: https://github.com/open-telemetry/otel-arrow/pull/5222
 [pr-5223]: https://github.com/open-telemetry/otel-arrow/pull/5223
+[pr-5245]: https://github.com/open-telemetry/otel-arrow/pull/5245
 [qe-cargo]: ../crates/query-engine/Cargo.toml
 [state-rs]: ../crates/query-engine/src/pipeline/state.rs
 [wasm-cargo]: ../crates/wasm-host/Cargo.toml
