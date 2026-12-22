@@ -15,9 +15,8 @@
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -42,9 +41,9 @@ use otel_arrow_dfe_otap::accessory::slots::Key;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use serde::{Deserialize, Serialize};
-use slotmap::Key as _;
+use slotmap::{DefaultKey, Key as _, SlotMap};
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, EngineWeak, Store};
 
 use crate::bindings::KernelProcessor;
 use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
@@ -167,33 +166,212 @@ fn epoch_deadline_ticks(timeout: Duration) -> u64 {
         .max(1)
 }
 
-/// RAII handle that stops the background epoch-ticker thread when dropped.
+struct TickerEntry {
+    engine: EngineWeak,
+    refs: usize,
+}
+
+#[derive(Default)]
+struct EpochTickerState {
+    entries: SlotMap<DefaultKey, TickerEntry>,
+    running: bool,
+    handle: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    spawn_count: usize,
+}
+
+/// Process-wide background ticker that drives all active epoch-guarded
+/// Wasmtime engines from a single OS thread.
+///
+/// The thread starts lazily on the first `ExecutionGuard::Epoch` registration
+/// and exits when the last guard drops, avoiding a dedicated OS thread per
+/// core/processor while keeping `ExecutionGuard::Fuel` thread-free.
+struct SharedEpochTicker {
+    tick_interval: Duration,
+    state: Mutex<EpochTickerState>,
+    wake: Condvar,
+}
+
+static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
+    Arc::new(SharedEpochTicker::new(Duration::from_millis(
+        EPOCH_TICK_INTERVAL_MS,
+    )))
+});
+
+impl SharedEpochTicker {
+    fn new(tick_interval: Duration) -> Self {
+        Self {
+            tick_interval,
+            state: Mutex::new(EpochTickerState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn register(self: &Arc<Self>, engine: &Engine) -> Result<EpochTickerGuard, ConfigError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Deduplicate registrations referencing the same Engine so future
+        // shared-engine setups never advance one engine's epoch twice per tick.
+        let mut existing_key = None;
+        for (key, entry) in &mut state.entries {
+            if entry
+                .engine
+                .upgrade()
+                .is_some_and(|existing| Engine::same(&existing, engine))
+            {
+                entry.refs += 1;
+                existing_key = Some(key);
+                break;
+            }
+        }
+        let key = match existing_key {
+            Some(key) => key,
+            None => state.entries.insert(TickerEntry {
+                engine: engine.weak(),
+                refs: 1,
+            }),
+        };
+
+        let prev_handle = if !state.running {
+            let ticker = Arc::clone(self);
+            let handle = thread::Builder::new()
+                .name("wasm-epoch-ticker".into())
+                .spawn(move || ticker.run_loop())
+                .map_err(|e| {
+                    if let Some(entry) = state.entries.get_mut(key) {
+                        entry.refs -= 1;
+                        if entry.refs == 0 {
+                            let _ = state.entries.remove(key);
+                        }
+                    }
+                    ConfigError::InvalidUserConfig {
+                        error: format!("failed to spawn wasm epoch ticker thread: {e}"),
+                    }
+                })?;
+            state.running = true;
+            #[cfg(test)]
+            {
+                state.spawn_count += 1;
+            }
+            state.handle.replace(handle)
+        } else {
+            None
+        };
+        drop(state);
+
+        // Join any previously exited ticker thread outside the lock.
+        if let Some(handle) = prev_handle {
+            let _ = handle.join();
+        }
+        Ok(EpochTickerGuard {
+            ticker: Arc::clone(self),
+            key,
+        })
+    }
+
+    fn unregister(&self, key: DefaultKey) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.entries.get_mut(key) {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                let _ = state.entries.remove(key);
+            }
+        }
+        if state.entries.is_empty() {
+            self.wake.notify_one();
+        }
+    }
+
+    fn run_loop(&self) {
+        let mut upgraded = Vec::new();
+        let mut next_tick = std::time::Instant::now() + self.tick_interval;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.entries.is_empty() {
+                state.running = false;
+                return;
+            }
+            let now = std::time::Instant::now();
+            if next_tick > now {
+                let remaining = next_tick - now;
+                let (next_state, _) = self
+                    .wake
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next_state;
+                continue;
+            }
+            // Hold only weak references in the registry (per Wasmtime's
+            // `Engine::increment_epoch` guidance) and release the lock before
+            // ticking and dropping upgraded handles.
+            state
+                .entries
+                .retain(|_, entry| match entry.engine.upgrade() {
+                    Some(engine) => {
+                        upgraded.push(engine);
+                        true
+                    }
+                    None => false,
+                });
+            drop(state);
+
+            for engine in upgraded.drain(..) {
+                engine.increment_epoch();
+            }
+            next_tick = std::time::Instant::now() + self.tick_interval;
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_engine_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn spawn_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_count
+    }
+
+    #[cfg(test)]
+    fn join_when_idle(&self) {
+        let handle = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                state.entries.is_empty(),
+                "join_when_idle called while engines are still registered"
+            );
+            state.handle.take()
+        };
+        if let Some(handle) = handle {
+            handle
+                .join()
+                .expect("epoch ticker thread should exit cleanly");
+        }
+    }
+}
+
+/// RAII handle that unregisters an engine from its shared epoch ticker on drop.
 struct EpochTickerGuard {
-    stop: Arc<AtomicBool>,
+    ticker: Arc<SharedEpochTicker>,
+    key: DefaultKey,
 }
 
 impl EpochTickerGuard {
-    fn spawn(engine: Engine) -> Result<Self, ConfigError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let _ = thread::Builder::new()
-            .name("wasm-epoch-ticker".into())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(EPOCH_TICK_INTERVAL_MS));
-                    engine.increment_epoch();
-                }
-            })
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to spawn wasm epoch ticker thread: {e}"),
-            })?;
-        Ok(Self { stop })
+    fn register(engine: &Engine) -> Result<Self, ConfigError> {
+        SHARED_EPOCH_TICKER.register(engine)
     }
 }
 
 impl Drop for EpochTickerGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.ticker.unregister(self.key);
     }
 }
 
@@ -252,6 +430,9 @@ struct NativeOutput {
 /// The wasmtime types are `!Send`/`!Sync`; the node is therefore a local
 /// (single-threaded) processor confined to one pipeline/core thread.
 pub struct WasmProcessor {
+    // Declared before `store`, `_component`, and `_engine` so unregistration
+    // completes before this processor drops its strong engine references.
+    _epoch_ticker: Option<EpochTickerGuard>,
     store: Store<HostState>,
     instance: KernelProcessor,
     metrics: WasmProcessorAllMetrics,
@@ -260,7 +441,6 @@ pub struct WasmProcessor {
     // in the hot path.
     _engine: Engine,
     _component: Component,
-    _epoch_ticker: Option<EpochTickerGuard>,
     execution_guard: ExecutionGuard,
     guest_call_timeout: Duration,
     // Terminal after a guest-call or output-cleanup failure, including
@@ -340,7 +520,7 @@ impl WasmProcessor {
             error: format!("failed to configure wasm engine: {e}"),
         })?;
         let epoch_ticker = match execution_guard {
-            ExecutionGuard::Epoch => Some(EpochTickerGuard::spawn(engine.clone())?),
+            ExecutionGuard::Epoch => Some(EpochTickerGuard::register(&engine)?),
             ExecutionGuard::Fuel => None,
         };
         let component = Component::from_file(&engine, wasm_path).map_err(|e| {
@@ -472,12 +652,12 @@ impl WasmProcessor {
         }
 
         Ok(Self {
+            _epoch_ticker: epoch_ticker,
             store,
             instance,
             metrics,
             _engine: engine,
             _component: component,
-            _epoch_ticker: epoch_ticker,
             execution_guard,
             guest_call_timeout,
             poisoned: false,
@@ -923,6 +1103,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// Scenario: `WasmProcessorConfig` is deserialized with and without an
+    /// explicit `execution_guard` field.
+    /// Guarantees: Omitting `execution_guard` defaults to `ExecutionGuard::Fuel`
+    /// while `"epoch"` selects `ExecutionGuard::Epoch`.
     #[test]
     fn execution_guard_config_defaults_to_fuel_and_parses_epoch() {
         let default_cfg: WasmProcessorConfig =
@@ -938,6 +1122,10 @@ mod tests {
         assert_eq!(epoch_cfg.execution_guard, ExecutionGuard::Epoch);
     }
 
+    /// Scenario: Wall-clock timeouts spanning zero, sub-tick, exact-tick, and
+    /// saturating `Duration::MAX` values are converted into epoch deadlines.
+    /// Guarantees: Deadlines round up to at least one tick without truncating
+    /// or overflowing.
     #[test]
     fn epoch_deadline_ticks_rounds_up_without_truncating() {
         assert_eq!(epoch_deadline_ticks(Duration::ZERO), 1);
@@ -949,6 +1137,91 @@ mod tests {
             epoch_deadline_ticks(Duration::MAX),
             u64::MAX.div_ceil(EPOCH_TICK_INTERVAL_MS)
         );
+    }
+
+    /// Scenario: Multiple epoch-interrupted Wasmtime engines (including a
+    /// duplicate registration of the same engine) register with one
+    /// `SharedEpochTicker`, unregister incrementally, and later re-register.
+    /// Guarantees: A single background OS thread ticks all registered engines,
+    /// duplicate registrations of the same engine are ref-counted without
+    /// duplicating entries, dropping one guard keeps remaining engines ticking,
+    /// dropping the final guard stops the thread cleanly, and subsequent
+    /// registration restarts it lazily.
+    #[test]
+    fn shared_epoch_ticker_multiplexes_engines_and_exits_when_idle() {
+        fn new_epoch_engine() -> Engine {
+            let mut cfg = Config::new();
+            let _ = cfg.epoch_interruption(true);
+            Engine::new(&cfg).expect("epoch-enabled engine")
+        }
+
+        fn run_spin_until_interrupt(engine: &Engine) {
+            let module = wasmtime::Module::new(
+                engine,
+                wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#)
+                    .expect("valid spin WAT"),
+            )
+            .expect("compile spin module");
+            let mut store = Store::new(engine, ());
+            store.set_epoch_deadline(2);
+            let instance =
+                wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiate spin module");
+            let spin = instance
+                .get_typed_func::<(), ()>(&mut store, "spin")
+                .expect("spin export");
+            let err = spin
+                .call(&mut store, ())
+                .expect_err("spinning guest must trap on epoch deadline");
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>(),
+                Some(&wasmtime::Trap::Interrupt),
+                "expected Trap::Interrupt, got: {err:#}"
+            );
+        }
+
+        let ticker = Arc::new(SharedEpochTicker::new(Duration::from_millis(5)));
+        let engine_a = new_epoch_engine();
+        let engine_b = new_epoch_engine();
+
+        assert_eq!(ticker.spawn_count(), 0);
+        let guard_a = ticker.register(&engine_a).expect("register engine A");
+        let guard_b1 = ticker.register(&engine_b).expect("register engine B");
+        let guard_b2 = ticker
+            .register(&engine_b)
+            .expect("register duplicate engine B");
+        assert_eq!(
+            ticker.spawn_count(),
+            1,
+            "multiple engines must share a single ticker thread"
+        );
+        assert_eq!(
+            ticker.active_engine_count(),
+            2,
+            "duplicate registrations of the same engine must be ref-counted"
+        );
+
+        run_spin_until_interrupt(&engine_a);
+        run_spin_until_interrupt(&engine_b);
+
+        // Dropping engine A and one ref for engine B must keep engine B ticking
+        // on the same background thread.
+        drop(guard_a);
+        drop(guard_b2);
+        assert_eq!(ticker.active_engine_count(), 1);
+        assert_eq!(ticker.spawn_count(), 1);
+        run_spin_until_interrupt(&engine_b);
+
+        // Dropping the final guard must allow the ticker thread to exit cleanly.
+        drop(guard_b1);
+        assert_eq!(ticker.active_engine_count(), 0);
+        ticker.join_when_idle();
+
+        // A later registration must lazily restart the ticker thread.
+        let guard_c = ticker.register(&engine_a).expect("re-register engine A");
+        assert_eq!(ticker.spawn_count(), 2);
+        run_spin_until_interrupt(&engine_a);
+        drop(guard_c);
+        ticker.join_when_idle();
     }
 
     /// Scenario: The host deadline races an operation that never completes,
