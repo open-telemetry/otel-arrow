@@ -598,6 +598,9 @@ pub(super) struct ControllerRuntimeState {
     pub(super) active_instances: usize,
     /// Whether engine-wide shutdown has been accepted and closed new launch admission.
     pub(super) global_shutdown_requested: bool,
+    /// Exit reports outlive runtime compaction and pipeline deletion. Admission is
+    /// closed, so at most one result per instance in the shutdown snapshot is kept.
+    pub(super) global_shutdown_exits: HashMap<DeployedPipelineKey, Result<(), String>>,
     /// The deadline for the global shutdown, if requested.
     pub(super) global_shutdown_deadline: Option<Instant>,
     /// Full producer queues awaiting another shutdown send, at most one per instance.

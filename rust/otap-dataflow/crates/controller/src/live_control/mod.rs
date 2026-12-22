@@ -284,6 +284,7 @@ impl<
                 #[cfg(test)]
                 shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
+                global_shutdown_exits: HashMap::new(),
                 global_shutdown_deadline: None,
                 producer_shutdown_retries: HashMap::new(),
                 global_shutdown_coordinators: 0,
@@ -559,15 +560,7 @@ impl<
                 return true;
             }
 
-            // Global dispatch reconciles a closed sender outside the lock. Only
-            // a clean exit may disappear before that check. Launch admission is
-            // closed, so retained failures are bounded by the shutdown snapshot.
             matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active)
-                || (state.global_shutdown_requested
-                    && matches!(
-                        instance.lifecycle,
-                        RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(_))
-                    ))
         });
         true
     }
