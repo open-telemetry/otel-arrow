@@ -35,10 +35,8 @@ security considerations -- see
 ## Crypto provider requirement
 
 The extension talks to the Kubernetes API server over TLS via `kube`'s
-`hyper`/`rustls` client, which requires a process-wide `rustls` crypto provider
-to be installed. The deployed binary **must** enable exactly one `crypto-*`
-feature (`crypto-ring`, `crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`,
-forwarded to `otel-arrow-dfe-otap`); the workspace binary's default build includes
-`crypto-ring`. A build that enables `k8s-service-account-token-auth` without
-any `crypto-*` feature installs no provider, and the `TokenReview` call fails at
-runtime.
+`hyper`/`rustls` client, which requires exactly one process-wide `rustls` crypto
+provider to be installed.
+A build that enables `k8s-service-account-token-auth` without any `crypto-*`
+feature installs no provider, and the `TokenReview` call fails at runtime.
+Learn more about the [build process for crypto providers](../../../../docs/crypto.md).

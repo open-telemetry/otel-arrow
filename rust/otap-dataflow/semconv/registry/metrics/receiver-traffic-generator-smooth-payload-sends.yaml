@@ -1,0 +1,35 @@
+file_format: definition/2
+metrics:
+- name: receiver.traffic_generator.smooth.payload.sends.attempts
+  brief: Number of smooth-mode payload send attempts.
+  instrument: counter
+  unit: '{attempt}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: attempt
+    requirement_level: recommended
+    annotations:
+      otap_dataflow:
+        value_type:
+          members:
+          - id: initial
+            value: initial
+            brief: The initial send attempt.
+            stability: development
+          - id: retry
+            value: retry
+            brief: A retry attempt after a previous rejection.
+            stability: development
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.traffic_generator.smooth.payload.sends

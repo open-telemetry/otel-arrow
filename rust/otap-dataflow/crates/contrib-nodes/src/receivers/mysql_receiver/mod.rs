@@ -3,5 +3,22 @@
 
 //! MySQL database receiver.
 //!
-//! The opt-in `mysql` feature enables this placeholder and its dependencies.
-//! No receiver implementation or runtime factory is registered.
+//! Configuration, query preparation, value conversion, and native transport
+//! preparation behind the opt-in `mysql` feature.
+
+mod config;
+mod error;
+mod query;
+mod session;
+pub mod value;
+mod worker;
+
+pub use config::{MySqlConnectionConfig, MySqlReceiverConfig};
+pub use error::MySqlConfigError;
+pub use query::{MySqlParameter, MySqlQueryPlan};
+pub use session::{MySqlSession, MySqlSessionError, validate_mysql_process_configuration};
+use worker::MySqlWorker;
+pub use worker::{MySqlOperation, MySqlWorkerError};
+
+#[cfg(test)]
+mod tests;

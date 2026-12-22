@@ -1,0 +1,65 @@
+file_format: definition/2
+metrics:
+- name: processor.durable_buffer.loss.bundles
+  brief: Number of bundles attributed to retention loss. This may be only the unresolved subset of a removed
+    segment.
+  instrument: counter
+  unit: '{bundle}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.durable_buffer.loss
+      availability: feature = "durable-buffer"
+- name: processor.durable_buffer.loss.bytes
+  brief: Logical payload bytes attributed to retention loss.
+  instrument: counter
+  unit: By
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.durable_buffer.loss
+      availability: feature = "durable-buffer"
+- name: processor.durable_buffer.loss.items
+  brief: Number of items in bundles attributed to retention loss.
+  instrument: counter
+  unit: '{item}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: reason
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: processor.durable_buffer.loss
+      availability: feature = "durable-buffer"

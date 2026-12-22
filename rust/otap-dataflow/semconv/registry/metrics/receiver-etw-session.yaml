@@ -1,0 +1,65 @@
+file_format: definition/2
+metrics:
+- name: receiver.etw.session.buffers.lost
+  brief: Number of kernel ETW buffers lost.
+  instrument: counter
+  unit: '{buffer}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: delivery
+    requirement_level: recommended
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.etw.session
+      availability: all (feature = "etw" , target_os = "windows")
+- name: receiver.etw.session.buffers.written
+  brief: Number of kernel ETW buffers written by the session.
+  instrument: counter
+  unit: '{buffer}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.etw.session
+      availability: all (feature = "etw" , target_os = "windows")
+- name: receiver.etw.session.events.lost
+  brief: Number of events lost inside kernel ETW buffers before delivery (buffer overrun). Distinct from
+    receiver-level drops and not included in received total.
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.etw.session
+      availability: all (feature = "etw" , target_os = "windows")

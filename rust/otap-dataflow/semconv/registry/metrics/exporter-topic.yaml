@@ -1,0 +1,19 @@
+file_format: definition/2
+metrics:
+- name: exporter.topic.tracked.in.flight
+  brief: Number of admitted tracked publishes waiting for a terminal result.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
+      metric_set: exporter.topic
+      availability: feature = "topic"

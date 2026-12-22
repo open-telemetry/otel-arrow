@@ -143,6 +143,39 @@ fn nested_value_and_cursor_capacity_cannot_bypass_the_budget() {
     assert!(rows.is_empty());
 }
 
+/// Scenario: A native BC event-time cell retains more string capacity than its visible text.
+/// Guarantees: Admission rejects a length-only byte budget without allocating rows or changing the payload counter.
+#[test]
+fn native_timestamp_capacity_cannot_bypass_the_budget() {
+    let mut timestamp = String::with_capacity(128);
+    timestamp.push_str("-100-02-29T03:04:05.123456789");
+    let visible_bytes = timestamp.len();
+    let retained_bytes = timestamp.capacity();
+    assert!(retained_bytes > visible_bytes);
+    let mut values = Vec::with_capacity(1);
+    let value_slots = values.capacity() * size_of::<CellValue>();
+    values.push(CellValue::NativeTimestampBeforeEpoch(timestamp));
+    let candidate = CursorRow {
+        row: Row { values },
+        cursor: ScalarValue::Int64(1).into(),
+    };
+    let overhead = 37;
+    let fixed_bytes = overhead + (value_slots + size_of::<CursorRow>()) as u64;
+    let length_only_budget = fixed_bytes + visible_bytes as u64;
+    let required = fixed_bytes + retained_bytes as u64;
+    let mut rows = Vec::new();
+    let mut payload = overhead;
+    assert_eq!(
+        push_bounded_row(&mut rows, &mut payload, candidate, 1, length_only_budget),
+        Err(RowAdmissionError::Limit {
+            normalized_bytes: required,
+        })
+    );
+    assert!(rows.is_empty());
+    assert_eq!(rows.capacity(), 0);
+    assert_eq!(payload, overhead);
+}
+
 /// Scenario: Composite and scalar timestamp cursors retain spare text capacity.
 /// Guarantees: Cursor heap storage is counted once in addition to the row and outer slots.
 #[test]

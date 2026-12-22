@@ -56,11 +56,17 @@ fn defaults() {
     assert_eq!(s.limits.max_tracked_files, 10000);
     assert_eq!(s.limits.max_pending_candidates, 10000);
     assert_eq!(s.limits.max_open_files, 512);
+    assert_eq!(
+        c.inputs().resources().identity_reconciliation_bytes,
+        983_425_088
+    );
+    assert_eq!(c.inputs().resources().reader_table_bytes, 748_521_072);
     assert_eq!(s.limits.max_read_bytes_per_turn, 128 * 1024);
     assert_eq!(s.limits.max_partial_state_bytes, 256 * 1024 * 1024);
     assert_eq!(s.batch.max_records, 1024);
     assert_eq!(s.batch.max_bytes, 8 * 1024 * 1024);
     assert_eq!(s.batch.max_flush_period, Duration::from_secs(1));
+    assert_eq!(s.batch.max_in_flight, 1);
     assert_eq!(s.rotation.rotate_wait, Duration::from_secs(5));
     assert_eq!(s.rotation.on_truncate, TruncatePolicy::Fail);
     assert!(s.checkpoint.sync_interval.is_zero());
@@ -211,6 +217,8 @@ fn invalid_settings() {
         ("batch: {max_records: 65536}", "batch.max_records"),
         ("batch: {max_bytes: 1}", "batch.max_bytes"),
         ("batch: {max_flush_period: 0s}", "batch.max_flush_period"),
+        ("batch: {max_in_flight: 0}", "batch.max_in_flight"),
+        ("batch: {max_in_flight: 65}", "batch.max_in_flight"),
         ("rotation: {rotate_wait: 0s}", "rotation.rotate_wait"),
         (
             "checkpoint: {compact_after_bytes: 16777255}",
@@ -248,7 +256,7 @@ fn invalid_settings() {
 /// Guarantees: Boundary values and shared byte-unit parsing remain accepted.
 #[test]
 fn accepted_boundaries() {
-    let _ = compiled("max_recursion_depth: 1024\ndiscovery: {reconcile_interval: 24h, reconcile_jitter_percent: 25}\nreader: {eof_reprobe_interval: 1h}\nidentity: {fingerprint_bytes: 65535, ignored_header_bytes: 4294967295}\nlimits: {max_tracked_files: 1, max_pending_candidates: 1, max_open_files: 1}\nbatch: {max_records: 65535}\ncheckpoint: {compact_after_bytes: 16777256, compact_after_transactions: 18446744073709551615}").unwrap();
+    let _ = compiled("max_recursion_depth: 1024\ndiscovery: {reconcile_interval: 24h, reconcile_jitter_percent: 25}\nreader: {eof_reprobe_interval: 1h}\nidentity: {fingerprint_bytes: 65535, ignored_header_bytes: 4294967295}\nlimits: {max_tracked_files: 1, max_pending_candidates: 1, max_open_files: 1}\nbatch: {max_records: 65535, max_in_flight: 64}\ncheckpoint: {compact_after_bytes: 16777256, compact_after_transactions: 18446744073709551615}").unwrap();
     let _ = compiled("max_recursion_depth: 1\ndiscovery: {reconcile_interval: 100ms, reconcile_jitter_percent: 0}\nreader: {eof_reprobe_interval: 10ms}\nidentity: {fingerprint_bytes: 16}\nframing: {max_line_bytes: 4, max_record_bytes: 4, force_flush_period: 1ms}\nlimits: {max_read_bytes_per_turn: 1KiB}\ncheckpoint: {retention: 0s}").unwrap();
 }
 
@@ -661,6 +669,12 @@ fn resource_composition() {
         m.batch_and_carry_over_bytes,
         c.inputs().settings().batch.max_bytes + m.record_bytes
     );
+    let pipelined = compiled("batch: {max_in_flight: 8}").unwrap();
+    let pm = pipelined.inputs().resources();
+    assert_eq!(
+        pm.batch_and_carry_over_bytes,
+        pipelined.inputs().settings().batch.max_bytes * 8 + pm.record_bytes
+    );
     let newline = compiled("").unwrap();
     let old_floor = newline.inputs().resources().framer_payload_bytes;
     let error = compiled(&format!("limits: {{max_partial_state_bytes: {old_floor}}}")).unwrap_err();
@@ -730,7 +744,7 @@ fn windows_paths() {
 #[test]
 fn exact_identity_ceiling() {
     let c = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24945, max_open_files: 512}",
+        "limits: {max_tracked_files: 11144, max_pending_candidates: 9982, max_open_files: 435}",
     )
     .unwrap();
     assert_eq!(
@@ -738,11 +752,53 @@ fn exact_identity_ceiling() {
         1 << 30
     );
     let e = compiled(
-        "limits: {max_tracked_files: 6248, max_pending_candidates: 24946, max_open_files: 512}",
+        "limits: {max_tracked_files: 11144, max_pending_candidates: 9983, max_open_files: 435}",
     )
     .unwrap_err();
     assert!(e.reason.contains("ceiling=1073741824"));
-    assert!(e.reason.contains("max_pending_candidates=24946"));
+    assert!(e.reason.contains("max_pending_candidates=9983"));
+}
+
+/// Scenario: Tracked-heavy configurations use one pending slot or the default pending and open limits.
+/// Guarantees: Sparse discovery still fits at 12,000 tracked; with other defaults, 11,076 fits and the next tracked slot is rejected.
+#[test]
+fn tracked_heavy_identity_budget() {
+    let sparse = compiled(
+        "limits: {max_tracked_files: 12000, max_pending_candidates: 1, max_open_files: 512}",
+    )
+    .unwrap();
+    assert_eq!(
+        sparse.inputs().resources().identity_reconciliation_bytes,
+        1_044_229_792
+    );
+    for (tracked, expected) in [(11_050, 1_071_537_938), (11_076, 1_073_719_780)] {
+        let c = compiled(&format!("limits: {{max_tracked_files: {tracked}}}")).unwrap();
+        assert_eq!(
+            c.inputs().resources().identity_reconciliation_bytes,
+            expected
+        );
+    }
+    let error = compiled("limits: {max_tracked_files: 11077}").unwrap_err();
+    assert!(
+        error
+            .reason
+            .contains("identity_reconciliation_bytes=1073803697")
+    );
+    assert!(error.reason.contains("reduce max_tracked_files"));
+}
+
+/// Scenario: Pending slots fit the population sum but their storage product overflows.
+/// Guarantees: An arithmetic failure is distinguished from a computed ceiling rejection.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn identity_storage_overflow() {
+    let error = compiled("limits: {max_pending_candidates: 4000000000000000}").unwrap_err();
+    assert!(error.reason.contains("arithmetic overflow"));
+    assert!(
+        error
+            .reason
+            .contains("max_pending_candidates=4000000000000000")
+    );
 }
 
 /// Scenario: Scanner root capacity exactly equals a derived native root length.

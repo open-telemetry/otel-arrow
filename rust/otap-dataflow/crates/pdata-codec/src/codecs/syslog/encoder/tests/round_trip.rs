@@ -356,19 +356,26 @@ fn syslog_encoder_rfc5424_message_boundary_round_trips() {
         EncodePolicy::default(),
     )
     .unwrap();
-    for sd in ["-", "[id]", "[id] [second]"] {
-        for body in [
-            "[INFO] hello",
-            "  [INFO] hello",
-            "\u{feff}[INFO] hello",
-            "\u{feff}",
-            "caf\u{e9}",
-            "\u{feff}caf\u{e9}",
-            "normal",
-            "",
+    // Test the same messages after no structured data, one element, and two adjacent elements.
+    // In `[a[b][c]`, the IDs are `a[b` and `c`: the `[` inside the first ID does not open another element.
+    for sd in ["-", "[id]", "[id][second]", "[a[b][c]"] {
+        const BOM: &str = "\u{feff}";
+        for (marker, body) in [
+            ("", "[INFO] hello"),
+            (BOM, "[INFO] hello"),
+            ("", "  [INFO] hello"),
+            (BOM, "  [INFO] hello"),
+            ("", "normal"),
+            (BOM, "normal"),
+            ("", ""),
+            (BOM, ""),
+            (BOM, "\u{feff}[INFO] hello"),
+            (BOM, BOM),
+            (BOM, "caf\u{e9}"),
+            (BOM, "\u{feff}caf\u{e9}"),
         ] {
             let wire =
-                format!("<134>1 2024-06-15T12:00:00Z host app 0042 ID47 {sd} \u{feff}{body}");
+                format!("<134>1 2024-06-15T12:00:00Z host app 0042 ID47 {sd} {marker}{body}");
             let mut builder = SyslogBatchBuilder::new();
             builder.append_with_year(wire.as_bytes(), 2024).unwrap();
             let original = decode(builder.finish(123).unwrap().into_parts().0);

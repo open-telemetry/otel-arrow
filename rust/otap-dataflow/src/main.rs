@@ -40,13 +40,13 @@ const LICENSE_TEXT: &str = include_str!("../LICENSE");
 /// Third-party notices, embedded at compile time from the repository root.
 const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
 
+/// Name of the allocator picked by the `cfg_select!` below. Keep the two in sync.
 fn memory_allocator_name() -> &'static str {
-    if cfg!(feature = "mimalloc") {
-        "mimalloc"
-    } else if cfg!(all(feature = "jemalloc", not(windows))) {
-        "jemalloc"
-    } else {
-        "system"
+    cfg_select! {
+        all(not(tarpaulin_include), feature = "dhat-heap") => { "dhat" }
+        all(not(windows), feature = "jemalloc") => { "jemalloc" }
+        feature = "mimalloc" => { "mimalloc" }
+        _ => { "system" }
     }
 }
 
@@ -76,9 +76,6 @@ use {
     std::sync::{LazyLock, Mutex},
 };
 
-#[cfg(all(windows, not(feature = "dhat-heap"), feature = "mimalloc"))]
-use mimalloc::MiMalloc;
-
 #[cfg(all(not(windows), not(feature = "dhat-heap"), feature = "jemalloc"))]
 use tikv_jemallocator::Jemalloc;
 
@@ -103,16 +100,16 @@ cfg_select! {
         }
     }
 
-    // Windows default: mimalloc
-    all(windows, feature = "mimalloc") => {
-        #[global_allocator]
-        static GLOBAL: MiMalloc = MiMalloc;
-    }
-
-    // Linux default: jemalloc
+    // Default on Linux and macOS: jemalloc (the feature does nothing on Windows)
     all(not(windows), feature = "jemalloc") => {
         #[global_allocator]
         static GLOBAL: Jemalloc = Jemalloc;
+    }
+
+    // Any platform, with `--no-default-features --features mimalloc`
+    feature = "mimalloc" => {
+        #[global_allocator]
+        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     }
 
     _ => {}
@@ -279,7 +276,7 @@ fn validate_engine_config_for_startup(
     engine_cfg: &OtelDataflowSpec,
     run_options: &ControllerRunOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    startup::validate_engine_components(engine_cfg, &OTAP_PIPELINE_FACTORY)?;
+    Controller::new(&OTAP_PIPELINE_FACTORY).validate_engine_components(engine_cfg)?;
     startup::validate_controller_extensions(engine_cfg, &run_options.extensions)?;
     _ = OTAP_PIPELINE_FACTORY.compile_initial_context(&engine_cfg.resolve())?;
     Ok(())
@@ -382,6 +379,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // final status: the controller only drains, because another run may follow it.
     startup::shutdown_console_and_exit(&result)
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "experimental-filelog",
+    any(feature = "topic", feature = "core-nodes")
+))]
+mod filelog_validate_topic;
 
 #[cfg(test)]
 mod tests {

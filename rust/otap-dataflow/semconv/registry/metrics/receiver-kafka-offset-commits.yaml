@@ -1,0 +1,22 @@
+file_format: definition/2
+metrics:
+- name: receiver.kafka.offset_commits.commits
+  brief: Number of offset commit results reported by librdkafka.
+  instrument: counter
+  unit: '{commit}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: outcome
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.kafka.offset_commits
+      availability: feature = "kafka"

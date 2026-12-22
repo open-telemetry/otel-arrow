@@ -125,6 +125,35 @@ impl Line {
         self.malformed_units = 0;
         self.lf = None;
     }
+    /// Stages a validated complete ASCII line for replay or deferred emission.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn load_ascii(
+        &mut self,
+        text: &str,
+        start: u64,
+        end: u64,
+        lf: DecodeEvent,
+        config: LineConfig,
+    ) -> Result<(), MultilineError> {
+        debug_assert!(self.source.is_empty() && self.text.is_empty());
+        let source_limit = if keeps_raw(config) {
+            config.max_line_bytes + 8
+        } else {
+            2 * config.max_line_bytes + 8
+        };
+        reserve(&mut self.source, text.len() + 1, source_limit)?;
+        reserve_text(&mut self.text, text.len(), config.max_line_bytes)?;
+        self.source.extend_from_slice(text.as_bytes());
+        self.source.push(b'\n');
+        self.text.push_str(text);
+        self.start = start;
+        self.end = end;
+        self.body_bytes = text.len();
+        self.body_start = start;
+        self.malformed_units = 0;
+        self.lf = Some(lf);
+        Ok(())
+    }
     pub fn capacity(&self) -> usize {
         self.source.capacity() + self.text.capacity()
     }
@@ -244,6 +273,93 @@ impl Body {
         self.frame_end = line.end;
         self.malformed += line.malformed_units;
         self.body_malformed |= line.malformed_units != 0;
+        Ok(())
+    }
+
+    /// Reserves storage for a new single-line ASCII record before emitting the
+    /// previous record so an allocation failure cannot lose the completed frame.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn reserve_next_ascii(
+        &self,
+        len: usize,
+        config: LineConfig,
+    ) -> Result<(String, Option<Vec<u8>>), MultilineError> {
+        let mut text = String::new();
+        reserve_text(&mut text, len, config.max_record_bytes)?;
+        // `take()` transfers `self.raw` when the emitted body was malformed;
+        // otherwise it clears `self.raw` and preserves its existing capacity.
+        let need_new_raw = keeps_raw(config) && (self.body_malformed || len > self.raw.capacity());
+        let raw = if need_new_raw {
+            let mut buf = Vec::new();
+            reserve(&mut buf, len, config.max_record_bytes)?;
+            Some(buf)
+        } else {
+            None
+        };
+        Ok((text, raw))
+    }
+
+    /// Starts a fresh record from a validated ASCII line using pre-reserved storage.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn start_ascii_line(
+        &mut self,
+        mut text: String,
+        raw: Option<Vec<u8>>,
+        line: &str,
+        start: u64,
+        end: u64,
+        config: LineConfig,
+    ) {
+        debug_assert!(!self.has_progress() && !self.truncated && self.frame_start == start);
+        debug_assert!(self.text.is_empty() && self.raw.is_empty());
+        text.push_str(line);
+        self.text = text;
+        if let Some(mut buf) = raw {
+            buf.extend_from_slice(line.as_bytes());
+            self.raw = buf;
+        } else if keeps_raw(config) {
+            debug_assert!(self.raw.capacity() >= line.len());
+            self.raw.extend_from_slice(line.as_bytes());
+        }
+        self.range = SourceRange {
+            start,
+            end: end - 1,
+        };
+        self.frame_end = end;
+    }
+
+    /// Appends a validated complete ASCII line directly without staging `Line`.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn append_ascii_line(
+        &mut self,
+        line: &str,
+        start: u64,
+        end: u64,
+        separator: Option<DecodeEvent>,
+        config: LineConfig,
+    ) -> Result<(), MultilineError> {
+        debug_assert!(!self.truncated);
+        debug_assert!(separator.is_none() || self.has_progress());
+        debug_assert!(self.has_progress() || self.frame_start == start);
+        let sep = usize::from(separator.is_some());
+        reserve_text(&mut self.text, line.len() + sep, config.max_record_bytes)?;
+        if keeps_raw(config) {
+            reserve(&mut self.raw, line.len() + sep, config.max_record_bytes)?;
+        }
+        if separator.is_some() {
+            self.text.push('\n');
+            if keeps_raw(config) {
+                self.raw.push(b'\n');
+            }
+        } else if !self.has_progress() {
+            self.range.start = start;
+        }
+        self.text.push_str(line);
+        if keeps_raw(config) {
+            self.raw.extend_from_slice(line.as_bytes());
+        }
+        self.range.end = end - 1;
+        self.frame_end = end;
         Ok(())
     }
 

@@ -12,6 +12,9 @@ is rejected; caches do not need to be stored with every pending file.
 
 - `next(offset, input, matcher)` accepts a bounded decoding or replay step and
   returns at most one record. Advance input by `consumed`, including on failure.
+- In UTF-8 mode, `scheduler_step(input, matcher)` can consume one complete
+  eligible ASCII line of up to 512 bytes including LF (fitting `max_line_bytes`),
+  falling back to `next` for ineligible input or pending/replay/oversize states.
 - Keep calling with remaining input, then empty input, until `advanced` is false.
   Stop at any step to apply backpressure or a worker turn budget.
 - `complete_partial(Idle | PermanentEof, matcher)` requires caller-established

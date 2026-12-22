@@ -1,0 +1,90 @@
+file_format: definition/2
+metrics:
+- name: receiver.windows_perf_counters.active.counters
+  brief: Counters currently added, whether or not they produce values.
+  instrument: gauge
+  unit: '{counter}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.windows_perf_counters
+      availability: all (feature = "windows-perf-counters" , target_os = "windows")
+- name: receiver.windows_perf_counters.batches.dropped
+  brief: Batches dropped because downstream was full or closed.
+  instrument: counter
+  unit: '{batch}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.windows_perf_counters
+      availability: all (feature = "windows-perf-counters" , target_os = "windows")
+- name: receiver.windows_perf_counters.counter.add.failures
+  brief: Failed counter adds, including retries.
+  instrument: counter
+  unit: '{failure}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.windows_perf_counters
+      availability: all (feature = "windows-perf-counters" , target_os = "windows")
+- name: receiver.windows_perf_counters.counter.failures
+  brief: Failed counter operations.
+  instrument: counter
+  unit: '{failure}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: operation
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.windows_perf_counters
+      availability: all (feature = "windows-perf-counters" , target_os = "windows")
+- name: receiver.windows_perf_counters.scrape.overruns
+  brief: Ticks skipped because the previous scrape was still running.
+  instrument: counter
+  unit: '{tick}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      metric_set: receiver.windows_perf_counters
+      availability: all (feature = "windows-perf-counters" , target_os = "windows")

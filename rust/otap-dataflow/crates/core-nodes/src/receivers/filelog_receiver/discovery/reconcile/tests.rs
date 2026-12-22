@@ -541,17 +541,46 @@ fn binding_publication_waits_for_identity_and_commit() {
     );
 }
 
+/// Scenario: The standalone component fits exactly, then one more slot exceeds its allowance.
+/// Guarantees: Construction admits equality and reports the computed excess before allocating.
+#[test]
+fn standalone_storage_ceiling() {
+    let limits = ReconcileLimits {
+        tracked: 751,
+        pending: 3755,
+        offers: 1,
+        path_bytes: 62004,
+        fingerprint_bytes: 62004,
+    };
+    assert_eq!(limits.storage_bound().unwrap(), discovery_memory::CEILING);
+    drop(Reconciler::new(limits).unwrap());
+    let larger = ReconcileLimits {
+        pending: 3756,
+        ..limits
+    };
+    assert!(
+        matches!(Reconciler::new(larger), Err(ReconcileConfigError::StorageCeiling { bytes, limits })
+        if bytes == discovery_memory::CEILING + 248528 && limits == larger)
+    );
+}
+
 /// Scenario: Bad sizes, paths, timestamps and allocation arithmetic cross API boundaries.
 /// Guarantees: Invalid input is rejected before retaining unbounded evidence or authorizing a complete pass.
 #[test]
 fn invalid_inputs_and_limits_fail_closed() {
+    let huge = ReconcileLimits {
+        tracked: usize::MAX,
+        ..limits()
+    };
+    #[cfg(target_pointer_width = "64")]
     assert!(
-        Reconciler::new(ReconcileLimits {
-            tracked: usize::MAX,
-            ..limits()
-        })
-        .is_err()
+        matches!(Reconciler::new(huge), Err(ReconcileConfigError::StorageOverflow(inputs)) if inputs == huge)
     );
+    #[cfg(target_pointer_width = "32")]
+    assert!(matches!(
+        Reconciler::new(huge),
+        Err(ReconcileConfigError::StorageCeiling { .. })
+    ));
     assert!(
         Reconciler::new(ReconcileLimits {
             offers: 0,

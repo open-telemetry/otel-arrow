@@ -3725,8 +3725,9 @@ fn apply_inserts_upserts_and_updates<T: ArrowPrimitiveType>(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
             existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
 
-            let mut parent_ids =
-                Vec::with_capacity((parent_id_set.len() - existing_id_set.len()) as usize);
+            let mut parent_ids = Vec::with_capacity(
+                parent_id_set.len().saturating_sub(existing_id_set.len()) as usize,
+            );
             for id in parent_id_set.iter() {
                 if existing_id_set.contains(id) {
                     continue;
@@ -5789,6 +5790,135 @@ mod test {
         assert_eq!(result_ser.value(5), b"map");
         assert_eq!(result_ser.value(6), b"slice");
         assert!(result_ser.is_null(7));
+    }
+
+    /// Scenario: Attribute hashing runs on dictionary-encoded `Str`, `Bytes`, and `Int` columns
+    /// where valid UInt16 dictionary keys point to null value entries (with nonempty backing
+    /// storage), alongside a valid dictionary-encoded `Str` row.
+    /// Guarantees: Only the valid entry is hashed and counted in `stats.hashed_entries`; the
+    /// null-value dictionary rows are left untouched with their original `ATTRIBUTE_TYPE` (not
+    /// overwritten to `Empty`) and null values.
+    #[test]
+    fn test_transform_attrs_skips_null_dictionary_values_when_hashing() {
+        use crate::arrays::{ByteArrayAccessor, Int64ArrayAccessor};
+        use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
+
+        let str_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![Some(1), Some(0), None, None]),
+            Arc::new(
+                StringArray::try_new(
+                    OffsetBuffer::from_lengths([5, 17]),
+                    Buffer::from_slice_ref(b"stalealice@example.com"),
+                    Some(NullBuffer::from(vec![false, true])),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let bytes_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, None, Some(0), None]),
+            Arc::new(
+                BinaryArray::try_new(
+                    OffsetBuffer::from_lengths([5]),
+                    Buffer::from_slice_ref(b"stale"),
+                    Some(NullBuffer::from(vec![false])),
+                )
+                .unwrap(),
+            ),
+        )) as ArrayRef;
+        let int_dict = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from(vec![None, None, None, Some(0)]),
+            Arc::new(Int64Array::new(
+                ScalarBuffer::from(vec![42]),
+                Some(NullBuffer::from(vec![false])),
+            )),
+        )) as ArrayRef;
+
+        let keys = [
+            "valid_str",
+            "null_dict_str",
+            "null_dict_bytes",
+            "null_dict_int",
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_STR, str_dict.data_type().clone(), true),
+            Field::new(
+                consts::ATTRIBUTE_BYTES,
+                bytes_dict.data_type().clone(),
+                true,
+            ),
+            Field::new(consts::ATTRIBUTE_INT, int_dict.data_type().clone(), true),
+        ]));
+        let input = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt16Array::from_iter_values(0..keys.len() as u16)),
+                Arc::new(UInt8Array::from_iter_values([
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Bytes as u8,
+                    AttributeValueType::Int as u8,
+                ])),
+                Arc::new(StringArray::from_iter_values(keys)),
+                str_dict,
+                bytes_dict,
+                int_dict,
+            ],
+        )
+        .unwrap();
+
+        let transform = AttributesTransform::default().with_hash(HashTransform::new(
+            keys.into_iter()
+                .map(|key| (key.into(), HashSpec::sha256("pepper".into())))
+                .collect(),
+        ));
+
+        let (result, stats) = transform_attributes_with_stats(
+            &input,
+            &(Arc::new(UInt16Array::new_null(1)) as ArrayRef),
+            &transform,
+        )
+        .unwrap();
+
+        assert_eq!(stats.hashed_entries, 1);
+
+        let result_types = get_u8_array(&result, consts::ATTRIBUTE_TYPE).unwrap();
+        assert_eq!(
+            result_types,
+            &UInt8Array::from_iter_values([
+                AttributeValueType::Str as u8,
+                AttributeValueType::Str as u8,
+                AttributeValueType::Bytes as u8,
+                AttributeValueType::Int as u8,
+            ])
+        );
+
+        let result_str =
+            StringArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_STR).unwrap())
+                .unwrap();
+        assert_eq!(
+            result_str.str_at(0),
+            Some("8b8d9adc4875c0dca816e3e17b7ac87b45e40945b731fa02e3b42bf101589e21")
+        );
+        assert!(!result_str.is_valid(1));
+        assert_eq!(result_str.str_at(1), None);
+
+        let result_bytes =
+            ByteArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_BYTES).unwrap())
+                .unwrap();
+        let ByteArrayAccessor::Binary(result_bytes_inner) = &result_bytes else {
+            panic!("expected binary accessor");
+        };
+        assert!(!result_bytes_inner.is_valid(2));
+        assert_eq!(result_bytes.slice_at(2), None);
+
+        let result_int =
+            Int64ArrayAccessor::try_new(result.column_by_name(consts::ATTRIBUTE_INT).unwrap())
+                .unwrap();
+        assert!(!result_int.is_valid(3));
+        assert_eq!(result_int.value_at(3), None);
     }
 
     /// Regression for the cross-type hash collision case: two rows that share the same key but
@@ -9089,6 +9219,55 @@ mod insert_tests {
             .downcast_dict::<StringArray>()
             .unwrap();
         assert_eq!(vals.value(0), "original_value");
+    }
+
+    /// Scenario: attribute rows reference parent IDs absent from the parent ID column (resources
+    /// with no logs, #5147), so attrs parents outnumber the parent batch's IDs.
+    /// Guarantees: insert does not underflow; it keeps existing values and inserts only for
+    /// populated parents that lack the key.
+    #[test]
+    fn test_insert_with_attrs_for_parents_missing_from_id_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+        ]));
+        let tx = AttributesTransform {
+            rename: None,
+            delete: None,
+            insert: Some(InsertTransform::new(BTreeMap::from([(
+                "tenant.id".into(),
+                LiteralValue::Str("fallback".into()),
+            )]))),
+            upsert: None,
+            update: None,
+            hash: None,
+        };
+        let ids: ArrayRef = Arc::new(UInt16Array::from_iter_values([2]));
+
+        // (attrs parent IDs carrying tenant.id, expected inserts)
+        for (parents, expected_inserts) in [(vec![0u16, 1, 2], 0u64), (vec![0, 1], 1)] {
+            let n = parents.len();
+            let str_type = AttributeValueType::Str as u8;
+            let input = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt16Array::from_iter_values(parents)),
+                    Arc::new(UInt8Array::from_iter_values(vec![str_type; n])),
+                    Arc::new(StringArray::from_iter_values(vec!["tenant.id"; n])),
+                    // distinct values keep parent IDs from being read as delta-encoded runs
+                    Arc::new(StringArray::from_iter_values(
+                        (0..n).map(|i| format!("v{i}")),
+                    )),
+                ],
+            )
+            .unwrap();
+
+            let (result, stats) = transform_attributes_with_stats(&input, &ids, &tx).unwrap();
+            assert_eq!(stats.inserted_entries, expected_inserts);
+            assert_eq!(result.num_rows(), n + expected_inserts as usize);
+        }
     }
 
     #[test]

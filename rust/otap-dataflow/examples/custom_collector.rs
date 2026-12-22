@@ -124,8 +124,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.http_admin_bind,
     );
 
-    // Validate that every node URN maps to a registered component.
-    startup::validate_engine_components(&engine_cfg, &OTAP_PIPELINE_FACTORY)?;
+    // Validate component configuration and direct topic routes before startup.
+    let controller = Controller::new(&OTAP_PIPELINE_FACTORY);
+    controller.validate_engine_components(&engine_cfg)?;
 
     if args.validate_and_exit {
         println!("Configuration '{}' is valid.", args.config.display());
@@ -137,7 +138,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     claim_structured_stdout(&engine_cfg);
 
     // Run the engine.
-    let controller = Controller::new(&OTAP_PIPELINE_FACTORY);
     let result = controller.run_forever(engine_cfg);
     // This binary owns the console writers, so it stops them before it reports the
     // result and exits; a stalled or closed stderr cannot hang the exit.

@@ -11,7 +11,8 @@
 ## Overview
 
 The traffic generator receiver emits synthetic or semantic-convention-derived
-telemetry for tests, demos, and benchmark scenarios. It is compiled only when
+telemetry, or replays recorded telemetry, for tests, demos, and benchmark
+scenarios. It is compiled only when
 the `dev-tools` feature is enabled.
 
 ## Getting Started
@@ -37,7 +38,8 @@ config:
 ```yaml
 type: receiver:traffic_generator
 config:
-  # Source of generated telemetry shape (default: semantic_conventions).
+  # Source of telemetry: semantic_conventions (default), synthetic, or
+  # file_replay (see "File replay").
   data_source: synthetic
 
   # Semantic convention registry path when data_source is semantic_conventions.
@@ -72,6 +74,65 @@ config:
 
 Transport-header names preserve their configured spelling. Names that differ
 only by case remain distinct stored context entries.
+
+## File replay
+
+The `file_replay` data source replays requests recorded by the OpenTelemetry
+Collector [file exporter][file-exporter]:
+
+```yaml
+type: receiver:traffic_generator
+config:
+  data_source:
+    file_replay:
+      # Paths or glob patterns per signal. A path without wildcards matches that
+      # one file, and `**` matches any number of directories. Signals with an
+      # empty list are not produced, but at least one signal needs a path.
+      logs: ["/captures/logs/**/*.json"]
+      metrics: ["/captures/metrics*.json"]
+      traces: ["/captures/traces.json"]
+      # Start over when the files of a signal run out (default: false).
+      loop: false
+      # Longest line to replay, not counting the newline (default: 64 MiB).
+      max_line_bytes: 67108864
+  traffic_config:
+    production_mode: smooth
+    signals_per_second: 10000
+```
+
+Files must use the exporter's default format: uncompressed OTLP JSON with one
+request per line. Files created by `rotation` and `group_by` are supported.
+Replay a finished capture: files are found when the receiver starts, and a file
+that is gone by the time it is replayed stops the receiver with an error.
+
+- **Batches:** each line is exported as one batch and is never split or merged.
+  `max_batch_size`, the signal weights, `generation_strategy`, and the settings
+  for synthetic data are ignored.
+- **Order:** each signal replays its files one at a time, ordered by the
+  timestamp that rotation adds to file names. Files without one sort last,
+  because the Collector was still writing to them. Ties are ordered by path.
+  Signals take turns, one batch each.
+- **Rate:** `signals_per_second` is shared by all signals and is an average. The
+  last batch in a one-second window can exceed it, in which case the next window
+  sends less. At least one batch is sent per second, so batches larger than the
+  rate exceed it: at the default rate of 30, a recording with 8192 records per
+  batch replays at 8192 per second. `smooth` spreads batches over the window and
+  `open` sends them at its start.
+- **Timestamps:** the first record of every batch is moved to the current time,
+  and all other timestamps in the batch keep their offset from it.
+- **End of data:** without `loop`, the receiver idles until shutdown. With
+  `loop`, each signal starts over independently. Replay also ends before the
+  batch that would exceed `max_signal_count`.
+- **Unusable lines:** malformed lines and lines longer than `max_line_bytes`
+  are skipped and reported once per file. Long lines are never held in memory.
+  The default limit fits every line that this engine's file exporter writes
+  with its default `max_frame_bytes`. Lines of other signals are skipped, so a
+  file can be matched by several signals.
+- **Multiple cores:** every instance of the receiver replays all matched files.
+
+Files are read one line at a time, so they can be larger than memory.
+
+[file-exporter]: https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/exporter/fileexporter
 
 ## Purpose
 
@@ -160,6 +221,9 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 | `traffic_generator.completion_drain.deadline_reached` | `warn` | Ack/Nack drain deadline expired with unresolved batches. |
 | `traffic_generator.shutdown` | `info` | Receiver shutdown completed. |
 | `traffic_generator.smooth_fallback_open` | `warn` | Smooth mode fell back to open-loop behavior. |
+| `traffic_generator.file_replay.lines_skipped` | `warn` | A replayed file contained lines that are not valid OTLP JSON. Reported at the end of the file. |
+| `traffic_generator.file_replay.no_batches` | `warn` | None of the files matched for a signal contained usable data, so the signal stopped. |
+| `traffic_generator.file_replay.finished` | `info` | All recorded data was replayed, or `max_signal_count` was reached. |
 
 ## Limits
 
@@ -168,6 +232,13 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
   path at startup.
 - `pre_generated` mode repeats timestamps and IDs from pregenerated batches.
 - `production_mode: open` can produce as fast as the runtime allows.
+- `file_replay` supports neither compressed nor protobuf files, and does not
+  watch for new files.
+- `file_replay` moves each batch to the current time separately. The start time
+  of a cumulative metric therefore differs between batches, which can look like
+  a counter reset.
+- `file_replay` memory use depends on the longest line, which is not limited.
+- `file_replay` does not report the `smooth` metrics.
 
 ## Related Docs
 

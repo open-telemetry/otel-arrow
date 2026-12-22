@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 
 use crate::error::Error;
-use otel_arrow_dfe_config::engine::{HttpAdminSettings, OtelDataflowSpec};
+use otel_arrow_dfe_config::engine::OtelDataflowSpec;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ResourceAttributeValue;
 use otel_arrow_dfe_config::pipeline_group::PipelineGroupConfig;
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
@@ -390,9 +390,11 @@ async fn attach_api_security_headers(mut response: Response) -> Response {
     response
 }
 
-/// Run the admin HTTP server until shutdown is requested.
+/// Run the admin HTTP server on `bind_address` until shutdown is requested.
+///
+/// This always binds; the caller decides whether the admin server should run.
 pub async fn run(
-    config: HttpAdminSettings,
+    bind_address: String,
     observed_store: ObservedStateHandle,
     controller: Arc<dyn ControlPlane>,
     metrics_registry: TelemetryRegistryHandle,
@@ -430,16 +432,16 @@ pub async fn run(
         .with_state(app_state);
 
     // Parse the configured bind address.
-    let addr = config.bind_address.parse::<SocketAddr>().map_err(|e| {
+    let addr = bind_address.parse::<SocketAddr>().map_err(|e| {
         let details = format!("{e}");
         otel_warn!(
             "endpoint.parse_address_failed",
-            bind_address = config.bind_address.as_str(),
+            bind_address = bind_address.as_str(),
             error = details.as_str(),
             message = "Failed to parse admin server bind address"
         );
         Error::InvalidBindAddress {
-            bind_address: config.bind_address.clone(),
+            bind_address: bind_address.clone(),
             details,
         }
     })?;

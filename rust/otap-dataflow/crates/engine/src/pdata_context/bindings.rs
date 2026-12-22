@@ -125,11 +125,12 @@ pub struct SinkBinding {
 }
 
 impl SinkBinding {
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(test)]
     pub(crate) fn new(policy: CompiledHeaderPropagationPolicy) -> Self {
         Self { policy }
     }
 
+    #[cfg(test)]
     pub(crate) fn policy(&self) -> &CompiledHeaderPropagationPolicy {
         &self.policy
     }
@@ -234,56 +235,20 @@ impl NodeBindings {
         self.merge.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn header_capture_policy(&self) -> Option<&CompiledHeaderCapturePolicy> {
         self.arrival.as_ref()?.header_capture.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn authorized_identity_policy(&self) -> Option<&AuthorizedIdentityPolicy> {
         self.arrival.as_ref()?.authorized_identity_capture.as_ref()
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn set_header_capture_policy(
-        &mut self,
-        policy: Option<CompiledHeaderCapturePolicy>,
-    ) {
-        self.arrival
-            .get_or_insert_with(Default::default)
-            .header_capture = policy;
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn set_authorized_identity_policy(
-        &mut self,
-        policy: Option<AuthorizedIdentityPolicy>,
-    ) {
-        self.arrival
-            .get_or_insert_with(Default::default)
-            .authorized_identity_capture = policy;
     }
 
     pub(crate) fn set_materialization_plan(&mut self, plan: ContextMaterializationPlan) {
         self.arrival
             .get_or_insert_with(Default::default)
             .materialization = plan;
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn set_header_propagation_policy(
-        &mut self,
-        policy: Option<CompiledHeaderPropagationPolicy>,
-    ) {
-        self.sink = policy.map(SinkBinding::new);
-    }
-
-    /// Replaces the compiled value reads.
-    ///
-    /// The reads are sorted by selector to preserve the binary-search
-    /// invariant used by [`NodeBindings::value`].
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_value_reads(&mut self, mut reads: Vec<ValueRead>) {
-        reads.sort_by(|a, b| a.selector().cmp(b.selector()));
-        self.values = reads.into_boxed_slice();
     }
 }
 
@@ -677,10 +642,8 @@ mod tests {
         );
     }
 
-    /// Scenario: local and shared exporter handlers use the legacy setter, then receive compiled bindings and are cloned.
-    /// Guarantees: the legacy setter stores its policy, sharing its materialization plan, in the
-    /// handler's node bindings, getters borrow the sink's policy, clones share bindings, and
-    /// setters remain isolated.
+    /// Scenario: local and shared exporter handlers receive compiled bindings and are cloned.
+    /// Guarantees: the handler exposes the compiled sink and clones share the same bindings.
     #[test]
     fn exporter_handlers_share_sink_bindings() {
         use crate::runtime_services::PipelineRuntimeServices;
@@ -697,26 +660,13 @@ mod tests {
         .expect("propagation compiles");
         let bindings = Arc::new(NodeBindings {
             arrival: None,
-            sink: Some(SinkBinding::new(policy.clone())),
+            sink: Some(SinkBinding::new(policy)),
             ..Default::default()
         });
         macro_rules! check_handler {
             ($handler:expr) => {{
                 let mut handler = $handler;
-                handler.set_propagation_policy(Some(policy.clone()));
-                let stored = handler
-                    .node_bindings()
-                    .and_then(|bindings| bindings.sink())
-                    .map(SinkBinding::policy)
-                    .expect("legacy sink policy");
-                assert!(std::ptr::eq(
-                    stored.materialization_plan().layout(),
-                    policy.materialization_plan().layout()
-                ));
-                assert!(std::ptr::eq(
-                    handler.propagation_policy().expect("legacy policy"),
-                    handler.sink().expect("legacy sink").policy()
-                ));
+                assert!(handler.sink().is_none());
                 handler.set_node_bindings(Arc::clone(&bindings));
                 let cloned = handler.clone();
                 assert!(Arc::ptr_eq(
@@ -724,13 +674,9 @@ mod tests {
                     &bindings
                 ));
                 assert!(std::ptr::eq(
-                    handler.propagation_policy().expect("policy"),
-                    bindings.sink().expect("compiled sink").policy()
+                    handler.sink().expect("compiled sink"),
+                    bindings.sink().expect("sink")
                 ));
-                handler.set_propagation_policy(None);
-                assert!(handler.sink().is_none());
-                assert!(handler.propagation_policy().is_none());
-                assert!(cloned.sink().is_some());
             }};
         }
         check_handler!(crate::local::exporter::EffectHandler::<()>::new(
@@ -745,12 +691,12 @@ mod tests {
         ));
     }
 
-    /// Scenario: local and shared receivers lack arrival bindings, use legacy setters, then install and clone compiled bindings.
-    /// Guarantees: legacy setters assemble the compiled arrival binding in the handler's node bindings,
-    /// both formation paths agree, getters borrow compiled policies, and later setters do not mutate clones.
-    /// Missing bindings fail explicitly rather than forming incomplete metadata.
+    /// Scenario: local and shared receivers form context before and after compiled bindings are
+    /// installed, are cloned, and then receive bindings without an arrival.
+    /// Guarantees: formation uses the compiled arrival binding, clones share it, and missing
+    /// arrival bindings fail explicitly rather than forming incomplete metadata.
     #[test]
-    fn receiver_handlers_preserve_legacy_and_compiled_formation() {
+    fn receiver_handlers_form_with_compiled_arrival() {
         use crate::runtime_services::PipelineRuntimeServices;
         use crate::testing::test_node;
         use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
@@ -794,104 +740,19 @@ mod tests {
                     handler.form_context(arrival()),
                     Err(ContextError::MissingArrivalBinding)
                 );
-                handler.set_capture_policy(binding.header_capture.clone());
-                handler.set_authorized_identity_policy(binding.authorized_identity_capture.clone());
-                handler.set_context_materializer(
-                    binding.materialization.clone(),
-                    Metadata::materialize_context,
-                );
-                let assembled = handler
-                    .node_bindings()
-                    .and_then(|bindings| bindings.arrival())
-                    .expect("legacy arrival binding");
-                assert_eq!(assembled.header_capture, binding.header_capture);
-                assert_eq!(
-                    assembled.authorized_identity_capture,
-                    binding.authorized_identity_capture
-                );
-                assert!(std::ptr::eq(
-                    assembled.materialization.layout(),
-                    binding.materialization.layout()
-                ));
-                assert_eq!(handler.form_context(arrival()), expected);
                 handler.set_node_bindings(Arc::clone(&bindings));
                 let cloned = handler.clone();
                 assert!(Arc::ptr_eq(
                     cloned.node_bindings().expect("cloned bindings"),
                     &bindings
                 ));
-                assert!(std::ptr::eq(
-                    handler.capture_policy().expect("capture"),
-                    bindings.header_capture_policy().expect("compiled capture")
-                ));
-                assert!(std::ptr::eq(
-                    handler.authorized_identity_policy().expect("identity"),
-                    bindings
-                        .authorized_identity_policy()
-                        .expect("compiled identity")
-                ));
                 assert_eq!(handler.form_context(arrival()), expected);
-                handler.set_capture_policy(None);
-                handler.set_authorized_identity_policy(None);
-                assert!(handler.capture_policy().is_none());
-                assert!(handler.authorized_identity_policy().is_none());
-                assert_eq!(cloned.form_context(arrival()), expected);
                 handler.set_node_bindings(Arc::new(NodeBindings::default()));
                 assert_eq!(
                     handler.form_context(arrival()),
                     Err(ContextError::MissingArrivalBinding)
                 );
-            }};
-        }
-        check_handler!(crate::local::receiver::EffectHandler::<Metadata>::new(
-            test_node("local"),
-            Default::default(),
-            None,
-            control.clone(),
-            reporter.clone(),
-            services.clone(),
-        ));
-        check_handler!(crate::shared::receiver::EffectHandler::<Metadata>::new(
-            test_node("shared"),
-            Default::default(),
-            None,
-            control,
-            reporter,
-            services,
-        ));
-    }
-
-    /// Scenario: receiver handlers install a materializer before any legacy policy setter.
-    /// Guarantees: the handler-local bindings created by the setter keep the installed plan,
-    /// so formation still materializes composites.
-    #[test]
-    fn legacy_setters_retain_installed_materialization() {
-        use crate::runtime_services::PipelineRuntimeServices;
-        use crate::testing::test_node;
-        use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
-
-        let services = PipelineRuntimeServices::new(Default::default()).expect("runtime services");
-        let (_metrics_rx, reporter) = MetricsReporter::create_new_and_receiver(1);
-        let (control, _control_rx) = crate::control::runtime_ctrl_msg_channel(1);
-        let plan =
-            ContextMaterializationPlan::compile(&[declaration(vec![ContextEntryPart::Constant {
-                name: name("route"),
-                value: "fixed".to_owned(),
-            }])])
-            .expect("materialization plan");
-        macro_rules! check_handler {
-            ($handler:expr) => {{
-                let mut handler = $handler;
-                handler.set_context_materializer(plan.clone(), Metadata::materialize_context);
-                handler.set_capture_policy(Some(capture_policy()));
-                let (metadata, _) = handler
-                    .form_context(Arrival {
-                        headers: ArrivalHeaders::Pairs(&[]),
-                        identity: None,
-                        peer: None,
-                    })
-                    .expect("arrival forms");
-                assert!(metadata.materialized_context().is_some());
+                assert_eq!(cloned.form_context(arrival()), expected);
             }};
         }
         check_handler!(crate::local::receiver::EffectHandler::<Metadata>::new(

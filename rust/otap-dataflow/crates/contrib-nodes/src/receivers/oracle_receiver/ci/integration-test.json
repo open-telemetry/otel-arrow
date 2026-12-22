@@ -1,6 +1,6 @@
 {
   "id": "oracle-receiver",
-  "name": "Oracle receiver smoke",
+  "name": "Oracle receiver qualification",
   "runner": "ubuntu-24.04",
   "platform": "Linux",
   "timeout_minutes": 45,

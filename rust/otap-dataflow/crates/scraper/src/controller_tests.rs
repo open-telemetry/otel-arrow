@@ -3,6 +3,29 @@
 
 use super::*;
 
+impl ReceiverState {
+    fn send_test_page(&mut self, candidate: Cursor) {
+        if let Some(retained) = &self.retained {
+            assert_eq!(retained.encoded.candidate, candidate);
+        } else {
+            self.retain(
+                EncodedPage {
+                    pdata: OtapPdata::new_todo_context(
+                        OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into(),
+                    ),
+                    candidate,
+                    row_count: 1,
+                    encoded_bytes: 0,
+                    deferred_rows: 0,
+                    event_time_fallbacks: 0,
+                },
+                Duration::ZERO,
+            );
+        }
+        self.record_sent();
+    }
+}
+
 /// Scenario: A candidate predates the committed timestamp but has a larger tie-breaker.
 /// Guarantees: The durable composite watermark cannot move backwards.
 #[test]
@@ -109,6 +132,9 @@ mod recovery_tests;
 #[path = "controller_rejection_tests.rs"]
 mod rejection_tests;
 
+#[path = "controller_replay_tests.rs"]
+mod replay_tests;
+
 fn control_channel(message: NodeControlMsg<OtapPdata>) -> local::ControlChannel<OtapPdata> {
     let (sender, receiver) = Channel::new(1);
     sender
@@ -138,6 +164,7 @@ fn poll_admission() -> PollAdmission {
     PollAdmission {
         state: normal_admission(),
         cycle_interrupted: Cell::new(false),
+        output_stalled: Cell::new(false),
     }
 }
 
@@ -256,25 +283,29 @@ impl DriverAdapter for FakeAdapter {
     }
 
     async fn shutdown(&mut self) -> Result<(), Self::Error> {
-        let key = self.lease_key.clone();
-        // Lease acquisition touches disk, even when used as a test assertion.
-        let worker = ScraperWorker::new().expect("lease probe worker");
-        let competing_lease = worker
-            .run(move || SourceLease::acquire(&key))
-            .expect("lease probe accepted")
-            .await
-            .expect("lease probe worker");
-        assert!(
-            competing_lease.is_err(),
-            "cleanup still owns the storage lease"
-        );
-        worker
-            .stop(Instant::now() + Duration::from_secs(1))
-            .await
-            .expect("lease probe stopped");
+        assert_cleanup_owns_lease(&self.lease_key, Instant::now).await;
         self.shutdown_joined.set(true);
         Ok(())
     }
+}
+
+async fn assert_cleanup_owns_lease(lease_key: &std::path::Path, now: fn() -> Instant) {
+    let key = lease_key.to_path_buf();
+    // Lease acquisition touches disk, even when used as a test assertion.
+    let worker = ScraperWorker::new().expect("lease probe worker");
+    let competing_lease = worker
+        .run(move || SourceLease::acquire(&key))
+        .expect("lease probe accepted")
+        .await
+        .expect("lease probe worker");
+    assert!(
+        competing_lease.is_err(),
+        "cleanup still owns the storage lease"
+    );
+    worker
+        .stop(now() + Duration::from_secs(1))
+        .await
+        .expect("lease probe stopped");
 }
 
 fn fake_query(checkpoint: &CheckpointConfig) -> CompiledQuery {
@@ -502,13 +533,23 @@ async fn closed_control_channel_cancels_and_joins_active_operation() {
 
 /// Scenario: a matching ACK is durably committed after a page is sent downstream.
 /// Guarantees: the in-memory cursor advances to the last emitted row only through a committed
-/// checkpoint, and the in-flight slot is cleared so the next poll can start.
+/// checkpoint; ACK releases replay bytes without admitting another query or accepting stale
+/// feedback, and memory pressure still gates the next poll after commit.
 #[test]
 fn ack_commit_advances_cursor_and_clears_pending() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(3, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
     let candidate = state.ack_candidate(1).expect("matching candidate");
+    assert!(state.retained.is_none(), "ACK releases the encoded page");
+    assert!(
+        !state.can_fetch_or_replay(false),
+        "checkpoint still gates work"
+    );
+    assert!(!state.can_fetch_or_replay(true));
+    assert!(state.ack_candidate(1).is_none());
+    assert!(state.nack(1, now, Duration::ZERO).is_none());
+    assert_eq!(state.committed, checkpoint(0, 10).cursor);
 
     state.commit(CheckpointState {
         revision: 4,
@@ -524,21 +565,27 @@ fn ack_commit_advances_cursor_and_clears_pending() {
             .tie_breaker,
         20
     );
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
     assert!(state.can_poll());
+    assert!(state.can_fetch_or_replay(false));
+    assert!(!state.can_fetch_or_replay(true), "Hard gates new SQL");
 }
 
 /// Scenario: a page is negatively acknowledged while one batch is in flight.
 /// Guarantees: the durable cursor is retained and the next poll is deferred to the configured
-/// replay instant, so the same page is re-queried rather than skipped.
+/// replay instant without advancing or skipping the candidate.
 #[test]
 fn nack_retains_cursor_and_schedules_replay() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(3, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
+    state.retained.as_mut().unwrap().backoff.next = Duration::from_secs(2);
     let replay_at = now + Duration::from_secs(2);
 
-    assert!(state.nack(1, replay_at));
+    assert_eq!(
+        state.nack(1, now, Duration::from_secs(2)),
+        Some(Duration::from_secs(2))
+    );
     assert_eq!(state.revision, 3);
     assert_eq!(
         state
@@ -549,7 +596,12 @@ fn nack_retains_cursor_and_schedules_replay() {
         10
     );
     assert_eq!(state.next_poll, replay_at);
-    assert!(state.pending.is_none());
+    assert!(state.pending_id().is_none());
+    assert!(
+        state.can_fetch_or_replay(true),
+        "Hard must allow retained retry"
+    );
+    assert!(!state.can_poll(), "retry does not admit new SQL");
 }
 
 /// Scenario: exactly one page is emitted and awaits feedback.
@@ -561,22 +613,21 @@ fn only_one_page_is_in_flight_per_source() {
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
 
     assert!(state.can_poll());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     assert!(!state.can_poll());
 }
 
 /// Scenario: a receiver begins draining while a page is still awaiting ACK/NACK.
-/// Guarantees: no new query is started during drain, so the receiver stops producing work and
-/// only waits for the outstanding page to resolve.
+/// Guarantees: no new query is admitted and the pending cursor remains uncommitted.
 #[test]
-fn drain_stops_new_polls_until_pending_resolves() {
+fn drain_stops_new_polls_without_committing_pending_progress() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     state.begin_drain();
 
     assert!(!state.can_poll());
-    assert!(state.pending.is_some());
+    assert!(state.pending_id().is_some());
 }
 
 /// Scenario: delayed or duplicate feedback arrives for a page that is no longer in flight.
@@ -586,11 +637,11 @@ fn drain_stops_new_polls_until_pending_resolves() {
 fn stale_feedback_does_not_change_state() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(2, 10), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 20).cursor);
+    state.send_test_page(checkpoint(0, 20).cursor);
     let original_next_poll = state.next_poll;
 
     assert!(state.ack_candidate(2).is_none());
-    assert!(!state.nack(2, now + Duration::from_secs(5)));
+    assert!(state.nack(2, now, Duration::from_secs(5)).is_none());
     assert_eq!(state.revision, 2);
     assert_eq!(
         state
@@ -601,7 +652,7 @@ fn stale_feedback_does_not_change_state() {
         10
     );
     assert_eq!(state.next_poll, original_next_poll);
-    assert_eq!(state.pending.as_ref().map(|pending| pending.id), Some(1));
+    assert_eq!(state.pending_id(), Some(1));
 }
 
 /// Scenario: successive pages are emitted after each ACK commits.
@@ -611,11 +662,11 @@ fn stale_feedback_does_not_change_state() {
 fn batch_ids_increase_monotonically() {
     let now = Instant::now();
     let mut state = ReceiverState::new(checkpoint(0, 0), now, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
-    let first = state.pending.as_ref().map(|pending| pending.id);
+    state.send_test_page(checkpoint(0, 1).cursor);
+    let first = state.pending_id();
     state.commit(checkpoint(1, 1));
-    state.record_sent(checkpoint(0, 2).cursor);
-    let second = state.pending.as_ref().map(|pending| pending.id);
+    state.send_test_page(checkpoint(0, 2).cursor);
+    let second = state.pending_id();
 
     assert_eq!(first, Some(1));
     assert_eq!(second, Some(2));
@@ -1093,7 +1144,7 @@ impl local::Receiver<OtapPdata> for DeferredFeedbackProbe {
             "deferred NACK is not handled twice"
         );
         assert!(
-            state.pending.is_none(),
+            state.pending_id().is_none(),
             "send helper must not change delivery state"
         );
         Ok(TerminalState::default())
@@ -1266,12 +1317,12 @@ fn checkpoint_write_and_retry_count_discarded_feedback() {
         .run_validation(|_| async {});
 }
 
-/// Scenario: A matching permanent NACK arrives on a fresh or resumed source, including during drain.
+/// Scenario: A matching permanent NACK arrives on a fresh or resumed source.
 /// Guarantees: Collection pauses without another page or checkpoint advancement,
 /// and explicit stop joins workers before releasing the lease for an in-process restart.
 #[test]
 fn permanent_nack_preserves_checkpoint_and_releases_lease() {
-    for (saved, draining) in [(false, false), (true, false), (true, true)] {
+    for saved in [false, true] {
         let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
         let config = CheckpointConfig {
             directory: directory.path().to_string_lossy().into_owned(),
@@ -1322,34 +1373,24 @@ fn permanent_nack_preserves_checkpoint_and_releases_lease() {
             .run_test(|_| async {})
             .run_validation_concurrent(move |mut ctx| async move {
                 let pdata = ctx.recv().await.expect("first page");
-                if draining {
-                    ctx.send_control_msg(NodeControlMsg::DrainIngress {
-                        deadline: Instant::now() + Duration::from_secs(3),
-                        reason: "drain with pending page".to_owned(),
-                    })
-                    .await
-                    .expect("drain");
-                }
                 let (_, nack) =
                     next_nack(NackMsg::new_permanent("private-rejection-detail", pdata))
                         .expect("NACK subscription");
                 ctx.send_control_msg(NodeControlMsg::Nack(nack))
                     .await
                     .expect("permanent NACK");
-                if !draining {
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(30), ctx.recv())
-                            .await
-                            .is_err(),
-                        "paused receiver stays alive without sending another page"
-                    );
-                    ctx.send_control_msg(NodeControlMsg::Shutdown {
-                        deadline: Instant::now() + Duration::from_secs(1),
-                        reason: "stop paused source".to_owned(),
-                    })
-                    .await
-                    .expect("shutdown");
-                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(30), ctx.recv())
+                        .await
+                        .is_err(),
+                    "paused receiver stays alive without sending another page"
+                );
+                ctx.send_control_msg(NodeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "stop paused source".to_owned(),
+                })
+                .await
+                .expect("shutdown");
                 assert!(
                     tokio::time::timeout(Duration::from_secs(5), ctx.recv())
                         .await
@@ -1367,8 +1408,8 @@ fn permanent_nack_preserves_checkpoint_and_releases_lease() {
 /// Scenario: A pending page receives malformed, wrong-generation, and wrong-batch feedback,
 /// followed by a retryable NACK, an ACK, and a permanent rejection of the next page.
 /// Guarantees: Stale permanent NACKs cannot stop collection, rejected feedback counts exactly once,
-/// retryable NACKs replay the original cursor, only the ACKed page is checkpointed, and collection
-/// success is recorded before feedback without NACKs being counted as collection failures.
+/// retryable NACKs replay retained bytes without another collection, only the ACKed page is
+/// checkpointed, and collection success is recorded before feedback without NACKs counting as failures.
 #[test]
 fn stale_feedback_is_counted_and_retryable_nack_still_replays() {
     let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
@@ -1523,7 +1564,8 @@ fn stale_feedback_is_counted_and_retryable_nack_still_replays() {
                     "outcome",
                     "success"
                 ),
-                1
+                0,
+                "retained replay does not collect from the database again"
             );
             assert_eq!(
                 attributed_counter(
@@ -1585,7 +1627,6 @@ struct ClosedControlCleanupProbe {
 #[derive(Clone, Copy, Debug)]
 enum CleanupWaitCase {
     Ack,
-    AckBeforeCutoff,
     Send,
     Operation,
     Checkpoint,
@@ -1597,6 +1638,7 @@ struct CleanupBudgetAdapter {
     case: CleanupWaitCase,
     executing: Rc<Cell<bool>>,
     cleanup_started: Rc<Cell<Option<Instant>>>,
+    cleanup_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[async_trait(?Send)]
@@ -1643,6 +1685,12 @@ impl DriverAdapter for CleanupBudgetAdapter {
 
     async fn shutdown(&mut self) -> Result<(), Self::Error> {
         self.cleanup_started.set(Some(Instant::now()));
+        if let Some((started, release)) = self.cleanup_gate.take() {
+            self.inner.shutdown().await?;
+            started.send(()).expect("cleanup observer");
+            release.await.expect("release cleanup");
+            return Ok(());
+        }
         // Healthy cleanup must have time to await, not merely succeed on its first poll.
         tokio::time::sleep(Duration::from_millis(40)).await;
         self.inner.shutdown().await
@@ -1655,6 +1703,203 @@ struct CleanupBudgetProbe {
     deadline: Rc<Cell<Option<Instant>>>,
     finished: Rc<Cell<bool>>,
     reported: Rc<RefCell<Vec<MetricSetSnapshot>>>,
+}
+
+struct OrderedDrainProbe {
+    receiver: DatabaseReceiver<CleanupBudgetAdapter>,
+    feedback_before_drain: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainFeedback {
+    Ack,
+    RetryableNack,
+    PermanentNack,
+}
+
+#[async_trait(?Send)]
+impl local::Receiver<OtapPdata> for OrderedDrainProbe {
+    async fn start(
+        self: Box<Self>,
+        mut controls: local::ControlChannel<OtapPdata>,
+        effects: local::EffectHandler<OtapPdata>,
+    ) -> Result<TerminalState, Error> {
+        let Self {
+            receiver,
+            feedback_before_drain,
+        } = *self;
+        let (sender, channel) = Channel::new(3);
+        let (finished, completion) = oneshot::channel();
+        let replacement = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(channel)));
+        let (result, ()) = tokio::join!(
+            async {
+                let result = local::Receiver::start(Box::new(receiver), replacement, effects).await;
+                finished.send(()).expect("completion observer");
+                result
+            },
+            async {
+                let drain = loop {
+                    let control = controls.recv().await.expect("drain");
+                    if matches!(control, NodeControlMsg::DrainIngress { .. }) {
+                        break control;
+                    }
+                    sender.send_async(control).await.expect("forward control");
+                };
+                let feedback = if feedback_before_drain.is_some() {
+                    Some(loop {
+                        let control = controls.recv().await.expect("feedback");
+                        if matches!(control, NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)) {
+                            break control;
+                        }
+                        sender.send_async(control).await.expect("forward control");
+                    })
+                } else {
+                    None
+                };
+                // Preserve both sides of the feedback/drain race explicitly,
+                // without relying on scheduling of the external control sender.
+                if feedback_before_drain == Some(true) {
+                    sender
+                        .send_async(feedback.expect("feedback"))
+                        .await
+                        .expect("queue feedback");
+                    sender.send_async(drain).await.expect("queue drain");
+                } else {
+                    sender.send_async(drain).await.expect("queue drain");
+                    if let Some(feedback) = feedback {
+                        // Cleanup may already have closed the control receiver.
+                        // Either way, late feedback cannot commit or replay.
+                        if let Err(error) = sender.send_async(feedback).await {
+                            assert!(matches!(error, SendError::Closed(_)));
+                        }
+                    }
+                }
+                // Keep controls open until the receiver finishes, as the real
+                // engine does; channel closure must not decide the outcome.
+                completion.await.expect("receiver completed");
+                drop(sender);
+            }
+        );
+        result
+    }
+}
+
+/// Scenario: Drain races no feedback, an ACK, or either NACK kind on a fresh or resumed source.
+/// Guarantees: Cleanup begins without waiting for late feedback, only a pre-drain ACK commits,
+/// no new page is emitted, and joined cleanup releases the lease without a process restart.
+#[test]
+fn pending_page_drain_preserves_progress_across_feedback_races() {
+    use DrainFeedback::{Ack, PermanentNack, RetryableNack};
+
+    for saved in [false, true] {
+        for (feedback_before_drain, feedback_kind) in [
+            (None, Ack),
+            (Some(false), Ack),
+            (Some(true), Ack),
+            (Some(false), RetryableNack),
+            (Some(true), RetryableNack),
+            (Some(false), PermanentNack),
+            (Some(true), PermanentNack),
+        ] {
+            let directory = tempfile::tempdir_in(".").expect("checkpoint directory");
+            let config = CheckpointConfig {
+                directory: directory.path().to_string_lossy().into_owned(),
+                on_nack: OnNack::Rewind,
+                on_permanent_nack: OnPermanentNack::Pause,
+                nack_backoff: Duration::from_secs(60),
+                max_consecutive_failures: 3,
+            };
+            let store = CheckpointStore::new(
+                directory.path(),
+                "group",
+                "pipeline",
+                "pending-drain",
+                "source",
+                "fingerprint".into(),
+            );
+            let previous = saved.then(|| store.write(0, &checkpoint(0, 41).cursor).unwrap().0);
+            let source = SourceBinding::acquire(store.clone()).expect("source binding");
+            let joined = Rc::new(Cell::new(false));
+            let (started, cleanup_started) = oneshot::channel();
+            let (release_cleanup, release) = oneshot::channel();
+            let receiver = DatabaseReceiver::new(
+                CleanupBudgetAdapter {
+                    inner: FakeAdapter {
+                        shutdown_joined: Rc::clone(&joined),
+                        lease_key: store.lease_key().to_path_buf(),
+                    },
+                    case: CleanupWaitCase::Ack,
+                    executing: Rc::new(Cell::new(false)),
+                    cleanup_started: Rc::new(Cell::new(None)),
+                    cleanup_gate: Some((started, release)),
+                },
+                fake_query(&config),
+                source,
+                config.nack_backoff,
+                config.max_consecutive_failures,
+                normal_admission(),
+                None,
+            );
+            let runtime = TestRuntime::<OtapPdata>::new();
+            let wrapper = ReceiverWrapper::local(
+                OrderedDrainProbe {
+                    receiver,
+                    feedback_before_drain,
+                },
+                test_node(runtime.config().name.clone()),
+                Arc::new(NodeUserConfig::new_receiver_config(
+                    "urn:otel:receiver:pending_drain",
+                )),
+                runtime.config(),
+            );
+            runtime
+                .set_receiver(wrapper)
+                .run_test(|_| async {})
+                .run_validation_concurrent(move |mut ctx| async move {
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        let pdata = ctx.recv().await.expect("pending page");
+                        ctx.send_control_msg(NodeControlMsg::DrainIngress {
+                            deadline: Instant::now() + Duration::from_secs(60),
+                            reason: "stop without downstream flush".into(),
+                        })
+                        .await
+                        .expect("drain");
+                        if feedback_before_drain.is_some() {
+                            let feedback = match feedback_kind {
+                                Ack => NodeControlMsg::Ack(next_ack(AckMsg::new(pdata)).unwrap().1),
+                                RetryableNack => NodeControlMsg::Nack(
+                                    next_nack(NackMsg::new("retry", pdata)).unwrap().1,
+                                ),
+                                PermanentNack => NodeControlMsg::Nack(
+                                    next_nack(NackMsg::new_permanent("reject", pdata))
+                                        .unwrap()
+                                        .1,
+                                ),
+                            };
+                            ctx.send_control_msg(feedback).await.expect("feedback");
+                        }
+                        cleanup_started
+                            .await
+                            .expect("cleanup starts without awaiting feedback");
+                        release_cleanup.send(()).expect("finish cleanup");
+                        assert!(ctx.recv().await.is_err(), "drain emits no further page");
+                    })
+                    .await
+                    .expect("drain and cleanup complete");
+                });
+            let expected = if feedback_before_drain == Some(true) && feedback_kind == Ack {
+                Some(CheckpointState {
+                    revision: previous.as_ref().map_or(1, |state| state.revision + 1),
+                    cursor: checkpoint(0, if saved { 42 } else { 1 }).cursor,
+                })
+            } else {
+                previous
+            };
+            assert_eq!(store.read().expect("checkpoint"), expected);
+            assert!(joined.get(), "adapter cleanup confirmed while lease held");
+            drop(SourceLease::acquire(store.lease_key()).expect("lease released after cleanup"));
+        }
+    }
 }
 
 #[async_trait(?Send)]
@@ -1719,8 +1964,8 @@ impl local::Receiver<OtapPdata> for CleanupBudgetProbe {
     }
 }
 
-/// Scenario: ACK, full-output, operation, checkpoint-write, or retry waits exhaust their stop allowance,
-/// or an ACK arrives before the cutoff.
+/// Scenario: A pending ACK stops immediately, while full-output, operation, checkpoint-write,
+/// or retry waits exhaust their stop allowance.
 /// Guarantees: Healthy adapter and scraper cleanup finish within the original deadline, retain ownership during cleanup,
 /// checkpoint only acknowledged progress, retain collection outcomes across scrapes and terminal metrics,
 /// and allow reacquisition without a process restart.
@@ -1728,7 +1973,6 @@ impl local::Receiver<OtapPdata> for CleanupBudgetProbe {
 fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
     for (case, shutdown) in [
         (CleanupWaitCase::Ack, false),
-        (CleanupWaitCase::AckBeforeCutoff, false),
         (CleanupWaitCase::Send, false),
         (CleanupWaitCase::Operation, false),
         (CleanupWaitCase::Checkpoint, false),
@@ -1792,6 +2036,7 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
                 case,
                 executing: Rc::clone(&executing),
                 cleanup_started: Rc::clone(&cleanup_started),
+                cleanup_gate: None,
             },
             fake_query(&config),
             source,
@@ -1824,17 +2069,12 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
             .run_test(|_| async {})
             .run_validation_concurrent(move |mut ctx| async move {
                 tokio::time::timeout(Duration::from_secs(4), async {
-                    let mut pending_ack = None;
                     match case {
                         CleanupWaitCase::Ack
-                        | CleanupWaitCase::AckBeforeCutoff
                         | CleanupWaitCase::Checkpoint
                         | CleanupWaitCase::CheckpointRetry => {
                             let pdata = ctx.recv().await.expect("pending page");
-                            if matches!(case, CleanupWaitCase::AckBeforeCutoff) {
-                                pending_ack =
-                                    Some(next_ack(AckMsg::new(pdata)).expect("ACK subscription").1);
-                            } else if !matches!(case, CleanupWaitCase::Ack) {
+                            if !matches!(case, CleanupWaitCase::Ack) {
                                 let (_, ack) =
                                     next_ack(AckMsg::new(pdata)).expect("ACK subscription");
                                 ctx.send_control_msg(NodeControlMsg::Ack(ack))
@@ -1856,13 +2096,14 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
                         }
                         CleanupWaitCase::Send => {
                             // Only the blocked send defers matching feedback; earlier operation
-                            // waits count it as stale. Detect that transition without timing sleeps.
+                            // waits count it as stale. Use NACK: an observed ACK now authorizes
+                            // checkpointing before drain instead of exhausting the send allowance.
                             loop {
                                 let calldata =
                                     [Context8u8::from(1_u64), Context8u8::from(generation)]
                                         .into_iter()
                                         .collect();
-                                ctx.send_control_msg(feedback_message(true, calldata))
+                                ctx.send_control_msg(feedback_message(false, calldata))
                                     .await
                                     .expect("probe feedback");
                                 // A malformed control forces a snapshot even when matching feedback
@@ -1912,22 +2153,11 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
                         }
                     };
                     ctx.send_control_msg(message).await.expect("stop");
-                    if let Some(ack) = pending_ack {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        ctx.send_control_msg(NodeControlMsg::Ack(ack))
-                            .await
-                            .expect("ACK during drain");
-                    }
                     while !finished.get() {
                         tokio::task::yield_now().await;
                     }
                     let cleanup = observed_cleanup.get().expect("cleanup attempted");
-                    if matches!(case, CleanupWaitCase::AckBeforeCutoff) {
-                        assert!(
-                            cleanup < started + Duration::from_millis(500),
-                            "ACK completes drain without waiting for cutoff"
-                        );
-                    } else {
+                    if !matches!(case, CleanupWaitCase::Ack) {
                         assert!(
                             cleanup >= started + Duration::from_millis(450),
                             "{case:?}: wait allowance exhausted"
@@ -1949,15 +2179,7 @@ fn stop_wait_timeouts_reserve_cleanup_and_release_lease() {
             joined.get(),
             "{case:?}: cleanup confirmed with lease still held"
         );
-        let expected = if matches!(case, CleanupWaitCase::AckBeforeCutoff) {
-            CheckpointState {
-                revision: previous.revision + 1,
-                cursor: checkpoint(0, 42).cursor,
-            }
-        } else {
-            previous
-        };
-        assert_eq!(store.read().expect("checkpoint"), Some(expected));
+        assert_eq!(store.read().expect("checkpoint"), Some(previous));
         if matches!(
             case,
             CleanupWaitCase::Checkpoint | CleanupWaitCase::CheckpointRetry
@@ -2843,6 +3065,7 @@ struct CheckpointProbe {
     case: CheckpointStopCase,
     stop_deadline: Rc<Cell<Option<Instant>>>,
     release_reply: SyncSender<()>,
+    retry_ready: oneshot::Sender<()>,
 }
 
 #[async_trait(?Send)]
@@ -2881,6 +3104,7 @@ impl local::Receiver<OtapPdata> for CheckpointProbe {
         let admission = poll_admission();
         let mut failures = 0;
         let candidate = checkpoint(0, 1).cursor;
+        let mut retry_ready = Some(self.retry_ready);
         let outcome = {
             let commit = commit_checkpoint(
                 &worker,
@@ -2903,6 +3127,21 @@ impl local::Receiver<OtapPdata> for CheckpointProbe {
                 &stopping,
                 &admission,
             );
+            tokio::pin!(commit);
+            let commit = std::future::poll_fn(|cx| {
+                let result = commit.as_mut().poll(cx);
+                // A failed reply interrupts admission before arming the retry.
+                // Pending proves this poll reached the backoff, not just the writer.
+                if !during_write
+                    && !already_draining
+                    && result.is_pending()
+                    && admission.cycle_interrupted.get()
+                    && let Some(ready) = retry_ready.take()
+                {
+                    ready.send(()).expect("retry observer");
+                }
+                result
+            });
             tokio::pin!(commit);
             if already_draining {
                 tokio::select! {
@@ -3010,6 +3249,7 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
         CheckpointStopCase::WriteDrain | CheckpointStopCase::WriteShutdown
     );
     let (release_reply, reply_gate) = sync_channel(1);
+    let (retry_ready, retry_started) = oneshot::channel();
     // Coordinates the local test driver with the actual blocking store writer.
     let control = Arc::new(WriteControl {
         gate_reply_at: if during_write {
@@ -3043,6 +3283,7 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
             case,
             stop_deadline: Rc::clone(&stop_deadline),
             release_reply,
+            retry_ready,
         },
         test_node(runtime.config().name.clone()),
         Arc::new(NodeUserConfig::new_receiver_config(
@@ -3058,9 +3299,9 @@ fn run_checkpoint_probe(case: CheckpointStopCase) {
                     if during_write {
                         started.reply_ready.notified().await;
                     } else {
-                        while started.completed.load(Ordering::SeqCst) == 0 {
-                            tokio::task::yield_now().await;
-                        }
+                        retry_started
+                            .await
+                            .expect("controller entered retry backoff");
                     }
                 })
                 .await
@@ -3101,7 +3342,7 @@ fn checkpoint_retries_honor_existing_drain_deadline() {
     run_checkpoint_probe(CheckpointStopCase::InheritedDrain);
 }
 
-/// Scenario: Drain and Shutdown are received during an active checkpoint write or its first retry backoff.
+/// Scenario: Drain and Shutdown arrive during a gated write or after the controller observes its first failed reply and enters backoff.
 /// Guarantees: Each message counts once, preserves its stop kind/deadline, leaves no checkpoint, and joins the worker before lease release.
 #[test]
 fn checkpoint_write_and_retry_count_lifecycle_messages_once() {
@@ -3132,7 +3373,7 @@ fn catch_up_page_budget_is_ack_gated_and_exact() {
         );
         for page in 1..=max_pages {
             state.begin_poll(now);
-            state.record_sent(checkpoint(0, page as i64).cursor);
+            state.send_test_page(checkpoint(0, page as i64).cursor);
             assert!(!state.can_poll(), "no fetch before ACK");
             assert_eq!(
                 state
@@ -3152,7 +3393,7 @@ fn catch_up_page_budget_is_ack_gated_and_exact() {
                 "matching ACK still needs a durable write"
             );
             state.commit(checkpoint(page as u64, page as i64));
-            state.schedule_after_commit(interval, now, false);
+            state.schedule_after_commit(interval, now, false, false);
             assert_eq!(
                 state.next_poll,
                 if page < max_pages {
@@ -3183,11 +3424,11 @@ fn catch_up_elapsed_budget_includes_ack_wait() {
             },
         );
         state.begin_poll(now);
-        state.record_sent(checkpoint(0, 1).cursor);
+        state.send_test_page(checkpoint(0, 1).cursor);
         assert!(!state.can_poll());
         assert_eq!(state.can_continue_cycle(now + elapsed), elapsed < budget);
         state.commit(checkpoint(1, 1));
-        state.schedule_after_commit(interval, now + elapsed, false);
+        state.schedule_after_commit(interval, now + elapsed, false, false);
         assert_eq!(
             state.next_poll,
             now + elapsed
@@ -3208,7 +3449,7 @@ fn catch_up_elapsed_budget_includes_ack_wait() {
     }
 }
 
-/// Scenario: An empty page, interrupted send/commit, or NACK terminates a partly used catch-up cycle.
+/// Scenario: An empty page, hard interruption, or NACK terminates a partly used catch-up cycle.
 /// Guarantees: Normal delay or NACK backoff replaces immediate continuation and the next cycle gets a fresh budget.
 #[test]
 fn catch_up_empty_interruption_and_nack_reset_cycle() {
@@ -3232,13 +3473,14 @@ fn catch_up_empty_interruption_and_nack_reset_cycle() {
         match ending {
             "empty" => state.finish_cycle(interval, now),
             "interrupted" => {
-                state.record_sent(checkpoint(0, 1).cursor);
+                state.send_test_page(checkpoint(0, 1).cursor);
                 state.commit(checkpoint(1, 1));
-                state.schedule_after_commit(interval, now, true);
+                state.schedule_after_commit(interval, now, true, false);
             }
             _ => {
-                state.record_sent(checkpoint(0, 1).cursor);
-                assert!(state.nack(1, now + delay));
+                state.send_test_page(checkpoint(0, 1).cursor);
+                state.retained.as_mut().unwrap().backoff.next = delay;
+                assert_eq!(state.nack(1, now, delay), Some(delay));
             }
         }
         assert!(state.cycle.is_none());
@@ -3259,26 +3501,214 @@ fn catch_up_empty_interruption_and_nack_reset_cycle() {
     }
 }
 
-/// Scenario: A single-page cycle receives its ACK after a long downstream wait.
+/// Scenario: A single-page cycle receives its ACK after a long wait, with or without an output stall.
 /// Guarantees: The next cycle's interval starts after the durable commit, not after page send.
 #[test]
 fn single_page_cycle_waits_interval_after_commit() {
     let now = Instant::now();
     let interval = Duration::from_secs(60);
+    for output_stalled in [false, true] {
+        let mut state = ReceiverState::new(
+            checkpoint(0, 0),
+            now,
+            CatchUpConfig {
+                max_pages: 1,
+                ..CatchUpConfig::default()
+            },
+        );
+        state.begin_poll(now);
+        state.send_test_page(checkpoint(0, 1).cursor);
+        state.commit(checkpoint(1, 1));
+        state.schedule_after_commit(interval, now + interval * 2, false, output_stalled);
+        assert_eq!(state.next_poll, now + interval * 3);
+        assert!(state.cycle.is_none());
+    }
+}
+
+/// Scenario: A brief output stall resolves within a five-minute polling interval.
+/// Guarantees: Send and ACK alone cannot admit a query; durable completion resumes after one second with the original page budget.
+#[tokio::test(start_paused = true)]
+async fn output_stall_recovers_after_commit_without_resetting_cycle() {
+    let start = tokio::time::Instant::now().into_std();
+    let interval = Duration::from_secs(300);
     let mut state = ReceiverState::new(
         checkpoint(0, 0),
-        now,
+        start,
         CatchUpConfig {
-            max_pages: 1,
-            ..CatchUpConfig::default()
+            max_pages: 2,
+            max_duration: Duration::from_secs(10),
         },
     );
-    state.begin_poll(now);
-    state.record_sent(checkpoint(0, 1).cursor);
+    assert!(state.try_begin_poll(interval, start, false));
+    state.send_test_page(checkpoint(0, 1).cursor);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let committed_at = tokio::time::Instant::now().into_std();
+    assert!(
+        !state.try_begin_poll(interval, committed_at, false),
+        "pending send/ACK"
+    );
+    assert!(state.ack_candidate(1).is_some());
+    assert!(
+        !state.try_begin_poll(interval, committed_at, false),
+        "pending checkpoint"
+    );
+    assert_eq!(state.revision, 0);
     state.commit(checkpoint(1, 1));
-    state.schedule_after_commit(interval, now + interval * 2, false);
-    assert_eq!(state.next_poll, now + interval * 3);
+    state.schedule_after_commit(interval, committed_at, false, true);
+    poll_due(state.next_poll, state.can_poll()).await;
+    let resumed_at = tokio::time::Instant::now().into_std();
+    assert_eq!(resumed_at.duration_since(committed_at), RETRY_INITIAL);
+    assert!(state.try_begin_poll(interval, resumed_at, false));
+    let cycle = state.cycle.as_ref().expect("same cycle");
+    assert_eq!(cycle.started, start);
+    assert_eq!(cycle.pages_started, 2);
+    state.send_test_page(checkpoint(0, 2).cursor);
+    state.commit(checkpoint(2, 2));
+    state.schedule_after_commit(interval, resumed_at, false, true);
+    assert_eq!(state.next_poll, resumed_at + interval, "page budget wins");
     assert!(state.cycle.is_none());
+}
+
+/// Scenario: The elapsed cycle budget expires exactly during a temporary output cooldown.
+/// Guarantees: Timer readiness does not admit a query or reset budgets; expiration starts the full interval.
+#[tokio::test(start_paused = true)]
+async fn output_stall_cooldown_rechecks_elapsed_budget() {
+    let start = tokio::time::Instant::now().into_std();
+    let interval = Duration::from_secs(300);
+    let mut state = ReceiverState::new(
+        checkpoint(0, 0),
+        start,
+        CatchUpConfig {
+            max_pages: 32,
+            max_duration: Duration::from_millis(1500),
+        },
+    );
+    assert!(state.try_begin_poll(interval, start, false));
+    state.send_test_page(checkpoint(0, 1).cursor);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let committed_at = tokio::time::Instant::now().into_std();
+    state.commit(checkpoint(1, 1));
+    state.schedule_after_commit(interval, committed_at, false, true);
+    assert!(state.can_continue_cycle(committed_at));
+    poll_due(state.next_poll, state.can_poll()).await;
+    let expired_at = tokio::time::Instant::now().into_std();
+    assert_eq!(expired_at, start + Duration::from_millis(1500));
+    assert!(!state.try_begin_poll(interval, expired_at, false));
+    assert!(state.cycle.is_none());
+    assert_eq!(state.revision, 1);
+    assert_eq!(state.next_poll, expired_at + interval);
+}
+
+/// Scenario: Sustained send or ACK waits exhaust a cycle, or hard pressure/checkpoint/database failure interrupts a stalled cycle.
+/// Guarantees: Non-capacity interruptions and exhausted durations take precedence over the short output cooldown.
+#[tokio::test(start_paused = true)]
+async fn output_stall_does_not_shorten_interrupted_or_exhausted_cycles() {
+    let interval = Duration::from_secs(300);
+    for (wait, interrupted) in [
+        (Duration::from_secs(10), false),
+        (Duration::from_millis(100), true),
+    ] {
+        let start = tokio::time::Instant::now().into_std();
+        let mut state = ReceiverState::new(checkpoint(0, 0), start, CatchUpConfig::default());
+        state.begin_poll(start);
+        state.send_test_page(checkpoint(0, 1).cursor);
+        tokio::time::advance(wait).await;
+        let completed_at = tokio::time::Instant::now().into_std();
+        assert!(!state.can_poll(), "sustained pending work cannot fetch");
+        state.commit(checkpoint(1, 1));
+        state.schedule_after_commit(interval, completed_at, interrupted, true);
+        assert_eq!(state.next_poll, completed_at + interval);
+        assert!(state.cycle.is_none());
+    }
+}
+
+/// Scenario: Short polling intervals and drain/pause gates coincide with output recovery.
+/// Guarantees: Cooldown never exceeds the configured interval and cannot admit work after drain or source pause.
+#[tokio::test(start_paused = true)]
+async fn output_stall_cooldown_is_interval_capped_and_stop_gated() {
+    let interval = Duration::from_millis(20);
+    for pause in [false, true] {
+        let start = tokio::time::Instant::now().into_std();
+        let mut state = ReceiverState::new(checkpoint(0, 0), start, CatchUpConfig::default());
+        state.begin_poll(start);
+        state.send_test_page(checkpoint(0, 1).cursor);
+        state.commit(checkpoint(1, 1));
+        state.schedule_after_commit(interval, start, false, true);
+        poll_due(state.next_poll, state.can_poll()).await;
+        let due = tokio::time::Instant::now().into_std();
+        assert_eq!(due, start + interval);
+        if pause {
+            state.pause_source();
+        } else {
+            state.begin_drain();
+        }
+        assert!(!state.try_begin_poll(interval, due, false));
+        assert_eq!(state.revision, 1);
+    }
+}
+
+/// Scenario: Retryable or permanent feedback rejects a stalled page, or database recovery is already backing off.
+/// Guarantees: Output-capacity recovery cannot shorten rejection/replay/database delays, reopen a permanent pause, or commit rejected progress.
+#[tokio::test(start_paused = true)]
+async fn output_stall_preserves_rejection_and_database_backoff() {
+    let admission = poll_admission();
+    admission.output_stalled.set(true);
+    for policy in [
+        None,
+        Some(OnPermanentNack::Retry),
+        Some(OnPermanentNack::Pause),
+    ] {
+        let start = tokio::time::Instant::now().into_std();
+        let mut state = ReceiverState::new(checkpoint(0, 0), start, CatchUpConfig::default());
+        state.begin_poll(start);
+        state.send_test_page(checkpoint(0, 1).cursor);
+        let delay = match policy {
+            None => {
+                let delay = Duration::from_secs(5);
+                state.retained.as_mut().expect("retained page").backoff.next = delay;
+                assert_eq!(state.nack(1, start, delay), Some(delay));
+                Some(delay)
+            }
+            Some(policy) => state.reject(policy, start),
+        };
+        assert_eq!(state.revision, 0);
+        assert_eq!(state.committed, checkpoint(0, 0).cursor);
+        assert!(state.cycle.is_none());
+        if let Some(delay) = delay {
+            poll_due(state.next_poll, state.can_attempt()).await;
+            assert_eq!(tokio::time::Instant::now().into_std(), start + delay);
+        } else {
+            assert!(
+                !state.can_attempt(),
+                "permanent pause cannot recover on capacity"
+            );
+        }
+    }
+
+    let start = tokio::time::Instant::now().into_std();
+    let mut retry = DatabaseRetry::default();
+    for seconds in [1, 2, 4] {
+        assert_eq!(retry.schedule(start), Duration::from_secs(seconds));
+    }
+    let (_sender, receiver) = Channel::new(1);
+    let mut controls = local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(receiver)));
+    assert!(
+        wait_database_retry(
+            retry.retry_at.expect("database retry"),
+            &mut controls,
+            &mut None,
+            &admission,
+            &StopState::default(),
+        )
+        .await
+        .expect("database recovery wait")
+        .is_none()
+    );
+    assert_eq!(
+        tokio::time::Instant::now().into_std(),
+        start + Duration::from_secs(4)
+    );
+    assert_eq!(retry.failures, 3);
 }
 
 /// Scenario: Hard pressure arrives during the idle interval and clears at its deadline.
@@ -3288,7 +3718,7 @@ fn pressure_pause_preserves_idle_cycle_deadline() {
     let start = Instant::now();
     let interval = Duration::from_secs(60 * 60);
     let mut state = ReceiverState::new(checkpoint(0, 0), start, CatchUpConfig::default());
-    state.record_sent(checkpoint(0, 1).cursor);
+    state.send_test_page(checkpoint(0, 1).cursor);
     state.commit(checkpoint(1, 1));
     state.finish_cycle(interval, start);
     let original_deadline = state.next_poll;
@@ -3764,7 +4194,7 @@ fn run_catch_up_loop(case: LoopCase) {
                             );
                             pdata = ctx.recv().await.expect("replayed page");
                             assert_page_id(&pdata, page);
-                            assert_eq!(&*fetched.borrow(), &[0, 0], "NACK reuses committed cursor");
+                            assert_eq!(&*fetched.borrow(), &[0], "NACK reuses encoded bytes");
                         }
                         if case == LoopCase::HardPending {
                             ctx.send_control_msg(pressure(2, MemoryPressureLevel::Hard))
@@ -3812,7 +4242,6 @@ fn run_catch_up_loop(case: LoopCase) {
                     | LoopCase::OnePage => {
                         vec![0]
                     }
-                    LoopCase::NackReplay => vec![0, 0, 1, 2, 3],
                     _ => vec![0, 1, 2, 3],
                 };
                 while fetched.borrow().len() < expected_fetches.len() {
@@ -3881,6 +4310,7 @@ fn catch_up_loop_enforces_budgets_feedback_and_memory_admission() {
 struct BlockedSendProbe {
     admission: Rc<PollAdmission>,
     started: Rc<Cell<bool>>,
+    hard_pressure: bool,
 }
 
 #[async_trait(?Send)]
@@ -3905,7 +4335,7 @@ impl local::Receiver<OtapPdata> for BlockedSendProbe {
             },
         );
         state.begin_poll(now);
-        state.record_sent(checkpoint(0, 1).cursor);
+        state.send_test_page(checkpoint(0, 1).cursor);
         self.started.set(true);
         let outcome = send_or_stop(
             pdata,
@@ -3920,12 +4350,42 @@ impl local::Receiver<OtapPdata> for BlockedSendProbe {
         )
         .await?;
         assert!(matches!(outcome, SendOutcome::Sent));
-        assert!(self.admission.cycle_interrupted.get());
+        assert!(self.admission.output_stalled.get());
+        assert_eq!(self.admission.cycle_interrupted.get(), self.hard_pressure);
         assert!(!self.admission.state.should_shed_ingress());
         state.commit(checkpoint(1, 1));
-        state.schedule_after_commit(interval, now, self.admission.cycle_interrupted.get());
-        assert_eq!(state.next_poll, now + interval);
-        assert!(state.cycle.is_none());
+        state.schedule_after_commit(
+            interval,
+            now,
+            self.admission.cycle_interrupted.get(),
+            self.admission.output_stalled.replace(false),
+        );
+        assert!(!self.admission.output_stalled.get(), "stall consumed once");
+        assert_eq!(
+            state.next_poll,
+            now + if self.hard_pressure {
+                interval
+            } else {
+                RETRY_INITIAL
+            },
+        );
+        assert_eq!(state.cycle.is_none(), self.hard_pressure);
+        if !self.hard_pressure {
+            let resumed_at = now + RETRY_INITIAL;
+            assert!(state.try_begin_poll(interval, resumed_at, false));
+            state.send_test_page(checkpoint(0, 2).cursor);
+            state.commit(checkpoint(2, 2));
+            state.schedule_after_commit(
+                interval,
+                resumed_at,
+                false,
+                self.admission.output_stalled.replace(false),
+            );
+            assert_eq!(
+                state.next_poll, resumed_at,
+                "old stall cannot delay the next page"
+            );
+        }
         Ok(TerminalState::default())
     }
 }
@@ -3934,6 +4394,17 @@ impl local::Receiver<OtapPdata> for BlockedSendProbe {
 /// Guarantees: The send finishes without dropping pdata, applies both controls, and backpressure ends immediate catch-up.
 #[test]
 fn blocked_send_applies_pressure_and_ends_catch_up() {
+    run_blocked_send_probe(true);
+}
+
+/// Scenario: A capacity-one output queue fills briefly without memory pressure.
+/// Guarantees: Only actual queue saturation marks a stall; successful delivery retains the cycle and consumes the cooldown marker once.
+#[test]
+fn blocked_send_marks_temporary_output_stall_without_interrupting_cycle() {
+    run_blocked_send_probe(false);
+}
+
+fn run_blocked_send_probe(hard_pressure: bool) {
     let admission = Rc::new(poll_admission());
     let started = Rc::new(Cell::new(false));
     let runtime = TestRuntime::<OtapPdata>::new();
@@ -3943,6 +4414,7 @@ fn blocked_send_applies_pressure_and_ends_catch_up() {
         BlockedSendProbe {
             admission: Rc::clone(&admission),
             started: Rc::clone(&started),
+            hard_pressure,
         },
         test_node(config.name.clone()),
         Arc::new(NodeUserConfig::new_receiver_config(
@@ -3955,20 +4427,22 @@ fn blocked_send_applies_pressure_and_ends_catch_up() {
         .run_test(|_| async {})
         .run_validation_concurrent(move |mut ctx| async move {
             tokio::time::timeout(Duration::from_secs(2), async {
-                while !started.get() || !admission.cycle_interrupted.get() {
+                while !started.get() || !admission.output_stalled.get() {
                     tokio::task::yield_now().await;
                 }
-                ctx.send_control_msg(pressure(2, MemoryPressureLevel::Hard))
-                    .await
-                    .expect("hard");
-                while !admission.state.should_shed_ingress() {
-                    tokio::task::yield_now().await;
-                }
-                ctx.send_control_msg(pressure(3, MemoryPressureLevel::Normal))
-                    .await
-                    .expect("normal");
-                while admission.state.should_shed_ingress() {
-                    tokio::task::yield_now().await;
+                if hard_pressure {
+                    ctx.send_control_msg(pressure(2, MemoryPressureLevel::Hard))
+                        .await
+                        .expect("hard");
+                    while !admission.state.should_shed_ingress() {
+                        tokio::task::yield_now().await;
+                    }
+                    ctx.send_control_msg(pressure(3, MemoryPressureLevel::Normal))
+                        .await
+                        .expect("normal");
+                    while admission.state.should_shed_ingress() {
+                        tokio::task::yield_now().await;
+                    }
                 }
                 let _ = ctx.recv().await.expect("queued page");
                 let _ = ctx.recv().await.expect("blocked page is retained");

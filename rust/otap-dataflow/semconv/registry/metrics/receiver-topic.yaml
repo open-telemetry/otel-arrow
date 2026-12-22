@@ -1,0 +1,36 @@
+file_format: definition/2
+metrics:
+- name: receiver.topic.downstream.backpressure.events
+  brief: Number of downstream backpressure events (>= 500ms blocked).
+  instrument: counter
+  unit: '{event}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
+      metric_set: receiver.topic
+      availability: feature = "topic"
+- name: receiver.topic.lagged.messages
+  brief: Total messages missed across lag notifications.
+  instrument: counter
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.node.topic
+      - otap.node.custom.topic
+      metric_set: receiver.topic
+      availability: feature = "topic"

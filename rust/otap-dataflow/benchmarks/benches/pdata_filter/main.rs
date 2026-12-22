@@ -124,6 +124,30 @@ fn bench_filter(c: &mut Criterion) {
         Vec::new(),                          // no bodies filter
     );
     bench_log_filter(c, &batch_sizes, "attr_and_prop_filter", Some(include), None);
+
+    // Exclude rule that matches no records, like dropping rare health checks.
+    // At 1024+ records the attribute table has >= 2000 rows and the id set is
+    // empty, so id filtering takes the per-id fast path.
+    let exclude = LogMatchProperties::new(
+        Vec::new(),
+        vec![
+            // attrs["code.namespace"] == "absent"
+            AttrMatcher {
+                key: "code.namespace".into(),
+                value: ValueMatcher::String(Pattern::Exact("absent".into())),
+            },
+        ],
+        Vec::new(), // no severity text filter
+        None,       // no severity number filter,
+        Vec::new(), // no bodies filter
+    );
+    bench_log_filter(
+        c,
+        &batch_sizes,
+        "attrs_exclude_no_match_filter",
+        None,
+        Some(exclude),
+    );
 }
 
 /// Benchmark for [`build_uint16_id_filter`]
@@ -138,7 +162,10 @@ fn bench_filter(c: &mut Criterion) {
 fn bench_build_uint16_id_filter(c: &mut Criterion) {
     let batch_sizes = [32, 8192]; //[32, 1024, 8192];
     let attrs_per_parents = [2, 5, 10, 20];
-    let proportions_selected = [0.01, 0.10, 0.5, 0.75, 0.90, 0.99];
+    // 0.001 keeps the id set small (9 ids at 8192 parents), which selects the
+    // per-id scalar comparison fast path for long id columns. This is the common
+    // case for exclude rules, which usually match rare records.
+    let proportions_selected = [0.001, 0.01, 0.10, 0.5, 0.75, 0.90, 0.99];
 
     let mut group = c.benchmark_group("build_uint16_id_filter");
 

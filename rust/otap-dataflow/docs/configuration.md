@@ -530,7 +530,7 @@ limits, see [Topic Declarations](configuration-model.md#topic-declarations).
 
 The optional `engine` section controls engine-wide settings:
 
-- `http_admin`: HTTP admin server bind address.
+- `http_admin`: HTTP admin server enablement and bind address.
 - `telemetry`: telemetry backend configuration shared across pipelines.
 - `observed_state`: observed-state store settings.
 - `topics`: engine-wide topic runtime defaults.
@@ -542,8 +542,38 @@ HTTP admin bind example:
 ```yaml
 engine:
     http_admin:
+        enabled: true
         bind_address: "127.0.0.1:8080"
 ```
+
+The HTTP admin server is enabled by default, including when `http_admin` is
+omitted, and binds to `127.0.0.1:8080` unless configured otherwise. To run
+without an admin listener, disable it explicitly:
+
+```yaml
+engine:
+    http_admin:
+        enabled: false
+```
+
+Disabling the server makes all of its endpoints unavailable, including health
+checks, the dashboard, and Prometheus metrics at `/api/v1/metrics`. Internal telemetry
+and the observability pipeline continue to run. The `--http-admin-bind` CLI flag
+only overrides `bind_address`; it does not re-enable a disabled server.
+
+Disabling the server also removes `POST /api/v1/groups/shutdown`. The
+`df_engine` binary still shuts down gracefully on SIGINT or SIGTERM (Ctrl-C on
+Windows). `Controller::run_forever` does not handle OS signals by default and
+keeps running after the last pipeline stops, so embedding applications that
+disable the server need another shutdown path: set
+`ControllerRunOptions::handle_os_signals` and call `run_forever_with_options`,
+or call `shutdown_all` from a controller extension.
+
+The `controller.start` event reports the configured value as
+`http_admin_enabled`. When the server is enabled, `endpoint.start` confirms
+that it is listening on `bind_address`. If the bind fails,
+`endpoint.bind_failed` is logged instead and the engine keeps running without
+the admin server.
 
 An observability pipeline reads internal telemetry and exports it like any other
 pipeline. The engine installs one by default: metrics use the noop exporter,

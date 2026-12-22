@@ -416,6 +416,8 @@ impl ShutdownRecord {
 
 /// Controller-owned record for one deployed runtime instance.
 pub(super) struct RuntimeInstanceRecord {
+    /// Exact Basic deployment, including a candidate which has not committed yet.
+    pub(super) coordinator_owner: Option<std::sync::Weak<DeploymentCoordinators>>,
     // The controller drops this sender once shutdown is requested so the
     // pipeline control loop can observe channel closure after node tasks exit.
     pub(super) control_sender: Option<Arc<dyn PipelineAdminSender>>,
@@ -484,6 +486,14 @@ pub(super) struct RuntimeRecoveryState {
     pub(super) cancel_requested: bool,
 }
 
+/// Shared across all instances and no-op updates of one logical deployment.
+#[derive(Debug, Default)]
+pub(super) struct DeploymentCoordinators {
+    pub(super) hosts:
+        std::sync::OnceLock<Result<Arc<work_coordinator::PipelineCoordinators>, String>>,
+    pub(super) failure: std::sync::OnceLock<String>,
+}
+
 #[derive(Debug, Clone)]
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
@@ -496,6 +506,7 @@ pub(crate) struct LogicalPipelineDeployment {
     pub(super) placement: PipelinePlacement,
     pub(super) placement_generation: u64,
     pub(super) listener_group_snapshot: Arc<ListenerGroupSnapshot>,
+    pub(super) work_coordinators: Arc<DeploymentCoordinators>,
 }
 
 impl LogicalPipelineDeployment {
@@ -513,6 +524,7 @@ impl LogicalPipelineDeployment {
             placement,
             placement_generation: listener_group_snapshot.generation,
             listener_group_snapshot,
+            work_coordinators: Arc::default(),
         }
     }
 
@@ -549,8 +561,14 @@ pub(super) struct ControllerRuntimeState {
     pub(super) latest_context_bindings: Arc<CompiledContextBindings>,
     /// Committed logical pipelines keyed by group/pipeline id.
     pub(super) logical_pipelines: HashMap<PipelineKey, LogicalPipelineDeployment>,
+    /// System observability participates in host supervision, outside live configuration.
+    pub(super) observability_deployment: Option<LogicalPipelineDeployment>,
     /// Deployed runtime instances keyed by group/pipeline/core/generation.
     pub(super) runtime_instances: HashMap<DeployedPipelineKey, RuntimeInstanceRecord>,
+    /// Launch reservations retained until registration, including exits before registration.
+    pub(super) launching_instances: HashMap<DeployedPipelineKey, RuntimeInstanceRecord>,
+    /// Failed exits awaiting error or recovery bookkeeping, bounded by in-flight callbacks.
+    pub(super) pending_instance_failures: HashSet<DeployedPipelineKey>,
     /// Per-core restart streak and active recovery-worker state.
     pub(super) runtime_recoveries: HashMap<(PipelineKey, usize), RuntimeRecoveryState>,
     /// Runtime failures held while an explicit operation owns their lifecycle.
@@ -559,9 +577,8 @@ pub(super) struct ControllerRuntimeState {
     /// Planning-stage lifecycle reservations keyed by logical pipeline.
     pub(super) pipeline_operation_reservations:
         HashMap<PipelineKey, PipelineOperationReservationState>,
-    // A pipeline thread can finish before register_launched_instance() publishes it as Active.
-    // We park that exit here and reconcile it during registration instead of leaving stale
-    // liveness behind.
+    // Synthetic tests can report exits without creating a launch reservation.
+    // Reconcile those exits when the test registers the instance.
     pub(super) pending_instance_exits: HashMap<DeployedPipelineKey, RuntimeInstanceExit>,
     /// Rollout snapshots retained for active and recent terminal lookups.
     pub(super) rollouts: HashMap<String, RolloutRecord>,
@@ -577,12 +594,15 @@ pub(super) struct ControllerRuntimeState {
     pub(super) terminal_shutdowns: HashMap<PipelineKey, VecDeque<String>>,
     /// Next deployment generation to assign for each logical pipeline.
     pub(super) generation_counters: HashMap<PipelineKey, u64>,
-    /// Count of runtime instances still considered active by the controller.
+    /// Count of runtime instances still launching or active.
     pub(super) active_instances: usize,
-    /// Whether at least one engine-wide shutdown request has been accepted.
+    /// Whether engine-wide shutdown has been accepted and closed new launch admission.
     pub(super) global_shutdown_requested: bool,
     /// The deadline for the global shutdown, if requested.
     pub(super) global_shutdown_deadline: Option<Instant>,
+    /// Full producer queues awaiting another shutdown send, at most one per instance.
+    pub(super) producer_shutdown_retries:
+        HashMap<DeployedPipelineKey, Arc<dyn PipelineAdminSender>>,
     /// Number of phased global-shutdown coordinators still running.
     pub(super) global_shutdown_coordinators: usize,
     /// Holds observability open while the controller hands off terminal telemetry.
@@ -611,9 +631,74 @@ pub(super) struct ControllerRuntimeState {
     /// extension failed at runtime -- so the main thread never blocks forever on
     /// a stalled drain.
     pub(super) instance_wait_released: bool,
+    /// One-shot acknowledgements sent under the state lock immediately before each wait.
+    #[cfg(test)]
+    pub(super) backoff_wait_started: Option<std_mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) producer_drain_wait_started: Option<std_mpsc::Sender<()>>,
+    #[cfg(test)]
+    pub(super) recovery_shutdown_wait_started: Option<std_mpsc::Sender<Instant>>,
+    #[cfg(test)]
+    pub(super) shutdown_exit_wait_started: Option<std_mpsc::Sender<DeployedPipelineKey>>,
 }
 
 impl ControllerRuntimeState {
+    /// Includes failed-exit callbacks until their error or recovery state is published.
+    pub(super) fn has_unfinished_instances(&self) -> bool {
+        self.active_instances > 0 || !self.pending_instance_failures.is_empty()
+    }
+
+    /// Producer liveness includes launch reservations and unfinished failure processing.
+    pub(super) fn active_producer_keys(&self) -> impl Iterator<Item = &DeployedPipelineKey> {
+        self.runtime_instances
+            .iter()
+            .chain(self.launching_instances.iter())
+            .filter(|(_, instance)| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
+            .map(|(key, _)| key)
+            .chain(self.pending_instance_failures.iter())
+            .filter(|key| {
+                !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
+                    && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
+            })
+    }
+
+    /// Automatic drain must also wait for scheduled recovery, even while a rollout owns it.
+    pub(super) fn has_pending_producer_work(&self) -> bool {
+        self.active_producer_keys().next().is_some()
+            || self.deferred_runtime_recoveries.keys().any(|key| {
+                !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
+                    && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
+            })
+            || self.runtime_recoveries.iter().any(|((key, _), recovery)| {
+                recovery.worker_id.is_some()
+                    && !(key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID
+                        && key.pipeline_id().as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
+            })
+    }
+
+    /// Looks up the current launch before any terminal record retained for a reused key.
+    pub(super) fn runtime_instance(
+        &self,
+        deployed_key: &DeployedPipelineKey,
+    ) -> Option<&RuntimeInstanceRecord> {
+        self.launching_instances
+            .get(deployed_key)
+            .or_else(|| self.runtime_instances.get(deployed_key))
+    }
+
+    pub(super) fn coordinator_deployment(
+        &self,
+        key: &PipelineKey,
+    ) -> Option<&LogicalPipelineDeployment> {
+        if key.pipeline_group_id().as_ref() == SYSTEM_PIPELINE_GROUP_ID
+            && key.pipeline_id().as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID
+        {
+            self.observability_deployment.as_ref()
+        } else {
+            self.logical_pipelines.get(key)
+        }
+    }
+
     /// Returns whether an explicit operation currently owns this pipeline.
     pub(super) fn recovery_preempted(&self, pipeline_key: &PipelineKey) -> bool {
         self.global_shutdown_requested
@@ -637,7 +722,12 @@ impl ControllerRuntimeState {
 
     /// Returns true if there is pending lifecycle work that prevents immediate shutdown completion.
     pub(super) fn has_pending_lifecycle_work(&self) -> bool {
-        self.active_instances > 0
+        self.has_unfinished_instances()
+            || !self.deferred_runtime_recoveries.is_empty()
+            || self
+                .runtime_recoveries
+                .values()
+                .any(|r| r.worker_id.is_some())
             || self
                 .runtime_instances
                 .values()
