@@ -6,9 +6,10 @@ use super::html;
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeSet, path::PathBuf};
 
-pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
-  Validate the current working tree and print the conformance results.
+pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | --check semconv | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
+  Run the registry preflight and native pipeline suite on the current working tree.
   --check embedded-ui observes the dashboard's YAML signal catalog against a deployed engine.
+  --check semconv compares the registry with production Rust declarations without building or running the engine.
   --component FULL_URN checks one factory, its released configurations, deployed scenarios and coverage gaps.
   --base REF compares live rollout coverage, including uncommitted changes, with a local Git revision.
              Use a branch (e.g. origin/main), tag, or commit SHA.
@@ -18,6 +19,12 @@ pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | -
   --open opens the HTML report in the default browser (default path: target/conformance.html).
   --write-support regenerates the inventory table only.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Check {
+    EmbeddedUi,
+    Semconv,
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) component: Option<String>,
@@ -25,7 +32,7 @@ pub(super) struct Options {
     pub(super) metrics: Option<PathBuf>,
     pub(super) html: Option<PathBuf>,
     pub(super) open: bool,
-    pub(super) ui_only: bool,
+    pub(super) check: Option<Check>,
     pub(super) prerequisites: BTreeSet<String>,
     pub(super) write: bool,
 }
@@ -43,12 +50,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options> {
             "--open" => opt.open = true,
             "--write-support" => opt.write = true,
             "--check" => {
-                let value = value()?;
-                ensure!(
-                    !opt.ui_only && value == "embedded-ui",
-                    "expected --check embedded-ui"
-                );
-                opt.ui_only = true;
+                ensure!(opt.check.is_none(), "select one --check");
+                opt.check = Some(match value()?.as_str() {
+                    "embedded-ui" => Check::EmbeddedUi,
+                    "semconv" => Check::Semconv,
+                    _ => bail!("expected --check embedded-ui or --check semconv"),
+                });
             }
             "--component" => ensure!(
                 opt.component.replace(value()?.clone()).is_none(),
@@ -92,12 +99,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options> {
         "--component runs a local component check; --base and --write-support require the full inventory"
     );
     ensure!(
-        !opt.ui_only
+        opt.check.is_none()
             || (opt.component.is_none()
                 && opt.base.is_none()
                 && opt.prerequisites.is_empty()
                 && !opt.write),
-        "--check runs a standalone local deployment"
+        "--check selects a single check and cannot be combined with --component, --base, --with or --write-support"
     );
     Ok(opt)
 }

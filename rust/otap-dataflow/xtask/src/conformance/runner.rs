@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Build and invoke the native engine and conformance driver.
-use super::{DFE, cli::Options, coverage, evidence};
+use super::{
+    DFE,
+    cli::{Check, Options},
+    coverage, evidence,
+};
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_conformance_model::{ComponentReport, Observations};
 use serde::Deserialize;
@@ -11,7 +15,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
 };
 
 fn executable(args: &[&str], name: &str) -> Result<PathBuf> {
@@ -43,7 +46,7 @@ fn executable(args: &[&str], name: &str) -> Result<PathBuf> {
     anyhow::bail!("Cargo produced no executable for {name}")
 }
 
-fn native_tools() -> Result<(PathBuf, PathBuf)> {
+pub(super) fn native_tools() -> Result<(PathBuf, PathBuf)> {
     let engine = executable(
         &[
             "build",
@@ -86,7 +89,7 @@ fn native_command(
     for name in &opt.prerequisites {
         let _ = cmd.args(["--with", name]);
     }
-    if opt.ui_only {
+    if opt.check == Some(Check::EmbeddedUi) {
         let _ = cmd.args(["--check", "embedded-ui"]);
     }
     cmd
@@ -124,13 +127,13 @@ pub(super) fn collect(
     opt: &Options,
     observed: &mut Observations,
     problems: &mut Vec<String>,
-    now: &mut Instant,
+    (engine, driver): (PathBuf, PathBuf),
 ) -> Result<()> {
-    let (engine, driver) = native_tools()?;
-    *now = Instant::now();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("observations.json");
-    let status = native_command(&driver, &engine, &path, sha, opt).status()?;
+    let status = native_command(&driver, &engine, &path, sha, opt)
+        .current_dir(root.join(DFE))
+        .status()?;
     if path.try_exists()? {
         let native: Observations = serde_json::from_slice(&fs::read(path)?)?;
         evidence::verify_artifact(root, &native)?;

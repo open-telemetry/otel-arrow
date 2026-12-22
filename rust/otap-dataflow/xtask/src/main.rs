@@ -107,7 +107,7 @@ Tasks:
   - semconv-inventory: Print the discovered production Rust telemetry inventory as JSON.
   - semconv-graph [output.svg]: Generate the interactive SVG with Weaver v0.28.0 (requires weaver on PATH).
   - compile-proto: Compile the protobufs files
-  - conformance [--check embedded-ui | --component FULL_URN | --base REF]: Observe operator contracts on deployed pipelines and report preflight results and coverage gaps. See conformance --help.
+  - conformance [--check embedded-ui | --check semconv | --component FULL_URN | --base REF]: Check registry drift, deployed pipelines and coverage gaps. See conformance --help.
   - component-inventory [--check <baseline>] [--update-baseline] [--format <table|json|yaml>]: Manage and verify the component inventory baseline.
   - crates-publish <plan|check|preflight VERSION [FORECAST_PATH]|publish VERSION>: Plan, validate, preflight, or publish crates.io packages.
   - update-semconv [--version <vX.Y.Z>]: Refresh the vendored semantic conventions registry in vendor/semconv from upstream (requires git and network access). Defaults to re-syncing the tag recorded in vendor/semconv/VERSION.
