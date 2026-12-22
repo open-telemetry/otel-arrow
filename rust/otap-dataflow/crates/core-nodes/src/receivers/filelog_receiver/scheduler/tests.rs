@@ -4189,3 +4189,168 @@ fn reassembler_multistep_idle_completion_flushes_before_failing_step() {
         "{failed:?}"
     );
 }
+
+/// Scenario: A FormatReassemblerFactory inherits the default can_fail_on_idle_completion() implementation (false) with an open batch present at idle expiry.
+/// Guarantees: Idle expiry does not pause or prematurely seal the earlier open-batch record before emitting the idle-completed frame.
+#[test]
+fn reassembler_default_idle_completion_does_not_flush_open_batch() {
+    use super::super::{
+        config::FileMetadata,
+        decoder::SourceRange,
+        framer::{LineBody, PartialCompletion},
+        multiline::{RecordCompletion, RecordEnding, RecordFrame, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    // Deliberately inherits the default `can_fail_on_idle_completion()` -> `false`.
+    #[derive(Debug)]
+    struct DefaultIdleFactory;
+    struct DefaultIdleReassembler {
+        offset: u64,
+        pending: Option<(u64, Vec<u8>)>,
+    }
+    impl FormatReassembler for DefaultIdleReassembler {
+        fn next(&mut self, offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            assert_eq!(offset, self.offset);
+            if input.is_empty() {
+                return Ok(RecordStep {
+                    consumed: 0,
+                    frame: None,
+                    advanced: false,
+                });
+            }
+            let Some(nl) = input.iter().position(|&b| b == b'\n') else {
+                let entry = self.pending.get_or_insert((offset, Vec::new()));
+                entry.1.extend_from_slice(input);
+                self.offset += input.len() as u64;
+                return Ok(RecordStep {
+                    consumed: input.len(),
+                    frame: None,
+                    advanced: true,
+                });
+            };
+            let consumed = nl + 1;
+            let end = offset + consumed as u64;
+            self.offset = end;
+            let body = String::from_utf8(input[..nl].to_vec()).unwrap();
+            Ok(RecordStep {
+                consumed,
+                frame: Some(RecordFrame {
+                    body: LineBody::Text(body),
+                    body_range: SourceRange {
+                        start: offset,
+                        end: end - 1,
+                    },
+                    frame_range: SourceRange { start: offset, end },
+                    ending: RecordEnding::FormatComplete,
+                    pattern_not_matched: false,
+                    fragment: None,
+                    continuation: None,
+                    truncated: false,
+                    discarded_source_bytes: 0,
+                    malformed_units: 0,
+                }),
+                advanced: true,
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            assert_eq!(reason, PartialCompletion::Idle);
+            let Some((start, buf)) = self.pending.take() else {
+                return Ok(RecordCompletion {
+                    frame: None,
+                    complete: true,
+                });
+            };
+            Ok(RecordCompletion {
+                frame: Some(RecordFrame {
+                    body: LineBody::Text(String::from_utf8(buf).unwrap()),
+                    body_range: SourceRange {
+                        start,
+                        end: self.offset,
+                    },
+                    frame_range: SourceRange {
+                        start,
+                        end: self.offset,
+                    },
+                    ending: RecordEnding::Idle,
+                    pattern_not_matched: false,
+                    fragment: None,
+                    continuation: None,
+                    truncated: false,
+                    discarded_source_bytes: 0,
+                    malformed_units: 0,
+                }),
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            self.pending.as_ref().map(|(start, _)| *start)
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>() + self.pending.as_ref().map_or(0, |(_, b)| b.capacity())
+        }
+    }
+    impl FormatReassemblerFactory for DefaultIdleFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "default-idle-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(DefaultIdleReassembler {
+                offset: 0,
+                pending: None,
+            }))
+        }
+    }
+
+    let mut s = scheduler_with_timers(
+        &[b"ok\ntail"],
+        64,
+        32,
+        1,
+        1,
+        FramingConfig::reassembler(Arc::new(DefaultIdleFactory)).unwrap(),
+        Duration::from_millis(200),
+        Duration::from_millis(50),
+    );
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+    let mut sink = batcher(&s, Rc::clone(&clock), 1024, FileMetadata::None);
+    while s.deadlines.is_empty() {
+        let turn = s.turn(t0, permission(), &mut sink, Waker::noop(), || false);
+        assert!(
+            matches!(turn.reason, Reason::Progress | Reason::Eof),
+            "{turn:?}"
+        );
+    }
+    assert!(sink.builder.retained().is_none());
+
+    let due = t0 + Duration::from_millis(50);
+    clock.set(due);
+    let turn = s.turn(due, permission(), &mut sink, Waker::noop(), || false);
+    assert!(matches!(turn.reason, Reason::Eof), "{turn:?}");
+    assert!(sink.builder.retained().is_none());
+    assert_eq!(s.slots, 0);
+
+    sink.builder.seal().unwrap();
+    let sealed = sink.builder.retained().expect("both records in one batch");
+    assert_eq!(sealed.record_count, 2);
+    assert_eq!(sealed.progress[0].new_committed_offset, 7);
+}
