@@ -1018,11 +1018,35 @@ fn reassembler_profile_extension_is_injective_and_bounded() {
         config_bytes: Vec::new(),
     });
 
-    assert!(split_a.canonical_bytes().unwrap().starts_with(&base_bytes));
+    let split_a_bytes = split_a.canonical_bytes().unwrap();
+    assert!(split_a_bytes.starts_with(&base_bytes));
+    assert_eq!(
+        &split_a_bytes[base_bytes.len()..],
+        b"reassembler-v1\0\x00\x02ab\x00\x01c"
+    );
     assert_ne!(split_a.digest().unwrap(), base_digest);
     assert_ne!(split_a.digest().unwrap(), split_b.digest().unwrap());
     assert_ne!(split_a.digest().unwrap(), empty_cfg.digest().unwrap());
     assert_ne!(empty_cfg.digest().unwrap(), base_digest);
+
+    // Same reassembler ID with distinct config payloads (same length and empty vs non-empty).
+    let mut cfg_v1 = base.clone();
+    cfg_v1.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"v1".to_vec(),
+    });
+    let mut cfg_v2 = base.clone();
+    cfg_v2.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"v2".to_vec(),
+    });
+    let mut cfg_short = base.clone();
+    cfg_short.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"a".to_vec(),
+    });
+    assert_ne!(cfg_v1.digest().unwrap(), cfg_v2.digest().unwrap());
+    assert_ne!(empty_cfg.digest().unwrap(), cfg_short.digest().unwrap());
 
     let mut empty_id = base.clone();
     empty_id.reassembler = Some(ReassemblerProfile {
