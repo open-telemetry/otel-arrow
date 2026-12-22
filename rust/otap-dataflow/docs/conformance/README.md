@@ -177,7 +177,10 @@ Three v0.66.0 fixtures adapt tagged examples for standalone validation:
   exporter Getting Started examples to an OTLP receiver.
 
 Add a tagged input that exercises the documented setting when reviewing a
-change to that setting. Preserve earlier fixtures. Use a deployment observation
+change to that setting. With `--base REF`, changing, renaming or deleting a
+previously pinned input fails the comparison, even if the same components
+remain covered. Add replacements alongside the original files.
+Use a deployment observation
 for a change to a default or behavior that still parses successfully.
 To retire an accepted input at the approved release boundary,
 add an entry to `release-migrations.json` in this guide's directory. Key it

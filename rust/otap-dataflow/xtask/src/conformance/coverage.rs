@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Match the source inventory to executable fixtures, manual evidence and inherited gaps.
-use super::{DFE, DOCS, read_base, repository_file};
+use super::{DFE, DOCS, git, read_base, repository_file};
 use crate::component_inventory::BaselineComponent;
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::releases::{self, Outcome};
@@ -199,6 +199,24 @@ pub(super) fn missing_evidence_message(entries: &[String]) -> String {
     )
 }
 
+/// A parser and a historical example must not change together. Enumerate the
+/// base tree so deleting or renaming an input cannot hide it from discovery.
+/// New release examples and migration replacements may be added freely.
+fn check_release_inputs(base: &str, problems: &mut Vec<String>) -> Result<()> {
+    let directory = format!("{DFE}/{}", releases::FIXTURES);
+    let paths = git(&["ls-tree", "-r", "-z", "--name-only", base, "--", &directory])?;
+    for bytes in paths.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = std::str::from_utf8(bytes)?;
+        let original = git(&["show", &format!("{base}:{path}")])?;
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            || !fs::read(path).is_ok_and(|contents| contents == original)
+        {
+            problems.push(format!("keep released fixture {path} intact"));
+        }
+    }
+    Ok(())
+}
+
 /// Compare the executable promises independently of the current fixture inventory.
 /// A scenario can disappear even when every component still has a rollout.
 fn lost_scenarios(base: &Catalog, candidate: &Catalog) -> Vec<String> {
@@ -274,6 +292,7 @@ pub fn check(
     let mut has_prior_records = false;
     let mut prior_fixtures = BTreeMap::new();
     if let Some(base) = base {
+        check_release_inputs(base, problems)?;
         if let Some(bytes) = read_base(base, &format!("{DOCS}/checks.yaml"))? {
             problems.extend(lost_scenarios(
                 &serde_yaml::from_slice(&bytes)?,

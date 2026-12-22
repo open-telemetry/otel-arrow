@@ -75,6 +75,11 @@ fn base_comparison_reports_lost_coverage_from_the_working_tree() {
         include_bytes!("../../crates/conformance/fixtures/releases/v0.60.0/syslog-console.yaml"),
     )
     .unwrap();
+    let batch = release.join("trafficgen-batch-console.yaml");
+    let original = include_str!(
+        "../../crates/conformance/fixtures/releases/v0.60.0/trafficgen-batch-console.yaml"
+    );
+    fs::write(&batch, original).unwrap();
     fs::create_dir_all(&docs).unwrap();
     const URN: &str = "urn:otel:processor:attribute";
     fs::write(workspace.join("component-inventory.toml"), "skip_dirs = []").unwrap();
@@ -148,6 +153,9 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
         );
     }
 
+    let pin = "keep released fixture rust/otap-dataflow/crates/conformance/fixtures/releases/v0.60.0/trafficgen-batch-console.yaml intact";
+    assert!(!findings.iter().any(|entry| entry == pin));
+
     fs::write(catalog, "[]\n").unwrap();
     fs::write(
         fixtures.join("prerequisites.yaml"),
@@ -165,6 +173,14 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
         String::from_utf8_lossy(&update.stderr)
     );
     for base in ["baseline", "released", revision.as_str()] {
+        // Keep the same URNs while weakening the example, then remove it entirely.
+        if base == "released" {
+            fs::remove_file(&batch).unwrap();
+        } else {
+            let edited = original.replace("max_batch_duration: 3s", "");
+            assert_ne!(edited, original);
+            fs::write(&batch, edited).unwrap();
+        }
         let run = xtask()
             .current_dir(root)
             .args([
@@ -183,6 +199,10 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
             serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
         let html = fs::read_to_string(root.join("report.html")).unwrap();
         assert_eq!(report["commit"], revision);
+        assert!(
+            html.contains("trafficgen-batch-console.yaml intact"),
+            "{base}"
+        );
         let findings = report["blocking_findings"].as_array().unwrap();
         for op in ["add", "change", "remove"] {
             let gap = format!("{URN} {op}: missing live rollout fixture");
@@ -193,6 +213,7 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
             );
             assert!(html.contains(&gap), "{base}: {gap}");
         }
+        assert!(findings.iter().any(|entry| entry == pin));
         assert_eq!(report["coverage"]["exercised_operations"], 0);
         assert!(findings.iter().any(|finding| {
             finding
