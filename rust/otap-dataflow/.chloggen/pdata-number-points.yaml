@@ -1,0 +1,8 @@
+change_type: enhancement
+component: pdata
+note: Add reusable NumberDataPoints columnar selection and validated mutation helpers.
+issues: [2973, 3227, 5223]
+subtext: >-
+  Adds otap::number_points (zero-copy NumberPointSelection, flat materialization
+  with explicit validity masks, and validated Arc::clone + IdBitmapPool cascading
+  mutation) in otel-arrow-dfe-pdata, stacked on #5223.
