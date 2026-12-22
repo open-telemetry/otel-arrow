@@ -246,11 +246,7 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
     /// Flattens the locals and branch scopes into one map; inner scopes win.
     fn snapshot_locals(&self) -> VariableMap<'pipeline> {
         let mut snapshot = VariableMap::new();
-        for vars in self
-            .local_variables
-            .iter()
-            .chain(self.branch_scopes.iter())
-        {
+        for vars in self.local_variables.iter().chain(self.branch_scopes.iter()) {
             snapshot.extend(
                 vars.borrow()
                     .iter()
