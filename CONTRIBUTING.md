@@ -38,16 +38,14 @@ on building a collector from local sources.
 
 ## Testing
 
--How to run the test suite for the repository. (TBD)
+For Go, run `make test` at the repository root. For the Rust dataflow engine,
+run `cargo xtask check` from `rust/otap-dataflow`. The
+[testing guide](rust/otap-dataflow/docs/testing-guide.md) explains which
+test layer to use for a change.
 
--Explanation of different types of tests (e.g., unit, integration, or
-functional). (TBD)
-
--Tools and frameworks used for testing (TBD)
-
--How to interpret test results and resolve common test failures. (TBD)
-
--Mention code coverage expectations or reporting tools if applicable. (TBD)
+When a change affects behavior an operator relies on, use
+[`cargo xtask conformance`](rust/otap-dataflow/CONTRIBUTING.md#engine-conformance)
+to exercise the affected component or pipeline on your working tree.
 
 ### Micro Benchmarks
 

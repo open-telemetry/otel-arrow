@@ -33,6 +33,7 @@ These terms are used throughout the guide:
 | Node-level harness tests | `crates/engine/src/testing/{receiver,processor,exporter}.rs` | Single-node behavior with real engine-style wiring | Functional correctness, Ack/Nack behavior at one node, selected liveness or shutdown paths | Multi-node interactions, real protocol interoperability, controller behavior |
 | Small pipeline liveness / integration tests | `crates/otap/tests/core_node_liveness_tests.rs` and similar | Representative real-node combinations through the runtime | Liveness, shutdown/drain behavior, retry/batch/exporter interaction, real runtime wiring | Exhaustive topology coverage, protocol-semantic equivalence, full controller-driven validation |
 | Validation framework | `crates/validation` | End-to-end SUV validation with traffic generation and capture | Integration/protocol correctness, semantic equivalence, signal drop, attribute or batch-shape checks | Fine-grained concurrency ordering, engine-internal liveness proofs, exhaustive shutdown analysis |
+| [Engine conformance](conformance/README.md) | `cargo xtask conformance` | Checking operator-facing contracts on the candidate engine | Live rollouts, delivery under specific failure conditions, dashboard signals and configuration preflights | Other workloads, exhaustive interleavings, throughput or latency targets |
 | Deterministic simulation testing (DST) | `crates/engine/src/testing/dst` plus receiver DST | Concurrency-sensitive engine behavior under controlled interleavings | Liveness, graceful shutdown ordering, Ack/Nack correctness, bounded progress under mixed load | Ordinary business logic, transport interoperability, every cross-pipeline or fatal-failure case |
 | Continuous and nightly benchmark suites | `../../tools/pipeline_perf_test/test_suites/integration/{continuous,nightly}` via CI on a dedicated server | Throughput, backpressure, idle-state, and comparative performance tracking | Stress/performance behavior, sustained-load regressions, benchmark trending across representative pipeline scenarios | Fast local debugging, detailed concurrency proofs, broad functional correctness by themselves |
 
@@ -49,6 +50,10 @@ Use the smallest layer that gives a trustworthy answer:
   pipeline liveness / integration test.
 - End-to-end semantic equivalence, signal-drop checks, protocol wiring, or
   attribute/batch validation: use `otel-arrow-dfe-validation`.
+- For behavior that operators rely on, choose a
+  [conformance check](../CONTRIBUTING.md#engine-conformance). For example,
+  use a rollout fixture to check that a router can be reconfigured and a
+  behavior scenario to check delivery while one of its outputs is blocked.
 - High-volume, backpressure, saturation, or idle-state behavior where the main
   question is performance or regression tracking: use the continuous or nightly
   benchmark suites.
@@ -69,6 +74,9 @@ The current repo already exposes several reusable testing surfaces:
 - deterministic simulation testing in `crates/engine/src/testing/dst`
 - small end-to-end liveness tests in `crates/otap/tests`
 - end-to-end validation scenarios in `crates/validation`
+- [live fixtures](../crates/conformance/fixtures/README.md) and
+  [behavior scenarios](../crates/conformance/scenarios/README.md) in
+  `crates/conformance`
 - continuous and nightly benchmark suites in
   `../../tools/pipeline_perf_test/test_suites/integration`
 
@@ -82,6 +90,9 @@ In practice, these layers complement each other:
   progress once wired through the runtime
 - validation scenarios confirm end-to-end traffic semantics with real
   controller/admin/runtime setup
+- conformance reuses the validation framework's engine session to observe
+  specific contracts and reports configuration and registry preflights
+  separately
 - benchmark suites provide sustained-load and performance-regression coverage
   through CI-driven runs on a dedicated benchmark server
 
@@ -122,6 +133,9 @@ cargo test -p otel-arrow-dfe-otap core_node_liveness_tests -- --nocapture
 
 # Run validation-framework tests or a specific scenario test.
 cargo test -p otel-arrow-dfe-validation -- --nocapture
+
+# Check what happens when only the type router's logs output fills.
+cargo xtask conformance --check backpressure-type-router
 
 # Final repo-wide verification before merging.
 cargo xtask check

@@ -31,6 +31,8 @@ If an agent only has time for one focused pass, it should:
 - report only risks supported by the diff, nearby code, or project guidance
 - check changed tests against the [reliable test guidelines][reliable-tests],
   especially synchronization, clock control, measurement scope, and cleanup
+- match operator-visible changes to [conformance evidence](#conformance-evidence)
+  and flag any loss of coverage
 - state residual risk when no material findings are found
 
 ## Review Posture
@@ -157,6 +159,28 @@ Check for:
 
 Complex abstractions are acceptable only when they make behavior more reliable,
 composable, or maintainable.
+
+## Conformance Evidence
+
+Trace the diff to the behavior an operator relies on, including effects
+outside the edited component. A new context declaration in a receiver can
+affect live reconfiguration even if the controller code is unchanged.
+
+1. Which contracts could change? Identify the affected components, operations
+   and failure conditions.
+2. Which [checks](../../CONTRIBUTING.md#engine-conformance) exercise those
+   conditions? Inspect the candidate's results or run the relevant checks.
+3. What remains untested? A configuration preflight cannot demonstrate
+   delivery. Check that the scenario reached the condition it claims to test.
+4. Did the PR remove a fixture, relax an assertion, narrow the workload or
+   introduce an exception? Compare expectations with the base revision and
+   look for the rationale, operator impact and migration path.
+5. Could a [regression case](../conformance/history.md) prevent a recurrence?
+   Identify the smallest test that would fail on the original behavior.
+
+For example, a router test can still deliver every record after the workload
+shrinks below queue capacity. Verify that the test established a full route
+before accepting that result as evidence of backpressure.
 
 ## Metric Instrumentation
 

@@ -12,6 +12,29 @@ cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
 
+## What a passing check means
+
+Start with the [change you are making](../../CONTRIBUTING.md#engine-conformance)
+and the outcome an operator can verify. A pass covers the inputs and conditions
+the check exercised. For example, a released configuration can still parse
+after a default changes. To verify the default, omit the setting and observe
+the resulting behavior in a running pipeline.
+
+- A missing fixture or unmet prerequisite leaves behavior **untested**.
+  Describe a feature as **unsupported** only when the component documents
+  that limitation. Check the [support table](live-support.md) for known gaps.
+- In a behavior scenario, use `establish` for the required conditions,
+  `expect` for contractual assertions and `observe` for diagnostics. A missed
+  condition makes the result **inconclusive**. An observed violation takes
+  precedence and makes the result **failed**.
+- Preserve the trigger and expected outcome of [past regressions](history.md).
+  Before weakening an expectation, explain why the contract should change
+  and what affected operators should do.
+
+Use the [smallest test layer](../testing-guide.md#when-to-use-what) that can
+prove the behavior. Continue to review architecture and security directly
+and use benchmarks for performance claims.
+
 ## How the checker works
 
 The full run checks the telemetry registry in parallel with the native suite.
