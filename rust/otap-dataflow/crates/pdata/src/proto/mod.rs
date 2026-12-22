@@ -294,6 +294,23 @@ impl TryFrom<crate::otlp::OtlpProtoBytes> for OtlpProtoMessage {
     }
 }
 
+impl From<OtlpProtoMessage> for crate::otlp::OtlpProtoBytes {
+    fn from(message: OtlpProtoMessage) -> Self {
+        use prost::Message;
+
+        // Preallocate the encoded length, then transfer ownership without copying.
+        match message {
+            OtlpProtoMessage::Logs(logs) => Self::ExportLogsRequest(logs.encode_to_vec().into()),
+            OtlpProtoMessage::Metrics(metrics) => {
+                Self::ExportMetricsRequest(metrics.encode_to_vec().into())
+            }
+            OtlpProtoMessage::Traces(traces) => {
+                Self::ExportTracesRequest(traces.encode_to_vec().into())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

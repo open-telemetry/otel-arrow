@@ -3,15 +3,15 @@
 # One of 'breaking', 'deprecation', 'new_component', 'enhancement', 'bug_fix'
 change_type: bug_fix
 
-# The name of the component, or a single word describing the area of concern, (e.g. pkg/otel/arrow).
-# Must be one of the components listed in go/.chloggen/config.yaml.
-component: pkg/otel/arrow
+# The name of the component, or a single word describing the area of concern, (e.g. engine, otap).
+# Must be one of the components listed in rust/otap-dataflow/.chloggen/config.yaml.
+component: query-engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Stop writing negative (wrapped) parent_id deltas for double attributes that include NaN and for exemplars without a value.
+note: "transport_header_string_value and other metadata functions can now be assigned to resource.attributes and scope.attributes"
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
-issues: [5136]
+issues: [5185]
 
 # (Optional) One or more lines of additional information to render under the primary note.
 # These lines will be padded with 2 spaces and then inserted directly into the document.
@@ -19,7 +19,8 @@ issues: [5136]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  The producer's sorts now order NaN before every number and order exemplars
-  without a value by parent id, so every delta-encoded run is in ascending
-  parent_id order as the specification describes. The wire format and the
-  decoded data are unchanged.
+  BatchEval functions (e.g. transport_header_string_value,
+  has_transport_header, is_transport_header_string) now produce a
+  StaticScalar at plan time, matching their eval-time behavior. This
+  allows them to be assigned to resource or scope attributes without
+  triggering a cardinality validation error.

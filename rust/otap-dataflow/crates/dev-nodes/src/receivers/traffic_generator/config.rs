@@ -14,6 +14,8 @@ use weaver_common::result::WResult;
 use weaver_common::vdir::VirtualDirectoryPath;
 use weaver_forge::v1::registry::ResolvedRegistry;
 use weaver_resolver::{DefaultSchemaVisitor, WeaverResolver, WeaverResolverConfig};
+
+pub use super::file_replay::FileReplayConfig;
 use weaver_semconv::registry_repo::RegistryRepo;
 
 /// Source of telemetry data schema and attributes
@@ -31,6 +33,12 @@ pub enum DataSource {
     /// - No external dependencies or network access
     /// - Fixed set of attributes (e.g., service.name, http.method, etc.)
     Synthetic,
+
+    /// Replay requests recorded by the OpenTelemetry Collector file exporter
+    /// - Every recorded request is exported as one batch, with current timestamps
+    /// - Batch sizes and the mix of signals come from the recording, so
+    ///   `generation_strategy`, `max_batch_size` and the signal weights are ignored
+    FileReplay(FileReplayConfig),
 }
 
 /// Strategy for generating telemetry batches
@@ -234,7 +242,7 @@ impl Config {
 
     /// Builder-style method to set data source
     #[must_use]
-    pub const fn with_data_source(mut self, data_source: DataSource) -> Self {
+    pub fn with_data_source(mut self, data_source: DataSource) -> Self {
         self.data_source = data_source;
         self
     }
@@ -291,20 +299,18 @@ impl Config {
     }
 
     /// Provide a reference to the ResolvedRegistry.
-    /// Returns None if data_source is Synthetic.
+    /// Returns None unless data_source is SemanticConventions.
     pub fn get_registry(&self) -> Result<Option<ResolvedRegistry>, String> {
         let mut semconv_errors = Vec::new();
         match self.data_source {
-            DataSource::Synthetic => Ok(None),
+            DataSource::Synthetic | DataSource::FileReplay(_) => Ok(None),
             DataSource::SemanticConventions => {
                 let registry_repo =
                     RegistryRepo::try_new(None, &self.registry_path, &mut semconv_errors)
                         .map_err(|err| err.to_string())?;
 
-                let resolver_config = WeaverResolverConfig {
-                    include_unreferenced: true,
-                    ..WeaverResolverConfig::default()
-                };
+                let resolver_config =
+                    WeaverResolverConfig::default().with_include_unreferenced(true);
                 let mut resolver = WeaverResolver::new(resolver_config);
                 let resolved_schema =
                     match resolver.load_and_resolve_schema(registry_repo, DefaultSchemaVisitor) {
@@ -324,6 +330,20 @@ impl Config {
                 Ok(Some(resolved_registry))
             }
         }
+    }
+
+    /// Validate semantic invariants that serde cannot express.
+    pub fn validate(&self) -> Result<(), otel_arrow_dfe_config::error::Error> {
+        let DataSource::FileReplay(file_replay) = &self.data_source else {
+            return self.traffic_config.validate();
+        };
+        // The recording determines batch sizes and signals, so the weights and
+        // batch size that `TrafficConfig::validate` checks do not apply.
+        let result = match self.traffic_config.signals_per_second {
+            Some(0) => Err("signals_per_second must be > 0 for file_replay".to_owned()),
+            _ => file_replay.validate(),
+        };
+        result.map_err(|error| otel_arrow_dfe_config::error::Error::InvalidUserConfig { error })
     }
 
     /// Get the typed resource attribute sets.
@@ -853,6 +873,18 @@ mod tests {
             config.transport_headers().get(&context_name("x-tenant-id")),
             Some(&Some("contoso".to_string()))
         );
+    }
+
+    /// Scenario: A generated data source is validated through `Config`.
+    /// Guarantees: The traffic settings it depends on are still checked.
+    #[test]
+    fn generated_sources_still_validate_traffic_settings() {
+        let config: Config = serde_json::from_value(json!({
+            "data_source": "synthetic",
+            "traffic_config": {},
+        }))
+        .expect("config should parse");
+        assert!(config.validate().is_err());
     }
 
     #[test]

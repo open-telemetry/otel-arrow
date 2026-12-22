@@ -272,9 +272,21 @@ call: a registration is removed when the handles that made it drop
 
 ```rust
 // A single lookup key: an AND of (attribute_name, value) pairs.
-// Borrowed (&str) so the hot path never copies: names come from
-// config, values from the Arrow batch.
-type LookupKey<'a> = &'a [(&'a str, &'a str)];
+// Borrowed so the hot path never copies: names come from config,
+// values from the Arrow batch.
+type LookupKey<'a> = &'a [(&'a str, KeyScalar<'a>)];
+
+// One borrowed key value. It keeps its attribute type: Int(42) and
+// Str("42") are different keys, and providers never convert one into
+// the other. There is no float variant: float equality is not reliable
+// enough to identify a record, and leaving it out keeps the type
+// Eq + Hash.
+enum KeyScalar<'a> {
+    Str(&'a str),
+    Int(i64),
+    Bool(bool),
+    Bytes(&'a [u8]),
+}
 
 // The field names a key is built from -- names only, no values. Owned
 // because the extension stores it as config, off the hot path.
@@ -426,7 +438,7 @@ snapshot:
 // Extension-internal type.
 struct MetadataTables {
     /// The only public-facing index. Stored with owned keys (one
-    /// (String, String) pair per element of the key's KeyShape) so the
+    /// (String, OwnedKeyScalar) pair per element of the key's KeyShape) so the
     /// HashMap owns its data, but the hot-path lookup looks the entry
     /// up by a borrowed `LookupKey<'_>` -- i.e. the processor does not
     /// have to allocate a new owned key just to perform the lookup.
@@ -436,9 +448,15 @@ struct MetadataTables {
     // build and refresh `by_key`.
 }
 
-// Owned counterpart of LookupKey<'_> used for storage. Extension
-// implementation detail; never appears on the trait surface.
-type OwnedLookupKey = Vec<(String, String)>;
+// Owned counterparts of LookupKey<'_> and KeyScalar<'_> used for
+// storage. Extension implementation details; never on the trait surface.
+type OwnedLookupKey = Vec<(String, OwnedKeyScalar)>;
+enum OwnedKeyScalar {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Bytes(Vec<u8>),
+}
 ```
 
 How the snapshot is published is the provider's choice, not part of the
@@ -453,17 +471,19 @@ hot path**.
 
 #### How the borrowed lookup stays allocation-free
 
-Storing owned keys (`OwnedLookupKey = Vec<(String, String)>`) while
-querying with a borrowed `LookupKey<'_> = &[(&str, &str)]` does **not**
-work through `std::collections::HashMap::get`, because
-`Vec<(String, String)>` cannot `Borrow` as `[(&str, &str)]` (the element
-types differ), which would force an owned-key allocation per lookup. The
+Storing owned keys (`OwnedLookupKey = Vec<(String, OwnedKeyScalar)>`)
+while querying with a borrowed `LookupKey<'_> = &[(&str, KeyScalar<'_>)]`
+does **not** work through `std::collections::HashMap::get`, because
+`Vec<(String, OwnedKeyScalar)>` cannot `Borrow` as
+`[(&str, KeyScalar<'_>)]` (the element types differ), which would force
+an owned-key allocation per lookup. The
 `by_key` map is therefore a [`hashbrown::HashMap`](https://docs.rs/hashbrown)
 and the lookup goes through its
 [`Equivalent`](https://docs.rs/hashbrown/latest/hashbrown/trait.Equivalent.html)
-trait: a borrowed key type wrapping `&[(&str, &str)]` implements
+trait: a borrowed key type wrapping `&[(&str, KeyScalar<'_>)]` implements
 `Equivalent<OwnedLookupKey>` and hashes **identically** to the owned key
-it matches (hashing the `(name, value)` pairs in order, no concatenation),
+it matches (hashing the `(name, value)` pairs in order, including each
+value's type, with no concatenation),
 so `get` probes and compares without materializing an owned key.
 Soundness rests on the standard contract that the borrowed and owned
 keys' `Hash`/equality agree, which the writer guarantees by building both
@@ -699,6 +719,11 @@ to an `EnrichmentRecord` in the extension's cache. The semantics are:
 - **Single lookup, no fallback.** The chosen rule's source values form a
   composite `LookupKey`. Exactly one lookup is performed; a miss does not
   fall through to later rules (first-match wins, even on miss).
+- **Key values keep their type.** A source value is used with its
+  attribute type (string, int, bool, or bytes). A source whose value is a
+  double, array, map, or empty cannot form a key, so it counts as absent
+  for rule selection. If the value's type differs from the type the
+  provider indexes, the lookup misses; neither side converts types.
 - **Selection is presence-only; predicates live in the provider.** A rule
   is selected purely on source presence (each `resource_attribute` source
   present, each `connection` source has a peer address). There is no
