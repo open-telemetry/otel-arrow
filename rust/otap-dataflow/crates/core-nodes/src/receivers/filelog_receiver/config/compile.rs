@@ -146,12 +146,13 @@ impl ValidatedInputs {
     }
     /// Optional pluggable format-level reassembler factory.
     #[must_use]
-    pub fn reassembler(&self) -> Option<&Arc<dyn FormatReassemblerFactory>> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn reassembler(&self) -> Option<&Arc<dyn FormatReassemblerFactory>> {
         self.reassembler.as_ref()
     }
     /// Maximum emitted record body size in bytes admitted into batches.
     #[must_use]
-    pub fn max_body_bytes(&self) -> usize {
+    pub(crate) fn max_body_bytes(&self) -> usize {
         self.max_body_bytes
     }
     /// Canonical checkpoint compatibility inputs.
@@ -198,7 +199,7 @@ impl Config {
     /// the batch body bound from `max_body_bytes`. Rejects `framing.multiline`
     /// while a reassembler is set because `Scheduler::from_inputs` does not yet
     /// compose multiline grouping downstream of format reassembly.
-    pub fn compile_with_reassembler(
+    pub(crate) fn compile_with_reassembler(
         self,
         group: &str,
         pipeline: &str,
