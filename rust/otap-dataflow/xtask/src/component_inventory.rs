@@ -253,6 +253,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let (components, missing) = validated_scan(&base_dir)?;
 
     if update_baseline {
+        anyhow::ensure!(
+            missing.is_empty(),
+            "cannot update the baseline with unannotated factories: {missing:?}"
+        );
         // Refuse to write a baseline containing unresolved URNs -- that is
         // exactly the silent-corruption failure this rewrite prevents.
         let unresolved: Vec<&Component> = components
