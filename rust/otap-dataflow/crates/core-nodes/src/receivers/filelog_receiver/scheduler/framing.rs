@@ -172,7 +172,11 @@ pub(crate) struct Completion {
 }
 
 impl Partial {
-    pub(crate) fn next(&mut self, input: &[u8], matcher: &mut Option<BoundaryMatcher>) -> Step {
+    pub(crate) fn next(
+        &mut self,
+        input: &[u8],
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Result<Step, Fault> {
         let step = match &mut self.framer {
             Framing::Line(f) => match f.scheduler_step(input) {
                 Ok(s) => Step {
@@ -223,6 +227,16 @@ impl Partial {
                 }
             }
         };
+        // Reject out-of-bounds consumption or offset overflow before mutating
+        // partial state so pluggable reassemblers cannot panic slice indexing
+        // or desynchronize `history_end`.
+        if step.consumed > input.len() {
+            return Err(Fault::SourceContract);
+        }
+        let next_history_end = self
+            .history_end
+            .checked_add(step.consumed as u64)
+            .ok_or(Fault::SourceContract)?;
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
         }
@@ -237,8 +251,8 @@ impl Partial {
             drop(self.history.drain(..excess));
             self.history.extend(tail);
         }
-        self.history_end += step.consumed as u64; // Decoder already checks this addition.
-        step
+        self.history_end = next_history_end;
+        Ok(step)
     }
 
     pub(crate) fn complete_partial(

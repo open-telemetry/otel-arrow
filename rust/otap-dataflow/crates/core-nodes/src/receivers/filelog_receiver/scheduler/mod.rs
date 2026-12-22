@@ -1259,7 +1259,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         .partial
                         .as_mut()
                         .expect("slot")
-                        .next(input, &mut self.matcher);
+                        .next(input, &mut self.matcher)?;
                     turn.steps += step.consumed.div_ceil(BYTES_PER_STEP).max(1);
                     cursor += step.consumed;
                     (step.frame, step.error, step.advanced, false)
@@ -1561,7 +1561,9 @@ pub fn allocation_test_reader() -> impl FnMut(&[u8]) -> super::framer::LineFrame
     move |input| {
         let mut rest = input;
         loop {
-            let step = partial.next(rest, &mut None);
+            let step = partial
+                .next(rest, &mut None)
+                .expect("valid standalone allocation-test step");
             assert!(step.advanced && step.error.is_none());
             rest = &rest[step.consumed..];
             if let Some(Frame::Line(frame)) = step.frame {

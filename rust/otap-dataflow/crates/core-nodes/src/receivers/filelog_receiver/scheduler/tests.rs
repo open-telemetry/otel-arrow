@@ -3793,3 +3793,132 @@ fn pluggable_format_reassembler_end_to_end() {
         "{failed:?}"
     );
 }
+
+/// Scenario: A pluggable FormatReassembler reports consumed bytes past input.len() (on Ok or Err) or past u64::MAX.
+/// Guarantees: Partial::next and Scheduler fail closed with Fault::SourceContract without panicking or mutating partial state.
+#[test]
+fn reassembler_overconsume_and_offset_overflow_fail_closed() {
+    use super::super::{
+        framer::PartialCompletion,
+        multiline::{RecordCompletion, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
+        },
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct BadConsumeFactory {
+        consumed: usize,
+        return_err: bool,
+    }
+    struct BadConsumeReassembler {
+        consumed: usize,
+        return_err: bool,
+    }
+    impl FormatReassembler for BadConsumeReassembler {
+        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            if self.return_err {
+                Err(ReassemblyFailure {
+                    consumed: self.consumed,
+                    error: ReassemblyError::Format("boom".into()),
+                })
+            } else {
+                Ok(RecordStep {
+                    consumed: self.consumed,
+                    frame: None,
+                    advanced: true,
+                })
+            }
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for BadConsumeFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "bad-consume-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(256)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(BadConsumeReassembler {
+                consumed: self.consumed,
+                return_err: self.return_err,
+            }))
+        }
+    }
+
+    for return_err in [false, true] {
+        let cfg = FramingConfig::reassembler(Arc::new(BadConsumeFactory {
+            consumed: 6,
+            return_err,
+        }))
+        .unwrap();
+        let mut s = scheduler(&[b"abc"], 16, 8, 1, 1, cfg);
+        let mut sink = Sink::default();
+        let mut terminal = None;
+        for _ in 0..8 {
+            let turn = s.turn(
+                Instant::now(),
+                permission(),
+                &mut sink,
+                Waker::noop(),
+                || false,
+            );
+            if matches!(turn.reason, Reason::Terminal(Fault::SourceContract)) {
+                terminal = Some(turn.reason);
+                break;
+            }
+            assert!(
+                matches!(turn.reason, Reason::Progress),
+                "return_err={return_err}: {turn:?}"
+            );
+        }
+        assert!(
+            matches!(terminal, Some(Reason::Terminal(Fault::SourceContract))),
+            "return_err={return_err}: {terminal:?}"
+        );
+        let partial = s.readers[0].as_ref().unwrap().partial.as_ref().unwrap();
+        assert_eq!(partial.history_end, 0);
+        assert!(partial.history.is_empty());
+        assert!(!partial.continuing);
+    }
+
+    let cfg = FramingConfig::reassembler(Arc::new(BadConsumeFactory {
+        consumed: 1,
+        return_err: false,
+    }))
+    .unwrap();
+    let mut partial = cfg
+        .create(u64::MAX, false, &Window::empty(), cp::FramingResume::Clean)
+        .unwrap();
+    assert!(matches!(
+        partial.next(b"a", &mut None),
+        Err(Fault::SourceContract)
+    ));
+    assert_eq!(partial.history_end, u64::MAX);
+    assert!(partial.history.is_empty());
+}
