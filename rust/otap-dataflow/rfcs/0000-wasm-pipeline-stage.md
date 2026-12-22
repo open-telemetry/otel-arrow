@@ -16,7 +16,7 @@ portable implementation. Under this proposal, the native query engine owns
 predicate evaluation, column projection, columnar rewrites, and OpenTelemetry
 `pdata` validity, while the operator owns custom and optionally stateful logic
 over typed slices. Keeping the hook in `query-engine` instead of OPL keeps OPL
-optional so OPL, the planned programmatic DataFrame API, and native processors
+optional so OPL, the planned programmatic DataFrame API, and native components
 share one contract, while full WASM processors remain reserved for custom
 multi-port routing and orchestration.
 
@@ -107,7 +107,6 @@ The following items are out of scope for this RFC:
   routing or orchestration.
 - Adding generic grouping, windowing, or reduction syntax to OPL.
 - Allowing recursive `WASM -> OPL -> WASM` execution.
-- Defining receiver, exporter, or extension plugin worlds.
 
 ## Guide-level explanation
 
@@ -606,7 +605,6 @@ against that memory cap.
    follow-up to [PR #5222][pr-5222].
 4. Cross-core state sharing, checkpointing, or migration across live
    reconfiguration.
-5. Receiver, exporter, and extension plugin worlds.
 
 ## Future possibilities
 
