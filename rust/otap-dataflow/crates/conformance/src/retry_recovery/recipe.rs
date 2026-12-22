@@ -3,7 +3,11 @@
 
 //! Parse the experiment before launching the engine. Keep DFE node settings in
 //! their native format so the deployed candidate validates its own configuration.
-use crate::scenario::{Delivery, Expect, Experiment, Rules, Service, Services, Traffic};
+use crate::scenario::{
+    Delivery, Diagnostic, Experiment,
+    Phase::{Recovered, Refused},
+    Rule, Service, Services, Trace, Traffic,
+};
 use anyhow::{Result, ensure};
 
 use serde_json::Value;
@@ -20,16 +24,36 @@ pub(super) struct Recipe {
     pub counters: [(&'static str, u64); 2],
 }
 
+pub(super) fn refusal() -> Rule {
+    Rule::TransientRefusal {
+        service: "backend".into(),
+    }
+}
+pub(super) fn sequence(statuses: &[u16]) -> Rule {
+    Rule::DeliveryAttempts {
+        service: "backend".into(),
+        statuses: statuses.to_owned(),
+        same_record: true,
+    }
+}
+pub(super) fn metric(name: &str) -> Rule {
+    Rule::MetricIncrease {
+        node: "subject".into(),
+        name: name.into(),
+    }
+}
+
 impl Recipe {
     /// An edited recipe cannot earn recovery credit for a healthy-only path,
     /// client-side retries, missing processor evidence or duplicate acceptance.
-    pub fn parse(yaml: &str) -> Result<Self> {
+    pub fn parse(yaml: &str, trace: &mut Trace) -> Result<Self> {
+        let experiment: Experiment<Services, Traffic<u8>> = Experiment::parse(yaml)?;
         let Experiment {
             services,
             pipeline,
             traffic,
-            expect,
-        }: Experiment<Services, Traffic<u8>, Rules> = serde_yaml::from_str(yaml)?;
+            ..
+        } = &experiment;
         traffic.validate()?;
         ensure!(
             traffic.records > 0,
@@ -64,24 +88,27 @@ impl Recipe {
                 logs * (statuses.len() - 1) as u64,
             ),
         ];
-        let mut required = vec![
-            Expect::DeliveryAttempts {
-                service: "backend".into(),
-                statuses: statuses.clone(),
-                same_record: true,
-            },
-            Expect::delivery("backend", Delivery::ExactlyOnce),
-        ];
-        required.extend(counters.iter().map(|&(name, _)| Expect::MetricIncrease {
-            node: "subject".into(),
-            name: name.to_owned(),
-        }));
-        expect.require("retry recovery", required)?;
+        *trace = experiment.validate(
+            [(Refused, refusal())],
+            [
+                (Recovered, sequence(&statuses)),
+                (Recovered, Rule::delivery("backend", Delivery::ExactlyOnce)),
+                (Recovered, metric(counters[0].0)),
+                (Recovered, metric(counters[1].0)),
+            ],
+            &[(
+                Recovered,
+                Diagnostic::ExportRequests {
+                    service: "backend".into(),
+                },
+            )],
+        )?;
+        let records = traffic.records;
         Ok(Self {
-            pipeline,
-            backend: services.backend,
+            pipeline: experiment.pipeline,
+            backend: experiment.services.backend,
             statuses,
-            records: traffic.records,
+            records,
             counters,
         })
     }

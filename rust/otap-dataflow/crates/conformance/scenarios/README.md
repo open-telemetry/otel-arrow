@@ -19,7 +19,82 @@ Run it with `cargo xtask conformance --check wire-fidelity --open` from
 | `services` | Private OTLP/HTTP sinks. A sink accepts immediately, follows a finite `responses` sequence per log or holds replies with `behavior: hold-response`. |
 | `pipeline` | A DFE pipeline. Use the reserved `{{ input_address }}` for the OTLP/HTTP listener. Service URLs, the OTAP listener and the working directory are supplied at deployment. |
 | `traffic` | A count of marked logs or a list of typed records. The client sends each request once. Pressure checks submit one concurrent wave. |
-| `expect` | Required observations, grouped by phase for pressure and shutdown. Order within a phase is immaterial. Missing, duplicate and unsupported rules fail the check. |
+| `establish` | Required operating conditions. The runner needs evidence that the workload exercised the intended case. |
+| `expect` | Required assertions about the engine under those conditions. Each assertion has its own outcome. |
+| `observe` | Optional readings that help diagnose the run. Removing this section or changing a sampled value leaves the verdict unchanged. |
+
+### Reading a result
+
+Start with `establish`. If the experiment never reached the required state,
+the result is **inconclusive**. A witnessed violation of `expect` is **failed**,
+even if it prevented setup from completing. For example, a router refusing a
+request before the queue fills violates `no-upstream-nack`. Both outcomes
+block a passing run. Later rules that the runner never reached are
+**unexercised**. A **pass** needs every condition established and every
+assertion passed.
+
+`observe` uses the samples the runner already collected. A missing reading
+appears as `Unavailable` in the terminal and HTML, or `null` in JSON.
+A measured zero is a real value. No diagnostic adds a wait or a threshold.
+
+The phase names identify when the Rust runner collects evidence. Within
+a phase YAML order has no effect. The runner rejects missing required rules,
+duplicates, unknown phases and invalid targets before deployment. It also
+rejects a predicate such as `equals: 2` on a diagnostic. Moving a required
+assertion into `observe` cannot weaken the check.
+
+### Example with the type router
+
+Run `cargo xtask conformance --check backpressure-type-router --open`.
+The [recipe](backpressure-type-router.yaml) sends eight logs through two
+receivers to a router with a four-slot output queue. The logs destination
+holds its response. The metrics destination stays available.
+
+```yaml
+establish:
+  saturated:
+    - {kind: response-held, service: slow}
+    - {kind: upstream-backlog, node: subject, minimum: 1}
+    - {kind: route-full, node: slow}
+
+expect:
+  saturated:
+    - {kind: route-idle, node: healthy}
+    - {kind: admission-paused, node: subject}
+    - {kind: control-responsive, node: subject}
+    - {kind: no-upstream-nack}
+    - {kind: no-premature-ack}
+  recovered:
+    - {kind: all-inputs-acknowledged}
+    - {kind: admission-resumed, node: subject}
+    - {kind: accepted-records, service: slow, delivery: exactly-once}
+    - {kind: accepted-records, service: healthy, delivery: none}
+
+observe:
+  saturated:
+    - {kind: queue-depth, node: subject}
+    - {kind: queue-depth, node: slow}
+    - {kind: admitted-records, node: subject}
+    - {kind: pending-requests, service: slow}
+  recovered:
+    - {kind: recovery-duration}
+    - {kind: queue-depth, node: subject}
+```
+
+`upstream-backlog` needs at least one waiting input. `queue-depth` shows
+how many were waiting. Two or three waiting inputs can both satisfy this
+scenario. There is no assumption about how many logs a router buffers
+internally. The key evidence is that admission stays paused while control
+messages advance, and resumes after release.
+
+| Example run | Result | Next step |
+| --- | --- | --- |
+| The logs queue fills but no input is left waiting. | Inconclusive | Check the traffic volume, channel capacity and ingress concurrency. |
+| The router refuses a log while the destination is blocked. | Failed | Inspect the admission policy and upstream response. |
+| All rules pass and the measured queue depth differs from a previous run. | Passed | Use the readings to explain the change if needed. |
+
+The same split applies to all six behavior recipes. Live rollouts keep
+their per-operation expectations described above.
 
 ### Add a workload without changing Rust
 
@@ -33,36 +108,35 @@ Run it with `cargo xtask conformance --check wire-fidelity --open` from
 
 A new workload can change the input and operating conditions. Each runner
 also checks its required evidence before deploying. For example, removing
-the recovered counter would weaken the retry test. A new type of observation
-requires a Rust implementation in the [scenario runner](../src/scenario.rs)
-and the [expectation vocabulary](../src/scenario/expect.rs).
+the recovered counter makes the retry recipe invalid. Add new kinds to
+the [shared vocabulary](../model/src/experiment.rs), implement the measurement
+in the [runner](../src/scenario.rs) and describe it in the
+[report formatter](../../../xtask/src/conformance/experiment.rs).
+[Rule validation](../src/scenario/expect.rs) checks the required set and
+the allowed diagnostic readings for each phase.
 
-### How saturation is established
+### Evidence in the other scenarios
 
-[Fan-out](backpressure-fanout.yaml) sends eight logs with a two-message
-in-flight limit. One backend responds and the other holds its response.
-The processor must throttle at two active messages with six still queued.
-
-The [content router](backpressure-content-router.yaml) and
-[type router](backpressure-type-router.yaml) share one experiment. Each
-OTLP receiver limits concurrent requests to the channel capacity. Two
-receivers let eight requests reach a router with a four-slot output queue.
-One request is held by the exporter, four are queued, one is parked in
-the router and two wait upstream. The other output must remain idle.
-
-In both experiments, the control-message count must advance while the
-admission count and backlog stay fixed. The runner then releases the held
-response, waits for all ingress acknowledgements, verifies empty queues
-and compares every record ID after shutdown. A timeout fails the check.
-
-### How fidelity and drain are established
-
-The [wire workload](wire-fidelity.yaml) mixes maps, arrays and nested
-values in one OTLP batch. The only connection between writer and reader
-is OTAP over gRPC. IDs match records across batches. Map key order may
-change. Array order, scalar types, attributes, resource and scope must match.
-
-The [drain workload](finite-id-drain.yaml) keeps the record count below
-the batch minimum. The runner verifies admission at the batch node and
-an empty sink before shutdown. It then compares the delivered IDs with
-multiplicity and checks delivery through the original observer generation.
+- [Content router](backpressure-content-router.yaml) uses the same two phases
+  as the type router. The content match selects the blocked route. No log
+  may reach the default destination.
+- [Fan-out](backpressure-fanout.yaml) establishes `saturated` at the configured
+  in-flight limit with pending input and a held export. The parallel healthy
+  destination must receive traffic. The processor must report throttling,
+  pause admission and keep processing control messages. At `recovered`,
+  both destinations must have each ID exactly once and the active and
+  throttled gauges must return to zero.
+- [Retry](retry-recovery.yaml) establishes `refused` from an actual transient
+  backend response. At `recovered`, the same log must be retried and accepted
+  once, and the retry counters must advance by the expected amounts.
+  Total request count is diagnostic.
+- [Wire fidelity](wire-fidelity.yaml) establishes a `ready` pipeline with an
+  OTAP gRPC hop. At `delivered`, ingress must acknowledge the structured
+  batch and the backend must have each ID once. Maps may reorder keys and
+  logs may arrive in different batches. Array order, scalar types, attributes,
+  resource and scope must match. The export request count is diagnostic.
+- [Drain](finite-id-drain.yaml) establishes that batch received every log
+  `before_shutdown`. The sink must still be empty. At `after_shutdown`
+  graceful shutdown must have completed, the original observer generation
+  must still deliver and the sink must have each ID once. Shutdown time is
+  diagnostic.

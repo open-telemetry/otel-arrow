@@ -43,14 +43,34 @@ traffic:
   concurrency: 8
   client_retries: false
 
+establish:
+  saturated:
+    - {kind: response-held, service: slow}
+    - {kind: upstream-backlog, node: subject, minimum: 1}
+    - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 2}
+
 expect:
   saturated:
-    - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 2}
     - {kind: metric-value, node: subject, name: processor.fanout.throttled, equals: 1}
+    - {kind: route-progress, service: healthy}
     - {kind: admission-paused, node: subject}
     - {kind: control-responsive, node: subject}
     - {kind: no-upstream-nack}
+    - {kind: no-premature-ack}
   recovered:
+    - {kind: all-inputs-acknowledged}
+    - {kind: admission-resumed, node: subject}
     - {kind: accepted-records, service: slow, delivery: exactly-once}
     - {kind: accepted-records, service: healthy, delivery: exactly-once}
     - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 0}
+    - {kind: metric-value, node: subject, name: processor.fanout.throttled, equals: 0}
+
+observe:
+  saturated:
+    - {kind: queue-depth, node: subject}
+    - {kind: queue-depth, node: slow}
+    - {kind: admitted-records, node: subject}
+    - {kind: pending-requests, service: slow}
+  recovered:
+    - {kind: recovery-duration}
+    - {kind: queue-depth, node: subject}

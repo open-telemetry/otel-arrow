@@ -48,13 +48,23 @@ traffic:
           duration_ms: 42
           success: true
           tags: [production, frontend]
+establish:
+  ready:
+    - {kind: pipeline-ready}
+
 expect:
-  - kind: record-fidelity
-    match_by: id
-    preserve: [body, attributes, resource, scope]
-    preserve_types: true
-    preserve_array_order: true
-    ignore_record_order: true
-  - kind: accepted-records
-    service: backend
-    delivery: exactly-once
+  delivered:
+    - {kind: all-inputs-acknowledged}
+    - kind: record-fidelity
+      match_by: id
+      preserve: [body, attributes, resource, scope]
+      preserve_types: true
+      preserve_array_order: true
+      ignore_record_order: true
+    - kind: accepted-records
+      service: backend
+      delivery: exactly-once
+
+observe:
+  delivered:
+    - {kind: export-requests, service: backend}

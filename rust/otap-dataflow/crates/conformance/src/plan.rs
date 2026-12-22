@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use otel_arrow_dfe_conformance_model::{
     Catalog, ComponentReport, Contract, Observations, REQUIRED_ROLLOUTS, Rollout, Scenario,
+    experiment::Status,
 };
 use otel_arrow_dfe_validation::{
     deployment::Engine,
@@ -184,11 +185,16 @@ impl<'a> ExecutionPlan<'a> {
                 | Scenario::WireFidelity
                 | Scenario::BackpressureFanout
                 | Scenario::BackpressureContentRouter
-                | Scenario::BackpressureTypeRouter => super::scenario::run(engine, id, scenario)
-                    .await
-                    .map(|summary| {
+                | Scenario::BackpressureTypeRouter => {
+                    let mut trace = super::scenario::Trace::default();
+                    let result = super::scenario::run(engine, id, scenario, &mut trace).await;
+                    if !trace.0.establish.is_empty() {
+                        let _ = observed.experiments.insert(id.to_owned(), trace.0);
+                    }
+                    result.map(|summary| {
                         let _ = observed.check_details.insert(id.to_owned(), summary);
-                    }),
+                    })
+                }
                 Scenario::EmbeddedUi => dashboard::run(engine, &mut observed.ui_signals).await,
                 Scenario::ReconfigurationConsistency => timeout(
                     Duration::from_secs(45),
@@ -216,7 +222,11 @@ impl<'a> ExecutionPlan<'a> {
             match result {
                 Ok(()) => eprintln!("PASS {id}"),
                 Err(error) => {
-                    eprintln!("FAIL {id}: {error:#}");
+                    let status = match observed.experiments.get(id) {
+                        Some(e) if e.verdict == Status::Inconclusive => "INCONCLUSIVE",
+                        _ => "FAIL",
+                    };
+                    eprintln!("{status} {id}: {error:#}");
                     let _ = observed
                         .check_errors
                         .insert(id.to_owned(), format!("{error:#}"));
@@ -310,7 +320,8 @@ impl<'a> ExecutionPlan<'a> {
             operations: (!startup_only).then_some(rollout.operations),
             finding,
             behavior_checks: Default::default(),
-            check_details: Default::default(),
+            check_details: observed.check_details,
+            experiments: observed.experiments,
             check_errors: Default::default(),
             deployment_gaps: Default::default(),
             unexercised_checks: Vec::new(),

@@ -246,15 +246,21 @@ impl Pipeline {
             "{} shutdown: {shutdown:?}",
             self.name
         );
-        if let Some(observer) = &self.observer {
-            observer
-                .verify(
-                    &self.session,
-                    self.dir.path(),
-                    &format!("after-{}", self.name),
-                )
-                .await?;
-        }
         Ok(())
+    }
+
+    /// Account for observer continuity separately from the admin shutdown result.
+    pub async fn verify_observer(&self) -> Result<()> {
+        let observer = self
+            .observer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("observer missing"))?;
+        observer
+            .verify(
+                &self.session,
+                self.dir.path(),
+                &format!("after-{}", self.name),
+            )
+            .await
     }
 }

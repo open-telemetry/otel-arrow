@@ -1,105 +1,122 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Vocabulary shared by the YAML behavior recipes. Each runner declares the
-//! observations it can actually establish in a phase of the deployment.
+//! Validate every phase before deployment. Keep a partial journal outside
+//! the timed future so a timeout cannot discard an earlier observation.
+use super::{Diagnostic, Experiment, Phase, Rule};
+use anyhow::{Context, Result, ensure};
+use otel_arrow_dfe_conformance_model::experiment::{Evidence, Reading, Status, Step};
+use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
-use serde::Deserialize;
-use std::collections::BTreeSet;
+pub type Phases<T> = BTreeMap<Phase, Vec<T>>;
 
-/// One required observation. The runner supplies the synchronization boundary.
-#[derive(Deserialize, PartialEq, Eq, Debug)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Expect {
-    DeliveryAttempts {
-        service: String,
-        statuses: Vec<u16>,
-        same_record: bool,
-    },
-    AcceptedRecords {
-        service: String,
-        delivery: Delivery,
-    },
-    AdmittedRecords {
-        node: String,
-        count: String,
-    },
-    RecordFidelity {
-        match_by: String,
-        preserve: BTreeSet<String>,
-        preserve_types: bool,
-        preserve_array_order: bool,
-        ignore_record_order: bool,
-    },
-    MetricIncrease {
-        node: String,
-        name: String,
-    },
-    MetricValue {
-        node: String,
-        name: String,
-        equals: u64,
-    },
-    AdmissionPaused {
-        node: String,
-    },
-    ControlResponsive {
-        node: String,
-    },
-    NoUpstreamNack {},
-    RouteFull {
-        node: String,
-    },
-    RouteIdle {
-        node: String,
-    },
-    ObserverContinuity {},
-}
-
-#[derive(Deserialize, PartialEq, Eq, Debug)]
-#[serde(rename_all = "kebab-case")]
-pub enum Delivery {
-    None,
-    ExactlyOnce,
-}
-
-impl Expect {
-    pub fn delivery(service: &str, delivery: Delivery) -> Self {
-        Self::AcceptedRecords {
-            service: service.into(),
-            delivery,
-        }
+fn required(
+    section: &str,
+    phases: &Phases<Rule>,
+    rules: impl IntoIterator<Item = (Phase, Rule)>,
+) -> Result<Vec<Step>> {
+    let mut remaining = phases.clone();
+    let mut steps = Vec::new();
+    for (phase, rule) in rules {
+        let group = remaining.entry(phase).or_default();
+        let Some(index) = group.iter().position(|r| *r == rule) else {
+            anyhow::bail!("{section}.{phase:?}: missing required rule {rule:?}");
+        };
+        let _ = group.swap_remove(index);
+        steps.push(Step {
+            phase,
+            rule,
+            status: Status::Unexercised,
+        });
     }
+    ensure!(
+        remaining.values().all(Vec::is_empty) && phases.values().all(|v| !v.is_empty()),
+        "{section}: empty phase, duplicate or unsupported rules {remaining:?}"
+    );
+    Ok(steps)
+}
 
-    pub fn gauge(name: &str, equals: u64) -> Self {
-        Self::MetricValue {
-            node: "subject".into(),
-            name: name.into(),
-            equals,
+impl<S, T> Experiment<S, T> {
+    /// Both mandatory sections must match exactly. Diagnostics can be
+    /// omitted, but cannot be predicates, target unrelated nodes or repeat.
+    pub fn validate(
+        &self,
+        conditions: impl IntoIterator<Item = (Phase, Rule)>,
+        contracts: impl IntoIterator<Item = (Phase, Rule)>,
+        available: &[(Phase, Diagnostic)],
+    ) -> Result<Trace> {
+        let mut observe = Vec::new();
+        for (&phase, signals) in &self.observe {
+            ensure!(!signals.is_empty(), "observe.{phase:?}: empty phase");
+            for signal in signals {
+                ensure!(
+                    available.contains(&(phase, signal.clone()))
+                        && !observe
+                            .iter()
+                            .any(|r: &Reading| r.phase == phase && &r.signal == signal),
+                    "observe.{phase:?}: unsupported or duplicate {signal:?}"
+                );
+                observe.push(Reading {
+                    phase,
+                    signal: signal.clone(),
+                    value: None,
+                });
+            }
         }
+        Ok(Trace(Evidence {
+            verdict: Status::Inconclusive,
+            establish: required("establish", &self.establish, conditions)?,
+            expect: required("expect", &self.expect, contracts)?,
+            observe,
+        }))
     }
 }
 
-/// An omitted assertion must never turn a broken contract green. Also reject
-/// duplicate or unsupported assertions instead of silently ignoring them.
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub struct Rules(Vec<Expect>);
+/// Every row starts unexercised. Only an actual measurement changes it.
+#[derive(Default)]
+pub struct Trace(pub Evidence);
 
-impl Rules {
-    pub fn require(&self, phase: &str, required: impl IntoIterator<Item = Expect>) -> Result<()> {
-        let mut remaining: Vec<_> = self.0.iter().collect();
-        for rule in required {
-            let Some(index) = remaining.iter().position(|item| **item == rule) else {
-                anyhow::bail!("{phase}: missing required observation {rule:?}");
-            };
-            let _ = remaining.swap_remove(index);
-        }
-        ensure!(
-            remaining.is_empty(),
-            "{phase}: duplicate or unsupported observations {remaining:?}"
-        );
+impl Trace {
+    pub fn condition(&mut self, phase: Phase, rule: Rule, met: bool) -> Result<()> {
+        let step = self
+            .0
+            .establish
+            .iter_mut()
+            .find(|s| s.phase == phase && s.rule == rule)
+            .with_context(|| format!("unregistered condition {phase:?} {rule:?}"))?;
+        step.status = if met {
+            Status::Established
+        } else {
+            Status::Inconclusive
+        };
         Ok(())
+    }
+
+    /// A positive result is required for each assertion independently.
+    pub fn assertion<T>(&mut self, phase: Phase, rule: Rule, result: Result<T>) -> Result<T> {
+        let step = self
+            .0
+            .expect
+            .iter_mut()
+            .find(|s| s.phase == phase && s.rule == rule)
+            .with_context(|| format!("unregistered assertion {phase:?} {rule:?}"))?;
+        step.status = if result.is_ok() {
+            Status::Passed
+        } else {
+            Status::Failed
+        };
+        result
+    }
+
+    /// Save only requested samples. Never issue extra requests or wait for diagnostics.
+    pub fn sample(&mut self, phase: Phase, signal: Diagnostic, value: Option<u64>) {
+        if let Some(reading) = self
+            .0
+            .observe
+            .iter_mut()
+            .find(|r| r.phase == phase && r.signal == signal)
+        {
+            reading.value = value;
+        }
     }
 }

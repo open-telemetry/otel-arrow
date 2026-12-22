@@ -36,10 +36,21 @@ traffic:
   signal: logs
   records: 7
   client_retries: false
-expect:
+establish:
   before_shutdown:
     - {kind: admitted-records, node: batch, count: all}
+
+expect:
+  before_shutdown:
     - {kind: accepted-records, service: backend, delivery: none}
   after_shutdown:
+    - {kind: shutdown-completed}
     - {kind: accepted-records, service: backend, delivery: exactly-once}
     - {kind: observer-continuity}
+
+observe:
+  before_shutdown:
+    - {kind: admitted-records, node: batch}
+  after_shutdown:
+    - {kind: shutdown-duration}
+    - {kind: export-requests, service: backend}

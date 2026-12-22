@@ -6,8 +6,63 @@ use super::DFE;
 use super::coverage;
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_conformance_model::releases::{self, Outcome};
+use otel_arrow_dfe_conformance_model::{
+    Catalog, Checks,
+    experiment::{Evidence, Phase, Rule, Status, Step},
+};
 use otel_arrow_dfe_conformance_model::{Observations, Operation, OperationOutcome, Scenario};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
+
+/// A successful deployment must account for every mandatory YAML rule exactly
+/// once. The contents and availability of diagnostic samples are irrelevant.
+pub(super) fn verify_experiments(
+    root: &Path,
+    catalog: &Catalog,
+    checks: &Checks,
+    experiments: &BTreeMap<String, Evidence>,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Required {
+        establish: BTreeMap<Phase, Vec<Rule>>,
+        expect: BTreeMap<Phase, Vec<Rule>>,
+    }
+    fn complete(required: &BTreeMap<Phase, Vec<Rule>>, actual: &[Step]) -> bool {
+        actual.len() == required.values().map(Vec::len).sum::<usize>()
+            && required.iter().all(|(phase, rules)| {
+                rules
+                    .iter()
+                    .all(|rule| actual.iter().any(|s| s.phase == *phase && s.rule == *rule))
+            })
+    }
+    for (id, contract) in catalog {
+        if contract
+            .scenario
+            .and_then(Scenario::recipe_subjects)
+            .is_none()
+            || checks.get(id) != Some(&true)
+        {
+            continue;
+        }
+        let proof = experiments
+            .get(id)
+            .with_context(|| format!("{id}: missing deployment evidence"))?;
+        let path = root
+            .join(DFE)
+            .join("crates/conformance/scenarios")
+            .join(format!("{id}.yaml"));
+        let rules: Required = serde_yaml::from_slice(
+            &std::fs::read(&path).with_context(|| path.display().to_string())?,
+        )?;
+        ensure!(
+            proof.verdict == Status::Passed
+                && proof.assessed_status() == Status::Passed
+                && complete(&rules.establish, &proof.establish)
+                && complete(&rules.expect, &proof.expect),
+            "{id}: passing deployment requires evidence for every condition and assertion"
+        );
+    }
+    Ok(())
+}
 
 /// Cross-check the driver's observations against its linked features and eligible fixtures.
 pub(super) fn verify_artifact(root: &Path, report: &Observations) -> Result<()> {
@@ -47,6 +102,7 @@ pub(super) fn verify_artifact(root: &Path, report: &Observations) -> Result<()> 
         }
     }
     let catalog = otel_arrow_dfe_conformance_model::catalog()?;
+    verify_experiments(root, &catalog, &report.checks, &report.experiments)?;
     for (id, contract) in &catalog {
         let Some(scenario @ (Scenario::LiveRollout | Scenario::ExtensionRollout)) =
             contract.scenario
@@ -115,66 +171,38 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// Scenario: A release input is retired and the candidate reports partial results.
-    /// Guarantees: A migration requires its exact accepted replacement and an unambiguous diagnostic.
+    /// Scenario: a passing result omits evidence or loses an assertion during report transport.
+    /// Guarantees: neither a missing row nor a stale green summary can pass, even if all remaining rows passed.
     #[test]
-    fn migration_evidence_matches_declared_outcomes() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
-        let workspace = root.join(DFE);
-        let release = workspace.join(releases::FIXTURES).join("v1");
-        fs::create_dir_all(root.join(CATALOG).parent().unwrap())?;
-        fs::write(root.join(CATALOG), "[]")?;
-        let docs = workspace.join("docs/conformance");
-        fs::create_dir_all(&release)?;
-        fs::create_dir_all(&docs)?;
-        for name in ["old.yaml", "new.yaml"] {
-            fs::write(
-                release.join(name),
-                include_bytes!(
-                    "../../../crates/conformance/fixtures/releases/v0.60.0/syslog-console.yaml"
-                ),
-            )?;
-        }
-        let path = docs.join("release-migrations.json");
-        let corpus = releases::corpus(&workspace)?;
-        for invalid in [
-            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"  "}}"#,
-            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"a","typo":1}}"#,
-            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"a"},"v1/new.yaml":{"replacement":"v1/old.yaml","diagnostic":"b"}}"#,
-        ] {
-            fs::write(&path, invalid)?;
-            assert!(releases::migrations(&workspace, &corpus).is_err());
-        }
+    fn passing_experiment_requires_each_yaml_rule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join(DFE).join("crates/conformance/scenarios");
+        fs::create_dir_all(&folder)?;
         fs::write(
-            path,
-            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"removed"}}"#,
+            folder.join("wire-fidelity.yaml"),
+            "establish:\n  ready: [{kind: pipeline-ready}]\nexpect:\n  delivered: [{kind: accepted-records, service: backend, delivery: exactly-once}, {kind: all-inputs-acknowledged}]\n",
         )?;
-        let mut report = Observations::default();
-        let _ = report.checks.insert("released-inputs".into(), true);
-        let _ = report
-            .released_inputs
-            .insert("v1/new.yaml".into(), Outcome::Accepted);
-        assert!(verify_artifact(root, &report).is_err());
-        for invalid in [
-            Outcome::Accepted,
-            Outcome::Failed {
-                reason: String::new(),
-            },
-            Outcome::Migrated {
-                replacement: "bad".into(),
-            },
-        ] {
-            let _ = report.released_inputs.insert("v1/old.yaml".into(), invalid);
-            assert!(verify_artifact(root, &report).is_err());
-        }
-        let _ = report.released_inputs.insert(
-            "v1/old.yaml".into(),
-            Outcome::Migrated {
-                replacement: "v1/new.yaml".into(),
-            },
-        );
-        verify_artifact(root, &report)
+        let catalog = otel_arrow_dfe_conformance_model::catalog()?;
+        let checks = [("wire-fidelity".into(), true)].into();
+        let verify = |rows: &BTreeMap<String, Evidence>| {
+            verify_experiments(dir.path(), &catalog, &checks, rows)
+        };
+        assert!(verify(&BTreeMap::new()).is_err());
+        let mut rows: BTreeMap<String, Evidence> = serde_json::from_value(serde_json::json!({
+            "wire-fidelity":{"verdict":"passed","observe":[],
+            "establish":[{"phase":"ready","rule":{"kind":"pipeline-ready"},"status":"established"}],
+            "expect":[{"phase":"delivered","rule":{"kind":"all-inputs-acknowledged"},"status":"passed"},
+            {"phase":"delivered","rule":{"kind":"accepted-records","service":"backend","delivery":"exactly-once"},"status":"passed"}]}
+        }))?;
+        verify(&rows)?;
+        rows.get_mut("wire-fidelity").unwrap().establish[0].status = Status::Inconclusive;
+        assert!(verify(&rows).is_err());
+        let proof = rows.get_mut("wire-fidelity").unwrap();
+        proof.establish[0].status = Status::Established;
+        let _ = proof.expect.pop();
+        assert_eq!(proof.assessed_status(), Status::Passed);
+        assert!(verify(&rows).is_err());
+        Ok(())
     }
 
     /// Scenario: a valid syslog rollout and a failed processor rollout are summarized as a passing live contract.

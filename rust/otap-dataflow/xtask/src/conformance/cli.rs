@@ -20,6 +20,8 @@ pub(super) const HELP: &str = r"cargo xtask conformance [--check ID | --componen
   --base REF compares live rollout coverage, including uncommitted changes, with a local Git revision.
              Use a branch (e.g. origin/main), tag, or commit SHA.
   --with NAME also runs fixtures requiring this prerequisite (repeatable).
+  YAML checks separate required conditions (establish), assertions (expect) and diagnostics (observe).
+  Failed or inconclusive checks exit unsuccessfully. Diagnostic values never gate a run.
   --metrics PATH writes the results and blocking findings as JSON.
   --html PATH exports a self-contained HTML report, including findings on an unsuccessful run.
   --open opens the HTML report in the default browser (default path: target/conformance.html).
