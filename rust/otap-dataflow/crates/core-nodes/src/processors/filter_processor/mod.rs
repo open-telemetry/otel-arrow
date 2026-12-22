@@ -55,11 +55,12 @@ pub struct FilterProcessor {
     filters: Filters,
     metrics: MeasurementMetricSet<FilterDropMetrics>,
     compute_duration: ComputeDuration,
-    /// Reusable paged-bitmap pool for filtering metric child batches across
-    /// successive `Message::PData` calls. Storing the pool on the processor
-    /// (rather than allocating one per call) preserves the page allocations
-    /// that `IdBitmap::clear` would otherwise re-create on every batch.
-    metric_id_pool: IdBitmapPool,
+    /// Reusable paged-bitmap pool for propagating parent filters to child
+    /// batches across successive `Message::PData` calls, shared by all signals.
+    /// Storing the pool on the processor (rather than allocating one per call)
+    /// preserves the page allocations that `IdBitmap::clear` would otherwise
+    /// re-create on every batch.
+    id_bitmap_pool: IdBitmapPool,
 }
 
 /// Factory function to create a FilterProcessor.
@@ -115,7 +116,7 @@ impl FilterProcessor {
             filters: config.compile()?,
             metrics,
             compute_duration,
-            metric_id_pool: IdBitmapPool::new(),
+            id_bitmap_pool: IdBitmapPool::new(),
         })
     }
 
@@ -131,7 +132,7 @@ impl FilterProcessor {
             filters: config.compile()?,
             metrics,
             compute_duration,
-            metric_id_pool: IdBitmapPool::new(),
+            id_bitmap_pool: IdBitmapPool::new(),
         })
     }
 }
@@ -193,7 +194,7 @@ impl NativePdataProcessor for FilterProcessor {
                     let (filtered, consumed, filtered_count) = self
                         .filters
                         .metrics
-                        .filter(arrow_records, &mut self.metric_id_pool)
+                        .filter(arrow_records, &mut self.id_bitmap_pool)
                         .map_err(|e| {
                             let source_detail = format_error_sources(&e);
                             Error::ProcessorError {
@@ -206,8 +207,11 @@ impl NativePdataProcessor for FilterProcessor {
                     Ok((filtered, consumed, filtered_count))
                 }
                 SignalType::Logs => {
-                    let (filtered, consumed, filtered_count) =
-                        self.filters.logs.filter(arrow_records).map_err(|e| {
+                    let (filtered, consumed, filtered_count) = self
+                        .filters
+                        .logs
+                        .filter(arrow_records, &mut self.id_bitmap_pool)
+                        .map_err(|e| {
                             let source_detail = format_error_sources(&e);
                             Error::ProcessorError {
                                 processor: effect_handler.processor_id(),
@@ -219,8 +223,11 @@ impl NativePdataProcessor for FilterProcessor {
                     Ok((filtered, consumed, filtered_count))
                 }
                 SignalType::Traces => {
-                    let (filtered, consumed, filtered_count) =
-                        self.filters.traces.filter(arrow_records).map_err(|e| {
+                    let (filtered, consumed, filtered_count) = self
+                        .filters
+                        .traces
+                        .filter(arrow_records, &mut self.id_bitmap_pool)
+                        .map_err(|e| {
                             let source_detail = format_error_sources(&e);
                             Error::ProcessorError {
                                 processor: effect_handler.processor_id(),
@@ -2055,8 +2062,14 @@ mod tests {
             test_runtime.config(),
         );
 
-        // Expected TracesData after applying the updated Exclude-only (Regex) filter
-        // Kept span: "checkout-warn" only (production resource). All others excluded by the regex rules.
+        // Expected TracesData after applying the updated Exclude-only (Regex) filter.
+        //
+        // Span-level exclude criteria (resource env, span attrs, span names) drop
+        // db-update-warn and cache-warm-warn. checkout-warn and checkout-error are
+        // kept: event and link criteria only prune matching child rows, they never
+        // drop a span. checkout-error keeps its payment-event (no event criteria
+        // match) but loses its external link (link_tag == "external" matches the
+        // exclude link rule).
         let expected_data = TracesData::new(vec![ResourceSpans::new(
             Resource::build()
                 .attributes(vec![
@@ -2080,7 +2093,7 @@ mod tests {
                     .version("scopev1")
                     .finish(),
                 vec![
-                    // Only the checkout-warn span remains
+                    // checkout-warn: kept unchanged.
                     Span::build()
                         .trace_id(vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
                         .span_id(vec![0, 0, 0, 0, 0, 0, 0, 0])
@@ -2119,6 +2132,35 @@ mod tests {
                                     KeyValue::new("correlation", AnyValue::new_bool(true)),
                                     KeyValue::new("retries", AnyValue::new_int(0)),
                                     KeyValue::new("quality", AnyValue::new_double(0.99)),
+                                ])
+                                .finish(),
+                        ])
+                        .finish(),
+                    // checkout-error: kept, but its external link is pruned.
+                    Span::build()
+                        .trace_id(vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                        .span_id(vec![0, 0, 0, 0, 0, 0, 0, 0])
+                        .name("checkout-error")
+                        .trace_state("state-p2")
+                        .kind(SpanKind::Server)
+                        .status(Status::new(StatusCode::Error, "payment failed"))
+                        .attributes(vec![
+                            KeyValue::new("component", AnyValue::new_string("svc")),
+                            KeyValue::new("retryable", AnyValue::new_bool(false)),
+                            KeyValue::new("attempt", AnyValue::new_int(3)),
+                            KeyValue::new("error_rate", AnyValue::new_double(0.02)),
+                            KeyValue::new("http.status_code", AnyValue::new_int(500)),
+                        ])
+                        .events(vec![
+                            Event::build()
+                                .name("payment-event")
+                                .attributes(vec![
+                                    KeyValue::new(
+                                        "message",
+                                        AnyValue::new_string("payment error: insufficient funds"),
+                                    ),
+                                    KeyValue::new("amount", AnyValue::new_double(149.99)),
+                                    KeyValue::new("success", AnyValue::new_bool(false)),
                                 ])
                                 .finish(),
                         ])

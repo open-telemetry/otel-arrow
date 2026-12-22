@@ -12,7 +12,7 @@ use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::logs::{LogFilter, LogMatchProperties};
 use otel_arrow_dfe_pdata::otap::filter::traces::{TraceFilter, TraceMatchProperties};
 use otel_arrow_dfe_pdata::otap::filter::{
-    AttrMatcher, Pattern, ValueMatcher, build_uint16_id_filter,
+    AttrMatcher, IdBitmapPool, Pattern, ValueMatcher, build_uint16_id_filter,
 };
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
@@ -54,12 +54,15 @@ fn bench_log_filter(
 
         let filter = LogFilter::new(include.clone(), exclude.clone());
         let batch = generate_logs_batch(*batch_size);
+        let mut pool = IdBitmapPool::new();
         _ = group.bench_with_input(benchmark_id, &(batch, filter), |b, input| {
             b.iter_batched(
                 || input,
                 |input| {
                     let (batch, filter) = &input;
-                    let (result, _, _) = filter.filter(batch.clone()).expect("shouldn't fail");
+                    let (result, _, _) = filter
+                        .filter(batch.clone(), &mut pool)
+                        .expect("shouldn't fail");
                     black_box(result)
                 },
                 BatchSize::SmallInput,
@@ -253,12 +256,15 @@ fn bench_trace_filter(
 
         let filter = TraceFilter::new(include.clone(), exclude.clone());
         let batch = generate_traces_batch(*batch_size);
+        let mut pool = IdBitmapPool::new();
         _ = group.bench_with_input(benchmark_id, &(batch, filter), |b, input| {
             b.iter_batched(
                 || input,
                 |input| {
                     let (batch, filter) = &input;
-                    let (result, _, _) = filter.filter(batch.clone()).expect("shouldn't fail");
+                    let (result, _, _) = filter
+                        .filter(batch.clone(), &mut pool)
+                        .expect("shouldn't fail");
                     black_box(result)
                 },
                 BatchSize::SmallInput,

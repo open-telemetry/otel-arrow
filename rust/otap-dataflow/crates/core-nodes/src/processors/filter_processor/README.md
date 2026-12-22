@@ -144,6 +144,18 @@ for each of the remaining fields only one entry has to match),
 `span_attributes`, `span_names`, `event_names`, `event_attributes` and
 `link_attributes`.
 
+Event and link criteria behave differently for `include` and `exclude`:
+
+- `include`: a span is kept only if it has at least one event matching
+  `event_names`/`event_attributes` and at least one link matching
+  `link_attributes` (when those criteria are configured). Only the matching
+  events and links are kept on the retained span.
+- `exclude`: `event_names`, `event_attributes`, and `link_attributes` prune the
+  matching events and links from a span but never drop the span itself. A span
+  is dropped by an `exclude` rule only when it matches a span-level criterion
+  (`resource_attributes`, `span_names`, or `span_attributes`). A span may be
+  retained with no events or links left if all of them were pruned.
+
 ## Telemetry
 
 These tables list telemetry emitted directly by this node. Common engine

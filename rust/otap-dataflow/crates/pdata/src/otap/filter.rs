@@ -30,10 +30,6 @@ const ID_COLUMN_LENGTH_MIN_THRESHOLD: usize = 2000;
 const IDS_PERCENTAGE_MAX_THRESHOLD: f64 = 0.05;
 const ID_SET_MAX_LENGTH_THRESHOLD: usize = 20;
 
-// default boolean array length to use for filter if there is no record batch set
-// when attempting to build a filter for a optional record batch
-const NO_RECORD_BATCH_FILTER_SIZE: usize = 1;
-
 /// Number of u64 words per page. Each page covers 65,536 IDs (one full u16 range).
 const ID_BITMAP_PAGE_WORDS: usize = 1024;
 
@@ -611,6 +607,19 @@ fn nulls_to_false(a: &BooleanArray) -> BooleanArray {
     arrow::compute::and_kleene(a, &valid).expect("can combine two columns with equal length") // nulls become false; trues stay true
 }
 
+/// Combines an optional running keep-mask with another mask using boolean AND.
+///
+/// When `acc` is `None` the `next` mask is returned as-is, which lets callers
+/// avoid allocating an all-true mask before the first criterion.
+fn combine_masks(acc: Option<BooleanArray>, next: BooleanArray) -> Result<BooleanArray> {
+    match acc {
+        None => Ok(next),
+        Some(acc) => {
+            arrow::compute::and(&acc, &next).map_err(|e| Error::ColumnLengthMismatch { source: e })
+        }
+    }
+}
+
 enum IdSet {
     U16(RoaringBitmap),
     U32(RoaringBitmap),
@@ -1108,65 +1117,6 @@ fn get_ids(id_column: &Arc<dyn Array>, filter: &BooleanArray) -> Result<IdSet> {
     }
 }
 
-/// apply_filter() takes a payload, payload_type, and filter and uses the payload type
-/// to extract the record_batch then applys the filter and updates the payload with the
-/// new record batch.
-/// This function will error out if the record batch doesn't exist or the filter column length
-/// doesn't match the record batch column length
-fn apply_filter(
-    payload: &mut OtapArrowRecords,
-    payload_type: ArrowPayloadType,
-    filter: &BooleanArray,
-) -> Result<(u64, u64)> {
-    let record_batch = payload
-        .get(payload_type)
-        .ok_or_else(|| Error::RecordBatchNotFound { payload_type })?;
-    let num_rows_before = record_batch.num_rows() as u64;
-    let filtered_record_batch = filter_record_batch(record_batch, filter)
-        .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-    let num_rows_removed = num_rows_before - (filtered_record_batch.num_rows() as u64);
-    // safety: Removing rows from a valid payload should yield a valid payload
-    payload
-        .set(payload_type, filtered_record_batch)
-        .expect("filter did not change validity");
-    Ok((num_rows_before, num_rows_removed))
-}
-
-/// new_child_record_batch_filter() takes an child record batch,
-/// id column from the parent record batch, and the parent record batch filter.
-/// This function extracts the masked id from the parent record batch and uses these ids to
-/// create a filter for the provided child record batch
-/// This function will return an error if the id column is not DataType::UInt16, DataType::UInt32,
-/// DataType::Dictionary(UInt8, UInt32) or the filter column length doesn't match the record batch column length
-fn new_child_record_batch_filter(
-    record_batch: &RecordBatch,
-    id_column: &Arc<dyn Array>,
-    parent_filter: &BooleanArray,
-) -> Result<BooleanArray> {
-    let parent_id_column = get_required_array(record_batch, consts::PARENT_ID)?;
-    let ids_filtered = get_ids(id_column, parent_filter)?;
-    build_id_filter(parent_id_column, ids_filtered)
-}
-
-/// new_parent_record_batch_filter() takes an child record batch,
-/// id column from the parent record batch, and the parent record batch filter.
-/// This function extracts the masked id from the parent record batch and uses these ids to
-/// create a filter for the provided child record batch
-/// This function will return an error if the id column is not DataType::UInt16, DataType::UInt32,
-/// DataType::Dictionary(UInt8, UInt32) or the filter column length doesn't match the record batch column length
-fn new_parent_record_batch_filter(
-    record_batch: &RecordBatch,
-    id_column: &Arc<dyn Array>,
-    child_filter: &BooleanArray,
-) -> Result<BooleanArray> {
-    let parent_ids_column = get_required_array(record_batch, consts::PARENT_ID)?;
-
-    let parent_ids_filtered = get_ids(parent_ids_column, child_filter)?;
-
-    // create filter to remove these ids from span
-    build_id_filter(id_column, parent_ids_filtered)
-}
-
 /// How the criteria of one match rule combine into a single per-record match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatchMode {
@@ -1195,6 +1145,24 @@ impl MatchMode {
         };
         combined.map_err(|e| Error::ColumnLengthMismatch { source: e })
     }
+
+    /// Fold one criterion into an optional running match, seeding the running
+    /// match with [`empty`](Self::empty) on the first criterion. This avoids
+    /// allocating the seed mask when the rule configures no criteria.
+    fn fold(
+        self,
+        matched: Option<BooleanArray>,
+        criterion: BooleanArray,
+        num_records: usize,
+    ) -> Result<BooleanArray> {
+        match matched {
+            None => {
+                debug_assert_eq!(criterion.len(), num_records);
+                self.combine(&self.empty(num_records), &criterion)
+            }
+            Some(matched) => self.combine(&matched, &criterion),
+        }
+    }
 }
 
 /// Selects the parent records that have at least one attribute row matching
@@ -1217,8 +1185,8 @@ fn parents_with_matching_attrs(
     let parent_id_column = parent_id_column.ok_or_else(|| Error::ColumnNotFound {
         name: consts::ID.into(),
     })?;
-    let matching_rows = get_attr_filter(payload, attributes, attribute_payload_type)?;
-    new_parent_record_batch_filter(attrs, parent_id_column, &matching_rows)
+    let matching_parent_ids = attr_parent_ids_matching_any(attrs, attributes)?;
+    build_id_filter(parent_id_column, matching_parent_ids)
 }
 
 /// Selects the records whose resource has attributes matching all of
@@ -1241,8 +1209,8 @@ fn records_with_matching_resource(
     let resource_id_column = resource_id_column.ok_or_else(|| Error::ColumnNotFound {
         name: format!("{}.{}", consts::RESOURCE, consts::ID),
     })?;
-    let matching_rows = get_resource_attr_filter(payload, attributes)?;
-    new_parent_record_batch_filter(resource_attrs, resource_id_column, &matching_rows)
+    let matching_resource_ids = resource_ids_matching_all(resource_attrs, attributes)?;
+    build_id_filter(resource_id_column, matching_resource_ids)
 }
 
 /// Result of evaluating a [`ValueMatcher`] against an attribute record batch.
@@ -1294,150 +1262,22 @@ fn value_matcher_filter(attrs: &RecordBatch, value: &ValueMatcher) -> Result<Val
     Ok(ValueFilterOutcome::Filter(filter))
 }
 
-/// get_resource_attr_filter() takes a payload and a slice of attribute matchers
-/// and creates a booleanarray that will filter a resource_attribute record batch
-/// based on the defined resource attributes we want to match
-fn get_resource_attr_filter(
-    payload: &OtapArrowRecords,
-    attributes: &[AttrMatcher],
-) -> Result<BooleanArray> {
-    // get resource_attrs record batch
-    let resource_attrs = match payload.get(ArrowPayloadType::ResourceAttrs) {
-        Some(record_batch) => {
-            if attributes.is_empty() {
-                return Ok(BooleanArray::from(BooleanBuffer::new_set(
-                    record_batch.num_rows(),
-                )));
-            }
-            record_batch
-        }
-        None => {
-            // if there is no record batch then
-            // if we didn't plan to match any resource attributes -> allow all values through
-            if attributes.is_empty() {
-                return Ok(BooleanArray::from(BooleanBuffer::new_set(
-                    NO_RECORD_BATCH_FILTER_SIZE,
-                )));
-            } else {
-                // if we did match on resource attributes then there are no attributes to match
-                return Ok(BooleanArray::from(BooleanBuffer::new_unset(
-                    NO_RECORD_BATCH_FILTER_SIZE,
-                )));
-            }
-        }
-    };
-
-    let num_rows = resource_attrs.num_rows();
-    let mut attributes_filter = BooleanArray::new_null(num_rows);
-    let key_column = get_required_array(resource_attrs, consts::ATTRIBUTE_KEY)?;
-
-    // generate the filter for this record_batch
-    for attribute in attributes {
-        // match on key
-        let key_scalar = StringArray::new_scalar(attribute.key.clone());
-        // since we use a scalar here we don't have to worry a column length mismatch when we compare
-        let key_filter = arrow::compute::kernels::cmp::eq(&key_column, &key_scalar)
-            .expect("can compare string key column to string scalar");
-        // and match on value
-        let value_filter = match value_matcher_filter(resource_attrs, &attribute.value)? {
-            ValueFilterOutcome::Filter(filter) => filter,
-            // The required typed column is absent, so no resource has this
-            // attribute and nothing can match.
-            ValueFilterOutcome::ColumnAbsent => {
-                return Ok(BooleanArray::from(BooleanBuffer::new_unset(num_rows)));
-            }
-        };
-        // build filter that checks for both matching key and value filter
-        let attribute_filter = arrow::compute::and_kleene(&key_filter, &value_filter)
-            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-        // combine with overrall filter
-        attributes_filter = arrow::compute::or_kleene(&attributes_filter, &attribute_filter)
-            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-    }
-
-    // using the attribute filter we need to get the ids of the rows that match and use that to build our final filter
-    // this is to make sure we don't drop attributes that belong to a resource that matched the resource_attributes that
-    // were defined
-
-    // we get the id column and apply filter to get the ids we should keep
-    let parent_id_column = get_required_array(resource_attrs, consts::PARENT_ID)?;
-    // the ids should show up self.resource_attr.len() times otherwise they don't have all the required attributes
-    let ids = arrow::compute::filter(&parent_id_column, &attributes_filter)
-        .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-    // extract correct ids
-    let ids = ids
-        .as_any()
-        .downcast_ref::<UInt16Array>()
-        .expect("array can be downcast to UInt16Array");
-    // remove null values
-    let mut ids_counted: HashMap<u16, usize> = HashMap::with_capacity(ids.len());
-    // since we require that all the resource attributes match we use the count of the ids extracted to determine a full match
-    // a full match should meant that the amount of times a id appears is equal the number of resource attributes we want to match on
-    for id in ids.iter().flatten() {
-        *ids_counted.entry(id).or_default() += 1;
-    }
-
-    let required_ids_count = attributes.len();
-    // filter out ids that don't fully match
-    ids_counted.retain(|_key, value| *value >= required_ids_count);
-
-    // return filter built with the ids
-    build_id_filter(
-        parent_id_column,
-        IdSet::U16(ids_counted.into_keys().map(|i| i as u32).collect()),
-    )
-}
-
-/// get_attr_filter() takes a payload and a slice of attribute matchers plus the
-/// specific attribute payload type to filter on and creates a booleanarray that
-/// will filter for that record batch based on the provided attributes
-fn get_attr_filter(
-    payload: &OtapArrowRecords,
-    attributes: &[AttrMatcher],
-    attribute_payload_type: ArrowPayloadType,
-) -> Result<BooleanArray> {
-    // get record batch containing attributes
-    let log_attrs = match payload.get(attribute_payload_type) {
-        Some(record_batch) => {
-            if attributes.is_empty() {
-                return Ok(BooleanArray::from(BooleanBuffer::new_set(
-                    record_batch.num_rows(),
-                )));
-            }
-            record_batch
-        }
-        None => {
-            // if there is no record batch then
-            // if we didn't plan to match any record attributes -> allow all values through
-            if attributes.is_empty() {
-                return Ok(BooleanArray::from(BooleanBuffer::new_set(
-                    NO_RECORD_BATCH_FILTER_SIZE,
-                )));
-            } else {
-                // if we did match on record attributes then there are no attributes to match
-                return Ok(BooleanArray::from(BooleanBuffer::new_unset(
-                    NO_RECORD_BATCH_FILTER_SIZE,
-                )));
-            }
-        }
-    };
-
-    let num_rows = log_attrs.num_rows();
-    // if there is nothing to filter we return all true
+/// Builds the per-row selection for an attribute record batch: a row is selected
+/// when its key matches and its value matches for any of `attributes`.
+fn attr_rows_matching_any(attrs: &RecordBatch, attributes: &[AttrMatcher]) -> Result<BooleanArray> {
+    debug_assert!(!attributes.is_empty());
+    let num_rows = attrs.num_rows();
     let mut attributes_filter = BooleanArray::from(BooleanBuffer::new_unset(num_rows));
+    let key_column = get_required_array(attrs, consts::ATTRIBUTE_KEY)?;
 
-    let key_column = get_required_array(log_attrs, consts::ATTRIBUTE_KEY)?;
-
-    // generate the filter for this record_batch
     for attribute in attributes {
         // match on key
         let key_scalar = StringArray::new_scalar(attribute.key.clone());
         // since we use a scalar here we don't have to worry a column length mismatch when we compare
-
         let key_filter = arrow::compute::kernels::cmp::eq(&key_column, &key_scalar)
             .expect("can compare string key column to string scalar");
         // match on value
-        let value_filter = match value_matcher_filter(log_attrs, &attribute.value)? {
+        let value_filter = match value_matcher_filter(attrs, &attribute.value)? {
             ValueFilterOutcome::Filter(filter) => filter,
             // The required typed column is absent for this attribute payload, so
             // skip it (other attributes may still match).
@@ -1451,12 +1291,77 @@ fn get_attr_filter(
             .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
     }
 
-    // now we get ids of filtered attributes to make sure we don't drop any attributes that belong to the log record
-    let parent_id_column = get_required_array(log_attrs, consts::PARENT_ID)?;
+    Ok(attributes_filter)
+}
 
-    let ids = get_ids(parent_id_column, &attributes_filter)?;
-    // build filter around the ids and return the filter
-    build_id_filter(parent_id_column, ids)
+/// Returns the set of parent IDs that have at least one row in `attrs` matching
+/// any of `attributes`.
+fn attr_parent_ids_matching_any(attrs: &RecordBatch, attributes: &[AttrMatcher]) -> Result<IdSet> {
+    let attributes_filter = attr_rows_matching_any(attrs, attributes)?;
+    let parent_id_column = get_required_array(attrs, consts::PARENT_ID)?;
+    get_ids(parent_id_column, &attributes_filter)
+}
+
+/// Returns the set of parent IDs whose resource has rows in `resource_attrs`
+/// matching every one of `attributes`.
+///
+/// A resource matches only when each attribute matcher is satisfied by some row,
+/// which is detected by counting how many matching rows share a parent ID.
+fn resource_ids_matching_all(
+    resource_attrs: &RecordBatch,
+    attributes: &[AttrMatcher],
+) -> Result<IdSet> {
+    debug_assert!(!attributes.is_empty());
+    let num_rows = resource_attrs.num_rows();
+    let mut attributes_filter = BooleanArray::new_null(num_rows);
+    let key_column = get_required_array(resource_attrs, consts::ATTRIBUTE_KEY)?;
+
+    for attribute in attributes {
+        // match on key
+        let key_scalar = StringArray::new_scalar(attribute.key.clone());
+        // since we use a scalar here we don't have to worry a column length mismatch when we compare
+        let key_filter = arrow::compute::kernels::cmp::eq(&key_column, &key_scalar)
+            .expect("can compare string key column to string scalar");
+        // and match on value
+        let value_filter = match value_matcher_filter(resource_attrs, &attribute.value)? {
+            ValueFilterOutcome::Filter(filter) => filter,
+            // The required typed column is absent, so no resource has this
+            // attribute and nothing can match.
+            ValueFilterOutcome::ColumnAbsent => {
+                return Ok(IdSet::U16(RoaringBitmap::new()));
+            }
+        };
+        // build filter that checks for both matching key and value filter
+        let attribute_filter = arrow::compute::and_kleene(&key_filter, &value_filter)
+            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+        // combine with overrall filter
+        attributes_filter = arrow::compute::or_kleene(&attributes_filter, &attribute_filter)
+            .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+    }
+
+    // we get the id column and apply filter to get the ids that matched a row
+    let parent_id_column = get_required_array(resource_attrs, consts::PARENT_ID)?;
+    let ids = arrow::compute::filter(&parent_id_column, &attributes_filter)
+        .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+    // extract correct ids
+    let ids = ids
+        .as_any()
+        .downcast_ref::<UInt16Array>()
+        .expect("array can be downcast to UInt16Array");
+    // since we require that all the resource attributes match we use the count of
+    // the ids extracted to determine a full match: a full match means the id
+    // appears at least as many times as the number of resource attributes to match.
+    let mut ids_counted: HashMap<u16, usize> = HashMap::with_capacity(ids.len());
+    for id in ids.iter().flatten() {
+        *ids_counted.entry(id).or_default() += 1;
+    }
+
+    let required_ids_count = attributes.len();
+    ids_counted.retain(|_key, value| *value >= required_ids_count);
+
+    Ok(IdSet::U16(
+        ids_counted.into_keys().map(|i| i as u32).collect(),
+    ))
 }
 
 // ---------------------------------------------------------------------------

@@ -6,17 +6,17 @@
 
 use crate::arrays::{
     get_optional_array_from_struct_array_from_record_batch, get_required_array_from_struct_array,
-    get_required_array_from_struct_array_from_record_batch, get_required_struct_array,
+    get_required_struct_array,
 };
 use crate::otap::OtapArrowRecords;
 use crate::otap::error::{Error, Result};
 use crate::otap::filter::{
-    AttrMatcher, MatchMode, Pattern, ValueMatcher, apply_filter, new_child_record_batch_filter,
+    AttrMatcher, IdBitmapPool, MatchMode, Pattern, ValueMatcher, combine_masks, filter_otap_batch,
     nulls_to_false, parents_with_matching_attrs, records_with_matching_resource,
 };
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use crate::schema::consts;
-use arrow::array::{BooleanArray, Float64Array, Int32Array, Int64Array};
+use arrow::array::{BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch};
 use arrow::buffer::BooleanBuffer;
 
 /// Describes which logs should be kept or excluded from a batch. Includes are
@@ -83,10 +83,14 @@ impl LogFilter {
     /// and exclude rules drop records that match any of theirs. Child batches
     /// keep only rows whose parent is kept.
     ///
+    /// `pool` is borrowed from the caller so that paged-bitmap allocations are
+    /// reused across batches. See [`crate::otap::filter::IdBitmapPool`].
+    ///
     /// returns tuple of (filtered batch, logs_consumed, logs_filtered)
     pub fn filter(
         &self,
-        mut logs_payload: OtapArrowRecords,
+        logs_payload: OtapArrowRecords,
+        pool: &mut IdBitmapPool,
     ) -> Result<(OtapArrowRecords, u64, u64)> {
         if logs_payload.num_items() == 0 {
             return Ok((logs_payload, 0, 0));
@@ -98,93 +102,29 @@ impl LogFilter {
             // root record batch is present.
             .expect("Logs payload has a root record")
             .num_rows();
-        if self.include.is_none() && self.exclude.is_none() {
-            return Ok((logs_payload, num_logs as u64, 0));
-        }
 
-        let mut log_record_filter = BooleanArray::from(BooleanBuffer::new_set(num_logs));
+        // Combine the include and exclude matches into a single keep mask,
+        // avoiding an all-true allocation when only one side is configured.
+        let mut keep: Option<BooleanArray> = None;
         if let Some(include) = &self.include {
-            log_record_filter = include.match_logs(&logs_payload, MatchMode::All)?;
+            keep = Some(include.match_logs(&logs_payload, MatchMode::All)?);
         }
         if let Some(exclude) = &self.exclude {
             let excluded = exclude.match_logs(&logs_payload, MatchMode::Any)?;
             let not_excluded = arrow::compute::not(&excluded)
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
-            log_record_filter = arrow::compute::and(&log_record_filter, &not_excluded)
-                .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
+            keep = Some(combine_masks(keep, not_excluded)?);
         }
+
+        let Some(log_record_filter) = keep else {
+            // Neither include nor exclude configured; keep everything.
+            return Ok((logs_payload, num_logs as u64, 0));
+        };
         debug_assert_eq!(log_record_filter.len(), num_logs);
 
-        // Nothing to remove, so leave the batch untouched.
-        if log_record_filter.false_count() == 0 {
-            return Ok((logs_payload, num_logs as u64, 0));
-        }
-
-        let child_filters = self.child_filters(&logs_payload, &log_record_filter)?;
-
-        let (log_rows_before, log_rows_removed) = apply_filter(
-            &mut logs_payload,
-            ArrowPayloadType::Logs,
-            &log_record_filter,
-        )?;
-
-        for (payload_type, filter) in child_filters {
-            let (_, _) = apply_filter(&mut logs_payload, payload_type, &filter)?;
-        }
-
-        Ok((logs_payload, log_rows_before, log_rows_removed))
-    }
-
-    /// Builds a filter for each child batch present so it keeps only rows whose
-    /// parent log record is kept.
-    fn child_filters(
-        &self,
-        logs_payload: &OtapArrowRecords,
-        log_record_filter: &BooleanArray,
-    ) -> Result<Vec<(ArrowPayloadType, BooleanArray)>> {
-        let log_records = logs_payload
-            .get(ArrowPayloadType::Logs)
-            .ok_or_else(|| Error::LogRecordNotFound {})?;
-        let mut child_filters = Vec::with_capacity(3);
-
-        if let Some(log_attrs) = logs_payload.get(ArrowPayloadType::LogAttrs) {
-            let log_record_ids =
-                log_records
-                    .column_by_name(consts::ID)
-                    .ok_or_else(|| Error::ColumnNotFound {
-                        name: consts::ID.into(),
-                    })?;
-            child_filters.push((
-                ArrowPayloadType::LogAttrs,
-                new_child_record_batch_filter(log_attrs, log_record_ids, log_record_filter)?,
-            ));
-        }
-
-        if let Some(resource_attrs) = logs_payload.get(ArrowPayloadType::ResourceAttrs) {
-            let resource_ids = get_required_array_from_struct_array_from_record_batch(
-                log_records,
-                consts::RESOURCE,
-                consts::ID,
-            )?;
-            child_filters.push((
-                ArrowPayloadType::ResourceAttrs,
-                new_child_record_batch_filter(resource_attrs, resource_ids, log_record_filter)?,
-            ));
-        }
-
-        if let Some(scope_attrs) = logs_payload.get(ArrowPayloadType::ScopeAttrs) {
-            let scope_ids = get_required_array_from_struct_array_from_record_batch(
-                log_records,
-                consts::SCOPE,
-                consts::ID,
-            )?;
-            child_filters.push((
-                ArrowPayloadType::ScopeAttrs,
-                new_child_record_batch_filter(scope_attrs, scope_ids, log_record_filter)?,
-            ));
-        }
-
-        Ok(child_filters)
+        let filtered_count = num_logs as u64 - log_record_filter.true_count() as u64;
+        let filtered = filter_otap_batch(&log_record_filter, &logs_payload, pool)?;
+        Ok((filtered, num_logs as u64, filtered_count))
     }
 }
 
@@ -238,7 +178,7 @@ impl LogMatchProperties {
             || !self.severity_texts.is_empty()
             || self.severity_number.is_some()
         {
-            matched = mode.combine(&matched, &self.get_log_record_filter(logs_payload)?)?;
+            matched = mode.combine(&matched, &self.get_log_record_filter(log_records)?)?;
         }
 
         if !self.record_attributes.is_empty() {
@@ -258,10 +198,10 @@ impl LogMatchProperties {
     /// Creates a booleanarray that will filter a log record record batch based on the
     /// defined severity_text, log body, and severity_number (if definied). A log record should match all
     /// defined requirements.
-    fn get_log_record_filter(&self, logs_payload: &OtapArrowRecords) -> Result<BooleanArray> {
-        let log_records = logs_payload
-            .get(ArrowPayloadType::Logs)
-            .ok_or_else(|| Error::LogRecordNotFound)?;
+    ///
+    /// The caller guarantees at least one of severity_texts, bodies, or
+    /// severity_number is configured.
+    fn get_log_record_filter(&self, log_records: &RecordBatch) -> Result<BooleanArray> {
         let num_rows = log_records.num_rows();
         // create filter for severity texts
         let mut filter: BooleanArray = BooleanArray::from(BooleanBuffer::new_set(num_rows));
@@ -459,7 +399,7 @@ mod test {
             let mut input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
             // The filter processor normalizes ids before filtering; do the same.
             input.decode_transport_optimized_ids().unwrap();
-            let (_, consumed, removed) = filter.filter(input).unwrap();
+            let (_, consumed, removed) = filter.filter(input, &mut IdBitmapPool::new()).unwrap();
             (consumed, removed)
         };
 
@@ -555,7 +495,8 @@ mod test {
         let mut input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
         // The filter processor normalizes ids before filtering; do the same.
         input.decode_transport_optimized_ids().unwrap();
-        let (result, logs_consumed, logs_filtered) = filter.filter(input).unwrap();
+        let (result, logs_consumed, logs_filtered) =
+            filter.filter(input, &mut IdBitmapPool::new()).unwrap();
 
         assert_eq!(logs_consumed, 4);
         assert_eq!(logs_filtered, 1);
@@ -605,7 +546,8 @@ mod test {
 
         let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
 
-        let (result, logs_consumed, logs_filtered) = filter.filter(input).unwrap();
+        let (result, logs_consumed, logs_filtered) =
+            filter.filter(input, &mut IdBitmapPool::new()).unwrap();
         assert_eq!(logs_consumed, 4);
         assert_eq!(logs_filtered, 2);
 
@@ -654,7 +596,8 @@ mod test {
 
         let input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
 
-        let (result, logs_consumed, logs_filtered) = filter.filter(input).unwrap();
+        let (result, logs_consumed, logs_filtered) =
+            filter.filter(input, &mut IdBitmapPool::new()).unwrap();
         assert_eq!(logs_consumed, 4);
         assert_eq!(logs_filtered, 2);
 
@@ -690,7 +633,8 @@ mod test {
             }],
         }));
 
-        let (result, logs_consumed, logs_filtered) = filter.filter(input).unwrap();
+        let (result, logs_consumed, logs_filtered) =
+            filter.filter(input, &mut IdBitmapPool::new()).unwrap();
 
         assert_eq!(logs_consumed, 2);
         assert_eq!(logs_filtered, 0);
@@ -704,5 +648,79 @@ mod test {
             }],
         }));
         assert_equivalent(&[otap_to_otlp(&result)], &[otap_to_otlp(&expected)]);
+    }
+
+    /// Scenario: A severity-only include rule (ERROR) runs over two ERROR log
+    /// records where only one carries attributes, both when they are filtered in
+    /// the same batch and each on its own.
+    /// Guarantees: Both ERROR records survive regardless of whether an unrelated
+    /// log attribute table is present, so a child table never influences which
+    /// parents a name-only rule keeps.
+    #[test]
+    fn test_filter_include_severity_keeps_records_without_attributes() {
+        use crate::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+
+        let include = LogMatchProperties::new(
+            Vec::new(),
+            Vec::new(),
+            Pattern::many_exact(&["ERROR"]),
+            None,
+            Vec::new(),
+        );
+        let filter = LogFilter::new(Some(include), None);
+
+        let with_attrs = LogRecord::build()
+            .severity_text("ERROR")
+            .attributes(vec![KeyValue::new(
+                "url.path",
+                AnyValue::new_string("/health"),
+            )])
+            .finish();
+        let without_attrs = LogRecord::build().severity_text("ERROR").finish();
+
+        // Run the filter over an explicit list of records and return the kept set.
+        let run = |records: Vec<LogRecord>| {
+            let logs_data = LogsData {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: records,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            };
+            let mut input = otlp_to_otap(&OtlpProtoMessage::Logs(logs_data));
+            // The filter processor normalizes ids before filtering; do the same.
+            input.decode_transport_optimized_ids().unwrap();
+            let (result, _, _) = filter.filter(input, &mut IdBitmapPool::new()).unwrap();
+            otap_to_otlp(&result)
+        };
+
+        // Together: both ERROR records survive.
+        let together = run(vec![with_attrs.clone(), without_attrs.clone()]);
+        let expected_together = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![with_attrs.clone(), without_attrs.clone()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+        assert_equivalent(&[together], &[otap_to_otlp(&expected_together)]);
+
+        // Individually: the attribute-less record survives on its own, confirming
+        // the result does not depend on the other record's attribute rows.
+        let alone = run(vec![without_attrs.clone()]);
+        let expected_alone = otlp_to_otap(&OtlpProtoMessage::Logs(LogsData {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![without_attrs],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }));
+        assert_equivalent(&[alone], &[otap_to_otlp(&expected_alone)]);
     }
 }
