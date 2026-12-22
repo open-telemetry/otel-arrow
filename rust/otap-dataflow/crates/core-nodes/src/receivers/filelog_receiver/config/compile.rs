@@ -194,8 +194,10 @@ impl Config {
     /// Compile with an optional pluggable format-level reassembler factory.
     ///
     /// Binds the reassembler's profile metadata into `FramingProfileParams`,
-    /// charges its peak payload, lookahead, and optional boundary pattern into
-    /// resource admission, and sets the batch body bound from `max_body_bytes`.
+    /// charges its peak payload and lookahead into resource admission, and sets
+    /// the batch body bound from `max_body_bytes`. Rejects `framing.multiline`
+    /// while a reassembler is set because `Scheduler::from_inputs` does not yet
+    /// compose multiline grouping downstream of format reassembly.
     pub fn compile_with_reassembler(
         self,
         group: &str,
@@ -245,6 +247,12 @@ impl Config {
             ),
             (None, None) => (None, None, "framing.multiline"),
         };
+        if reassembler.is_some() && grouping.is_some() {
+            return Err(ConfigError::new(
+                "framing.multiline",
+                "cannot combine framing.multiline with a format reassembler",
+            ));
+        }
         let boundary = pattern
             .map(|p| {
                 if p.is_empty() {

@@ -1287,4 +1287,24 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
             "id={id:?}, max_body={max_body}"
         );
     }
+
+    // Reject combining a format reassembler with framing.multiline patterns.
+    for ml_yaml in [
+        "framing: {multiline: {line_start_pattern: '^START'}}",
+        "framing: {multiline: {line_end_pattern: 'END$'}}",
+    ] {
+        let valid = Arc::new(StubFactory {
+            profile: ReassemblerProfile {
+                id: "stub-v1".into(),
+                config_bytes: Vec::new(),
+            },
+            peak_bytes: 1024,
+            lookahead: 0,
+            max_body: 64,
+        });
+        let err = parsed(ml_yaml)
+            .compile_with_reassembler("g", "p", "n", &base, Some(valid))
+            .unwrap_err();
+        assert_eq!(err.setting, "framing.multiline");
+    }
 }
