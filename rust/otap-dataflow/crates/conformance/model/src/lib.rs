@@ -4,8 +4,10 @@
 //! Development-only protocol shared by the conformance driver and cargo xtask.
 //! [`Catalog`] describes the promises to check. The driver records what happened
 //! in [`Observations`] or a focused [`ComponentReport`], which xtask reads for reporting.
+mod fixture;
 mod rollout;
 
+pub use fixture::{Fixture, Service};
 pub use rollout::{Operation, OperationOutcome, Rollout};
 
 use anyhow::{Result, ensure};

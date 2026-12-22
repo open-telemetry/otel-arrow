@@ -6,7 +6,7 @@ use super::{DOCS, read_base, repository_file};
 use crate::component_inventory::BaselineComponent;
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::{
-    Catalog, Observations, Operation, OperationOutcome, catalog,
+    Catalog, Fixture, Observations, Operation, OperationOutcome, catalog,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,39 +86,15 @@ impl Reference {
     }
 }
 
-#[derive(Deserialize, PartialEq)]
-struct Fixture {
-    urn: String,
-    #[serde(default)]
-    requires: BTreeSet<String>,
-    #[serde(default)]
-    services: BTreeSet<String>,
-    prepare: Option<serde_json::Value>,
-    probe: serde_json::Value,
-    config: serde_json::Value,
-    change_config: Option<serde_json::Value>,
-}
-
-impl Fixture {
-    /// Eligibility comes from the catalog and host, independently of what
-    /// Cargo linked into this particular driver.
-    fn eligible(&self, observed: &Observations) -> bool {
-        self.requires.is_subset(&observed.prerequisites)
-    }
-
-    /// A missing factory cannot schedule a rollout. Compare the catalog's
-    /// eligible subjects independently so dropping a Cargo feature is visible.
-    fn missing_factory(&self, observed: &Observations) -> bool {
-        self.eligible(observed) && !observed.linked_validators.contains_key(&self.urn)
-    }
-}
-
 /// The runtime inventory and enabled prerequisites determine which rows each run must report.
 pub(super) fn scheduled_fixtures(root: &Path, report: &Observations) -> Result<BTreeSet<String>> {
-    let fixtures: Vec<Fixture> = serde_yaml::from_slice(&fs::read(root.join(CATALOG))?)?;
+    let fixtures: BTreeMap<String, Fixture> = Fixture::index(&fs::read(root.join(CATALOG))?)?;
     Ok(fixtures
-        .into_iter()
-        .filter(|f| report.linked_validators.contains_key(&f.urn) && f.eligible(report))
+        .into_values()
+        .filter(|f| {
+            report.linked_validators.contains_key(&f.urn)
+                && f.unmet(&report.prerequisites).is_none()
+        })
         .map(|f| f.urn)
         .collect())
 }
@@ -126,9 +102,8 @@ pub(super) fn scheduled_fixtures(root: &Path, report: &Observations) -> Result<B
 impl Coverage {
     /// A declared fixture supplies its three support-table cells, even on another platform.
     fn add_fixtures(&mut self, catalog: &[u8]) -> Result<BTreeMap<String, Fixture>> {
-        let mut fixtures = BTreeMap::new();
-        for fixture in serde_yaml::from_slice::<Vec<Fixture>>(catalog)? {
-            let urn = fixture.urn.clone();
+        let fixtures = Fixture::index(catalog)?;
+        for urn in fixtures.keys() {
             let ops = self.components.entry(urn.clone()).or_default();
             for op in Operation::names() {
                 ensure!(
@@ -137,10 +112,6 @@ impl Coverage {
                     "duplicate coverage for {urn} {op}"
                 );
             }
-            ensure!(
-                fixtures.insert(urn.clone(), fixture).is_none(),
-                "duplicate live fixture for {urn}"
-            );
         }
         Ok(fixtures)
     }
@@ -342,17 +313,8 @@ pub fn check(
         if !write
             && !scheduled
             && linked.contains_key(id)
-            && let Some(fixture) = fixture
+            && let Some(reason) = fixture.and_then(|f| f.unmet(&observed.prerequisites))
         {
-            let reason = format!(
-                "requires {}",
-                fixture
-                    .requires
-                    .difference(&observed.prerequisites)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
             let _ = deferred.insert(id.clone(), reason);
         }
         if base.is_some()

@@ -11,36 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// One entry in `fixtures/fixtures.yaml`. The URN selects the registered component,
-/// the configuration installs it, and the probe defines what to observe.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Fixture {
-    /// Resources the driver sets up for this fixture.
-    #[serde(default)]
-    pub services: Vec<Service>,
-    pub urn: String,
-    pub probe: Probe,
-    /// Files installed into the stage directory before the receiver or consumer starts.
-    #[serde(default)]
-    pub(super) prepare: prepare::Prepare,
-    /// Prerequisites the plan must find enabled before scheduling the fixture.
-    #[serde(default)]
-    pub requires: Vec<String>,
-    config: Value,
-    change_config: Option<Value>,
-}
+pub use otel_arrow_dfe_conformance_model::Service;
 
-/// Optional peers or services needed by a component during deployment.
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Service {
-    StateDirectory,
-    Topics,
-    AzureIdentity,
-    Geneva,
-    Kafka,
-}
+/// Deploy the shared recipe with typed observation and file preparation steps.
+pub(super) type Fixture = otel_arrow_dfe_conformance_model::Fixture<Probe, prepare::Prepare>;
 
 /// How the fixture wires its subject into the pipeline and verifies the result.
 #[derive(Deserialize)]
@@ -145,29 +119,7 @@ impl Probe {
 
 /// Index the embedded fixtures by full component URN. Each URN has one rollout recipe.
 pub fn catalog() -> Result<BTreeMap<String, Fixture>> {
-    let mut catalog = BTreeMap::new();
-    for fixture in serde_yaml::from_str::<Vec<Fixture>>(include_str!("../fixtures/fixtures.yaml"))?
-    {
-        let name = fixture.urn.clone();
-        ensure!(
-            catalog.insert(name.clone(), fixture).is_none(),
-            "duplicate live fixture for {name}"
-        );
-    }
-    Ok(catalog)
-}
-
-impl Fixture {
-    /// Use `change_config` for the change stage when supplied. Both stages render
-    /// their own variables, so the same template can produce different configurations.
-    pub fn configuration(&self, change: bool, vars: impl Serialize) -> Result<Value> {
-        let config = if change {
-            self.change_config.as_ref().unwrap_or(&self.config)
-        } else {
-            &self.config
-        };
-        rendered(config, vars)
-    }
+    Fixture::index(include_bytes!("../fixtures/fixtures.yaml"))
 }
 
 fn template_environment() -> Environment<'static> {
@@ -219,12 +171,15 @@ mod tests {
         let catalog = catalog()?;
         let fixture = &catalog["urn:otel:receiver:filelog"];
         assert!(fixture.services.contains(&Service::StateDirectory));
-        assert_eq!(fixture.requires, ["linux"]);
+        assert_eq!(
+            fixture.requires,
+            std::collections::BTreeSet::from(["linux".to_owned()])
+        );
         let dir = tempfile::tempdir()?;
         for phase in ["add", "change"] {
             let vars = minijinja::context!(dir => dir.path(), phase);
             fixture.prepare.install(&dir.path().join(phase), &vars)?;
-            let config = fixture.configuration(phase == "change", &vars)?;
+            let config = rendered(fixture.template(phase == "change"), &vars)?;
             let path = config["include"][0].as_str().unwrap();
             assert_eq!(
                 std::fs::read_to_string(path)?,
@@ -255,12 +210,10 @@ mod tests {
         .unwrap();
         for (change, phase, count) in [(false, "add", 1), (true, "change", 2)] {
             assert_eq!(
-                fixture
-                    .configuration(change, json!({"phase":phase}))
-                    .unwrap(),
+                rendered(fixture.template(change), json!({"phase":phase})).unwrap(),
                 json!({"enabled":change,"count":count,"value":phase})
             );
         }
-        assert!(fixture.configuration(false, json!({})).is_err());
+        assert!(rendered(fixture.template(false), json!({})).is_err());
     }
 }

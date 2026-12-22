@@ -61,7 +61,7 @@ fn content_router_preserves_the_observed_and_discard_routes() -> Result<()> {
     let baseline: Value =
         serde_yaml::from_str(include_str!("../../fixtures/baseline-pipeline.yaml"))?;
     let vars = minijinja::context!(address => "127.0.0.1:4318");
-    let subject = json!({"type":fixture.urn,"config":fixture.configuration(true, &vars)?});
+    let subject = json!({"type":fixture.urn,"config":rendered(fixture.template(true), &vars)?});
     let graph = probe.configure(true, &baseline, subject, &vars)?;
     assert_eq!(
         graph["nodes"]["subject"]["config"]["routes"],

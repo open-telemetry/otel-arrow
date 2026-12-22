@@ -6,7 +6,7 @@
 //! the desired graph, [`FixtureSession::rollout`] commits it, and [`observe`] checks the effect.
 use super::{
     fixture_session::{FixtureSession, http_probe, output_path},
-    fixtures::{Fixture, Probe, Service},
+    fixtures::{Fixture, Probe, Service, rendered},
     pipeline_node::{self, ProbeContext},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -172,7 +172,7 @@ fn candidate_pipeline(
         fixture
             .prepare
             .install(&session.directory.path().join(phase), &vars)?;
-        let subject = json!({"type": fixture.urn, "config": fixture.configuration(operation == Operation::Change, &vars)?});
+        let subject = json!({"type": fixture.urn, "config": rendered(fixture.template(operation == Operation::Change), &vars)?});
         match &fixture.probe {
             Probe::PipelineNode(node_probe) => {
                 candidate["nodes"]["out"]["config"]["path"] = json!(output_file);

@@ -73,11 +73,8 @@ impl<'a> ExecutionPlan<'a> {
                 .get(urn)
                 .context("No live reconfiguration fixture")
                 .and_then(|fixture| {
-                    for prerequisite in &fixture.requires {
-                        ensure!(
-                            prerequisites.contains(prerequisite),
-                            "unexercised: requires {prerequisite}"
-                        );
+                    if let Some(reason) = fixture.unmet(prerequisites) {
+                        bail!("unexercised: {reason}");
                     }
                     Ok(fixture)
                 });
