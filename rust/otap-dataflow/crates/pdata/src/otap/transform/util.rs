@@ -109,8 +109,8 @@ pub(crate) fn sort_otap_batch_by_parent_then_id<const N: usize>(
 ///
 /// Dispatches to specialized sort paths based on the column types:
 /// - No sort columns: returns batch unchanged.
-/// - Single column (native): sort via the normal arrow sort_to_indices with an
-///   early return check if we're already sorted.
+/// - Single column (native or dictionary): stable packed-key sort, nulls first, with an
+///   early return check if we're already sorted. Rows sharing a value keep input order.
 /// - Two columns (both native): Sort via a specialized two column sort that packs
 ///   parent_id into the high bits and id into the low bits of a u64 and sorts that
 ///   instead.
@@ -132,7 +132,7 @@ pub fn sort_by_parent_then_id(rb: RecordBatch) -> Result<RecordBatch> {
 }
 
 /// Single-column sort. Checks `is_sorted` for early return, then delegates to
-/// `arrow::compute::sort_to_indices` for the actual sort.
+/// [`stable_sort_indices`] for a stable, nulls-first sort.
 fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
     // Fast path: check if already sorted (only when non-null, to avoid resolving nullability).
     id_column_dispatch!(
@@ -143,9 +143,10 @@ fn sort_single_column(rb: RecordBatch, col: &ArrayRef) -> Result<RecordBatch> {
             }
         },
         Dictionary[KType, VType] => {
-            if col.null_count() == 0 {
-                // safety: id_column_dispatch! matched the dictionary key/value types
-                let dict = col.as_dictionary::<KType>();
+            // safety: id_column_dispatch! matched the dictionary key/value types
+            let dict = col.as_dictionary::<KType>();
+            // `null_count` only sees null keys; a valid key can still reference a null value.
+            if col.null_count() == 0 && dict.values().null_count() == 0 {
                 let keys = dict.keys().values();
                 let vals = dict.values().as_primitive::<VType>().values();
                 if keys.windows(2).all(|w| vals[w[0].as_usize()] <= vals[w[1].as_usize()]) {
@@ -906,6 +907,22 @@ mod tests {
             }
             last = Some(cur);
         }
+    }
+
+    #[test]
+    fn test_dict_id_with_null_dictionary_value() {
+        // Keys are all valid, but key 1 points at a null dictionary value whose raw slot (9)
+        // makes the raw values look sorted. The row must still sort first as a null.
+        let values = UInt16Array::new(vec![1u16, 9].into(), Some(vec![true, false].into()));
+        let id: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+            arrow::array::UInt8Array::from(vec![0, 1]),
+            Arc::new(values),
+        ));
+        assert_eq!(id.null_count(), 0);
+        let rb = batch_from_arrays(vec![("id", id)]);
+        let sorted = sort_by_parent_then_id(rb).expect("sort failed");
+        let nulls = sorted.column(0).logical_nulls().expect("nulls");
+        assert!(nulls.is_null(0) && nulls.is_valid(1));
     }
 
     #[test]
