@@ -100,6 +100,18 @@ The probe loads the dashboard at `/` and `/dashboard`, follows its local
 asset references and module imports, and checks their content types. It compares
 the API paths referenced by those modules with the endpoints it exercises.
 
+The Rust [reader check](../../crates/conformance/src/dashboard/readers.rs)
+also compares explicit telemetry reads in the served modules with the
+hand-maintained YAML catalog. It recognizes the dashboard's metric and
+set comparisons, channel counters, control card keys, dimensions, status
+conditions, event kinds and live log fields. It reports unknown literals
+and catalog metrics with no recognized reader, including platform-specific
+metrics. Legacy channel and identity fallbacks are excluded.
+
+This check runs without a JavaScript runtime. Review dynamic lookups,
+aggregation logic and new reader patterns when changing the dashboard.
+Add a reader test when introducing a new way to access telemetry.
+
 The fixture needs two available engine cores. A marked syslog record crosses a
 topic and reaches the file exporter. The probe checks the following observations.
 

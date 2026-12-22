@@ -4,6 +4,7 @@
 //! Exercise the HTTP and WebSocket interfaces consumed by the shipped dashboard.
 //! [`Inputs`] defines expectations from `telemetry-signals.yaml`. This module
 //! supplies live responses and records the result for each UI consumer.
+mod readers;
 mod resync;
 mod status;
 
@@ -13,7 +14,7 @@ use chrono::DateTime;
 use futures_util::{SinkExt, StreamExt};
 use otel_arrow_dfe_admin_api::telemetry::MetricsResponse;
 use otel_arrow_dfe_conformance_model::UiSignal;
-use otel_arrow_dfe_conformance_model::ui::{Events, Inputs, METRICS, SIGNAL_CATALOG};
+use otel_arrow_dfe_conformance_model::ui::{Events, Inputs, METRICS, READER_CHECK, SIGNAL_CATALOG};
 use otel_arrow_dfe_validation::deployment::Engine;
 use regex::Regex;
 use reqwest::{Client, Url};
@@ -113,9 +114,15 @@ async fn check(
         .build()?;
     let base = Url::parse(root)?;
     let inputs = Inputs::parse(SIGNAL_CATALOG)?;
-    assets(&http, &base)
+    let readers = assets(&http, &base, &inputs)
         .await
         .context("dashboard assets and API references")?;
+    let reader_check = observation(
+        rows,
+        "Dashboard modules",
+        READER_CHECK,
+        readers.finish(&inputs),
+    );
     for path in [LIVE, READY] {
         let response = http.get(base.join(path)?).send().await?;
         ensure!(
@@ -164,7 +171,7 @@ async fn check(
     .and_then(|r| r);
     let resync = observation(rows, "Live logs", &inputs.events.resync_signal(), resync);
     let lifecycle = status::lifecycle(&http, &base, occupied_port, &inputs.events, rows).await;
-    let failures: Vec<_> = [metrics, status, logs, resync, lifecycle]
+    let failures: Vec<_> = [reader_check, metrics, status, logs, resync, lifecycle]
         .into_iter()
         .filter_map(Result::err)
         .map(|e| format!("{e:#}"))
@@ -252,7 +259,8 @@ async fn get_json(http: &Client, url: Url) -> Result<Value> {
 
 /// Follow the dashboard's local assets and module imports. Compare the API routes
 /// referenced by its JavaScript with the routes exercised by the wire probes.
-async fn assets(http: &Client, base: &Url) -> Result<()> {
+async fn assets(http: &Client, base: &Url, inputs: &Inputs) -> Result<readers::Readers> {
+    let mut readers = readers::Readers::default();
     let references = Regex::new(r#"(?:src|href)=["']([^"']+)["']"#)?;
     let imports = Regex::new(r#"(?:\bfrom\s+|\bimport\s*(?:\(\s*)?)["']([^"']+)["']"#)?;
     let routes = Regex::new(r"/api/v[0-9]+/[a-zA-Z0-9_/-]+")?;
@@ -333,6 +341,7 @@ async fn assets(http: &Client, base: &Url) -> Result<()> {
                 .filter(|s| !s.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
                 .join("\n");
+            readers.inspect(url.path(), &source, inputs)?;
             api.extend(routes.find_iter(&source).map(|m| m.as_str().to_owned()));
             for capture in imports.captures_iter(&source) {
                 let _ = pending.insert(url.join(&capture[1])?);
@@ -347,7 +356,7 @@ async fn assets(http: &Client, base: &Url) -> Result<()> {
         api == exercised,
         "dashboard references {api:?}, wire probes cover {exercised:?}"
     );
-    Ok(())
+    Ok(readers)
 }
 
 fn timestamp(v: &Value) -> bool {
