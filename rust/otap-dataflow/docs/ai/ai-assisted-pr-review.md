@@ -175,12 +175,14 @@ affect live reconfiguration even if the controller code is unchanged.
 4. Did the PR remove a fixture, relax an assertion, narrow the workload or
    introduce an exception? Compare expectations with the base revision and
    look for the rationale, operator impact and migration path.
-5. Could a [regression case](../conformance/history.md) prevent a recurrence?
-   Identify the smallest test that would fail on the original behavior.
+5. What is the smallest test that would catch a recurrence? For a regression
+   covered by a fixture or scenario, compare its trigger with the original
+   issue or PR linked in the YAML.
 
-For example, a router test can still deliver every record after the workload
-shrinks below queue capacity. Verify that the test established a full route
-before accepting that result as evidence of backpressure.
+For example, the [type router scenario](../../crates/conformance/scenarios/backpressure-type-router.yaml)
+reproduces a refusal that occurred when only one output was full. Verify that
+the logs queue filled while the metrics queue stayed writable. Filling both
+would miss the original failure.
 
 ## Metric Instrumentation
 
