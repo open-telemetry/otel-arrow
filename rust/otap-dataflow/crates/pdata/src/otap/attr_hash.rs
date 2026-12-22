@@ -7,6 +7,11 @@
 use crate::arrays::{
     ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, get_required_array,
 };
+use crate::cbor::{
+    CBOR_BREAK, CBOR_MAJOR_ARRAY, CBOR_MAJOR_BYTES, CBOR_MAJOR_MAP, CBOR_MAJOR_NINT,
+    CBOR_MAJOR_SIMPLE, CBOR_MAJOR_TAG, CBOR_MAJOR_TEXT, CBOR_MAJOR_UINT, CborArg, CborCursor,
+    decode_f16,
+};
 use crate::error::Error as PdataError;
 use crate::otlp::attributes::AttributeValueType;
 use crate::schema::consts;
@@ -268,9 +273,9 @@ fn hash_cbor_bytes(raw: &[u8]) -> u128 {
     if raw.is_empty() {
         return xxh3_128(b"");
     }
-    let mut cur = raw;
+    let mut cur = CborCursor::with_max_depth(raw, MAX_CBOR_DEPTH);
     match hash_cbor_item(&mut cur, 0) {
-        Some(h) if cur.is_empty() => h,
+        Some(h) if cur.is_at_end() => h,
         _ => xxh3_128(raw),
     }
 }
@@ -286,133 +291,94 @@ fn mix_cbor_val(tag: u8, v: u128) -> u128 {
     pair_to_u128(lo, hi)
 }
 
-#[inline]
-fn cbor_read_u8(cur: &mut &[u8]) -> Option<u8> {
-    let (&first, rest) = cur.split_first()?;
-    *cur = rest;
-    Some(first)
-}
-
-#[inline]
-fn cbor_read_exact<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-    if cur.len() < n {
-        return None;
-    }
-    let (head, rest) = cur.split_at(n);
-    *cur = rest;
-    Some(head)
-}
-
-#[inline]
-fn cbor_read_arg(cur: &mut &[u8], ai: u8) -> Option<u64> {
-    match ai {
-        0..=23 => Some(u64::from(ai)),
-        24 => Some(u64::from(cbor_read_u8(cur)?)),
-        25 => Some(u64::from(u16::from_be_bytes(
-            cbor_read_exact(cur, 2)?.try_into().ok()?,
-        ))),
-        26 => Some(u64::from(u32::from_be_bytes(
-            cbor_read_exact(cur, 4)?.try_into().ok()?,
-        ))),
-        27 => Some(u64::from_be_bytes(
-            cbor_read_exact(cur, 8)?.try_into().ok()?,
-        )),
-        _ => None,
-    }
-}
-
-fn cbor_hash_bytes_or_text(cur: &mut &[u8], major: u8, ai: u8) -> Option<u128> {
-    if ai == 31 {
-        let mut hasher = Xxh3::new();
-        loop {
-            let b = cbor_read_u8(cur)?;
-            if b == 0xff {
-                return Some(hasher.digest128());
+fn cbor_hash_bytes_or_text(cur: &mut CborCursor<'_>, major: u8, ai: u8) -> Option<u128> {
+    match cur.read_arg(ai).ok()? {
+        CborArg::Indefinite => {
+            let mut hasher = Xxh3::new();
+            loop {
+                if cur.peek_byte() == Some(CBOR_BREAK) {
+                    let _ = cur.read_byte().ok()?;
+                    return Some(hasher.digest128());
+                }
+                let (chunk_major, chunk_ai) = cur.read_head().ok()?;
+                if chunk_major != major {
+                    return None;
+                }
+                let CborArg::Val(n) = cur.read_arg(chunk_ai).ok()? else {
+                    return None;
+                };
+                let len = usize::try_from(n).ok()?;
+                hasher.update(cur.take_bytes(len).ok()?);
             }
-            if (b >> 5) != major || (b & 0x1f) == 31 {
-                return None;
-            }
-            let len = usize::try_from(cbor_read_arg(cur, b & 0x1f)?).ok()?;
-            hasher.update(cbor_read_exact(cur, len)?);
+        }
+        CborArg::Val(n) => {
+            let len = usize::try_from(n).ok()?;
+            Some(xxh3_128(cur.take_bytes(len).ok()?))
         }
     }
-    let len = usize::try_from(cbor_read_arg(cur, ai)?).ok()?;
-    Some(xxh3_128(cbor_read_exact(cur, len)?))
 }
 
-fn cbor_f16_to_f64(bits: u16) -> f64 {
-    let sign = u64::from(bits >> 15) << 63;
-    let exp = (bits >> 10) & 0x1f;
-    let mant = u64::from(bits & 0x03ff);
-    let f64_bits = match exp {
-        0 if mant == 0 => sign,
-        0 => {
-            // Subnormal binary16: (-1)^s * mant * 2^-24.
-            let val = (mant as f64) * f64::from_bits(0x3e70_0000_0000_0000);
-            return if sign != 0 { -val } else { val };
-        }
-        0x1f => sign | (0x7ffu64 << 52) | (mant << 42),
-        _ => sign | ((u64::from(exp) + (1023 - 15)) << 52) | (mant << 42),
-    };
-    f64::from_bits(f64_bits)
-}
-
-fn hash_cbor_item(cur: &mut &[u8], depth: usize) -> Option<u128> {
-    if depth >= MAX_CBOR_DEPTH {
+fn hash_cbor_item(cur: &mut CborCursor<'_>, depth: usize) -> Option<u128> {
+    if depth >= cur.max_depth() {
         return None;
     }
-    let ib = cbor_read_u8(cur)?;
-    let major = ib >> 5;
-    let ai = ib & 0x1f;
+    let (major, ai) = cur.read_head().ok()?;
     match major {
-        0 => Some(mix_cbor_val(
-            CBOR_TAG_UINT,
-            mix_scalar(cbor_read_arg(cur, ai)?),
-        )),
-        1 => Some(mix_cbor_val(
-            CBOR_TAG_NINT,
-            mix_scalar(cbor_read_arg(cur, ai)?),
-        )),
-        2 => Some(mix_cbor_val(
+        CBOR_MAJOR_UINT => {
+            let CborArg::Val(v) = cur.read_arg(ai).ok()? else {
+                return None;
+            };
+            Some(mix_cbor_val(CBOR_TAG_UINT, mix_scalar(v)))
+        }
+        CBOR_MAJOR_NINT => {
+            let CborArg::Val(v) = cur.read_arg(ai).ok()? else {
+                return None;
+            };
+            Some(mix_cbor_val(CBOR_TAG_NINT, mix_scalar(v)))
+        }
+        CBOR_MAJOR_BYTES => Some(mix_cbor_val(
             CBOR_TAG_BYTES,
-            cbor_hash_bytes_or_text(cur, 2, ai)?,
+            cbor_hash_bytes_or_text(cur, CBOR_MAJOR_BYTES, ai)?,
         )),
-        3 => Some(mix_cbor_val(
+        CBOR_MAJOR_TEXT => Some(mix_cbor_val(
             CBOR_TAG_TEXT,
-            cbor_hash_bytes_or_text(cur, 3, ai)?,
+            cbor_hash_bytes_or_text(cur, CBOR_MAJOR_TEXT, ai)?,
         )),
-        4 => {
+        CBOR_MAJOR_ARRAY => {
             let mut acc = mix_cbor_val(CBOR_TAG_ARRAY, 0);
             let mut count = 0u64;
-            if ai == 31 {
-                loop {
-                    if cur.first() == Some(&0xff) {
-                        *cur = &cur[1..];
+            match cur.read_arg(ai).ok()? {
+                CborArg::Indefinite => loop {
+                    if cur.peek_byte() == Some(CBOR_BREAK) {
+                        let _ = cur.read_byte().ok()?;
                         break;
                     }
                     let elem = hash_cbor_item(cur, depth + 1)?;
                     let (lo, hi) = combine_kv(CBOR_TAG_SEQ_ELEM, acc ^ mix_scalar(count), elem);
                     acc = pair_to_u128(lo, hi);
                     count = count.checked_add(1)?;
+                },
+                CborArg::Val(len) => {
+                    if usize::try_from(len).ok()? > cur.remaining_len() {
+                        return None;
+                    }
+                    for i in 0..len {
+                        let elem = hash_cbor_item(cur, depth + 1)?;
+                        let (lo, hi) = combine_kv(CBOR_TAG_SEQ_ELEM, acc ^ mix_scalar(i), elem);
+                        acc = pair_to_u128(lo, hi);
+                    }
+                    count = len;
                 }
-            } else {
-                let len = cbor_read_arg(cur, ai)?;
-                for i in 0..len {
-                    let elem = hash_cbor_item(cur, depth + 1)?;
-                    let (lo, hi) = combine_kv(CBOR_TAG_SEQ_ELEM, acc ^ mix_scalar(i), elem);
-                    acc = pair_to_u128(lo, hi);
-                }
-                count = len;
             }
             Some(mix_cbor_val(CBOR_TAG_ARRAY, acc ^ mix_scalar(count)))
         }
-        5 => {
+        CBOR_MAJOR_MAP => {
             let (mut sum_lo, mut sum_hi) = (0u64, 0u64);
             let mut count = 0u64;
-            if ai == 31 {
-                loop {
-                    if cur.first() == Some(&0xff) {
-                        *cur = &cur[1..];
+            match cur.read_arg(ai).ok()? {
+                CborArg::Indefinite => loop {
+                    if cur.peek_byte() == Some(CBOR_BREAK) {
+                        let _ = cur.read_byte().ok()?;
                         break;
                     }
                     let kh = hash_cbor_item(cur, depth + 1)?;
@@ -421,17 +387,20 @@ fn hash_cbor_item(cur: &mut &[u8], depth: usize) -> Option<u128> {
                     sum_lo = sum_lo.wrapping_add(lo);
                     sum_hi = sum_hi.wrapping_add(hi);
                     count = count.checked_add(1)?;
+                },
+                CborArg::Val(len) => {
+                    if usize::try_from(len).ok()?.saturating_mul(2) > cur.remaining_len() {
+                        return None;
+                    }
+                    for _ in 0..len {
+                        let kh = hash_cbor_item(cur, depth + 1)?;
+                        let vh = hash_cbor_item(cur, depth + 1)?;
+                        let (lo, hi) = combine_kv(CBOR_TAG_MAP_ENTRY, kh, vh);
+                        sum_lo = sum_lo.wrapping_add(lo);
+                        sum_hi = sum_hi.wrapping_add(hi);
+                    }
+                    count = len;
                 }
-            } else {
-                let len = cbor_read_arg(cur, ai)?;
-                for _ in 0..len {
-                    let kh = hash_cbor_item(cur, depth + 1)?;
-                    let vh = hash_cbor_item(cur, depth + 1)?;
-                    let (lo, hi) = combine_kv(CBOR_TAG_MAP_ENTRY, kh, vh);
-                    sum_lo = sum_lo.wrapping_add(lo);
-                    sum_hi = sum_hi.wrapping_add(hi);
-                }
-                count = len;
             }
             let (lo, hi) = combine_kv(
                 CBOR_TAG_MAP,
@@ -440,32 +409,37 @@ fn hash_cbor_item(cur: &mut &[u8], depth: usize) -> Option<u128> {
             );
             Some(pair_to_u128(lo, hi))
         }
-        6 => {
-            let tag = cbor_read_arg(cur, ai)?;
+        CBOR_MAJOR_TAG => {
+            let CborArg::Val(tag) = cur.read_arg(ai).ok()? else {
+                return None;
+            };
             let inner = hash_cbor_item(cur, depth + 1)?;
             let (lo, hi) = combine_kv(CBOR_TAG_SEMANTIC, mix_scalar(tag), inner);
             Some(pair_to_u128(lo, hi))
         }
-        7 => match ai {
+        CBOR_MAJOR_SIMPLE => match ai {
             0..=23 => Some(mix_cbor_val(CBOR_TAG_SIMPLE, mix_scalar(u64::from(ai)))),
-            24 => Some(mix_cbor_val(
-                CBOR_TAG_SIMPLE,
-                mix_scalar(u64::from(cbor_read_u8(cur)?)),
-            )),
+            24 => {
+                let v = cur.read_byte().ok()?;
+                if v < 32 {
+                    return None;
+                }
+                Some(mix_cbor_val(CBOR_TAG_SIMPLE, mix_scalar(u64::from(v))))
+            }
             25 => {
-                let bits = u16::from_be_bytes(cbor_read_exact(cur, 2)?.try_into().ok()?);
+                let bits = u16::from_be_bytes(cur.take_bytes(2).ok()?.try_into().ok()?);
                 Some(mix_cbor_val(
                     CBOR_TAG_FLOAT,
-                    mix_scalar(cbor_f16_to_f64(bits).to_bits()),
+                    mix_scalar(decode_f16(bits).to_bits()),
                 ))
             }
             26 => {
-                let bits = u32::from_be_bytes(cbor_read_exact(cur, 4)?.try_into().ok()?);
+                let bits = u32::from_be_bytes(cur.take_bytes(4).ok()?.try_into().ok()?);
                 let val = f64::from(f32::from_bits(bits));
                 Some(mix_cbor_val(CBOR_TAG_FLOAT, mix_scalar(val.to_bits())))
             }
             27 => {
-                let bits = u64::from_be_bytes(cbor_read_exact(cur, 8)?.try_into().ok()?);
+                let bits = u64::from_be_bytes(cur.take_bytes(8).ok()?.try_into().ok()?);
                 Some(mix_cbor_val(CBOR_TAG_FLOAT, mix_scalar(bits)))
             }
             _ => None,
@@ -549,7 +523,6 @@ enum IntCol<'a> {
         vals: &'a [i64],
         val_nulls: Option<&'a NullBuffer>,
     },
-    Fallback(MaybeDictArrayAccessor<'a, Int64Array>),
 }
 
 impl<'a> IntCol<'a> {
@@ -567,9 +540,11 @@ impl<'a> IntCol<'a> {
                 val_nulls: v.nulls(),
             });
         }
-        Ok(Self::Fallback(
-            MaybeDictArrayAccessor::<Int64Array>::try_new(col)?,
-        ))
+        Err(PdataError::ColumnDataTypeMismatch {
+            name: consts::ATTRIBUTE_INT.into(),
+            expect: DataType::Int64,
+            actual: col.data_type().clone(),
+        })
     }
 
     #[inline(always)]
@@ -590,14 +565,13 @@ impl<'a> IntCol<'a> {
                 .index_at(row)
                 .filter(|&idx| val_nulls.is_none_or(|n| n.is_valid(idx)))
                 .map_or(0, |idx| vals[idx]),
-            Self::Fallback(acc) => acc.value_at(row).unwrap_or(0),
         }
     }
 }
 
 enum StrColHash<'a> {
     Dict(DictKeys<'a>, &'a [u128]),
-    Plain(MaybeDictArrayAccessor<'a, StringArray>),
+    Plain(&'a StringArray),
 }
 
 impl<'a> StrColHash<'a> {
@@ -606,18 +580,25 @@ impl<'a> StrColHash<'a> {
             fill_str_hashes(vals, buf);
             return Ok(Self::Dict(keys, buf.as_slice()));
         }
-        Ok(Self::Plain(MaybeDictArrayAccessor::<StringArray>::try_new(
-            col,
-        )?))
+        if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+            return Ok(Self::Plain(arr));
+        }
+        Err(PdataError::UnsupportedStringColumnType {
+            data_type: col.data_type().clone(),
+        })
     }
 
     #[inline(always)]
     fn hash_at(&self, row: usize, default_hash: u128) -> u128 {
         match self {
             Self::Dict(keys, hashes) => keys.index_at(row).map_or(default_hash, |i| hashes[i]),
-            Self::Plain(acc) => acc
-                .str_at(row)
-                .map_or(default_hash, |s| xxh3_128(s.as_bytes())),
+            Self::Plain(arr) => {
+                if arr.is_valid(row) {
+                    xxh3_128(arr.value(row).as_bytes())
+                } else {
+                    default_hash
+                }
+            }
         }
     }
 }
@@ -650,4 +631,432 @@ pub fn mix_series_hash(res: AttrHash, metric_name_hash: u128, dp: AttrHash) -> (
     buf[40..48].copy_from_slice(&dp[1].to_le_bytes());
     let h = xxh3_128(&buf);
     (h as u64, (h >> 64) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{BinaryArray, UInt16Array, UInt32Array};
+    use arrow::datatypes::{Field, Schema, UInt16Type, UInt32Type};
+    use std::sync::Arc;
+
+    fn make_attr_batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+        let fields: Vec<Field> = columns
+            .iter()
+            .map(|(name, arr)| Field::new(*name, arr.data_type().clone(), true))
+            .collect();
+        let arrays: Vec<ArrayRef> = columns.into_iter().map(|(_, a)| a).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("valid attr batch")
+    }
+
+    fn dict_u8_str(keys: Vec<Option<u8>>, values: Vec<Option<&str>>) -> ArrayRef {
+        let keys = UInt8Array::from(keys);
+        let vals = Arc::new(StringArray::from(values));
+        Arc::new(DictionaryArray::<UInt8Type>::try_new(keys, vals).expect("u8 str dict"))
+    }
+
+    fn dict_u16_str(keys: Vec<Option<u16>>, values: Vec<Option<&str>>) -> ArrayRef {
+        let keys = UInt16Array::from(keys);
+        let vals = Arc::new(StringArray::from(values));
+        Arc::new(DictionaryArray::<UInt16Type>::try_new(keys, vals).expect("u16 str dict"))
+    }
+
+    fn dict_u8_i64(keys: Vec<Option<u8>>, values: Vec<Option<i64>>) -> ArrayRef {
+        let keys = UInt8Array::from(keys);
+        let vals = Arc::new(Int64Array::from(values));
+        Arc::new(DictionaryArray::<UInt8Type>::try_new(keys, vals).expect("u8 i64 dict"))
+    }
+
+    fn dict_u16_i64(keys: Vec<Option<u16>>, values: Vec<Option<i64>>) -> ArrayRef {
+        let keys = UInt16Array::from(keys);
+        let vals = Arc::new(Int64Array::from(values));
+        Arc::new(DictionaryArray::<UInt16Type>::try_new(keys, vals).expect("u16 i64 dict"))
+    }
+
+    /// Scenario: Attribute rows are encoded with plain arrays, U8/U16 dictionaries, and
+    /// omitted default value columns across scalar types (Str, Int, Double, Bool, Bytes, Empty).
+    /// Guarantees: AttrHasher produces identical hashes regardless of column encoding or row
+    /// order, distinguishes distinct value types/values, and resets state across populate calls.
+    #[test]
+    fn attr_hasher_encoding_order_independence_and_reuse() {
+        let plain_rb = make_attr_batch(vec![
+            (
+                consts::PARENT_ID,
+                Arc::new(UInt16Array::from(vec![0, 0, 1, 1, 2, 2])),
+            ),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec![
+                    "k_str", "k_int", "k_dbl", "k_bool", "k_bytes", "k_empty",
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Int as u8,
+                    AttributeValueType::Double as u8,
+                    AttributeValueType::Bool as u8,
+                    AttributeValueType::Bytes as u8,
+                    AttributeValueType::Empty as u8,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
+                Arc::new(StringArray::from(vec![
+                    Some("hello"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_INT,
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(42),
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_DOUBLE,
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    None,
+                    Some(3.5),
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_BOOL,
+                Arc::new(BooleanArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_BYTES,
+                Arc::new(BinaryArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(b"bin".as_slice()),
+                    None,
+                ])),
+            ),
+        ]);
+
+        // Reversed row order for parent 0 and dictionary-encoded keys/str/int.
+        let dict_rb = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0, 0]))),
+            (
+                consts::ATTRIBUTE_KEY,
+                dict_u8_str(vec![Some(1), Some(0)], vec![Some("k_str"), Some("k_int")]),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Int as u8,
+                    AttributeValueType::Str as u8,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
+                dict_u16_str(vec![None, Some(0)], vec![Some("hello"), None]),
+            ),
+            (
+                consts::ATTRIBUTE_INT,
+                dict_u8_i64(vec![Some(0), None], vec![Some(42), None]),
+            ),
+        ]);
+
+        let mut h_plain = AttrHasher::default();
+        h_plain
+            .populate::<UInt16Type>(Some(&plain_rb))
+            .expect("plain");
+
+        let mut h_dict = AttrHasher::default();
+        h_dict.populate::<UInt16Type>(Some(&dict_rb)).expect("dict");
+
+        assert_eq!(h_plain.get(0), h_dict.get(0));
+        assert_ne!(h_plain.get(0), [0, 0]);
+        assert_ne!(h_plain.get(1), [0, 0]);
+        assert_ne!(h_plain.get(2), [0, 0]);
+        assert_eq!(h_plain.get(99), [0, 0]);
+
+        // U16 int dictionary and omitted default value columns hash identically to explicit defaults.
+        let defaults_omitted = make_attr_batch(vec![
+            (
+                consts::PARENT_ID,
+                Arc::new(UInt16Array::from(vec![0, 0, 0, 0, 0])),
+            ),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec!["s", "i", "d", "b", "raw"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Int as u8,
+                    AttributeValueType::Double as u8,
+                    AttributeValueType::Bool as u8,
+                    AttributeValueType::Bytes as u8,
+                ])),
+            ),
+        ]);
+        let defaults_explicit = make_attr_batch(vec![
+            (
+                consts::PARENT_ID,
+                Arc::new(UInt16Array::from(vec![0, 0, 0, 0, 0])),
+            ),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec!["s", "i", "d", "b", "raw"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8,
+                    AttributeValueType::Int as u8,
+                    AttributeValueType::Double as u8,
+                    AttributeValueType::Bool as u8,
+                    AttributeValueType::Bytes as u8,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
+                Arc::new(StringArray::from(vec![Some(""), None, None, None, None])),
+            ),
+            (
+                consts::ATTRIBUTE_INT,
+                dict_u16_i64(vec![None, Some(0), None, None, None], vec![Some(0)]),
+            ),
+            (
+                consts::ATTRIBUTE_DOUBLE,
+                Arc::new(Float64Array::from(vec![None, None, Some(0.0), None, None])),
+            ),
+            (
+                consts::ATTRIBUTE_BOOL,
+                Arc::new(BooleanArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_BYTES,
+                Arc::new(BinaryArray::from(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(b"".as_slice()),
+                ])),
+            ),
+        ]);
+        h_plain
+            .populate::<UInt16Type>(Some(&defaults_omitted))
+            .expect("omitted");
+        h_dict
+            .populate::<UInt16Type>(Some(&defaults_explicit))
+            .expect("explicit");
+        assert_eq!(h_plain.get(0), h_dict.get(0));
+        // Previously populated parent ID 1 was cleared on reuse.
+        assert_eq!(h_plain.get(1), [0, 0]);
+
+        // Passing None or an empty batch clears all accumulated hashes.
+        h_plain.populate::<UInt16Type>(None).expect("none");
+        assert_eq!(h_plain.get(0), [0, 0]);
+
+        let empty_rb = RecordBatch::new_empty(plain_rb.schema());
+        h_dict
+            .populate::<UInt16Type>(Some(&empty_rb))
+            .expect("empty");
+        assert_eq!(h_dict.get(0), [0, 0]);
+    }
+
+    /// Scenario: Attribute batch uses sparse u32 parent IDs above DENSE_ID_LIMIT, nullable
+    /// parent IDs, nullable keys/types, and dictionary-encoded parent IDs.
+    /// Guarantees: Dense and sparse accumulators both return accurate hashes, null parent IDs
+    /// are skipped, and mismatched column types return PdataError.
+    #[test]
+    fn attr_hasher_sparse_ids_nulls_and_error_handling() {
+        let sparse_id = (DENSE_ID_LIMIT as u32) + 42;
+        let dict_pids = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(UInt32Array::from(vec![sparse_id, 5])),
+        )
+        .expect("dict pids");
+
+        let rb = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(dict_pids)),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec![Some("env"), Some("ignored"), None])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    Some(AttributeValueType::Str as u8),
+                    Some(AttributeValueType::Str as u8),
+                    None,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
+                Arc::new(StringArray::from(vec![Some("prod"), Some("drop"), None])),
+            ),
+        ]);
+
+        let mut hasher = AttrHasher::default();
+        hasher.populate::<UInt32Type>(Some(&rb)).expect("sparse");
+        assert_ne!(hasher.get(sparse_id), [0, 0]);
+        assert_eq!(hasher.get(sparse_id + 1), [0, 0]);
+        assert_ne!(hasher.get(5), [0, 0]);
+
+        // Clearing resets sparse entries as well as dense entries.
+        hasher.populate::<UInt32Type>(None).expect("clear");
+        assert_eq!(hasher.get(sparse_id), [0, 0]);
+        assert_eq!(hasher.get(5), [0, 0]);
+
+        // Wrong type on ATTRIBUTE_TYPE, ATTRIBUTE_KEY, and ATTRIBUTE_INT surfaces errors.
+        let bad_type = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0]))),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec!["k"])),
+            ),
+            (consts::ATTRIBUTE_TYPE, Arc::new(Int64Array::from(vec![1]))),
+        ]);
+        assert!(hasher.populate::<UInt16Type>(Some(&bad_type)).is_err());
+
+        let bad_key = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0]))),
+            (consts::ATTRIBUTE_KEY, Arc::new(Int64Array::from(vec![1]))),
+            (consts::ATTRIBUTE_TYPE, Arc::new(UInt8Array::from(vec![1]))),
+        ]);
+        assert!(hasher.populate::<UInt16Type>(Some(&bad_key)).is_err());
+
+        let bad_int = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0]))),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec!["k"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![AttributeValueType::Int as u8])),
+            ),
+            (
+                consts::ATTRIBUTE_INT,
+                Arc::new(StringArray::from(vec!["not_int"])),
+            ),
+        ]);
+        assert!(hasher.populate::<UInt16Type>(Some(&bad_int)).is_err());
+    }
+
+    /// Scenario: Serialized CBOR Map and Slice attributes contain reordered map entries,
+    /// ordered arrays, definite and indefinite encodings, tags, floats (f16/f32/f64), simple
+    /// values, malformed payloads, and excessive nesting.
+    /// Guarantees: Reordered maps and equivalent definite/indefinite CBOR encodings produce
+    /// identical hashes, array order and value types stay distinct, and malformed or too-deep
+    /// CBOR falls back deterministically to raw xxh3_128 without panicking.
+    #[test]
+    fn attr_hasher_cbor_maps_arrays_scalars_and_fallbacks() {
+        // Definite map {"a": 1, "b": -2} vs reordered {"b": -2, "a": 1} vs indefinite map.
+        let map_ab = vec![0xa2, 0x61, b'a', 0x01, 0x61, b'b', 0x21];
+        let map_ba = vec![0xa2, 0x61, b'b', 0x21, 0x61, b'a', 0x01];
+        let map_indef = vec![0xbf, 0x61, b'b', 0x21, 0x61, b'a', 0x01, 0xff];
+        assert_eq!(hash_cbor_bytes(&map_ab), hash_cbor_bytes(&map_ba));
+        assert_eq!(hash_cbor_bytes(&map_ab), hash_cbor_bytes(&map_indef));
+
+        // Definite array [1, 2] matches indefinite array [1, 2], but differs from [2, 1].
+        let arr_12 = vec![0x82, 0x01, 0x02];
+        let arr_12_indef = vec![0x9f, 0x01, 0x02, 0xff];
+        let arr_21 = vec![0x82, 0x02, 0x01];
+        assert_eq!(hash_cbor_bytes(&arr_12), hash_cbor_bytes(&arr_12_indef));
+        assert_ne!(hash_cbor_bytes(&arr_12), hash_cbor_bytes(&arr_21));
+
+        // Definite vs indefinite text and byte strings hash identically.
+        let text_def = vec![0x64, b'a', b'b', b'c', b'd'];
+        let text_indef = vec![0x7f, 0x62, b'a', b'b', 0x62, b'c', b'd', 0xff];
+        assert_eq!(hash_cbor_bytes(&text_def), hash_cbor_bytes(&text_indef));
+
+        let bytes_def = vec![0x42, 0x01, 0x02];
+        let bytes_indef = vec![0x5f, 0x41, 0x01, 0x41, 0x02, 0xff];
+        assert_eq!(hash_cbor_bytes(&bytes_def), hash_cbor_bytes(&bytes_indef));
+        assert_ne!(hash_cbor_bytes(&text_def), hash_cbor_bytes(&bytes_def));
+
+        // IEEE-754 f16, f32, and f64 representations of 1.5 normalize to the same hash.
+        let f16_1_5 = vec![0xf9, 0x3e, 0x00];
+        let mut f32_1_5 = vec![0xfa];
+        f32_1_5.extend_from_slice(&1.5f32.to_be_bytes());
+        let mut f64_1_5 = vec![0xfb];
+        f64_1_5.extend_from_slice(&1.5f64.to_be_bytes());
+        assert_eq!(hash_cbor_bytes(&f16_1_5), hash_cbor_bytes(&f32_1_5));
+        assert_eq!(hash_cbor_bytes(&f32_1_5), hash_cbor_bytes(&f64_1_5));
+
+        // Semantic tags and simple values (including 1-byte simple >= 32) produce distinct hashes.
+        let tagged = vec![0xc1, 0x01];
+        let untagged = vec![0x01];
+        assert_ne!(hash_cbor_bytes(&tagged), hash_cbor_bytes(&untagged));
+        assert_ne!(hash_cbor_bytes(&[0xf4]), hash_cbor_bytes(&[0xf5])); // false vs true
+        assert_ne!(hash_cbor_bytes(&[0xf6]), hash_cbor_bytes(&[0xf8, 0x20])); // null vs simple(32)
+
+        // Empty, malformed, forged-length, ill-formed simple (<32), and over-nested CBOR
+        // fall back cleanly to raw xxh3_128.
+        assert_eq!(hash_cbor_bytes(&[]), xxh3_128(b""));
+        let malformed = vec![0xa2, 0x61, b'a'];
+        assert_eq!(hash_cbor_bytes(&malformed), xxh3_128(&malformed));
+        let bad_simple = vec![0xf8, 0x10];
+        assert_eq!(hash_cbor_bytes(&bad_simple), xxh3_128(&bad_simple));
+        let forged_arr = vec![0x9a, 0x00, 0x01, 0x00, 0x00];
+        assert_eq!(hash_cbor_bytes(&forged_arr), xxh3_128(&forged_arr));
+        let forged_map = vec![0xba, 0x00, 0x01, 0x00, 0x00];
+        assert_eq!(hash_cbor_bytes(&forged_map), xxh3_128(&forged_map));
+        let mut too_deep = vec![0x81; MAX_CBOR_DEPTH + 2];
+        too_deep.push(0x00);
+        assert_eq!(hash_cbor_bytes(&too_deep), xxh3_128(&too_deep));
+
+        // Exercise MAP_TY / SLICE_TY path through AttrHasher::populate.
+        let ser_rb = make_attr_batch(vec![
+            (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0, 1]))),
+            (
+                consts::ATTRIBUTE_KEY,
+                Arc::new(StringArray::from(vec!["m", "m"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Map as u8,
+                    AttributeValueType::Map as u8,
+                ])),
+            ),
+            (
+                consts::ATTRIBUTE_SER,
+                Arc::new(BinaryArray::from(vec![
+                    Some(map_ab.as_slice()),
+                    Some(map_ba.as_slice()),
+                ])),
+            ),
+        ]);
+        let mut hasher = AttrHasher::default();
+        hasher.populate::<UInt16Type>(Some(&ser_rb)).expect("ser");
+        assert_eq!(hasher.get(0), hasher.get(1));
+    }
 }
