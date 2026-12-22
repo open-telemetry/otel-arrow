@@ -1,0 +1,100 @@
+// Experimental synchronous WASI P2 WIT contract for RFC #5243 prototype.
+//
+// Kept separate from `wasm-guest-sdk/wit/plugin.wit` so the existing async
+// `kernel-processor` world (0.2.0) remains untouched while prototyping.
+// Neither world grants a `pdata` handle or host-service callbacks; the host
+// maps returned vectors back to selected row indices by position.
+
+package otel:otap-dataflow-operator@0.1.0;
+
+/// Error returned by an operator entry point. The host treats every error as
+/// fail-closed for the current batch (never forwarding partial or unedited
+/// output).
+interface types {
+    variant operator-error {
+        invalid-config(string),
+        invalid-input(string),
+        state-limit-exceeded,
+        failed(string),
+    }
+}
+
+/// Vectorized synchronous operator over selected `NumberDataPoints` rows.
+///
+/// The guest never receives or returns `row-indices`; every vector in
+/// `number-point-output` aligns positionally with `number-point-slice`.
+interface number-point-operator {
+    use types.{operator-error};
+
+    record number-point-slice {
+        series-hash-lo: list<u64>,
+        series-hash-hi: list<u64>,
+        time-unix-nano: list<s64>,
+        /// 0 = i64 (signed bits in `value-bits`), 1 = f64 (IEEE-754 bits).
+        value-kind: list<u8>,
+        value-bits: list<u64>,
+    }
+
+    record number-point-output {
+        keep: option<list<bool>>,
+        start-time-unix-nano: option<list<s64>>,
+        value-kind: option<list<u8>>,
+        /// Adjusted values (for `apply-direct`) or baselines (for `apply-baselines`).
+        value-bits: option<list<u64>>,
+    }
+
+    initialize: func(config-json: string) -> result<_, operator-error>;
+
+    /// Compute adjusted values and start times inside WASM (baseline model).
+    apply-direct: func(batch: number-point-slice) -> result<number-point-output, operator-error>;
+
+    /// Compute keep mask, start times, and baseline values for native Arrow subtraction.
+    apply-baselines: func(batch: number-point-slice) -> result<number-point-output, operator-error>;
+}
+
+/// Synchronous operator for byte-range edits on prefiltered log strings,
+/// modeled on AaronRM/otel-arrow#4.
+interface string-edit-operator {
+    use types.{operator-error};
+
+    enum value-target {
+        body,
+        record-attribute,
+    }
+
+    record selected-value {
+        /// Opaque per-call ID assigned by the host; never reused in a call.
+        id: u64,
+        target: value-target,
+        /// Read-only attribute key; `none` for bodies.
+        key: option<string>,
+        text: string,
+    }
+
+    variant replacement {
+        text(string),
+        /// Printable ASCII byte (0x20..=0x7E) repeated over the edited byte range.
+        mask(u8),
+    }
+
+    /// Non-empty UTF-8 byte range `[start, end)` in `selected-value.text`.
+    record value-edit {
+        id: u64,
+        start: u32,
+        end: u32,
+        replacement: replacement,
+    }
+
+    initialize: func(config-json: string) -> result<_, operator-error>;
+
+    /// Return sorted, non-overlapping edits over `values`.
+    apply-strings: func(values: list<selected-value>) -> result<list<value-edit>, operator-error>;
+}
+
+world number-point-udo {
+    export number-point-operator;
+}
+
+world string-edit-udo {
+    export string-edit-operator;
+}
