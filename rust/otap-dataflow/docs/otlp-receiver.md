@@ -307,6 +307,39 @@ copies of these dimensions are emitted.
 The receiver uses a `protocols` structure to configure gRPC and/or HTTP endpoints.
 At least one protocol must be configured.
 
+### Local TLS Identity Validation
+
+Set `strict_identity_validation: true` inside a protocol's `tls` block to check
+the local leaf certificate's validity dates, signing key usage, and server
+authentication extended key usage before activation. Strict validation also
+rejects legacy X.509 v1/v2 certificates, which cannot carry these usage
+extensions:
+
+```yaml
+tls:
+  cert_file: /certs/server.crt
+  key_file: /certs/server.key
+  strict_identity_validation: true
+```
+
+The option defaults to `false` to preserve existing certificate acceptance.
+It works with file-backed and inline PEM identities, without requiring
+Kubernetes, a particular operator, or a certificate provider. Invalid initial
+identities fail startup; rejected reload candidates leave the accepted identity
+in place and can be retried. Active identities are not disabled automatically
+when they expire.
+
+The shared exporter TLS configuration supports the same option, checking client
+authentication usage instead. OpAMP, OAuth2 token clients, and HTTPS proxy TLS
+also honor the opt-in. The independent admin HTTP client rejects it as
+unsupported. Peer certificate chain/trust verification is unchanged.
+
+With the option disabled (the default), identities that strict validation would
+reject are still accepted, and a warning is logged. A file-backed server whose
+certificate and private key do not match still starts as before, with a warning.
+A reload never replaces the active identity with a pair proven not to match.
+Coherent file reloads do not depend on this option.
+
 ### Minimal Configuration (gRPC only)
 
 ```yaml
