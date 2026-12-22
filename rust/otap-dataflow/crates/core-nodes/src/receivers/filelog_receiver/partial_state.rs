@@ -27,21 +27,20 @@ pub(crate) struct Partial {
     pub(crate) continuing: bool,
 }
 
-/// Source history includes multiline lookahead and decoder/frontier slack.
-pub(super) fn history_bytes(lookahead_bytes: usize) -> Option<usize> {
-    // UTF-16 source uses at most two bytes per decoded line byte.
-    lookahead_bytes.checked_mul(2)?.checked_add(136)
+/// Source history includes raw source-byte lookahead and decoder/frontier slack.
+pub(super) fn history_bytes(source_lookahead_bytes: usize) -> Option<usize> {
+    source_lookahead_bytes.checked_add(136)
 }
 
 /// One complete reservation, including the continuity window and inline state.
 pub(super) fn slot_bytes(
     payload: usize,
     read_bytes: usize,
-    lookahead_bytes: usize,
+    source_lookahead_bytes: usize,
 ) -> Option<usize> {
     payload
         .checked_add(read_bytes)?
-        .checked_add(history_bytes(lookahead_bytes)?)?
+        .checked_add(history_bytes(source_lookahead_bytes)?)?
         .checked_add(64 + size_of::<Partial>())
         .filter(|n| *n <= isize::MAX as usize)
 }

@@ -21,14 +21,19 @@ pub(crate) enum FramingConfig {
 
 impl FramingConfig {
     fn history_bytes(&self) -> Result<usize, Fault> {
-        partial_state::history_bytes(self.lookahead_bytes()).ok_or(Fault::Configuration)
+        partial_state::history_bytes(self.lookahead_bytes()?).ok_or(Fault::Configuration)
     }
 
-    fn lookahead_bytes(&self) -> usize {
+    fn lookahead_bytes(&self) -> Result<usize, Fault> {
         match self {
-            Self::Line(_) => 0,
-            Self::Multiline(c, _) => c.line.max_line_bytes,
-            Self::Reassembler(f) => f.lookahead_bytes(),
+            Self::Line(_) => Ok(0),
+            // UTF-16 source uses at most two raw bytes per decoded line byte.
+            Self::Multiline(c, _) => c
+                .line
+                .max_line_bytes
+                .checked_mul(2)
+                .ok_or(Fault::Configuration),
+            Self::Reassembler(f) => Ok(f.lookahead_bytes()),
         }
     }
 
@@ -38,7 +43,7 @@ impl FramingConfig {
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Reassembler(f) => f.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
         };
-        partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes())
+        partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes()?)
             .ok_or(Fault::Configuration)
     }
 

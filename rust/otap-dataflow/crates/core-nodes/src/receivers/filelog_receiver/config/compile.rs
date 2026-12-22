@@ -701,7 +701,13 @@ impl Config {
         let lookahead = if let Some(r) = reassembler {
             r.lookahead_bytes()
         } else if grouping.is_some() {
-            line.max_line_bytes
+            // UTF-16 source uses at most two raw bytes per decoded line byte.
+            line.max_line_bytes.checked_mul(2).ok_or_else(|| {
+                ConfigError::new(
+                    "limits.max_partial_state_bytes",
+                    "complete partial-state slot exceeds target allocation range",
+                )
+            })?
         } else {
             0
         };

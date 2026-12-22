@@ -69,9 +69,12 @@ pub trait FormatReassemblerFactory: Debug + Send + Sync {
     /// charged against partial-state slot admission.
     fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError>;
 
-    /// Extra lookahead bytes the receiver must retain in its source history
-    /// window so it can compute committed frontier windows at emitted record
-    /// boundaries without coupling the reassembler to checkpoint internals.
+    /// Extra raw source-byte lookahead the receiver must retain in its source
+    /// history window so it can compute committed frontier windows at emitted
+    /// record boundaries without coupling the reassembler to checkpoint
+    /// internals. Must cover the maximum `history_end - frame.frame_range.end`
+    /// lag (in raw source bytes, not decoded bytes) whenever a frame is emitted;
+    /// otherwise frontier lookup fails with an accounting fault.
     fn lookahead_bytes(&self) -> usize {
         0
     }
