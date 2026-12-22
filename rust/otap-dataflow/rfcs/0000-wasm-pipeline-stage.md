@@ -107,8 +107,6 @@ The following items are out of scope for this RFC:
   routing or orchestration.
 - Adding generic grouping, windowing, or reduction syntax to OPL.
 - Allowing recursive `WASM -> OPL -> WASM` execution.
-- Freezing the final string and attribute WIT schema before running a prototype
-  on a log-redaction workload.
 - Supporting asynchronous WASI P3 operator exports in the first milestone.
 - Defining receiver, exporter, or extension plugin worlds.
 
