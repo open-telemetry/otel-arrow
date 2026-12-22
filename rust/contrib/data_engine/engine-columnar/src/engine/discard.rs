@@ -38,9 +38,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     return DiscardOutcome::KeepAll(execution_context);
                 }
                 ResolvedLogicalValue::Array { values, .. } => {
-                    // Note: All true or all false arrays should have already
-                    // folded to ResolvedLogicalValue::Single inside
-                    // execute_logical_expression.
+                    // execute_logical_expression folds uniform arrays to
+                    // Single, so this mask mixes kept and dropped rows.
                     debug_assert!(values.true_count() != values.len());
                     debug_assert!(values.false_count() != values.len());
 
