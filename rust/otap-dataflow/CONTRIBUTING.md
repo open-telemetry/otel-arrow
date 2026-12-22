@@ -28,6 +28,34 @@ the full check path, likely because many of the longest tests are concentrated
 in a few large integration-style binaries, so the extra runner orchestration did
 not offset the limited parallelism gains.
 
+## Engine conformance
+
+Use [conformance checks](docs/conformance/README.md) alongside
+`cargo xtask check` when a change affects what operators can configure or
+observe. From `rust/otap-dataflow`, run `cargo xtask conformance` with the
+options that match the change.
+
+| Change | Recommended check |
+| --- | --- |
+| Add a pipeline node or pipeline extension | Add a [live fixture](crates/conformance/fixtures/README.md#add-or-update-coverage) that makes add, change and removal observable. Run it with `--component` and the full URN. |
+| Modify an existing component | Use its URN, for example `--component urn:otel:processor:retry`. Check which operations and scenarios ran. |
+| Change the controller or rollout logic | Run the full suite without options for observer continuity, rejected updates and rollback across the engine. |
+| Change user-facing configuration | Use `--component` for a node or the full suite for engine settings. Extend the [released inputs](docs/conformance/README.md#released-configurations) where needed. Exercise changed defaults in a running pipeline. |
+| Change telemetry or its use in the dashboard | Run `--check semconv` for declarations and `--check embedded-ui` for dashboard inputs. Compare the [signal catalog](docs/conformance/telemetry-signals.yaml) with what the UI reads. |
+| Change delivery, routing or shutdown | Select a [behavior scenario](docs/conformance/README.md#yaml-behavior-checks), for example `--check retry-recovery`. |
+| Fix a regression | Where practical, reproduce the failure before the fix and retain the case at the [smallest suitable layer](docs/testing-guide.md#when-to-use-what). |
+| Change an expectation | Describe the old and new behavior, why the change is necessary and how affected users can migrate. |
+
+For changes spanning components, compare coverage with the PR's base branch.
+For example, `cargo xtask conformance --base origin/main` runs the full suite
+and flags lost coverage relative to your local copy of `origin/main`.
+
+If a component has no live fixture yet, document the missing setup and
+expected observation in [prerequisites.yaml](crates/conformance/fixtures/prerequisites.yaml).
+The comparison still flags a new pipeline component without a fixture.
+For an existing fixture, declare environment requirements in its `requires`
+field instead.
+
 ## Runtime responsiveness
 
 Changes to pipeline hot paths must preserve progress for other tasks on the
