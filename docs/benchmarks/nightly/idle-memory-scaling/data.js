@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797903880826,
+  "lastUpdate": 1797956301094,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -7068,6 +7068,82 @@ window.BENCHMARK_DATA = {
             "value": 41.41,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=42.1 MiB, error=1.6%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "albertlockett",
+            "username": "albertlockett",
+            "email": "a.lockett@f5.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1cf1b1f897f7b6ce285e433bd97ca48e20a450c3",
+          "message": "fix(query-engine): assign transport header value to resource attrs (#5186)\n\n# Change summary\n\nFix issue where there's an error assigning transport header value to\nnon-root attribute using query-engine.\n\nThe issue was related to planner thinking the value returned from the\nmetadata access function could have a cardinality greater than part of\nthe root signal batch, but this is not true! the value would be the same\nfor all rows, effectively it's a scalar, so we identify the scope as\nsuch as suggested in the linked issue.\n\n## Related issue\n\n<!--We highly recommend correlation of every PR to an issue-->\n\n* Closes #5185\n\n## Validation\n\nunit test\n\n<!--How did you confirm your change has the intended effect?-->\n\n## User-facing changes\nno\n\n<!--\nDescribe the impact, or write `None`.\nUser-facing changes require a `.chloggen/*.yaml` entry. If no entry is\nneeded,\ninclude `chore` in the PR title. Documentation-only changes are exempt.\n-->",
+          "timestamp": "2026-12-22T04:14:10Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/1cf1b1f897f7b6ce285e433bd97ca48e20a450c3"
+        },
+        "date": 1797956300038,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.6,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.85,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9987,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.84,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.4 MiB, error=2.7%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.15,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.3 MiB, error=1.0%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 16.41,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.0 MiB, error=3.6%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.76,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.4 MiB, error=1.7%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.2,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.2 MiB, error=0.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.78,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.8 MiB, error=0.0%"
           }
         ]
       }
