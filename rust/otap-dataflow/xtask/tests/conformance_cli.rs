@@ -30,9 +30,21 @@ fn conformance_is_the_advertised_entry_point() {
             assert!(help.contains("tag"));
             assert!(help.contains("commit SHA"));
         }
-        assert!(usage.contains("--check embedded-ui"));
-        assert!(usage.contains("--check retry-recovery"));
-        assert!(usage.contains("--check semconv"));
+        assert!(usage.contains("--check ID"));
+        if args == ["conformance", "--help"] {
+            for id in [
+                "embedded-ui",
+                "retry-recovery",
+                "wire-fidelity",
+                "backpressure-fanout",
+                "backpressure-type-router",
+                "backpressure-content-router",
+                "finite-id-drain",
+                "semconv",
+            ] {
+                assert!(help.contains(&format!("--check {id}")));
+            }
+        }
     }
 }
 

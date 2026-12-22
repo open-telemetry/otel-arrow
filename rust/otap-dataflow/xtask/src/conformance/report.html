@@ -73,8 +73,8 @@
 {% set dashboard = dashboard|default({}) %}
 {% set dashboard_only = checks|length == 1 and checks[0].name == 'embedded-ui' %}
 {% set registry_only = checks|length == 1 and checks[0].name == 'semconv' %}
-{% set retry_only = checks|length == 1 and checks[0].name == 'retry-recovery' %}
-{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Retry recovery' if retry_only else 'Semantic-convention preflight' if registry_only else 'Engine conformance' %}
+{% set standalone = checks[0].name|replace('-', ' ')|capitalize if checks|length == 1 else '' %}
+{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Semantic-convention preflight' if registry_only else standalone or 'Engine conformance' %}
 {% set gaps = checks|selectattr('gap')|list %}
 <!doctype html>
 <html lang="en">

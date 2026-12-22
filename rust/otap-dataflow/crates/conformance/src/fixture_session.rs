@@ -28,7 +28,7 @@ pub(super) fn output_path(dir: &Path, prefix: &str) -> std::path::PathBuf {
     ))
 }
 
-fn pipeline(port: u16, dir: &Path, name: &str) -> Result<Value> {
+pub(super) fn pipeline(port: u16, dir: &Path, name: &str) -> Result<Value> {
     let template = serde_yaml::from_str(include_str!("../fixtures/baseline-pipeline.yaml"))?;
     super::fixtures::rendered(
         &template,
@@ -60,6 +60,41 @@ impl ReservedPort {
     }
 }
 
+/// An independent syslog pipeline must still serve through its original generation.
+pub(super) struct Observer {
+    port: u16,
+    generation: u64,
+}
+
+impl Observer {
+    pub(super) async fn attach(engine: &EngineSession, port: u16) -> Result<Self> {
+        let generation = engine
+            .details("default", "observer")
+            .await?
+            .active_generation
+            .context("missing observer generation")?;
+        Ok(Self { port, generation })
+    }
+
+    pub(super) async fn verify(
+        &self,
+        engine: &EngineSession,
+        dir: &Path,
+        marker: &str,
+    ) -> Result<()> {
+        syslog::assert_delivery(self.port, dir, "observer", marker, None).await?;
+        ensure!(
+            engine
+                .details("default", "observer")
+                .await?
+                .active_generation
+                == Some(self.generation),
+            "observer changed generation at {marker}"
+        );
+        Ok(())
+    }
+}
+
 /// A running engine with a target pipeline (`main`) and an independent `observer`.
 /// The validation crate owns engine startup and shutdown. This session owns the
 /// fixture's files, ports and baseline configuration for the lifetime of the probes.
@@ -67,8 +102,7 @@ pub(super) struct FixtureSession {
     pub(super) engine: EngineSession,
     pub(super) directory: tempfile::TempDir,
     pub(super) input: u16,
-    observer: u16,
-    generation: u64,
+    observer: Observer,
     pub(super) original: Value,
     pub(super) add_listener: ReservedPort,
     pub(super) change_listener: ReservedPort,
@@ -170,18 +204,13 @@ impl FixtureSession {
             &[("default", "main", 1), ("default", "observer", 1)],
         )
         .await?;
-        let generation = engine
-            .details("default", "observer")
-            .await?
-            .active_generation
-            .context("missing observer generation")?;
+        let observer = Observer::attach(&engine, observer).await?;
         let original = serde_json::to_value(engine.details("default", "main").await?.pipeline)?;
         let session = Self {
             engine,
             directory: temp,
             input,
             observer,
-            generation,
             original,
             add_listener,
             change_listener,
@@ -221,17 +250,9 @@ impl FixtureSession {
 
     /// Require a fresh delivery from the observer and the generation recorded at startup.
     pub(super) async fn observer(&self, marker: &str) -> Result<()> {
-        self.probe(self.observer, "observer", &self.marker(marker), None)
-            .await?;
-        ensure!(
-            self.engine
-                .details("default", "observer")
-                .await?
-                .active_generation
-                == Some(self.generation),
-            "observer changed generation at {marker}"
-        );
-        Ok(())
+        self.observer
+            .verify(&self.engine, self.directory.path(), &self.marker(marker))
+            .await
     }
 
     /// Submit a replacement for `main` and probe the observer after submission and again after commit.

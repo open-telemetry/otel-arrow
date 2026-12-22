@@ -6,6 +6,8 @@ From `rust/otap-dataflow`, run the candidate on your working tree:
 cargo xtask conformance --open
 cargo xtask conformance --check semconv
 cargo xtask conformance --check retry-recovery
+cargo xtask conformance --check wire-fidelity
+cargo xtask conformance --check backpressure-fanout
 cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
@@ -220,6 +222,22 @@ timing and operator migration instructions in the change.
 [release60]: https://github.com/open-telemetry/otel-arrow/tree/c9d3a4d507c7a2aced1148eb9a6eca9cf34b5981/rust/otap-dataflow/configs
 [release66]: https://github.com/open-telemetry/otel-arrow/tree/c65b8c8195258da5eb0742c939e641b07dc9dccf/rust/otap-dataflow/configs
 
+### YAML behavior checks
+
+Use `--check ID` to isolate any of the following deployments. Each also
+runs in the full suite and under `--component` for the listed subjects.
+The [scenario guide](../../crates/conformance/scenarios/README.md) explains
+the observations and how to add a new workload using only YAML.
+
+| Check ID | Subjects | Required observation |
+| --- | --- | --- |
+| `wire-fidelity` | OTAP exporter and receiver | Structured logs survive the gRPC hop with their IDs, typed values, ordered arrays, attributes, resource and scope. |
+| `backpressure-fanout` | Fan-out | One destination stalls. Admission pauses at the configured limit, control traffic progresses and both destinations recover every ID. |
+| `backpressure-content-router` | Content router | The matching route fills while the default stays idle. Pending logs resume without an upstream refusal. |
+| `backpressure-type-router` | Type router | The logs route fills while the metrics route stays idle. Pending logs resume without an upstream refusal. |
+| `retry-recovery` | Retry | A transient refusal is recovered with no client resend. |
+| `finite-id-drain` | Batch and durable buffer | Every ID from a buffered partial batch reaches the sink once during graceful shutdown. |
+
 ### Retry recovery
 
 The [retry recipe](../../crates/conformance/scenarios/retry-recovery.yaml)
@@ -261,5 +279,5 @@ each ID arrived exactly once in any order, and checks that the observer
 still delivers. This covers graceful shutdown of a partial batch. Crash
 recovery needs a separate scenario.
 
-Run it with either `--component urn:otel:processor:batch` or
+Run it with `--check finite-id-drain`, `--component urn:otel:processor:batch`,
 `--component urn:otel:processor:durable_buffer`, or as part of the full suite.

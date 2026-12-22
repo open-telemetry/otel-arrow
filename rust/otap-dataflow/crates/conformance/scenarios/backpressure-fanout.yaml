@@ -1,0 +1,56 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  healthy: {kind: otlp-http}
+  slow: {kind: otlp-http, behavior: hold-response}
+
+pipeline:
+  policies:
+    channel_capacity: {pdata: 8}
+    telemetry: {runtime_metrics: detailed}
+  nodes:
+    input:
+      type: receiver:otlp
+      config:
+        protocols:
+          http: {listening_addr: '{{ input_address }}', wait_for_result: true}
+    subject:
+      type: processor:fanout
+      outputs: [healthy, slow]
+      config:
+        mode: parallel
+        await_ack: all
+        max_inflight: 2
+        destinations:
+          - {port: healthy}
+          - {port: slow}
+    healthy:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ healthy.url }}', client_pool_size: 1, http: {}}
+    slow:
+      type: exporter:otlp_http
+      config: {endpoint: '{{ slow.url }}', max_in_flight: 1, client_pool_size: 1, http: {}}
+  connections:
+    - {from: input, to: subject}
+    - {from: 'subject["healthy"]', to: healthy}
+    - {from: 'subject["slow"]', to: slow}
+
+traffic:
+  protocol: otlp-http
+  signal: logs
+  records: 8
+  concurrency: 8
+  client_retries: false
+
+expect:
+  saturated:
+    - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 2}
+    - {kind: metric-value, node: subject, name: processor.fanout.throttled, equals: 1}
+    - {kind: admission-paused, node: subject}
+    - {kind: control-responsive, node: subject}
+    - {kind: no-upstream-nack}
+  recovered:
+    - {kind: accepted-records, service: slow, delivery: exactly-once}
+    - {kind: accepted-records, service: healthy, delivery: exactly-once}
+    - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 0}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::pipeline_node::otlp_payload;
 
 /// Scenario: an author changes the workload or adds a second transient refusal.
 /// Guarantees: the recipe controls the workload, while missing evidence, retries at ingress and unknown fields fail closed.
@@ -12,8 +13,15 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
         .replace("[503, 200]", "[429, 503, 200]")
         .replace("records: 1", "records: 2");
     let parsed = Recipe::parse(&extended)?;
-    assert_eq!(parsed.responses, [429, 503, 200]);
+    assert_eq!(parsed.statuses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
+    assert_eq!(
+        parsed.counters,
+        [
+            ("processor.retry.messages.recovered", 2),
+            ("processor.retry.retries.scheduled", 4),
+        ]
+    );
     for (from, to) in [
         ("client_retries: false", "client_retries: true"),
         ("same_record: true", "same_record: false"),

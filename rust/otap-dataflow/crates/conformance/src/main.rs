@@ -6,9 +6,11 @@
 //! [`plan::ExecutionPlan`] selects contracts for the whole engine or one component URN.
 //! For a component rollout, follow [`fixtures::Fixture`] from the YAML catalog into
 //! [`live::exercise`], which changes a running pipeline and observes each operation.
-//! Engine-wide scenarios such as [`dashboard`] and [`drain`] run their own deployments.
+//! [`scenario`] loads YAML workloads and dispatches the corresponding deployment checks.
+//! [`dashboard`] and [`reconfiguration`] coordinate their own engine-wide experiments.
 //! The driver writes observations as JSON. The xtask uses them for coverage and reporting.
 #![allow(clippy::print_stderr)]
+mod backpressure;
 mod dashboard;
 mod drain;
 mod fixture_session;
@@ -19,7 +21,9 @@ mod plan;
 mod reconfiguration;
 mod released;
 mod retry_recovery;
+mod scenario;
 mod tls;
+mod wire_fidelity;
 // Link the production component registrations exercised by this build.
 use otel_arrow_dfe_contrib_extensions as _;
 use otel_arrow_dfe_contrib_nodes as _;
@@ -39,7 +43,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [flag, binary, output, revision, options @ ..] = args.as_slice() else {
         anyhow::bail!(
-            "usage: conformance --binary PATH OUTPUT.json REVISION [--component FULL_URN | --check embedded-ui | --check retry-recovery] [--with PREREQUISITE]..."
+            "usage: conformance --binary PATH OUTPUT.json REVISION [--component FULL_URN | --check ID] [--with PREREQUISITE]..."
         );
     };
     ensure!(flag == "--binary", "expected --binary PATH");

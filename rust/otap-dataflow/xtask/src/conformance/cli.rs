@@ -6,10 +6,15 @@ use super::html;
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeSet, path::PathBuf};
 
-pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | --check retry-recovery | --check semconv | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
+pub(super) const HELP: &str = r"cargo xtask conformance [--check ID | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
   Run the registry preflight and native pipeline suite on the current working tree.
   --check embedded-ui observes the dashboard's YAML signal catalog against a deployed engine.
   --check retry-recovery verifies that a deployed retry processor recovers a refused OTLP log.
+  --check wire-fidelity compares structured log records across the OTAP wire.
+  --check backpressure-fanout stalls one destination and verifies delivery to both.
+  --check backpressure-content-router checks admission on a blocked content route.
+  --check backpressure-type-router blocks the logs route while the metrics route stays idle.
+  --check finite-id-drain checks admitted log IDs across graceful shutdown.
   --check semconv compares the registry with production Rust declarations without building or running the engine.
   --component FULL_URN checks one factory, its released configurations, deployed scenarios and coverage gaps.
   --base REF compares live rollout coverage, including uncommitted changes, with a local Git revision.
@@ -54,12 +59,14 @@ pub(super) fn parse(args: &[String]) -> Result<Options> {
                 ensure!(opt.check.is_none(), "select one --check");
                 opt.check = Some(match value()?.as_str() {
                     "semconv" => Check::Semconv,
-                    id if otel_arrow_dfe_conformance_model::Scenario::standalone(id).is_some() => {
+                    id if otel_arrow_dfe_conformance_model::catalog()?
+                        .get(id)
+                        .and_then(|check| check.scenario)
+                        .is_some_and(|s| s.standalone()) =>
+                    {
                         Check::Deployment(id.to_owned())
                     }
-                    _ => bail!(
-                        "expected --check embedded-ui, --check retry-recovery or --check semconv"
-                    ),
+                    id => bail!("unknown --check {id}. See cargo xtask conformance --help"),
                 });
             }
             "--component" => ensure!(
