@@ -469,6 +469,7 @@ impl LogsBodyBuilder {
         if let Some(nulls) = &nulls
             && nulls.null_count() == len
         {
+            self.any_values_builder.clear_finished_string_entries();
             return None;
         }
 
@@ -865,6 +866,22 @@ mod test {
         let _ = finish_and_reset(&mut fresh, &unique(LARGE));
         fresh = LogsRecordBatchBuilder::new();
         assert_reserved(&finish_and_reset(&mut fresh, &small), false);
+    }
+
+    /// Scenario: One builder finishes a high-cardinality batch and then an all-null batch before it is reset.
+    /// Guarantees: The next batch is sized from the all-null batch, not from the older distinct count.
+    #[test]
+    fn all_null_batch_clears_earlier_reservation() {
+        const LARGE: usize = 5000;
+        let mut builder = LogsRecordBatchBuilder::new();
+        append(&mut builder, &unique(LARGE));
+        let _ = builder.finish().unwrap();
+        let batch = finish_and_reset(&mut builder, &[Body::Null, Body::Null]);
+        assert!(batch.column_by_name(consts::BODY).is_none());
+
+        let (keys, offsets, _) = capacities(&finish_and_reset(&mut builder, &unique(1)));
+        assert!(keys < LARGE, "{keys} keys");
+        assert!(offsets < LARGE, "{offsets} offsets");
     }
 
     /// Scenario: A batch fills the u16 key space, and the next one exceeds it by one distinct value.

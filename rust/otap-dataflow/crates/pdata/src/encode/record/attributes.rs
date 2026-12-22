@@ -340,6 +340,12 @@ impl AnyValuesRecordsBuilder {
         self.finished_string_entries
     }
 
+    /// Forget the last finished dictionary, for callers that discard a batch without
+    /// calling [`Self::finish`].
+    pub(crate) fn clear_finished_string_entries(&mut self) {
+        self.finished_string_entries = 0;
+    }
+
     /// Size the string dictionary for about `entries` distinct values when it is first needed.
     pub(crate) fn set_string_entries_hint(&mut self, entries: u16) {
         self.string_value.set_entries_hint(entries);

@@ -203,6 +203,8 @@ where
         constructor_args: T,
         entries_hint: usize,
     ) -> Self {
+        let entries_hint = entries_hint.min(usize::from(options.max_cardinality));
+
         // choose the default dictionary index type to be the smallest that can
         // hold the min cardinality
         let variant = if options.min_cardinality <= u8::MAX.into() {
@@ -968,6 +970,33 @@ mod test {
             matches!(result.unwrap_err(), DictionaryBuilderError::DictOverflow),
             "Expected a DictOverflow error"
         );
+    }
+
+    /// Scenario: A u16-keyed binary dictionary limited to 2,000 values is created with a `usize::MAX` entries hint.
+    /// Guarantees: The reservation is clamped to the cardinality limit, and the dictionary still accepts exactly that many distinct values.
+    #[test]
+    fn oversized_entries_hint_is_clamped_to_max_cardinality() {
+        let max_cardinality = 2000;
+        let mut dict_builder = AdaptiveDictionaryBuilder::<
+            BinaryDictionaryBuilder<UInt8Type>,
+            BinaryDictionaryBuilder<UInt16Type>,
+        >::with_entries_hint(
+            &DictionaryOptions {
+                max_cardinality,
+                min_cardinality: u16::MAX,
+            },
+            (),
+            usize::MAX,
+        );
+
+        for i in 0..max_cardinality {
+            let index = dict_builder.append_slice(&i.to_le_bytes()).unwrap();
+            assert_eq!(index, usize::from(i));
+        }
+        assert!(matches!(
+            dict_builder.append_slice(&max_cardinality.to_le_bytes()),
+            Err(DictionaryBuilderError::DictOverflow)
+        ));
     }
 
     #[test]
