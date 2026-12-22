@@ -4,5 +4,5 @@ note: Add configurable Wasmtime epoch interruption execution guard to wasm-host.
 issues: [2973, 3227]
 subtext: >-
   Adds ExecutionGuard (fuel default, epoch opt-in) to WasmProcessorConfig with
-  an RAII background epoch ticker thread, cutting cold WASM compile + instantiate
-  overhead by ~20% when epoch interruption is selected.
+  a shared lazy background epoch ticker thread, cutting cold WASM compile +
+  instantiate overhead by ~20% when epoch interruption is selected.
