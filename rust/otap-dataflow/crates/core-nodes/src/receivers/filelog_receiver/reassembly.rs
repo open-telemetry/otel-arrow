@@ -53,7 +53,11 @@ pub struct ReassemblyFailure {
 ///
 /// Implementations stay decoupled from file discovery, descriptors, batching,
 /// and checkpoint I/O so the same reassembler logic can be reused across
-/// formats and future stream receivers.
+/// formats and future stream receivers. `Send + Sync` is required because
+/// `CompiledConfig` transfers to the blocking read/checkpoint worker thread
+/// (`Send + 'static`) and `Scheduler::from_inputs` clones an `Arc` handle from
+/// `&ValidatedInputs`; implementations must expose immutable factory metadata
+/// without cross-thread mutable state.
 pub trait FormatReassemblerFactory: Debug + Send + Sync {
     /// Stable format-reassembler profile metadata bound into the checkpoint
     /// framing-profile digest so enabling or changing reassembly prevents
@@ -90,11 +94,13 @@ pub trait FormatReassemblerFactory: Debug + Send + Sync {
 
 /// Per-source stateful format-level reassembler.
 ///
-/// Consumes source bytes in bounded steps and emits complete (or bounded
+/// Instances are constructed and driven exclusively on the single synchronous
+/// read/checkpoint worker thread, so `Send` is not required. Consumes source
+/// bytes in bounded steps and emits complete (or bounded
 /// split/truncated/idle/EOF) logical `RecordFrame`s whose `frame_range`
 /// covers the contributing source bytes. Source progress, retries, multiline
 /// composition, and Ack-gated checkpoints stay outside the reassembler.
-pub trait FormatReassembler: Send {
+pub trait FormatReassembler {
     /// Advance reassembly with fresh source bytes starting at `offset` (or
     /// empty `input` to drain buffered output). Emits at most one frame and
     /// retains no borrowed reference to `input`.
