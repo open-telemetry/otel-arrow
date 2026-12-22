@@ -40,16 +40,6 @@ const LICENSE_TEXT: &str = include_str!("../LICENSE");
 /// Third-party notices, embedded at compile time from the repository root.
 const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
 
-/// Name of the allocator picked by the `cfg_select!` below. Keep the two in sync.
-fn memory_allocator_name() -> &'static str {
-    cfg_select! {
-        all(not(tarpaulin_include), feature = "dhat-heap") => { "dhat" }
-        all(not(windows), feature = "jemalloc") => { "jemalloc" }
-        feature = "mimalloc" => { "mimalloc" }
-        _ => { "system" }
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Feature guard: jemalloc + mimalloc + dhat-heap any two together should fail.
 // -----------------------------------------------------------------------------
@@ -87,6 +77,7 @@ cfg_select! {
     all(not(tarpaulin_include), feature = "dhat-heap") => {
         #[global_allocator]
         static GLOBAL: dhat::Alloc = dhat::Alloc;
+        const ALLOCATOR_NAME: &str = "dhat";
         static DHAT_PROFILER: LazyLock<Mutex<Option<Profiler>>> = LazyLock::new(|| Mutex::new(None));
 
         fn dhat_start() {
@@ -104,15 +95,19 @@ cfg_select! {
     all(not(windows), feature = "jemalloc") => {
         #[global_allocator]
         static GLOBAL: Jemalloc = Jemalloc;
+        const ALLOCATOR_NAME: &str = "jemalloc";
     }
 
     // Any platform, with `--no-default-features --features mimalloc`
     feature = "mimalloc" => {
         #[global_allocator]
         static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+        const ALLOCATOR_NAME: &str = "mimalloc";
     }
 
-    _ => {}
+    _ => {
+        const ALLOCATOR_NAME: &str = "system";
+    }
 }
 
 // Crypto provider features are mutually exclusive.
@@ -163,13 +158,17 @@ compile_error!(
      Use a different crypto provider on this platform (e.g., crypto-ring)."
 );
 
+fn system_info() -> String {
+    startup::system_info(&OTAP_PIPELINE_FACTORY, ALLOCATOR_NAME)
+}
+
 #[derive(Parser, Debug)]
 #[command(
     author,
     version,
     about,
     long_about = None,
-    after_help = startup::system_info(&OTAP_PIPELINE_FACTORY, memory_allocator_name()),
+    after_help = system_info(),
     after_long_help = concat!(
         "EXAMPLES:\n",
         "  ", env!("CARGO_BIN_NAME"), " --config file:/etc/config.yaml\n",
@@ -315,10 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Emitted before the stdout claim is known, so it cannot use stdout: a
     // record_json run must not find prose ahead of its first record.
-    eprintln!(
-        "{}",
-        startup::system_info(&OTAP_PIPELINE_FACTORY, memory_allocator_name())
-    );
+    eprintln!("{}", system_info());
 
     // Resolution precedes controller telemetry setup; keep its subscriber scoped
     // so the controller can still install its configured logging providers.
@@ -391,6 +387,18 @@ mod filelog_validate_topic;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: a user checks the engine build with short help.
+    /// Guarantees: help reports the allocator selected for this build.
+    #[test]
+    fn short_help_reports_allocator() {
+        let help = Args::try_parse_from(["df_engine", "-h"]).expect_err("short help exits early");
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(
+            help.to_string()
+                .contains(&format!("Memory allocator: {ALLOCATOR_NAME}"))
+        );
+    }
 
     /// Scenario: startup and validation parse remote-source limits with or without overrides.
     /// Guarantees: validation defaults to one attempt, startup keeps retries, and overrides reach resolution.
