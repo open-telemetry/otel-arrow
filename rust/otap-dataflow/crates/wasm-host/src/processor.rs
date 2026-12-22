@@ -1139,6 +1139,85 @@ mod tests {
         );
     }
 
+    /// RAII guard that kills and reaps a watchdog child process if it is still
+    /// running when the guard drops (on timeout or early panic).
+    struct ChildProcessGuard(Option<std::process::Child>);
+
+    impl Drop for ChildProcessGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Run `body` inside a child copy of the current test binary bounded by an
+    /// independent wall-clock deadline.
+    ///
+    /// Synchronous infinite Wasm loops never yield back to the Rust executor if
+    /// epoch interruption or ticker advancement regresses, so an in-executor
+    /// timeout cannot fire. Running the test body in a child process lets the
+    /// parent enforce a hard wall-clock bound, kill and reap a hung child, and
+    /// verify via a sentinel file that the target test actually executed.
+    fn run_with_process_watchdog(
+        child_env: &str,
+        test_name: &str,
+        timeout: Duration,
+        body: impl FnOnce(),
+    ) {
+        if let Some(sentinel) = std::env::var_os(child_env) {
+            body();
+            std::fs::write(sentinel, b"ok").expect("write watchdog completion sentinel");
+            return;
+        }
+
+        let sentinel_dir = tempfile::tempdir().expect("create watchdog sentinel directory");
+        let sentinel_path = sentinel_dir.path().join("done");
+        let child = std::process::Command::new(
+            std::env::current_exe().expect("current test executable path"),
+        )
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(child_env, &sentinel_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("spawn watchdog child test process");
+        let mut guard = ChildProcessGuard(Some(child));
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let status = guard
+                .0
+                .as_mut()
+                .expect("child handle")
+                .try_wait()
+                .expect("poll watchdog child process");
+            if let Some(status) = status {
+                let _ = guard.0.take();
+                assert!(
+                    status.success(),
+                    "watchdog child test `{test_name}` failed with status: {status}"
+                );
+                assert!(
+                    sentinel_path.is_file(),
+                    "watchdog child test `{test_name}` exited cleanly without running test body \
+                     (verify --exact test path)"
+                );
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                drop(guard);
+                panic!(
+                    "watchdog child test `{test_name}` exceeded {timeout:?} deadline \
+                     (epoch interruption or ticker advancement may have regressed)"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Scenario: Multiple epoch-interrupted Wasmtime engines (including a
     /// duplicate registration of the same engine) register with one
     /// `SharedEpochTicker`, unregister incrementally, and later re-register.
@@ -1149,79 +1228,87 @@ mod tests {
     /// registration restarts it lazily.
     #[test]
     fn shared_epoch_ticker_multiplexes_engines_and_exits_when_idle() {
-        fn new_epoch_engine() -> Engine {
-            let mut cfg = Config::new();
-            let _ = cfg.epoch_interruption(true);
-            Engine::new(&cfg).expect("epoch-enabled engine")
-        }
+        run_with_process_watchdog(
+            "OTAP_WASM_SHARED_TICKER_CHILD",
+            "processor::tests::shared_epoch_ticker_multiplexes_engines_and_exits_when_idle",
+            Duration::from_secs(20),
+            || {
+                fn new_epoch_engine() -> Engine {
+                    let mut cfg = Config::new();
+                    let _ = cfg.epoch_interruption(true);
+                    Engine::new(&cfg).expect("epoch-enabled engine")
+                }
 
-        fn run_spin_until_interrupt(engine: &Engine) {
-            let module = wasmtime::Module::new(
-                engine,
-                wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#)
-                    .expect("valid spin WAT"),
-            )
-            .expect("compile spin module");
-            let mut store = Store::new(engine, ());
-            store.set_epoch_deadline(2);
-            let instance =
-                wasmtime::Instance::new(&mut store, &module, &[]).expect("instantiate spin module");
-            let spin = instance
-                .get_typed_func::<(), ()>(&mut store, "spin")
-                .expect("spin export");
-            let err = spin
-                .call(&mut store, ())
-                .expect_err("spinning guest must trap on epoch deadline");
-            assert_eq!(
-                err.downcast_ref::<wasmtime::Trap>(),
-                Some(&wasmtime::Trap::Interrupt),
-                "expected Trap::Interrupt, got: {err:#}"
-            );
-        }
+                fn run_spin_until_interrupt(engine: &Engine) {
+                    let module = wasmtime::Module::new(
+                        engine,
+                        wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#)
+                            .expect("valid spin WAT"),
+                    )
+                    .expect("compile spin module");
+                    let mut store = Store::new(engine, ());
+                    store.set_epoch_deadline(2);
+                    let instance = wasmtime::Instance::new(&mut store, &module, &[])
+                        .expect("instantiate spin module");
+                    let spin = instance
+                        .get_typed_func::<(), ()>(&mut store, "spin")
+                        .expect("spin export");
+                    let err = spin
+                        .call(&mut store, ())
+                        .expect_err("spinning guest must trap on epoch deadline");
+                    assert_eq!(
+                        err.downcast_ref::<wasmtime::Trap>(),
+                        Some(&wasmtime::Trap::Interrupt),
+                        "expected Trap::Interrupt, got: {err:#}"
+                    );
+                }
 
-        let ticker = Arc::new(SharedEpochTicker::new(Duration::from_millis(5)));
-        let engine_a = new_epoch_engine();
-        let engine_b = new_epoch_engine();
+                let ticker = Arc::new(SharedEpochTicker::new(Duration::from_millis(5)));
+                let engine_a = new_epoch_engine();
+                let engine_b = new_epoch_engine();
 
-        assert_eq!(ticker.spawn_count(), 0);
-        let guard_a = ticker.register(&engine_a).expect("register engine A");
-        let guard_b1 = ticker.register(&engine_b).expect("register engine B");
-        let guard_b2 = ticker
-            .register(&engine_b)
-            .expect("register duplicate engine B");
-        assert_eq!(
-            ticker.spawn_count(),
-            1,
-            "multiple engines must share a single ticker thread"
+                assert_eq!(ticker.spawn_count(), 0);
+                let guard_a = ticker.register(&engine_a).expect("register engine A");
+                let guard_b1 = ticker.register(&engine_b).expect("register engine B");
+                let guard_b2 = ticker
+                    .register(&engine_b)
+                    .expect("register duplicate engine B");
+                assert_eq!(
+                    ticker.spawn_count(),
+                    1,
+                    "multiple engines must share a single ticker thread"
+                );
+                assert_eq!(
+                    ticker.active_engine_count(),
+                    2,
+                    "duplicate registrations of the same engine must be ref-counted"
+                );
+
+                run_spin_until_interrupt(&engine_a);
+                run_spin_until_interrupt(&engine_b);
+
+                // Dropping engine A and one ref for engine B must keep engine B
+                // ticking on the same background thread.
+                drop(guard_a);
+                drop(guard_b2);
+                assert_eq!(ticker.active_engine_count(), 1);
+                assert_eq!(ticker.spawn_count(), 1);
+                run_spin_until_interrupt(&engine_b);
+
+                // Dropping the final guard must allow the ticker thread to exit
+                // cleanly.
+                drop(guard_b1);
+                assert_eq!(ticker.active_engine_count(), 0);
+                ticker.join_when_idle();
+
+                // A later registration must lazily restart the ticker thread.
+                let guard_c = ticker.register(&engine_a).expect("re-register engine A");
+                assert_eq!(ticker.spawn_count(), 2);
+                run_spin_until_interrupt(&engine_a);
+                drop(guard_c);
+                ticker.join_when_idle();
+            },
         );
-        assert_eq!(
-            ticker.active_engine_count(),
-            2,
-            "duplicate registrations of the same engine must be ref-counted"
-        );
-
-        run_spin_until_interrupt(&engine_a);
-        run_spin_until_interrupt(&engine_b);
-
-        // Dropping engine A and one ref for engine B must keep engine B ticking
-        // on the same background thread.
-        drop(guard_a);
-        drop(guard_b2);
-        assert_eq!(ticker.active_engine_count(), 1);
-        assert_eq!(ticker.spawn_count(), 1);
-        run_spin_until_interrupt(&engine_b);
-
-        // Dropping the final guard must allow the ticker thread to exit cleanly.
-        drop(guard_b1);
-        assert_eq!(ticker.active_engine_count(), 0);
-        ticker.join_when_idle();
-
-        // A later registration must lazily restart the ticker thread.
-        let guard_c = ticker.register(&engine_a).expect("re-register engine A");
-        assert_eq!(ticker.spawn_count(), 2);
-        run_spin_until_interrupt(&engine_a);
-        drop(guard_c);
-        ticker.join_when_idle();
     }
 
     /// Scenario: The host deadline races an operation that never completes,
@@ -1463,46 +1550,55 @@ mod tests {
     /// `process` while configured with `ExecutionGuard::Epoch`.
     /// Guarantees: The background epoch ticker interrupts the guest with
     /// `Trap::Interrupt`, poisons the instance, reclaims the input pdata
-    /// resource, and rejects subsequent process calls.
+    /// resource, and rejects subsequent process calls, all bounded by an
+    /// independent child-process watchdog.
     #[test]
     fn runaway_guest_is_interrupted_by_epoch_guard_and_poisons_the_instance() {
-        let fixture = spinning_plugin_fixture();
-        let controller_ctx = ControllerContext::new(
-            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
-        );
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
-        let mut processor = WasmProcessor::from_path_with_guard(
-            &fixture.path().to_path_buf(),
-            None,
-            "epoch-spin-test".to_string(),
-            WasmProcessorAllMetrics::new(&pipeline_ctx),
-            Duration::from_millis(100),
-            ExecutionGuard::Epoch,
-        )
-        .expect("a spinning guest still initializes cleanly under epoch guard");
-        assert!(!processor.poisoned);
+        run_with_process_watchdog(
+            "OTAP_WASM_EPOCH_SPIN_CHILD",
+            "processor::tests::runaway_guest_is_interrupted_by_epoch_guard_and_poisons_the_instance",
+            Duration::from_secs(20),
+            || {
+                let fixture = spinning_plugin_fixture();
+                let controller_ctx = ControllerContext::new(
+                    otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+                );
+                let pipeline_ctx =
+                    controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+                let mut processor = WasmProcessor::from_path_with_guard(
+                    &fixture.path().to_path_buf(),
+                    None,
+                    "epoch-spin-test".to_string(),
+                    WasmProcessorAllMetrics::new(&pipeline_ctx),
+                    Duration::from_millis(100),
+                    ExecutionGuard::Epoch,
+                )
+                .expect("a spinning guest still initializes cleanly under epoch guard");
+                assert!(!processor.poisoned);
 
-        let error = futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
-            .expect_err("an endless guest loop must trap under epoch guard");
-        assert_eq!(
-            error.downcast_ref::<wasmtime::Trap>(),
-            Some(&wasmtime::Trap::Interrupt),
-            "the guest should be stopped by the epoch guard, got: {error:#}"
-        );
-        assert!(
-            processor.poisoned,
-            "an epoch-interrupted instance must be marked unusable"
-        );
-        assert!(
-            processor.store.data().table.is_empty(),
-            "epoch interruption must reclaim the input pdata resource"
-        );
+                let error =
+                    futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+                        .expect_err("an endless guest loop must trap under epoch guard");
+                assert_eq!(
+                    error.downcast_ref::<wasmtime::Trap>(),
+                    Some(&wasmtime::Trap::Interrupt),
+                    "the guest should be stopped by the epoch guard, got: {error:#}"
+                );
+                assert!(
+                    processor.poisoned,
+                    "an epoch-interrupted instance must be marked unusable"
+                );
+                assert!(
+                    processor.store.data().table.is_empty(),
+                    "epoch interruption must reclaim the input pdata resource"
+                );
 
-        let retry_error =
-            futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
-                .expect_err("a poisoned instance must reject later process calls");
-        assert_eq!(retry_error.to_string(), WASM_INSTANCE_POISONED);
+                let retry_error =
+                    futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+                        .expect_err("a poisoned instance must reject later process calls");
+                assert_eq!(retry_error.to_string(), WASM_INSTANCE_POISONED);
+            },
+        );
     }
 
     use otel_arrow_dfe_config::SignalType;
