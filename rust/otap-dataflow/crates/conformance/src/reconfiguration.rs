@@ -112,7 +112,7 @@ pub async fn rejected_update(engine: &Engine) -> Result<()> {
     let mut committed = session.original.clone();
     committed["nodes"]["out"]["config"]["path"] =
         json!(output_path(session.directory.path(), "committed"));
-    session.rollout(&committed, "before-rejection").await?;
+    let _ = session.rollout(&committed, "before-rejection").await?;
     session
         .probe(session.input, "committed", "before-rejection", None)
         .await?;

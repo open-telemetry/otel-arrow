@@ -9,7 +9,10 @@ use otel_arrow_dfe_admin_api::{
     AdminClient, AdminEndpoint, HttpAdminClientSettings,
     engine::ProbeStatus,
     operations::OperationOptions,
-    pipelines::{PipelineDetails, PipelineRolloutState, ReconfigureOutcome, ReconfigureRequest},
+    pipelines::{
+        PipelineDetails, PipelineRolloutState, ReconfigureOutcome, ReconfigureRequest,
+        RolloutStatus,
+    },
 };
 pub use process::Engine;
 use std::{path::Path, time::Duration};
@@ -92,14 +95,15 @@ impl EngineSession {
     }
 
     /// Probe after submission, then verify convergence. A fast rollout can already
-    /// be complete by the time the callback runs.
+    /// be complete by the time the callback runs. Retain the submission receipt
+    /// for diagnostics even when the terminal rollout leaves the live summary.
     pub async fn rollout(
         &self,
         group: &str,
         id: &str,
         request: &ReconfigureRequest,
         after_submission: impl AsyncFnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<RolloutStatus> {
         let outcome = self
             .client
             .pipelines()
@@ -109,9 +113,13 @@ impl EngineSession {
             ReconfigureOutcome::Accepted(status) | ReconfigureOutcome::Completed(status) => status,
             other => bail!("{group}/{id} rollout: {other:?}"),
         };
-        after_submission().await?;
+        after_submission()
+            .await
+            .with_context(|| format!("rollout {}", status.rollout_id))?;
         self.wait_for_rollout(group, id, &status.rollout_id, request)
             .await
+            .with_context(|| format!("rollout {}", status.rollout_id))?;
+        Ok(status)
     }
 
     /// Wait for a specific accepted rollout and read back its committed topology.

@@ -152,6 +152,10 @@ resourceLogs:
               - { key: guarantee.input, value: { stringValue: add } }
 ```
 
+The examples omit the unique suffix that the runner appends to each
+injected marker to distinguish concurrent deployments. Prepared files and
+the journal contain fixed records in a private directory for each run.
+
 On change, the phase becomes `change` and the marker becomes
 `fixture-change-record`. The content router selects on the resource's
 `service.name`. The filter selects on the record's `guarantee.input`.
@@ -230,6 +234,13 @@ the baseline pipeline.
 For the reverse example, see the Kafka exporter in [fixtures.yaml](fixtures.yaml).
 The exporter is `subject`, and a Kafka receiver peer named `reader` delivers
 the exported record to `out`.
+
+For a receiver, connect the subject directly to the observed sink. If the
+receiver needs traffic, connect the input directly to its writer peer. For
+an exporter, connect the input directly to the subject. A marked-log
+expectation also needs a reader peer connected to `out`. These probes reject
+extra paths that could supply the observation independently. Autonomous
+receivers need only the output leg.
 
 For a processor, the injected input must reach `out` through `subject`.
 The runner rejects a second route that could carry the marker around the

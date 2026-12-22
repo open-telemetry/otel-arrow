@@ -7,11 +7,16 @@ use super::{
     pipeline_node,
 };
 use anyhow::{Context, Result, ensure};
+use otel_arrow_dfe_admin_api::pipelines::RolloutStatus;
+use otel_arrow_dfe_pdata::proto::opentelemetry::{
+    collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
+};
 use otel_arrow_dfe_validation::deployment::{
     Engine, EngineSession,
     syslog::{self, send},
     wait_for as until,
 };
+use prost::Message;
 use serde_json::{Value, json};
 use std::{fs, net::TcpListener, path::Path};
 use wiremock::MockServer;
@@ -183,12 +188,24 @@ impl FixtureSession {
             tls,
         };
         if header_probe.is_some() {
-            http_probe(services, input, "initial-main", None).await?;
+            http_probe(services, input, &session.marker("initial-main"), None).await?;
         } else {
-            session.probe(input, "main", "initial-main", None).await?;
+            session
+                .probe(input, "main", &session.marker("initial-main"), None)
+                .await?;
         }
         session.observer("initial-observer").await?;
         Ok(session)
+    }
+
+    /// A run-specific suffix prevents a late delivery from matching another fixture.
+    pub(super) fn marker(&self, label: &str) -> String {
+        let id = self
+            .directory
+            .path()
+            .file_name()
+            .expect("fixture directory");
+        format!("{label}-{}", id.to_string_lossy())
     }
 
     /// Send a syslog marker and wait for the expected file output and optional attribute check.
@@ -204,7 +221,8 @@ impl FixtureSession {
 
     /// Require a fresh delivery from the observer and the generation recorded at startup.
     pub(super) async fn observer(&self, marker: &str) -> Result<()> {
-        self.probe(self.observer, "observer", marker, None).await?;
+        self.probe(self.observer, "observer", &self.marker(marker), None)
+            .await?;
         ensure!(
             self.engine
                 .details("default", "observer")
@@ -217,15 +235,19 @@ impl FixtureSession {
     }
 
     /// Submit a replacement for `main` and probe the observer after submission and again after commit.
-    pub(super) async fn rollout(&self, pipeline: &Value, step: &str) -> Result<()> {
+    pub(super) async fn rollout(&self, pipeline: &Value, step: &str) -> Result<RolloutStatus> {
         let request = serde_json::from_value(json!({"pipeline":pipeline}))?;
-        self.engine
+        let receipt = self
+            .engine
             .rollout("default", "main", &request, async || {
                 self.observer(&format!("submitted-{step}")).await
             })
             .await
             .with_context(|| format!("{step} rollout"))?;
-        self.observer(&format!("after-{step}")).await
+        self.observer(&format!("after-{step}"))
+            .await
+            .with_context(|| format!("rollout {}", receipt.rollout_id))?;
+        Ok(receipt)
     }
 
     /// Reapply `main` and require a successful no-op with the same configuration and serving generation.
@@ -252,15 +274,14 @@ pub(super) async fn http_probe(
         {
             if req.method == "POST"
                 && req.url.path() == "/v1/logs"
-                && req
-                    .body
-                    .windows(marker.len())
-                    .any(|bytes| bytes == marker.as_bytes())
+                && contains_syslog_marker(&req.body, marker)?
             {
                 if let Some((key, expected)) = header {
                     ensure!(
                         req.headers.get(key).map(|v| v.as_bytes()) == expected.map(str::as_bytes),
-                        "unexpected {key} on {marker}"
+                        "unexpected {key} on {marker} (expected present={}, received present={})",
+                        expected.is_some(),
+                        req.headers.contains_key(key)
                     );
                 }
                 return Ok(true);
@@ -269,4 +290,63 @@ pub(super) async fn http_probe(
         Ok(false)
     })
     .await
+}
+
+/// Match the same record attribute as the file probe. An unrelated field,
+/// earlier marker or arbitrary substring in the protobuf cannot satisfy it.
+fn contains_syslog_marker(body: &[u8], marker: &str) -> Result<bool> {
+    let request = ExportLogsServiceRequest::decode(body)?;
+    Ok(request
+        .resource_logs
+        .iter()
+        .flat_map(|r| &r.scope_logs)
+        .flat_map(|s| &s.log_records)
+        .flat_map(|record| &record.attributes)
+        .any(|attr| {
+            attr.key == "syslog.message"
+                && matches!(attr.value.as_ref().and_then(|v| v.value.as_ref()),
+                Some(any_value::Value::StringValue(value)) if value == marker)
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::{
+        common::v1::{AnyValue, KeyValue},
+        logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
+    };
+
+    /// Scenario: captures include another fixture's marker or a matching string on an unrelated attribute.
+    /// Guarantees: the header assertion is applied only to an exact syslog.message match in an OTLP record.
+    #[test]
+    fn capture_requires_the_exact_message() -> Result<()> {
+        let payload = |key: &str| {
+            ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: vec![LogRecord {
+                            attributes: vec![KeyValue {
+                                key: key.into(),
+                                value: Some(AnyValue {
+                                    value: Some(any_value::Value::StringValue(
+                                        "record-run1".into(),
+                                    )),
+                                }),
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        };
+        let bytes = payload("syslog.message");
+        assert!(contains_syslog_marker(&bytes, "record-run1")?);
+        assert!(!contains_syslog_marker(&bytes, "record")?);
+        assert!(!contains_syslog_marker(&payload("host"), "record-run1")?);
+        Ok(())
+    }
 }

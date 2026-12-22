@@ -46,7 +46,8 @@ async fn run_stages(
         role == fixture.probe.role(),
         "fixture probe incompatible with {role} registry"
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(60);
     let (capture, mut session) = timeout_at(deadline, async {
         let capture = pipeline_node::services().await;
         let session = FixtureSession::start(engine, Some(fixture), &capture, |_, _| {}).await?;
@@ -77,6 +78,11 @@ async fn run_stages(
         .with_context(|| format!("timed out at {name}"))
         .and_then(|r| r);
         if let Err(error) = result {
+            let error = error.context(format!(
+                "after {}ms input={}",
+                start.elapsed().as_millis(),
+                session.input
+            ));
             let _ = results.insert(
                 name.to_owned(),
                 Outcome::Failed {
@@ -125,14 +131,21 @@ async fn step(
         Operation::Change => session.change_listener.release(),
         Operation::Remove => (),
     }
-    session.rollout(&candidate, operation.name()).await?;
+    let receipt = session.rollout(&candidate, operation.name()).await?;
     if operation == Operation::Change {
         *noop = Some(false);
         session.noop(&candidate).await?;
         *noop = Some(true);
     }
 
-    observe(session, &fixture.probe, operation, capture, port).await
+    observe(session, &fixture.probe, operation, capture, port)
+        .await
+        .with_context(|| {
+            format!(
+                "rollout={} target generation={} submitted={}",
+                receipt.rollout_id, receipt.target_generation, receipt.started_at
+            )
+        })
 }
 
 /// Build each candidate from the committed baseline so the previous stage cannot
@@ -213,7 +226,7 @@ async fn observe(
 ) -> Result<()> {
     let phase = operation.name();
     let present = operation != Operation::Remove;
-    let marker = format!("fixture-{phase}-record");
+    let marker = session.marker(&format!("fixture-{phase}-record"));
     match probe {
         Probe::OtlpAuthorization => {
             if present {

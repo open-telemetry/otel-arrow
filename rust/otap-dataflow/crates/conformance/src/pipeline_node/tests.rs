@@ -244,3 +244,49 @@ async fn otlp_refusal_identifies_the_changed_stage() -> Result<()> {
     }
     Ok(())
 }
+
+/// Scenario: a listener or exporter is connected but the baseline can deliver the marker directly.
+/// Guarantees: a valid peer round trip passes, while a disconnected leg or parallel bypass fails for either role.
+#[test]
+fn protocol_probes_require_both_legs_without_bypasses() -> Result<()> {
+    let catalog = crate::fixtures::catalog()?;
+    for urn in ["urn:otel:receiver:otlp", "urn:otel:exporter:otlp_grpc"] {
+        let crate::fixtures::Probe::PipelineNode(probe) = &catalog[urn].probe else {
+            anyhow::bail!("expected a protocol probe");
+        };
+        let mut legs: Vec<PipelineConnection> =
+            serde_json::from_value(probe.connections.clone().unwrap())?;
+        probe.check_routes(&legs)?;
+        assert!(probe.check_routes(&legs[..1]).is_err());
+        legs.push(serde_json::from_value(json!({"from":"input","to":"out"}))?);
+        assert!(probe.check_routes(&legs).is_err());
+        for edges in [
+            json!([{"from":"input","to":"out"},{"from":"subject","to":"writer"}]),
+            json!([{"from":"input","to":["subject","out"]},{"from":"reader","to":"out"}]),
+            json!([{"from":"input","to":"writer"},{"from":["subject","input"],"to":"out"}]),
+        ] {
+            assert!(
+                probe
+                    .check_routes(&serde_json::from_value::<Vec<_>>(edges)?)
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Scenario: an OTLP feed also drives a second exporter which could provide the observed response.
+/// Guarantees: only the subject can acknowledge or reject the injected record.
+#[test]
+fn response_probes_require_an_isolated_exporter() -> Result<()> {
+    let probe: PipelineNodeProbe = serde_json::from_value(json!({
+        "role":"exporter","input":"otlp-logs","expect":{"kind":"ack"}
+    }))?;
+    let mut legs = vec![serde_json::from_value(
+        json!({"from":"feed","to":"subject"}),
+    )?];
+    probe.check_routes(&legs)?;
+    legs.push(serde_json::from_value(json!({"from":"feed","to":"other"}))?);
+    assert!(probe.check_routes(&legs).is_err());
+    Ok(())
+}

@@ -5,7 +5,9 @@
 use super::{DOCS, read_base, repository_file};
 use crate::component_inventory::BaselineComponent;
 use anyhow::{Context, Result, bail, ensure};
-use otel_arrow_dfe_conformance_model::{Observations, Operation, OperationOutcome};
+use otel_arrow_dfe_conformance_model::{
+    Catalog, Observations, Operation, OperationOutcome, catalog,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -223,6 +225,36 @@ pub(super) fn missing_evidence_message(entries: &[String]) -> String {
     )
 }
 
+/// Compare the executable promises independently of the current fixture inventory.
+/// A scenario can disappear even when every component still has a rollout.
+fn lost_scenarios(base: &Catalog, candidate: &Catalog) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (id, old) in base {
+        let Some(scenario) = old.scenario else {
+            continue;
+        };
+        let Some(new) = candidate.get(id).filter(|c| c.scenario == Some(scenario)) else {
+            lost.push(format!("{id}: executable scenario removed or replaced"));
+            continue;
+        };
+        if old.selected(None) && !new.selected(None) {
+            lost.push(format!("{id}: removed from the full suite"));
+        }
+        for role in &old.roles {
+            if !new.roles.contains(role) {
+                lost.push(format!("{id}: lost focused coverage for role {role}"));
+            }
+        }
+        for urn in &old.components {
+            let role = urn.split(':').nth(2).unwrap_or_default();
+            if !new.selected(Some((urn, role))) {
+                lost.push(format!("{id}: lost focused coverage for {urn}"));
+            }
+        }
+    }
+    lost
+}
+
 pub fn check(
     current: BTreeMap<String, bool>,
     base: Option<&str>,
@@ -268,6 +300,12 @@ pub fn check(
     let mut has_prior_records = false;
     let mut prior_fixtures = BTreeMap::new();
     if let Some(base) = base {
+        if let Some(bytes) = read_base(base, &format!("{DOCS}/checks.yaml"))? {
+            problems.extend(lost_scenarios(
+                &serde_yaml::from_slice(&bytes)?,
+                &catalog()?,
+            ));
+        }
         existing = ids(&read_base(base, INVENTORY)?.context("missing base inventory")?)?;
         if let Some(data) = read_base(base, RECORDS)? {
             has_prior_records = true;
@@ -582,5 +620,39 @@ mod tests {
         assert!(needs_evidence(false, false, true));
         assert!(needs_evidence(true, true, false));
         assert!(!needs_evidence(true, false, true));
+    }
+    /// Scenario: a candidate drops, downgrades or narrows an existing deployment check.
+    /// Guarantees: --base protects full and focused coverage independently of fixture passes.
+    #[test]
+    fn scenario_coverage_cannot_shrink_silently() {
+        let id = "observer-continuity";
+        let mut base = catalog().unwrap();
+        assert!(lost_scenarios(&base, &base).is_empty());
+        for change in ["delete", "gap", "replace", "focused", "role"] {
+            let mut next = catalog().unwrap();
+            let entry = next.get_mut(id).unwrap();
+            match change {
+                "delete" => {
+                    let _ = next.remove(id);
+                }
+                "gap" => entry.scenario = None,
+                "replace" => {
+                    entry.scenario =
+                        Some(otel_arrow_dfe_conformance_model::Scenario::RejectedUpdate)
+                }
+                "focused" => entry.focused_only = true,
+                _ => entry.roles.retain(|role| role != "receiver"),
+            }
+            let lost = lost_scenarios(&base, &next);
+            assert_eq!(lost.len(), 1, "{change}");
+            assert!(lost[0].contains(id));
+        }
+        let check = base.get_mut(id).unwrap();
+        check.roles.clear();
+        check.components.push("urn:otel:receiver:otlp".to_owned());
+        let mut next = catalog().unwrap();
+        assert!(lost_scenarios(&base, &next).is_empty());
+        next.get_mut(id).unwrap().roles.clear();
+        assert!(lost_scenarios(&base, &next)[0].contains("urn:otel:receiver:otlp"));
     }
 }

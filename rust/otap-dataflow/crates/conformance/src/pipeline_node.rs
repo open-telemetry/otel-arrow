@@ -224,7 +224,16 @@ impl PipelineNodeProbe {
             .as_object_mut()
             .context("pipeline nodes")?;
         if let Some(peers) = rendered(&self.peers, vars)?.as_object() {
-            nodes.extend(peers.clone());
+            for (name, node) in peers {
+                ensure!(
+                    !matches!(
+                        name.as_str(),
+                        "input" | "feed" | "out" | "baseline" | "subject"
+                    ),
+                    "peer {name} shadows a reserved fixture node"
+                );
+                let _ = nodes.insert(name.clone(), node.clone());
+            }
         }
         if let Some(outputs) = &self.outputs {
             subject["outputs"] = rendered(outputs, vars)?;
@@ -257,14 +266,7 @@ impl PipelineNodeProbe {
             edges.push(json!({"from":"input","to":"baseline"}));
         }
         let connections: Vec<PipelineConnection> = serde_json::from_value(Value::Array(edges))?;
-        if self.role == "processor" {
-            let source = match self.input {
-                Input::Syslog => "input",
-                Input::OtlpLogs | Input::OtlpMetrics => "feed",
-                Input::Autonomous => anyhow::bail!("a processor requires an injected input"),
-            };
-            check_processor_route(source, &connections)?;
-        }
+        self.check_routes(&connections)?;
         let connected: BTreeSet<_> = connections
             .iter()
             .flat_map(|edge| edge.from_nodes().into_iter().chain(edge.to_nodes()))
@@ -279,6 +281,69 @@ impl PipelineNodeProbe {
             pipeline["extensions"] = rendered(extensions, vars)?;
         }
         Ok(pipeline)
+    }
+
+    /// A protocol exchange has two separate pipeline edges joined by the real
+    /// transport. Require both legs and exclude parallel paths to the observation.
+    /// Peer names are arbitrary. Named ports and fan-in/out are expanded first.
+    fn check_routes(&self, connections: &[PipelineConnection]) -> Result<()> {
+        let source = match self.input {
+            Input::Syslog => "input",
+            Input::OtlpLogs | Input::OtlpMetrics => "feed",
+            Input::Autonomous => {
+                ensure!(self.role == "receiver", "only receivers can be autonomous");
+                "subject"
+            }
+        };
+        if self.role == "processor" {
+            return check_processor_route(source, connections);
+        }
+
+        let mut legs = BTreeSet::new();
+        for edge in connections {
+            for from in edge.from_nodes() {
+                for to in edge.to_nodes() {
+                    if from.as_ref() != "input" || to.as_ref() != "baseline" {
+                        let _ = legs.insert((from.to_string(), to.to_string()));
+                    }
+                }
+            }
+        }
+        let peer = |name: &str| self.peers.get(name).is_some();
+        let valid = match self.role.as_str() {
+            "receiver" => {
+                // An autonomous scrape can be observed by the capture exporter.
+                let sink = legs.iter().any(|(from, to)| {
+                    from == "subject"
+                        && if matches!(self.expect, Expect::ScrapedMetric) {
+                            peer(to)
+                        } else {
+                            to == "out"
+                        }
+                });
+                sink && if self.input == Input::Autonomous {
+                    legs.len() == 1
+                } else {
+                    legs.len() == 2 && legs.iter().any(|(from, to)| from == source && peer(to))
+                }
+            }
+            "exporter" => {
+                let injected = legs.contains(&(source.to_owned(), "subject".to_owned()));
+                injected
+                    && if matches!(self.expect, Expect::MarkedLog) {
+                        legs.len() == 2 && legs.iter().any(|(from, to)| peer(from) && to == "out")
+                    } else {
+                        legs.len() == 1
+                    }
+            }
+            _ => anyhow::bail!("unknown pipeline-node role {}", self.role),
+        };
+        ensure!(
+            valid,
+            "{} probe must isolate subject on the observed path, got {legs:?}",
+            self.role
+        );
+        Ok(())
     }
 
     /// Probe the restored baseline with the same attribute rule used while installed.
@@ -696,7 +761,8 @@ fn parquet_contains(dir: &Path, marker: &str) -> Result<bool> {
 
 /// Start a loopback HTTP peer that serves fixture inputs and records outbound requests for inspection.
 pub async fn services() -> MockServer {
-    let server = MockServer::start().await;
+    // Keep late requests from an engine being torn down out of the next capture.
+    let server = MockServer::builder().start().await;
     for phase in ["add", "change"] {
         let token = json!({"access_token":phase,"token_type":"Bearer","expires_in":3600});
         for (verb, route) in [

@@ -82,7 +82,7 @@
     expect:
       kind: signal
       signal: logs
-      contains: '{{ marker }}'
+      contains: 'fixture-{{ phase }}-record'
   prepare: journal
   config:
     journal:
@@ -400,7 +400,7 @@
       value: '{{ phase }}'
   config:
     format: regex
-    pattern: fixture-(?P<message>{{ phase }})-record
+    pattern: fixture-(?P<message>{{ phase }})-record-.+
     body:
       source: message
     on_error: preserve
