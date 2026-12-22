@@ -20,7 +20,27 @@ use std::sync::Arc;
 ///
 /// Borrowed so the hot path never copies: names come from the consumer's
 /// config, values from the Arrow batch.
-pub type LookupKey<'a> = &'a [(&'a str, &'a str)];
+pub type LookupKey<'a> = &'a [(&'a str, KeyScalar<'a>)];
+
+/// One borrowed attribute value in a [`LookupKey`].
+///
+/// Values keep their attribute type: `Int(42)` and `Str("42")` are different
+/// keys, and providers must not convert one into the other. A key whose value
+/// type differs from the type the provider indexes simply misses.
+///
+/// There is no floating-point variant. Float equality is not reliable enough
+/// to identify a record, and leaving it out keeps the type `Eq + Hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeyScalar<'a> {
+    /// UTF-8 string value.
+    Str(&'a str),
+    /// Signed 64-bit integer value.
+    Int(i64),
+    /// Boolean value.
+    Bool(bool),
+    /// Raw bytes value.
+    Bytes(&'a [u8]),
+}
 
 /// One scalar attribute value, matching the scalar OTAP attribute value
 /// types.

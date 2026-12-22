@@ -25,7 +25,7 @@ use crate::capability::SharedInstanceFactory;
 use crate::capability::metadata::metadata_lookup::{
     ConnectionLookup, IndexSpec, IndexSpecError, KeyShape, MetadataLookup, RegistrantId,
 };
-use crate::capability::metadata::{EnrichmentRecord, LookupKey, MetadataSnapshot};
+use crate::capability::metadata::{EnrichmentRecord, KeyScalar, LookupKey, MetadataSnapshot};
 use crate::capability::registry::{Capabilities, CapabilityRegistry};
 use crate::shared::capability::metadata::metadata_lookup::MetadataLookup as SharedMetadataLookup;
 use crate::testing::capability::resolve_bindings_for_test;
@@ -39,7 +39,32 @@ use std::sync::{Arc, Mutex};
 /// `metadata_lookup` to.
 pub const TEST_METADATA_PROVIDER_ID: &str = "test_metadata_provider";
 
-type OwnedLookupKey = Vec<(String, String)>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum OwnedKeyScalar {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Bytes(Vec<u8>),
+}
+
+impl From<KeyScalar<'_>> for OwnedKeyScalar {
+    fn from(value: KeyScalar<'_>) -> Self {
+        match value {
+            KeyScalar::Str(s) => Self::Str(s.to_owned()),
+            KeyScalar::Int(i) => Self::Int(i),
+            KeyScalar::Bool(b) => Self::Bool(b),
+            KeyScalar::Bytes(b) => Self::Bytes(b.to_vec()),
+        }
+    }
+}
+
+type OwnedLookupKey = Vec<(String, OwnedKeyScalar)>;
+
+fn to_owned_key(key: LookupKey<'_>) -> OwnedLookupKey {
+    key.iter()
+        .map(|(name, value)| ((*name).to_owned(), OwnedKeyScalar::from(*value)))
+        .collect()
+}
 
 #[derive(Clone, Default)]
 struct Tables {
@@ -142,10 +167,7 @@ impl TestMetadataProvider {
 
     /// Publishes `record` under `key`. Snapshots taken earlier do not see it.
     pub fn insert(&self, key: LookupKey<'_>, record: EnrichmentRecord) {
-        let key: OwnedLookupKey = key
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect();
+        let key = to_owned_key(key);
         self.inner.update_tables(|tables| {
             let _ = tables.by_key.insert(key, Arc::new(record));
         });
@@ -239,10 +261,7 @@ impl SharedMetadataLookup for TestMetadataProvider {
         key: LookupKey<'_>,
     ) -> Option<&'a EnrichmentRecord> {
         let tables = snapshot.downcast_ref::<Tables>()?;
-        let key: OwnedLookupKey = key
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect();
+        let key = to_owned_key(key);
         tables.by_key.get(&key).map(Arc::as_ref)
     }
 

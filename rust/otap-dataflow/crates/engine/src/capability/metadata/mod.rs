@@ -15,7 +15,9 @@ mod models;
 
 pub mod metadata_lookup;
 
-pub use models::{EnrichmentRecord, EnrichmentValue, LookupKey, MetadataSnapshot, Scalar};
+pub use models::{
+    EnrichmentRecord, EnrichmentValue, KeyScalar, LookupKey, MetadataSnapshot, Scalar,
+};
 
 #[cfg(test)]
 mod tests;

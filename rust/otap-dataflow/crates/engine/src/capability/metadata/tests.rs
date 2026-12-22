@@ -5,7 +5,7 @@
 //! [`TestMetadataProvider`] bound through the real capability registry.
 
 use super::metadata_lookup::{IndexSpec, IndexSpecError, KeyShape, MetadataLookup, RegistrantId};
-use super::{EnrichmentRecord, EnrichmentValue, Scalar};
+use super::{EnrichmentRecord, EnrichmentValue, KeyScalar, Scalar};
 use crate::context::ControllerContext;
 use crate::shared::capability::metadata::metadata_lookup::MetadataLookup as SharedMetadataLookup;
 use crate::testing::capability::metadata_lookup::TestMetadataProvider;
@@ -196,8 +196,14 @@ fn connection_shape_requires_connection_lookup() {
 fn lookups_borrow_from_a_stable_snapshot() {
     let provider = provider().with_connection_lookup();
     let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
-    provider.insert(&[(POD_UID, "uid-1")], record("pod-1"));
-    provider.insert(&[(POD_NAME, "pod-1"), (NAMESPACE, "shop")], record("pod-1"));
+    provider.insert(&[(POD_UID, KeyScalar::Str("uid-1"))], record("pod-1"));
+    provider.insert(
+        &[
+            (POD_NAME, KeyScalar::Str("pod-1")),
+            (NAMESPACE, KeyScalar::Str("shop")),
+        ],
+        record("pod-1"),
+    );
     provider.insert_connection(peer, record("pod-1"));
 
     let shared = handle(&provider);
@@ -207,14 +213,23 @@ fn lookups_borrow_from_a_stable_snapshot() {
         .expect("metadata_lookup local binding");
 
     let snapshot = shared.snapshot();
-    provider.insert(&[(POD_UID, "uid-2")], record("pod-2"));
+    provider.insert(&[(POD_UID, KeyScalar::Str("uid-2"))], record("pod-2"));
 
-    let uid_key: &[(&str, &str)] = &[(POD_UID, "uid-1")];
-    let composite: &[(&str, &str)] = &[(POD_NAME, "pod-1"), (NAMESPACE, "shop")];
-    assert_eq!(shared.lookup(&snapshot, uid_key), Some(&record("pod-1")));
-    assert_eq!(local.lookup(&snapshot, composite), Some(&record("pod-1")));
-    assert_eq!(shared.lookup(&snapshot, &[(POD_UID, "uid-2")]), None);
-    assert_eq!(shared.lookup(&snapshot, &[(POD_UID, "nope")]), None);
+    let uid_key = [(POD_UID, KeyScalar::Str("uid-1"))];
+    let composite = [
+        (POD_NAME, KeyScalar::Str("pod-1")),
+        (NAMESPACE, KeyScalar::Str("shop")),
+    ];
+    assert_eq!(shared.lookup(&snapshot, &uid_key), Some(&record("pod-1")));
+    assert_eq!(local.lookup(&snapshot, &composite), Some(&record("pod-1")));
+    assert_eq!(
+        shared.lookup(&snapshot, &[(POD_UID, KeyScalar::Str("uid-2"))]),
+        None
+    );
+    assert_eq!(
+        shared.lookup(&snapshot, &[(POD_UID, KeyScalar::Str("nope"))]),
+        None
+    );
 
     let by_connection = local
         .as_connection_lookup()
@@ -224,9 +239,31 @@ fn lookups_borrow_from_a_stable_snapshot() {
 
     let fresh = local.snapshot();
     assert_eq!(
-        shared.lookup(&fresh, &[(POD_UID, "uid-2")]),
+        shared.lookup(&fresh, &[(POD_UID, KeyScalar::Str("uid-2"))]),
         Some(&record("pod-2"))
     );
+}
+
+/// Scenario: A record is published under an integer-valued key
+/// (`process.pid = 42`) and looked up with the same integer, a different
+/// integer, and the string `"42"`.
+/// Guarantees: Lookup keys keep their attribute type: the matching integer
+/// hits, and neither a different integer nor the same digits as a string
+/// match the record.
+#[test]
+fn typed_key_values_do_not_match_across_types() {
+    const PID: &str = "process.pid";
+    let provider = provider();
+    provider.insert(&[(PID, KeyScalar::Int(42))], record("pod-1"));
+
+    let h = handle(&provider);
+    let snapshot = h.snapshot();
+    assert_eq!(
+        h.lookup(&snapshot, &[(PID, KeyScalar::Int(42))]),
+        Some(&record("pod-1"))
+    );
+    assert_eq!(h.lookup(&snapshot, &[(PID, KeyScalar::Int(43))]), None);
+    assert_eq!(h.lookup(&snapshot, &[(PID, KeyScalar::Str("42"))]), None);
 }
 
 /// Scenario: `RegistrantId::from_context` runs for two cores of the same node
