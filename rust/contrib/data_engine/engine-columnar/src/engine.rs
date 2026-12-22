@@ -27,7 +27,7 @@ mod branch;
 mod discard;
 mod set;
 
-use branch::{BranchCopies, keep_mask};
+use branch::{BranchOutputs, Continuation, keep_mask};
 use discard::{DiscardOutcome, PendingDiscard};
 
 pub struct ColumnarEngineOptions {
@@ -256,7 +256,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
         let mut execution_context = scope.create(None, records);
 
-        for expression in pipeline.get_expressions() {
+        let expressions = pipeline.get_expressions();
+        for (index, expression) in expressions.iter().enumerate() {
             match expression {
                 DataExpression::Discard(d) => {
                     let pending =
@@ -280,6 +281,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         &mut batches,
                         &mut current_batch_record_count,
                     );
+                    context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Info,
+                        d,
+                        || format!("Dropped {dropped_count} record(s)"),
+                    );
                     self.dropped_record_count += dropped_count;
                     if current_batch_record_count == 0 {
                         return;
@@ -300,35 +306,32 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     }
                 },
                 DataExpression::Branch(b) => {
-                    let dropped_rows = Self::execute_branch(
+                    let rest = Continuation::new(&expressions[index + 1..], None);
+                    // Discards inside the branch add to the dropped count themselves.
+                    let removed_rows = Self::execute_branch(
                         &mut execution_context,
                         &receiver,
-                        &mut BranchCopies {
+                        &mut BranchOutputs {
                             factory,
-                            batches: current_batches,
                             included_batches: &mut self.included_batches,
                             included_record_count: &mut self.included_record_count,
                             dropped_record_count: &mut self.dropped_record_count,
                         },
+                        current_batches,
                         b,
+                        Some(&rest),
                     );
 
-                    // Copying branches leave the records untouched, so the pipeline continues.
-                    if !b.branches_consume_records() {
-                        continue;
-                    }
-
-                    if dropped_rows.len() as usize == current_batch_record_count {
-                        self.dropped_record_count += current_batch_record_count;
+                    if removed_rows.len() as usize == current_batch_record_count {
                         return;
                     }
 
-                    if !dropped_rows.is_empty() {
+                    if !removed_rows.is_empty() {
                         let pending = PendingDiscard::new(
                             execution_context,
-                            keep_mask(current_batch_record_count, &dropped_rows),
+                            keep_mask(current_batch_record_count, &removed_rows),
                         );
-                        let (context, _, dropped_count) = Self::execute_discard_filter(
+                        let (context, filtered_batches, _) = Self::execute_discard_filter(
                             &scope,
                             factory,
                             b,
@@ -336,13 +339,9 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             &mut batches,
                             &mut current_batch_record_count,
                         );
-                        self.dropped_record_count += dropped_count;
                         execution_context = context;
+                        current_batches = filtered_batches;
                     }
-
-                    // Consuming branches route every row they match, so later top-level
-                    // expressions never run.
-                    break;
                 }
                 DataExpression::Output(_) => todo!(),
             }

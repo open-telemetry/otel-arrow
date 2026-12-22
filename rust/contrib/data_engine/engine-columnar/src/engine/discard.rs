@@ -74,7 +74,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     /// Filters the factory state and batches, then rebuilds the scope over the surviving
     /// rows with dictionary locals filtered to match. Pending writes stay in the factory
     /// state until `push_records` applies them once. Returns the new context and the number
-    /// of dropped rows; `current_batch_record_count` is updated in place. `expression` is
+    /// of removed rows; `current_batch_record_count` is updated in place. `expression` is
     /// the discard or branch that produced the keep mask.
     pub(super) fn execute_discard_filter<
         'b,
@@ -110,11 +110,6 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         if dropped_count != 0 {
             execution_context.filter_local_variables(expression, &keep_rows);
         }
-        execution_context.add_diagnostic_if_enabled(
-            ColumnarEngineDiagnosticLevel::Info,
-            expression,
-            || format!("Dropped {dropped_count} record(s)"),
-        );
 
         (execution_context, batches, dropped_count)
     }
