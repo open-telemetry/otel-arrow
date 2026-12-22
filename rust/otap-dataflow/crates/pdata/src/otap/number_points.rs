@@ -814,6 +814,10 @@ mod tests {
         otlp_to_otap(&OtlpProtoMessage::Metrics(md))
     }
 
+    /// Scenario: A two-point Sum batch with reversed datapoint attribute order is projected
+    /// with masks and then probed with a mismatched mask length.
+    /// Guarantees: Series hashes are identical across attribute permutations, unrequested
+    /// fields stay empty, and mismatched mask lengths return an error.
     #[test]
     fn project_series_hash_is_attribute_order_independent_and_validates_masks() {
         let mut records = make_two_dp_batch();
@@ -845,6 +849,9 @@ mod tests {
         );
     }
 
+    /// Scenario: A two-point batch drops row 0 while updating row 1's start timestamp and value.
+    /// Guarantees: Surviving datapoint columns reflect the updated values and dropped datapoint
+    /// child attributes are cascaded out.
     #[test]
     fn mutate_updates_in_place_and_cascades_drops_to_child_attrs() {
         let mut records = make_two_dp_batch();
@@ -887,6 +894,9 @@ mod tests {
         assert_eq!(attrs_rb.num_rows(), 2);
     }
 
+    /// Scenario: A mutation drops every NumberDataPoint row in a batch.
+    /// Guarantees: NumberDataPoints, its child attribute table, empty UnivariateMetrics, and
+    /// ResourceAttrs are all removed.
     #[test]
     fn mutate_dropping_all_points_prunes_empty_metrics_and_children() {
         let records = make_two_dp_batch();
