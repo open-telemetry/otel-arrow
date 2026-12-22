@@ -514,9 +514,14 @@ fn convert_to_resolved(
             let true_count = a.true_count();
             let len = a.len();
             if true_count == len {
-                ResolvedLogicalValue::Single(Some(true))
-            } else if true_count == 0 && a.null_count() == 0 {
+                return ResolvedLogicalValue::Single(Some(true));
+            }
+
+            let null_count = a.null_count();
+            if true_count == 0 && null_count == 0 {
                 ResolvedLogicalValue::Single(Some(false))
+            } else if null_count == len {
+                ResolvedLogicalValue::Single(None)
             } else {
                 ResolvedLogicalValue::Array {
                     data_type,

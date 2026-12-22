@@ -38,14 +38,12 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                     return DiscardOutcome::KeepAll(execution_context);
                 }
                 ResolvedLogicalValue::Array { values, .. } => {
-                    if values.true_count() == values.len() {
-                        execution_context.add_diagnostic_if_enabled(
-                            ColumnarEngineDiagnosticLevel::Verbose,
-                            discard,
-                            || "All records included".into(),
-                        );
-                        return DiscardOutcome::KeepAll(execution_context);
-                    }
+                    // Note: All true or all false arrays should have already
+                    // folded to ResolvedLogicalValue::Single inside
+                    // execute_logical_expression.
+                    debug_assert!(values.true_count() != values.len());
+                    debug_assert!(values.false_count() != values.len());
+
                     let (records, local_variables) = execution_context.into_parts();
                     return DiscardOutcome::Filter(PendingDiscard {
                         state: records.expect("has records").into(),

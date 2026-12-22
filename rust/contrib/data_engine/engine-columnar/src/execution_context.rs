@@ -23,6 +23,7 @@ pub struct ExecutionContext<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
     pipeline: &'pipeline PipelineExpression,
     variables: ExecutionContextVariables<'a, 'pipeline>,
     records: Option<TRecords>,
+    key_filter: Option<&'a BooleanArray>
 }
 
 impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
@@ -41,6 +42,7 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
             pipeline,
             variables: ExecutionContextVariables::new_root(global_variables),
             records,
+            key_filter: None
         }
     }
 
@@ -58,7 +60,13 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
             pipeline,
             variables: ExecutionContextVariables::new_scope(global_variables, local_variables),
             records,
+            key_filter: None
         }
+    }
+
+    pub(crate) fn with_key_filter(mut self, key_filter: &'a BooleanArray) -> ExecutionContext<'a, 'pipeline, TRecords> {
+        self.key_filter = Some(key_filter);
+        self
     }
 
     pub(crate) fn get_diagnostic_receiver(
@@ -105,6 +113,10 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
 
     pub fn get_records_mut(&mut self) -> Option<&mut TRecords> {
         self.records.as_mut()
+    }
+
+    pub fn get_key_filter(&self) -> Option<&'a BooleanArray> {
+        self.key_filter
     }
 
     pub(crate) fn filter_local_variables(

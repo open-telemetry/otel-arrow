@@ -215,7 +215,28 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     pub fn push_records<TRecordFactory: ColumnarRecordsFactory<BATCH_SIZE>>(
         &mut self,
         factory: &TRecordFactory,
+        mut batches: [Option<RecordBatch>; BATCH_SIZE]
+    ) {
+        self.process_records(factory, batches, self.engine.pipeline.get_expressions(), None, true)
+    }
+
+    pub fn flush(self) -> ColumnarEngineResults<'a, BATCH_SIZE> {
+        ColumnarEngineResults {
+            pipeline: &self.engine.pipeline,
+            included_batches: self.included_batches,
+            included_record_count: self.included_record_count,
+            dropped_record_count: self.dropped_record_count,
+            diagnostics: self.diagnostics.take(),
+        }
+    }
+
+    fn process_records<TRecordFactory: ColumnarRecordsFactory<BATCH_SIZE>>(
+        &mut self,
+        factory: &TRecordFactory,
         mut batches: [Option<RecordBatch>; BATCH_SIZE],
+        expressions: &'a [DataExpression],
+        mut key_filter: Option<BooleanArray>,
+        store_batches: bool
     ) {
         let pipeline = &self.engine.pipeline;
 
@@ -241,7 +262,11 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
         let mut execution_context = scope.create(None, records);
 
-        for expression in pipeline.get_expressions() {
+        if let Some(key_filter) = key_filter.as_ref() {
+            execution_context = execution_context.with_key_filter(key_filter);
+        }
+
+        for expression in expressions {
             match expression {
                 DataExpression::Discard(d) => {
                     let pending =
@@ -283,28 +308,99 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         Self::execute_set(&mut execution_context, &receiver, expression, s);
                     }
                 },
-                DataExpression::Branch(_) => todo!(),
+                DataExpression::Branch(b) => {
+                    let mut key_filter = execution_context.get_key_filter().map(|v| v.clone());
+
+                    let batches = if !b.branches_consume_records() {
+                        // Note: If the branch doesn't consume we need to create a copy to process.
+                        batches.clone()
+                    } else {
+                        batches
+                    };
+
+                    for branch in b.get_branches() {
+                        let predicate_filter = if let Some(predicate) = branch.get_condition() {
+                            let filter = execute_logical_expression(&execution_context, predicate);
+                            if matches!(filter, ResolvedLogicalValue::Single(Some(false)) | ResolvedLogicalValue::Single(None)) {
+                                execution_context.add_diagnostic_if_enabled(
+                                    ColumnarEngineDiagnosticLevel::Info,
+                                    predicate,
+                                    || "No records matched branch condition".into(),
+                                );
+                                continue;
+                            }
+                            if let ResolvedLogicalValue::Array { data_type: _, values: filter } = filter {
+                                if let Some(key_filter) = key_filter.as_ref() {
+                                    // If we have a key_filter we want to
+                                    // process the records in that filter which
+                                    // matched the predicate.
+                                    Some(arrow::compute::and(key_filter, &filter).unwrap())
+                                } else {
+                                    Some(filter)
+                                }
+                            } else {
+                                None
+                            }
+                        } else { None };
+
+                        self.process_records(
+                            factory,
+                            batches,
+                            branch.get_expressions(),
+                            key_filter.as_ref().map(|v| v.clone()),
+                            false);
+
+                        match predicate_filter {
+                            None => {
+                                // We processed all the records so we don't execute any other branches.
+                                break;
+                            }
+                            Some(predicate_filter) => {
+                                key_filter = match key_filter {
+                                    None => {
+                                        // We don't have a key_filter. What we
+                                        // need to do here is build a key_filter
+                                        // for the records NOT processed by this
+                                        // branch.
+                                        Some(arrow::compute::not(&predicate_filter).unwrap())
+                                    }
+                                    Some(key_filter) => {
+                                        // We have a key filter. What we need to
+                                        // do here is build a new key_filter
+                                        // with the processed records removed.
+                                        Some(
+                                            arrow::compute::and(
+                                                &key_filter,
+                                                &arrow::compute::not(&predicate_filter).unwrap()).unwrap())
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // todo: Log a warning if there are any unprocessed
+                    // records remaining which did not match a branch.
+
+                    if !b.branches_consume_records() {
+                        // todo: We need to store the batch copy we made for this branch.
+                    } else {
+                        // If we consumed everything don't process any further expressions.
+                        break;
+                    }
+                }
                 DataExpression::Output(_) => todo!(),
             }
         }
 
-        let mut state = execution_context
-            .into_parts()
-            .0
-            .expect("has records")
-            .into();
-        factory.apply(&receiver, pipeline, &mut state, &mut batches);
-        self.included_record_count += current_batch_record_count;
-        self.included_batches.push(batches);
-    }
-
-    pub fn flush(self) -> ColumnarEngineResults<'a, BATCH_SIZE> {
-        ColumnarEngineResults {
-            pipeline: &self.engine.pipeline,
-            included_batches: self.included_batches,
-            included_record_count: self.included_record_count,
-            dropped_record_count: self.dropped_record_count,
-            diagnostics: self.diagnostics.take(),
+        if store_batches {
+            let mut state = execution_context
+                .into_parts()
+                .0
+                .expect("has records")
+                .into();
+            factory.apply(&receiver, pipeline, &mut state, &mut batches);
+            self.included_record_count += current_batch_record_count;
+            self.included_batches.push(batches);
         }
     }
 }
