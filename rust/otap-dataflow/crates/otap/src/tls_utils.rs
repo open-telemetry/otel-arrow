@@ -306,7 +306,7 @@ async fn pin_projected_path(
             ),
         )
     })?;
-    let root_key = tokio::fs::canonicalize(&root).await?;
+    let root_key = canonicalize_volume_root(&root).await?;
 
     let generation_dir = if let Some((_, generation)) = projected_generations
         .iter()
@@ -319,6 +319,16 @@ async fn pin_projected_path(
         generation
     };
     Ok(generation_dir.join(relative))
+}
+
+/// Canonicalizes a projected-volume root. A bare relative path such as `tls.crt` has
+/// the empty path as its root, which means the current directory.
+async fn canonicalize_volume_root(root: &Path) -> Result<PathBuf, io::Error> {
+    if root.as_os_str().is_empty() {
+        tokio::fs::canonicalize(".").await
+    } else {
+        tokio::fs::canonicalize(root).await
+    }
 }
 
 /// Finds the projected-volume root whose top-level entry points through
@@ -2490,6 +2500,20 @@ mod tests {
             .await
             .expect("Read replacement identity");
         assert_ne!(replacement.cert, captured.cert);
+    }
+
+    /// Scenario: a bare relative TLS path whose projected-volume root is the empty path.
+    /// Guarantees: the empty root resolves to the current directory instead of failing.
+    #[tokio::test]
+    async fn empty_projected_volume_root_resolves_to_current_directory() {
+        let canonical = canonicalize_volume_root(Path::new(""))
+            .await
+            .expect("Canonicalize empty volume root");
+
+        assert_eq!(
+            canonical,
+            fs::canonicalize(".").expect("Canonicalize current directory")
+        );
     }
 
     /// Scenario: certificate and key paths reach one volume through different root spellings.
