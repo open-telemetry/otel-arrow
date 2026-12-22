@@ -1,0 +1,2047 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Composable columnar selection, projection, and validated mutation for OTAP
+//! `NumberDataPoints`.
+//!
+//! Separates logical selection over existing Arrow buffers
+//! (`select_number_points`, `NumberPointSelection`) from physical
+//! materialization into contiguous flat `Vec` buffers (`NumberPointSlice`,
+//! `project_number_points_with_masks`), and enforces OTAP parent-child and
+//! value-column validity invariants by construction in `mutate_number_points`.
+
+use std::ops::BitOr;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, Float64Array,
+    Int64Array, RecordBatch, TimestampNanosecondArray, UInt16Array,
+};
+use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt16Type, UInt32Type};
+use arrow::error::ArrowError;
+
+use crate::OtapArrowRecords;
+use crate::arrays::{NullableArrayAccessor, get_required_array};
+use crate::error::Error as PdataError;
+use crate::otap::attr_hash::{AttrHasher, MetricIdentityHasher, mix_series_hash};
+use crate::otap::filter::{ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool};
+use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+use crate::schema::{UTC_TIME_ZONE, consts};
+
+const MAX_DENSE_METRIC_ID: usize = 65_536;
+
+/// Bitmask of typed fields to materialize from selected `NumberDataPoints` rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NumberPointFields(u8);
+
+impl NumberPointFields {
+    /// No materialized fields (only `row_indices`).
+    pub const EMPTY: Self = Self(0);
+    /// Materialize 128-bit host-computed `xxh3_128` series identity (`series_hash_lo`/`hi`).
+    pub const SERIES_HASH: Self = Self(1 << 0);
+    /// Materialize `time_unix_nano` timestamps.
+    pub const TIME_UNIX_NANO: Self = Self(1 << 1);
+    /// Materialize `start_time_unix_nano` timestamps.
+    pub const START_TIME_UNIX_NANO: Self = Self(1 << 2);
+    /// Materialize numeric values as `(value_kind, value_bits)` (`0=i64`, `1=f64`).
+    pub const VALUE: Self = Self(1 << 3);
+
+    /// Return `true` when all bits in `other` are set.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for NumberPointFields {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Materialized typed column slices for selected `NumberDataPoints` rows.
+///
+/// Populated fields (and their corresponding `*_valid` masks) have length equal
+/// to `row_indices.len()`; unrequested fields remain empty vectors.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NumberPointSlice {
+    /// Original row indices inside the `NumberDataPoints` record batch.
+    pub row_indices: Vec<u32>,
+    /// Low 64 bits of each row's 128-bit `xxh3_128` series identity.
+    pub series_hash_lo: Vec<u64>,
+    /// High 64 bits of each row's 128-bit `xxh3_128` series identity.
+    pub series_hash_hi: Vec<u64>,
+    /// Observation timestamps (`time_unix_nano`; `0` placeholder when absent or null).
+    pub time_unix_nano: Vec<i64>,
+    /// Validity mask aligned with `time_unix_nano` (`false` when absent or null).
+    pub time_unix_nano_valid: Vec<bool>,
+    /// Start timestamps (`start_time_unix_nano`; `0` placeholder when absent or null).
+    pub start_time_unix_nano: Vec<i64>,
+    /// Validity mask aligned with `start_time_unix_nano` (`false` when absent or null).
+    pub start_time_unix_nano_valid: Vec<bool>,
+    /// Numeric value tag (`0` = `i64`, `1` = IEEE-754 `f64`; `0` placeholder when invalid).
+    pub value_kind: Vec<u8>,
+    /// Bit-exact payload (`i64 as u64` when kind=0, `f64::to_bits()` when kind=1; `0` when invalid).
+    pub value_bits: Vec<u64>,
+    /// Validity mask aligned with `value_kind`/`value_bits` (`false` when both
+    /// `int_value` and `double_value` are absent or null).
+    pub value_valid: Vec<bool>,
+}
+
+/// Validated columnar mutation plan applied atomically to `NumberDataPoints`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NumberPointMutation {
+    /// Target row indices inside `NumberDataPoints`.
+    pub row_indices: Vec<u32>,
+    /// Optional keep mask aligned with `row_indices` (`false` drops the row and
+    /// cascades cleanup to child attributes/exemplars and empty parent metrics).
+    pub keep: Option<Vec<bool>>,
+    /// Optional replacement `start_time_unix_nano` timestamps aligned with `row_indices`.
+    pub start_time_unix_nano: Option<Vec<i64>>,
+    /// Optional validity mask aligned with `start_time_unix_nano`. When `None`,
+    /// every entry is treated as valid; when `Some`, `false` sets the row to null.
+    pub start_time_unix_nano_valid: Option<Vec<bool>>,
+    /// Optional replacement value kind tags (`0=i64`, `1=f64`) aligned with `row_indices`.
+    pub value_kind: Option<Vec<u8>>,
+    /// Optional replacement bit-exact values aligned with `row_indices`.
+    pub value_bits: Option<Vec<u64>>,
+    /// Optional validity mask aligned with `value_kind`/`value_bits`. When `None`,
+    /// every entry is treated as valid; when `Some`, `false` sets both `int_value`
+    /// and `double_value` to null at that row.
+    pub value_valid: Option<Vec<bool>>,
+}
+
+/// Reusable scratch buffers for [`select_number_points`],
+/// [`NumberPointSelection::compute_series_hashes`], and
+/// [`NumberPointSelection::materialize`].
+#[derive(Debug, Default)]
+pub struct NumberPointScratch {
+    metric_hasher: MetricIdentityHasher,
+    dp_attr_hasher: AttrHasher,
+    eligible_slots: Vec<bool>,
+    populated_ids: Vec<u16>,
+}
+
+impl NumberPointScratch {
+    fn clear_slots(&mut self) {
+        for id in self.populated_ids.drain(..) {
+            self.eligible_slots[id as usize] = false;
+        }
+    }
+}
+
+/// Logical selection over `NumberDataPoints` combining optional metric-level and
+/// datapoint-level masks without copying Arrow column buffers.
+///
+/// Native consumers can operate directly on [`Self::selection_mask`] and the
+/// borrowed Arrow arrays, or compute an aligned 16-byte Arrow series-ID column
+/// via [`Self::compute_series_hashes`]. Callers that need contiguous flat
+/// buffers (such as WASM guests) can materialize a [`NumberPointSlice`] via
+/// [`Self::materialize`].
+#[derive(Debug)]
+pub struct NumberPointSelection<'a> {
+    records: &'a OtapArrowRecords,
+    dp_batch: Option<&'a RecordBatch>,
+    metric_mask: Option<BooleanArray>,
+    selection_mask: BooleanArray,
+    selected_count: usize,
+}
+
+impl<'a> NumberPointSelection<'a> {
+    fn empty(records: &'a OtapArrowRecords, dp_batch: Option<&'a RecordBatch>) -> Self {
+        let len = dp_batch.map_or(0, RecordBatch::num_rows);
+        Self {
+            records,
+            dp_batch,
+            metric_mask: None,
+            selection_mask: BooleanArray::from(BooleanBuffer::new_unset(len)),
+            selected_count: 0,
+        }
+    }
+
+    /// Return `true` when zero `NumberDataPoints` rows are selected.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.selected_count == 0
+    }
+
+    /// Return the number of selected `NumberDataPoints` rows.
+    #[inline]
+    #[must_use]
+    pub const fn selected_count(&self) -> usize {
+        self.selected_count
+    }
+
+    /// Borrow the underlying `NumberDataPoints` [`RecordBatch`], if present.
+    #[inline]
+    #[must_use]
+    pub const fn dp_batch(&self) -> Option<&'a RecordBatch> {
+        self.dp_batch
+    }
+
+    /// Borrow the resolved boolean selection mask aligned with `NumberDataPoints` rows.
+    #[inline]
+    #[must_use]
+    pub const fn selection_mask(&self) -> &BooleanArray {
+        &self.selection_mask
+    }
+
+    /// Iterate over selected row indices inside `NumberDataPoints` without allocating.
+    #[inline]
+    pub fn selected_row_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selection_mask.values().set_indices()
+    }
+
+    /// Borrow the `parent_id` column directly from `NumberDataPoints`.
+    pub fn parent_ids(&self) -> Result<Option<&'a UInt16Array>, PdataError> {
+        let Some(rb) = self.dp_batch else {
+            return Ok(None);
+        };
+        downcast_optional_col::<UInt16Array>(rb, consts::PARENT_ID, DataType::UInt16)
+    }
+
+    /// Borrow the `time_unix_nano` column directly from `NumberDataPoints`.
+    pub fn time_unix_nano(&self) -> Result<Option<&'a TimestampNanosecondArray>, PdataError> {
+        let Some(rb) = self.dp_batch else {
+            return Ok(None);
+        };
+        downcast_optional_col::<TimestampNanosecondArray>(
+            rb,
+            consts::TIME_UNIX_NANO,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
+        )
+    }
+
+    /// Borrow the `start_time_unix_nano` column directly from `NumberDataPoints`.
+    pub fn start_time_unix_nano(&self) -> Result<Option<&'a TimestampNanosecondArray>, PdataError> {
+        let Some(rb) = self.dp_batch else {
+            return Ok(None);
+        };
+        downcast_optional_col::<TimestampNanosecondArray>(
+            rb,
+            consts::START_TIME_UNIX_NANO,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
+        )
+    }
+
+    /// Borrow the `int_value` column directly from `NumberDataPoints`.
+    pub fn int_value(&self) -> Result<Option<&'a Int64Array>, PdataError> {
+        let Some(rb) = self.dp_batch else {
+            return Ok(None);
+        };
+        downcast_optional_col::<Int64Array>(rb, consts::INT_VALUE, DataType::Int64)
+    }
+
+    /// Borrow the `double_value` column directly from `NumberDataPoints`.
+    pub fn double_value(&self) -> Result<Option<&'a Float64Array>, PdataError> {
+        let Some(rb) = self.dp_batch else {
+            return Ok(None);
+        };
+        downcast_optional_col::<Float64Array>(rb, consts::DOUBLE_VALUE, DataType::Float64)
+    }
+
+    /// Compute an aligned 16-byte Arrow [`FixedSizeBinaryArray`] of 128-bit
+    /// series identity hashes (little-endian `[lo, hi]`) matching
+    /// `NumberDataPoints` row count. Unselected rows are `null`.
+    pub fn compute_series_hashes(
+        &self,
+        scratch: &mut NumberPointScratch,
+    ) -> Result<FixedSizeBinaryArray, PdataError> {
+        let Some(dp_rb) = self.dp_batch else {
+            return Ok(FixedSizeBinaryBuilder::with_capacity(0, 16).finish());
+        };
+        let num_rows = dp_rb.num_rows();
+        let mut builder = FixedSizeBinaryBuilder::with_capacity(num_rows, 16);
+        if self.selected_count == 0 {
+            for _ in 0..num_rows {
+                builder.append_null();
+            }
+            return Ok(builder.finish());
+        }
+
+        scratch
+            .metric_hasher
+            .populate(self.records, self.metric_mask.as_ref())?;
+        scratch
+            .dp_attr_hasher
+            .populate::<UInt32Type>(self.records.get(ArrowPayloadType::NumberDpAttrs))?;
+
+        let parent_ids = require_u16_col(dp_rb, consts::PARENT_ID)?;
+        let dp_ids = UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs)?;
+
+        let mut bytes = [0u8; 16];
+        for row in 0..num_rows {
+            if !self.selection_mask.value(row) {
+                builder.append_null();
+                continue;
+            }
+            let Some(metric_hash) = scratch.metric_hasher.get(parent_ids.value(row)) else {
+                builder.append_null();
+                continue;
+            };
+            let dp_hash = dp_ids
+                .as_ref()
+                .and_then(|c| c.value_at(row))
+                .map_or([0, 0], |id| scratch.dp_attr_hasher.get(id));
+            let (lo, hi) = mix_series_hash(metric_hash, dp_hash);
+            bytes[0..8].copy_from_slice(&lo.to_le_bytes());
+            bytes[8..16].copy_from_slice(&hi.to_le_bytes());
+            builder
+                .append_value(bytes)
+                .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+        }
+
+        Ok(builder.finish())
+    }
+
+    /// Materialize the requested subset of columns for selected rows into flat
+    /// [`NumberPointSlice`] vectors.
+    pub fn materialize(
+        &self,
+        fields: NumberPointFields,
+        scratch: &mut NumberPointScratch,
+    ) -> Result<NumberPointSlice, PdataError> {
+        let Some(dp_rb) = self.dp_batch else {
+            return Ok(NumberPointSlice::default());
+        };
+        if self.selected_count == 0 {
+            return Ok(NumberPointSlice::default());
+        }
+
+        let want_hash = fields.contains(NumberPointFields::SERIES_HASH);
+        let want_time = fields.contains(NumberPointFields::TIME_UNIX_NANO);
+        let want_start = fields.contains(NumberPointFields::START_TIME_UNIX_NANO);
+        let want_value = fields.contains(NumberPointFields::VALUE);
+
+        let parent_ids = want_hash
+            .then(|| require_u16_col(dp_rb, consts::PARENT_ID))
+            .transpose()?;
+        let dp_ids = want_hash
+            .then(|| UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs))
+            .transpose()?
+            .flatten();
+        if want_hash {
+            scratch
+                .metric_hasher
+                .populate(self.records, self.metric_mask.as_ref())?;
+            scratch
+                .dp_attr_hasher
+                .populate::<UInt32Type>(self.records.get(ArrowPayloadType::NumberDpAttrs))?;
+        }
+
+        let time_col = if want_time {
+            self.time_unix_nano()?
+        } else {
+            None
+        };
+        let start_col = if want_start {
+            self.start_time_unix_nano()?
+        } else {
+            None
+        };
+        let int_col = if want_value { self.int_value()? } else { None };
+        let dbl_col = if want_value {
+            self.double_value()?
+        } else {
+            None
+        };
+
+        let n = self.selected_count;
+        let mut row_indices = Vec::with_capacity(n);
+        let mut series_hash_lo = Vec::with_capacity(if want_hash { n } else { 0 });
+        let mut series_hash_hi = Vec::with_capacity(if want_hash { n } else { 0 });
+        let mut time_unix_nano = Vec::with_capacity(if want_time { n } else { 0 });
+        let mut time_unix_nano_valid = Vec::with_capacity(if want_time { n } else { 0 });
+        let mut start_time_unix_nano = Vec::with_capacity(if want_start { n } else { 0 });
+        let mut start_time_unix_nano_valid = Vec::with_capacity(if want_start { n } else { 0 });
+        let mut value_kind = Vec::with_capacity(if want_value { n } else { 0 });
+        let mut value_bits = Vec::with_capacity(if want_value { n } else { 0 });
+        let mut value_valid = Vec::with_capacity(if want_value { n } else { 0 });
+
+        for row in self.selected_row_indices() {
+            row_indices.push(row as u32);
+            if want_hash {
+                let pid = parent_ids.expect("populated when want_hash").value(row);
+                let metric_hash = scratch.metric_hasher.get(pid).unwrap_or([0, 0]);
+                let dp_hash = dp_ids
+                    .as_ref()
+                    .and_then(|c| c.value_at(row))
+                    .map_or([0, 0], |id| scratch.dp_attr_hasher.get(id));
+                let (lo, hi) = mix_series_hash(metric_hash, dp_hash);
+                series_hash_lo.push(lo);
+                series_hash_hi.push(hi);
+            }
+            if want_time {
+                let t = time_col.filter(|c| c.is_valid(row)).map(|c| c.value(row));
+                time_unix_nano_valid.push(t.is_some());
+                time_unix_nano.push(t.unwrap_or(0));
+            }
+            if want_start {
+                let s = start_col.filter(|c| c.is_valid(row)).map(|c| c.value(row));
+                start_time_unix_nano_valid.push(s.is_some());
+                start_time_unix_nano.push(s.unwrap_or(0));
+            }
+            if want_value {
+                let (valid, kind, bits) = if let Some(d) = dbl_col.filter(|c| c.is_valid(row)) {
+                    (true, 1u8, d.value(row).to_bits())
+                } else if let Some(v) = int_col.filter(|c| c.is_valid(row)) {
+                    (true, 0u8, v.value(row) as u64)
+                } else {
+                    (false, 0u8, 0u64)
+                };
+                value_valid.push(valid);
+                value_kind.push(kind);
+                value_bits.push(bits);
+            }
+        }
+
+        Ok(NumberPointSlice {
+            row_indices,
+            series_hash_lo,
+            series_hash_hi,
+            time_unix_nano,
+            time_unix_nano_valid,
+            start_time_unix_nano,
+            start_time_unix_nano_valid,
+            value_kind,
+            value_bits,
+            value_valid,
+        })
+    }
+}
+
+fn downcast_optional_col<'a, T: Array + 'static>(
+    rb: &'a RecordBatch,
+    name: &str,
+    expect: DataType,
+) -> Result<Option<&'a T>, PdataError> {
+    rb.column_by_name(name)
+        .map(|col| {
+            col.as_any()
+                .downcast_ref::<T>()
+                .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+                    name: name.into(),
+                    actual: col.data_type().clone(),
+                    expect,
+                })
+        })
+        .transpose()
+}
+
+fn require_u16_col<'a>(rb: &'a RecordBatch, name: &str) -> Result<&'a UInt16Array, PdataError> {
+    let col = get_required_array(rb, name)?;
+    col.as_any()
+        .downcast_ref::<UInt16Array>()
+        .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+            name: name.into(),
+            actual: col.data_type().clone(),
+            expect: DataType::UInt16,
+        })
+}
+
+// Require an explicit PLAIN marker to match `schema::is_id_plain_encoded` and
+// `transport_optimize::is_column_encoded`; Go OTAP producers emit encoded IDs
+// without `COLUMN_ENCODING` metadata.
+fn is_plain_field(f: &Field) -> bool {
+    f.metadata()
+        .get(consts::metadata::COLUMN_ENCODING)
+        .is_some_and(|v| v == consts::metadata::encodings::PLAIN)
+}
+
+/// Return `true` when all metric and number-datapoint ID/parent-ID columns are
+/// already plain-encoded (requiring no transport decoding).
+#[must_use]
+pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
+    for pt in [
+        ArrowPayloadType::UnivariateMetrics,
+        ArrowPayloadType::ResourceAttrs,
+        ArrowPayloadType::ScopeAttrs,
+        ArrowPayloadType::MetricAttrs,
+        ArrowPayloadType::NumberDataPoints,
+        ArrowPayloadType::NumberDpAttrs,
+        ArrowPayloadType::NumberDpExemplars,
+        ArrowPayloadType::NumberDpExemplarAttrs,
+        ArrowPayloadType::SummaryDataPoints,
+        ArrowPayloadType::HistogramDataPoints,
+        ArrowPayloadType::ExpHistogramDataPoints,
+    ] {
+        let Some(rb) = records.get(pt) else {
+            continue;
+        };
+        let schema = rb.schema_ref();
+        for name in [consts::ID, consts::PARENT_ID] {
+            if let Ok(idx) = schema.index_of(name)
+                && !is_plain_field(schema.field(idx))
+            {
+                return false;
+            }
+        }
+        if pt == ArrowPayloadType::UnivariateMetrics {
+            for struct_col in [consts::RESOURCE, consts::SCOPE] {
+                if let Ok(idx) = schema.index_of(struct_col)
+                    && let DataType::Struct(fields) = schema.field(idx).data_type()
+                    && let Some(id_f) = fields.iter().find(|f| f.name() == consts::ID)
+                    && !is_plain_field(id_f)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Decode transport-optimized IDs only when any metric/number-datapoint batch
+/// still uses delta or quasi-delta encoding.
+pub fn ensure_plain_number_point_ids(records: &mut OtapArrowRecords) -> Result<(), PdataError> {
+    if !all_number_point_ids_plain(records) {
+        records.decode_transport_optimized_ids()?;
+    }
+    Ok(())
+}
+
+fn validate_selection_masks(
+    records: &OtapArrowRecords,
+    metric_mask: Option<&BooleanArray>,
+    dp_mask: Option<&BooleanArray>,
+) -> Result<(), PdataError> {
+    if let (Some(metrics_rb), Some(m)) = (
+        records.get(ArrowPayloadType::UnivariateMetrics),
+        metric_mask,
+    ) && m.len() != metrics_rb.num_rows()
+    {
+        return Err(PdataError::ColumnLengthMismatch {
+            source: ArrowError::InvalidArgumentError(format!(
+                "metric_mask length {} does not match UnivariateMetrics rows {}",
+                m.len(),
+                metrics_rb.num_rows()
+            )),
+        });
+    }
+    if let (Some(dp_rb), Some(m)) = (records.get(ArrowPayloadType::NumberDataPoints), dp_mask)
+        && m.len() != dp_rb.num_rows()
+    {
+        return Err(PdataError::ColumnLengthMismatch {
+            source: ArrowError::InvalidArgumentError(format!(
+                "dp_mask length {} does not match NumberDataPoints rows {}",
+                m.len(),
+                dp_rb.num_rows()
+            )),
+        });
+    }
+    Ok(())
+}
+
+/// Build a zero-copy logical [`NumberPointSelection`] over `records`, decoding
+/// transport-optimized IDs lazily when needed.
+pub fn select_number_points<'a>(
+    records: &'a mut OtapArrowRecords,
+    metric_mask: Option<&BooleanArray>,
+    dp_mask: Option<&BooleanArray>,
+    scratch: &mut NumberPointScratch,
+) -> Result<NumberPointSelection<'a>, PdataError> {
+    validate_selection_masks(records, metric_mask, dp_mask)?;
+    let has_both = records.get(ArrowPayloadType::UnivariateMetrics).is_some()
+        && records.get(ArrowPayloadType::NumberDataPoints).is_some();
+    let trivially_empty = !has_both
+        || metric_mask.is_some_and(|m| m.true_count() == 0)
+        || dp_mask.is_some_and(|m| m.true_count() == 0);
+    if !trivially_empty {
+        ensure_plain_number_point_ids(records)?;
+    }
+    select_number_points_plain(&*records, metric_mask, dp_mask, scratch)
+}
+
+/// Build a zero-copy logical [`NumberPointSelection`] over an already-plain
+/// immutable [`OtapArrowRecords`].
+///
+/// Fails closed if any metric or number-datapoint ID column still uses
+/// transport-optimized encoding; call [`ensure_plain_number_point_ids`] or
+/// [`select_number_points`] first when working with unnormalized batches.
+pub fn select_number_points_plain<'a>(
+    records: &'a OtapArrowRecords,
+    metric_mask: Option<&BooleanArray>,
+    dp_mask: Option<&BooleanArray>,
+    scratch: &mut NumberPointScratch,
+) -> Result<NumberPointSelection<'a>, PdataError> {
+    validate_selection_masks(records, metric_mask, dp_mask)?;
+
+    let dp_rb = records.get(ArrowPayloadType::NumberDataPoints);
+    let Some(metrics_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
+        return Ok(NumberPointSelection::empty(records, dp_rb));
+    };
+    let Some(dp_rb) = dp_rb else {
+        return Ok(NumberPointSelection::empty(records, None));
+    };
+    if metric_mask.is_some_and(|m| m.true_count() == 0)
+        || dp_mask.is_some_and(|m| m.true_count() == 0)
+    {
+        return Ok(NumberPointSelection::empty(records, Some(dp_rb)));
+    }
+    if !all_number_point_ids_plain(records) {
+        return Err(PdataError::UnexpectedRecordBatchState {
+            reason: "metric or datapoint IDs are transport-encoded; call ensure_plain_number_point_ids first".into(),
+        });
+    }
+
+    scratch.clear_slots();
+    let m_ids = require_u16_col(metrics_rb, consts::ID)?;
+    for row in 0..metrics_rb.num_rows() {
+        let metric_ok = metric_mask.is_none_or(|m| m.is_valid(row) && m.value(row));
+        if !metric_ok || !m_ids.is_valid(row) {
+            continue;
+        }
+        let metric_id = m_ids.value(row);
+        let idx = metric_id as usize;
+        if idx >= scratch.eligible_slots.len() {
+            let next_len = (idx + 1).next_power_of_two().min(MAX_DENSE_METRIC_ID);
+            scratch.eligible_slots.resize(next_len, false);
+        }
+        scratch.eligible_slots[idx] = true;
+        scratch.populated_ids.push(metric_id);
+    }
+    if scratch.populated_ids.is_empty() {
+        return Ok(NumberPointSelection::empty(records, Some(dp_rb)));
+    }
+
+    let parent_ids = require_u16_col(dp_rb, consts::PARENT_ID)?;
+    let num_rows = dp_rb.num_rows();
+    let eligible = scratch.eligible_slots.as_slice();
+    let selection_buf = BooleanBuffer::collect_bool(num_rows, |row| {
+        parent_ids.is_valid(row)
+            && eligible
+                .get(parent_ids.value(row) as usize)
+                .copied()
+                .unwrap_or(false)
+            && dp_mask.is_none_or(|m| m.is_valid(row) && m.value(row))
+    });
+    let selection_mask = BooleanArray::new(selection_buf, None);
+    let selected_count = selection_mask.true_count();
+
+    Ok(NumberPointSelection {
+        records,
+        dp_batch: Some(dp_rb),
+        metric_mask: metric_mask.cloned(),
+        selection_mask,
+        selected_count,
+    })
+}
+
+/// Project `NumberDataPoints` rows matching optional pre-evaluated metric and
+/// datapoint boolean masks into materialized typed columnar slices.
+///
+/// Convenience wrapper over [`select_number_points`] followed by
+/// [`NumberPointSelection::materialize`].
+pub fn project_number_points_with_masks(
+    records: &mut OtapArrowRecords,
+    metric_mask: Option<&BooleanArray>,
+    dp_mask: Option<&BooleanArray>,
+    fields: NumberPointFields,
+    scratch: &mut NumberPointScratch,
+) -> Result<NumberPointSlice, PdataError> {
+    let selection = select_number_points(records, metric_mask, dp_mask, scratch)?;
+    selection.materialize(fields, scratch)
+}
+
+fn opt_null_buffer(valid: Vec<bool>) -> Option<NullBuffer> {
+    if valid.iter().all(|&v| v) {
+        None
+    } else {
+        Some(NullBuffer::from(valid))
+    }
+}
+
+fn filter_or_arc(
+    arr: ArrayRef,
+    keep_filter: Option<&BooleanArray>,
+) -> Result<ArrayRef, PdataError> {
+    if let Some(filter) = keep_filter {
+        arrow::compute::filter(arr.as_ref(), filter)
+            .map_err(|source| PdataError::ColumnLengthMismatch { source })
+    } else {
+        Ok(arr)
+    }
+}
+
+/// Apply a validated [`NumberPointMutation`] plan atomically to `NumberDataPoints`.
+///
+/// Shares untouched columns via `Arc::clone`, preserves Arrow schema metadata,
+/// timestamp timezones, untouched row nullness, and `int_value`/`double_value`
+/// oneof validity, and cascades row drops to child attributes/exemplars and
+/// empty parent metrics (including `MetricAttrs`, `ResourceAttrs`, and
+/// `ScopeAttrs`) via `bitmap_pool`.
+pub fn mutate_number_points(
+    mut records: OtapArrowRecords,
+    plan: &NumberPointMutation,
+    bitmap_pool: &mut IdBitmapPool,
+) -> Result<OtapArrowRecords, PdataError> {
+    let n_edits = plan.row_indices.len();
+    if n_edits == 0 {
+        return Ok(records);
+    }
+    if let Some(ref k) = plan.keep
+        && k.len() != n_edits
+    {
+        return Err(PdataError::Format {
+            error: "mismatched keep mask length in NumberPointMutation".into(),
+        });
+    }
+    if let Some(ref s) = plan.start_time_unix_nano
+        && s.len() != n_edits
+    {
+        return Err(PdataError::Format {
+            error: "mismatched start_time_unix_nano length in NumberPointMutation".into(),
+        });
+    }
+    if let Some(ref sv) = plan.start_time_unix_nano_valid {
+        if plan.start_time_unix_nano.is_none() {
+            return Err(PdataError::Format {
+                error: "start_time_unix_nano_valid requires start_time_unix_nano".into(),
+            });
+        }
+        if sv.len() != n_edits {
+            return Err(PdataError::Format {
+                error: "mismatched start_time_unix_nano_valid length in NumberPointMutation".into(),
+            });
+        }
+    }
+    if plan.value_kind.is_some() != plan.value_bits.is_some() {
+        return Err(PdataError::Format {
+            error: "value_kind and value_bits must both be present or absent".into(),
+        });
+    }
+    if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits)
+        && (vk.len() != n_edits || vb.len() != n_edits)
+    {
+        return Err(PdataError::Format {
+            error: "mismatched value array lengths in NumberPointMutation".into(),
+        });
+    }
+    if let Some(ref vv) = plan.value_valid {
+        if plan.value_bits.is_none() {
+            return Err(PdataError::Format {
+                error: "value_valid requires value_kind and value_bits".into(),
+            });
+        }
+        if vv.len() != n_edits {
+            return Err(PdataError::Format {
+                error: "mismatched value_valid length in NumberPointMutation".into(),
+            });
+        }
+    }
+
+    let any_dropped = plan.keep.as_ref().is_some_and(|k| k.contains(&false));
+    if any_dropped {
+        // Filtering rows out of a delta/quasi-delta encoded batch would corrupt
+        // subsequent IDs; decode to plain IDs before slicing or cascading.
+        ensure_plain_number_point_ids(&mut records)?;
+    }
+
+    let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
+        return Err(PdataError::RecordBatchNotFound {
+            payload_type: ArrowPayloadType::NumberDataPoints,
+        });
+    };
+    let num_rows = dp_rb.num_rows();
+
+    let old_start = downcast_optional_col::<TimestampNanosecondArray>(
+        dp_rb,
+        consts::START_TIME_UNIX_NANO,
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
+    )?;
+    let old_int = downcast_optional_col::<Int64Array>(dp_rb, consts::INT_VALUE, DataType::Int64)?;
+    let old_dbl =
+        downcast_optional_col::<Float64Array>(dp_rb, consts::DOUBLE_VALUE, DataType::Float64)?;
+
+    let mut keep_flags = if any_dropped {
+        vec![true; num_rows]
+    } else {
+        Vec::new()
+    };
+
+    let mut new_starts: Option<(Vec<i64>, Vec<bool>)> =
+        plan.start_time_unix_nano.as_ref().map(|_| {
+            if let Some(sc) = old_start {
+                let vals = sc.values().to_vec();
+                let valid = (0..num_rows).map(|r| sc.is_valid(r)).collect();
+                (vals, valid)
+            } else {
+                (vec![0i64; num_rows], vec![false; num_rows])
+            }
+        });
+    let mut new_ints: Option<(Vec<i64>, Vec<bool>)> = plan.value_bits.as_ref().and_then(|_| {
+        old_int.map(|c| {
+            let vals = c.values().to_vec();
+            let valid = (0..num_rows).map(|r| c.is_valid(r)).collect();
+            (vals, valid)
+        })
+    });
+    let mut new_dbls: Option<(Vec<f64>, Vec<bool>)> = plan.value_bits.as_ref().and_then(|_| {
+        old_dbl.map(|c| {
+            let vals = c.values().to_vec();
+            let valid = (0..num_rows).map(|r| c.is_valid(r)).collect();
+            (vals, valid)
+        })
+    });
+
+    for i in 0..n_edits {
+        let row = plan.row_indices[i] as usize;
+        if row >= num_rows {
+            return Err(PdataError::Format {
+                error: format!("row index {row} out of bounds ({num_rows})"),
+            });
+        }
+        if let Some(ref keep) = plan.keep
+            && !keep[i]
+        {
+            if any_dropped {
+                keep_flags[row] = false;
+            }
+            continue;
+        }
+        if let (Some((vals, valid)), Some(src)) = (&mut new_starts, &plan.start_time_unix_nano) {
+            let is_valid = plan
+                .start_time_unix_nano_valid
+                .as_ref()
+                .is_none_or(|v| v[i]);
+            valid[row] = is_valid;
+            vals[row] = if is_valid { src[i] } else { 0 };
+        }
+        if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits) {
+            let is_valid = plan.value_valid.as_ref().is_none_or(|v| v[i]);
+            if !is_valid {
+                if let Some((int_vals, int_valid)) = &mut new_ints {
+                    int_vals[row] = 0;
+                    int_valid[row] = false;
+                }
+                if let Some((dbl_vals, dbl_valid)) = &mut new_dbls {
+                    dbl_vals[row] = 0.0;
+                    dbl_valid[row] = false;
+                }
+            } else {
+                match vk[i] {
+                    0 => {
+                        let (vals, valid) = new_ints
+                            .get_or_insert_with(|| (vec![0i64; num_rows], vec![false; num_rows]));
+                        vals[row] = vb[i] as i64;
+                        valid[row] = true;
+                        if let Some((dbl_vals, dbl_valid)) = &mut new_dbls {
+                            dbl_vals[row] = 0.0;
+                            dbl_valid[row] = false;
+                        }
+                    }
+                    1 => {
+                        let (vals, valid) = new_dbls
+                            .get_or_insert_with(|| (vec![0.0f64; num_rows], vec![false; num_rows]));
+                        vals[row] = f64::from_bits(vb[i]);
+                        valid[row] = true;
+                        if let Some((int_vals, int_valid)) = &mut new_ints {
+                            int_vals[row] = 0;
+                            int_valid[row] = false;
+                        }
+                    }
+                    other => {
+                        return Err(PdataError::Format {
+                            error: format!("invalid value_kind {other} (expected 0 or 1)"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let kept_count = if any_dropped {
+        keep_flags.iter().filter(|&&k| k).count()
+    } else {
+        num_rows
+    };
+
+    if kept_count == 0 {
+        let _ = records.remove(ArrowPayloadType::NumberDataPoints);
+        let _ = records.remove(ArrowPayloadType::NumberDpAttrs);
+        let _ = records.remove(ArrowPayloadType::NumberDpExemplars);
+        let _ = records.remove(ArrowPayloadType::NumberDpExemplarAttrs);
+        prune_empty_metrics(&mut records, bitmap_pool)?;
+        return Ok(records);
+    }
+
+    let keep_filter = any_dropped.then(|| BooleanArray::new(BooleanBuffer::from(keep_flags), None));
+    // Preserve an existing column timezone; default newly synthesized
+    // `start_time_unix_nano` columns to UTC per OTAP spec section 5.5.2.
+    let start_tz = match old_start {
+        Some(c) => c.timezone().map(Arc::<str>::from),
+        None => Some(Arc::<str>::from(UTC_TIME_ZONE)),
+    };
+
+    let start_arr: Option<ArrayRef> = match new_starts {
+        Some((vals, valid)) => {
+            let full =
+                TimestampNanosecondArray::new(ScalarBuffer::from(vals), opt_null_buffer(valid))
+                    .with_timezone_opt(start_tz.clone());
+            Some(filter_or_arc(Arc::new(full), keep_filter.as_ref())?)
+        }
+        None => None,
+    };
+
+    let int_arr: Option<ArrayRef> = match new_ints {
+        Some((vals, valid)) => {
+            let full = Int64Array::new(ScalarBuffer::from(vals), opt_null_buffer(valid));
+            Some(filter_or_arc(Arc::new(full), keep_filter.as_ref())?)
+        }
+        None => None,
+    };
+
+    let dbl_arr: Option<ArrayRef> = match new_dbls {
+        Some((vals, valid)) => {
+            let full = Float64Array::new(ScalarBuffer::from(vals), opt_null_buffer(valid));
+            Some(filter_or_arc(Arc::new(full), keep_filter.as_ref())?)
+        }
+        None => None,
+    };
+
+    let schema = dp_rb.schema_ref();
+    let has_start_col = schema.index_of(consts::START_TIME_UNIX_NANO).is_ok();
+    let has_int_col = schema.index_of(consts::INT_VALUE).is_ok();
+    let has_dbl_col = schema.index_of(consts::DOUBLE_VALUE).is_ok();
+    let extra_cols = usize::from(!has_start_col && start_arr.is_some())
+        + usize::from(!has_int_col && int_arr.is_some())
+        + usize::from(!has_dbl_col && dbl_arr.is_some());
+    let mut fields: Vec<Arc<Field>> = Vec::with_capacity(schema.fields().len() + extra_cols);
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len() + extra_cols);
+
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let name = field.name().as_str();
+        let replacement = match name {
+            consts::START_TIME_UNIX_NANO => start_arr.as_ref(),
+            consts::INT_VALUE => int_arr.as_ref(),
+            consts::DOUBLE_VALUE => dbl_arr.as_ref(),
+            _ => None,
+        };
+        if let Some(arr) = replacement {
+            // Preserve nullable schema metadata if the updated column introduces nulls.
+            let field = if arr.null_count() > 0 && !field.is_nullable() {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(field)
+            };
+            fields.push(field);
+            cols.push(Arc::clone(arr));
+        } else {
+            fields.push(Arc::clone(field));
+            cols.push(filter_or_arc(
+                Arc::clone(dp_rb.column(idx)),
+                keep_filter.as_ref(),
+            )?);
+        }
+    }
+    if !has_start_col && let Some(a) = start_arr {
+        fields.push(Arc::new(Field::new(
+            consts::START_TIME_UNIX_NANO,
+            DataType::Timestamp(TimeUnit::Nanosecond, start_tz),
+            true,
+        )));
+        cols.push(a);
+    }
+    if !has_int_col && let Some(a) = int_arr {
+        fields.push(Arc::new(Field::new(
+            consts::INT_VALUE,
+            DataType::Int64,
+            true,
+        )));
+        cols.push(a);
+    }
+    if !has_dbl_col && let Some(a) = dbl_arr {
+        fields.push(Arc::new(Field::new(
+            consts::DOUBLE_VALUE,
+            DataType::Float64,
+            true,
+        )));
+        cols.push(a);
+    }
+
+    let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let new_dp_rb = RecordBatch::try_new(new_schema, cols)
+        .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+    records.set(ArrowPayloadType::NumberDataPoints, new_dp_rb)?;
+
+    if any_dropped {
+        filter_number_children(&mut records, bitmap_pool)?;
+        prune_empty_metrics(&mut records, bitmap_pool)?;
+    }
+
+    Ok(records)
+}
+
+fn filter_child_in_place<T: ChildBatchFilterIdHelper>(
+    records: &mut OtapArrowRecords,
+    pt: ArrowPayloadType,
+    parent_bitmap: &IdBitmap,
+) -> Result<(), PdataError> {
+    let Some(rb) = records.get(pt) else {
+        return Ok(());
+    };
+    if rb.num_rows() == 0 {
+        return Ok(());
+    }
+    let Some(pid_col) = rb.column_by_name(consts::PARENT_ID) else {
+        return Ok(());
+    };
+    // Reuse `ChildBatchFilterIdHelper` so both plain and dictionary-encoded
+    // `parent_id` columns (the default from `otlp_to_otap`) are filtered accurately.
+    let filter = T::build_selection_vec(pid_col, parent_bitmap)?;
+    let kept = filter.true_count();
+    if kept == rb.num_rows() {
+        return Ok(());
+    }
+    if kept == 0 {
+        let _ = records.remove(pt);
+        return Ok(());
+    }
+    let filtered = arrow::compute::filter_record_batch(rb, &filter)
+        .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+    records.set(pt, filtered)
+}
+
+fn filter_number_children(
+    records: &mut OtapArrowRecords,
+    bitmap_pool: &mut IdBitmapPool,
+) -> Result<(), PdataError> {
+    let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
+        return Ok(());
+    };
+    let Some(dp_ids) = UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs)?
+    else {
+        return Ok(());
+    };
+
+    let mut dp_bitmap = bitmap_pool.acquire();
+    dp_bitmap.populate(dp_ids.iter().flatten());
+
+    filter_child_in_place::<UInt32Type>(records, ArrowPayloadType::NumberDpAttrs, &dp_bitmap)?;
+    filter_child_in_place::<UInt32Type>(records, ArrowPayloadType::NumberDpExemplars, &dp_bitmap)?;
+    bitmap_pool.release(dp_bitmap);
+
+    if let Some(ex_rb) = records.get(ArrowPayloadType::NumberDpExemplars)
+        && let Some(ex_ids) =
+            UInt32Type::get_id_col_from_parent(ex_rb, ArrowPayloadType::NumberDpExemplarAttrs)?
+    {
+        let mut ex_bitmap = bitmap_pool.acquire();
+        ex_bitmap.populate(ex_ids.iter().flatten());
+        filter_child_in_place::<UInt32Type>(
+            records,
+            ArrowPayloadType::NumberDpExemplarAttrs,
+            &ex_bitmap,
+        )?;
+        bitmap_pool.release(ex_bitmap);
+    } else {
+        let _ = records.remove(ArrowPayloadType::NumberDpExemplarAttrs);
+    }
+    Ok(())
+}
+
+fn prune_empty_metrics(
+    records: &mut OtapArrowRecords,
+    bitmap_pool: &mut IdBitmapPool,
+) -> Result<(), PdataError> {
+    let Some(m_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
+        return Ok(());
+    };
+    let mut live_metrics = bitmap_pool.acquire();
+    for pt in [
+        ArrowPayloadType::NumberDataPoints,
+        ArrowPayloadType::SummaryDataPoints,
+        ArrowPayloadType::HistogramDataPoints,
+        ArrowPayloadType::ExpHistogramDataPoints,
+    ] {
+        if let Some(rb) = records.get(pt)
+            && let Some(pids) = rb
+                .column_by_name(consts::PARENT_ID)
+                .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+        {
+            for i in 0..pids.len() {
+                if pids.is_valid(i) {
+                    live_metrics.insert(u32::from(pids.value(i)));
+                }
+            }
+        }
+    }
+
+    let Some(m_ids) = m_rb
+        .column_by_name(consts::ID)
+        .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+    else {
+        bitmap_pool.release(live_metrics);
+        return Ok(());
+    };
+    let mut keep = Vec::with_capacity(m_rb.num_rows());
+    let mut any_drop = false;
+    let mut any_keep = false;
+    for i in 0..m_ids.len() {
+        let k = m_ids.is_valid(i) && live_metrics.contains(u32::from(m_ids.value(i)));
+        keep.push(k);
+        any_keep |= k;
+        any_drop |= !k;
+    }
+    bitmap_pool.release(live_metrics);
+    if !any_drop {
+        return Ok(());
+    }
+    if !any_keep {
+        let _ = records.remove(ArrowPayloadType::UnivariateMetrics);
+        let _ = records.remove(ArrowPayloadType::MetricAttrs);
+        let _ = records.remove(ArrowPayloadType::ResourceAttrs);
+        let _ = records.remove(ArrowPayloadType::ScopeAttrs);
+        return Ok(());
+    }
+    let filter = BooleanArray::new(BooleanBuffer::from(keep), None);
+    let filtered = arrow::compute::filter_record_batch(m_rb, &filter)
+        .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+    records.set(ArrowPayloadType::UnivariateMetrics, filtered)?;
+
+    // Cascade pruning from surviving `UnivariateMetrics` rows to metric, resource,
+    // and scope attribute tables so no orphaned child rows remain.
+    for child_pt in [
+        ArrowPayloadType::MetricAttrs,
+        ArrowPayloadType::ResourceAttrs,
+        ArrowPayloadType::ScopeAttrs,
+    ] {
+        if records.get(child_pt).is_none() {
+            continue;
+        }
+        let parent_rb = records
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("set above");
+        let Some(parent_ids) = UInt16Type::get_id_col_from_parent(parent_rb, child_pt)? else {
+            let _ = records.remove(child_pt);
+            continue;
+        };
+        let mut bitmap = bitmap_pool.acquire();
+        bitmap.populate(parent_ids.iter().flatten().map(u32::from));
+        let res = filter_child_in_place::<UInt16Type>(records, child_pt, &bitmap);
+        bitmap_pool.release(bitmap);
+        res?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::OtlpProtoMessage;
+    use crate::proto::opentelemetry::common::v1::{AnyValue, InstrumentationScope, KeyValue};
+    use crate::proto::opentelemetry::metrics::v1::{
+        AggregationTemporality, Exemplar, Histogram, HistogramDataPoint, Metric, MetricsData,
+        NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    };
+    use crate::proto::opentelemetry::resource::v1::Resource;
+    use crate::testing::round_trip::otlp_to_otap;
+    use arrow::array::StructArray;
+    use arrow::datatypes::Fields;
+    use std::collections::HashMap;
+
+    fn make_two_dp_batch() -> OtapArrowRecords {
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::build()
+                .attributes(vec![KeyValue::new("svc", AnyValue::new_string("api"))])
+                .finish(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("http_requests_total")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(0u64)
+                                    .time_unix_nano(1_000u64)
+                                    .attributes(vec![
+                                        KeyValue::new("a", AnyValue::new_string("1")),
+                                        KeyValue::new("b", AnyValue::new_string("2")),
+                                    ])
+                                    .value_int(10)
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(0u64)
+                                    .time_unix_nano(2_000u64)
+                                    .attributes(vec![
+                                        KeyValue::new("b", AnyValue::new_string("2")),
+                                        KeyValue::new("a", AnyValue::new_string("1")),
+                                    ])
+                                    .value_int(25)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        otlp_to_otap(&OtlpProtoMessage::Metrics(md))
+    }
+
+    /// Scenario: A two-point Sum batch with reversed datapoint attribute order is projected
+    /// with masks and then probed with a mismatched mask length.
+    /// Guarantees: Series hashes are identical across attribute permutations, unrequested
+    /// fields stay empty, and mismatched mask lengths return an error.
+    #[test]
+    fn project_series_hash_is_attribute_order_independent_and_validates_masks() {
+        let mut records = make_two_dp_batch();
+        let mut scratch = NumberPointScratch::default();
+
+        let fields = NumberPointFields::SERIES_HASH
+            | NumberPointFields::TIME_UNIX_NANO
+            | NumberPointFields::VALUE;
+        let slice =
+            project_number_points_with_masks(&mut records, None, None, fields, &mut scratch)
+                .expect("project all");
+        assert_eq!(slice.row_indices, vec![0, 1]);
+        assert_eq!(slice.series_hash_lo[0], slice.series_hash_lo[1]);
+        assert_eq!(slice.series_hash_hi[0], slice.series_hash_hi[1]);
+        assert_eq!(slice.value_bits, vec![10, 25]);
+        assert!(slice.start_time_unix_nano.is_empty());
+
+        // Mismatched mask length returns an error instead of panicking.
+        let bad_mask = BooleanArray::from(vec![true]);
+        assert!(
+            project_number_points_with_masks(
+                &mut records,
+                None,
+                Some(&bad_mask),
+                fields,
+                &mut scratch,
+            )
+            .is_err()
+        );
+    }
+
+    /// Scenario: Logical selection is created over an OTAP batch with a datapoint mask,
+    /// inspected directly via borrowed Arrow arrays and FixedSizeBinaryArray series hashes,
+    /// and compared against materialized NumberPointSlice output.
+    /// Guarantees: Logical selection avoids materialization while exposing exact Arrow columns,
+    /// computes aligned 16-byte series hashes matching materialized (lo, hi) pairs, and
+    /// select_number_points_plain fails closed on transport-encoded IDs.
+    #[test]
+    fn logical_selection_borrows_arrow_columns_and_computes_aligned_series_hashes() {
+        let mut records = make_two_dp_batch();
+        let mut scratch = NumberPointScratch::default();
+
+        // Transport-encoded batches must fail closed in select_number_points_plain.
+        records
+            .encode_transport_optimized()
+            .expect("transport encode");
+        if !all_number_point_ids_plain(&records) {
+            assert!(select_number_points_plain(&records, None, None, &mut scratch).is_err());
+        }
+
+        let dp_mask = BooleanArray::from(vec![false, true]);
+        let selection =
+            select_number_points(&mut records, None, Some(&dp_mask), &mut scratch).expect("select");
+        assert!(!selection.is_empty());
+        assert_eq!(selection.selected_count(), 1);
+        assert_eq!(
+            selection.selected_row_indices().collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(selection.selection_mask().len(), 2);
+        assert!(!selection.selection_mask().value(0));
+        assert!(selection.selection_mask().value(1));
+
+        // Borrowed Arrow column accessors point directly at the underlying batch buffers.
+        let int_col = selection.int_value().expect("int").expect("int_value");
+        assert_eq!(int_col.value(1), 25);
+        let time_col = selection
+            .time_unix_nano()
+            .expect("time")
+            .expect("time_unix_nano");
+        assert_eq!(time_col.value(1), 2_000);
+        assert!(selection.parent_ids().expect("pids").is_some());
+        assert!(selection.dp_batch().is_some());
+
+        // Aligned FixedSizeBinary(16) series hashes have null for unselected row 0 and
+        // match materialized [lo, hi] bytes for selected row 1.
+        let hash_arr = selection
+            .compute_series_hashes(&mut scratch)
+            .expect("series hashes");
+        assert_eq!(hash_arr.len(), 2);
+        assert!(hash_arr.is_null(0));
+        assert!(hash_arr.is_valid(1));
+
+        let slice = selection
+            .materialize(
+                NumberPointFields::SERIES_HASH
+                    | NumberPointFields::TIME_UNIX_NANO
+                    | NumberPointFields::START_TIME_UNIX_NANO
+                    | NumberPointFields::VALUE,
+                &mut scratch,
+            )
+            .expect("materialize");
+        assert_eq!(slice.row_indices, vec![1]);
+        let mut expected = [0u8; 16];
+        expected[0..8].copy_from_slice(&slice.series_hash_lo[0].to_le_bytes());
+        expected[8..16].copy_from_slice(&slice.series_hash_hi[0].to_le_bytes());
+        assert_eq!(hash_arr.value(1), &expected);
+
+        // Empty selection produces all-null series hash array and empty slice.
+        let none_mask = BooleanArray::from(vec![false, false]);
+        let empty_sel = select_number_points_plain(&records, None, Some(&none_mask), &mut scratch)
+            .expect("empty select");
+        assert!(empty_sel.is_empty());
+        let empty_hashes = empty_sel
+            .compute_series_hashes(&mut scratch)
+            .expect("empty hashes");
+        assert_eq!(empty_hashes.len(), 2);
+        assert_eq!(empty_hashes.null_count(), 2);
+        assert!(
+            empty_sel
+                .materialize(NumberPointFields::SERIES_HASH, &mut scratch)
+                .expect("empty mat")
+                .row_indices
+                .is_empty()
+        );
+    }
+
+    /// Scenario: A two-point batch drops row 0 while updating row 1's start timestamp and value.
+    /// Guarantees: Surviving datapoint columns reflect the updated values and dropped datapoint
+    /// child attributes are cascaded out.
+    #[test]
+    fn mutate_updates_in_place_and_cascades_drops_to_child_attrs() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain ids");
+        let mut pool = IdBitmapPool::new();
+
+        // Drop row 0 and update row 1 start_time + value.
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            keep: Some(vec![false, true]),
+            start_time_unix_nano: Some(vec![0, 1_000]),
+            value_kind: Some(vec![0, 0]),
+            value_bits: Some(vec![0, 15]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(records, &plan, &mut pool).expect("mutate");
+
+        let dp_rb = out
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("NumberDataPoints kept");
+        assert_eq!(dp_rb.num_rows(), 1);
+        let starts = dp_rb
+            .column_by_name(consts::START_TIME_UNIX_NANO)
+            .expect("start_time")
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("timestamp");
+        let ints = dp_rb
+            .column_by_name(consts::INT_VALUE)
+            .expect("int_value")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("int64");
+        assert_eq!(starts.value(0), 1_000);
+        assert_eq!(ints.value(0), 15);
+
+        // Child attrs for dropped datapoint 0 were cascaded out (only 2 attrs for row 1 remain).
+        let attrs_rb = out
+            .get(ArrowPayloadType::NumberDpAttrs)
+            .expect("remaining dp attrs");
+        assert_eq!(attrs_rb.num_rows(), 2);
+    }
+
+    /// Scenario: A mutation drops every NumberDataPoint row in a batch.
+    /// Guarantees: NumberDataPoints, its child attribute table, empty UnivariateMetrics, and
+    /// ResourceAttrs are all removed.
+    #[test]
+    fn mutate_dropping_all_points_prunes_empty_metrics_and_children() {
+        let records = make_two_dp_batch();
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            keep: Some(vec![false, false]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(records, &plan, &mut pool).expect("mutate");
+        assert!(out.get(ArrowPayloadType::NumberDataPoints).is_none());
+        assert!(out.get(ArrowPayloadType::NumberDpAttrs).is_none());
+        assert!(out.get(ArrowPayloadType::UnivariateMetrics).is_none());
+        assert!(out.get(ArrowPayloadType::ResourceAttrs).is_none());
+    }
+
+    /// Scenario: A multi-resource, multi-scope batch with MetricAttrs, NumberDpExemplars,
+    /// NumberDpExemplarAttrs, and a surviving Histogram metric drops all NumberDataPoints
+    /// belonging to one metric while keeping the other metric alive.
+    /// Guarantees: Dropping a metric's datapoints cascades pruning to NumberDpExemplars,
+    /// NumberDpExemplarAttrs, UnivariateMetrics, MetricAttrs, ResourceAttrs, and ScopeAttrs
+    /// without leaving orphaned rows or touching the surviving metric's tables.
+    #[test]
+    fn mutate_partial_metric_prune_cascades_exemplars_and_parent_attr_tables() {
+        let md = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("dropped"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-drop")
+                        .attributes(vec![KeyValue::new("sk", AnyValue::new_string("drop"))])
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("dropped_sum")
+                            .metadata(vec![KeyValue::new("mk", AnyValue::new_string("drop"))])
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![
+                                    NumberDataPoint::build()
+                                        .time_unix_nano(1_000u64)
+                                        .value_int(5)
+                                        .exemplars(vec![
+                                            Exemplar::build()
+                                                .time_unix_nano(1_000u64)
+                                                .value_int(5)
+                                                .filtered_attributes(vec![KeyValue::new(
+                                                    "ek",
+                                                    AnyValue::new_string("drop"),
+                                                )])
+                                                .finish(),
+                                        ])
+                                        .finish(),
+                                ],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("kept"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-keep")
+                        .attributes(vec![KeyValue::new("sk", AnyValue::new_string("keep"))])
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("kept_hist")
+                            .metadata(vec![KeyValue::new("mk", AnyValue::new_string("keep"))])
+                            .data_histogram(Histogram::new(
+                                AggregationTemporality::Cumulative,
+                                vec![
+                                    HistogramDataPoint::build()
+                                        .time_unix_nano(2_000u64)
+                                        .count(1u64)
+                                        .sum(1.0)
+                                        .finish(),
+                                ],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+
+        let records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(records, &plan, &mut pool).expect("mutate");
+
+        assert!(out.get(ArrowPayloadType::NumberDataPoints).is_none());
+        assert!(out.get(ArrowPayloadType::NumberDpExemplars).is_none());
+        assert!(out.get(ArrowPayloadType::NumberDpExemplarAttrs).is_none());
+        assert_eq!(
+            out.get(ArrowPayloadType::UnivariateMetrics)
+                .expect("kept metric")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::ResourceAttrs)
+                .expect("kept res attrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::ScopeAttrs)
+                .expect("kept scope attrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::MetricAttrs)
+                .expect("kept metric attrs")
+                .num_rows(),
+            1
+        );
+    }
+
+    /// Scenario: A mutation switches row 0 of an int-only NumberDataPoints batch to a double
+    /// value, sets start_time_unix_nano only on row 1, and preserves custom Arrow schema metadata.
+    /// Guarantees: The oneof invariant holds (int_value null on row 0, double_value synthesized
+    /// and non-null only on row 0), untouched start_time_unix_nano nullness and schema metadata
+    /// are preserved, and invalid mutation plans return PdataError.
+    #[test]
+    fn mutate_preserves_oneof_validity_metadata_and_validates_plans() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+
+        // Attach schema metadata and drop start_time_unix_nano to verify column synthesis.
+        let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        let mut meta = HashMap::new();
+        let _ = meta.insert("custom_key".to_string(), "custom_val".to_string());
+        let mut kept_fields = Vec::new();
+        let mut kept_cols = Vec::new();
+        for (i, f) in orig_dp.schema().fields().iter().enumerate() {
+            if f.name() != consts::START_TIME_UNIX_NANO {
+                kept_fields.push(Arc::clone(f));
+                kept_cols.push(Arc::clone(orig_dp.column(i)));
+            }
+        }
+        let dp_with_meta = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(kept_fields, meta)),
+            kept_cols,
+        )
+        .expect("meta batch");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, dp_with_meta)
+            .expect("set");
+
+        let mut pool = IdBitmapPool::new();
+        // Mutate row 0 from int -> double (3.25) and leave row 1 untouched.
+        let plan = NumberPointMutation {
+            row_indices: vec![0],
+            keep: None,
+            start_time_unix_nano: Some(vec![777]),
+            value_kind: Some(vec![1]),
+            value_bits: Some(vec![3.25f64.to_bits()]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(records.clone(), &plan, &mut pool).expect("mutate");
+        let dp_rb = out.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        assert_eq!(
+            dp_rb
+                .schema()
+                .metadata()
+                .get("custom_key")
+                .map(String::as_str),
+            Some("custom_val")
+        );
+
+        let ints = dp_rb
+            .column_by_name(consts::INT_VALUE)
+            .expect("int")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        let dbls = dp_rb
+            .column_by_name(consts::DOUBLE_VALUE)
+            .expect("dbl")
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64");
+        let starts = dp_rb
+            .column_by_name(consts::START_TIME_UNIX_NANO)
+            .expect("start")
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("ts");
+
+        // Row 0 switched cleanly to double; row 1 kept its int value and null start_time.
+        assert_eq!(starts.timezone(), Some(UTC_TIME_ZONE));
+        assert!(ints.is_null(0));
+        assert!(ints.is_valid(1));
+        assert_eq!(ints.value(1), 25);
+        assert!(dbls.is_valid(0));
+        assert!((dbls.value(0) - 3.25).abs() < f64::EPSILON);
+        assert!(dbls.is_null(1));
+        assert!(starts.is_valid(0));
+        assert_eq!(starts.value(0), 777);
+        assert!(starts.is_null(1));
+
+        // Validation error paths return PdataError.
+        let bad_keep = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![true, false]),
+            ..Default::default()
+        };
+        assert!(mutate_number_points(records.clone(), &bad_keep, &mut pool).is_err());
+
+        let bad_start = NumberPointMutation {
+            row_indices: vec![0],
+            start_time_unix_nano: Some(vec![1, 2]),
+            ..Default::default()
+        };
+        assert!(mutate_number_points(records.clone(), &bad_start, &mut pool).is_err());
+
+        let missing_bits = NumberPointMutation {
+            row_indices: vec![0],
+            value_kind: Some(vec![0]),
+            value_bits: None,
+            ..Default::default()
+        };
+        assert!(mutate_number_points(records.clone(), &missing_bits, &mut pool).is_err());
+
+        let bad_kind = NumberPointMutation {
+            row_indices: vec![0],
+            value_kind: Some(vec![9]),
+            value_bits: Some(vec![0]),
+            ..Default::default()
+        };
+        assert!(mutate_number_points(records.clone(), &bad_kind, &mut pool).is_err());
+
+        let oob = NumberPointMutation {
+            row_indices: vec![99],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        assert!(mutate_number_points(records, &oob, &mut pool).is_err());
+    }
+
+    /// Scenario: Two NumberDataPoints share the same resource attributes, metric name, and
+    /// datapoint attributes, but belong to different instrumentation scopes or metric units.
+    /// Guarantees: Projected series hashes distinguish them rather than colliding on name alone.
+    #[test]
+    fn project_series_hash_distinguishes_scope_and_unit() {
+        let dp = || {
+            NumberDataPoint::build()
+                .time_unix_nano(1_000u64)
+                .attributes(vec![KeyValue::new("k", AnyValue::new_string("v"))])
+                .value_int(1)
+                .finish()
+        };
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::build()
+                .attributes(vec![KeyValue::new("svc", AnyValue::new_string("api"))])
+                .finish(),
+            vec![
+                ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-a")
+                        .version("1.0")
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("requests")
+                            .unit("1")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                        Metric::build()
+                            .name("requests")
+                            .unit("ms")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                    ],
+                ),
+                ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-b")
+                        .version("1.0")
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("requests")
+                            .unit("1")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![dp()],
+                            ))
+                            .finish(),
+                    ],
+                ),
+            ],
+        )]);
+
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut scratch = NumberPointScratch::default();
+        let slice = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH,
+            &mut scratch,
+        )
+        .expect("project");
+
+        assert_eq!(slice.row_indices.len(), 3);
+        let s0 = (slice.series_hash_lo[0], slice.series_hash_hi[0]);
+        let s1 = (slice.series_hash_lo[1], slice.series_hash_hi[1]);
+        let s2 = (slice.series_hash_lo[2], slice.series_hash_hi[2]);
+        assert_ne!(
+            s0, s1,
+            "different units must produce distinct series hashes"
+        );
+        assert_ne!(
+            s0, s2,
+            "different scopes must produce distinct series hashes"
+        );
+        assert_ne!(s1, s2);
+    }
+
+    fn strip_encoding_metadata(records: &mut OtapArrowRecords) {
+        fn strip_col(field: &Field, col: &ArrayRef) -> (Field, ArrayRef) {
+            let mut meta = field.metadata().clone();
+            let _ = meta.remove(consts::metadata::COLUMN_ENCODING);
+            if let DataType::Struct(children) = field.data_type() {
+                let sa = col
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .expect("struct col");
+                let (fields, cols): (Vec<Field>, Vec<ArrayRef>) = children
+                    .iter()
+                    .zip(sa.columns())
+                    .map(|(f, c)| strip_col(f, c))
+                    .unzip();
+                let fields: Fields = fields.into();
+                let new_col = Arc::new(
+                    StructArray::try_new(fields.clone(), cols, sa.nulls().cloned())
+                        .expect("struct array"),
+                );
+                let new_field =
+                    Field::new(field.name(), DataType::Struct(fields), field.is_nullable())
+                        .with_metadata(meta);
+                (new_field, new_col)
+            } else {
+                (field.clone().with_metadata(meta), Arc::clone(col))
+            }
+        }
+
+        for pt in [
+            ArrowPayloadType::UnivariateMetrics,
+            ArrowPayloadType::ResourceAttrs,
+            ArrowPayloadType::ScopeAttrs,
+            ArrowPayloadType::MetricAttrs,
+            ArrowPayloadType::NumberDataPoints,
+            ArrowPayloadType::NumberDpAttrs,
+            ArrowPayloadType::NumberDpExemplars,
+            ArrowPayloadType::NumberDpExemplarAttrs,
+            ArrowPayloadType::SummaryDataPoints,
+            ArrowPayloadType::HistogramDataPoints,
+            ArrowPayloadType::ExpHistogramDataPoints,
+        ] {
+            let Some(rb) = records.get(pt).cloned() else {
+                continue;
+            };
+            let (fields, cols): (Vec<Field>, Vec<ArrayRef>) = rb
+                .schema()
+                .fields()
+                .iter()
+                .zip(rb.columns())
+                .map(|(f, c)| strip_col(f, c))
+                .unzip();
+            let schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                rb.schema().metadata().clone(),
+            ));
+            let stripped = RecordBatch::try_new(schema, cols).expect("strip");
+            records.set(pt, stripped).expect("set stripped");
+        }
+    }
+
+    /// Scenario: A transport-encoded two-metric batch has all `COLUMN_ENCODING` field metadata
+    /// stripped to match Go OTAP producer output, then goes through selection and row-drop
+    /// mutation.
+    /// Guarantees: `all_number_point_ids_plain` returns `false`, `select_number_points_plain`
+    /// fails closed, `select_number_points` decodes delta IDs before hashing, and
+    /// `mutate_number_points` decodes before dropping rows so surviving child attributes match.
+    #[test]
+    fn metadata_free_encoded_batch_requires_decode_before_select_and_drop() {
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("m0")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .attributes(vec![KeyValue::new(
+                                        "k",
+                                        AnyValue::new_string("v0"),
+                                    )])
+                                    .value_int(1)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                    Metric::build()
+                        .name("m1")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(2_000u64)
+                                    .attributes(vec![KeyValue::new(
+                                        "k",
+                                        AnyValue::new_string("v1"),
+                                    )])
+                                    .value_int(2)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let mut plain = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut scratch = NumberPointScratch::default();
+        let expected = project_number_points_with_masks(
+            &mut plain,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH,
+            &mut scratch,
+        )
+        .expect("plain project");
+
+        let mut encoded = plain.clone();
+        encoded
+            .encode_transport_optimized()
+            .expect("transport encode");
+        strip_encoding_metadata(&mut encoded);
+
+        assert!(!all_number_point_ids_plain(&encoded));
+        assert!(select_number_points_plain(&encoded, None, None, &mut scratch).is_err());
+
+        // `select_number_points` decodes the metadata-free batch and matches plain hashes.
+        let mut for_select = encoded.clone();
+        let got = project_number_points_with_masks(
+            &mut for_select,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH,
+            &mut scratch,
+        )
+        .expect("decode and project");
+        assert!(all_number_point_ids_plain(&for_select));
+        assert_eq!(got.series_hash_lo, expected.series_hash_lo);
+        assert_eq!(got.series_hash_hi, expected.series_hash_hi);
+
+        // `mutate_number_points` decodes before dropping row 0 so row 1 keeps its attribute `v1`.
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            keep: Some(vec![false, true]),
+            ..Default::default()
+        };
+        let mutated = mutate_number_points(encoded, &plan, &mut pool).expect("decode and mutate");
+        assert_eq!(
+            mutated
+                .get(ArrowPayloadType::NumberDataPoints)
+                .expect("dp")
+                .num_rows(),
+            1
+        );
+        let attrs = mutated
+            .get(ArrowPayloadType::NumberDpAttrs)
+            .expect("surviving dp attrs");
+        assert_eq!(attrs.num_rows(), 1);
+        let vals = crate::arrays::StringArrayAccessor::try_new(
+            attrs
+                .column_by_name(consts::ATTRIBUTE_STR)
+                .expect("str col"),
+        )
+        .expect("str accessor");
+        assert_eq!(vals.str_at(0), Some("v1"));
+    }
+
+    /// Scenario: A three-row batch mixes valid zero values with null timestamps and a null
+    /// numeric oneof, plus an explicit non-UTC offset timezone (`+00:00`) on `start_time_unix_nano`.
+    /// Guarantees: `materialize` distinguishes valid zeroes from nulls via `*_valid` masks,
+    /// leaves unrequested validity vectors empty, `mutate_number_points` clears cells where
+    /// `*_valid` is `false` while preserving the existing timezone, and invalid validity masks
+    /// return `PdataError`.
+    #[test]
+    fn explicit_validity_distinguishes_zero_from_null_and_clears_on_mutate() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+        let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        let pid_field = orig_dp
+            .schema()
+            .field_with_name(consts::PARENT_ID)
+            .expect("pid")
+            .clone();
+
+        let schema = Arc::new(Schema::new(vec![
+            pid_field,
+            Field::new(
+                consts::TIME_UNIX_NANO,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
+                true,
+            ),
+            Field::new(
+                consts::START_TIME_UNIX_NANO,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
+                true,
+            ),
+            Field::new(consts::INT_VALUE, DataType::Int64, true),
+            Field::new(consts::DOUBLE_VALUE, DataType::Float64, true),
+        ]));
+        let dp_rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 0, 0])),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(0), None, Some(500)])
+                        .with_timezone(UTC_TIME_ZONE),
+                ),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![None, Some(0), Some(100)])
+                        .with_timezone("+00:00"),
+                ),
+                Arc::new(Int64Array::from(vec![Some(0), None, None])),
+                Arc::new(Float64Array::from(vec![None, Some(0.0), None])),
+            ],
+        )
+        .expect("dp batch");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, dp_rb)
+            .expect("set dp");
+
+        let mut scratch = NumberPointScratch::default();
+        let slice = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::TIME_UNIX_NANO
+                | NumberPointFields::START_TIME_UNIX_NANO
+                | NumberPointFields::VALUE,
+            &mut scratch,
+        )
+        .expect("project");
+        assert_eq!(slice.time_unix_nano, vec![0, 0, 500]);
+        assert_eq!(slice.time_unix_nano_valid, vec![true, false, true]);
+        assert_eq!(slice.start_time_unix_nano, vec![0, 0, 100]);
+        assert_eq!(slice.start_time_unix_nano_valid, vec![false, true, true]);
+        assert_eq!(slice.value_kind, vec![0, 1, 0]);
+        assert_eq!(slice.value_bits, vec![0, 0, 0]);
+        assert_eq!(slice.value_valid, vec![true, true, false]);
+
+        let time_only = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::TIME_UNIX_NANO,
+            &mut scratch,
+        )
+        .expect("time only");
+        assert!(time_only.start_time_unix_nano_valid.is_empty());
+        assert!(time_only.value_valid.is_empty());
+
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1, 2],
+            keep: None,
+            start_time_unix_nano: Some(vec![10, 999, 200]),
+            start_time_unix_nano_valid: Some(vec![true, false, true]),
+            value_kind: Some(vec![99, 1, 0]),
+            value_bits: Some(vec![123, 2.5f64.to_bits(), 42]),
+            value_valid: Some(vec![false, true, true]),
+        };
+        let out = mutate_number_points(records.clone(), &plan, &mut pool).expect("mutate");
+        let out_dp = out.get(ArrowPayloadType::NumberDataPoints).expect("out dp");
+        let starts = out_dp
+            .column_by_name(consts::START_TIME_UNIX_NANO)
+            .expect("start")
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("ts");
+        assert_eq!(starts.timezone(), Some("+00:00"));
+        assert_eq!(starts.value(0), 10);
+        assert!(starts.is_null(1));
+        assert_eq!(starts.value(2), 200);
+
+        let ints = out_dp
+            .column_by_name(consts::INT_VALUE)
+            .expect("int")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        let dbls = out_dp
+            .column_by_name(consts::DOUBLE_VALUE)
+            .expect("dbl")
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64");
+        assert!(ints.is_null(0) && dbls.is_null(0));
+        assert!(ints.is_null(1) && (dbls.value(1) - 2.5).abs() < f64::EPSILON);
+        assert_eq!(ints.value(2), 42);
+        assert!(dbls.is_null(2));
+
+        // Validity masks without value payloads or with mismatched lengths fail validation.
+        assert!(
+            mutate_number_points(
+                records.clone(),
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    start_time_unix_nano_valid: Some(vec![true]),
+                    ..Default::default()
+                },
+                &mut pool,
+            )
+            .is_err()
+        );
+        assert!(
+            mutate_number_points(
+                records.clone(),
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    start_time_unix_nano: Some(vec![1]),
+                    start_time_unix_nano_valid: Some(vec![true, false]),
+                    ..Default::default()
+                },
+                &mut pool,
+            )
+            .is_err()
+        );
+        assert!(
+            mutate_number_points(
+                records.clone(),
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    value_valid: Some(vec![true]),
+                    ..Default::default()
+                },
+                &mut pool,
+            )
+            .is_err()
+        );
+        assert!(
+            mutate_number_points(
+                records,
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    value_kind: Some(vec![0]),
+                    value_bits: Some(vec![1]),
+                    value_valid: Some(vec![true, false]),
+                    ..Default::default()
+                },
+                &mut pool,
+            )
+            .is_err()
+        );
+    }
+}
