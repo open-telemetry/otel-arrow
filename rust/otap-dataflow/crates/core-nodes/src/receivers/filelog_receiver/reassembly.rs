@@ -163,6 +163,90 @@ impl ReassemblerConfig {
 }
 
 #[cfg(test)]
+pub(crate) struct NoopReassembler;
+
+#[cfg(test)]
+impl FormatReassembler for NoopReassembler {
+    fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+        Ok(RecordStep {
+            consumed: 0,
+            frame: None,
+            advanced: false,
+        })
+    }
+
+    fn complete_partial(
+        &mut self,
+        _reason: PartialCompletion,
+    ) -> Result<RecordCompletion, ReassemblyError> {
+        Ok(RecordCompletion {
+            frame: None,
+            complete: true,
+        })
+    }
+
+    fn pending_source_start(&self) -> Option<u64> {
+        None
+    }
+
+    fn retained_capacity(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct StubFactory {
+    pub(crate) profile: ReassemblerProfile,
+    pub(crate) peak_bytes: Result<usize, ReassemblyError>,
+    pub(crate) lookahead: usize,
+    pub(crate) max_body: usize,
+    pub(crate) fail_create: bool,
+}
+
+#[cfg(test)]
+impl StubFactory {
+    pub(crate) fn new(max_body: usize) -> Self {
+        Self {
+            profile: ReassemblerProfile {
+                id: "stub-v1".into(),
+                config_bytes: Vec::new(),
+            },
+            peak_bytes: Ok(1024),
+            lookahead: 0,
+            max_body,
+            fail_create: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl FormatReassemblerFactory for StubFactory {
+    fn profile(&self) -> ReassemblerProfile {
+        self.profile.clone()
+    }
+
+    fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+        self.peak_bytes.clone()
+    }
+
+    fn lookahead_bytes(&self) -> usize {
+        self.lookahead
+    }
+
+    fn max_body_bytes(&self) -> usize {
+        self.max_body
+    }
+
+    fn create(&self, _start: RecordStart) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+        if self.fail_create {
+            return Err(ReassemblyError::InvalidConfig);
+        }
+        Ok(Box::new(NoopReassembler))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::{framer::LineFramer, multiline::MultilineFramer, partial_state::Framing};
 

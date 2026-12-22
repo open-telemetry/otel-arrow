@@ -833,66 +833,10 @@ fn multi_in_flight_retained_files_rejects_epoch_and_resume_mismatches() {
 /// Guarantees: BatchBuilder admits records up to the reassembler's validated max_body_bytes rather than capping them at max_line_bytes.
 #[test]
 fn reassembler_without_multiline_admits_bodies_up_to_max_body_bytes() {
-    use super::super::{
-        multiline::{RecordCompletion, RecordStart, RecordStep},
-        reassembly::{
-            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
-        },
-    };
+    use super::super::reassembly::StubFactory;
     use std::sync::Arc;
 
-    #[derive(Debug)]
-    struct BoundFactory(usize);
-    struct NoopReassembler;
-    impl FormatReassembler for NoopReassembler {
-        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
-            Ok(RecordStep {
-                consumed: 0,
-                frame: None,
-                advanced: false,
-            })
-        }
-        fn complete_partial(
-            &mut self,
-            _reason: super::super::framer::PartialCompletion,
-        ) -> Result<RecordCompletion, ReassemblyError> {
-            Ok(RecordCompletion {
-                frame: None,
-                complete: true,
-            })
-        }
-        fn pending_source_start(&self) -> Option<u64> {
-            None
-        }
-        fn retained_capacity(&self) -> usize {
-            0
-        }
-    }
-    impl FormatReassemblerFactory for BoundFactory {
-        fn profile(&self) -> cp::ReassemblerProfile {
-            cp::ReassemblerProfile {
-                id: "test-v1".into(),
-                config_bytes: Vec::new(),
-            }
-        }
-        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
-            Ok(1024)
-        }
-        fn max_body_bytes(&self) -> usize {
-            self.0
-        }
-        fn create(
-            &self,
-            _start: RecordStart,
-        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
-            Ok(Box::new(NoopReassembler))
-        }
-    }
-
-    let mut cfg = Config {
-        include: vec!["logs/*.log".into()],
-        ..Config::default()
-    };
+    let mut cfg = config(16, 4096);
     cfg.framing.max_line_bytes = 64;
     cfg.framing.max_record_bytes = 256;
     let inputs = cfg
@@ -901,7 +845,7 @@ fn reassembler_without_multiline_admits_bodies_up_to_max_body_bytes() {
             "p",
             "filelog",
             Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
-            Some(Arc::new(BoundFactory(256))),
+            Some(Arc::new(StubFactory::new(256))),
         )
         .unwrap()
         .into_parts()

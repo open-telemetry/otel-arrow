@@ -1172,69 +1172,9 @@ fn escaped_include_separator_keeps_fixed_root() {
 /// Guarantees: Valid reassemblers bind their profile digest and charge payload peak, lookahead, and record bound; invalid profile IDs or out-of-range max_body_bytes fail closed.
 #[test]
 fn compile_with_reassembler_binds_profile_and_resource_bounds() {
-    use super::super::{
-        multiline::{RecordCompletion, RecordStart, RecordStep},
-        reassembly::{
-            FormatReassembler, FormatReassemblerFactory, ReassemblyError, ReassemblyFailure,
-        },
-    };
+    use super::super::reassembly::StubFactory;
     use otel_arrow_dfe_filelog_checkpoint::ReassemblerProfile;
     use std::sync::Arc;
-
-    #[derive(Debug)]
-    struct StubFactory {
-        profile: ReassemblerProfile,
-        peak_bytes: usize,
-        lookahead: usize,
-        max_body: usize,
-    }
-
-    struct EmptyReassembler;
-    impl FormatReassembler for EmptyReassembler {
-        fn next(&mut self, _offset: u64, _input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
-            Ok(RecordStep {
-                consumed: 0,
-                frame: None,
-                advanced: false,
-            })
-        }
-        fn complete_partial(
-            &mut self,
-            _reason: super::super::framer::PartialCompletion,
-        ) -> Result<RecordCompletion, ReassemblyError> {
-            Ok(RecordCompletion {
-                frame: None,
-                complete: true,
-            })
-        }
-        fn pending_source_start(&self) -> Option<u64> {
-            None
-        }
-        fn retained_capacity(&self) -> usize {
-            0
-        }
-    }
-
-    impl FormatReassemblerFactory for StubFactory {
-        fn profile(&self) -> ReassemblerProfile {
-            self.profile.clone()
-        }
-        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
-            Ok(self.peak_bytes)
-        }
-        fn lookahead_bytes(&self) -> usize {
-            self.lookahead
-        }
-        fn max_body_bytes(&self) -> usize {
-            self.max_body
-        }
-        fn create(
-            &self,
-            _start: RecordStart,
-        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
-            Ok(Box::new(EmptyReassembler))
-        }
-    }
 
     let base = test_path("/work");
     let yaml = "framing: {max_line_bytes: 64, max_record_bytes: 256}";
@@ -1245,9 +1185,9 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
             id: "stub-v1".into(),
             config_bytes: b"mode=join".to_vec(),
         },
-        peak_bytes: 4096,
+        peak_bytes: Ok(4096),
         lookahead: 128,
-        max_body: 256,
+        ..StubFactory::new(256)
     });
     let with_reassembler = parsed(yaml)
         .compile_with_reassembler("g", "p", "n", &base, Some(factory))
@@ -1276,9 +1216,7 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
                 id: id.into(),
                 config_bytes: Vec::new(),
             },
-            peak_bytes: 1024,
-            lookahead: 0,
-            max_body,
+            ..StubFactory::new(max_body)
         });
         assert!(
             parsed(yaml)
@@ -1293,17 +1231,8 @@ fn compile_with_reassembler_binds_profile_and_resource_bounds() {
         "framing: {multiline: {line_start_pattern: '^START'}}",
         "framing: {multiline: {line_end_pattern: 'END$'}}",
     ] {
-        let valid = Arc::new(StubFactory {
-            profile: ReassemblerProfile {
-                id: "stub-v1".into(),
-                config_bytes: Vec::new(),
-            },
-            peak_bytes: 1024,
-            lookahead: 0,
-            max_body: 64,
-        });
         let err = parsed(ml_yaml)
-            .compile_with_reassembler("g", "p", "n", &base, Some(valid))
+            .compile_with_reassembler("g", "p", "n", &base, Some(Arc::new(StubFactory::new(64))))
             .unwrap_err();
         assert_eq!(err.setting, "framing.multiline");
     }
