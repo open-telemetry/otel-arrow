@@ -4354,3 +4354,324 @@ fn reassembler_default_idle_completion_does_not_flush_open_batch() {
     assert_eq!(sealed.record_count, 2);
     assert_eq!(sealed.progress[0].new_committed_offset, 7);
 }
+
+/// Scenario: A FormatReassembler is wired through Config::compile_with_reassembler into Scheduler::from_inputs, resumed with Clean and Continuation states, and exercised with factory/slot/accounting errors.
+/// Guarantees: from_inputs matches the compiled partial_state_floor_bytes and invokes the reassembler factory, record_start preserves NewStream/ResumeAt/Continuation, bad config or create errors yield Fault::Configuration, and oversized retained_capacity yields Fault::Accounting.
+#[test]
+fn reassembler_from_inputs_resume_and_fault_mapping() {
+    use super::super::{
+        config::Config,
+        framer::PartialCompletion,
+        identity::{
+            decision::{Anchor, Decision},
+            lease::LeaseRegistry,
+        },
+        multiline::{RecordCompletion, RecordStart, RecordStep},
+        reassembly::{
+            FormatReassembler, FormatReassemblerFactory, ReassemblerConfig, ReassemblyError,
+            ReassemblyFailure, StubFactory,
+        },
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct RecordingFactory {
+        lookahead: usize,
+        // Single-threaded test factory; Mutex satisfies the Send + Sync trait bound.
+        starts: Arc<Mutex<Vec<RecordStart>>>,
+    }
+    struct ConsumingReassembler;
+    impl FormatReassembler for ConsumingReassembler {
+        fn next(&mut self, _offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            Ok(RecordStep {
+                consumed: input.len(),
+                frame: None,
+                advanced: !input.is_empty(),
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            None
+        }
+        fn retained_capacity(&self) -> usize {
+            size_of::<Self>()
+        }
+    }
+    impl FormatReassemblerFactory for RecordingFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "record-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(512)
+        }
+        fn lookahead_bytes(&self) -> usize {
+            self.lookahead
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            self.starts.lock().unwrap().push(start);
+            Ok(Box::new(ConsumingReassembler))
+        }
+    }
+
+    // 1. compile_with_reassembler -> Scheduler::from_inputs floor match and execution.
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let make_cfg = |budget| {
+        let mut cfg = Config {
+            include: vec!["/logs/*.log".into()],
+            ..Config::default()
+        };
+        if let Some(budget) = budget {
+            cfg.limits.max_partial_state_bytes = budget;
+        }
+        cfg.compile_with_reassembler(
+            "g",
+            "p",
+            "filelog",
+            std::path::Path::new("/"),
+            Some(Arc::new(RecordingFactory {
+                lookahead: 96,
+                starts: Arc::clone(&starts),
+            })),
+        )
+    };
+    let floor = make_cfg(None)
+        .unwrap()
+        .inputs()
+        .resources()
+        .partial_state_floor_bytes;
+    assert_eq!(
+        make_cfg(Some(floor - 1)).unwrap_err().setting,
+        "limits.max_partial_state_bytes"
+    );
+    let compiled = make_cfg(Some(floor)).unwrap();
+    let io = scheduler(&[b"abc"], 8, 8, 1, 1, FramingConfig::Line(line())).io;
+    let mut s = Scheduler::from_inputs(
+        io,
+        compiled.inputs(),
+        8,
+        Arc::new(ProbeBudget::default()),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(s.slot_bytes as u64, floor);
+    assert_eq!(s.limits.partial_bytes / s.slot_bytes, 1);
+    let registry = Arc::new(LeaseRegistry::default());
+    let owner = registry.owner("from-inputs", 1).unwrap();
+    let seed = ReaderSeed {
+        decision: Decision::Register {
+            anchor: Anchor::Beginning,
+            superseded: None,
+            reset: false,
+        },
+        file_id: cp::FileId::from_bytes([1; 16]),
+        epoch: 1,
+        offset: 0,
+        resume: cp::FramingResume::Clean,
+        frontier: cp::CommittedFrontierWindow::empty(),
+        fingerprint: Vec::new(),
+        lease: owner.acquire(s.io.files[0].locator).unwrap(),
+    };
+    let _ = s.admit(seed).unwrap();
+    let mut sink = Sink::default();
+    let _ = tick(&mut s, &mut sink, Instant::now());
+    assert_eq!(starts.lock().unwrap().len(), 1);
+    assert!(matches!(starts.lock().unwrap()[0], RecordStart::NewStream));
+
+    // 2. record_start mapping for NewStream, ResumeAt, and Continuation.
+    starts.lock().unwrap().clear();
+    let rec_cfg = FramingConfig::reassembler(Arc::new(RecordingFactory {
+        lookahead: 16,
+        starts: Arc::clone(&starts),
+    }))
+    .unwrap();
+    let p_new = rec_cfg
+        .create(0, true, &Window::empty(), cp::FramingResume::Clean)
+        .unwrap();
+    assert_eq!(p_new.history_end, 0);
+    assert!(!p_new.continuing);
+    let p_resume = rec_cfg
+        .create(42, false, &Window::empty(), cp::FramingResume::Clean)
+        .unwrap();
+    assert_eq!(p_resume.history_end, 42);
+    assert!(!p_resume.continuing);
+    let p_cont = rec_cfg
+        .create(
+            80,
+            false,
+            &Window::empty(),
+            cp::FramingResume::Continuation {
+                record_start_offset: 10,
+                record_end_offset: 120,
+                next_fragment_index: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(p_cont.history_end, 80);
+    assert!(p_cont.continuing);
+    let recorded = starts.lock().unwrap();
+    assert!(matches!(recorded[0], RecordStart::NewStream));
+    assert!(matches!(recorded[1], RecordStart::ResumeAt(42)));
+    assert!(matches!(
+        recorded[2],
+        RecordStart::Continuation {
+            offset: 80,
+            continuation
+        } if continuation.record_start_offset == 10
+            && continuation.record_end_offset == 120
+            && continuation.next_fragment_index == 2
+    ));
+
+    // 3. payload_peak_bytes error and slot_bytes overflow map to Fault::Configuration.
+    assert!(matches!(
+        FramingConfig::reassembler(Arc::new(StubFactory {
+            peak_bytes: Err(ReassemblyError::InvalidConfig),
+            ..StubFactory::new(64)
+        })),
+        Err(Fault::Configuration)
+    ));
+    for (peak, lookahead) in [(usize::MAX, 0), (512, usize::MAX)] {
+        let cfg = FramingConfig::Reassembler(ReassemblerConfig {
+            factory: Arc::new(StubFactory::new(64)),
+            payload_peak_bytes: peak,
+            lookahead_bytes: lookahead,
+            can_fail_on_idle_completion: false,
+        });
+        assert!(matches!(cfg.slot_bytes(64), Err(Fault::Configuration)));
+        let io = scheduler(&[b""], 8, 4, 1, 1, FramingConfig::Line(line())).io;
+        let limits = Limits {
+            readers: 1,
+            descriptors: 1,
+            read_bytes: 64,
+            steps: 4,
+            partial_bytes: 4096,
+            eof_interval: Duration::from_millis(10),
+            force_flush_period: Duration::ZERO,
+        };
+        assert!(matches!(
+            Scheduler::new(
+                io,
+                limits,
+                cfg,
+                Arc::new(ProbeBudget::default()),
+                Instant::now()
+            ),
+            Err(Fault::Configuration)
+        ));
+    }
+
+    // 4. factory.create error maps to Fault::Configuration.
+    let fail_cfg = FramingConfig::reassembler(Arc::new(StubFactory {
+        fail_create: true,
+        ..StubFactory::new(64)
+    }))
+    .unwrap();
+    let mut sf = scheduler(&[b"x"], 16, 8, 1, 1, fail_cfg);
+    let mut saw_cfg_fault = false;
+    for _ in 0..8 {
+        let t = sf.turn(
+            Instant::now(),
+            permission(),
+            &mut sink,
+            Waker::noop(),
+            || false,
+        );
+        if matches!(t.reason, Reason::Terminal(Fault::Configuration)) {
+            saw_cfg_fault = true;
+            break;
+        }
+        assert!(matches!(t.reason, Reason::Progress), "{t:?}");
+    }
+    assert!(saw_cfg_fault);
+
+    // 5. retained_capacity exceeding slot_bytes or overflowing yields Fault::Accounting.
+    #[derive(Debug)]
+    struct HeavyFactory(usize);
+    struct HeavyReassembler(usize);
+    impl FormatReassembler for HeavyReassembler {
+        fn next(&mut self, _offset: u64, input: &[u8]) -> Result<RecordStep, ReassemblyFailure> {
+            Ok(RecordStep {
+                consumed: input.len(),
+                frame: None,
+                advanced: !input.is_empty(),
+            })
+        }
+        fn complete_partial(
+            &mut self,
+            _reason: PartialCompletion,
+        ) -> Result<RecordCompletion, ReassemblyError> {
+            Ok(RecordCompletion {
+                frame: None,
+                complete: true,
+            })
+        }
+        fn pending_source_start(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn retained_capacity(&self) -> usize {
+            self.0
+        }
+    }
+    impl FormatReassemblerFactory for HeavyFactory {
+        fn profile(&self) -> cp::ReassemblerProfile {
+            cp::ReassemblerProfile {
+                id: "heavy-v1".into(),
+                config_bytes: Vec::new(),
+            }
+        }
+        fn payload_peak_bytes(&self) -> Result<usize, ReassemblyError> {
+            Ok(256)
+        }
+        fn max_body_bytes(&self) -> usize {
+            64
+        }
+        fn create(
+            &self,
+            _start: RecordStart,
+        ) -> Result<Box<dyn FormatReassembler>, ReassemblyError> {
+            Ok(Box::new(HeavyReassembler(self.0)))
+        }
+    }
+    for reported in [10_000, isize::MAX as usize] {
+        let mut sh = scheduler(
+            &[b"x"],
+            16,
+            8,
+            1,
+            1,
+            FramingConfig::reassembler(Arc::new(HeavyFactory(reported))).unwrap(),
+        );
+        let mut saw_accounting = false;
+        for _ in 0..8 {
+            let t = sh.turn(
+                Instant::now(),
+                permission(),
+                &mut sink,
+                Waker::noop(),
+                || false,
+            );
+            if matches!(t.reason, Reason::Terminal(Fault::Accounting)) {
+                saw_accounting = true;
+                break;
+            }
+            assert!(matches!(t.reason, Reason::Progress), "{t:?}");
+        }
+        assert!(saw_accounting, "reported={reported}");
+    }
+}
