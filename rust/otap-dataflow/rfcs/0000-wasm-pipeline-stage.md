@@ -426,8 +426,12 @@ Per-series or algorithmic state lives inside that instance's linear memory
 across batches with no cross-thread synchronization.
 
 This stage does not guarantee cross-core series affinity. Operators that need
-every point of a series on the same core rely on upstream partitioning such as
-`partition_processor`.
+every point of a series on the same core require externally guaranteed affinity,
+such as upstream sticky routing or a single-core pipeline, or keyed worker
+routing across cores. `partition_processor` alone is insufficient because it
+only splits batches and attaches a partition header without routing series to a
+specific worker core. Without series affinity, different cores maintain
+independent per-series state for the same stream.
 
 An operator instance initializes once when the stage is planned, handles
 zero-or-more `apply` calls, and drops when the pipeline shuts down or
@@ -489,8 +493,8 @@ enforced inside the operator against that memory cap.
 - Copying selected columns into WASM linear memory still adds overhead compared
   with in-place native Rust code, especially for wide string payloads.
 - Keeping state inside per-core WASM linear memory means state does not survive
-  restarts, live reconfiguration, or instance poisoning, and requires upstream
-  partitioning when series affinity is required.
+  restarts, live reconfiguration, or instance poisoning, and requires external
+  affinity or keyed worker routing when series affinity is required.
 
 ## Rationale and alternatives
 
