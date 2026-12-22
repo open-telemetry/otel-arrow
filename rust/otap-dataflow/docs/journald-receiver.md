@@ -312,9 +312,29 @@ seek_after_committed_cursor(cursor):
   return invalid_or_stale_cursor
 ```
 
-If the committed cursor is invalid, stale, or vacuumed, v1 fails closed and
-does not silently fall back to tail or head. The operator must remove the
-checkpoint or choose an explicit recovery action.
+If a saved cursor cannot be found in the journal, `checkpoint.on_missing_cursor`
+controls both startup and Nack-triggered rewind. Rotation is one cause; replacing
+the journal or changing `journal.root_path` can also invalidate a saved cursor:
+
+| Policy | Behavior |
+| --- | --- |
+| `oldest` (default) | Resume with the oldest matching entry still retained. |
+| `end` | Skip currently retained entries and follow new matching entries. |
+| `fail` | Stop the receiver so an operator can attempt recovery. |
+
+This policy does not apply if the checkpoint is absent, unreadable or corrupt,
+or if libsystemd reports a seek error. Known incomplete access also prevents
+recovery, including errors observed before opening that a later scan no longer
+sees. These checks cannot detect every file-level error hidden by libsystemd.
+`start_at` still applies only when no checkpoint exists. `oldest` can replay
+already acknowledged entries if retained history predates the missing cursor.
+Recovery does not rewrite the saved checkpoint; it advances only after a
+downstream Ack. Until then, subsequent Nacks replay the retained in-flight batch
+without reopening from the stale cursor or reporting the same gap again.
+Each retry has a fresh delivery ID, so late completions from a rejected attempt
+cannot acknowledge its replacement.
+A restart before that Ack encounters the missing cursor again; with `end`,
+uncommitted data can be skipped, just as with a fresh `start_at: end`.
 
 Before the first successful checkpoint exists, `start_at: end` has no durable
 resume anchor. If the process crashes after entries are read from journald but
@@ -323,14 +343,16 @@ may skip those uncommitted entries. While the process stays alive, a Nack before
 the first checkpoint replays the retained in-flight batch instead of reopening
 at the live tail.
 
-If no matching entry exists when `start_at: end` is positioned, the reader
-repositions to the journal head so it can follow the first future matching
-append. A later `SD_JOURNAL_INVALIDATE` (for example rotation, persistent
+Both `start_at: end` and `checkpoint.on_missing_cursor: end` use the same
+best-effort tail positioning. If no matching entry exists at that point, the
+reader repositions to the journal head so it can follow the first future
+matching append. A later `SD_JOURNAL_INVALIDATE` (for example rotation, persistent
 journal flush, or a newly mounted journal root) can make older matching entries
-visible before that position. The receiver emits
-`journald_receiver.start_at_end_head_recovery` when it takes this fallback. A
-production follow-up must add a durable startup boundary; issue #3399 remains
-open for that work.
+visible before that position. On a fresh start, the head seek emits
+`journald_receiver.start_at_end_head_recovery`. Checkpoint recovery emits the
+standard `journald_receiver.checkpoint_cursor_lost` warning instead. See
+[#3399](https://github.com/open-telemetry/otel-arrow/issues/3399) for a durable
+startup boundary.
 
 Each emitted batch carries:
 
@@ -490,6 +512,7 @@ groups:
                 directory: "${engine.state_dir}/journald"
                 max_in_flight_batches: 1
                 on_nack: rewind
+                on_missing_cursor: oldest
                 max_consecutive_failures: 5
 
               wait_timeout: 1s
@@ -583,10 +606,10 @@ Initial severity mapping:
 | `libsystemd.so.0` load failure | startup failure; this receiver has no `journalctl` fallback |
 | `sd_journal_open` / permission failure | startup failure; not treated as an empty stream |
 | invalid `journal.root_path` / no visible journal directory | startup failure; operator must fix the mount or config |
-| partially readable journal tree | v1 may start if at least one journal file is readable; production hardening should fail closed or emit a mandatory warning/metric |
+| partially readable journal tree | v1 may start if at least one journal file is readable, but known access errors prevent missing-cursor recovery |
 | checkpoint missing | apply `start_at` |
 | checkpoint corrupt / unknown version | fail closed; operator must remove or migrate it |
-| cursor vacuumed / stale | fail closed; operator must remove the checkpoint or choose an explicit recovery action |
+| cursor vacuumed / stale | report the gap and apply `checkpoint.on_missing_cursor` |
 | checkpoint commit I/O failure | do not advance in-memory cursor; fail the receiver source after the configured consecutive failure threshold |
 | `sd_journal_get_cursor` failure | fail the receiver source |
 | Nack | do not advance checkpoint; rewind or fail according to config |
@@ -603,6 +626,15 @@ surfaces an error through the receiver/engine path.
 
 The receiver emits core self-telemetry because journald access is
 operationally sensitive and failures can otherwise look like an idle source.
+Each detection of a missing checkpoint cursor increments `receiver.journald.source.events`
+with `error.type=checkpoint_cursor_lost` and emits
+`journald_receiver.checkpoint_cursor_lost` at WARN. The warning includes
+`checkpoint_realtime_usec` if the cursor exposes a realtime timestamp and
+`resume_realtime_usec` if a matching entry is available at the recovery
+position. Both are Unix timestamps in microseconds. The warning follows recovery
+positioning and the first matching-entry lookup. Native journal calls and access
+checks can take longer than `wait_timeout`, which bounds idle waits only.
+
 Metric names should follow the repository's receiver metric conventions. The
 broader intended signal set includes:
 
@@ -632,8 +664,7 @@ environments.
 Deferred follow-ups include:
 
 - coalescing duplicate journald fields into array attributes
-- introducing a `JournalSource` trait and `FakeJournalSource` test boundary
-- expanding receiver self-telemetry for stale cursors, permission warnings,
+- expanding receiver self-telemetry for permission warnings,
   worker restarts, last-entry timestamp, and backpressure duration
 - failing closed or warning clearly on partially readable journal trees
 - an initial durable resume anchor and replay boundary for `start_at: end`
@@ -641,8 +672,6 @@ Deferred follow-ups include:
 - configurable recovery for corrupt or unsupported checkpoint envelopes, such
   as falling back to `start_at` and writing a fresh cursor when the operator
   opts in
-- configurable recovery for stale or vacuumed cursors, such as accepting the
-  next available newer journal entry instead of failing closed
 - aggregate batch byte limits in addition to per-entry and per-field extraction
   limits
 - named systemd journal namespace support

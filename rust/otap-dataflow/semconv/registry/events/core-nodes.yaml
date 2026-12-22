@@ -1620,6 +1620,33 @@ events:
         - crates/core-nodes/src/receivers/journald_receiver/mod.rs
         availability:
         - feature = "journald" && target_os = "linux"
+- name: journald_receiver.checkpoint_cursor_lost
+  brief: The saved checkpoint cursor could not be found in the journal.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: checkpoint_realtime_usec
+    requirement_level: recommended
+  - ref: resume_realtime_usec
+    requirement_level: recommended
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.journald
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/journald_receiver/mod.rs
+        availability:
+        - feature = "journald" && target_os = "linux"
 - name: journald_receiver.checkpoint_failed
   brief: The journald_receiver.checkpoint_failed internal telemetry event occurred.
   stability: development
@@ -1803,6 +1830,31 @@ events:
   requirement_level: recommended
   attributes:
   - ref: journal_root_path
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.journald
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/journald_receiver/mod.rs
+        availability:
+        - feature = "journald" && target_os = "linux"
+- name: journald_receiver.terminal_metrics.fail
+  brief: The journald receiver could not hand off its metrics before stopping.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
     requirement_level: required
   - ref: source_id
     requirement_level: required

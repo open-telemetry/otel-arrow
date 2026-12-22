@@ -288,6 +288,10 @@ attributes:
       stability: development
   stability: development
   brief: Channel type ("mpsc", "mpmc", "spsc", "spmc").
+- key: checkpoint_realtime_usec
+  type: int
+  stability: development
+  brief: Realtime timestamp of the lost journald checkpoint, in microseconds since the Unix epoch.
 - key: checkpoint_revision
   type: int
   stability: development
@@ -632,6 +636,10 @@ attributes:
     - id: authorization_unavailable
       value: authorization_unavailable
       brief: The authorizer could not reach a decision.
+      stability: development
+    - id: checkpoint_cursor_lost
+      value: checkpoint_cursor_lost
+      brief: Checkpoint cursor no longer retained in the journal.
       stability: development
     - id: client
       value: client
@@ -2191,6 +2199,10 @@ attributes:
       stability: development
   stability: development
   brief: Result of the bridge control.
+- key: resume_realtime_usec
+  type: int
+  stability: development
+  brief: Realtime timestamp of the first matching journal entry at recovery, in microseconds since the Unix epoch.
 - key: retry_count
   type: int
   stability: development

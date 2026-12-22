@@ -681,8 +681,11 @@ mod fresh_start_tests {
 mod imp {
     #![allow(unsafe_code)]
 
+    use super::{FreshStartPosition, JournalFollow, JournalSeek};
     use crate::receivers::journald_receiver::arrow_records_encoder::JournalEntry;
-    use crate::receivers::journald_receiver::config::{ExtractionConfig, RuntimeConfig};
+    use crate::receivers::journald_receiver::config::{
+        ExtractionConfig, OnMissingCursor, RuntimeConfig, StartAt,
+    };
     use crate::receivers::journald_receiver::decode;
 
     use libc::{RTLD_NOW, c_char, c_int, c_void, size_t};
@@ -733,11 +736,10 @@ mod imp {
         #[error("sd_journal_get_cursor returned non-UTF-8 cursor: {source}")]
         CursorUtf8 { source: Utf8Error },
         #[error(
-            "selected journal root {root_path} is not readable \
+            "selected journal root {root_path} could not be read completely \
              (journal_files={journal_files}, unreadable_files={unreadable_files}, \
              unreadable_directories={unreadable_directories}, first_error={first_error}); \
-             run as root or grant access to the systemd-journal group, and ensure container \
-             host-root mounts expose readable journal files"
+             check journal permissions, host-root mounts, and the reported filesystem error"
         )]
         JournalAccess {
             root_path: PathBuf,
@@ -751,6 +753,131 @@ mod imp {
              /run/log/journal or /var/log/journal below journal.root_path"
         )]
         JournalDirectoriesMissing { root_path: PathBuf },
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct MissingCursor {
+        pub(crate) checkpoint_realtime_usec: Option<u64>,
+        pub(crate) resume_realtime_usec: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum OpenMode {
+        Startup,
+        Rewind,
+    }
+
+    pub(crate) trait JournalReader: Sized {
+        fn open(
+            config: &RuntimeConfig,
+            checkpoint: Option<&str>,
+            mode: OpenMode,
+            on_missing: impl FnOnce(MissingCursor),
+        ) -> Result<Self, JournalError>;
+
+        fn took_end_head_recovery(&self) -> bool;
+
+        fn next_entry_with_wait_timeout(
+            &mut self,
+            wait_timeout: Duration,
+        ) -> Result<Option<JournalEntry>, JournalError>;
+    }
+
+    fn checkpoint_realtime_usec(cursor: &str) -> Option<u64> {
+        // The cursor is opaque for seeking; its realtime field is only diagnostic.
+        let value = cursor
+            .split(';')
+            .find_map(|field| field.strip_prefix("t="))?;
+        if value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            u64::from_str_radix(value, 16).ok()
+        } else {
+            None
+        }
+    }
+
+    trait JournalPositioning: JournalSeek + JournalFollow {
+        fn verify_checkpoint_cursor(&mut self, cursor: &str) -> Result<(), JournalError>;
+        fn verify_recovery_access(&mut self, config: &RuntimeConfig) -> Result<(), JournalError>;
+        fn configure_matches(&mut self, config: &RuntimeConfig) -> Result<(), JournalError>;
+        fn resume_entry_pending(&mut self) -> &mut bool;
+        fn current_realtime_usec(&self) -> Result<u64, JournalError>;
+        fn current_entry(&mut self) -> Result<JournalEntry, JournalError>;
+
+        fn prefetch_resume_timestamp(&mut self) -> Result<Option<u64>, JournalError> {
+            let next = self.next();
+            check(next, "sd_journal_next")?;
+            if next == 0 {
+                return Ok(None);
+            }
+            *self.resume_entry_pending() = true;
+            self.current_realtime_usec().map(Some)
+        }
+    }
+
+    fn next_positioned_entry(
+        journal: &mut impl JournalPositioning,
+        wait_timeout: Duration,
+    ) -> Result<Option<JournalEntry>, JournalError> {
+        if std::mem::take(journal.resume_entry_pending()) {
+            return journal.current_entry().map(Some);
+        }
+        super::follow_next_entry(
+            journal,
+            wait_timeout,
+            |journal| journal.current_entry(),
+            |operation, rc| JournalError::SystemdCall { operation, rc },
+        )
+    }
+
+    fn position(
+        journal: &mut impl JournalSeek,
+        start_at: StartAt,
+    ) -> Result<FreshStartPosition, JournalError> {
+        super::position_for_fresh_start(journal, start_at)
+            .map_err(|(operation, rc)| JournalError::SystemdCall { operation, rc })
+    }
+
+    fn configure_journal(
+        journal: &mut impl JournalPositioning,
+        config: &RuntimeConfig,
+        checkpoint: Option<&str>,
+        on_missing: impl FnOnce(MissingCursor),
+    ) -> Result<Option<FreshStartPosition>, JournalError> {
+        let Some(cursor) = checkpoint else {
+            journal.configure_matches(config)?;
+            return position(journal, config.start_at).map(Some);
+        };
+
+        // Filters can hide a valid checkpoint after a configuration change.
+        // Verify against the unfiltered journal and leave valid cursors positioned
+        // on the committed entry, so the first read advances past it.
+        match journal.verify_checkpoint_cursor(cursor) {
+            Ok(()) => {
+                journal.configure_matches(config)?;
+                return Ok(None);
+            }
+            Err(JournalError::CheckpointCursorMissing) => {}
+            Err(err) => return Err(err),
+        }
+
+        // libsystemd can silently omit unreadable files. Do not turn known
+        // incomplete access into a recovery that may commit past hidden records.
+        journal.verify_recovery_access(config)?;
+        let result = (|| {
+            let start_at = match config.checkpoint.on_missing_cursor {
+                OnMissingCursor::Oldest => StartAt::Beginning,
+                OnMissingCursor::End => StartAt::End,
+                OnMissingCursor::Fail => return Err(JournalError::CheckpointCursorMissing),
+            };
+            journal.configure_matches(config)?;
+            let position = position(journal, start_at)?;
+            Ok((position, journal.prefetch_resume_timestamp()?))
+        })();
+        on_missing(MissingCursor {
+            checkpoint_realtime_usec: checkpoint_realtime_usec(cursor),
+            resume_realtime_usec: result.as_ref().ok().and_then(|(_, timestamp)| *timestamp),
+        });
+        result.map(|(position, _)| Some(position))
     }
 
     struct LibSystemd {
@@ -832,32 +959,22 @@ mod imp {
         lib: &'static LibSystemd,
         journal: NonNull<SdJournal>,
         extraction: ExtractionConfig,
-        fresh_start_position: Option<super::FreshStartPosition>,
+        fresh_start_position: Option<FreshStartPosition>,
+        resume_entry_pending: bool,
+        initial_access_error: Option<JournalError>,
     }
 
-    impl SdJournalReader {
-        pub(crate) fn open(
+    impl JournalReader for SdJournalReader {
+        fn open(
             config: &RuntimeConfig,
             checkpoint: Option<&str>,
+            _mode: OpenMode,
+            on_missing: impl FnOnce(MissingCursor),
         ) -> Result<Self, JournalError> {
-            Self::open_inner(config, checkpoint, true)
-        }
-
-        pub(crate) fn open_for_rewind(
-            config: &RuntimeConfig,
-            checkpoint: Option<&str>,
-        ) -> Result<Self, JournalError> {
-            Self::open_inner(config, checkpoint, false)
-        }
-
-        fn open_inner(
-            config: &RuntimeConfig,
-            checkpoint: Option<&str>,
-            run_preflight: bool,
-        ) -> Result<Self, JournalError> {
-            if run_preflight {
-                preflight_journal_access(&config.journal.root_path)?;
-            }
+            let access = inspect_journal_access(&config.journal.root_path);
+            check_journal_access_summary(&config.journal.root_path, access.clone(), false)?;
+            let initial_access_error =
+                check_journal_access_summary(&config.journal.root_path, access, true).err();
             let lib = LibSystemd::load()?;
             let mut raw = std::ptr::null_mut();
             if config.journal.root_path == Path::new("/") {
@@ -883,46 +1000,49 @@ mod imp {
                 journal,
                 extraction: config.extraction.clone(),
                 fresh_start_position: None,
+                resume_entry_pending: false,
+                initial_access_error,
             };
             let data_threshold = extraction_data_threshold(&reader.extraction);
             check(
                 unsafe { (reader.lib.set_data_threshold)(reader.journal.as_ptr(), data_threshold) },
                 "sd_journal_set_data_threshold",
             )?;
-            reader.configure(config, checkpoint)?;
+            reader.fresh_start_position =
+                configure_journal(&mut reader, config, checkpoint, on_missing)?;
             Ok(reader)
         }
 
-        fn configure(
-            &mut self,
-            config: &RuntimeConfig,
-            checkpoint: Option<&str>,
-        ) -> Result<(), JournalError> {
-            if let Some(cursor) = checkpoint {
-                // Verify checkpoint existence against the unfiltered journal. If filters are
-                // applied first, a normal unit/identifier/priority config change can hide the
-                // checkpoint entry and make a valid cursor look stale. The verify step leaves the
-                // read head on the committed entry; after installing matches, the worker's first
-                // next() advances from that committed position to the first newly visible entry.
-                self.verify_checkpoint_cursor(cursor)?;
-                self.configure_matches(config)?;
-                return Ok(());
-            }
-
-            self.configure_matches(config)?;
-
-            // Position the read head for a fresh (no-checkpoint) start. For
-            // `StartAt::End` this anchors past existing entries (and unparks an
-            // empty journal from the tail) so the worker's next()/wait() loop
-            // follows only newly appended records; see `position_for_fresh_start`.
-            let position = super::position_for_fresh_start(self, config.start_at)
-                .map_err(|(operation, rc)| JournalError::SystemdCall { operation, rc })?;
-            self.fresh_start_position = Some(position);
-            Ok(())
+        fn took_end_head_recovery(&self) -> bool {
+            self.fresh_start_position == Some(FreshStartPosition::EndHeadRecovery)
         }
 
-        pub(crate) fn took_end_head_recovery(&self) -> bool {
-            self.fresh_start_position == Some(super::FreshStartPosition::EndHeadRecovery)
+        fn next_entry_with_wait_timeout(
+            &mut self,
+            wait_timeout: Duration,
+        ) -> Result<Option<JournalEntry>, JournalError> {
+            next_positioned_entry(self, wait_timeout)
+        }
+    }
+
+    impl JournalPositioning for SdJournalReader {
+        fn verify_recovery_access(&mut self, config: &RuntimeConfig) -> Result<(), JournalError> {
+            preflight_recovery_access(
+                &config.journal.root_path,
+                self.initial_access_error.as_ref(),
+            )
+        }
+
+        fn resume_entry_pending(&mut self) -> &mut bool {
+            &mut self.resume_entry_pending
+        }
+
+        fn current_realtime_usec(&self) -> Result<u64, JournalError> {
+            SdJournalReader::current_realtime_usec(self)
+        }
+
+        fn current_entry(&mut self) -> Result<JournalEntry, JournalError> {
+            SdJournalReader::current_entry(self)
         }
 
         fn configure_matches(&mut self, config: &RuntimeConfig) -> Result<(), JournalError> {
@@ -981,7 +1101,9 @@ mod imp {
             }
             Ok(())
         }
+    }
 
+    impl SdJournalReader {
         fn add_match_group<I, V>(&mut self, field: &str, values: I) -> Result<bool, JournalError>
         where
             I: IntoIterator<Item = V>,
@@ -1022,13 +1144,13 @@ mod imp {
             )
         }
 
-        pub(crate) fn next_entry_with_wait_timeout(
-            &mut self,
-            wait_timeout: Duration,
-        ) -> Result<Option<JournalEntry>, JournalError> {
-            super::follow_next_entry(self, wait_timeout, Self::current_entry, |operation, rc| {
-                JournalError::SystemdCall { operation, rc }
-            })
+        fn current_realtime_usec(&self) -> Result<u64, JournalError> {
+            let mut realtime_usec = 0;
+            check(
+                unsafe { (self.lib.get_realtime_usec)(self.journal.as_ptr(), &mut realtime_usec) },
+                "sd_journal_get_realtime_usec",
+            )?;
+            Ok(realtime_usec)
         }
 
         fn current_entry(&mut self) -> Result<JournalEntry, JournalError> {
@@ -1044,11 +1166,7 @@ mod imp {
             unsafe { libc::free(cursor_ptr.cast()) };
             let cursor = cursor?;
 
-            let mut realtime_usec = 0u64;
-            check(
-                unsafe { (self.lib.get_realtime_usec)(self.journal.as_ptr(), &mut realtime_usec) },
-                "sd_journal_get_realtime_usec",
-            )?;
+            let realtime_usec = self.current_realtime_usec()?;
 
             // Decode the entry's fields incrementally. `EnumerateData::next_field`
             // hands out each `sd_journal_enumerate_data` slice borrowed only for
@@ -1151,7 +1269,7 @@ mod imp {
         decode::extraction_data_threshold_u64(extraction).min(size_t::MAX as u64) as size_t
     }
 
-    impl super::JournalSeek for SdJournalReader {
+    impl JournalSeek for SdJournalReader {
         fn seek_head(&mut self) -> c_int {
             unsafe { (self.lib.seek_head)(self.journal.as_ptr()) }
         }
@@ -1163,7 +1281,7 @@ mod imp {
         }
     }
 
-    impl super::JournalFollow for SdJournalReader {
+    impl JournalFollow for SdJournalReader {
         fn next(&mut self) -> c_int {
             unsafe { (self.lib.next)(self.journal.as_ptr()) }
         }
@@ -1188,7 +1306,7 @@ mod imp {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct JournalAccessSummary {
         journal_files: usize,
         readable_files: usize,
@@ -1198,22 +1316,46 @@ mod imp {
         first_error: Option<String>,
     }
 
-    fn preflight_journal_access(root_path: &Path) -> Result<(), JournalError> {
+    fn inspect_journal_access(root_path: &Path) -> JournalAccessSummary {
         let mut summary = JournalAccessSummary::default();
         for relative in ["run/log/journal", "var/log/journal"] {
             inspect_journal_path(&root_path.join(relative), 0, &mut summary);
         }
+        summary
+    }
 
-        check_journal_access_summary(root_path, summary)
+    fn preflight_journal_access(
+        root_path: &Path,
+        require_complete: bool,
+    ) -> Result<(), JournalError> {
+        check_journal_access_summary(
+            root_path,
+            inspect_journal_access(root_path),
+            require_complete,
+        )
+    }
+
+    fn preflight_recovery_access(
+        root_path: &Path,
+        initial_error: Option<&JournalError>,
+    ) -> Result<(), JournalError> {
+        // A later successful scan cannot repair files omitted from this reader
+        // when it was opened. Preserve known incomplete access from that point.
+        if let Some(error) = initial_error {
+            return Err(error.clone());
+        }
+        preflight_journal_access(root_path, true)
     }
 
     fn check_journal_access_summary(
         root_path: &Path,
         summary: JournalAccessSummary,
+        require_complete: bool,
     ) -> Result<(), JournalError> {
-        if (summary.journal_files > 0 || summary.unreadable_directories > 0)
-            && summary.readable_files == 0
-            && (summary.unreadable_files > 0 || summary.unreadable_directories > 0)
+        if (require_complete && summary.first_error.is_some())
+            || ((summary.journal_files > 0 || summary.unreadable_directories > 0)
+                && summary.readable_files == 0
+                && (summary.unreadable_files > 0 || summary.unreadable_directories > 0))
         {
             return Err(JournalError::JournalAccess {
                 root_path: root_path.to_path_buf(),
@@ -1298,6 +1440,8 @@ mod imp {
             Ok(_) => {
                 summary.readable_files = summary.readable_files.saturating_add(1);
             }
+            // Rotation may unlink a file after the directory scan found it.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
                     summary.unreadable_files = summary.unreadable_files.saturating_add(1);
@@ -1323,7 +1467,952 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::receivers::journald_receiver::{
+            Config, JournaldReceiverMetrics, PendingBatch, PendingDecision, WorkerCommand,
+            WorkerEvent, apply_pending_ack, apply_pending_nack, checkpoint,
+            report_checkpoint_cursor_lost, worker_loop_inner,
+        };
+        use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
+
+        const COMMITTED: &str = "s=1;t=10";
+        const RETAINED: &str = "s=2;t=30";
+        const RETAINED_USEC: u64 = 0x30;
+        const SECOND: &str = "s=3;t=40";
+        const APPENDED: &str = "s=4;t=50";
+
+        #[derive(Default)]
+        struct WarningFields(BTreeMap<String, String>);
+
+        impl tracing::field::Visit for WarningFields {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                let _ = self.0.insert(field.name().to_owned(), value.to_string());
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                let _ = self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+
+        struct WarnCapture(flume::Sender<WarningFields>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().name() == "journald_receiver.checkpoint_cursor_lost" {
+                    assert_eq!(*event.metadata().level(), tracing::Level::WARN);
+                    let mut fields = WarningFields::default();
+                    event.record(&mut fields);
+                    self.0.try_send(fields).unwrap();
+                }
+            }
+        }
+
+        // A test worker owns its journal and this counter on the same thread.
+        thread_local! {
+            static READER_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+
+        #[derive(Debug)]
+        struct MockJournal {
+            verification: Result<(), JournalError>,
+            access: Result<(), JournalError>,
+            calls: Vec<&'static str>,
+            entries: Vec<(&'static str, u64, &'static str)>,
+            next_index: usize,
+            current: Option<usize>,
+            filtered: bool,
+            pending: bool,
+            owns_reader: bool,
+            position: Option<FreshStartPosition>,
+        }
+
+        impl MockJournal {
+            fn new(verification: Result<(), JournalError>) -> Self {
+                Self {
+                    verification,
+                    access: Ok(()),
+                    calls: Vec::new(),
+                    entries: vec![(RETAINED, RETAINED_USEC, "keep"), (SECOND, 0x40, "keep")],
+                    next_index: 0,
+                    current: None,
+                    filtered: false,
+                    pending: false,
+                    owns_reader: false,
+                    position: None,
+                }
+            }
+
+            fn matches(&self, index: usize) -> bool {
+                !self.filtered || self.entries[index].2 == "keep"
+            }
+        }
+
+        impl Drop for MockJournal {
+            fn drop(&mut self) {
+                if self.owns_reader {
+                    READER_OPEN.with(|open| assert!(open.replace(false)));
+                }
+            }
+        }
+
+        impl JournalSeek for MockJournal {
+            fn seek_head(&mut self) -> c_int {
+                self.calls.push("seek_head");
+                self.next_index = 0;
+                self.current = None;
+                0
+            }
+
+            fn seek_tail(&mut self) -> c_int {
+                self.calls.push("seek_tail");
+                self.next_index = self.entries.len();
+                self.current = None;
+                0
+            }
+
+            fn previous(&mut self) -> c_int {
+                self.calls.push("previous");
+                for index in (0..self.next_index).rev() {
+                    if self.matches(index) {
+                        self.current = Some(index);
+                        self.next_index = index + 1;
+                        return 1;
+                    }
+                }
+                0
+            }
+        }
+
+        impl JournalFollow for MockJournal {
+            fn next(&mut self) -> c_int {
+                self.calls.push("next");
+                while self.next_index < self.entries.len() {
+                    let index = self.next_index;
+                    self.next_index += 1;
+                    if self.matches(index) {
+                        self.current = Some(index);
+                        return 1;
+                    }
+                }
+                0
+            }
+
+            fn wait(&mut self, _: Duration) -> c_int {
+                0
+            }
+        }
+
+        impl JournalPositioning for MockJournal {
+            fn verify_checkpoint_cursor(&mut self, cursor: &str) -> Result<(), JournalError> {
+                self.calls.push("verify");
+                self.verification.clone()?;
+                let index = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.0 == cursor)
+                    .unwrap();
+                self.current = Some(index);
+                self.next_index = index + 1;
+                Ok(())
+            }
+
+            fn verify_recovery_access(&mut self, _: &RuntimeConfig) -> Result<(), JournalError> {
+                self.calls.push("access");
+                self.access.clone()
+            }
+
+            fn configure_matches(&mut self, config: &RuntimeConfig) -> Result<(), JournalError> {
+                self.calls.push("matches");
+                self.filtered = !config.units.is_empty();
+                Ok(())
+            }
+
+            fn resume_entry_pending(&mut self) -> &mut bool {
+                &mut self.pending
+            }
+
+            fn current_realtime_usec(&self) -> Result<u64, JournalError> {
+                Ok(self.entries[self.current.unwrap()].1)
+            }
+
+            fn current_entry(&mut self) -> Result<JournalEntry, JournalError> {
+                let (cursor, realtime_usec, _) = self.entries[self.current.unwrap()];
+                Ok(JournalEntry {
+                    cursor: cursor.to_owned(),
+                    message_body_index: None,
+                    realtime_unix_nano: realtime_usec * 1000,
+                    fields: Vec::new(),
+                    dropped_fields: 0,
+                })
+            }
+        }
+
+        impl JournalReader for MockJournal {
+            fn open(
+                config: &RuntimeConfig,
+                checkpoint: Option<&str>,
+                mode: OpenMode,
+                on_missing: impl FnOnce(MissingCursor),
+            ) -> Result<Self, JournalError> {
+                let valid = mode == OpenMode::Startup && checkpoint == Some(COMMITTED);
+                let mut mock = Self::new(if valid {
+                    Ok(())
+                } else {
+                    Err(JournalError::CheckpointCursorMissing)
+                });
+                READER_OPEN.with(|open| {
+                    assert!(
+                        !open.replace(true),
+                        "old reader must be dropped before reopening"
+                    )
+                });
+                mock.owns_reader = true;
+                if valid {
+                    mock.entries.insert(0, (COMMITTED, 0x10, "keep"));
+                }
+                let mut recovered = false;
+                mock.position = configure_journal(&mut mock, config, checkpoint, |notice| {
+                    recovered = true;
+                    on_missing(notice);
+                })?;
+                if recovered && config.checkpoint.on_missing_cursor == OnMissingCursor::End {
+                    mock.entries.push((APPENDED, 0x50, "keep"));
+                }
+                Ok(mock)
+            }
+
+            fn took_end_head_recovery(&self) -> bool {
+                self.position == Some(FreshStartPosition::EndHeadRecovery)
+            }
+
+            fn next_entry_with_wait_timeout(
+                &mut self,
+                timeout: Duration,
+            ) -> Result<Option<JournalEntry>, JournalError> {
+                next_positioned_entry(self, timeout)
+            }
+        }
+
+        /// Scenario: An expired checkpoint is encountered when opening at startup and on rewind.
+        /// Guarantees: Oldest resumes at the head, end anchors without replay, and fail reports the original error; each loss is reported once.
+        #[test]
+        fn missing_cursor_policies_apply_on_startup_and_rewind() {
+            const STALE: &str = "s=old;t=a";
+            for mode in [OpenMode::Startup, OpenMode::Rewind] {
+                for policy in [
+                    OnMissingCursor::Oldest,
+                    OnMissingCursor::End,
+                    OnMissingCursor::Fail,
+                ] {
+                    let mut config = RuntimeConfig::try_from(Config::default()).unwrap();
+                    config.checkpoint.on_missing_cursor = policy;
+                    let mut notices = Vec::new();
+                    let result = MockJournal::open(&config, Some(STALE), mode, |notice| {
+                        notices.push(notice)
+                    });
+                    assert_eq!(notices.len(), 1, "{mode:?} / {policy:?}");
+                    assert_eq!(notices[0].checkpoint_realtime_usec, Some(0xa));
+
+                    match policy {
+                        OnMissingCursor::Oldest => {
+                            let mut reader = result.unwrap();
+                            assert_eq!(
+                                reader.calls,
+                                ["verify", "access", "matches", "seek_head", "next"]
+                            );
+                            let entry = reader
+                                .next_entry_with_wait_timeout(Duration::ZERO)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(entry.cursor, RETAINED);
+                            assert_eq!(notices[0].resume_realtime_usec, Some(RETAINED_USEC));
+                        }
+                        OnMissingCursor::End => {
+                            let mut reader = result.unwrap();
+                            assert_eq!(
+                                reader.calls,
+                                [
+                                    "verify",
+                                    "access",
+                                    "matches",
+                                    "seek_tail",
+                                    "previous",
+                                    "next"
+                                ]
+                            );
+                            assert_eq!(
+                                reader
+                                    .next_entry_with_wait_timeout(Duration::ZERO)
+                                    .unwrap()
+                                    .unwrap()
+                                    .cursor,
+                                APPENDED
+                            );
+                            assert_eq!(notices[0].resume_realtime_usec, None);
+                        }
+                        OnMissingCursor::Fail => {
+                            assert!(matches!(result, Err(JournalError::CheckpointCursorMissing)));
+                            assert_eq!(notices[0].resume_realtime_usec, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Scenario: A cursor seek returns an I/O error rather than reporting that the cursor is absent.
+        /// Guarantees: The default policy does not mask the error or report a false checkpoint gap.
+        #[test]
+        fn missing_cursor_policy_preserves_verification_errors() {
+            let mut mock = MockJournal::new(Err(JournalError::SystemdCall {
+                operation: "sd_journal_seek_cursor",
+                rc: -libc::EIO,
+            }));
+            let config = RuntimeConfig::try_from(Config::default()).unwrap();
+            let result = configure_journal(&mut mock, &config, Some(COMMITTED), |_| {
+                panic!("ordinary I/O failure must not report a checkpoint gap")
+            });
+            assert!(matches!(result, Err(JournalError::SystemdCall {
+                operation: "sd_journal_seek_cursor",
+                rc: r,
+            }) if r == -libc::EIO));
+            assert_eq!(mock.calls, ["verify"]);
+        }
+
+        /// Scenario: Recovery prefetches among matching and nonmatching entries, or an append races with tail anchoring.
+        /// Guarantees: The production prefetch/delivery state machine returns every selected entry once and reports the entry it actually delivers.
+        #[test]
+        fn missing_cursor_prefetch_preserves_entry_sequence() {
+            let mut config = RuntimeConfig::try_from(Config::default()).unwrap();
+            config.units = vec!["keep".to_owned()];
+            let mut mock = MockJournal::new(Err(JournalError::CheckpointCursorMissing));
+            mock.entries.insert(0, ("hidden-first", 0x20, "drop"));
+            mock.entries.insert(2, ("hidden-middle", 0x35, "drop"));
+            let mut notice = None;
+            let _ = configure_journal(&mut mock, &config, Some(COMMITTED), |event| {
+                notice = Some(event)
+            })
+            .unwrap();
+            assert_eq!(notice.unwrap().resume_realtime_usec, Some(RETAINED_USEC));
+            for expected in [RETAINED, SECOND] {
+                assert_eq!(
+                    next_positioned_entry(&mut mock, Duration::ZERO)
+                        .unwrap()
+                        .unwrap()
+                        .cursor,
+                    expected
+                );
+            }
+            assert!(
+                next_positioned_entry(&mut mock, Duration::ZERO)
+                    .unwrap()
+                    .is_none()
+            );
+
+            let _ = position(&mut mock, StartAt::End).unwrap();
+            mock.entries.push((APPENDED, 0x50, "keep"));
+            assert_eq!(mock.prefetch_resume_timestamp().unwrap(), Some(0x50));
+            assert_eq!(
+                next_positioned_entry(&mut mock, Duration::ZERO)
+                    .unwrap()
+                    .unwrap()
+                    .cursor,
+                APPENDED
+            );
+            assert!(
+                next_positioned_entry(&mut mock, Duration::ZERO)
+                    .unwrap()
+                    .is_none()
+            );
+
+            mock.entries.clear();
+            let _ = configure_journal(&mut mock, &config, Some(COMMITTED), |event| {
+                assert_eq!(event.resume_realtime_usec, None);
+            })
+            .unwrap();
+            mock.entries.push((APPENDED, 0x50, "keep"));
+            assert_eq!(
+                next_positioned_entry(&mut mock, Duration::ZERO)
+                    .unwrap()
+                    .unwrap()
+                    .cursor,
+                APPENDED
+            );
+        }
+
+        /// Scenario: A cursor is valid, or no checkpoint exists, under each missing-cursor policy.
+        /// Guarantees: Valid cursors resume after the committed entry without recovery, and absent checkpoints use only start_at.
+        #[test]
+        fn checkpoint_presence_preserves_positioning_contract() {
+            for policy in [
+                OnMissingCursor::Oldest,
+                OnMissingCursor::End,
+                OnMissingCursor::Fail,
+            ] {
+                let mut config = RuntimeConfig::try_from(Config::default()).unwrap();
+                config.checkpoint.on_missing_cursor = policy;
+                let mut mock = MockJournal::new(Ok(()));
+                mock.entries.insert(0, (COMMITTED, 0x10, "keep"));
+                assert_eq!(
+                    configure_journal(&mut mock, &config, Some(COMMITTED), |_| panic!(
+                        "valid checkpoint"
+                    ))
+                    .unwrap(),
+                    None
+                );
+                assert_eq!(mock.calls, ["verify", "matches"]);
+                assert_eq!(
+                    next_positioned_entry(&mut mock, Duration::ZERO)
+                        .unwrap()
+                        .unwrap()
+                        .cursor,
+                    RETAINED
+                );
+                for start_at in [StartAt::Beginning, StartAt::End] {
+                    config.start_at = start_at;
+                    mock.calls.clear();
+                    let _ =
+                        configure_journal(&mut mock, &config, None, |_| panic!("no checkpoint"))
+                            .unwrap();
+                    match start_at {
+                        StartAt::Beginning => {
+                            assert_eq!(mock.calls, ["matches", "seek_head"]);
+                            assert_eq!(
+                                next_positioned_entry(&mut mock, Duration::ZERO)
+                                    .unwrap()
+                                    .unwrap()
+                                    .cursor,
+                                COMMITTED
+                            );
+                        }
+                        StartAt::End => {
+                            assert_eq!(mock.calls, ["matches", "seek_tail", "previous"]);
+                            assert!(
+                                next_positioned_entry(&mut mock, Duration::ZERO)
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Scenario: The journal reports a missing cursor after known access loss or an incomplete file scan.
+        /// Guarantees: Recovery rejects access errors without declaring a gap, while an accessible empty journal remains recoverable.
+        #[test]
+        fn missing_cursor_recovery_requires_complete_access() {
+            let root = Path::new("/journal-test");
+            for summary in [
+                JournalAccessSummary {
+                    visible_directories: 1,
+                    journal_files: 2,
+                    readable_files: 1,
+                    unreadable_files: 1,
+                    first_error: Some("permission denied".into()),
+                    ..Default::default()
+                },
+                JournalAccessSummary {
+                    visible_directories: 1,
+                    readable_files: 1,
+                    first_error: Some("I/O error".into()),
+                    ..Default::default()
+                },
+            ] {
+                assert!(matches!(
+                    check_journal_access_summary(root, summary, true),
+                    Err(JournalError::JournalAccess { .. })
+                ));
+            }
+            assert!(
+                check_journal_access_summary(
+                    root,
+                    JournalAccessSummary {
+                        visible_directories: 1,
+                        ..Default::default()
+                    },
+                    true
+                )
+                .is_ok()
+            );
+            let mut mock = MockJournal::new(Err(JournalError::CheckpointCursorMissing));
+            mock.access = Err(JournalError::JournalDirectoriesMissing {
+                root_path: root.to_owned(),
+            });
+            let config = RuntimeConfig::try_from(Config::default()).unwrap();
+            assert!(matches!(
+                configure_journal(&mut mock, &config, Some(COMMITTED), |_| panic!(
+                    "access loss is not a cursor gap"
+                )),
+                Err(JournalError::JournalDirectoriesMissing { .. })
+            ));
+            assert_eq!(mock.calls, ["verify", "access"]);
+
+            let temp = tempfile::tempdir().unwrap();
+            let mut rotated = JournalAccessSummary {
+                visible_directories: 1,
+                ..Default::default()
+            };
+            inspect_journal_file(&temp.path().join("rotated.journal"), &mut rotated);
+            assert!(check_journal_access_summary(temp.path(), rotated, true).is_ok());
+            let mut config = config;
+            config.journal.root_path = temp.path().to_owned();
+            assert!(matches!(
+                SdJournalReader::open(&config, Some(COMMITTED), OpenMode::Rewind, |_| panic!(
+                    "absent journal root"
+                )),
+                Err(JournalError::JournalDirectoriesMissing { .. })
+            ));
+        }
+
+        /// Scenario: A partially readable initial scan is followed by restored access before recovery.
+        /// Guarantees: The known incomplete reader cannot be accepted merely because a later scan succeeds.
+        #[test]
+        fn initial_access_failure_survives_later_clean_scan() {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(temp.path().join("var/log/journal")).unwrap();
+            let initial = JournalAccessSummary {
+                visible_directories: 1,
+                journal_files: 2,
+                readable_files: 1,
+                unreadable_files: 1,
+                first_error: Some("initial permission failure".into()),
+                ..Default::default()
+            };
+            check_journal_access_summary(temp.path(), initial.clone(), false).unwrap();
+            let initial_error = check_journal_access_summary(temp.path(), initial, true).err();
+            assert!(initial_error.is_some());
+            preflight_recovery_access(temp.path(), None).unwrap();
+            assert!(matches!(
+                preflight_recovery_access(temp.path(), initial_error.as_ref()),
+                Err(JournalError::JournalAccess { .. })
+            ));
+        }
+
+        /// Scenario: The receiver disconnects its command channel while the worker has no in-flight batch.
+        /// Guarantees: The worker exits before another journal read, so failure-path test cleanup cannot spin or hang.
+        #[test]
+        fn idle_worker_stops_when_commands_disconnect() {
+            struct IdleJournal(MockJournal);
+            impl JournalReader for IdleJournal {
+                fn open(
+                    config: &RuntimeConfig,
+                    checkpoint: Option<&str>,
+                    mode: OpenMode,
+                    on_missing: impl FnOnce(MissingCursor),
+                ) -> Result<Self, JournalError> {
+                    MockJournal::open(config, checkpoint, mode, on_missing).map(Self)
+                }
+                fn took_end_head_recovery(&self) -> bool {
+                    self.0.took_end_head_recovery()
+                }
+                fn next_entry_with_wait_timeout(
+                    &mut self,
+                    _: Duration,
+                ) -> Result<Option<JournalEntry>, JournalError> {
+                    panic!("disconnected command channel must stop before another read")
+                }
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let config = RuntimeConfig::try_from(Config::default()).unwrap();
+            let (commands, command_rx) = std::sync::mpsc::sync_channel(1);
+            let (events, mut event_rx) = tokio::sync::mpsc::channel(4);
+            drop(commands);
+            worker_loop_inner::<IdleJournal>(
+                config,
+                temp.path().join("absent.cursor"),
+                &events,
+                &command_rx,
+            )
+            .unwrap();
+            assert!(event_rx.try_recv().is_err());
+        }
+
+        /// Scenario: A missing cursor precedes fail policy, fail-Nack, exhausted writes, or drain/shutdown racing with a stopped worker.
+        /// Guarantees: The receiver emits the correctly attributed warning and hands off exactly one lost-cursor counter on terminal paths.
+        #[tokio::test(flavor = "local")]
+        async fn missing_cursor_fatal_paths_report_warning_and_terminal_counter() {
+            use crate::receivers::journald_receiver::{
+                CheckpointConfig, JournaldReceiver, OnNack, SourceLease, WorkerError, WorkerHandle,
+                spawn_worker,
+            };
+            use otel_arrow_dfe_channel::mpsc::Channel;
+            use otel_arrow_dfe_engine::Interests;
+            use otel_arrow_dfe_engine::control::{
+                AckMsg, Context8u8, NackMsg, NodeControlMsg, runtime_ctrl_msg_channel,
+            };
+            use otel_arrow_dfe_engine::local::message::{LocalReceiver, LocalSender};
+            use otel_arrow_dfe_engine::local::receiver as local;
+            use otel_arrow_dfe_engine::message::{Receiver, Sender};
+            use otel_arrow_dfe_engine::testing::{
+                test_node, test_pipeline_ctx_with_interests, test_pipeline_runtime_services,
+            };
+            use otel_arrow_dfe_otap::pdata::OtapPdata;
+            use otel_arrow_dfe_telemetry::metrics::MetricValue;
+            use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+            use std::collections::HashMap;
+            use tracing::instrument::WithSubscriber;
+            use tracing_subscriber::prelude::*;
+
+            for failure in ["missing", "nack", "commit", "drain", "shutdown"] {
+                let config = RuntimeConfig::try_from(Config {
+                    batch: crate::receivers::journald_receiver::BatchConfig {
+                        max_records: 1,
+                        ..Default::default()
+                    },
+                    checkpoint: CheckpointConfig {
+                        on_missing_cursor: if matches!(failure, "missing" | "drain" | "shutdown") {
+                            OnMissingCursor::Fail
+                        } else {
+                            OnMissingCursor::Oldest
+                        },
+                        on_nack: OnNack::Fail,
+                        max_consecutive_failures: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("system.cursor");
+                checkpoint::write_cursor(&path, "s=old;t=a").unwrap();
+                let (pipeline, _registry) = test_pipeline_ctx_with_interests(Interests::empty());
+                let metrics = JournaldReceiverMetrics::register(&pipeline);
+                let receiver = Box::new(JournaldReceiver {
+                    config,
+                    checkpoint_path: path.clone(),
+                    _lease: SourceLease::acquire(temp.path().to_str().unwrap()).unwrap(),
+                    metrics: Some(metrics),
+                });
+                let (reports, reporter) = MetricsReporter::create_new_and_receiver(32);
+                let (output_tx, output_rx) = Channel::<OtapPdata>::new(1);
+                let outputs =
+                    HashMap::from([("".into(), Sender::Local(LocalSender::mpsc(output_tx)))]);
+                let (runtime_tx, _runtime_rx) = runtime_ctrl_msg_channel(4);
+                let handler = local::EffectHandler::new(
+                    test_node("journald"),
+                    outputs,
+                    None,
+                    runtime_tx,
+                    reporter,
+                    test_pipeline_runtime_services(),
+                );
+                let (control_tx, control_rx) = Channel::new(4);
+                let control =
+                    local::ControlChannel::new(Receiver::Local(LocalReceiver::mpsc(control_rx)));
+                if failure == "drain" {
+                    control_tx
+                        .send(NodeControlMsg::DrainIngress {
+                            deadline: std::time::Instant::now() + Duration::from_secs(10),
+                            reason: "test drain".into(),
+                        })
+                        .unwrap();
+                }
+                if failure == "shutdown" {
+                    control_tx
+                        .send(NodeControlMsg::Shutdown {
+                            deadline: std::time::Instant::now() + Duration::from_secs(10),
+                            reason: "test shutdown".into(),
+                        })
+                        .unwrap();
+                }
+                let (log_tx, log_rx) = flume::bounded(2);
+                let subscriber = tracing_subscriber::registry().with(WarnCapture(log_tx));
+                let spawn = |config, path, events: tokio::sync::mpsc::Sender<WorkerEvent>| {
+                    if !matches!(failure, "drain" | "shutdown") {
+                        return spawn_worker::<MockJournal>(config, path, events);
+                    }
+                    // The worker has already published its failure when the
+                    // biased control branch observes the ready drain request.
+                    events
+                        .try_send(WorkerEvent::CheckpointCursorLost(MissingCursor {
+                            checkpoint_realtime_usec: Some(0xa),
+                            resume_realtime_usec: None,
+                        }))
+                        .unwrap();
+                    events
+                        .try_send(WorkerEvent::Failed(WorkerError::Journal(
+                            JournalError::CheckpointCursorMissing,
+                        )))
+                        .unwrap();
+                    events.try_send(WorkerEvent::Stopped).unwrap();
+                    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(1);
+                    drop(cmd_rx);
+                    Ok(WorkerHandle {
+                        cmd_tx,
+                        join: std::thread::spawn(|| {}),
+                    })
+                };
+                let receive = receiver
+                    .start_with_worker(control, handler, spawn)
+                    .with_subscriber(subscriber);
+                let downstream = async {
+                    if matches!(failure, "missing" | "drain" | "shutdown") {
+                        return;
+                    }
+                    let pdata = output_rx.recv().await.unwrap();
+                    if failure == "commit" {
+                        std::fs::create_dir(path.with_extension("cursor.tmp")).unwrap();
+                        let mut ack = AckMsg::new(pdata);
+                        ack.unwind.route.calldata.push(Context8u8::from(1u64));
+                        control_tx.send(NodeControlMsg::Ack(ack)).unwrap();
+                    } else {
+                        let mut nack = NackMsg::new("test refusal", pdata);
+                        nack.unwind.route.calldata.push(Context8u8::from(1u64));
+                        control_tx.send(NodeControlMsg::Nack(nack)).unwrap();
+                    }
+                    // Keep the channel connected until the receiver reports its fatal outcome.
+                    std::future::pending::<()>().await;
+                };
+                let result = tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::pin!(receive, downstream);
+                    tokio::select! {
+                        result = &mut receive => result,
+                        _ = &mut downstream, if !matches!(failure, "missing" | "drain" | "shutdown") => panic!("driver must wait for receiver"),
+                    }
+                }).await.unwrap();
+                let snapshots = if failure == "shutdown" {
+                    assert_eq!(
+                        reports.try_iter().count(),
+                        0,
+                        "successful shutdown returns its terminal snapshots"
+                    );
+                    result.unwrap().into_metrics()
+                } else {
+                    let error = result.err().expect("fatal scenario must fail").to_string();
+                    assert!(
+                        error.contains(match failure {
+                            "missing" => "checkpoint cursor is no longer present",
+                            "nack" => "journald batch was Nacked",
+                            "drain" => "journald worker command channel disconnected",
+                            _ => "journald checkpoint failed 1 consecutive",
+                        }),
+                        "{error}"
+                    );
+                    reports.try_iter().collect()
+                };
+                let warnings: Vec<_> = log_rx.try_iter().collect();
+                assert_eq!(warnings.len(), 1);
+                let mut expected = BTreeMap::from([
+                    ("source_id".to_owned(), "system".to_owned()),
+                    ("checkpoint_realtime_usec".to_owned(), "10".to_owned()),
+                ]);
+                if !matches!(failure, "missing" | "drain" | "shutdown") {
+                    let _ = expected
+                        .insert("resume_realtime_usec".to_owned(), RETAINED_USEC.to_string());
+                }
+                assert_eq!(warnings[0].0, expected);
+                let source: Vec<_> = snapshots
+                    .into_iter()
+                    .filter(|snapshot| snapshot.descriptor().name == "receiver.journald.source")
+                    .collect();
+                assert_eq!(source.len(), 1);
+                assert_eq!(
+                    source[0].measurement_attribute_value("error.type"),
+                    Some("checkpoint_cursor_lost")
+                );
+                assert_eq!(source[0].get_metrics(), &[MetricValue::U64(1)]);
+                assert_eq!(
+                    checkpoint::read_cursor(&path).unwrap().as_deref(),
+                    Some("s=old;t=a")
+                );
+            }
+        }
+
+        /// Scenario: A missing cursor is encountered at startup or in either worker rewind path, followed by repeated Nacks.
+        /// Guarantees: Oldest and end recover once, replay subsequent Nacks without loss, and leave the checkpoint unchanged until Ack.
+        #[test]
+        fn nack_rewind_recovers_and_reports_missing_cursor_once() {
+            use otel_arrow_dfe_engine::context::ControllerContext;
+            use otel_arrow_dfe_telemetry::metrics::MetricValue;
+            use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+            use tracing_subscriber::prelude::*;
+
+            enum RecoveryTrigger {
+                Startup,
+                InFlightNack,
+                IdleRewind,
+            }
+            for trigger in [
+                RecoveryTrigger::Startup,
+                RecoveryTrigger::InFlightNack,
+                RecoveryTrigger::IdleRewind,
+            ] {
+                for policy in [OnMissingCursor::Oldest, OnMissingCursor::End] {
+                    let config = Config {
+                        batch: crate::receivers::journald_receiver::BatchConfig {
+                            max_records: 1,
+                            ..Default::default()
+                        },
+                        checkpoint: crate::receivers::journald_receiver::CheckpointConfig {
+                            on_missing_cursor: policy,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let config = RuntimeConfig::try_from(config).unwrap();
+                    let temp = tempfile::tempdir().unwrap();
+                    let path = temp.path().join("system.cursor");
+                    let saved = if matches!(trigger, RecoveryTrigger::Startup) {
+                        "s=old;t=10"
+                    } else {
+                        COMMITTED
+                    };
+                    checkpoint::write_cursor(&path, saved).unwrap();
+                    let path_for_worker = path.clone();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
+                    std::thread::scope(|scope| {
+                        let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(1);
+                        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
+                        if matches!(trigger, RecoveryTrigger::IdleRewind) {
+                            cmd_tx.send(WorkerCommand::Rewind).unwrap();
+                        }
+                        let worker = scope.spawn(move || {
+                            worker_loop_inner::<MockJournal>(
+                                config,
+                                path_for_worker,
+                                &event_tx,
+                                &cmd_rx,
+                            )
+                        });
+                        let mut receive = || {
+                            runtime.block_on(async {
+                                tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                                    .await
+                                    .expect("worker event timed out")
+                            })
+                        };
+                        if matches!(trigger, RecoveryTrigger::InFlightNack) {
+                            let Some(WorkerEvent::Batch(first)) = receive() else {
+                                panic!("valid checkpoint should produce a batch on startup");
+                            };
+                            let mut pending = BTreeMap::from([(
+                                first.id,
+                                PendingBatch {
+                                    last_cursor: first.last_cursor,
+                                    decision: PendingDecision::Pending,
+                                },
+                            )]);
+                            let nack =
+                                apply_pending_nack(&mut pending, first.id, Default::default())
+                                    .unwrap();
+                            cmd_tx.send(nack.command.unwrap()).unwrap();
+                        }
+                        let Some(WorkerEvent::CheckpointCursorLost(notice)) = receive() else {
+                            panic!("rewind should report the stale cursor before resuming");
+                        };
+                        assert_eq!(notice.checkpoint_realtime_usec, Some(0x10));
+                        assert_eq!(
+                            notice.resume_realtime_usec,
+                            (policy == OnMissingCursor::Oldest).then_some(RETAINED_USEC)
+                        );
+
+                        let registry = TelemetryRegistryHandle::new();
+                        let controller = ControllerContext::new(registry);
+                        let context = controller.pipeline_context_with(
+                            "group".into(),
+                            "test".into(),
+                            0,
+                            1,
+                            0,
+                        );
+                        let mut metrics = JournaldReceiverMetrics::register(&context);
+                        let (log_tx, log_rx) = flume::bounded(2);
+                        let subscriber = tracing_subscriber::registry().with(WarnCapture(log_tx));
+                        tracing::subscriber::with_default(subscriber, || {
+                            report_checkpoint_cursor_lost("system", notice, Some(&mut metrics));
+                        });
+                        let log = log_rx.try_recv().expect("one cursor-loss warning");
+                        assert_eq!(
+                            log.0.get("checkpoint_realtime_usec").map(String::as_str),
+                            Some("16")
+                        );
+                        assert_eq!(
+                            log.0.get("resume_realtime_usec").map(String::as_str),
+                            (policy == OnMissingCursor::Oldest).then_some("48")
+                        );
+                        assert_eq!(log.0.get("source_id").map(String::as_str), Some("system"));
+                        assert!(log_rx.try_recv().is_err());
+                        let snapshot = metrics
+                            .snapshot()
+                            .into_iter()
+                            .find(|snapshot| {
+                                snapshot.descriptor().name == "receiver.journald.source"
+                                    && snapshot.measurement_attribute_value("error.type")
+                                        == Some("checkpoint_cursor_lost")
+                            })
+                            .expect("cursor-loss source metric");
+                        assert_eq!(snapshot.get_metrics(), &[MetricValue::U64(1)]);
+
+                        let Some(WorkerEvent::Batch(resumed)) = receive() else {
+                            panic!("worker should continue emitting records after rewind");
+                        };
+                        assert_eq!(
+                            resumed.first_cursor,
+                            if policy == OnMissingCursor::Oldest {
+                                RETAINED
+                            } else {
+                                APPENDED
+                            }
+                        );
+                        assert_eq!(resumed.record_count, 1);
+                        let mut previous_id = resumed.id;
+                        let mut retry_pending = BTreeMap::from([(
+                            resumed.id,
+                            PendingBatch {
+                                last_cursor: resumed.last_cursor.clone(),
+                                decision: PendingDecision::Pending,
+                            },
+                        )]);
+                        for _ in 0..3 {
+                            let nack = apply_pending_nack(
+                                &mut retry_pending,
+                                previous_id,
+                                Default::default(),
+                            )
+                            .unwrap();
+                            cmd_tx.send(nack.command.unwrap()).unwrap();
+                            let Some(WorkerEvent::Batch(retried)) = receive() else {
+                                panic!(
+                                    "recovery must not reopen or repeat the gap on another Nack"
+                                );
+                            };
+                            assert!(retried.id > previous_id);
+                            assert_eq!(retried.first_cursor, resumed.first_cursor);
+                            let _ = retry_pending.insert(
+                                retried.id,
+                                PendingBatch {
+                                    last_cursor: retried.last_cursor,
+                                    decision: PendingDecision::Pending,
+                                },
+                            );
+                            assert!(
+                                apply_pending_ack(&mut retry_pending, previous_id).is_none(),
+                                "late Ack must not commit the retry"
+                            );
+                            previous_id = retried.id;
+                        }
+                        cmd_tx.send(WorkerCommand::Shutdown).unwrap();
+                        worker.join().unwrap().unwrap();
+                        assert!(receive().is_none());
+                    });
+                    assert_eq!(
+                        checkpoint::read_cursor(&path).unwrap().as_deref(),
+                        Some(saved)
+                    );
+                }
+            }
+        }
 
         /// Scenario: wait durations exercise zero, sub-microsecond, and
         /// saturating conversions at the libsystemd boundary.
@@ -1354,7 +2443,7 @@ mod imp {
                 return;
             }
 
-            let result = preflight_journal_access(root);
+            let result = preflight_journal_access(root, false);
 
             std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755))
                 .expect("restore log dir permissions");
@@ -1367,8 +2456,11 @@ mod imp {
         /// generic access error.
         #[test]
         fn preflight_reports_missing_directories_for_default_root() {
-            let result =
-                check_journal_access_summary(Path::new("/"), JournalAccessSummary::default());
+            let result = check_journal_access_summary(
+                Path::new("/"),
+                JournalAccessSummary::default(),
+                false,
+            );
 
             assert!(matches!(
                 result,
@@ -1379,4 +2471,4 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use imp::{JournalError, SdJournalReader};
+pub(crate) use imp::{JournalError, JournalReader, MissingCursor, OpenMode, SdJournalReader};

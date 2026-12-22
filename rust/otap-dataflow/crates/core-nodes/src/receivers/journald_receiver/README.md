@@ -99,6 +99,8 @@ config:
     max_in_flight_batches: 1
     # Behavior on downstream NACK: "rewind" or "fail" (default: rewind).
     on_nack: rewind
+    # Behavior when a saved cursor cannot be found: "oldest", "end", or "fail".
+    on_missing_cursor: oldest
     # Maximum consecutive checkpoint commit failures (default: 5).
     max_consecutive_failures: 5
 
@@ -148,6 +150,7 @@ config:
 | `checkpoint.directory` | path | `${engine.state_dir}/journald` | Root directory for durable cursor checkpoints. `${engine.state_dir}` expands to `$OTAP_DF_STATE_DIR` or `.otap-state` when unset. |
 | `checkpoint.max_in_flight_batches` | integer | `1` | Must be `1` in v1. |
 | `checkpoint.on_nack` | enum | `rewind` | Either `rewind` or `fail`. |
+| `checkpoint.on_missing_cursor` | enum | `oldest` | At startup or rewind, resume at the oldest retained matching entry, skip retained entries with `end`, or stop for manual recovery with `fail`. |
 | `checkpoint.max_consecutive_failures` | integer | `5` | Consecutive checkpoint write failures before failing the source. Must be greater than zero; unbounded retries are not supported in v1. |
 | `wait_timeout` | duration | `1s` | Bounds idle wait and shutdown responsiveness. |
 | `drain_timeout` | duration | `5s` | Drain deadline budget; must exceed `wait_timeout`. |
@@ -182,7 +185,7 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `receiver.journald.source.events` | `{event}` | `error.type` | Number of journald source read failures (`permission`, `corrupt_journal`, `io_failure`, `other`). |
+| `receiver.journald.source.events` | `{event}` | `error.type` | Number of journald source failures and checkpoint gaps (`permission`, `corrupt_journal`, `io_failure`, `checkpoint_cursor_lost`, `other`). |
 
 #### `receiver.journald.output`
 
@@ -198,11 +201,24 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 | --- | --- | --- |
 | `journald_receiver.start` | `info` | Receiver started for the configured `source_id` and journal root path. |
 | `journald_receiver.start_at_end_head_recovery` | `warn` | `start_at: end` found no matching tail anchor and repositioned to the journal head. |
+| `journald_receiver.checkpoint_cursor_lost` | `warn` | A saved cursor was not found. Includes checkpoint and resume Unix timestamps in microseconds when available. |
+| `journald_receiver.terminal_metrics.fail` | `warn` | Final metric delivery failed while the receiver was exiting with an error. |
 | `journald_receiver.drain_ingress` | `info` | Receiver ingress drain started for the configured `source_id`. |
 | `journald_receiver.shutdown` | `info` | Receiver shutdown completed for the configured `source_id`. |
 
 ## Limits
 
+- A missing cursor can result from rotation, a replaced journal, or a change to
+  `journal.root_path`. Recovery uses `checkpoint.on_missing_cursor`, not
+  `start_at`. `oldest` can replay previously acknowledged history; use `fail` to
+  preserve a hard stop. Known access errors from both the initial and recovery
+  checks prevent recovery, but these checks cannot identify every file-level
+  error hidden by libsystemd.
+- Recovery leaves the checkpoint file untouched until an Ack. Subsequent NACKs
+  replay the retained batch without repeating recovery. A restart before that
+  Ack detects the missing cursor again; `end` can then skip uncommitted data.
+- Gap warnings include a first-entry lookup after recovery positioning.
+  `wait_timeout` bounds idle waits, not native journal reads or filesystem I/O.
 - Linux only.
 - Requires `libsystemd.so.0` and permission to read the selected journal.
   Startup fails clearly when journal files are present but fully unreadable;
