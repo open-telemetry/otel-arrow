@@ -9176,6 +9176,952 @@ mod test {
         assert_eq!(x_of(&result), vec![x("foo"), x("foo")]);
     }
 
+    /// Scenario: assign `coalesce` over multiple resource attributes and a literal fallback to a
+    /// resource attribute after filtering out an earlier resource so log IDs and resource IDs are
+    /// no longer aligned.
+    /// Guarantees: the coalesced result is not aligned to the root log ID space, so the resource
+    /// attribute receives the fallback value rather than null.
+    #[tokio::test]
+    async fn test_set_resource_attr_coalesce_fallback_with_ids_not_aligned() {
+        let mut logs_data1 = to_logs_data(vec![
+            LogRecord::build()
+                .event_name("hello.world")
+                .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+                .finish(),
+            LogRecord::build()
+                .event_name("hello.world")
+                .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+                .event_name("hello.world")
+                .finish(),
+        ]);
+        logs_data1.resource_logs[0].resource = Some(
+            Resource::build()
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("baz1"))])
+                .finish(),
+        );
+
+        let mut logs_data2 = to_logs_data(vec![
+            LogRecord::build()
+                .event_name("hello.world")
+                .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+                .finish(),
+            LogRecord::build()
+                .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+                .event_name("hello.world")
+                .finish(),
+        ]);
+        logs_data2.resource_logs[0].resource = Some(
+            Resource::build()
+                .attributes(vec![KeyValue::new("x", AnyValue::new_string("baz2"))])
+                .finish(),
+        );
+
+        let batch = LogsData {
+            resource_logs: vec![
+                logs_data1.resource_logs.pop().unwrap(),
+                logs_data2.resource_logs.pop().unwrap(),
+            ],
+        };
+
+        let query = r#"signals |
+            where resource.attributes["x"] == "baz2" |
+            set resource.attributes["missing"] = coalesce(
+                resource.attributes["albert"],
+                resource.attributes["albert2"],
+                "unknown"
+            )"#;
+
+        let result = exec_logs_pipeline::<OplParser>(query, batch).await;
+        assert_eq!(result.resource_logs.len(), 1);
+        for resource_log in result.resource_logs {
+            let attr = resource_log
+                .resource
+                .as_ref()
+                .unwrap()
+                .attributes
+                .iter()
+                .find(|attr| attr == &&KeyValue::new("missing", AnyValue::new_string("unknown")));
+            assert!(
+                attr.is_some(),
+                "expected missing=\"unknown\", got {:?}",
+                resource_log.resource
+            );
+        }
+    }
+
+    /// Scenario: assign `coalesce` over multiple resource attributes and a literal fallback when
+    /// log IDs are not aligned with resource IDs and resources have different combinations of
+    /// present/absent attributes (including mixed types and missing first arg across the batch).
+    /// Guarantees: each resource receives its own coalesced value without losing rows or
+    /// misaligning against log IDs.
+    #[tokio::test]
+    async fn test_set_resource_attr_coalesce_partial_presence_with_ids_not_aligned() {
+        let make_rl = |res_attrs: Vec<KeyValue>, num_logs: usize| {
+            ResourceLogs::new(
+                Resource::build().attributes(res_attrs).finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    (0..num_logs)
+                        .map(|_| LogRecord::build().event_name("e").finish())
+                        .collect::<Vec<_>>(),
+                )],
+            )
+        };
+        let batch = LogsData::new(vec![
+            // Filtered out to shift remaining log IDs ([3..8]) away from resource IDs ([1..4])
+            make_rl(vec![KeyValue::new("x", AnyValue::new_string("drop"))], 3),
+            make_rl(
+                vec![
+                    KeyValue::new("x", AnyValue::new_string("keep")),
+                    KeyValue::new("a", AnyValue::new_string("a1")),
+                ],
+                2,
+            ),
+            make_rl(
+                vec![
+                    KeyValue::new("x", AnyValue::new_string("keep")),
+                    KeyValue::new("b", AnyValue::new_string("b2")),
+                ],
+                2,
+            ),
+            make_rl(vec![KeyValue::new("x", AnyValue::new_string("keep"))], 1),
+        ]);
+
+        let out_of = |logs: &LogsData| -> Vec<Option<AnyValue>> {
+            logs.resource_logs
+                .iter()
+                .map(|rl| {
+                    rl.resource
+                        .as_ref()
+                        .unwrap()
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key == "out")
+                        .and_then(|kv| kv.value.clone())
+                })
+                .collect()
+        };
+
+        // Partial presence across both a and b + literal fallback (with mixed int/string types)
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set resource.attributes["out"] = coalesce(
+                resource.attributes["a"],
+                resource.attributes["b"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch.clone()).await;
+        assert_eq!(result.resource_logs.len(), 3);
+        assert_eq!(
+            out_of(&result),
+            vec![
+                Some(AnyValue::new_string("a1")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue::new_string("unknown")),
+            ]
+        );
+
+        // First arg absent from whole batch, second arg present on only one resource
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set resource.attributes["out"] = coalesce(
+                resource.attributes["missing"],
+                resource.attributes["b"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch.clone()).await;
+        assert_eq!(
+            out_of(&result),
+            vec![
+                Some(AnyValue::new_string("unknown")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue::new_string("unknown")),
+            ]
+        );
+
+        // No literal fallback: resource without a or b gets empty AnyValue
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set resource.attributes["out"] = coalesce(
+                resource.attributes["a"],
+                resource.attributes["b"]
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch.clone()).await;
+        assert_eq!(
+            out_of(&result),
+            vec![
+                Some(AnyValue::new_string("a1")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue { value: None }),
+            ]
+        );
+
+        // Nested coalesce on resource attributes
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set resource.attributes["out"] = coalesce(
+                coalesce(resource.attributes["missing"], resource.attributes["a"]),
+                resource.attributes["b"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch.clone()).await;
+        assert_eq!(
+            out_of(&result),
+            vec![
+                Some(AnyValue::new_string("a1")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue::new_string("unknown")),
+            ]
+        );
+
+        // Assigning resource-attribute coalesce to log attributes also propagates to every log
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set attributes["out"] = coalesce(
+                resource.attributes["a"],
+                resource.attributes["b"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch).await;
+        let log_outs: Vec<Option<AnyValue>> = result
+            .resource_logs
+            .iter()
+            .flat_map(|rl| rl.scope_logs.iter())
+            .flat_map(|sl| sl.log_records.iter())
+            .map(|lr| {
+                lr.attributes
+                    .iter()
+                    .find(|kv| kv.key == "out")
+                    .and_then(|kv| kv.value.clone())
+            })
+            .collect();
+        assert_eq!(
+            log_outs,
+            vec![
+                Some(AnyValue::new_string("a1")),
+                Some(AnyValue::new_string("a1")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue::new_string("b2")),
+                Some(AnyValue::new_string("unknown")),
+            ]
+        );
+    }
+
+    /// Scenario: assign `coalesce` over scope and resource attributes with a literal fallback to
+    /// `instrumentation_scope.attributes` after filtering so scope, resource, and log IDs differ.
+    /// Guarantees: scope attributes receive the coalesced scope/resource/fallback values in the
+    /// scope ID space without misaligning to root log IDs.
+    #[tokio::test]
+    async fn test_set_scope_attr_coalesce_with_resource_fallback_and_ids_not_aligned() {
+        let batch = LogsData::new(vec![
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("x", AnyValue::new_string("drop"))])
+                    .finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::build().name("s0").finish(),
+                    vec![
+                        LogRecord::build().event_name("e").finish(),
+                        LogRecord::build().event_name("e").finish(),
+                        LogRecord::build().event_name("e").finish(),
+                    ],
+                )],
+            ),
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![
+                        KeyValue::new("x", AnyValue::new_string("keep")),
+                        KeyValue::new("rb", AnyValue::new_string("from_res")),
+                    ])
+                    .finish(),
+                vec![
+                    ScopeLogs::new(
+                        InstrumentationScope::build()
+                            .name("s1")
+                            .attributes(vec![KeyValue::new("sa", AnyValue::new_string("from_s1"))])
+                            .finish(),
+                        vec![
+                            LogRecord::build().event_name("e").finish(),
+                            LogRecord::build().event_name("e").finish(),
+                        ],
+                    ),
+                    ScopeLogs::new(
+                        InstrumentationScope::build().name("s2").finish(),
+                        vec![LogRecord::build().event_name("e").finish()],
+                    ),
+                ],
+            ),
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("x", AnyValue::new_string("keep"))])
+                    .finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::build().name("s3").finish(),
+                    vec![LogRecord::build().event_name("e").finish()],
+                )],
+            ),
+        ]);
+
+        let scope_out = |logs: &LogsData| -> Vec<(String, Option<AnyValue>)> {
+            logs.resource_logs
+                .iter()
+                .flat_map(|rl| rl.scope_logs.iter())
+                .map(|sl| {
+                    let scope = sl.scope.as_ref().unwrap();
+                    let val = scope
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key == "out")
+                        .and_then(|kv| kv.value.clone());
+                    (scope.name.clone(), val)
+                })
+                .collect()
+        };
+
+        // Scope attrs + resource attr + literal fallback
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set instrumentation_scope.attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                resource.attributes["rb"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch.clone()).await;
+        assert_eq!(
+            scope_out(&result),
+            vec![
+                ("s1".into(), Some(AnyValue::new_string("from_s1"))),
+                ("s2".into(), Some(AnyValue::new_string("from_res"))),
+                ("s3".into(), Some(AnyValue::new_string("unknown"))),
+            ]
+        );
+
+        // All scope attrs absent -> literal fallback
+        let query = r#"signals |
+            where resource.attributes["x"] == "keep" |
+            set instrumentation_scope.attributes["out"] = coalesce(
+                instrumentation_scope.attributes["m1"],
+                instrumentation_scope.attributes["m2"],
+                "unknown"
+            )"#;
+        let result = exec_logs_pipeline::<OplParser>(query, batch).await;
+        assert_eq!(
+            scope_out(&result),
+            vec![
+                ("s1".into(), Some(AnyValue::new_string("unknown"))),
+                ("s2".into(), Some(AnyValue::new_string("unknown"))),
+                ("s3".into(), Some(AnyValue::new_string("unknown"))),
+            ]
+        );
+    }
+
+    /// Scenario: two different resources share the same deduplicated `InstrumentationScope` (and
+    /// thus the same `scope.id` in OTAP) while having different `resource.attributes["rb"]` values.
+    /// Guarantees: assigning `coalesce(instrumentation_scope.attributes["missing"],
+    /// resource.attributes["rb"], "unknown")` to log attributes preserves each log's own resource
+    /// value instead of collapsing both resources onto a single shared scope row.
+    #[tokio::test]
+    async fn test_set_log_attr_coalesce_shared_scope_id_across_resources() {
+        use std::sync::Arc;
+
+        use arrow::array::{
+            ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
+        };
+        use arrow::datatypes::{DataType, Field, Fields, Schema, UInt16Type};
+        use otel_arrow_dfe_pdata::OtapArrowRecords;
+        use otel_arrow_dfe_pdata::otap::Logs;
+        use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+        use otel_arrow_dfe_pdata::schema::consts::metadata;
+        use otel_arrow_dfe_pdata::schema::update_field_metadata;
+
+        // Build an OTAP logs batch where two logs belong to different resources (0 and 1)
+        // that share the same deduplicated scope.id (0).
+        let resource_struct = StructArray::new(
+            Fields::from(vec![Field::new(consts::ID, DataType::UInt16, true)]),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 1u16])) as ArrayRef],
+            None,
+        );
+        let scope_struct = StructArray::new(
+            Fields::from(vec![Field::new(consts::ID, DataType::UInt16, true)]),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 0u16])) as ArrayRef],
+            None,
+        );
+        let root_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::ID, DataType::UInt16, true),
+                Field::new(consts::EVENT_NAME, DataType::Utf8, true),
+                Field::new(consts::RESOURCE, resource_struct.data_type().clone(), true),
+                Field::new(consts::SCOPE, scope_struct.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![10u16, 11u16])),
+                Arc::new(StringArray::from(vec!["log0", "log1"])),
+                Arc::new(resource_struct),
+                Arc::new(scope_struct),
+            ],
+        )
+        .unwrap();
+
+        let res_attrs_schema = update_field_metadata(
+            &Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt16, false),
+                Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+                Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+                Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+            ]),
+            consts::PARENT_ID,
+            metadata::COLUMN_ENCODING,
+            metadata::encodings::PLAIN,
+        );
+        let res_attrs = RecordBatch::try_new(
+            Arc::new(res_attrs_schema),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1u16])),
+                Arc::new(StringArray::from(vec!["rb", "rb"])),
+                Arc::new(UInt8Array::from(vec![AttributeValueType::Str as u8; 2])),
+                Arc::new(StringArray::from(vec!["r0", "r1"])),
+            ],
+        )
+        .unwrap();
+
+        let mut otap = OtapArrowRecords::Logs(Logs::default());
+        otap.set(ArrowPayloadType::Logs, root_rb).unwrap();
+        otap.set(ArrowPayloadType::ResourceAttrs, res_attrs)
+            .unwrap();
+
+        let query = r#"logs | set attributes["out"] = coalesce(
+            instrumentation_scope.attributes["missing"],
+            resource.attributes["rb"],
+            "unknown"
+        )"#;
+        let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+        let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+        let result = pipeline.execute(otap).await.unwrap();
+
+        let log_attrs = result.get(ArrowPayloadType::LogAttrs).unwrap();
+        let pids = log_attrs
+            .column_by_name(consts::PARENT_ID)
+            .unwrap()
+            .as_primitive::<UInt16Type>();
+        let strs = log_attrs.column_by_name(consts::ATTRIBUTE_STR).unwrap();
+        let mut outs: Vec<(u16, String)> = (0..log_attrs.num_rows())
+            .map(|i| {
+                let v = match strs.data_type() {
+                    DataType::Utf8 => strs.as_string::<i32>().value(i).to_string(),
+                    DataType::Dictionary(_, _) => {
+                        let d = strs.as_dictionary::<UInt16Type>();
+                        d.values()
+                            .as_string::<i32>()
+                            .value(d.keys().value(i) as usize)
+                            .to_string()
+                    }
+                    other => panic!("unexpected str type {other:?}"),
+                };
+                (pids.value(i), v)
+            })
+            .collect();
+        outs.sort_by_key(|(id, _)| *id);
+        assert_eq!(outs, vec![(10, "r0".to_string()), (11, "r1".to_string())]);
+    }
+
+    /// Scenario: assign `coalesce` over scope (or mixed scope + resource) attributes when the root
+    /// batch's `scope.id` column is partially null (`[7, null]`), all-null (`[null, null]`), or
+    /// missing entirely, both when assigning to log attributes and when assigning to scope
+    /// attributes.
+    /// Guarantees: rows with null or missing parent IDs still receive fallback (or present
+    /// resource-attribute) values when assigning to log attributes, and non-null scope IDs still
+    /// receive their coalesced values when assigning to scope attributes.
+    #[tokio::test]
+    async fn test_coalesce_with_partially_null_all_null_and_missing_parent_ids() {
+        use std::sync::Arc;
+
+        use arrow::array::{
+            Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt8Array,
+            UInt16Array,
+        };
+        use arrow::datatypes::{DataType, Field, Fields, Schema, UInt8Type, UInt16Type};
+        use otel_arrow_dfe_pdata::OtapArrowRecords;
+        use otel_arrow_dfe_pdata::otap::Logs;
+        use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+        use otel_arrow_dfe_pdata::schema::consts::metadata;
+        use otel_arrow_dfe_pdata::schema::update_field_metadata;
+
+        let build_attrs_batch = |parent_ids: Vec<u16>, keys: Vec<&str>, vals: Vec<&str>| {
+            let n = parent_ids.len();
+            let schema = Arc::new(update_field_metadata(
+                &Schema::new(vec![
+                    Field::new(consts::PARENT_ID, DataType::UInt16, false),
+                    Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+                    Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+                    Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+                ]),
+                consts::PARENT_ID,
+                metadata::COLUMN_ENCODING,
+                metadata::encodings::PLAIN,
+            ));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(UInt16Array::from(parent_ids)),
+                    Arc::new(StringArray::from(keys)),
+                    Arc::new(UInt8Array::from(vec![AttributeValueType::Str as u8; n])),
+                    Arc::new(StringArray::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let build_otap = |log_ids: Vec<u16>,
+                          resource_ids: Option<Vec<Option<u16>>>,
+                          scope_ids: Option<Vec<Option<u16>>>,
+                          res_attrs: Option<RecordBatch>,
+                          scope_attrs: Option<RecordBatch>| {
+            let mut fields = vec![Field::new(consts::ID, DataType::UInt16, true)];
+            let mut cols: Vec<ArrayRef> = vec![Arc::new(UInt16Array::from(log_ids))];
+
+            if let Some(r_ids) = resource_ids {
+                let id_arr: ArrayRef = Arc::new(UInt16Array::from(r_ids));
+                let struct_arr = StructArray::new(
+                    Fields::from(vec![Field::new(consts::ID, DataType::UInt16, true)]),
+                    vec![id_arr],
+                    None,
+                );
+                fields.push(Field::new(
+                    consts::RESOURCE,
+                    struct_arr.data_type().clone(),
+                    true,
+                ));
+                cols.push(Arc::new(struct_arr));
+            }
+
+            if let Some(s_ids) = scope_ids {
+                let id_arr: ArrayRef = Arc::new(UInt16Array::from(s_ids));
+                let struct_arr = StructArray::new(
+                    Fields::from(vec![Field::new(consts::ID, DataType::UInt16, true)]),
+                    vec![id_arr],
+                    None,
+                );
+                fields.push(Field::new(
+                    consts::SCOPE,
+                    struct_arr.data_type().clone(),
+                    true,
+                ));
+                cols.push(Arc::new(struct_arr));
+            }
+
+            let root_rb = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+            let mut records = OtapArrowRecords::Logs(Logs::default());
+            records.set(ArrowPayloadType::Logs, root_rb).unwrap();
+            if let Some(rb) = res_attrs {
+                records.set(ArrowPayloadType::ResourceAttrs, rb).unwrap();
+            }
+            if let Some(rb) = scope_attrs {
+                records.set(ArrowPayloadType::ScopeAttrs, rb).unwrap();
+            }
+            records
+        };
+
+        let attr_str_by_parent = |records: &OtapArrowRecords,
+                                  pt: ArrowPayloadType,
+                                  key: &str|
+         -> Vec<(u16, Option<String>)> {
+            let rb = records.get(pt).unwrap();
+            let pids = rb
+                .column_by_name(consts::PARENT_ID)
+                .unwrap()
+                .as_primitive::<UInt16Type>();
+            let keys = rb.column_by_name(consts::ATTRIBUTE_KEY).unwrap();
+            let strs = rb.column_by_name(consts::ATTRIBUTE_STR);
+            let mut pairs = Vec::new();
+            for i in 0..rb.num_rows() {
+                let k = match keys.data_type() {
+                    DataType::Utf8 => keys.as_string::<i32>().value(i),
+                    DataType::Dictionary(_, _) => {
+                        let d = keys.as_dictionary::<UInt8Type>();
+                        d.values()
+                            .as_string::<i32>()
+                            .value(d.keys().value(i) as usize)
+                    }
+                    other => panic!("unexpected key type {other:?}"),
+                };
+                if k == key {
+                    let v = strs.and_then(|col| {
+                        if col.is_null(i) {
+                            None
+                        } else {
+                            match col.data_type() {
+                                DataType::Utf8 => Some(col.as_string::<i32>().value(i).to_string()),
+                                DataType::Dictionary(_, _) => {
+                                    let d = col.as_dictionary::<UInt16Type>();
+                                    Some(
+                                        d.values()
+                                            .as_string::<i32>()
+                                            .value(d.keys().value(i) as usize)
+                                            .to_string(),
+                                    )
+                                }
+                                other => panic!("unexpected str type {other:?}"),
+                            }
+                        }
+                    });
+                    pairs.push((pids.value(i), v));
+                }
+            }
+            pairs.sort_by_key(|(id, _)| *id);
+            pairs
+        };
+
+        async fn run(query: &str, input: OtapArrowRecords) -> OtapArrowRecords {
+            let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+            let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+            pipeline.execute(input).await.unwrap()
+        }
+
+        // 1. Partially null scope IDs [7, null], log IDs [10, 11]:
+        //    - Assigning to log attributes gives log 10 "from_7" and log 11 "unknown".
+        //    - Assigning to scope attributes gives scope 7 "from_7" without misaligning to log IDs.
+        let partial_null_batch = || {
+            build_otap(
+                vec![10, 11],
+                Some(vec![Some(0), Some(0)]),
+                Some(vec![Some(7), None]),
+                Some(build_attrs_batch(vec![0], vec!["rb"], vec!["from_res"])),
+                Some(build_attrs_batch(vec![7], vec!["sa"], vec!["from_7"])),
+            )
+        };
+
+        let res = run(
+            r#"logs | set attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                instrumentation_scope.attributes["sb"],
+                "unknown"
+            )"#,
+            partial_null_batch(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+            vec![
+                (10, Some("from_7".to_string())),
+                (11, Some("unknown".to_string())),
+            ]
+        );
+
+        let res = run(
+            r#"logs | set instrumentation_scope.attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                instrumentation_scope.attributes["sb"],
+                "unknown"
+            )"#,
+            partial_null_batch(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::ScopeAttrs, "out"),
+            vec![(7, Some("from_7".to_string()))]
+        );
+
+        // Partially null scope IDs [7, 8, null] where only scope 8 has "sa":
+        // scope 7 gets "unknown", scope 8 gets "from_8", and log with null scope gets "unknown".
+        let partial_null_3 = || {
+            build_otap(
+                vec![10, 11, 12],
+                Some(vec![Some(0), Some(0), Some(0)]),
+                Some(vec![Some(7), Some(8), None]),
+                None,
+                Some(build_attrs_batch(vec![8], vec!["sa"], vec!["from_8"])),
+            )
+        };
+        let res = run(
+            r#"logs | set instrumentation_scope.attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                instrumentation_scope.attributes["sb"],
+                "unknown"
+            )"#,
+            partial_null_3(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::ScopeAttrs, "out"),
+            vec![
+                (7, Some("unknown".to_string())),
+                (8, Some("from_8".to_string())),
+            ]
+        );
+
+        // 2. All-null scope IDs [null, null] (even with orphan ScopeAttrs rows):
+        //    - Scope-only coalesce falls back to "unknown" for both logs.
+        //    - Mixed scope + resource coalesce preserves the present resource attribute value.
+        let all_null_scope = || {
+            build_otap(
+                vec![10, 11],
+                Some(vec![Some(0), Some(0)]),
+                Some(vec![None, None]),
+                Some(build_attrs_batch(vec![0], vec!["rb"], vec!["from_res"])),
+                Some(build_attrs_batch(vec![99], vec!["sa"], vec!["orphan"])),
+            )
+        };
+        let res = run(
+            r#"logs | set attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                instrumentation_scope.attributes["sb"],
+                "unknown"
+            )"#,
+            all_null_scope(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+            vec![
+                (10, Some("unknown".to_string())),
+                (11, Some("unknown".to_string())),
+            ]
+        );
+
+        let res = run(
+            r#"logs | set attributes["out"] = coalesce(
+                instrumentation_scope.attributes["sa"],
+                resource.attributes["rb"],
+                "unknown"
+            )"#,
+            all_null_scope(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+            vec![
+                (10, Some("from_res".to_string())),
+                (11, Some("from_res".to_string())),
+            ]
+        );
+
+        // 3. Missing scope column entirely (both without and with orphan ScopeAttrs rows):
+        //    - Scope-only coalesce falls back to "unknown".
+        //    - Mixed scope + resource coalesce preserves the present resource attribute value.
+        for orphan_scope in [
+            None,
+            Some(build_attrs_batch(vec![99], vec!["sa"], vec!["orphan"])),
+        ] {
+            let missing_scope = || {
+                build_otap(
+                    vec![10, 11],
+                    Some(vec![Some(0), Some(0)]),
+                    None,
+                    Some(build_attrs_batch(vec![0], vec!["rb"], vec!["from_res"])),
+                    orphan_scope.clone(),
+                )
+            };
+
+            let res = run(
+                r#"logs | set attributes["out"] = coalesce(
+                    instrumentation_scope.attributes["sa"],
+                    instrumentation_scope.attributes["sb"],
+                    "unknown"
+                )"#,
+                missing_scope(),
+            )
+            .await;
+            assert_eq!(
+                attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+                vec![
+                    (10, Some("unknown".to_string())),
+                    (11, Some("unknown".to_string())),
+                ]
+            );
+
+            let res = run(
+                r#"logs | set attributes["out"] = coalesce(
+                    instrumentation_scope.attributes["sa"],
+                    resource.attributes["rb"],
+                    "unknown"
+                )"#,
+                missing_scope(),
+            )
+            .await;
+            assert_eq!(
+                attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+                vec![
+                    (10, Some("from_res".to_string())),
+                    (11, Some("from_res".to_string())),
+                ]
+            );
+        }
+
+        // 4. Partially null resource IDs [7, null] with misaligned log IDs [10, 11]:
+        let partial_null_res = || {
+            build_otap(
+                vec![10, 11],
+                Some(vec![Some(7), None]),
+                Some(vec![Some(0), Some(0)]),
+                Some(build_attrs_batch(vec![7], vec!["a"], vec!["from_r7"])),
+                None,
+            )
+        };
+        let res = run(
+            r#"logs | set attributes["out"] = coalesce(
+                resource.attributes["a"],
+                resource.attributes["b"],
+                "unknown"
+            )"#,
+            partial_null_res(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::LogAttrs, "out"),
+            vec![
+                (10, Some("from_r7".to_string())),
+                (11, Some("unknown".to_string())),
+            ]
+        );
+        let res = run(
+            r#"logs | set resource.attributes["out"] = coalesce(
+                resource.attributes["a"],
+                resource.attributes["b"],
+                "unknown"
+            )"#,
+            partial_null_res(),
+        )
+        .await;
+        assert_eq!(
+            attr_str_by_parent(&res, ArrowPayloadType::ResourceAttrs, "out"),
+            vec![(7, Some("from_r7".to_string()))]
+        );
+    }
+
+    /// Scenario: reuse a single pipeline assigning `coalesce(resource.attributes["a"],
+    /// resource.attributes["b"], "unknown")` to a resource attribute across batches where the
+    /// attributes are absent in one batch and present (with mixed types) in another, in both
+    /// orders.
+    /// Guarantees: cached physical expressions from an all-absent batch do not corrupt or fail
+    /// subsequent batches where the attributes are present, and vice versa.
+    #[tokio::test]
+    async fn test_set_resource_attr_coalesce_absent_then_present_across_batches() {
+        let absent = || {
+            LogsData::new(vec![
+                ResourceLogs::new(
+                    Resource::build()
+                        .attributes(vec![KeyValue::new("x", AnyValue::new_string("drop"))])
+                        .finish(),
+                    vec![ScopeLogs::new(
+                        InstrumentationScope::default(),
+                        vec![LogRecord::build().finish(), LogRecord::build().finish()],
+                    )],
+                ),
+                ResourceLogs::new(
+                    Resource::build()
+                        .attributes(vec![KeyValue::new("x", AnyValue::new_string("keep"))])
+                        .finish(),
+                    vec![ScopeLogs::new(
+                        InstrumentationScope::default(),
+                        vec![LogRecord::build().finish()],
+                    )],
+                ),
+            ])
+        };
+        let present = || {
+            LogsData::new(vec![
+                ResourceLogs::new(
+                    Resource::build()
+                        .attributes(vec![
+                            KeyValue::new("x", AnyValue::new_string("keep")),
+                            KeyValue::new("a", AnyValue::new_string("a0")),
+                        ])
+                        .finish(),
+                    vec![ScopeLogs::new(
+                        InstrumentationScope::default(),
+                        vec![LogRecord::build().finish()],
+                    )],
+                ),
+                ResourceLogs::new(
+                    Resource::build()
+                        .attributes(vec![
+                            KeyValue::new("x", AnyValue::new_string("keep")),
+                            KeyValue::new("b", AnyValue::new_string("b1")),
+                        ])
+                        .finish(),
+                    vec![ScopeLogs::new(
+                        InstrumentationScope::default(),
+                        vec![LogRecord::build().finish()],
+                    )],
+                ),
+            ])
+        };
+        let out_of = |logs: LogsData| -> Vec<Option<AnyValue>> {
+            logs.resource_logs
+                .iter()
+                .map(|rl| {
+                    rl.resource
+                        .as_ref()
+                        .unwrap()
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key == "out")
+                        .and_then(|kv| kv.value.clone())
+                })
+                .collect()
+        };
+
+        for (query, when_absent, when_present) in [
+            (
+                r#"signals |
+                    where resource.attributes["x"] == "keep" |
+                    set resource.attributes["out"] = coalesce(
+                        resource.attributes["a"],
+                        resource.attributes["b"],
+                        "unknown"
+                    )"#,
+                vec![Some(AnyValue::new_string("unknown"))],
+                vec![
+                    Some(AnyValue::new_string("a0")),
+                    Some(AnyValue::new_string("b1")),
+                ],
+            ),
+            (
+                r#"signals |
+                    where resource.attributes["x"] == "keep" |
+                    set resource.attributes["out"] = coalesce(
+                        resource.attributes["a"],
+                        resource.attributes["b"]
+                    )"#,
+                vec![Some(AnyValue { value: None })],
+                vec![
+                    Some(AnyValue::new_string("a0")),
+                    Some(AnyValue::new_string("b1")),
+                ],
+            ),
+        ] {
+            for absent_first in [true, false] {
+                let pipeline_expr = OplParser::parse(query).unwrap().pipeline;
+                let mut pipeline = Pipeline::try_new(pipeline_expr).unwrap();
+                let batches = if absent_first {
+                    vec![(absent(), &when_absent), (present(), &when_present)]
+                } else {
+                    vec![(present(), &when_present), (absent(), &when_absent)]
+                };
+
+                for (input, expected) in batches {
+                    let result = pipeline
+                        .execute(otlp_to_otap(&OtlpProtoMessage::Logs(input)))
+                        .await
+                        .unwrap();
+                    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+                        panic!("invalid signal type");
+                    };
+                    assert_eq!(
+                        &out_of(result),
+                        expected,
+                        "{query} absent_first={absent_first}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Scenario: one pipeline runs `coalesce` on a batch where an argument is absent and then on
     /// a batch where it is present, and the reverse, for arguments joined across scopes, root
     /// fields only, and an attribute with a literal.

@@ -16,8 +16,8 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, NullArray, RecordBatch,
-    RecordBatchOptions, StringArray, StructArray, UInt8Array, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
+    StringArray, StructArray, UInt8Array, UInt16Array, UInt32Array,
 };
 use arrow::compute::filter_record_batch;
 use arrow::compute::kernels::cmp::eq;
@@ -41,11 +41,14 @@ use otel_arrow_dfe_pdata::schema::consts;
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::bitmap::combine_scope;
-use crate::pipeline::expr::join::{JoinInput, join, multi_join};
+use crate::pipeline::expr::join::{
+    AttributeToSameAttributeJoin, JoinExec, JoinInput, join, multi_join,
+};
 use crate::pipeline::expr::types::MetricDataPointType;
 use crate::pipeline::expr::{
-    ChildRecordKind, DataScope, LeafEval, RecordScope, SCALAR_RECORD_BATCH_INPUT, ScopedExpr,
-    ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME, arg_column_name,
+    ChildRecordKind, ChildrenAlignment, DataScope, LeafEval, RecordScope,
+    SCALAR_RECORD_BATCH_INPUT, ScopedExpr, ScopedValue, ShortCircuitStrategy, VALUE_COLUMN_NAME,
+    arg_column_name,
 };
 use crate::pipeline::id_mask::IdMask;
 use crate::pipeline::planner::AttributesIdentifier;
@@ -54,7 +57,7 @@ use crate::pipeline::project::anyval::{
 };
 use crate::pipeline::project::{Projection, ProjectionOptions};
 use crate::pipeline::state::ExecutionState;
-use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
+use otel_arrow_dfe_pdata::otap::filter::{IdBitmap, IdBitmapPool};
 
 /// Context for evaluating [`ScopedExpr`]
 pub(crate) struct EvalContext<'a> {
@@ -91,26 +94,6 @@ impl<'a> EvalContext<'a> {
         }
     }
 
-    /// Returns the record batch whose rows are the records being evaluated, with its data
-    /// scope: the data points batch when evaluating metric data points, otherwise the root
-    /// batch. Returns `None` if that batch is absent.
-    pub(crate) fn record_batch<'b>(
-        &self,
-        otap_batch: &'b OtapArrowRecords,
-    ) -> Option<(&'b RecordBatch, DataScope)> {
-        match self.data_point_type.as_ref() {
-            Some(dp_type) => otap_batch.get(dp_type.payload_type()).map(|rb| {
-                (
-                    rb,
-                    DataScope::Record(RecordScope::Child(ChildRecordKind::DataPoint)),
-                )
-            }),
-            None => otap_batch
-                .root_record_batch()
-                .map(|rb| (rb, DataScope::Record(RecordScope::Signal))),
-        }
-    }
-
     /// return the data_point_type
     pub fn data_point_type(&self) -> Option<&MetricDataPointType> {
         self.data_point_type.as_ref()
@@ -142,13 +125,13 @@ impl ScopedExpr {
                 children,
                 eval,
                 default_null_children,
-                align_children_to_record,
+                align_children,
                 short_circuit,
             } => join_and_eval_value(
                 children.as_mut_slice(),
                 eval,
                 *default_null_children,
-                *align_children_to_record,
+                *align_children,
                 short_circuit.as_ref(),
                 otap_batch,
                 eval_ctx,
@@ -351,7 +334,7 @@ pub(super) fn join_and_eval_value(
     children: &mut [ScopedExpr],
     eval: &mut LeafEval,
     default_null_children: bool,
-    align_children_to_record: bool,
+    align_children: ChildrenAlignment,
     short_circuit: Option<&ShortCircuitStrategy>,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -359,39 +342,66 @@ pub(super) fn join_and_eval_value(
     // evaluate all children
     let num_children = children.len();
     let mut child_results = Vec::with_capacity(num_children);
+    let mut cached_non_record_ids: Option<Option<ArrayRef>> = None;
     for i in 0..num_children {
         let result = match children[i].execute_as_value(otap_batch, eval_ctx)? {
             Some(mut result) => {
-                // maybe align children to root if configured. We skip alignment for scalar results
-                // because it's handled by the join below
-                if align_children_to_record && matches!(result.values, ColumnarValue::Array(_)) {
-                    // result = pre_join_align_to_record(result, otap_batch)?;
-                    if let DataScope::Attribute(attrs_id, _, _)
-                    | DataScope::AttributesAll(attrs_id) = result.scope
-                    {
-                        result = align_attrs_to_record(result, attrs_id, otap_batch, eval_ctx)?
+                // maybe pre-align children if configured. We skip alignment for scalar results
+                // because it's handled by the join below.
+                if matches!(result.values, ColumnarValue::Array(_)) {
+                    match align_children {
+                        ChildrenAlignment::None => {}
+                        ChildrenAlignment::Record => {
+                            if let DataScope::Attribute(attrs_id, _, _)
+                            | DataScope::AttributesAll(attrs_id) = result.scope
+                            {
+                                result =
+                                    align_attrs_to_record(result, attrs_id, otap_batch, eval_ctx)?;
+                            }
+                        }
+                        ChildrenAlignment::NonRecordAttrs(target_payload_type) => {
+                            let distinct_ids = match &cached_non_record_ids {
+                                Some(ids) => ids,
+                                None => {
+                                    cached_non_record_ids.insert(distinct_non_record_parent_ids(
+                                        target_payload_type,
+                                        otap_batch,
+                                    )?)
+                                }
+                            };
+                            match distinct_ids {
+                                Some(target_ids) => {
+                                    result = align_attrs_to_non_record_parent_ids(
+                                        result,
+                                        target_payload_type,
+                                        target_ids,
+                                        otap_batch,
+                                    )?;
+                                }
+                                None => {
+                                    // Target parent ID column is missing or contains nulls; fall
+                                    // back to record alignment so rows with null parent IDs still
+                                    // receive fallback values.
+                                    if let DataScope::Attribute(attrs_id, _, _)
+                                    | DataScope::AttributesAll(attrs_id) = result.scope
+                                    {
+                                        result = align_attrs_to_record(
+                                            result, attrs_id, otap_batch, eval_ctx,
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 result
             }
             None => {
                 if default_null_children {
-                    // When children are aligned to the records, an absent child is a null for
-                    // every record. Using a null column with the records' row order (rather
-                    // than a null scalar) keeps the join input aligned even if every child is
-                    // absent.
-                    match eval_ctx.record_batch(otap_batch) {
-                        Some((record_rb, record_scope)) if align_children_to_record => {
-                            ScopedValue::new(
-                                ColumnarValue::Array(Arc::new(NullArray::new(
-                                    record_rb.num_rows(),
-                                ))),
-                                record_scope,
-                                record_rb,
-                            )
-                        }
-                        _ => ScopedValue::new_scalar(ScalarValue::Null),
-                    }
+                    // An absent child is null across all rows; representing it as a scalar null
+                    // lets the join broadcast it to whichever non-scalar scope is present, or
+                    // stay scalar if every child is absent/scalar.
+                    ScopedValue::new_scalar(ScalarValue::Null)
                 } else if let Some((strategy, default)) =
                     short_circuit.and_then(|s| s.absent_child_default().map(|d| (s, d)))
                 {
@@ -415,7 +425,7 @@ pub(super) fn join_and_eval_value(
                         return resolve_or_with_absent_child(
                             other,
                             default,
-                            align_children_to_record,
+                            align_children,
                             strategy,
                             otap_batch,
                             eval_ctx,
@@ -518,7 +528,7 @@ pub(super) fn join_and_eval_value(
 fn resolve_or_with_absent_child(
     other: Option<ScopedValue>,
     absent_default: ScopedValue,
-    align_children_to_root: bool,
+    align_children: ChildrenAlignment,
     strategy: &ShortCircuitStrategy,
     otap_batch: &OtapArrowRecords,
     eval_ctx: &EvalContext<'_>,
@@ -526,12 +536,12 @@ fn resolve_or_with_absent_child(
     let mut sv = match other {
         None => absent_default,
         Some(mut sv) => {
-            if align_children_to_root
+            if align_children == ChildrenAlignment::Record
                 && matches!(sv.values, ColumnarValue::Array(_))
                 && let DataScope::Attribute(attrs_id, _, _) | DataScope::AttributesAll(attrs_id) =
                     sv.scope
             {
-                sv = align_attrs_to_record(sv, attrs_id, otap_batch, eval_ctx)?
+                sv = align_attrs_to_record(sv, attrs_id, otap_batch, eval_ctx)?;
             }
             sv
         }
@@ -1472,4 +1482,114 @@ pub(crate) fn align_value_to_record(
         result_scope.as_ref().clone(),
         record_rb,
     ))
+}
+
+/// Extract the sorted distinct parent IDs for a non-record attribute batch (`ResourceAttrs` or
+/// `ScopeAttrs`) from the root record batch.
+///
+/// Returns `Ok(None)` if the ID column is absent, empty, or contains any nulls; in those cases
+/// aligning to distinct non-null parent IDs cannot represent fallback values for records whose
+/// parent ID is null, so the caller should fall back to record alignment.
+fn distinct_non_record_parent_ids(
+    target_payload_type: ArrowPayloadType,
+    otap_batch: &OtapArrowRecords,
+) -> Result<Option<ArrayRef>> {
+    let Some(root_rb) = otap_batch.root_record_batch() else {
+        return Ok(None);
+    };
+
+    let struct_name = match target_payload_type {
+        ArrowPayloadType::ResourceAttrs => consts::RESOURCE,
+        ArrowPayloadType::ScopeAttrs => consts::SCOPE,
+        other => {
+            return Err(Error::ExecutionError {
+                cause: format!(
+                    "unsupported non-record attribute payload type for alignment: {other:?}"
+                ),
+            });
+        }
+    };
+
+    if root_rb.column_by_name(struct_name).is_none() {
+        return Ok(None);
+    }
+
+    let Some(id_col) =
+        get_optional_array_from_struct_array_from_record_batch(root_rb, struct_name, consts::ID)?
+    else {
+        return Ok(None);
+    };
+
+    let id_arr = id_col
+        .as_any()
+        .downcast_ref::<UInt16Array>()
+        .ok_or_else(|| Error::ExecutionError {
+            cause: format!(
+                "invalid {struct_name}.id column: expected UInt16, found {:?}",
+                id_col.data_type()
+            ),
+        })?;
+
+    if id_arr.is_empty() || id_arr.null_count() > 0 {
+        return Ok(None);
+    }
+
+    let mut id_bitmap = IdBitmap::new();
+    id_bitmap.populate(id_arr.values().iter().copied().map(u32::from));
+
+    let distinct_ids = UInt16Array::from_iter_values(id_bitmap.iter().map(|id| id as u16));
+    Ok(Some(Arc::new(distinct_ids)))
+}
+
+/// Align an attribute-scoped `ScopedValue` to the distinct parent IDs of its non-record
+/// attribute batch (`ResourceAttrs` or `ScopeAttrs`).
+fn align_attrs_to_non_record_parent_ids(
+    value: ScopedValue,
+    target_payload_type: ArrowPayloadType,
+    distinct_target_ids: &ArrayRef,
+    otap_batch: &OtapArrowRecords,
+) -> Result<ScopedValue> {
+    let target_attrs_id = AttributesIdentifier::NonRecord(target_payload_type);
+    let target_scope = DataScope::Attribute(target_attrs_id, String::new(), Vec::new());
+
+    let DataScope::Attribute(source_attrs_id, _, _) = value.scope else {
+        return Err(Error::ExecutionError {
+            cause: format!(
+                "cannot align scope {:?} to non-record attributes {target_payload_type:?}",
+                value.scope
+            ),
+        });
+    };
+
+    if source_attrs_id != target_attrs_id {
+        return Err(Error::ExecutionError {
+            cause: format!(
+                "cannot align {source_attrs_id:?} to non-record attributes {target_payload_type:?}"
+            ),
+        });
+    }
+
+    let eval_result = scoped_value_to_join_input(value, otap_batch)?;
+    let ColumnarValue::Array(ref values_arr) = eval_result.values else {
+        return Err(Error::ExecutionError {
+            cause: "expected array values when aligning attribute scope".into(),
+        });
+    };
+
+    let left_input = JoinInput::new_with_parent_ids(
+        ColumnarValue::Scalar(ScalarValue::Null),
+        Rc::new(target_scope.clone()),
+        Arc::clone(distinct_target_ids),
+    );
+
+    let take_indices =
+        AttributeToSameAttributeJoin::new().rows_to_take(&left_input, &eval_result, otap_batch)?;
+
+    let aligned_arr = arrow::compute::take(values_arr.as_ref(), &take_indices, None)?;
+    Ok(ScopedValue {
+        values: ColumnarValue::Array(aligned_arr),
+        scope: target_scope,
+        ids: None,
+        parent_ids: Some(Arc::clone(distinct_target_ids)),
+    })
 }

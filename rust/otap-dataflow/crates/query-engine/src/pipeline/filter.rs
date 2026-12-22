@@ -3167,6 +3167,77 @@ mod test {
         );
     }
 
+    /// Scenario: filter logs using `== null` and `!= null` on a multi-argument `coalesce` over
+    /// resource attributes (both with and without a non-null literal fallback).
+    /// Guarantees: `plan_null_comparison` evaluates the computed `coalesce` result with `is_null()`
+    /// rather than treating its synthetic attribute scope as a leaf attribute key-existence check.
+    #[tokio::test]
+    async fn test_filter_coalesce_resource_attrs_null_comparison() {
+        let batch = LogsData::new(vec![
+            ResourceLogs::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("a", AnyValue::new_string("v1"))])
+                    .finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![LogRecord::build().event_name("e1").finish()],
+                )],
+            ),
+            ResourceLogs::new(
+                Resource::build().finish(),
+                vec![ScopeLogs::new(
+                    InstrumentationScope::default(),
+                    vec![LogRecord::build().event_name("e2").finish()],
+                )],
+            ),
+        ]);
+
+        // With non-null fallback: never null, even when both resource attributes are absent.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(resource.attributes["m1"], resource.attributes["m2"], "fallback") == null"#,
+            batch.clone(),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(resource.attributes["m1"], resource.attributes["m2"], "fallback") != null"#,
+            batch.clone(),
+        )
+        .await;
+        assert_eq!(result.resource_logs.len(), 2);
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(resource.attributes["a"], resource.attributes["b"], "fallback") == null"#,
+            batch.clone(),
+        )
+        .await;
+        assert!(result.resource_logs.is_empty());
+
+        // Without fallback: only the resource missing both "a" and "b" matches `== null`.
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(resource.attributes["a"], resource.attributes["b"]) == null"#,
+            batch.clone(),
+        )
+        .await;
+        assert_eq!(result.resource_logs.len(), 1);
+        assert_eq!(
+            result.resource_logs[0].scope_logs[0].log_records[0].event_name,
+            "e2"
+        );
+
+        let result = exec_logs_pipeline::<OplParser>(
+            r#"logs | where coalesce(resource.attributes["a"], resource.attributes["b"]) != null"#,
+            batch,
+        )
+        .await;
+        assert_eq!(result.resource_logs.len(), 1);
+        assert_eq!(
+            result.resource_logs[0].scope_logs[0].log_records[0].event_name,
+            "e1"
+        );
+    }
+
     /// Scenario: OR expression where the right side references an absent attributes
     /// payload and the left side matches root-scoped fields.
     /// Guarantees: same correctness as the left-absent case, but exercises the code

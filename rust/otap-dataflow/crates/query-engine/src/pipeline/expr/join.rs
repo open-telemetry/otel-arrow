@@ -982,7 +982,7 @@ impl JoinExec for RecordToAttributesJoin {
         &self,
         left: &JoinInput,
         right: &JoinInput,
-        _otap_batch: &OtapArrowRecords,
+        otap_batch: &OtapArrowRecords,
     ) -> Result<Int32Array> {
         // choose the correct ID column type; child record batches (such as metric data points)
         // have a u32 ID column. by contrast non-child records (such as the root signal type) have
@@ -1012,8 +1012,27 @@ impl JoinExec for RecordToAttributesJoin {
             // resource/scope) attributes by this strategy so, unlike u16 ID (the root signal)
             // case, we simply use the ID column from the record
             left.ids.as_ref()
-        }
-        .ok_or_else(|| missing_column_err(consts::ID))?;
+        };
+
+        let Some(left_ids) = left_ids else {
+            if !is_u32_ids && matches!(self.attrs_id, AttributesIdentifier::NonRecord(_)) {
+                // Missing resource.id / scope.id column on the root batch means no record has a
+                // matching non-record parent, so every row takes null.
+                let left_len = left
+                    .ids
+                    .as_ref()
+                    .map(|a| a.len())
+                    .or_else(|| match &left.values {
+                        ColumnarValue::Array(a) => Some(a.len()),
+                        ColumnarValue::Scalar(_) => None,
+                    })
+                    .or_else(|| otap_batch.root_record_batch().map(|rb| rb.num_rows()));
+                if let Some(len) = left_len {
+                    return Ok(Int32Array::new_null(len));
+                }
+            }
+            return Err(missing_column_err(consts::ID));
+        };
 
         let right_parent_ids = right
             .parent_ids
@@ -1217,10 +1236,24 @@ impl JoinExec for RecordAttrsToRecordJoin {
             .parent_ids
             .as_ref()
             .ok_or_else(|| missing_column_err(consts::PARENT_ID))?;
-        let right_ids = right
-            .ids
-            .as_ref()
-            .ok_or_else(|| missing_column_err(consts::PARENT_ID))?;
+        let right_ids = match left.data_scope.as_ref() {
+            DataScope::Attribute(AttributesIdentifier::NonRecord(payload_type), _, _)
+            | DataScope::AttributesAll(AttributesIdentifier::NonRecord(payload_type)) => {
+                match payload_type {
+                    ArrowPayloadType::ResourceAttrs => right.resource_ids.as_ref(),
+                    ArrowPayloadType::ScopeAttrs => right.scope_ids.as_ref(),
+                    other => {
+                        return Err(Error::ExecutionError {
+                            cause: format!(
+                                "RecordAttrsToRecordJoin received invalid attrs payload type {other:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => right.ids.as_ref(),
+        }
+        .ok_or_else(|| missing_column_err(consts::ID))?;
 
         // choose the correct ID column type; child record batches (such as metric data points)
         // have a u32 ID column. by contrast non-child records (such as the root signal type) have
