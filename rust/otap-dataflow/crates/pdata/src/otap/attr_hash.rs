@@ -2,9 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Order-independent 128-bit multiset attribute hashing over OTAP attribute
-//! record batches (`AttrHasher`) and reconciled OpenTelemetry metric stream
-//! identity hashing (`MetricIdentityHasher`, `mix_metric_identity`,
-//! `mix_series_hash`).
+//! record batches (`AttrHasher`) and OpenTelemetry metric stream identity
+//! hashing (`MetricIdentityHasher`, `mix_metric_identity`, `mix_series_hash`).
+//!
+//! `MetricIdentityHasher` covers the same logical stream-identity fields as
+//! `temporal_reaggregation_processor::identity` (resource attributes, scope
+//! name, version, and attributes, metric name, unit, metric type, normalized
+//! monotonicity, and normalized aggregation temporality), paired with datapoint
+//! attributes via `mix_series_hash`. Migrating
+//! `temporal_reaggregation_processor` to reuse this module is deferred to a
+//! follow-up PR; until then, two behavioral differences remain:
+//!
+//! - Digest representation: this module mixes per-entry hashes via wrapping
+//!   64-bit addition into `[u64; 2]` (an order-independent multiset) and hashes
+//!   all metric fields into a 128-bit digest, whereas
+//!   `temporal_reaggregation_processor::identity` sorts attributes by key into
+//!   a single `xxh3_128` call and retains raw string slices on `ScopeId` and
+//!   `MetricId`. Digests therefore differ between the two modules.
+//! - Complex attributes: this module hashes CBOR `Map` (unordered) and `Slice`
+//!   (ordered) values, whereas `temporal_reaggregation_processor::identity`
+//!   currently skips `Array` and `KeyValueList` attributes.
 
 use crate::OtapArrowRecords;
 use crate::arrays::{
