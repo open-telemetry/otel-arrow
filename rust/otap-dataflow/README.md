@@ -498,6 +498,14 @@ cargo xtask build-dist my-collector.yaml                     # generate + releas
 cargo xtask build-dist my-collector.yaml --skip-compilation  # generate only
 ```
 
+- `otel-arrow-dfe-contrib-nodes` and `otel-arrow-dfe-contrib-extensions`
+  have no default features, so list the ones you want (`contrib-nodes` and
+  `contrib-extensions` select everything).
+- Select the crypto backend with `dist.crypto` only; `crypto-*` features on
+  engine crates are rejected.
+- With `dist.engine_path`, the checkout's `[patch.crates-io]` path entries
+  are carried into the generated project.
+
 ### Developing Controller Extensions
 
 Controller extensions are trusted in-process tasks started by the controller
