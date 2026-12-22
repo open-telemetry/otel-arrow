@@ -1,6 +1,10 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# Fan-out used to reject new data at its in-flight limit. Ingress could
+# silently lose a log if it never retried. Keep client retries disabled.
+# https://github.com/open-telemetry/otel-arrow/pull/2225
+#
 # Scenario: One destination holds its reply while the other accepts logs.
 # Guarantees: Fan-out pauses admission while control messages advance.
 # By the end of the run each destination has received every ID exactly once.

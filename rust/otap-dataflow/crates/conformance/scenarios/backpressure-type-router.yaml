@@ -1,6 +1,11 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# The router used to pause admission only when every output was full.
+# With the metrics queue still writable, it could refuse logs bound for
+# a full logs queue. Sending only logs reproduces that imbalance.
+# https://github.com/open-telemetry/otel-arrow/pull/4536
+#
 # Scenario: The logs destination holds its reply while metrics stays available.
 # Guarantees: The router pauses admission, keeps handling control messages
 # and delivers every log once on the logs route after release.

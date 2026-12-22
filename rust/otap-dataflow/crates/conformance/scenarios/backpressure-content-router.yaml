@@ -1,6 +1,11 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# The router used to pause admission only when every output was full.
+# A full hit queue could therefore cause a matching log to be refused while
+# miss was idle. Filling both queues would hide the regression.
+# https://github.com/open-telemetry/otel-arrow/pull/4536
+#
 # Scenario: The hit destination holds its reply while miss stays available.
 # Guarantees: The router waits for space and delivers each matching log once
 # to hit without diverting it to the default output.

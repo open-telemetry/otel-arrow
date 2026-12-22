@@ -27,13 +27,17 @@ the resulting behavior in a running pipeline.
   `expect` for contractual assertions and `observe` for diagnostics. A missed
   condition makes the result **inconclusive**. An observed violation takes
   precedence and makes the result **failed**.
-- Preserve the trigger and expected outcome of [past regressions](history.md).
+- When adding a regression test, describe the original failure and link its
+  issue or PR in the YAML next to the fixture or scenario. Explain which
+  condition would expose a recurrence, as in the
+  [fan-out scenario](../../crates/conformance/scenarios/backpressure-fanout.yaml).
   Before weakening an expectation, explain why the contract should change
   and what affected operators should do.
 
 Use the [smallest test layer](../testing-guide.md#when-to-use-what) that can
-prove the behavior. Continue to review architecture and security directly
-and use benchmarks for performance claims.
+prove the behavior. Apply the [review instructions](../ai/ai-assisted-pr-review.md)
+and [design principles](../design-principles.md) to assess architecture and
+security. Use benchmarks for performance claims.
 
 ## How the checker works
 
@@ -53,7 +57,6 @@ fixture. Unlinked components, missing fixtures and unmet prerequisites remain
 visible. Controller extensions get startup configuration preflight. The
 [check catalog](checks.yaml) describes each observation. The generated
 [support table](live-support.md) lists known gaps and their required environment.
-See the [regression cases](history.md) for the failures these checks guard against.
 
 Use `--base REF` to compare the current working tree, including uncommitted
 changes, with any revision that resolves locally to a commit. For example,
@@ -133,10 +136,14 @@ from its checked-in assets to the two running pipelines. The generated
 [support table](live-support.md) shows which components have a fixture and
 what each remaining gap needs.
 
-The component fixture checks the behavior specified by its probe. Engine-wide
-scenarios also check that the committed generation keeps serving after an
-invalid graph or an attempt to change startup-owned settings, such as the
-observability pipeline. Controller extensions receive startup checks.
+The [rollout runner](../../crates/conformance/src/live.rs) checks the behavior
+specified by each fixture's probe. For example, the
+[Syslog/CEF receiver fixture](../../crates/conformance/fixtures/fixtures.yaml)
+exercises changes to context declarations during a live rollout. Separately,
+the [rejected-update check](../../crates/conformance/src/reconfiguration.rs)
+verifies that the committed generation keeps serving after an invalid graph
+or an attempt to change startup-owned settings, such as the observability
+pipeline. Controller extensions receive startup checks.
 
 ### Embedded dashboard
 

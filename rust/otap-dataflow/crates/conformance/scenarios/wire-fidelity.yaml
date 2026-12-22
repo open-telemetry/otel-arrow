@@ -1,6 +1,10 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# Map and array bodies could disappear during OTAP serialization. In-memory
+# tests skipped that step. Keep both body types and the gRPC hop.
+# https://github.com/open-telemetry/otel-arrow/pull/4218
+#
 # Scenario: Send structured OTLP logs through an OTAP exporter and receiver.
 # Guarantees: Each ID arrives once with its typed body and metadata intact.
 services:
