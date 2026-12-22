@@ -1,11 +1,14 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# The retry-recovery entry in docs/conformance/checks.yaml selects this experiment.
-# Each input log gets its own sequence of backend responses.
+# Scenario: The backend refuses the first export of each log, then accepts it.
+# Guarantees: The retry processor recovers the same log with one acceptance
+# per ID and no client resend.
 services:
   backend:
     kind: otlp-http
+    # To exercise more refusals, add retryable codes before the final 200
+    # here and in the expected statuses below.
     responses: [503, 200]
 
 pipeline:
@@ -33,17 +36,21 @@ pipeline:
     - { from: input, to: subject }
     - { from: subject, to: out }
 
+# Send each marked log once. Wait for its result before sending the next
+# so each log gets the full response sequence.
 traffic:
   protocol: otlp-http
   signal: logs
   records: 1
   client_retries: false
 
+# Require evidence that the backend actually issued the initial refusal.
 establish:
   refused:
     - {kind: transient-refusal, service: backend}
 
 expect:
+  # Compare the decoded log across attempts and count acceptances per ID.
   recovered:
     - kind: delivery-attempts
       service: backend
@@ -52,6 +59,8 @@ expect:
     - kind: accepted-records
       service: backend
       delivery: exactly-once
+    # Compare this processor's counters with their values before traffic.
+    # Expect one scheduled retry per refusal and one recovery per log.
     - kind: metric-increase
       node: subject
       name: processor.retry.retries.scheduled
@@ -59,6 +68,7 @@ expect:
       node: subject
       name: processor.retry.messages.recovered
 
+# The request count alone cannot distinguish a retry from duplicate delivery.
 observe:
   recovered:
     - {kind: export-requests, service: backend}
