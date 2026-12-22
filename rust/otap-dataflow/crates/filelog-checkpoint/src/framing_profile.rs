@@ -162,7 +162,9 @@ pub struct FramingProfileParams {
 }
 
 impl FramingProfileParams {
-    /// Produces the exact version 1 canonical byte sequence.
+    /// Produces the exact version 1 canonical byte sequence, including the
+    /// optional trailing `reassembler-v1\0` extension block when `reassembler`
+    /// is `Some`.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         if self.fingerprint_profile_version != 1 {
             return Err(EncodeError::InvalidFieldValue {

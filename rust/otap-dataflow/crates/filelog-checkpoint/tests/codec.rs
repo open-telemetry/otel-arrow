@@ -642,6 +642,25 @@ fn framing_profile_fixtures_match_codec() {
     }
 }
 
+/// Scenario: A newline profile includes the optional reassembler-v1 extension block.
+/// Guarantees: Canonical bytes and SHA-256 digest match the independently generated conformance fixture.
+#[test]
+fn reassembler_profile_matches_independent_fixture() {
+    let mut profile = idle_flush_500ms_profile(false);
+    profile.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"mode=join".to_vec(),
+    });
+    assert_eq!(
+        profile.canonical_bytes().unwrap(),
+        include_bytes!("fixtures/framing-profile-reassembler.bin").as_slice()
+    );
+    assert_eq!(
+        profile.digest().unwrap(),
+        expected("framing_profile_reassembler")[..]
+    );
+}
+
 /// Scenario: The same newline profile is encoded with idle flush disabled.
 /// Guarantees: Bytes and digest match the independent fixture. Only the timeout
 /// field changes from the 500 ms profile, producing a different digest.
