@@ -20,6 +20,7 @@ use serde_json::json;
 use std::{net::TcpListener, time::Duration};
 use wiremock::MockServer;
 
+/// Decode every OTLP log in arrival order, preserving duplicates across requests.
 async fn captured_ids(server: &MockServer) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for request in server
@@ -30,6 +31,7 @@ async fn captured_ids(server: &MockServer) -> Result<Vec<String>> {
         if request.url.path() != "/v1/logs" {
             continue;
         }
+        ensure!(request.method == "POST", "expected an OTLP log export");
         let batch = ExportLogsServiceRequest::decode(&request.body[..])?;
         for record in batch
             .resource_logs
@@ -88,7 +90,7 @@ async fn run(engine: &Engine) -> Result<()> {
     .await?;
     let mut admitted = Vec::new();
     for i in 0..7 {
-        let id = format!("drain-{i}");
+        let id = session.marker(&format!("drain-{i}"));
         let response = pipeline_node::post_otlp(address.port(), &id, "drain", false, None)
             .await?
             .error_for_status()?;
@@ -170,13 +172,26 @@ fn verify_delivery(mut admitted: Vec<String>, mut delivered: Vec<String>) -> Res
 mod tests {
     use super::*;
 
-    /// Scenario: the sink exports the same number of records, but duplicates one ID in place of the last.
-    /// Guarantees: drain evidence detects the loss and allows healthy out-of-order delivery.
+    /// Scenario: a sink loses, duplicates, reorders or substitutes a record during shutdown.
+    /// Guarantees: only an exact match of the admitted IDs passes, regardless of delivery order.
     #[test]
-    fn equal_counts_do_not_hide_a_missing_id() {
-        let ids = |pair: [&str; 2]| pair.map(str::to_owned).to_vec();
-        let expected = ids(["first", "last"]);
-        assert!(verify_delivery(expected.clone(), ids(["first", "first"])).is_err());
-        verify_delivery(expected, ids(["last", "first"])).unwrap();
+    fn drain_preserves_every_id_exactly_once() {
+        let expected = vec!["first".to_owned(), "last".to_owned()];
+        for received in [
+            vec![],
+            vec!["first"],
+            vec!["first", "first"],
+            vec!["first", "last", "last"],
+            vec!["first", "other-run"],
+        ] {
+            let actual = received.iter().copied().map(str::to_owned).collect();
+            assert!(
+                verify_delivery(expected.clone(), actual).is_err(),
+                "{received:?}"
+            );
+        }
+        let mut reversed = expected.clone();
+        reversed.reverse();
+        verify_delivery(expected, reversed).unwrap();
     }
 }

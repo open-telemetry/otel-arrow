@@ -196,5 +196,12 @@ timing and operator migration instructions in the change.
 
 ### Graceful drain
 
-The batch and durable buffer checks send seven distinct IDs, wait for admission,
-then shut down the engine and require all seven IDs exactly once at the sink.
+The `finite-id-drain` check sends seven distinct OTLP log IDs through batch
+and durable buffer. It waits until batch has received all seven and checks
+that the sink is still empty. It then shuts down just that pipeline, verifies
+each ID arrived exactly once in any order, and checks that the observer
+still delivers. This covers graceful shutdown of a partial batch. Crash
+recovery needs a separate scenario.
+
+Run it with either `--component urn:otel:processor:batch` or
+`--component urn:otel:processor:durable_buffer`, or as part of the full suite.
