@@ -68,13 +68,15 @@ pub struct JournaldCheckpointMetrics {
     pub commits: Counter<u64>,
 }
 
-/// Error types for journald source read failures.
+/// Error types for journald source read failures and recoverable gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeEnum)]
 pub enum SourceErrorType {
     /// Permission denied.
     Permission,
     /// Corrupt journal.
     CorruptJournal,
+    /// Checkpoint cursor no longer retained in the journal.
+    CheckpointCursorLost,
     /// I/O failure.
     IoFailure,
     /// Other read failures.
@@ -97,7 +99,7 @@ pub struct SourceErrorAttributes {
 )]
 #[derive(Debug, Default, Clone)]
 pub struct JournaldSourceErrorMetrics {
-    /// Number of source read failures.
+    /// Number of source read failures and lost checkpoint cursors.
     #[metric(unit = "{event}")]
     pub events: Counter<u64>,
 }

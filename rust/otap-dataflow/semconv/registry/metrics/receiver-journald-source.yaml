@@ -1,7 +1,7 @@
 file_format: definition/2
 metrics:
 - name: receiver.journald.source.events
-  brief: Number of source read failures.
+  brief: Number of source read failures and lost checkpoint cursors.
   instrument: counter
   unit: '{event}'
   stability: development

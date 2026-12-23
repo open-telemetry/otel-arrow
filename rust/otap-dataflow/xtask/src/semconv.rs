@@ -3147,14 +3147,21 @@ fn expected_metric_attributes(
 }
 
 // The syntax scanner sees these fields at every call site, but tracing
-// records Option::None as no attribute. These are audited Option values in
-// StateStore::report_engine, not a relaxation for other events using the key.
+// records Option::None as no attribute. These audited fields are optional only
+// on the listed events.
 fn optional_event_value(event: &str, key: &str) -> bool {
-    event == "state.observed_error"
-        && matches!(
-            key,
-            "node" | "node_kind" | "error" | "error_kind" | "source"
-        )
+    match event {
+        "state.observed_error" => {
+            matches!(
+                key,
+                "node" | "node_kind" | "error" | "error_kind" | "source"
+            )
+        }
+        "journald_receiver.checkpoint_cursor_lost" => {
+            matches!(key, "checkpoint_realtime_usec" | "resume_realtime_usec")
+        }
+        _ => false,
+    }
 }
 
 fn engine_scope() -> BTreeSet<String> {

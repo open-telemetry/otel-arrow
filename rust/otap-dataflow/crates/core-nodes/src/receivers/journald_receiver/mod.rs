@@ -75,8 +75,8 @@ pub use decode::bench_reference_decode;
 use config::RuntimeConfig;
 pub use config::{
     BatchConfig, CheckpointConfig, Config, DEFAULT_JOURNAL_ROOT_PATH, DEFAULT_SOURCE_ID,
-    ExtractionConfig, JournalConfig, LargeFieldPolicy, MaxPriority, OnNack, StartAt,
-    severity_number_from_priority,
+    ExtractionConfig, JournalConfig, LargeFieldPolicy, MaxPriority, OnMissingCursor, OnNack,
+    StartAt, severity_number_from_priority,
 };
 
 /// URN for the journald receiver.
@@ -231,6 +231,7 @@ struct WorkerBatch {
 #[cfg(target_os = "linux")]
 enum WorkerEvent {
     HeadRecovery,
+    CheckpointCursorLost(journal::MissingCursor),
     Batch(WorkerBatch),
     CommitResult {
         batch_id: u64,
@@ -265,6 +266,11 @@ impl From<&WorkerError> for SourceErrorType {
     fn from(err: &WorkerError) -> Self {
         match err {
             WorkerError::Journal(journal_err) => match journal_err {
+                journal::JournalError::JournalAccess {
+                    unreadable_files: 0,
+                    unreadable_directories: 0,
+                    ..
+                } => SourceErrorType::IoFailure,
                 journal::JournalError::JournalAccess { .. } => SourceErrorType::Permission,
                 journal::JournalError::CursorUtf8 { .. } => SourceErrorType::CorruptJournal,
                 journal::JournalError::SystemdCall { rc, .. } => match -rc {
@@ -418,6 +424,29 @@ fn terminal_error(
 }
 
 #[cfg(target_os = "linux")]
+fn report_checkpoint_cursor_lost(
+    source_id: &str,
+    event: journal::MissingCursor,
+    metrics: Option<&mut JournaldReceiverMetrics>,
+) {
+    if let Some(metrics) = metrics {
+        metrics
+            .source_errors
+            .with(SourceErrorAttributes {
+                error_type: SourceErrorType::CheckpointCursorLost,
+            })
+            .events
+            .add(1);
+    }
+    otel_warn!(
+        "journald_receiver.checkpoint_cursor_lost",
+        source_id = source_id,
+        checkpoint_realtime_usec = event.checkpoint_realtime_usec,
+        resume_realtime_usec = event.resume_realtime_usec
+    );
+}
+
+#[cfg(target_os = "linux")]
 async fn send_worker_command(
     tx: &std::sync::mpsc::SyncSender<WorkerCommand>,
     cmd: WorkerCommand,
@@ -446,7 +475,7 @@ async fn send_worker_command(
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_worker(
+fn spawn_worker<R: journal::JournalReader>(
     config: RuntimeConfig,
     checkpoint_path: PathBuf,
     event_tx: tokio::sync::mpsc::Sender<WorkerEvent>,
@@ -457,7 +486,7 @@ fn spawn_worker(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel(WORKER_COMMAND_CHANNEL_CAPACITY);
     let join = std::thread::Builder::new()
         .name(format!("otap-journald-{}", config.source_id))
-        .spawn(move || worker_loop(config, checkpoint_path, event_tx, cmd_rx))
+        .spawn(move || worker_loop::<R>(config, checkpoint_path, event_tx, cmd_rx))
         .map_err(|err| format!("failed to spawn journald worker thread: {err}"))?;
     Ok(WorkerHandle { cmd_tx, join })
 }
@@ -481,13 +510,13 @@ async fn join_worker(
 }
 
 #[cfg(target_os = "linux")]
-fn worker_loop(
+fn worker_loop<R: journal::JournalReader>(
     config: RuntimeConfig,
     checkpoint_path: PathBuf,
     event_tx: tokio::sync::mpsc::Sender<WorkerEvent>,
     cmd_rx: std::sync::mpsc::Receiver<WorkerCommand>,
 ) {
-    let result = worker_loop_inner(config, checkpoint_path, &event_tx, &cmd_rx);
+    let result = worker_loop_inner::<R>(config, checkpoint_path, &event_tx, &cmd_rx);
     if let Err(err) = result {
         let _ = event_tx.blocking_send(WorkerEvent::Failed(err));
     }
@@ -495,26 +524,59 @@ fn worker_loop(
 }
 
 #[cfg(target_os = "linux")]
-fn worker_loop_inner(
+fn open_worker_journal<R: journal::JournalReader>(
+    config: &RuntimeConfig,
+    cursor: &mut Option<String>,
+    mode: journal::OpenMode,
+    event_tx: &tokio::sync::mpsc::Sender<WorkerEvent>,
+) -> Result<R, WorkerError> {
+    let had_checkpoint = cursor.is_some();
+    let mut missing = None;
+    let result = R::open(config, cursor.as_deref(), mode, |event| {
+        missing = Some(event)
+    });
+    let recovered = missing.is_some();
+    if let Some(event) = missing {
+        // Send the observation before propagating a fail policy or positioning error.
+        event_tx
+            .blocking_send(WorkerEvent::CheckpointCursorLost(event))
+            .map_err(|_| WorkerError::EventChannelClosed)?;
+    }
+    let reader = result?;
+    if recovered {
+        // The durable cursor remains untouched, but it is no longer a usable
+        // rewind anchor. Replay the retained batch until a new Ack is committed.
+        *cursor = None;
+    }
+    if !had_checkpoint && reader.took_end_head_recovery() {
+        event_tx
+            .blocking_send(WorkerEvent::HeadRecovery)
+            .map_err(|_| WorkerError::EventChannelClosed)?;
+    }
+    Ok(reader)
+}
+
+#[cfg(target_os = "linux")]
+fn worker_loop_inner<R: journal::JournalReader>(
     config: RuntimeConfig,
     checkpoint_path: PathBuf,
     event_tx: &tokio::sync::mpsc::Sender<WorkerEvent>,
     cmd_rx: &std::sync::mpsc::Receiver<WorkerCommand>,
 ) -> Result<(), WorkerError> {
     let mut committed_cursor = checkpoint::read_cursor(&checkpoint_path)?;
-    let mut reader = journal::SdJournalReader::open(&config, committed_cursor.as_deref())?;
-    if reader.took_end_head_recovery() {
-        event_tx
-            .blocking_send(WorkerEvent::HeadRecovery)
-            .map_err(|_| WorkerError::EventChannelClosed)?;
-    }
+    let mut reader = open_worker_journal::<R>(
+        &config,
+        &mut committed_cursor,
+        journal::OpenMode::Startup,
+        event_tx,
+    )?;
     let mut next_batch_id = 1u64;
     let mut builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
     let mut first_cursor = String::new();
     let mut last_cursor = String::new();
     let mut dropped_fields = 0u64;
     let mut first_record_at = StdInstant::now();
-    let mut in_flight = None;
+    let mut in_flight: Option<WorkerBatch> = None;
     let mut draining = false;
 
     loop {
@@ -539,17 +601,27 @@ fn worker_loop_inner(
                     }
                 }
                 Ok(WorkerCommand::Rewind) => {
-                    if let Some(cursor) = committed_cursor.as_deref() {
+                    if committed_cursor.is_some() {
                         builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
                         first_cursor.clear();
                         last_cursor.clear();
                         dropped_fields = 0;
-                        reader = journal::SdJournalReader::open_for_rewind(&config, Some(cursor))?;
+                        drop(reader);
+                        reader = open_worker_journal::<R>(
+                            &config,
+                            &mut committed_cursor,
+                            journal::OpenMode::Rewind,
+                            event_tx,
+                        )?;
                         in_flight = None;
-                    } else if let Some(batch) = in_flight.clone() {
+                    } else if let Some(batch) = in_flight.as_mut() {
                         // No cursor has been committed yet. Re-opening from start_at=end
                         // would skip the uncheckpointed batch, so retry the retained batch.
-                        match send_batch_or_observe_shutdown(event_tx, cmd_rx, batch)? {
+                        // Completion IDs identify deliveries, not just payloads:
+                        // an old Ack must not commit a later retry.
+                        batch.id = next_batch_id;
+                        next_batch_id = next_batch_id.saturating_add(1);
+                        match send_batch_or_observe_shutdown(event_tx, cmd_rx, batch.clone())? {
                             BatchHandoff::Sent { drain_requested } => {
                                 draining |= drain_requested;
                             }
@@ -565,7 +637,12 @@ fn worker_loop_inner(
             continue;
         }
 
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        loop {
+            let cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+            };
             match cmd {
                 WorkerCommand::Commit { batch_id, cursor } => {
                     let result = checkpoint::write_cursor(&checkpoint_path, &cursor);
@@ -582,16 +659,22 @@ fn worker_loop_inner(
                     }
                 }
                 WorkerCommand::Rewind => {
-                    let Some(cursor) = committed_cursor.as_deref() else {
+                    if committed_cursor.is_none() {
                         // Defense-in-depth: with max_in_flight=1, a valid Nack rewind
                         // before the first commit is handled by the in-flight arm above.
                         return Err(WorkerError::RewindBeforeCheckpoint);
-                    };
+                    }
                     builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
                     first_cursor.clear();
                     last_cursor.clear();
                     dropped_fields = 0;
-                    reader = journal::SdJournalReader::open_for_rewind(&config, Some(cursor))?;
+                    drop(reader);
+                    reader = open_worker_journal::<R>(
+                        &config,
+                        &mut committed_cursor,
+                        journal::OpenMode::Rewind,
+                        event_tx,
+                    )?;
                 }
                 WorkerCommand::Drain => {
                     draining = true;
@@ -702,8 +785,29 @@ fn send_batch_or_observe_shutdown(
 impl local::Receiver<OtapPdata> for JournaldReceiver {
     async fn start(
         self: Box<Self>,
+        ctrl_msg_recv: local::ControlChannel<OtapPdata>,
+        effect_handler: local::EffectHandler<OtapPdata>,
+    ) -> Result<TerminalState, Error> {
+        self.start_with_worker(
+            ctrl_msg_recv,
+            effect_handler,
+            spawn_worker::<journal::SdJournalReader>,
+        )
+        .await
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl JournaldReceiver {
+    async fn start_with_worker(
+        self: Box<Self>,
         mut ctrl_msg_recv: local::ControlChannel<OtapPdata>,
         effect_handler: local::EffectHandler<OtapPdata>,
+        spawn: impl FnOnce(
+            RuntimeConfig,
+            PathBuf,
+            tokio::sync::mpsc::Sender<WorkerEvent>,
+        ) -> Result<WorkerHandle, String>,
     ) -> Result<TerminalState, Error> {
         let JournaldReceiver {
             config,
@@ -739,13 +843,14 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                 .max_in_flight_batches
                 .saturating_add(WORKER_EVENT_CONTROL_SLOTS),
         );
-        let worker = spawn_worker(config.clone(), checkpoint_path, event_tx)
+        let worker = spawn(config.clone(), checkpoint_path, event_tx)
             .map_err(|err| terminal_error(&effect_handler, err))?;
         let mut pending: BTreeMap<u64, PendingBatch> = BTreeMap::new();
         let mut checkpoint_failures = 0u32;
         let max_in_flight = config.checkpoint.max_in_flight_batches;
         let mut drain_deadline = None;
 
+        let result = async {
         loop {
             tokio::select! {
                 biased;
@@ -768,10 +873,8 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                     }
                     let _ =
                         send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                    drop(event_rx);
-                    join_worker(worker, &effect_handler).await?;
-                    effect_handler.notify_receiver_drained().await?;
-                    return Ok(terminal_state(deadline, &mut metrics));
+                    event_rx.close();
+                    return Ok((deadline, true));
                 }
 
                 msg = ctrl_msg_recv.recv() => {
@@ -826,8 +929,7 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                 if effect.fail_nack {
                                     let _ =
                                         send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                    drop(event_rx);
-                                    join_worker(worker, &effect_handler).await?;
+                                    event_rx.close();
                                     return Err(terminal_error(&effect_handler, "journald batch was Nacked"));
                                 }
                             }
@@ -857,16 +959,14 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                             );
                             let _ =
                                 send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                            drop(event_rx);
-                            join_worker(worker, &effect_handler).await?;
-                            return Ok(terminal_state(deadline, &mut metrics));
+                            event_rx.close();
+                            return Ok((deadline, false));
                         }
                         Ok(_) => {}
                         Err(e) => {
                             let _ =
                                 send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                            drop(event_rx);
-                            join_worker(worker, &effect_handler).await?;
+                            event_rx.close();
                             return Err(Error::ChannelRecvError(e));
                         }
                     }
@@ -881,12 +981,14 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                 journal_root_path = config.journal.root_path.display().to_string()
                             );
                         }
+                        Some(WorkerEvent::CheckpointCursorLost(event)) => {
+                            report_checkpoint_cursor_lost(&config.source_id, event, metrics.as_mut());
+                        }
                         Some(WorkerEvent::Batch(batch)) => {
                             if pending.len() >= max_in_flight {
                                 let _ =
                                     send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                drop(event_rx);
-                                join_worker(worker, &effect_handler).await?;
+                                event_rx.close();
                                 return Err(terminal_error(
                                     &effect_handler,
                                     "journald worker exceeded configured in-flight batch limit",
@@ -936,10 +1038,8 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                                 );
                                                 let _ =
                                                     send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                                drop(event_rx);
-                                                join_worker(worker, &effect_handler).await?;
-                                                effect_handler.notify_receiver_drained().await?;
-                                                return Ok(terminal_state(deadline, &mut metrics));
+                                                event_rx.close();
+                                                return Ok((deadline, true));
                                             }
 
                                             msg = ctrl_msg_recv.recv() => {
@@ -967,9 +1067,8 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                                         }
                                                         let _ =
                                                             send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                                        drop(event_rx);
-                                                        join_worker(worker, &effect_handler).await?;
-                                                        return Ok(terminal_state(deadline, &mut metrics));
+                                                        event_rx.close();
+                                                        return Ok((deadline, false));
                                                     }
                                                     Ok(_) => {
                                                         continue;
@@ -977,8 +1076,7 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                                     Err(e) => {
                                                         let _ =
                                                             send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                                        drop(event_rx);
-                                                        join_worker(worker, &effect_handler).await?;
+                                                        event_rx.close();
                                                         return Err(Error::ChannelRecvError(e));
                                                     }
                                                 }
@@ -1065,8 +1163,7 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                     if checkpoint_failures >= config.checkpoint.max_consecutive_failures {
                                         let _ =
                                             send_worker_command(&worker.cmd_tx, WorkerCommand::Shutdown, &effect_handler).await;
-                                        drop(event_rx);
-                                        join_worker(worker, &effect_handler).await?;
+                                        event_rx.close();
                                         return Err(terminal_error(
                                             &effect_handler,
                                             format!("journald checkpoint failed {checkpoint_failures} consecutive times: {err}"),
@@ -1085,7 +1182,10 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                             }
                         }
                         Some(WorkerEvent::Failed(err)) => {
-                            if let Some(metrics) = metrics.as_mut() {
+                            // The preceding checkpoint_cursor_lost event already counted this.
+                            if let Some(metrics) = metrics.as_mut()
+                                && !matches!(err, WorkerError::Journal(journal::JournalError::CheckpointCursorMissing))
+                            {
                                 metrics
                                     .source_errors
                                     .with(SourceErrorAttributes {
@@ -1100,23 +1200,56 @@ impl local::Receiver<OtapPdata> for JournaldReceiver {
                                 source_id = config.source_id.as_str(),
                                 error = error.as_str()
                             );
-                            drop(event_rx);
-                            join_worker(worker, &effect_handler).await?;
+                            event_rx.close();
                             return Err(terminal_error(&effect_handler, error));
                         }
                         Some(WorkerEvent::Stopped) | None => {
-                            drop(event_rx);
-                            join_worker(worker, &effect_handler).await?;
+                            event_rx.close();
                             if let Some(deadline) = drain_deadline
                                 && pending.is_empty()
                             {
-                                    effect_handler.notify_receiver_drained().await?;
-                                    return Ok(terminal_state(deadline, &mut metrics));
+                                    return Ok((deadline, true));
                                 }
                             return Err(terminal_error(&effect_handler, "journald worker stopped unexpectedly"));
                         }
                     }
                 }
+            }
+        }
+        }.await;
+        // Close before joining to release a blocked event sender, but retain
+        // queued gap observations until they have been included in telemetry.
+        event_rx.close();
+        let result = match join_worker(worker, &effect_handler).await {
+            Ok(()) => result,
+            Err(error) => Err(error),
+        };
+        while let Ok(event) = event_rx.try_recv() {
+            if let WorkerEvent::CheckpointCursorLost(event) = event {
+                report_checkpoint_cursor_lost(&config.source_id, event, metrics.as_mut());
+            }
+        }
+        let result = match result {
+            Ok((deadline, true)) => effect_handler
+                .notify_receiver_drained()
+                .await
+                .map(|()| deadline),
+            Ok((deadline, false)) => Ok(deadline),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(deadline) => Ok(terminal_state(deadline, &mut metrics)),
+            Err(error) => {
+                let terminal =
+                    terminal_state(effect_handler.terminal_metrics_deadline(), &mut metrics);
+                if let Err(report_err) = effect_handler.report_terminal_metrics(terminal).await {
+                    otel_warn!(
+                        "journald_receiver.terminal_metrics.fail",
+                        source_id = config.source_id.as_str(),
+                        error = %report_err
+                    );
+                }
+                Err(error)
             }
         }
     }
@@ -1333,6 +1466,18 @@ mod tests {
         assert_eq!(
             SourceErrorType::from(&access_err),
             SourceErrorType::Permission
+        );
+
+        let scan_io_err = WorkerError::Journal(journal::JournalError::JournalAccess {
+            root_path: PathBuf::from("/"),
+            journal_files: 1,
+            unreadable_files: 0,
+            unreadable_directories: 0,
+            first_error: "I/O error".into(),
+        });
+        assert_eq!(
+            SourceErrorType::from(&scan_io_err),
+            SourceErrorType::IoFailure
         );
 
         let perm_call = WorkerError::Journal(journal::JournalError::SystemdCall {
