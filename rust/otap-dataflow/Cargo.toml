@@ -329,6 +329,8 @@ opentelemetry-resource-detectors = "0.13.0"
 
 [patch.crates-io]
 otel-arrow-dfe-pdata-views = { path = "crates/pdata-views" }
+# TODO: remove once geneva-uploader with `LogsConfig::row_layout` is released.
+geneva-uploader = { git = "https://github.com/hestolz/opentelemetry-rust-contrib", branch = "hestolz/geneva-row-layout" }
 
 [features]
 default = ["core-nodes", "dev-tools", "admin-live-logs-ws", "jemalloc", "crypto-ring"]
