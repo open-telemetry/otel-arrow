@@ -531,9 +531,9 @@ mod tests {
     }
 
     /// Scenario: Indexed and implicit keys encode repeated tuples, equivalent errors, and different range failures.
-    /// Guarantees: Outputs match row-for-row and diagnostics count distinct failing tuples in first-seen order.
+    /// Guarantees: Outputs match row-for-row and diagnostics count affected rows in first-seen order.
     #[test]
-    fn slice_row_bounds_aggregate_failures_by_distinct_tuple() {
+    fn slice_row_bounds_aggregate_failures_by_affected_rows() {
         for implicit_keys in [false, true] {
             let make_dictionary = |keys: Vec<Option<u16>>, values: Vec<ValueOrRef<'static>>| {
                 if implicit_keys {
@@ -622,15 +622,12 @@ mod tests {
                         .iter()
                         .map(|diagnostic| diagnostic.get_message().to_owned())
                         .collect::<Vec<_>>();
-                    let expected_counts = if implicit_keys { (3, 1) } else { (2, 1) };
                     let expected = vec![
                         format!(
-                            "Encountered {} distinct tuple(s) which failed: String slice index starts at '3' but target has a length of '3'",
-                            expected_counts.0
+                            "Encountered 3 row(s) which failed: String slice index starts at '3' but target has a length of '3'"
                         ),
                         format!(
-                            "Encountered {} distinct tuple(s) which failed: String slice index starts at '4' but target has a length of '3'",
-                            expected_counts.1
+                            "Encountered 1 row(s) which failed: String slice index starts at '4' but target has a length of '3'"
                         ),
                     ];
                     assert_eq!(expected, actual);
@@ -677,8 +674,8 @@ mod tests {
         );
         let expected_rows = [string("abc"), ValueOrRef::Null, ValueOrRef::Null];
         let unsupported =
-            "Encountered 1 distinct tuple(s) which failed: Cannot take a slice of 'Integer' input";
-        let range = "Encountered 1 distinct tuple(s) which failed: String slice index starts at '3' but target has a length of '3'";
+            "Encountered 1 row(s) which failed: Cannot take a slice of 'Integer' input";
+        let range = "Encountered 1 row(s) which failed: String slice index starts at '3' but target has a length of '3'";
 
         for (level, expected_diagnostics) in [
             (

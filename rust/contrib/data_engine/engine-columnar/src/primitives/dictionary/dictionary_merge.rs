@@ -9,10 +9,36 @@ use indexmap::IndexMap;
 
 use crate::*;
 
+#[derive(Clone)]
+struct Evaluation {
+    result_index: Option<usize>,
+    failure: Option<(usize, String)>,
+    failure_group: Option<usize>,
+}
+
+fn register_failure(
+    evaluation: &mut Evaluation,
+    reported_failures: &mut IndexMap<(usize, String), usize>,
+    reported_failure_counts: &mut Vec<usize>,
+) {
+    if let Some((level, message)) = evaluation.failure.take() {
+        let group = match reported_failures.entry((level, message)) {
+            indexmap::map::Entry::Occupied(entry) => *entry.get(),
+            indexmap::map::Entry::Vacant(entry) => {
+                let group = reported_failure_counts.len();
+                reported_failure_counts.push(0);
+                entry.insert(group);
+                group
+            }
+        };
+        evaluation.failure_group = Some(group);
+    }
+}
+
 /// Evaluates each referenced tuple of value indexes once. Missing keys and
 /// failed Arrow conversions are passed to the evaluator as nulls unless the
 /// evaluator opts to propagate conversion failures directly.
-/// Callback failures are aggregated by severity and message, counting evaluated tuples.
+/// Callback failures are aggregated by severity and message, counting affected rows.
 pub(crate) fn merge<'a, TDiagnostics, FMerge, TResult, const COUNT: usize>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     values: [Dictionary<'a>; COUNT],
@@ -69,11 +95,12 @@ where
     FMerge: FnMut([ValueOrRef<'a>; COUNT]) -> TResult,
     TResult: ValueEvaluationResult<'a>,
 {
-    let mut visited = AHashMap::new();
+    let mut visited: AHashMap<[Option<usize>; COUNT], Evaluation> = AHashMap::new();
     let mut merged_values = ValueOrRefSet::with_hasher(RandomState::new());
     let mut failures = ConversionFailures::default();
     let mut failed_indexes: [AHashSet<usize>; COUNT] = std::array::from_fn(|_| AHashSet::new());
     let mut reported_failures: IndexMap<(usize, String), usize> = IndexMap::new();
+    let mut reported_failure_counts = Vec::new();
     let track_failures =
         diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
     let distinct_tuples = values
@@ -98,19 +125,27 @@ where
             }
         });
         if skip_evaluation {
-            return None;
+            return Evaluation {
+                result_index: None,
+                failure: None,
+                failure_group: None,
+            };
         }
+        let mut failure = None;
         let result = merge(inputs).into_value(|error| {
             let level = TResult::diagnostic_level(&error);
             if diagnostic_receiver.is_diagnostic_level_enabled(level) {
-                *reported_failures
-                    .entry((level as usize, error.to_string()))
-                    .or_default() += 1;
+                failure = Some((level as usize, error.to_string()));
             }
         });
-        match result {
+        let result_index = match result {
             ValueOrRef::Null => None,
             value => Some(merged_values.insert_full(value).0),
+        };
+        Evaluation {
+            result_index,
+            failure,
+            failure_group: None,
         }
     };
 
@@ -118,22 +153,42 @@ where
         diagnostic_receiver,
         (0..row_count).map(|row| {
             let indexes = std::array::from_fn(|i| values[i].get_value_index(row));
-            if distinct_tuples {
-                return Ok(evaluate(indexes));
-            }
-            let result_index = match visited.entry(indexes) {
-                Entry::Occupied(entry) => *entry.get(),
-                Entry::Vacant(entry) => *entry.insert(evaluate(indexes)),
+            let evaluation = if distinct_tuples {
+                let mut evaluation = evaluate(indexes);
+                register_failure(
+                    &mut evaluation,
+                    &mut reported_failures,
+                    &mut reported_failure_counts,
+                );
+                evaluation
+            } else {
+                match visited.entry(indexes) {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => {
+                        let mut evaluation = evaluate(indexes);
+                        register_failure(
+                            &mut evaluation,
+                            &mut reported_failures,
+                            &mut reported_failure_counts,
+                        );
+                        entry.insert(evaluation.clone());
+                        evaluation
+                    }
+                }
             };
-            Ok(result_index)
+            if let Some(group) = evaluation.failure_group {
+                reported_failure_counts[group] += 1;
+            }
+            Ok(evaluation.result_index)
         }),
     );
     drop(evaluate);
-    for ((level, message), count) in reported_failures {
+    for ((level, message), group) in reported_failures {
         let level = ColumnarEngineDiagnosticLevel::from_usize(level)
             .expect("diagnostic level is a valid enum value");
+        let count = reported_failure_counts[group];
         diagnostic_receiver.add_diagnostic_if_enabled(level, || {
-            format!("Encountered {count} distinct tuple(s) which failed: {message}")
+            format!("Encountered {count} row(s) which failed: {message}")
         });
     }
     failures.report(diagnostic_receiver);
