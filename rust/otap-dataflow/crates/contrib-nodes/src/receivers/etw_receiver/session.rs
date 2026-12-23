@@ -171,6 +171,10 @@ pub enum EtwAttributeValue {
     /// to `"u8"`.  Both currently surface as [`Int`](Self::Int); this variant
     /// is reserved for a future path that emits a distinct boolean type name.
     Bool(bool),
+    /// GUID in canonical (display) byte order.  The encoder renders it as the
+    /// standard dashed string, so the decoder neither allocates nor formats
+    /// text for it on the `ProcessTrace` thread.
+    Guid(CanonicalGuid),
     /// Genuinely unsupported / opaque field bytes.  The encoder renders these
     /// as a hex string.  Empty for zero-length or undecodable fields.
     Bytes(Vec<u8>),
@@ -189,6 +193,10 @@ pub struct DecodedField {
     pub value: EtwAttributeValue,
 }
 
+/// Lowercase hex digits for rendering bytes as text. Shared with the encoder,
+/// which renders opaque payload bytes as a hex string.
+pub(super) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 /// A GUID in canonical (big-endian display) byte order.
 ///
 /// The 16 bytes are stored in the exact order they appear in the standard
@@ -198,10 +206,10 @@ pub struct DecodedField {
 ///
 /// Windows stores `Data1`/`Data2`/`Data3` little-endian in memory, so the byte
 /// swap into display order is applied **once**, here at the session boundary
-/// (see [`CanonicalGuid::from_guid_parts`] and [`From<Guid>`]). Downstream
-/// encoders therefore only perform hex/dash formatting and never need to know
-/// the source byte order, so a value that is already canonical cannot be
-/// silently byte-swapped a second time.
+/// (see [`CanonicalGuid::from_guid_parts`] and [`From<Guid>`]). Formatting
+/// (see [`CanonicalGuid::to_ascii_bytes`]) therefore only renders hex digits
+/// and dashes and never needs to know the source byte order, so a value that
+/// is already canonical cannot be silently byte-swapped a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CanonicalGuid(pub [u8; 16]);
 
@@ -228,6 +236,36 @@ impl CanonicalGuid {
     pub fn is_zero(&self) -> bool {
         self.0 == [0u8; 16]
     }
+
+    /// Render the GUID as lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in
+    /// a fixed 36-byte stack buffer, avoiding a heap allocation.
+    ///
+    /// This is the only GUID formatter: the encoder appends the returned bytes
+    /// directly as string bytes, and [`Display`](std::fmt::Display) writes the
+    /// same text. The output is always ASCII.
+    #[must_use]
+    pub fn to_ascii_bytes(&self) -> [u8; 36] {
+        // Positions of the four '-' separators in the canonical GUID layout.
+        const DASH_AT: [usize; 4] = [8, 13, 18, 23];
+
+        let bytes = &self.0;
+        let mut out = [b'-'; 36];
+        let mut src_idx = 0;
+        let mut out_idx = 0;
+        while out_idx < out.len() {
+            if DASH_AT.contains(&out_idx) {
+                // Leave the pre-filled '-' in place and advance past it.
+                out_idx += 1;
+                continue;
+            }
+            let byte = bytes[src_idx];
+            out[out_idx] = HEX_DIGITS[(byte >> 4) as usize];
+            out[out_idx + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
+            src_idx += 1;
+            out_idx += 2;
+        }
+        out
+    }
 }
 
 impl From<Guid> for CanonicalGuid {
@@ -238,28 +276,9 @@ impl From<Guid> for CanonicalGuid {
 
 impl std::fmt::Display for CanonicalGuid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let b = &self.0;
-        write!(
-            f,
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
-             {:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-            b[8],
-            b[9],
-            b[10],
-            b[11],
-            b[12],
-            b[13],
-            b[14],
-            b[15]
-        )
+        let ascii = self.to_ascii_bytes();
+        // `to_ascii_bytes` only writes hex digits and '-', so this cannot fail.
+        f.write_str(std::str::from_utf8(&ascii).expect("GUID text is ASCII"))
     }
 }
 
@@ -827,8 +846,9 @@ const FILETIME_TICKS_TO_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
 /// (text), `pointer` (4 or 8 bytes), `filetime` (8 bytes), `guid` (16),
 /// `systemtime` (16), `binary` (SID / opaque), and `unsupported`.
 ///
-/// A 16-byte `guid` becomes the standard dashed GUID string (see
-/// [`CanonicalGuid`]).  Genuinely opaque types (`systemtime`, `binary`,
+/// A 16-byte `guid` becomes [`EtwAttributeValue::Guid`] in canonical byte
+/// order (see [`CanonicalGuid`]); the encoder renders it as the standard dashed
+/// GUID string.  Genuinely opaque types (`systemtime`, `binary`,
 /// `unsupported`), a `guid` of any other length, and any length mismatch fall
 /// back to [`EtwAttributeValue::Bytes`], which the encoder renders as a hex
 /// string.  Numeric conversions use the host byte order, matching the live
@@ -918,23 +938,17 @@ fn interpret_field_value(type_name: &str, data: &[u8]) -> EtwAttributeValue {
 
         // GUID (TraceLogging and manifest events alike): the payload holds a
         // Windows `GUID` struct whose Data1/Data2/Data3 fields are host-order
-        // integers.  Convert to canonical byte order and render the standard
-        // dashed form (e.g. "fb66daf4-b995-48fe-b7da-1a7d724a3036"), so the
+        // integers.  Only convert to canonical byte order here; the encoder
+        // renders the standard dashed form (e.g.
+        // "fb66daf4-b995-48fe-b7da-1a7d724a3036") with the same
+        // allocation-free helper as the provider and activity IDs, so the
         // value matches what the producer logged and can be searched for.
-        ("guid", 16) => {
-            use std::fmt::Write as _;
-
-            let guid = CanonicalGuid::from_guid_parts(
-                u32::from_ne_bytes(data[0..4].try_into().expect("matched len==16")),
-                u16::from_ne_bytes(data[4..6].try_into().expect("matched len==16")),
-                u16::from_ne_bytes(data[6..8].try_into().expect("matched len==16")),
-                data[8..16].try_into().expect("matched len==16"),
-            );
-            // Pre-size for the 36-char form so rendering allocates once.
-            let mut text = String::with_capacity(36);
-            write!(text, "{guid}").expect("writing to a String cannot fail");
-            EtwAttributeValue::Str(text)
-        }
+        ("guid", 16) => EtwAttributeValue::Guid(CanonicalGuid::from_guid_parts(
+            u32::from_ne_bytes(data[0..4].try_into().expect("matched len==16")),
+            u16::from_ne_bytes(data[4..6].try_into().expect("matched len==16")),
+            u16::from_ne_bytes(data[6..8].try_into().expect("matched len==16")),
+            data[8..16].try_into().expect("matched len==16"),
+        )),
 
         // Opaque fixed/variable-length types that have no scalar
         // representation: SYSTEMTIME, SID/BINARY, the decoder's "unsupported"
@@ -1022,8 +1036,9 @@ fn decode_utf16le(data: &[u8]) -> String {
 /// or reuse.
 ///
 /// Each field's bytes are interpreted into a typed [`EtwAttributeValue`]
-/// straight from the borrowed slice, with no intermediate copy. Numeric fields
-/// allocate nothing; string and bytes fields allocate only their owned value.
+/// straight from the borrowed slice, with no intermediate copy. Numeric and
+/// 16-byte GUID fields allocate nothing; string and bytes fields allocate only
+/// their owned value.
 ///
 /// # Safety
 ///
@@ -2228,6 +2243,36 @@ mod tests {
         );
     }
 
+    /// Scenario: A typed GUID is converted at the session boundary via
+    /// `CanonicalGuid::from(Guid::from_u128(..))` and rendered with
+    /// `to_ascii_bytes`, as the encoder does for GUID attributes.
+    /// Guarantees: The typed value flows through to the canonical dashed hex
+    /// string unchanged (dashes at positions 8/13/18/23), pinning the
+    /// typed-value -> canonical-string contract so a future canonical-byte
+    /// producer cannot be silently byte-swapped again.
+    #[test]
+    fn to_ascii_bytes_renders_canonical_from_typed_guid() {
+        // `Guid::from_u128` maps the u128's big-endian bits into the GUID
+        // fields, so `CanonicalGuid::from` yields exactly the u128's
+        // big-endian bytes -- the canonical display order.
+        let guid = CanonicalGuid::from(Guid::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d));
+        let formatted = guid.to_ascii_bytes();
+        let s = std::str::from_utf8(&formatted).expect("to_ascii_bytes emits ASCII");
+
+        assert_eq!(s, "1c95126e-7eea-49a9-a3fe-a378b03ddb4d");
+    }
+
+    /// Scenario: The all-zero canonical GUID is rendered with
+    /// `to_ascii_bytes`.
+    /// Guarantees: Every hex digit is '0' and the four dashes remain at their
+    /// canonical positions, covering the zero/edge case.
+    #[test]
+    fn to_ascii_bytes_all_zero() {
+        let formatted = CanonicalGuid([0u8; 16]).to_ascii_bytes();
+        let s = std::str::from_utf8(&formatted).expect("to_ascii_bytes emits ASCII");
+        assert_eq!(s, "00000000-0000-0000-0000-000000000000");
+    }
+
     // -- Provider name -> GUID resolution --
 
     /// Scenario: A provider name is hashed with the EventSource/TraceLogging
@@ -2869,18 +2914,23 @@ mod tests {
     /// `fb66daf4-b995-48fe-b7da-1a7d724a3036` (Data1/Data2/Data3
     /// little-endian), the exact bytes of a correlation ID that was previously
     /// emitted as the undashed hex string `f4da66fb95b9fe48b7da1a7d724a3036`.
-    /// Guarantees: The field decodes to the GUID string the producer logged,
-    /// with the first three groups in display order and dashes included, so a
-    /// search for the logged GUID matches the attribute value.
+    /// Guarantees: The field decodes to a typed `Guid` in display byte order
+    /// (Data1/Data2/Data3 byte-swapped, Data4 unchanged), not to raw bytes or
+    /// an eagerly formatted string, so the encoder renders exactly the GUID
+    /// the producer logged.
     #[test]
-    fn interpret_guid_renders_canonical_string() {
+    fn interpret_guid_yields_canonical_guid() {
         let incident_bytes = [
             0xf4, 0xda, 0x66, 0xfb, 0x95, 0xb9, 0xfe, 0x48, 0xb7, 0xda, 0x1a, 0x7d, 0x72, 0x4a,
             0x30, 0x36,
         ];
+        // Display order is the big-endian bytes of the GUID read as one
+        // 128-bit number.
         assert_eq!(
             interpret_field_value("guid", &incident_bytes),
-            EtwAttributeValue::Str("fb66daf4-b995-48fe-b7da-1a7d724a3036".to_string())
+            EtwAttributeValue::Guid(CanonicalGuid(
+                0xfb66daf4_b995_48fe_b7da_1a7d724a3036_u128.to_be_bytes()
+            ))
         );
     }
 
