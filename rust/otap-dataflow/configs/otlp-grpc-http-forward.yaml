@@ -49,7 +49,23 @@ groups:
           http_exporter:
             type: exporter:otlp_http
             config:
-              http: {}
+              http:
+                # The URL scheme controls TLS, even when tls.insecure is true.
+                # tls:
+                #   ca_file: "/path/to/ca.crt"
+                #   cert_file: "/path/to/client.crt"  # optional mTLS identity
+                #   key_file: "/path/to/client.key"
+                #   # Opt in only when every effective endpoint uses https://.
+                #   reload:
+                #     mode: poll
+                #     interval: "30s"  # defaults to 5m when omitted
+                # Omitted reload or mode: disabled loads TLS only at startup
+                # or reconfiguration. Do not combine reload with reload_interval.
+                # Invalid files or failed builds keep the current client pool;
+                # backend TLS rejection does not roll back an installed pool.
+                # Rotate related standalone files atomically. Kubernetes projected
+                # Secret updates are supported; subPath mounts do not update.
+                {}
               endpoint: "http://127.0.0.1:4318"
               client_pool_size: 1
 

@@ -1044,7 +1044,6 @@ events:
         severity_levels:
         - error
         sources:
-        - crates/otap/src/http/settings/client.rs
         - crates/otap/src/tls_utils.rs
         availability: []
 - name: tls.cert.mtime_check_failed

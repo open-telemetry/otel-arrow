@@ -1682,7 +1682,6 @@ events:
         - error
         sources:
         - crates/controller/src/extension/opamp/tls.rs
-        - crates/otap/src/http/settings/client.rs
         - crates/otap/src/tls_utils.rs
         availability: []
 - name: tls.cert_pem.parse_error
@@ -1735,7 +1734,6 @@ events:
         - error
         sources:
         - crates/controller/src/extension/opamp/tls.rs
-        - crates/otap/src/http/settings/client.rs
         - crates/otap/src/tls_utils.rs
         availability: []
 - name: tls.key_pem.parse_error

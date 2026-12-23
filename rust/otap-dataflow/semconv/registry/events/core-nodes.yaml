@@ -2521,6 +2521,97 @@ events:
         - crates/core-nodes/src/exporters/otlp_grpc_exporter/mod.rs
         availability:
         - feature = "otlp"
+- name: otlp.exporter.http.tls_generation_install_failed
+  brief: Emitted by OTAP Dataflow as `otlp.exporter.http.tls_generation_install_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: generation
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.otlp_http
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/exporters/otlp_http_exporter/mod.rs
+        availability:
+        - feature = "otlp"
+- name: otlp.exporter.http.tls_generation_installed
+  brief: Emitted by OTAP Dataflow as `otlp.exporter.http.tls_generation_installed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: generation
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.otlp_http
+        severity_levels:
+        - info
+        sources:
+        - crates/core-nodes/src/exporters/otlp_http_exporter/mod.rs
+        availability:
+        - feature = "otlp"
+- name: otlp.exporter.http.tls_reload_task_failed
+  brief: Emitted by OTAP Dataflow as `otlp.exporter.http.tls_reload_task_failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.otlp_http
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/exporters/otlp_http_exporter/mod.rs
+        availability:
+        - feature = "otlp"
+- name: otlp.exporter.http.tls_updates_closed
+  brief: Emitted by OTAP Dataflow as `otlp.exporter.http.tls_updates_closed`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.exporter.otlp_http
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/exporters/otlp_http_exporter/mod.rs
+        availability:
+        - feature = "otlp"
 - name: otlp.exporter.http.auth.invalid
   brief: Emitted by OTAP Dataflow as `otlp.exporter.http.auth.invalid`.
   stability: development
