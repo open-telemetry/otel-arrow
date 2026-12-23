@@ -70,6 +70,7 @@ type FastSeriesMap<V> = HashMap<(u64, u64), V, BuildHasherDefault<PrehashedKeyHa
 #[derive(Clone, Copy)]
 struct InitialPoint {
     start_time: i64,
+    value_kind: u8,
     initial_bits: u64,
     last_bits: u64,
     last_seen_ns: i64,
@@ -124,12 +125,14 @@ impl SumCache {
     ) -> Option<(i64, u64)> {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_seen_ns = ts;
-            let is_reset = if kind == 1 {
-                f64::from_bits(bits) < f64::from_bits(entry.last_bits)
-            } else {
-                (bits as i64) < (entry.last_bits as i64)
-            };
+            let is_reset = entry.value_kind != kind
+                || if kind == 1 {
+                    f64::from_bits(bits) < f64::from_bits(entry.last_bits)
+                } else {
+                    (bits as i64) < (entry.last_bits as i64)
+                };
             if is_reset {
+                entry.value_kind = kind;
                 entry.start_time = ts;
                 entry.initial_bits = bits;
                 entry.last_bits = bits;
@@ -144,6 +147,7 @@ impl SumCache {
                 key,
                 InitialPoint {
                     start_time: ts,
+                    value_kind: kind,
                     initial_bits: bits,
                     last_bits: bits,
                     last_seen_ns: ts,
@@ -242,5 +246,42 @@ impl SumCache {
             start_times,
             value_bits: out_bits,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: A cached series transitions from an integer point to double points and later
+    /// back to integer points.
+    /// Guarantees: Each numeric kind transition reseeds the series instead of reinterpreting
+    /// cached raw bits as the new numeric type.
+    #[test]
+    fn value_kind_transition_reseeds_instead_of_reinterpreting_bits() {
+        let mut cache = SumCache::new(PluginConfig::default());
+        let key = (1, 2);
+
+        // Seed as int=100 at t=10.
+        assert_eq!(cache.process_point_baseline(key, 10, 0, 100), None);
+        // Steady int=140 at t=20 subtracts int baseline 100.
+        assert_eq!(
+            cache.process_point_baseline(key, 20, 0, 140),
+            Some((10, 100))
+        );
+
+        // Transition to double=150.0 at t=30 must reseed (not reinterpret 100u64 as f64).
+        let d150 = 150.0f64.to_bits();
+        assert_eq!(cache.process_point_baseline(key, 30, 1, d150), None);
+        // Subsequent double=175.5 at t=40 uses double baseline 150.0 with start_time=30.
+        let d175 = 175.5f64.to_bits();
+        assert_eq!(
+            cache.process_point_baseline(key, 40, 1, d175),
+            Some((30, d150))
+        );
+
+        // Transition back to int=50 at t=50 reseeds again.
+        assert_eq!(cache.process_point_baseline(key, 50, 0, 50), None);
+        assert_eq!(cache.process_point_baseline(key, 60, 0, 80), Some((50, 50)));
     }
 }
