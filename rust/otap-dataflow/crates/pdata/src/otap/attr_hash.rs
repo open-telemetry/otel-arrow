@@ -105,39 +105,6 @@ impl IdHashAccum {
     }
 }
 
-/// Reusable lazy per-dictionary-entry 128-bit hash cache cleared in O(touched entries).
-///
-/// Lazy population avoids parsing unreferenced dictionary entries in sliced batches and skips
-/// work entirely when a batch has no `Bytes`, `Map`, or `Slice` attribute rows, while keeping
-/// repeated dictionary references O(B + N) instead of O(N * B).
-#[derive(Debug, Default)]
-struct DictHashCache {
-    slots: Vec<Option<AttrHash>>,
-    populated: Vec<usize>,
-}
-
-impl DictHashCache {
-    fn clear(&mut self) {
-        for idx in self.populated.drain(..) {
-            self.slots[idx] = None;
-        }
-    }
-
-    #[inline]
-    fn get_or_insert_with(&mut self, dict_idx: usize, hash_fn: impl FnOnce() -> u128) -> u128 {
-        if let Some(Some(cached)) = self.slots.get(dict_idx) {
-            return pair_to_u128(cached[0], cached[1]);
-        }
-        if dict_idx >= self.slots.len() {
-            self.slots.resize(dict_idx + 1, None);
-        }
-        let h = hash_fn();
-        self.slots[dict_idx] = Some([h as u64, (h >> 64) as u64]);
-        self.populated.push(dict_idx);
-        h
-    }
-}
-
 /// Order-independent 128-bit multiset attribute hasher for OTAP `Attributes` record batches.
 ///
 /// Pre-hashes dictionary key/value arrays once per batch so per-row hashing reduces to array
@@ -148,8 +115,8 @@ pub struct AttrHasher {
     accum: IdHashAccum,
     key_dict_hashes: Vec<u128>,
     str_dict_hashes: Vec<u128>,
-    bytes_dict_cache: DictHashCache,
-    ser_dict_cache: DictHashCache,
+    bytes_dict_hashes: Vec<u128>,
+    ser_dict_hashes: Vec<u128>,
 }
 
 impl AttrHasher {
@@ -170,12 +137,10 @@ impl AttrHasher {
             accum,
             key_dict_hashes,
             str_dict_hashes,
-            bytes_dict_cache,
-            ser_dict_cache,
+            bytes_dict_hashes,
+            ser_dict_hashes,
         } = self;
         accum.clear();
-        bytes_dict_cache.clear();
-        ser_dict_cache.clear();
         let Some(rb) = attrs_rb else {
             return Ok(());
         };
@@ -198,7 +163,7 @@ impl AttrHasher {
                 actual: type_arr.data_type().clone(),
                 expect: DataType::UInt8,
             })?;
-        let mut hasher = RowHasher {
+        let hasher = RowHasher {
             type_vals: types.values().as_ref(),
             type_nulls: types.nulls(),
             keys,
@@ -218,14 +183,12 @@ impl AttrHasher {
                 .and_then(|c| c.as_any().downcast_ref::<BooleanArray>()),
             bytes: rb
                 .column_by_name(consts::ATTRIBUTE_BYTES)
-                .map(ByteArrayAccessor::try_new)
+                .map(|c| BytesColHash::try_new(c, bytes_dict_hashes, xxh3_128))
                 .transpose()?,
-            bytes_dict_cache,
             sers: rb
                 .column_by_name(consts::ATTRIBUTE_SER)
-                .map(ByteArrayAccessor::try_new)
+                .map(|c| BytesColHash::try_new(c, ser_dict_hashes, hash_cbor_bytes))
                 .transpose()?,
-            ser_dict_cache,
             empty_str_hash: xxh3_128(b""),
         };
 
@@ -258,34 +221,14 @@ struct RowHasher<'a> {
     ints: Option<IntCol<'a>>,
     doubles: Option<&'a Float64Array>,
     bools: Option<&'a BooleanArray>,
-    bytes: Option<ByteArrayAccessor<'a>>,
-    bytes_dict_cache: &'a mut DictHashCache,
-    sers: Option<ByteArrayAccessor<'a>>,
-    ser_dict_cache: &'a mut DictHashCache,
+    bytes: Option<BytesColHash<'a>>,
+    sers: Option<BytesColHash<'a>>,
     empty_str_hash: u128,
-}
-
-#[inline]
-fn hash_bytes_col(
-    col: Option<&ByteArrayAccessor<'_>>,
-    cache: &mut DictHashCache,
-    row: usize,
-    empty_hash: u128,
-    hash_fn: impl FnOnce(&[u8]) -> u128,
-) -> u128 {
-    match col {
-        None => empty_hash,
-        Some(acc) if acc.dict_len().is_some() => match acc.valid_dict_entry(row) {
-            Some((dict_idx, raw)) => cache.get_or_insert_with(dict_idx, || hash_fn(raw)),
-            None => empty_hash,
-        },
-        Some(acc) => hash_fn(acc.slice_at(row).unwrap_or(&[])),
-    }
 }
 
 impl RowHasher<'_> {
     #[inline(always)]
-    fn hash_row(&mut self, row: usize) -> (u64, u64) {
+    fn hash_row(&self, row: usize) -> (u64, u64) {
         const STR_TY: u8 = AttributeValueType::Str as u8;
         const INT_TY: u8 = AttributeValueType::Int as u8;
         const DBL_TY: u8 = AttributeValueType::Double as u8;
@@ -317,20 +260,12 @@ impl RowHasher<'_> {
                     .and_then(|c| c.is_valid(row).then(|| c.value(row)))
                     .unwrap_or(false),
             )),
-            BYTES_TY => hash_bytes_col(
-                self.bytes.as_ref(),
-                self.bytes_dict_cache,
-                row,
-                self.empty_str_hash,
-                xxh3_128,
-            ),
-            MAP_TY | SLICE_TY => hash_bytes_col(
-                self.sers.as_ref(),
-                self.ser_dict_cache,
-                row,
-                self.empty_str_hash,
-                hash_cbor_bytes,
-            ),
+            BYTES_TY => self.bytes.as_ref().map_or(self.empty_str_hash, |c| {
+                c.hash_at(row, self.empty_str_hash, xxh3_128)
+            }),
+            MAP_TY | SLICE_TY => self.sers.as_ref().map_or(self.empty_str_hash, |c| {
+                c.hash_at(row, self.empty_str_hash, hash_cbor_bytes)
+            }),
             _ => 0,
         };
         combine_kv(val_type, kh, vh)
@@ -663,7 +598,13 @@ enum StrColHash<'a> {
 impl<'a> StrColHash<'a> {
     fn try_new(col: &'a ArrayRef, buf: &'a mut Vec<u128>) -> Result<Self, PdataError> {
         if let Some((keys, vals)) = downcast_dict::<StringArray>(col) {
-            fill_str_hashes(vals, buf);
+            fill_bytes_hashes(
+                vals.len(),
+                vals.nulls(),
+                |i| vals.value(i).as_bytes(),
+                buf,
+                xxh3_128,
+            );
             return Ok(Self::Dict(keys, buf.as_slice()));
         }
         if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
@@ -689,14 +630,79 @@ impl<'a> StrColHash<'a> {
     }
 }
 
-fn fill_str_hashes(vals: &StringArray, out: &mut Vec<u128>) {
+/// Pre-hashes dictionary-encoded binary columns once per batch (keeping `RowHasher`
+/// immutable and per-row lookups O(1)), while hashing plain binary arrays per row.
+enum BytesColHash<'a> {
+    Dict(DictKeys<'a>, &'a [u128]),
+    Plain(ByteArrayAccessor<'a>),
+}
+
+impl<'a> BytesColHash<'a> {
+    fn try_new(
+        col: &'a ArrayRef,
+        buf: &'a mut Vec<u128>,
+        hash_fn: impl Fn(&[u8]) -> u128,
+    ) -> Result<Self, PdataError> {
+        let acc = ByteArrayAccessor::try_new(col)?;
+        match acc {
+            ByteArrayAccessor::Binary(MaybeDictArrayAccessor::Dictionary8(d)) => {
+                let vals = d.values();
+                fill_bytes_hashes(vals.len(), vals.nulls(), |i| vals.value(i), buf, hash_fn);
+                Ok(Self::Dict(
+                    DictKeys::U8(d.inner().keys().values().as_ref(), d.inner().keys().nulls()),
+                    buf.as_slice(),
+                ))
+            }
+            ByteArrayAccessor::Binary(MaybeDictArrayAccessor::Dictionary16(d)) => {
+                let vals = d.values();
+                fill_bytes_hashes(vals.len(), vals.nulls(), |i| vals.value(i), buf, hash_fn);
+                Ok(Self::Dict(
+                    DictKeys::U16(d.inner().keys().values().as_ref(), d.inner().keys().nulls()),
+                    buf.as_slice(),
+                ))
+            }
+            ByteArrayAccessor::FixedSizeBinary(MaybeDictArrayAccessor::Dictionary8(d)) => {
+                let vals = d.values();
+                fill_bytes_hashes(vals.len(), vals.nulls(), |i| vals.value(i), buf, hash_fn);
+                Ok(Self::Dict(
+                    DictKeys::U8(d.inner().keys().values().as_ref(), d.inner().keys().nulls()),
+                    buf.as_slice(),
+                ))
+            }
+            ByteArrayAccessor::FixedSizeBinary(MaybeDictArrayAccessor::Dictionary16(d)) => {
+                let vals = d.values();
+                fill_bytes_hashes(vals.len(), vals.nulls(), |i| vals.value(i), buf, hash_fn);
+                Ok(Self::Dict(
+                    DictKeys::U16(d.inner().keys().values().as_ref(), d.inner().keys().nulls()),
+                    buf.as_slice(),
+                ))
+            }
+            native => Ok(Self::Plain(native)),
+        }
+    }
+
+    #[inline(always)]
+    fn hash_at(&self, row: usize, default_hash: u128, hash_fn: impl FnOnce(&[u8]) -> u128) -> u128 {
+        match self {
+            Self::Dict(keys, hashes) => keys.index_at(row).map_or(default_hash, |i| hashes[i]),
+            Self::Plain(acc) => acc.slice_at(row).map_or(default_hash, hash_fn),
+        }
+    }
+}
+
+fn fill_bytes_hashes<'a>(
+    len: usize,
+    nulls: Option<&NullBuffer>,
+    value_at: impl Fn(usize) -> &'a [u8],
+    out: &mut Vec<u128>,
+    hash_fn: impl Fn(&[u8]) -> u128,
+) {
     out.clear();
-    out.reserve(vals.len());
+    out.reserve(len);
     let empty_hash = xxh3_128(b"");
-    let nulls = vals.nulls();
-    for i in 0..vals.len() {
+    for i in 0..len {
         let h = if nulls.is_none_or(|n| n.is_valid(i)) {
-            xxh3_128(vals.value(i).as_bytes())
+            hash_fn(value_at(i))
         } else {
             empty_hash
         };
@@ -1489,35 +1495,39 @@ mod tests {
         assert_eq!(hasher.get(0), hasher.get(1));
     }
 
-    /// Scenario: Dictionary-encoded ATTRIBUTE_SER and ATTRIBUTE_BYTES columns share dictionary
-    /// entries across multiple rows, include null keys and null dictionary values, and are
-    /// reused across populate calls with different dictionaries (including sliced batches).
-    /// Guarantees: DictHashCache computes each dictionary entry hash once per batch and clears
-    /// on reuse, while dictionary-encoded CBOR and bytes columns produce the same hashes as
-    /// plain columns (and omitted default columns for nulls).
+    /// Scenario: Dictionary-encoded ATTRIBUTE_SER and ATTRIBUTE_BYTES columns (Binary and
+    /// FixedSizeBinary with U8 and U16 keys) share dictionary entries across multiple rows,
+    /// include null keys and null dictionary values, and are reused across populate calls
+    /// with different dictionaries (including sliced batches).
+    /// Guarantees: BytesColHash pre-hashes each dictionary entry once per batch, refreshes on
+    /// reuse, and produces the same hashes as plain columns and omitted default columns.
     #[test]
     fn attr_hasher_caches_dictionary_cbor_and_bytes_hashes() {
-        // Verify DictHashCache hits cached slots and resets cleanly on clear().
-        let mut cache = DictHashCache::default();
-        let mut calls = 0usize;
-        let first = cache.get_or_insert_with(3, || {
-            calls += 1;
-            0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128
-        });
-        let second = cache.get_or_insert_with(3, || {
-            calls += 1;
-            0u128
-        });
-        assert_eq!(first, second);
-        assert_eq!(calls, 1);
+        use arrow::array::FixedSizeBinaryArray;
 
-        cache.clear();
-        let after_clear = cache.get_or_insert_with(3, || {
-            calls += 1;
-            0xabcd_ef01u128
-        });
-        assert_eq!(after_clear, 0xabcd_ef01u128);
-        assert_eq!(calls, 2);
+        // Verify BytesColHash::try_new invokes the hash function once per non-null dict entry.
+        let sample_dict: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::try_new(
+                UInt8Array::from(vec![Some(0), Some(0), Some(0), Some(1), None]),
+                Arc::new(BinaryArray::from(vec![Some(b"abc".as_slice()), None])),
+            )
+            .expect("sample dict"),
+        );
+        let mut buf = Vec::new();
+        let calls = std::cell::Cell::new(0usize);
+        let col = BytesColHash::try_new(&sample_dict, &mut buf, |raw| {
+            calls.set(calls.get() + 1);
+            xxh3_128(raw)
+        })
+        .expect("bytes col hash");
+        assert_eq!(calls.get(), 1);
+        let empty = xxh3_128(b"");
+        let h0 = col.hash_at(0, empty, xxh3_128);
+        assert_eq!(h0, col.hash_at(1, empty, xxh3_128));
+        assert_eq!(h0, col.hash_at(2, empty, xxh3_128));
+        assert_eq!(col.hash_at(3, empty, xxh3_128), empty);
+        assert_eq!(col.hash_at(4, empty, xxh3_128), empty);
+        assert_eq!(calls.get(), 1);
 
         // Compare dictionary-encoded ATTRIBUTE_SER (U8 + U16) and ATTRIBUTE_BYTES against plain.
         let map_ab = vec![0xa2, 0x61, b'a', 0x01, 0x61, b'b', 0x21];
@@ -1618,8 +1628,7 @@ mod tests {
         assert_eq!(h_dict.get(0), h_dict.get(5));
         // Null dict value (pid 3) and null dict key (pid 4) hash identically to empty CBOR.
         assert_eq!(h_dict.get(3), h_dict.get(4));
-        // Only referenced dictionary entries (0, 1, 3) populated the cache; null entry 2 did not.
-        assert_eq!(h_dict.ser_dict_cache.populated, vec![0, 1, 3]);
+        assert_eq!(h_dict.ser_dict_hashes.len(), 4);
 
         // Omitted ATTRIBUTE_SER matches null dict key/value.
         let omitted_ser_rb = make_attr_batch(vec![
@@ -1639,14 +1648,13 @@ mod tests {
             .expect("omitted ser");
         assert_eq!(h_dict.get(3), h_omitted.get(0));
 
-        // Sliced batch only populates cache slots for referenced dictionary entries.
+        // Sliced batch preserves exact dictionary key offsets.
         let sliced = dict_ser_rb.slice(1, 2);
         h_dict
             .populate::<UInt16Type>(Some(&sliced))
             .expect("sliced ser");
         assert_eq!(h_dict.get(1), h_plain.get(1));
         assert_eq!(h_dict.get(2), h_plain.get(2));
-        assert_eq!(h_dict.ser_dict_cache.populated, vec![0, 1]);
 
         // Reuse the same AttrHasher with a different dictionary at slot 0 and dictionary bytes.
         let batch2_dict = make_attr_batch(vec![
@@ -1730,8 +1738,67 @@ mod tests {
         assert_eq!(h_dict.get(0), h_plain.get(0));
         assert_eq!(h_dict.get(1), h_plain.get(1));
         assert_eq!(h_dict.get(1), h_dict.get(2));
-        assert_eq!(h_dict.ser_dict_cache.populated, vec![0]);
-        assert_eq!(h_dict.bytes_dict_cache.populated, vec![0]);
+        assert_eq!(h_dict.ser_dict_hashes.len(), 1);
+        assert_eq!(h_dict.bytes_dict_hashes.len(), 1);
+
+        // FixedSizeBinary dictionary columns (U8 and U16) match plain FixedSizeBinary.
+        let fsb_vals = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(b"abcd"), None].into_iter(),
+            4,
+        )
+        .expect("fsb vals");
+        let fsb_u8 = Arc::new(
+            DictionaryArray::<UInt8Type>::try_new(
+                UInt8Array::from(vec![Some(0), Some(1)]),
+                Arc::new(fsb_vals.clone()),
+            )
+            .expect("fsb u8 dict"),
+        );
+        let fsb_u16 = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![Some(0), Some(1)]),
+                Arc::new(fsb_vals),
+            )
+            .expect("fsb u16 dict"),
+        );
+        let fsb_plain = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                [Some(b"abcd"), None].into_iter(),
+                4,
+            )
+            .expect("fsb plain"),
+        );
+        let make_fsb_rb = |col: ArrayRef| {
+            make_attr_batch(vec![
+                (consts::PARENT_ID, Arc::new(UInt16Array::from(vec![0, 1]))),
+                (
+                    consts::ATTRIBUTE_KEY,
+                    Arc::new(StringArray::from(vec!["b", "b"])),
+                ),
+                (
+                    consts::ATTRIBUTE_TYPE,
+                    Arc::new(UInt8Array::from(vec![
+                        AttributeValueType::Bytes as u8,
+                        AttributeValueType::Bytes as u8,
+                    ])),
+                ),
+                (consts::ATTRIBUTE_BYTES, col),
+            ])
+        };
+        let rb_u8 = make_fsb_rb(fsb_u8);
+        let rb_u16 = make_fsb_rb(fsb_u16);
+        let rb_plain = make_fsb_rb(fsb_plain);
+        let mut hu8 = AttrHasher::default();
+        let mut hu16 = AttrHasher::default();
+        let mut hp = AttrHasher::default();
+        hu8.populate::<UInt16Type>(Some(&rb_u8)).expect("fsb u8");
+        hu16.populate::<UInt16Type>(Some(&rb_u16)).expect("fsb u16");
+        hp.populate::<UInt16Type>(Some(&rb_plain))
+            .expect("fsb plain");
+        assert_eq!(hu8.get(0), hp.get(0));
+        assert_eq!(hu8.get(1), hp.get(1));
+        assert_eq!(hu16.get(0), hp.get(0));
+        assert_eq!(hu16.get(1), hp.get(1));
     }
 
     /// Scenario: Metric type info normalization is called for Sum, Histogram,
