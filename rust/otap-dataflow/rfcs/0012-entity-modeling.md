@@ -1,7 +1,7 @@
 ---
 Proposal Name: entity-modeling
 Start Date: 2026-11-12
-RFC PR: open-telemetry/otel-arrow#0000
+RFC PR: open-telemetry/otel-arrow#4798
 Tracking Issue: open-telemetry/otel-arrow#0000
 ---
 
@@ -43,8 +43,9 @@ shortcomings:
   `NodeWithProtocolAttributeSet`.
 - There is a missed opportunity to assign Entities rather than Metric Sets to
   scopes. When taken together with a few modeling refactors, collapsing all
-  signals for a scope into each entity yields ~42% savings in raw OTLP
-  internal telemetry volume without any loss in fidelity
+  signals for a scope into each entity saves 24-42% of raw OTLP internal
+  telemetry bytes (10-32% after gzip), depending on the workload, without any
+  loss in fidelity
 - The full list of DFE Entities are not explicitly communicated by existing APIs
   and can only be rebuilt from telemetry signals combined with a priori
   knowledge of the DFE's Entity Model. This also extends to identifying the
@@ -112,7 +113,7 @@ explained in future sections.
 | `port`                 | no           | `node`              | `connected_to` `channel` (output ports)                | An output port of a node, or its single input port named `input`.                              |
 | `channel`              | no           | `pipeline_instance` | `connected_to` `port`, `node`, or `pipeline_extension` | A resolved runtime channel (one queue).                                                        |
 | `flow`                 | no           | `pipeline_instance` |                                                        | A configured range of nodes whose input, output, and drops are measured as one unit.           |
-| `numa_node` (ambient)  | no           | `host`              |                                                        | A NUMA node of the host.                                                                       |
+| `numa_node` (ambient)  | no           |                     |                                                        | A NUMA node of the host.                                                                       |
 | `core` (ambient)       | no           | `numa_node`         |                                                        | A CPU core that pipeline instances are placed on.                                              |
 
 #### Containment chain
@@ -188,11 +189,12 @@ everything projected onto the target. For example, a pipeline instance that
 node, `numa_node.id`. The following rules apply:
 
 - Projection stops at entities on the [resource](#resource). Their attributes
-  already apply to every signal, so `host.id` is not projected onto scopes even
-  though a NUMA node is `part_of` a host.
+  already apply to every signal, so `engine.uid` is not projected onto scopes
+  even though a pipeline group is `part_of` the engine.
 - A target reached through more than one path is projected once.
 - Reaching two different targets of the same type is an error, because their
-  keys would collide. It is rejected when the entity is registered.
+  keys would collide. It is rejected when the entity is registered; release
+  builds then project only the first (see [Entity registry](#entity-registry)).
 
 ### Signal modeling
 
@@ -277,6 +279,18 @@ User-configured node attributes are reported as they are today, in a single
 signals. Contained entities do not inherit them, and channels do not carry the
 custom attributes of the nodes they connect.
 
+Scopes are never merged by comparing attributes, so two entities with equal
+scope attributes are reported as two equal scopes. This is expected for a short
+time when a new pipeline instance has the same `pipeline.uid`, generation, and
+core as one that is still finishing, e.g. after a quick resize down and up, or
+after a rollback. It lasts until the final export of the old instance, or for
+about `metric_unregister_grace_period` when that is set (default `0s`).
+
+During that time, OTLP reports both scopes. Today it merges such metric sets by
+adding their counters and keeping the last gauge value. Prometheus text has no
+separate scopes, so a scrape contains repeated samples with the same labels, as
+it already does today.
+
 Logs are an exception to the scope name rule. A log's scope attributes are those
 of the entity it was emitted from, but its scope name remains the log target
 (the emitting module) as it is today. See [Unresolved
@@ -287,9 +301,9 @@ questions](#unresolved-questions).
 Data point attributes are derived exclusively from Metric Sets including:
 
 - Registration attributes - Fixed when a metric set is registered. These are
-  used to identify the peer when a metric measures one end of a connection, or to
-  describe a property that only some entities of a type have, such as the topic of
-  a topic receiver.
+  used to identify the peer when a metric measures one end of a connection, or
+  to describe a property that only some entities of a type have, such as the
+  topic of a topic receiver.
 - Measurement attributes - Chosen per recording, e.g. `signal` or `outcome`.
 
 An attribute key may only come from one source, and may not repeat a scope
@@ -297,9 +311,19 @@ attribute. Conflicts are rejected when the metric set is registered.
 
 A metric set can be registered more than once on the same entity, as long as
 each registration has different registration attribute values. All registrations
-contribute data points to the same metrics. Registering the same metric set on
-an entity twice with identical registration attributes is rejected, since the
-resulting data points would be indistinguishable.
+contribute data points to the same metrics.
+
+A registration is a duplicate, and is rejected, when the entity already has a
+metric with the same full name and the same registration attribute values, since
+the resulting data points would be indistinguishable. Metric names are compared
+because several Rust types may share one metric set name. A metric set that is
+unregistered but waiting for its last export does not count.
+
+Rejecting a registration means a panic in debug builds and tests. Release builds
+log an error and export the metric set unchanged. Duplicate metric sets are
+exported separately, without being merged. A colliding key is kept in both
+places, because dropping a measurement key would make distinct data points
+identical.
 
 Part of this RFC is to propose changes to metric sets by moving scope attributes
 to data points which enables the merging of scopes per entity.
@@ -318,7 +342,7 @@ InstrumentationScope:
     pipeline_instance.deployment_generation: 2
     numa_node.id: 0       # pipeline_instance runs_on core, part_of numa_node
     core.id: 3            # pipeline_instance runs_on core
-    channel.id: c1
+    channel.id: hyperedge:5c1f...
 Metric: channel.sender.messages
   DataPoint attributes:
     node.id: batch        # registration attribute
@@ -339,10 +363,11 @@ The same pattern applies to the other metrics that involve more than one entity:
   registration attribute. Ports own no metrics; they exist to describe the
   topology.
 - **Control channels:** A control channel delivers to exactly one node or
-  extension, which it is `connected_to`. The `id` of a node's control channel
-  contains the `id` of the node, so its metrics need no registration attributes.
-  The local and shared variants of an extension have separate control channels
-  with the same `id`, so the metrics of an extension's control channel have
+  extension, which it is `connected_to`. The `id` of a node's control channel is
+  `<node>:control`, so its metrics need no registration attributes. The `id` of
+  an extension's control channel is `extension:<extension>:control`. The local
+  and shared variants of an extension have separate control channels, which
+  share this `id` and differ in `channel.mode`. Their metrics have
   `pipeline_extension.id` and `pipeline_extension.variant` as registration
   attributes.
 - **Flows:** A flow's metrics belong to the `flow`. Dropped items have the
@@ -354,7 +379,8 @@ of its configuration properties, such as `NodeWithTopicAttributeSet` and
 property becomes a registration attribute:
 
 - `topic` on the receiver and exporter metrics of topic nodes.
-- `protocol` on the receiver metrics of syslog receivers.
+- `protocol` on the `receiver.received` and `receiver.processing` metrics of
+  syslog receivers.
 
 This includes metric sets whose type is shared by all receivers or exporters,
 such as `receiver.received`. Only the nodes that have the property add the
@@ -500,7 +526,12 @@ attribute map and relationships referencing their target by `uid`. Attribute
 keys are not prefixed with the entity type. Status is not included and remains
 available through `/api/v1/status`.
 
-For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
+An entity is listed until its last reference is released (see
+[Entity registry](#entity-registry)). A stopped pipeline instance therefore
+remains listed while its metrics wait for a last export or a grace period.
+
+For a pipeline `main` with a receiver `recv` connected to an exporter `exp`
+(abridged; the `runtime` and the control channels are omitted):
 
 ```json
 {
@@ -607,7 +638,7 @@ For a pipeline `main` with a receiver `recv` connected to an exporter `exp`:
   "type": "channel",
   "uid": "0193a1ca-...",
   "attributes": {
-    "id": "c1",
+    "id": "hyperedge:5c1f...",
     "kind": "pdata",
     "mode": "local",
     "type": "mpsc",
@@ -629,10 +660,11 @@ relationships.
 
 Entity types are declared with an `#[entity]` attribute macro. Fields are either
 attributes or relationships. Relationships are marked with their relationship
-type and hold the target's `Uid`. Every other field is an attribute. The `uid`
-itself is not declared; it is assigned by the registry. The `scope_uid` flag
-places the `uid` on scopes (see [Scope](#scope)), and the `resource` flag places
-an entity on the signal resource instead of scopes.
+type and hold the target's `EntityKey`, the handle returned when the target was
+registered, which carries its `uid`. Every other field is an attribute. The
+`uid` itself is not declared; it is assigned by the registry. The `scope_uid`
+flag places the `uid` on scopes (see [Scope](#scope)), and the `resource` flag
+places an entity on the signal resource instead of scopes.
 
 ```rust
 #[entity(type = "engine", resource)]
@@ -647,30 +679,30 @@ struct NumaNode {
 struct Core {
     id: u32,
     #[part_of(NumaNode)]
-    numa_node: Uid,
+    numa_node: EntityKey,
 }
 
 #[entity(type = "pipeline_group")]
 struct PipelineGroup {
     id: String,
     #[part_of(Engine)]
-    engine: Uid,
+    engine: EntityKey,
 }
 
 #[entity(type = "pipeline", scope_uid)]
 struct Pipeline {
     id: String,
     #[part_of(PipelineGroup)]
-    pipeline_group: Uid,
+    pipeline_group: EntityKey,
 }
 
 #[entity(type = "pipeline_instance")]
 struct PipelineInstance {
     deployment_generation: u64,
     #[part_of(Pipeline)]
-    pipeline: Uid,
+    pipeline: EntityKey,
     #[runs_on(Core)]
-    core: Uid,
+    core: EntityKey,
 }
 
 #[entity(type = "node")]
@@ -680,17 +712,17 @@ struct Node {
     /// `receiver`, `processor`, or `exporter`.
     kind: NodeKind,
     #[part_of(PipelineInstance)]
-    pipeline_instance: Uid,
+    pipeline_instance: EntityKey,
 }
 
 #[entity(type = "port")]
 struct Port {
     id: String,
     #[part_of(Node)]
-    node: Uid,
+    node: EntityKey,
     /// Set for output ports; input ports are the target of a channel.
     #[connected_to(Channel)]
-    channel: Option<Uid>,
+    channel: Option<EntityKey>,
 }
 
 #[entity(type = "channel")]
@@ -705,11 +737,11 @@ struct Channel {
     /// `internal`, `tokio`, or `flume`.
     r#impl: ChannelImplementation,
     #[part_of(PipelineInstance)]
-    pipeline_instance: Uid,
+    pipeline_instance: EntityKey,
     /// Input ports for pdata channels. Control channels have a single
     /// destination, which is a node or a pipeline extension.
     #[connected_to(Port, Node, PipelineExtension)]
-    destinations: Vec<Uid>,
+    destinations: Vec<EntityKey>,
 }
 
 #[entity(type = "flow")]
@@ -719,14 +751,14 @@ struct Flow {
     end_node: String,
     purpose: String,
     #[part_of(PipelineInstance)]
-    pipeline_instance: Uid,
+    pipeline_instance: EntityKey,
 }
 
 /// The Tokio runtime of a pipeline instance. Each instance creates its own.
 #[entity(type = "runtime")]
 struct Runtime {
     #[part_of(PipelineInstance)]
-    pipeline_instance: Uid,
+    pipeline_instance: EntityKey,
 }
 
 #[entity(type = "pipeline_extension")]
@@ -736,21 +768,21 @@ struct PipelineExtension {
     /// registered as two entities.
     variant: ExtensionVariant,
     #[part_of(PipelineInstance)]
-    pipeline_instance: Uid,
+    pipeline_instance: EntityKey,
 }
 
 #[entity(type = "controller_extension")]
 struct ControllerExtension {
     id: String,
     #[part_of(Engine)]
-    engine: Uid,
+    engine: EntityKey,
 }
 ```
 
 The macro enforces the cardinality rules in [Relationships](#relationships):
-`part_of`, `runs_on`, and `member_of` fields must be a single `Uid`, and only
-`connected_to` fields may hold an `Option` or a `Vec`, or list more than one
-target type.
+`part_of`, `runs_on`, and `member_of` fields must be a single `EntityKey`, and
+only `connected_to` fields may hold an `Option` or a `Vec`, or list more than
+one target type.
 
 ### Entity registry
 
@@ -759,29 +791,53 @@ impl EntityRegistry {
     /// Registers a new entity and returns its handle.
     ///
     /// Every call creates a distinct entity with a fresh uid. Entities are
-    /// never deduplicated or looked up by attribute values.
+    /// never deduplicated or looked up by attribute values. The caller owns
+    /// the entity and holds a reference on it.
     pub fn register<E: Entity>(&self, entity: E, extra_scope: &[KeyValue]) -> EntityKey;
 
-    /// Removes an entity. Its children must already be unregistered.
+    /// Releases the owner's reference once. Later calls with the same key do
+    /// nothing. The entity is removed when its last reference is released.
     pub fn unregister(&self, key: EntityKey);
 }
 ```
 
 - Relationship targets must be registered before the entities that reference
-  them. A registered entity holds a reference on its `part_of` parent so the
-  parent cannot be unregistered first.
+  them.
 - A pipeline instance is therefore registered in this order: the instance;
   its runtime, nodes, extensions, and flows; input ports; channels, with their
   destinations; and finally output ports, each with its channel.
+- References on an entity are held by its owner, by every entity that has a
+  relationship of any type to it, and by each metric set registered on it. A
+  metric set holds its reference until it is finally removed, including while it
+  waits for a last export or a grace period.
+- Removing an entity releases its references on its relationship targets, which
+  may remove them in turn. A target is therefore never removed before the
+  entities that reference it, whatever order they are unregistered in.
+- Each `core` and `numa_node` is registered once per engine, when it is first
+  used, and is shared by all pipelines. It is not removed while the engine runs.
 - Since relationships never change, the projected scope attributes are computed
   once at registration and cached.
 - `extra_scope` carries additional scope attributes for this entity only, such
   as the `custom` map of user-configured node attributes. They are not projected
-  onto other entities. A key that collides with another scope attribute of the
-  entity is rejected.
-- The format of channel ids does not change. Ids are unique within a pipeline
-  instance, except that the control channels of an extension's local and shared
-  variants have the same `id`. They are separate entities with their own `uid`.
+  onto other entities.
+- A registration is rejected when it reaches two different targets of one type,
+  when an `extra_scope` key collides with another scope attribute of the entity,
+  or when a relationship target is not registered. Rejecting it means a panic in
+  debug builds and tests. Release builds log an error and still register the
+  entity:
+  - Of two targets of one type, only the first is projected. Both relationships
+    and their references are kept.
+  - A colliding `extra_scope` key is left out.
+  - A relationship to an unregistered target is dropped and holds no reference.
+- The `id` of a channel is `hyperedge:<hash>` for pdata channels,
+  `<node>:control` for the control channel of a node, and
+  `extension:<extension>:control` for the control channel of an extension.
+- Channel ids are not always unique within a pipeline instance. The local and
+  shared variants of an extension share one. Node ids may contain a colon, so a
+  node named `extension:auth` also shares one with an extension named `auth`;
+  preventing this is left as a follow-up. In both cases the channels are
+  separate entities with their own `uid`, and `pipeline_extension.id` and
+  `pipeline_extension.variant` keep their data points distinct.
 
 ### Metric sets
 
@@ -789,7 +845,8 @@ Metric sets are registered against an entity handle. Registration attributes are
 declared with the existing `#[attribute_set(item, registration)]` mechanism.
 Registration rejects any registration or measurement attribute key that collides
 with a scope attribute of the entity, including those projected from `runs_on`
-and `member_of`.
+and `member_of`. [Data point attributes](#data-point-attributes) describes what
+a rejection does.
 
 Multiple metrics sets will need to be changed to adopt this RFC. This section
 walks through changes to channel metrics to illustrate the general idea and
@@ -855,49 +912,43 @@ let metrics = ReceiverMetrics::register(&registrar);
 
 #### Metric set ownership
 
-Each metric set is registered on exactly one type of entity. The table lists
-summarizes changes to metric sets in the DFE. A "channel end" is one sender or
-receiver of a channel, which is registered as an entity of its own today.
+Each metric set is registered on exactly one type of entity. The table lists the
+metric sets whose owner, name, or data point attributes change, along with those
+of extensions. A "channel end" is one sender or receiver of a channel, which is
+registered as an entity of its own today.
 
-| Metric set                                        | Current owner                       | New owner              | New data point attributes                                                                               |
-| ------------------------------------------------- | ----------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------- |
-| `engine`                                          | Engine                              | `engine`               |                                                                                                         |
-| `engine.console_output`                           | Engine                              | `engine`               |                                                                                                         |
-| `controller.monitor`                              | Controller extension                | `controller_extension` |                                                                                                         |
-| `pipeline`                                        | Pipeline instance                   | `pipeline_instance`    |                                                                                                         |
-| `pipeline.completion`                             | Pipeline instance                   | `pipeline_instance`    |                                                                                                         |
-| `pipeline.runtime_control`                        | Pipeline instance                   | `pipeline_instance`    |                                                                                                         |
-| `tokio.runtime`                                   | Pipeline instance                   | `runtime`              |                                                                                                         |
-| `channel`                                         | Channel end (as `channel.receiver`) | `channel`              | `pipeline_extension.id`, `pipeline_extension.variant` (extension control)                               |
-| `channel.receiver`                                | Channel end                         | `channel`              | `node.id`, `port.id` (pdata); `pipeline_extension.id`, `pipeline_extension.variant` (extension control) |
-| `channel.sender`                                  | Channel end                         | `channel`              | `node.id`, `port.id` (pdata); `pipeline_extension.id`, `pipeline_extension.variant` (extension control) |
-| `flow.dropped`                                    | Flow and decision node              | `flow`                 | `node.id`                                                                                               |
-| `extension.azure_identity_auth`                   | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.azure_key_vault_sasl_auth`             | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.azure_key_vault_user_pass_auth`        | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.flat_file_api_key_auth`                | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.flat_file_sasl_auth`                   | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.flat_file_user_pass_auth`              | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.gcp_auth`                              | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.lifecycle`                             | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `extension.oauth2_client_auth`                    | Extension variant                   | `pipeline_extension`   |                                                                                                         |
-| `exporter.attempted`                              | Node, with topic                    | `node`                 | `topic` (topic nodes)                                                                                   |
-| `exporter.topic`                                  | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `exporter.topic.rejections`                       | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `exporter.topic.tracked`                          | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `node.completion`                                 | Channel end                         | `node`                 | `port.id` (receivers only)                                                                              |
-| `node.input`                                      | Channel end                         | `node`                 |                                                                                                         |
-| `node.output`                                     | Channel end                         | `node`                 | `port.id`                                                                                               |
-| `processor.fanout`                                | Node                                | `node`                 | `port.id` on `timed.out`, replacing `destination`                                                       |
-| `receiver.processing`                             | Node, with topic or protocol        | `node`                 | `topic` (topic nodes), `protocol` (syslog nodes)                                                        |
-| `receiver.received`                               | Node, with topic or protocol        | `node`                 | `topic` (topic nodes), `protocol` (syslog nodes)                                                        |
-| `receiver.topic`                                  | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `receiver.topic.bridge`                           | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `receiver.topic.downstream.blocked`               | Node and topic                      | `node`                 | `topic`                                                                                                 |
-| `receiver.topic.lag`                              | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| Metric set                          | Current owner                       | New owner              | New data point attributes                                                                               |
+| ----------------------------------- | ----------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `controller.monitor`                | Controller extension                | `controller_extension` |                                                                                                         |
+| `tokio.runtime`                     | Pipeline instance                   | `runtime`              |                                                                                                         |
+| `channel`                           | Channel end (as `channel.receiver`) | `channel`              | `pipeline_extension.id`, `pipeline_extension.variant` (extension control)                               |
+| `channel.receiver`                  | Channel end                         | `channel`              | `node.id`, `port.id` (pdata); `pipeline_extension.id`, `pipeline_extension.variant` (extension control) |
+| `channel.sender`                    | Channel end                         | `channel`              | `node.id`, `port.id` (pdata); `pipeline_extension.id`, `pipeline_extension.variant` (extension control) |
+| `flow.dropped`                      | Flow and decision node              | `flow`                 | `node.id`                                                                                               |
+| `extension.auth`                    | Extension variant                   | `pipeline_extension`   |                                                                                                         |
+| `extension.lifecycle`               | Extension variant                   | `pipeline_extension`   |                                                                                                         |
+| `exporter.attempted`                | Node, with topic                    | `node`                 | `topic` (topic nodes)                                                                                   |
+| `exporter.topic`                    | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `exporter.topic.rejections`         | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `exporter.topic.tracked`            | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `node.completion`                   | Channel end                         | `node`                 | `port.id` (receivers only)                                                                              |
+| `node.input`                        | Channel end                         | `node`                 |                                                                                                         |
+| `node.output`                       | Channel end                         | `node`                 | `port.id`                                                                                               |
+| `processor.batch`                   | Node (as `otap.processor.batch`)    | `node`                 |                                                                                                         |
+| `processor.fanout`                  | Node                                | `node`                 | `port.id` on `timed.out`, replacing `destination`                                                       |
+| `receiver.processing`               | Node, with topic or protocol        | `node`                 | `topic` (topic nodes), `protocol` (syslog nodes)                                                        |
+| `receiver.received`                 | Node, with topic or protocol        | `node`                 | `topic` (topic nodes), `protocol` (syslog nodes)                                                        |
+| `receiver.topic`                    | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `receiver.topic.bridge`             | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `receiver.topic.downstream.blocked` | Node and topic                      | `node`                 | `topic`                                                                                                 |
+| `receiver.topic.lag`                | Node and topic                      | `node`                 | `topic`                                                                                                 |
 
 The `channel` metric set is new. It takes `queue.depth` and `capacity` from
 `channel.receiver`, and is reported once per channel.
+
+Metric sets that are not listed keep their owner. `pipeline`,
+`pipeline.completion`, and `pipeline.runtime_control` belong to
+`pipeline_instance`, not to the `pipeline` entity.
 
 #### Names and attributes
 
@@ -906,6 +957,7 @@ The `channel` metric set is new. It takes `queue.depth` and `capacity` from
 | Scope name (metrics)                   | Metric set name, e.g. `channel.sender`                  | Entity type, e.g. `channel`                           |
 | Metric name                            | `channel.receiver.queue.depth`                          | `channel.queue.depth`                                 |
 | Metric name                            | `channel.receiver.capacity`                             | `channel.capacity`                                    |
+| Metric set name                        | `otap.processor.batch`                                  | `processor.batch`                                     |
 | Scope attribute                        | `pipeline.group.id`                                     | `pipeline_group.id`                                   |
 | Scope attribute                        | `deployment.generation`                                 | `pipeline_instance.deployment_generation`             |
 | Scope attribute                        | `numa.node.id`                                          | `numa_node.id`                                        |
@@ -914,15 +966,31 @@ The `channel` metric set is new. It takes `queue.depth` and `capacity` from
 | Scope attribute                        | `extension.id`                                          | `pipeline_extension.id` or `controller_extension.id`  |
 | Scope attribute                        | `extension.variant`                                     | `pipeline_extension.variant`                          |
 | Scope attribute                        | `scope.kind`                                            | Removed; replaced by the entity type                  |
-| Scope attribute to data point          | `node.port`                                             | `port.id`                                             |
-| Scope attribute to data point          | `flow.node.decision`                                    | `node.id`                                             |
+| Scope attribute                        | None                                                    | `pipeline.uid` on a pipeline and everything in it     |
+| Resource attribute                     | None                                                    | `engine.uid`                                          |
+| Scope attribute to data point          | `node.port` on per-port metrics                         | `port.id`                                             |
+| Scope attribute to data point          | `node.id` on per-port channel metrics                   | Unchanged                                             |
+| Scope attribute                        | `node.port` on other metrics                            | Removed                                               |
+| Scope attribute                        | `node.id` on other channel metrics                      | Removed                                               |
+| Scope attribute to data point          | `flow.node.decision` on `flow.dropped`                  | `node.id`                                             |
+| Scope attribute                        | `flow.node.decision` (empty) on other flow metrics      | Removed                                               |
 | Scope attribute to data point          | `topic`, `protocol`                                     | Unchanged                                             |
 | Scope attribute to data point          | `extension.id`, `extension.variant` on control channels | `pipeline_extension.id`, `pipeline_extension.variant` |
 | Data point attribute                   | `destination` on `processor.fanout.timed.out`           | `port.id`                                             |
+| Extension control channel id           | `<extension>:control`                                   | `extension:<extension>:control`                       |
+| Extension control channel attributes   | No `channel.kind` or `channel.type`                     | `channel.kind: control`, `channel.type: mpsc`         |
 | Channel scope attributes               | All attributes of the connected node                    | Only those of the channel and its pipeline instance   |
 | Node input and output scope attributes | All attributes of the connected channel                 | Only those of the node and its pipeline instance      |
 | View `scope_name` selector             | Metric set name                                         | Entity type                                           |
 | View `instrument_name` selector        | Short or full metric name                               | Full metric name                                      |
+
+The per-port metrics are `channel.sender` and `channel.receiver` of pdata
+channels, `node.output`, and `node.completion` of receivers. The other metrics
+that have `node.port` today are `node.input`, `node.completion` of processors
+and exporters, those of node control channels, and the channel queue gauges.
+
+`pipeline.uid` is new each time the engine starts, so every series that carries
+it restarts with the engine.
 
 #### Views
 
@@ -931,7 +999,8 @@ exported over OTLP. It selects metrics by `scope_name`, `scope_attributes`, and
 `instrument_name`. Selectors match what is exported, so existing views have to be
 updated:
 
-- `scope_name` matches the scope name, which is now the entity type.
+- `scope_name` matches the scope name, which is now the entity type. A warning
+  is logged at startup when it is not an entity type.
 - `instrument_name` matches the full metric name, e.g.
   `receiver.received.messages`. Today it also matches the short name `messages`,
   but many metric sets of an entity type have a metric with that short name.
@@ -960,7 +1029,9 @@ Some views are no longer possible:
   a channel.
 - Two metrics of one entity cannot be given the same name, e.g. renaming both
   `node.input.messages` and `node.output.messages` to `messages`. They are in
-  separate scopes today and share one after this change.
+  separate scopes today and share one after this change. Doing so is an error
+  that stops the internal telemetry receiver, as it is today for two metrics of
+  one metric set.
 - A metric set cannot be selected as a whole. Its metrics have to be listed.
 
 #### Prometheus
@@ -968,12 +1039,15 @@ Some views are no longer possible:
 Prometheus metric names today contain only the field name, and
 `otel_scope_name` tells metric sets apart. Since all metric sets of an entity
 now share one scope, the metric set name moves into the metric name, which then
-matches the OTLP name. Every metric changes in the same way:
+matches the OTLP name:
 
 ```text
-<field>{otel_scope_name="<metric set>"}
-  -> <metric_set>_<field>{otel_scope_name="<entity type>"}
+<field>{otel_scope_name="<current metric set>"}
+  -> <new_metric_set>_<field>{otel_scope_name="<entity type>"}
 ```
+
+The new metric set differs from the current one only for `queue_depth` and
+`capacity`, which move to `channel`, and for the renamed `processor.batch`.
 
 For example:
 
@@ -987,6 +1061,7 @@ For example:
 | `messages_total`     | `node.input`              | `node_input_messages_total`          | `node`                |
 | `messages_total`     | `node.output`             | `node_output_messages_total`         | `node`                |
 | `duration_seconds_*` | `node.completion`         | `node_completion_duration_seconds_*` | `node`                |
+| `flushes_size_total` | `otap.processor.batch`    | `processor_batch_flushes_size_total` | `node`                |
 | `messages_total`     | `receiver.received`       | `receiver_received_messages_total`   | `node`                |
 | `messages_total`     | `exporter.attempted`      | `exporter_attempted_messages_total`  | `node`                |
 | `items_total`        | `flow.input`              | `flow_input_items_total`             | `flow`                |
@@ -998,28 +1073,40 @@ For example:
 Labels change along with the attributes they are derived from. Scope attributes
 have an `otel_scope_` prefix and data point attributes do not:
 
-| Current label                      | New label                                            | Metrics                                                            |
-| ---------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------ |
-| `otel_scope_deployment_generation` | `otel_scope_pipeline_instance_deployment_generation` | All in a pipeline instance                                         |
-| `otel_scope_node_type`             | `otel_scope_node_kind`                               | Node                                                               |
-| `otel_scope_node_id`               | `node_id`                                            | `channel_sender_*`, `channel_receiver_messages_total` (pdata)      |
-| `otel_scope_node_port`             | `port_id`                                            | `channel_sender_*`, `channel_receiver_messages_total` (pdata)      |
-| `otel_scope_node_port`             | `port_id`                                            | `node_output_*`, and `node_completion_*` of receivers              |
-| `otel_scope_flow_node_start`       | `otel_scope_flow_start_node`                         | Flow                                                               |
-| `otel_scope_flow_node_end`         | `otel_scope_flow_end_node`                           | Flow                                                               |
-| `otel_scope_flow_node_decision`    | `node_id`                                            | `flow_dropped_items_total`                                         |
-| `otel_scope_topic`                 | `topic`                                              | Topic nodes                                                        |
-| `otel_scope_protocol`              | `protocol`                                           | `receiver_received_*`, `receiver_processing_*` of syslog receivers |
-| `otel_scope_extension_id`          | `otel_scope_pipeline_extension_id`                   | Pipeline extension                                                 |
-| `otel_scope_extension_id`          | `otel_scope_controller_extension_id`                 | Controller extension                                               |
-| `otel_scope_extension_id`          | `pipeline_extension_id`                              | Extension control channel                                          |
-| `otel_scope_extension_variant`     | `otel_scope_pipeline_extension_variant`              | Pipeline extension                                                 |
-| `otel_scope_extension_variant`     | `pipeline_extension_variant`                         | Extension control channel                                          |
-| `otel_scope_scope_kind`            | Removed                                              | Extension                                                          |
-| `destination`                      | `port_id`                                            | `processor_fanout_timed_out_total`                                 |
+| Current label                                | New label                                            | Metrics                                                            |
+| -------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------ |
+| `otel_scope_deployment_generation`           | `otel_scope_pipeline_instance_deployment_generation` | All in a pipeline instance                                         |
+| `otel_scope_node_type`                       | `otel_scope_node_kind`                               | Node                                                               |
+| `otel_scope_node_id`                         | `node_id`                                            | `channel_sender_*`, `channel_receiver_messages_total` (pdata)      |
+| `otel_scope_node_port`                       | `port_id`                                            | `channel_sender_*`, `channel_receiver_messages_total` (pdata)      |
+| `otel_scope_node_port`                       | `port_id`                                            | `node_output_*`, and `node_completion_*` of receivers              |
+| `otel_scope_node_port`                       | Removed                                              | `node_input_*`, `node_completion_*` of processors and exporters    |
+| `otel_scope_node_id`, `otel_scope_node_port` | Removed                                              | `channel_queue_depth`, `channel_capacity`, node control channels   |
+| `otel_scope_flow_node_start`                 | `otel_scope_flow_start_node`                         | Flow                                                               |
+| `otel_scope_flow_node_end`                   | `otel_scope_flow_end_node`                           | Flow                                                               |
+| `otel_scope_flow_node_decision`              | `node_id`                                            | `flow_dropped_items_total`                                         |
+| `otel_scope_flow_node_decision`              | Removed                                              | `flow_input_*`, `flow_output_*`, `flow_compute_*`                  |
+| `otel_scope_topic`                           | `topic`                                              | Topic nodes                                                        |
+| `otel_scope_protocol`                        | `protocol`                                           | `receiver_received_*`, `receiver_processing_*` of syslog receivers |
+| `otel_scope_extension_id`                    | `otel_scope_pipeline_extension_id`                   | Pipeline extension                                                 |
+| `otel_scope_extension_id`                    | `otel_scope_controller_extension_id`                 | Controller extension                                               |
+| `otel_scope_extension_id`                    | `pipeline_extension_id`                              | Extension control channel                                          |
+| `otel_scope_extension_variant`               | `otel_scope_pipeline_extension_variant`              | Pipeline extension                                                 |
+| `otel_scope_extension_variant`               | `pipeline_extension_variant`                         | Extension control channel                                          |
+| `otel_scope_scope_kind`                      | Removed                                              | Extension                                                          |
+| `destination`                                | `port_id`                                            | `processor_fanout_timed_out_total`                                 |
+| None                                         | `otel_scope_pipeline_uid`                            | All in a pipeline                                                  |
+| None                                         | `otel_scope_channel_kind`, `otel_scope_channel_type` | Extension control channel                                          |
+| None                                         | `engine_uid`                                         | `target_info`                                                      |
 
 Labels that differ only in `.` versus `_` do not change, e.g.
-`otel_scope_pipeline_group_id` and `otel_scope_numa_node_id`.
+`otel_scope_pipeline_group_id` and `otel_scope_numa_node_id`. Resource
+attributes are labels of `target_info` only, without a prefix, as they are
+today.
+
+Channel metrics also lose the labels of all other node attributes, such as
+`otel_scope_node_urn`, and `node_input_*`, `node_output_*`, and
+`node_completion_*` lose all `otel_scope_channel_*` labels.
 
 ## Drawbacks
 
@@ -1043,13 +1130,14 @@ Labels that differ only in `.` versus `_` do not change, e.g.
   `entity.id` and `entity.description` of entity events? Whatever the mapping,
   an entity event must be joinable from the scope attributes of the entity's
   signals, which include a `uid` only for entities that declare `scope_uid`.
-- Where should an entity's name (`<type>.id`) appear in entity events and
-  `/api/v1/entities` output?
+- Where should an entity's name (`<type>.id`) appear in entity events?
 - Should logs also use the entity type as their scope name? The log target would
   then move to a log attribute, such as `code.namespace`.
 - Do contained entities (nodes, channels) get their own delete events when their
   pipeline instance is deleted, or do consumers infer their deletion through the
   containment relationship?
+- Is `entity.delete` emitted when the owner unregisters an entity, or when its
+  last reference is released, which can be later?
 
 ### Future possibilities
 
