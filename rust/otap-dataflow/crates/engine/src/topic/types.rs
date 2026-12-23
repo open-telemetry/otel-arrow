@@ -888,7 +888,7 @@ pub struct BalancedGroupMetricsSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BroadcastRingMetricsSnapshot {
     /// Occupied ring slots, including already-consumed messages.
-    pub retained_messages: u64,
+    pub retained_messages: usize,
     /// Actual ring size after power-of-two alignment.
     pub capacity: usize,
 }

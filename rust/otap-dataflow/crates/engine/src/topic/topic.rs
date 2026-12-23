@@ -340,7 +340,7 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
 
     pub(crate) fn metrics_snapshot(&self) -> BroadcastRingMetricsSnapshot {
         BroadcastRingMetricsSnapshot {
-            retained_messages: self.retained_slots.load(Ordering::Acquire) as u64,
+            retained_messages: self.retained_slots.load(Ordering::Acquire),
             capacity: self.capacity,
         }
     }
