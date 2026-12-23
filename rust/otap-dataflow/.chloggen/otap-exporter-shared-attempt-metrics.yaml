@@ -1,0 +1,6 @@
+change_type: breaking
+component: pipeline
+note: "OTAP exporter boundary metrics now follow the shared exporter.attempted.* contract."
+issues: [5124, 3822]
+subtext: |
+  Migration: Replace exporter.exports.messages and exporter.exports.duration with exporter.attempted.messages and exporter.attempted.duration (and optional exporter.attempted.items and exporter.attempted.payload.size when enabled). Authentication, authorization, throttling, and rejection errors now report outcome="refused".
