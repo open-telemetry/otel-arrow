@@ -44,7 +44,7 @@
 use crate::error::Error;
 use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
 use core_affinity::CoreId;
-use otel_arrow_dfe_admin::ControlPlane;
+use otel_arrow_dfe_admin::{ControlPlane, ControlPlaneError};
 use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_config::engine::{
     OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineConfig, ResolvedPipelineRole,
@@ -2371,7 +2371,8 @@ impl<
     ///
     /// Uses a double-signal convention:
     /// - **First signal** -> initiates graceful shutdown (drain pipelines).
-    /// - **Second signal** -> forces immediate process exit (`std::process::exit(1)`).
+    /// - **Second signal** -> forces immediate process exit (`std::process::exit(1)`),
+    ///   even while the shutdown request from the first signal is still in progress.
     ///
     /// This allows Kubernetes (or any process manager that sends SIGTERM, or
     /// CTRL_SHUTDOWN_EVENT on Windows) to trigger an orderly drain of in-flight
@@ -2402,78 +2403,27 @@ impl<
         };
         let cancellation_token = CancellationToken::new();
         let listener_cancellation_token = cancellation_token.clone();
+        let request_shutdown: ShutdownRequest =
+            Arc::new(move |timeout_secs| control_plane.shutdown_all(timeout_secs));
 
         let join_handle = thread::Builder::new()
             .name("os-signal-handler".into())
             .spawn(move || {
                 rt.block_on(async {
-                    // First signal: graceful shutdown.
-                    let signal_name = tokio::select! {
-                        _ = listener_cancellation_token.cancelled() => return,
-                        signal_name = signals.recv() => signal_name,
-                    };
-
-                    otel_info!(
-                        "shutdown.signal_received",
-                        signal = signal_name,
-                        message = "OS termination signal received, initiating graceful shutdown. Send the signal again to force immediate exit."
-                    );
-
-                        // Give pipelines a generous deadline to drain (60 s by default).
-                        // Note: this exceeds the default Kubernetes
-                        // terminationGracePeriodSeconds (30 s), so under stock pod
-                        // settings the kubelet's SIGKILL -- not this deadline -- is the
-                        // binding constraint. This value only bounds the drain when the
-                        // supervisor grants at least that much time.
-                        // TODO: make this configurable via engine config.
-                        const SHUTDOWN_TIMEOUT_SECS: u64 = 60;
-
-                        // Retry a few times if the control channel is full under
-                        // backpressure -- avoids silently dropping the shutdown request.
-                        const MAX_RETRIES: u32 = 3;
-                        const RETRY_INTERVAL: Duration = Duration::from_millis(500);
-
-                    let mut last_err = None;
-                    for attempt in 0..MAX_RETRIES {
-                        match control_plane.shutdown_all(SHUTDOWN_TIMEOUT_SECS) {
-                            Ok(()) => {
-                                otel_info!(
-                                    "shutdown.signal_dispatched",
-                                    message = "Shutdown requested for all pipelines"
-                                );
-                                last_err = None;
-                                break;
-                            }
-                            Err(e) => {
-                                last_err = Some(e);
-                                if attempt + 1 < MAX_RETRIES {
-                                    tokio::select! {
-                                        _ = listener_cancellation_token.cancelled() => return,
-                                        _ = tokio::time::sleep(RETRY_INTERVAL) => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(e) = last_err {
-                        otel_error!(
-                            "shutdown.signal_dispatch_failed",
-                            error = ?e,
-                            message = "Failed to request shutdown via control plane after retries"
+                    let exit = run_shutdown_signal_listener(
+                        &mut signals,
+                        request_shutdown,
+                        &listener_cancellation_token,
+                    )
+                    .await;
+                    if let SignalListenerExit::ForceExit(signal_name) = exit {
+                        raw_error!(
+                            "shutdown.force_exit",
+                            signal = signal_name,
+                            message = "Second termination signal received, forcing immediate exit"
                         );
+                        std::process::exit(1);
                     }
-
-                    // Second signal: force exit.
-                    let signal_name = tokio::select! {
-                        _ = listener_cancellation_token.cancelled() => return,
-                        signal_name = signals.recv() => signal_name,
-                    };
-                    raw_error!(
-                        "shutdown.force_exit",
-                        signal = signal_name,
-                        message = "Second termination signal received, forcing immediate exit"
-                    );
-                    std::process::exit(1);
                 });
             })
             .map_err(|source| Error::ThreadSpawnError {
@@ -3097,7 +3047,15 @@ impl TerminationSignals {
             Self {}
         }
     }
+}
 
+/// Source of OS termination signals for the shutdown signal listener.
+trait TerminationSignalSource {
+    /// Awaits the next termination signal and returns its name.
+    async fn recv(&mut self) -> &'static str;
+}
+
+impl TerminationSignalSource for TerminationSignals {
     /// Awaits the next OS termination signal and returns its name.
     async fn recv(&mut self) -> &'static str {
         #[cfg(unix)]
@@ -3126,6 +3084,121 @@ impl TerminationSignals {
             "Ctrl-C"
         }
     }
+}
+
+/// Requests a graceful shutdown of every pipeline with the given drain timeout.
+type ShutdownRequest = Arc<dyn Fn(u64) -> Result<(), ControlPlaneError> + Send + Sync>;
+
+/// Drain timeout requested by the first termination signal.
+///
+/// This exceeds the default Kubernetes terminationGracePeriodSeconds (30 s), so
+/// under stock pod settings the kubelet's SIGKILL -- not this deadline -- is the
+/// binding constraint. This value only bounds the drain when the supervisor
+/// grants at least that much time.
+// TODO: make this configurable via engine config.
+const SIGNAL_SHUTDOWN_TIMEOUT_SECS: u64 = 60;
+
+/// Attempts made when the control plane rejects the shutdown request, for
+/// example because a control channel is full under backpressure.
+const SIGNAL_SHUTDOWN_MAX_ATTEMPTS: u32 = 3;
+
+/// Delay between rejected shutdown requests.
+const SIGNAL_SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How the shutdown signal listener finished.
+#[derive(Debug, PartialEq, Eq)]
+enum SignalListenerExit {
+    /// Controller teardown cancelled the listener.
+    Cancelled,
+    /// A second termination signal arrived; the process must exit immediately.
+    ForceExit(&'static str),
+}
+
+/// Runs the double-signal shutdown protocol until cancellation or a second signal.
+async fn run_shutdown_signal_listener(
+    signals: &mut impl TerminationSignalSource,
+    request_shutdown: ShutdownRequest,
+    cancellation: &CancellationToken,
+) -> SignalListenerExit {
+    // First signal: graceful shutdown.
+    let signal_name = tokio::select! {
+        _ = cancellation.cancelled() => return SignalListenerExit::Cancelled,
+        signal_name = signals.recv() => signal_name,
+    };
+
+    otel_info!(
+        "shutdown.signal_received",
+        signal = signal_name,
+        message = "OS termination signal received, initiating graceful shutdown. Send the signal again to force immediate exit."
+    );
+
+    // Dispatch may block on pipeline exits for the whole shutdown budget. Keep
+    // polling so a second signal or teardown is never delayed by it.
+    let dispatch = dispatch_signal_shutdown(request_shutdown);
+    tokio::pin!(dispatch);
+    let mut dispatched = false;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => return SignalListenerExit::Cancelled,
+            // Second signal: force exit.
+            signal_name = signals.recv() => return SignalListenerExit::ForceExit(signal_name),
+            () = &mut dispatch, if !dispatched => dispatched = true,
+        }
+    }
+}
+
+/// Requests shutdown, retrying rejected requests, and reports the final outcome.
+async fn dispatch_signal_shutdown(request_shutdown: ShutdownRequest) {
+    let mut last_err = None;
+    for attempt in 0..SIGNAL_SHUTDOWN_MAX_ATTEMPTS {
+        match request_shutdown_on_worker(Arc::clone(&request_shutdown)).await {
+            Ok(()) => {
+                otel_info!(
+                    "shutdown.signal_dispatched",
+                    message = "Shutdown requested for all pipelines"
+                );
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < SIGNAL_SHUTDOWN_MAX_ATTEMPTS {
+                    tokio::time::sleep(SIGNAL_SHUTDOWN_RETRY_INTERVAL).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        otel_error!(
+            "shutdown.signal_dispatch_failed",
+            error = ?e,
+            message = "Failed to request shutdown via control plane after retries"
+        );
+    }
+}
+
+/// Runs one blocking shutdown request on a dedicated thread.
+///
+/// A plain thread is used instead of `spawn_blocking` because dropping the
+/// listener runtime would wait for blocking tasks, stalling controller teardown.
+/// The thread is detached; the request itself is bounded by the shutdown deadline.
+async fn request_shutdown_on_worker(
+    request_shutdown: ShutdownRequest,
+) -> Result<(), ControlPlaneError> {
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let _detached = thread::Builder::new()
+        .name("os-signal-shutdown".into())
+        .spawn(move || {
+            let _ = result_tx.send(request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS));
+        })
+        .map_err(|error| ControlPlaneError::Internal {
+            message: format!("failed to start signal shutdown thread: {error}"),
+        })?;
+    result_rx.await.unwrap_or_else(|_| {
+        Err(ControlPlaneError::Internal {
+            message: "signal shutdown thread exited without a result".to_owned(),
+        })
+    })
 }
 
 struct ShutdownSignalListenerHandle {
@@ -6886,5 +6959,135 @@ groups:
             let signals = TerminationSignals::register();
             drop(signals);
         });
+    }
+
+    /// Termination signals scripted by a test.
+    struct ScriptedSignals(tokio::sync::mpsc::UnboundedReceiver<&'static str>);
+
+    impl TerminationSignalSource for ScriptedSignals {
+        async fn recv(&mut self) -> &'static str {
+            match self.0.recv().await {
+                Some(signal_name) => signal_name,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// A signal listener whose shutdown request blocks until the test releases it.
+    struct BlockedSignalShutdown {
+        signals: tokio::sync::mpsc::UnboundedSender<&'static str>,
+        dispatch_entered: std_mpsc::Receiver<()>,
+        release_dispatch: Option<std_mpsc::Sender<()>>,
+        cancellation: CancellationToken,
+        exit: std_mpsc::Receiver<SignalListenerExit>,
+        listener: Option<thread::JoinHandle<()>>,
+    }
+
+    impl BlockedSignalShutdown {
+        /// Failure guard for transitions that complete without waiting on real time.
+        const GUARD: Duration = Duration::from_secs(30);
+
+        /// Starts the listener and delivers the first signal; returns once dispatch is blocked.
+        fn start() -> Self {
+            let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (entered_tx, dispatch_entered) = std_mpsc::channel();
+            let (release_dispatch, release_rx) = std_mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let request_shutdown: ShutdownRequest = Arc::new(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .recv();
+                Ok(())
+            });
+            let cancellation = CancellationToken::new();
+            let listener_cancellation = cancellation.clone();
+            let (exit_tx, exit) = std_mpsc::channel();
+            let listener = thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build signal-listener runtime");
+                let mut signals = ScriptedSignals(signal_rx);
+                let result = rt.block_on(run_shutdown_signal_listener(
+                    &mut signals,
+                    request_shutdown,
+                    &listener_cancellation,
+                ));
+                let _ = exit_tx.send(result);
+            });
+            let blocked = Self {
+                signals: signal_tx,
+                dispatch_entered,
+                release_dispatch: Some(release_dispatch),
+                cancellation,
+                exit,
+                listener: Some(listener),
+            };
+            blocked
+                .signals
+                .send("SIGTERM")
+                .expect("listener should accept the first signal");
+            blocked
+                .dispatch_entered
+                .recv_timeout(Self::GUARD)
+                .expect("first signal should start shutdown dispatch");
+            blocked
+        }
+
+        /// Waits for the listener to finish while dispatch remains blocked.
+        fn exit_while_dispatch_blocked(&mut self) -> SignalListenerExit {
+            let exit = self.exit.recv_timeout(Self::GUARD);
+            // Unblock dispatch before asserting so a failing listener can be joined.
+            drop(self.release_dispatch.take());
+            exit.expect("listener should finish while shutdown dispatch is still blocked")
+        }
+    }
+
+    impl Drop for BlockedSignalShutdown {
+        fn drop(&mut self) {
+            self.cancellation.cancel();
+            drop(self.release_dispatch.take());
+            if let Some(listener) = self.listener.take() {
+                let joined = listener.join();
+                if !thread::panicking() {
+                    joined.expect("signal listener thread should not panic");
+                }
+            }
+        }
+    }
+
+    /// Scenario: a second termination signal arrives while the shutdown request from the
+    /// first signal is still blocked inside the control plane.
+    /// Guarantees: the listener reports the forced exit without waiting for dispatch to return.
+    #[test]
+    fn second_signal_forces_exit_while_shutdown_dispatch_is_blocked() {
+        let mut blocked = BlockedSignalShutdown::start();
+
+        blocked
+            .signals
+            .send("SIGINT")
+            .expect("listener should accept the second signal");
+
+        assert_eq!(
+            blocked.exit_while_dispatch_blocked(),
+            SignalListenerExit::ForceExit("SIGINT")
+        );
+    }
+
+    /// Scenario: controller teardown cancels the signal listener while the shutdown request
+    /// from the first signal is still blocked inside the control plane.
+    /// Guarantees: teardown can join the listener without waiting for dispatch to return.
+    #[test]
+    fn listener_cancellation_does_not_wait_for_blocked_shutdown_dispatch() {
+        let mut blocked = BlockedSignalShutdown::start();
+
+        blocked.cancellation.cancel();
+
+        assert_eq!(
+            blocked.exit_while_dispatch_blocked(),
+            SignalListenerExit::Cancelled
+        );
     }
 }
