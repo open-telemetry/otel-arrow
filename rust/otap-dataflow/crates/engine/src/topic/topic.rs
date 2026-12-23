@@ -316,7 +316,7 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         self.write_seq.load(Ordering::Acquire)
     }
 
-    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64) -> u64 {
+    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64, zero_on_lag: bool) -> u64 {
         let state = self.seq_state.lock();
         if state.committed_seq == 0 || next_unread_seq > state.committed_seq {
             return 0;
@@ -324,6 +324,9 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         // Match `try_read`'s retained lower bound (`write_seq - cap + 1`) so
         // reserved wrapping writes immediately exclude slots that already lag.
         let oldest_retained = state.next_seq.saturating_sub(self.capacity as u64) + 1;
+        if zero_on_lag && next_unread_seq < oldest_retained {
+            return 0;
+        }
         let effective_read = next_unread_seq.max(oldest_retained);
         if effective_read > state.committed_seq {
             return 0;
@@ -1360,7 +1363,8 @@ impl<T: Send + Sync + 'static> BroadcastSub<T> {
             return 0;
         }
         let next_unread_seq = permitted_seq.map_or(read_seq, |seq| seq + 1);
-        self.ring.unread_messages_from(next_unread_seq)
+        let zero_on_lag = self.on_lag == TopicBroadcastOnLagPolicy::Disconnect;
+        self.ring.unread_messages_from(next_unread_seq, zero_on_lag)
     }
 }
 

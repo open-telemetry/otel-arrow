@@ -3645,43 +3645,43 @@ fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
     let seq1 = ring.reserve_seq();
     assert_eq!(seq1, 1);
     assert_eq!(ring.metrics_snapshot().retained_messages, 0);
-    assert_eq!(ring.unread_messages_from(1), 0);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
 
     // Out-of-order commit: seq 2 commits while seq 1 is still uncommitted.
     let seq2 = ring.reserve_seq();
     assert_eq!(seq2, 2);
     assert!(ring.commit_slot(seq2, env(2)));
     assert_eq!(ring.metrics_snapshot().retained_messages, 1);
-    assert_eq!(ring.unread_messages_from(1), 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
 
     // Completing seq 1 fills the gap.
     assert!(ring.commit_slot(seq1, env(1)));
     assert_eq!(ring.metrics_snapshot().retained_messages, 2);
-    assert_eq!(ring.unread_messages_from(1), 2);
+    assert_eq!(ring.unread_messages_from(1, false), 2);
 
     // Fill remaining ring capacity (3, 4), then reserve wrapping seq 5 without committing.
     ring.publish(env(3));
     ring.publish(env(4));
     assert_eq!(ring.metrics_snapshot().retained_messages, 4);
-    assert_eq!(ring.unread_messages_from(1), 4);
+    assert_eq!(ring.unread_messages_from(1, false), 4);
 
     let seq5 = ring.reserve_seq();
     assert_eq!(seq5, 5);
     // `try_read(1)` already lags past seq 1; only 2..=4 remain readable.
-    assert_eq!(ring.unread_messages_from(1), 3);
+    assert_eq!(ring.unread_messages_from(1, false), 3);
 
     // Reserving an entire window ahead of committed_seq must return 0 without underflow.
     let seq6 = ring.reserve_seq();
     let seq7 = ring.reserve_seq();
     let seq8 = ring.reserve_seq();
-    assert_eq!(ring.unread_messages_from(1), 0);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
 
     assert!(ring.commit_slot(seq5, env(5)));
-    assert_eq!(ring.unread_messages_from(1), 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
     assert!(ring.commit_slot(seq6, env(6)));
     assert!(ring.commit_slot(seq7, env(7)));
     assert!(ring.commit_slot(seq8, env(8)));
-    assert_eq!(ring.unread_messages_from(1), 4);
+    assert_eq!(ring.unread_messages_from(1, false), 4);
 }
 
 #[test]
@@ -3702,13 +3702,13 @@ fn broadcast_ring_evicted_reservation_pruned_and_late_commit_safe() {
         assert!(ring.commit_slot(seq, env(seq)));
     }
 
-    assert_eq!(ring.unread_messages_from(1), 4);
-    assert_eq!(ring.unread_messages_from(9), 4);
-    assert_eq!(ring.unread_messages_from(10), 3);
+    assert_eq!(ring.unread_messages_from(1, false), 4);
+    assert_eq!(ring.unread_messages_from(9, false), 4);
+    assert_eq!(ring.unread_messages_from(10, false), 3);
 
     // Late commit for evicted seq 1 is rejected and must not affect unread counts.
     assert!(!ring.commit_slot(seq1, env(1)));
-    assert_eq!(ring.unread_messages_from(1), 4);
+    assert_eq!(ring.unread_messages_from(1, false), 4);
 }
 
 #[test]
@@ -3726,27 +3726,27 @@ fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
     assert_eq!(seq1, 1);
     assert_eq!(seq2, 2);
     assert!(ring.commit_slot(seq2, env(2)));
-    assert_eq!(ring.unread_messages_from(1), 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
 
     // Reserving 3 and 4 shifts retained window to [3, 4], excluding committed seq 2.
     let seq3 = ring.reserve_seq();
     let seq4 = ring.reserve_seq();
     assert_eq!(seq3, 3);
     assert_eq!(seq4, 4);
-    assert_eq!(ring.unread_messages_from(1), 0);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
 
     // Committing 3 makes only seq 3 readable in [3, 4] (seq 4 still pending).
     assert!(ring.commit_slot(seq3, env(3)));
-    assert_eq!(ring.unread_messages_from(1), 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
 
     // Reserving 5 shifts retained window to [4, 5], excluding committed seq 3.
     let seq5 = ring.reserve_seq();
     assert_eq!(seq5, 5);
-    assert_eq!(ring.unread_messages_from(1), 0);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
 
     // Committing 4 makes only seq 4 readable in [4, 5] (seq 5 still pending).
     assert!(ring.commit_slot(seq4, env(4)));
-    assert_eq!(ring.unread_messages_from(1), 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
 }
 
 /// Scenario: A publisher pauses inside `commit_slot` at `seq_state` after writing the slot, while a
@@ -3833,7 +3833,7 @@ fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
             let _ = reader_started_tx.send(());
             let read = reader_ring.try_read(seq);
             reader_finished_flag.store(true, Ordering::Release);
-            let unread = reader_ring.unread_messages_from(seq);
+            let unread = reader_ring.unread_messages_from(seq, false);
             (read, unread)
         }));
 
@@ -3879,6 +3879,70 @@ fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
     let (read, unread) = sub_result.expect("subscriber thread was spawned").unwrap();
     assert!(matches!(read, BroadcastReadResult::Ready(e) if *e.payload == 1));
     assert_eq!(unread, 1);
+}
+
+/// Scenario: A 2-slot broadcast topic uses `on_lag: Disconnect` vs `DropOldest`, and 4 messages
+/// are published before a subscriber at sequence 1 polls `recv()`.
+/// Guarantees: `Disconnect` reports `0` unread messages once lagged past `oldest_retained` even
+/// before `recv()` triggers disconnection, while `DropOldest` reports the `2` retained messages.
+#[tokio::test]
+async fn broadcast_unread_returns_zero_when_lagged_under_disconnect_policy() {
+    let broker = TopicBroker::<u64>::new();
+    let disconnect_topic = broker
+        .create_in_memory_topic(
+            "broadcast-unread-disconnect-lag",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::Disconnect,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+    let drop_oldest_topic = broker
+        .create_in_memory_topic(
+            "broadcast-unread-drop-oldest-lag",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut disconnect_sub = disconnect_topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+    let mut drop_oldest_sub = drop_oldest_topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    // First 2 messages fit inside capacity without lagging either subscriber.
+    for i in 1..=2 {
+        disconnect_topic.publish(Arc::new(i)).await.unwrap();
+        drop_oldest_topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(2));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
+
+    // Publishing 3-4 overwrites 1-2, putting both subscribers at seq 1 behind oldest_retained (3).
+    for i in 3..=4 {
+        disconnect_topic.publish(Arc::new(i)).await.unwrap();
+        drop_oldest_topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
+
+    // Subsequent recv() disconnects the Disconnect subscriber and advances DropOldest.
+    assert!(matches!(
+        disconnect_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(0));
+    assert!(matches!(
+        drop_oldest_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
 }
 
 #[tokio::test]

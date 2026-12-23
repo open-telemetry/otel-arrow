@@ -3,6 +3,7 @@
 
 //! Metrics for the topic receiver node.
 
+use otel_arrow_dfe_config::MetricLevel;
 use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
@@ -218,6 +219,8 @@ impl TopicReceiverMetrics {
         let registrar = pipeline_ctx.metric_set_registrar_with_topic(topic_name.into());
         let interests = pipeline_ctx.node_interests();
         let duration_distribution = pipeline_ctx.node_duration_distribution();
+        let broadcast_subscriber_enabled =
+            is_broadcast && pipeline_ctx.runtime_metrics() >= MetricLevel::Basic;
         Self {
             boundary: ReceiverMetrics::register_with_distribution(
                 &registrar,
@@ -227,7 +230,7 @@ impl TopicReceiverMetrics {
             lag_events: TopicLagEventMetrics::register(&registrar),
             bridge: TopicBridgeMetrics::register(&registrar),
             general: TopicGeneralMetrics::register(&registrar),
-            broadcast_subscriber: is_broadcast
+            broadcast_subscriber: broadcast_subscriber_enabled
                 .then(|| TopicBroadcastSubscriberMetrics::register(&registrar)),
             blocked_duration: interests.contains(Interests::NODE_LOCAL_DURATION).then(|| {
                 TopicBlockedDurationMetricSet::register(&registrar, duration_distribution)
@@ -308,6 +311,7 @@ mod tests {
     use otel_arrow_dfe_engine::testing::{
         test_pipeline_ctx_with_interests,
         test_pipeline_ctx_with_interests_and_duration_distribution,
+        test_pipeline_ctx_with_runtime_metrics,
     };
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
@@ -545,5 +549,40 @@ mod tests {
             .position(|m| m.name == "unread.messages")
             .expect("unread.messages metric should exist");
         assert_eq!(sub_snapshot.get_metrics()[metric_idx].to_u64_lossy(), 7);
+    }
+
+    /// Scenario: A broadcast topic receiver registers under each `runtime_metrics` level.
+    /// Guarantees: `topic.broadcast.subscriber` is omitted at `none` and registered at `basic`
+    /// and above, matching channel queue-depth metric gating.
+    #[test]
+    fn broadcast_subscriber_unread_gauge_respects_runtime_metrics_level() {
+        let (none_ctx, _) = test_pipeline_ctx_with_runtime_metrics(MetricLevel::None);
+        let mut none_metrics =
+            TopicReceiverMetrics::register_for_subscription(&none_ctx, "t".into(), true);
+        none_metrics.set_broadcast_unread_messages(4);
+        assert!(
+            none_metrics
+                .terminal_snapshots()
+                .iter()
+                .all(|s| s.descriptor().name != "topic.broadcast.subscriber")
+        );
+
+        for level in [
+            MetricLevel::Basic,
+            MetricLevel::Normal,
+            MetricLevel::Detailed,
+        ] {
+            let (ctx, _) = test_pipeline_ctx_with_runtime_metrics(level);
+            let mut metrics =
+                TopicReceiverMetrics::register_for_subscription(&ctx, "t".into(), true);
+            metrics.set_broadcast_unread_messages(3);
+            assert!(
+                metrics
+                    .terminal_snapshots()
+                    .iter()
+                    .any(|s| s.descriptor().name == "topic.broadcast.subscriber"),
+                "expected broadcast subscriber gauge at runtime_metrics={level:?}"
+            );
+        }
     }
 }
