@@ -57,7 +57,8 @@ needs one only for mTLS.
 
 - Set both the certificate and the key, either as files or inline. If you set
   both forms, the files are used.
-- Each file can be at most 4 MiB.
+- Files read through the shared TLS file loader can be at most 4 MiB. The Admin
+  API client, including `dfctl`, does not enforce this limit.
 - The TLS version and cipher suites cannot be configured.
 - **Unknown fields inside `tls` are ignored without an error.** Check the
   spelling of field names.
@@ -166,8 +167,11 @@ parsed, the server keeps using the previous one.
 Set `reload_interval` to `1s` or more. Smaller values can cause constant
 checking. `null` means `5m`; it does not turn reload off.
 
-The operating system's CA list is not reloaded. Restart the engine to pick up
-changes to it.
+There is no independent watcher for changes to the operating system's CA list.
+When `client_ca_file` is configured with
+`include_system_ca_certs_pool: true`, reloading that client CA also rebuilds the
+verifier with the current system CAs. Otherwise, restart the engine to pick up
+changes to the system CA list.
 
 ### Server certificate and key
 
