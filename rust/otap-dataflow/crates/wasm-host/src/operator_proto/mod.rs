@@ -28,13 +28,16 @@ use std::time::Duration;
 
 use arrow::array::{Array, BooleanArray, Int32Array, TimestampNanosecondArray, UInt8Array};
 use arrow::buffer::BooleanBuffer;
+use arrow::datatypes::UInt16Type;
 use async_trait::async_trait;
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::execution::context::SessionContext;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor};
-use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
+use otel_arrow_dfe_pdata::otap::filter::{
+    ChildBatchFilterIdHelper, IdBitmapPool, filter_otap_batch,
+};
 use otel_arrow_dfe_pdata::otap::raw_batch_store::RawMetricsStore;
 use otel_arrow_dfe_pdata::otap::transform::concatenate::{ConcatOptions, concatenate};
 use otel_arrow_dfe_pdata::otap::{Metrics, OtapBatchStore};
@@ -726,13 +729,27 @@ pub fn split_and_apply_conditional(
         }
     })?;
     let processed = stage.apply_batch_with_masks(matching, None, None, None)?;
-    concatenate_two_metrics(processed, rest)
+    concatenate_two_metrics(otap_batch, processed, rest, bitmap_pool)
 }
 
 fn concatenate_two_metrics(
-    left: OtapArrowRecords,
-    right: OtapArrowRecords,
+    original: &OtapArrowRecords,
+    mut left: OtapArrowRecords,
+    mut right: OtapArrowRecords,
+    bitmap_pool: &mut IdBitmapPool,
 ) -> QueryResult<OtapArrowRecords> {
+    // Match `ConditionalPipelineStage` (`conditional.rs:375-421`): shared
+    // parent attribute tables are removed before `reindex: false` concatenation
+    // and restored once from `original` so shared resource/scope IDs are not
+    // duplicated across branches.
+    for payload_type in [
+        ArrowPayloadType::ScopeAttrs,
+        ArrowPayloadType::ResourceAttrs,
+    ] {
+        let _ = left.remove(payload_type);
+        let _ = right.remove(payload_type);
+    }
+
     let left_m: Metrics = left.try_into().map_err(|e| QueryError::ExecutionError {
         cause: format!("expected metrics batch: {e}"),
     })?;
@@ -748,7 +765,74 @@ fn concatenate_two_metrics(
     let store = Metrics::try_from(raw).map_err(|e| QueryError::ExecutionError {
         cause: format!("invalid concatenated metrics batch: {e}"),
     })?;
-    Ok(OtapArrowRecords::from(store))
+    let mut result = OtapArrowRecords::from(store);
+
+    for payload_type in [
+        ArrowPayloadType::ScopeAttrs,
+        ArrowPayloadType::ResourceAttrs,
+    ] {
+        restore_original_parent_payload(original, &mut result, payload_type, bitmap_pool)?;
+    }
+
+    Ok(result)
+}
+
+fn restore_original_parent_payload(
+    original: &OtapArrowRecords,
+    result: &mut OtapArrowRecords,
+    payload_type: ArrowPayloadType,
+    bitmap_pool: &mut IdBitmapPool,
+) -> QueryResult<()> {
+    let Some(attrs_batch) = original.get(payload_type) else {
+        return Ok(());
+    };
+    let Some(root_batch) = result.root_record_batch() else {
+        return Ok(());
+    };
+    let Some(id_column) =
+        UInt16Type::get_id_col_from_parent(root_batch, payload_type).map_err(|e| {
+            QueryError::ExecutionError {
+                cause: format!("failed to read parent id column for {payload_type:?}: {e}"),
+            }
+        })?
+    else {
+        return Ok(());
+    };
+    let Some(parent_ids) = attrs_batch.column_by_name(consts::PARENT_ID) else {
+        return Err(QueryError::ExecutionError {
+            cause: format!("{payload_type:?} batch is missing parent_id"),
+        });
+    };
+
+    let mut referenced_ids = bitmap_pool.acquire();
+    referenced_ids.populate(id_column.iter().flatten().map(u32::from));
+    let selection = UInt16Type::build_selection_vec(parent_ids, &referenced_ids);
+    bitmap_pool.release(referenced_ids);
+    let selection = selection.map_err(|e| QueryError::ExecutionError {
+        cause: format!("failed to build selection for {payload_type:?}: {e}"),
+    })?;
+
+    let kept = selection.true_count();
+    if kept == attrs_batch.num_rows() {
+        result
+            .set(payload_type, attrs_batch.clone())
+            .map_err(|e| QueryError::ExecutionError {
+                cause: format!("failed to restore {payload_type:?}: {e}"),
+            })?;
+    } else if kept > 0 {
+        let filtered =
+            arrow::compute::filter_record_batch(attrs_batch, &selection).map_err(|e| {
+                QueryError::ExecutionError {
+                    cause: format!("failed to filter {payload_type:?}: {e}"),
+                }
+            })?;
+        result
+            .set(payload_type, filtered)
+            .map_err(|e| QueryError::ExecutionError {
+                cause: format!("failed to set filtered {payload_type:?}: {e}"),
+            })?;
+    }
+    Ok(())
 }
 
 /// Configuration for [`WasmStringEditStage`].
@@ -1076,6 +1160,90 @@ mod tests {
             merger
                 .merge_chunk(1, 1, None, None, None, Some(&[42]))
                 .is_err()
+        );
+    }
+
+    /// Scenario: A mixed Sum/Gauge metrics batch shares `ResourceAttrs` and `ScopeAttrs`, is
+    /// split into two branches with `filter_otap_batch`, and recombined with
+    /// `concatenate_two_metrics`.
+    /// Guarantees: Shared resource and scope attributes appear once rather than being duplicated
+    /// across the concatenated branches.
+    #[test]
+    fn concatenate_two_metrics_deduplicates_shared_resource_and_scope_attrs() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Gauge;
+
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::build()
+                .attributes(vec![KeyValue::new(
+                    "service.name",
+                    AnyValue::new_string("frontend"),
+                )])
+                .finish(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::build()
+                    .name("http")
+                    .attributes(vec![KeyValue::new(
+                        "scope.env",
+                        AnyValue::new_string("prod"),
+                    )])
+                    .finish(),
+                vec![
+                    Metric::build()
+                        .name("g")
+                        .data_gauge(Gauge::new(vec![
+                            NumberDataPoint::build()
+                                .time_unix_nano(1_000u64)
+                                .value_int(10)
+                                .finish(),
+                        ]))
+                        .finish(),
+                    Metric::build()
+                        .name("s")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(20)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let batch = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let orig_res_rows = batch
+            .get(ArrowPayloadType::ResourceAttrs)
+            .expect("ResourceAttrs")
+            .num_rows();
+        let orig_scope_rows = batch
+            .get(ArrowPayloadType::ScopeAttrs)
+            .expect("ScopeAttrs")
+            .num_rows();
+
+        let mask = cumulative_monotonic_sum_metric_mask(&batch).expect("sum mask");
+        let inv = arrow::compute::not(&mask).expect("inv");
+        let mut pool = IdBitmapPool::new();
+        let left = filter_otap_batch(&mask, &batch, &mut pool).expect("left");
+        let right = filter_otap_batch(&inv, &batch, &mut pool).expect("right");
+
+        let merged = concatenate_two_metrics(&batch, left, right, &mut pool).expect("merged");
+        assert_eq!(
+            merged
+                .get(ArrowPayloadType::ResourceAttrs)
+                .expect("ResourceAttrs")
+                .num_rows(),
+            orig_res_rows
+        );
+        assert_eq!(
+            merged
+                .get(ArrowPayloadType::ScopeAttrs)
+                .expect("ScopeAttrs")
+                .num_rows(),
+            orig_scope_rows
         );
     }
 }
