@@ -1,0 +1,191 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::hash_map::Entry;
+
+use ahash::{AHashMap, AHashSet, RandomState};
+use arrow::{array::*, datatypes::*};
+
+use crate::*;
+
+/// Evaluates each referenced tuple of value indexes once. Missing keys and
+/// failed Arrow conversions are passed to the evaluator as nulls.
+pub(crate) fn merge<'a, TDiagnostics, FMerge, TResult, const COUNT: usize>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    values: [Dictionary<'a>; COUNT],
+    merge: FMerge,
+) -> Dictionary<'a>
+where
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    FMerge: FnMut([ValueOrRef<'a>; COUNT]) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
+{
+    let first = values
+        .first()
+        .expect("merge requires at least one dictionary");
+    let row_count = first.len();
+    let key_type = first.keys().data_type();
+    if values.iter().any(|value| value.len() != row_count) {
+        diagnostic_receiver.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Error, || {
+            "Cannot merge dictionaries with different row counts".into()
+        });
+        return Dictionary::new_null(key_type, row_count);
+    }
+
+    // A tuple can contribute at most one result, including when some of its keys are null.
+    let tuple_limit = values.iter().fold(1usize, |count, value| {
+        count.saturating_mul(value.values().len().saturating_add(1))
+    });
+    macro_rules! merge_keys {
+        ($key:ty) => {
+            merge_typed::<$key, _, _, _, COUNT>(diagnostic_receiver, values, merge, row_count)
+        };
+    }
+    match widen_result_key_type(key_type, row_count.min(tuple_limit).saturating_sub(1)) {
+        DictionaryKeyType::UInt8 => merge_keys!(UInt8Type),
+        DictionaryKeyType::UInt16 => merge_keys!(UInt16Type),
+        DictionaryKeyType::UInt32 => merge_keys!(UInt32Type),
+        DictionaryKeyType::UInt64 => merge_keys!(UInt64Type),
+        DictionaryKeyType::Int8 => merge_keys!(Int8Type),
+        DictionaryKeyType::Int16 => merge_keys!(Int16Type),
+        DictionaryKeyType::Int32 => merge_keys!(Int32Type),
+        DictionaryKeyType::Int64 => merge_keys!(Int64Type),
+    }
+}
+
+fn merge_typed<'a, K, TDiagnostics, FMerge, TResult, const COUNT: usize>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    values: [Dictionary<'a>; COUNT],
+    mut merge: FMerge,
+    row_count: usize,
+) -> Dictionary<'a>
+where
+    K: ArrowDictionaryKeyType,
+    DictionaryKeyArray: From<PrimitiveArray<K>>,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    FMerge: FnMut([ValueOrRef<'a>; COUNT]) -> TResult,
+    TResult: ValueEvaluationResult<'a>,
+{
+    let mut visited = AHashMap::new();
+    let mut merged_values = ValueOrRefSet::with_hasher(RandomState::new());
+    let mut failures = ConversionFailures::default();
+    let mut failed_indexes: [AHashSet<usize>; COUNT] = std::array::from_fn(|_| AHashSet::new());
+    let track_failures =
+        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
+    let distinct_tuples = values
+        .iter()
+        .any(|value| matches!(value.keys(), DictionaryKeyArray::UniqueValues(_)));
+
+    let mut evaluate = |indexes: [Option<usize>; COUNT]| {
+        let inputs = std::array::from_fn(|i| {
+            let Some(index) = indexes[i] else {
+                return ValueOrRef::Null;
+            };
+            match values[i].values().get_value_at(index) {
+                Ok(value) => value,
+                Err(error) => {
+                    if track_failures && failed_indexes[i].insert(index) {
+                        failures.record(error);
+                    }
+                    ValueOrRef::Null
+                }
+            }
+        });
+        let result = merge(inputs).into_value(|error| {
+            diagnostic_receiver
+                .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+                    error.to_string()
+                });
+        });
+        match result {
+            ValueOrRef::Null => None,
+            value => Some(merged_values.insert_full(value).0),
+        }
+    };
+
+    let keys = collect_key_indexes::<K, _>(
+        diagnostic_receiver,
+        (0..row_count).map(|row| {
+            let indexes = std::array::from_fn(|i| values[i].get_value_index(row));
+            if distinct_tuples {
+                return Ok(evaluate(indexes));
+            }
+            let result_index = match visited.entry(indexes) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(evaluate(indexes)),
+            };
+            Ok(result_index)
+        }),
+    );
+    failures.report(diagnostic_receiver);
+
+    let has_nulls = keys.has_nulls();
+    let keys = DictionaryKeyArray::from(keys.finish());
+    match merged_values.len() {
+        0 => Dictionary::new_null(keys.data_type(), row_count),
+        1 if !has_nulls => Dictionary::new_scalar(
+            keys.data_type(),
+            row_count,
+            merged_values.pop().expect("one merged value"),
+        ),
+        // Every written key comes from the merged value set and fits the widened key type.
+        _ => unsafe { Dictionary::new_unvalidated(keys, merged_values.into()) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_helpers::run_bound_diagnostic_test;
+
+    use super::*;
+
+    /// Scenario: Two narrow dictionaries yield more distinct tuples than either input's key type can encode.
+    /// Guarantees: Output keys widen without losing rows, and repeated tuples are evaluated just once.
+    #[test]
+    fn merge_widens_keys_and_memoizes_tuples() {
+        let values = || (0..17).map(ValueOrRef::Integer).collect::<Vec<_>>().into();
+        let left = Dictionary::new(
+            UInt8Array::from(
+                (0..290)
+                    .map(|row| (row % 289 / 17) as u8)
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+            values(),
+        )
+        .expect("valid left input");
+        let right = Dictionary::new(
+            Int8Array::from(
+                (0..290)
+                    .map(|row| (row % 289 % 17) as i8)
+                    .collect::<Vec<_>>(),
+            )
+            .into(),
+            values(),
+        )
+        .expect("valid right input");
+
+        run_bound_diagnostic_test(
+            |diagnostics| {
+                let mut evaluations = 0;
+                let result = merge(diagnostics, [left, right], |values| {
+                    evaluations += 1;
+                    let [ValueOrRef::Integer(a), ValueOrRef::Integer(b)] = values else {
+                        panic!("expected two integers");
+                    };
+                    ValueOrRef::Integer(a * 17 + b)
+                });
+                assert_eq!(289, evaluations);
+                assert_eq!(290, result.len());
+                assert_eq!(DictionaryKeyType::UInt16, result.keys().data_type());
+                for row in 0..290 {
+                    assert_eq!(
+                        Ok(ValueOrRef::Integer((row % 289) as i64)),
+                        result.get_value(row)
+                    );
+                }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+}

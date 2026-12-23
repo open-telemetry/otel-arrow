@@ -1171,7 +1171,14 @@ impl SliceScalarExpression {
                     ),
                 ));
             }
-            Ok(v as usize)
+            usize::try_from(v).map_err(|_| {
+                ExpressionError::ValidationFailure(
+                    query_location.clone(),
+                    format!(
+                        "Range {name} for a slice expression is too large, encountered '{v}' value"
+                    ),
+                )
+            })
         } else {
             Err(ExpressionError::TypeMismatch(
                 query_location.clone(),
@@ -1201,7 +1208,7 @@ impl SliceScalarExpression {
 
         let end = match range_length {
             None => target_length,
-            Some(length) => std::cmp::min(range_start + length, target_length),
+            Some(length) => range_start + length.min(target_length - range_start),
         };
 
         Ok(end)
