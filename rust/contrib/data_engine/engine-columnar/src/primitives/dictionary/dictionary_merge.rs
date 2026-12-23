@@ -11,6 +11,7 @@ use crate::*;
 /// Evaluates each referenced tuple of value indexes once. Missing keys and
 /// failed Arrow conversions are passed to the evaluator as nulls unless the
 /// evaluator opts to propagate conversion failures directly.
+/// Callback failures are aggregated by severity and message, counting evaluated tuples.
 pub(crate) fn merge<'a, TDiagnostics, FMerge, TResult, const COUNT: usize>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     values: [Dictionary<'a>; COUNT],
@@ -71,7 +72,7 @@ where
     let mut merged_values = ValueOrRefSet::with_hasher(RandomState::new());
     let mut failures = ConversionFailures::default();
     let mut failed_indexes: [AHashSet<usize>; COUNT] = std::array::from_fn(|_| AHashSet::new());
-    let mut reported_failures = AHashSet::new();
+    let mut reported_failures: AHashMap<(usize, String), usize> = AHashMap::new();
     let track_failures =
         diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
     let distinct_tuples = values
@@ -100,9 +101,10 @@ where
         }
         let result = merge(inputs).into_value(|error| {
             let level = TResult::diagnostic_level(&error);
-            let message = error.to_string();
-            if reported_failures.insert((level.get_name().to_owned(), message.clone())) {
-                diagnostic_receiver.add_diagnostic_if_enabled(level, || message);
+            if diagnostic_receiver.is_diagnostic_level_enabled(level) {
+                *reported_failures
+                    .entry((level as usize, error.to_string()))
+                    .or_default() += 1;
             }
         });
         match result {
@@ -125,6 +127,14 @@ where
             Ok(result_index)
         }),
     );
+    drop(evaluate);
+    for ((level, message), count) in reported_failures {
+        let level = ColumnarEngineDiagnosticLevel::from_usize(level)
+            .expect("diagnostic level is a valid enum value");
+        diagnostic_receiver.add_diagnostic_if_enabled(level, || {
+            format!("Encountered {count} distinct tuple(s) which failed: {message}")
+        });
+    }
     failures.report(diagnostic_receiver);
 
     let has_nulls = keys.has_nulls();
@@ -143,7 +153,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::test_helpers::run_bound_diagnostic_test;
+    use std::{cell::Cell, fmt, rc::Rc};
+
+    use crate::test_helpers::{run_bound_diagnostic_test, run_bound_diagnostic_test_with_level};
 
     use super::*;
 
@@ -192,6 +204,34 @@ mod tests {
                         result.get_value(row)
                     );
                 }
+            },
+            |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
+        );
+    }
+
+    /// Scenario: A fallible merge callback fails at a severity disabled by the diagnostic receiver.
+    /// Guarantees: The output is null without formatting or retaining the filtered diagnostic.
+    #[test]
+    fn merge_skips_formatting_disabled_diagnostics() {
+        struct CountedError(Rc<Cell<usize>>);
+
+        impl fmt::Display for CountedError {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.set(self.0.get() + 1);
+                formatter.write_str("filtered failure")
+            }
+        }
+
+        let values = Dictionary::new_scalar(DictionaryKeyType::UInt8, 1, ValueOrRef::Integer(1));
+        let format_count = Rc::new(Cell::new(0));
+        run_bound_diagnostic_test_with_level(
+            ColumnarEngineDiagnosticLevel::Error,
+            |diagnostics| {
+                let result = merge(diagnostics, [values.clone()], |_| {
+                    Err(CountedError(format_count.clone()))
+                });
+                assert_eq!(Ok(ValueOrRef::Null), result.get_value(0));
+                assert_eq!(0, format_count.get());
             },
             |diagnostics| assert!(diagnostics.is_empty(), "{diagnostics:?}"),
         );

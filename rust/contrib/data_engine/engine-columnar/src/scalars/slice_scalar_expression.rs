@@ -400,7 +400,7 @@ mod tests {
                             diagnostics[0].get_diagnostic_level()
                         );
                         assert!(
-                            diagnostics[0].get_message().starts_with(message),
+                            diagnostics[0].get_message().contains(message),
                             "{diagnostics:?}"
                         );
                     },
@@ -530,65 +530,118 @@ mod tests {
         );
     }
 
-    /// Scenario: One row-wise batch has valid, out-of-range, and zero-length slice tuples, including distinct invalid tuples.
-    /// Guarantees: Only invalid rows become null, valid rows are preserved, and equivalent range errors are reported once.
+    /// Scenario: Indexed and implicit keys encode repeated tuples, equivalent errors, and different range failures.
+    /// Guarantees: Outputs match row-for-row and diagnostics count each distinct failing tuple for its error.
     #[test]
-    fn slice_row_bounds_report_distinct_out_of_range_tuples_once() {
-        let records = TestRecords::new().with_values(HashMap::from([
-            (
-                "values".into(),
-                build_dictionary(
-                    vec![Some(0), Some(0), Some(0), Some(0)],
-                    vec![string("abc")],
+    fn slice_row_bounds_aggregate_failures_by_distinct_tuple() {
+        for implicit_keys in [false, true] {
+            let make_dictionary = |keys: Vec<Option<u16>>, values: Vec<ValueOrRef<'static>>| {
+                if implicit_keys {
+                    Dictionary::new_unique_values(DictionaryKeyType::UInt8, values.into())
+                } else {
+                    build_dictionary(keys, values)
+                }
+            };
+            let records = TestRecords::new().with_values(HashMap::from([
+                (
+                    "values".into(),
+                    make_dictionary(
+                        vec![Some(0); 6],
+                        vec![string("abc"); if implicit_keys { 6 } else { 1 }],
+                    ),
                 ),
-            ),
-            (
-                "starts".into(),
-                build_dictionary(
-                    vec![Some(0), Some(1), Some(2), Some(1)],
-                    vec![
-                        ValueOrRef::Integer(1),
-                        ValueOrRef::Integer(3),
-                        ValueOrRef::Integer(0),
-                    ],
+                (
+                    "starts".into(),
+                    make_dictionary(
+                        vec![Some(0), Some(1), Some(2), Some(3), Some(1), Some(4)],
+                        if implicit_keys {
+                            vec![
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(3),
+                                ValueOrRef::Integer(3),
+                                ValueOrRef::Integer(0),
+                                ValueOrRef::Integer(3),
+                                ValueOrRef::Integer(4),
+                            ]
+                        } else {
+                            vec![
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(3),
+                                ValueOrRef::Integer(3),
+                                ValueOrRef::Integer(0),
+                                ValueOrRef::Integer(4),
+                            ]
+                        },
+                    ),
                 ),
-            ),
-            (
-                "lengths".into(),
-                build_dictionary(
-                    vec![Some(0), Some(0), Some(1), Some(2)],
-                    vec![
-                        ValueOrRef::Integer(1),
-                        ValueOrRef::Integer(0),
-                        ValueOrRef::Integer(2),
-                    ],
+                (
+                    "lengths".into(),
+                    make_dictionary(
+                        vec![Some(0), Some(0), Some(1), Some(2), Some(0), Some(3)],
+                        if implicit_keys {
+                            vec![
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(2),
+                                ValueOrRef::Integer(0),
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(3),
+                            ]
+                        } else {
+                            vec![
+                                ValueOrRef::Integer(1),
+                                ValueOrRef::Integer(2),
+                                ValueOrRef::Integer(0),
+                                ValueOrRef::Integer(3),
+                            ]
+                        },
+                    ),
                 ),
-            ),
-        ]));
-        let expression = slice(
-            column("values"),
-            Some(column("starts")),
-            Some(column("lengths")),
-        );
-        run_scalar_expression_test_with_state(
-            state(records).with_diagnostic_level(ColumnarEngineDiagnosticLevel::Error),
-            &expression,
-            |result, diagnostics| {
-                assert_rows(
-                    result,
-                    &[string("b"), ValueOrRef::Null, string(""), ValueOrRef::Null],
-                );
-                assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
-                assert_eq!(
-                    "String slice index starts at '3' but target has a length of '3'",
-                    diagnostics[0].get_message()
-                );
-                assert_eq!(
-                    ColumnarEngineDiagnosticLevel::Error,
-                    diagnostics[0].get_diagnostic_level()
-                );
-            },
-        );
+            ]));
+            let expression = slice(
+                column("values"),
+                Some(column("starts")),
+                Some(column("lengths")),
+            );
+            run_scalar_expression_test_with_state(
+                state(records).with_diagnostic_level(ColumnarEngineDiagnosticLevel::Error),
+                &expression,
+                |result, diagnostics| {
+                    assert_rows(
+                        result,
+                        &[
+                            string("b"),
+                            ValueOrRef::Null,
+                            ValueOrRef::Null,
+                            string(""),
+                            ValueOrRef::Null,
+                            ValueOrRef::Null,
+                        ],
+                    );
+                    let mut actual = diagnostics
+                        .iter()
+                        .map(|diagnostic| diagnostic.get_message().to_owned())
+                        .collect::<Vec<_>>();
+                    actual.sort();
+                    let expected_counts = if implicit_keys { (3, 1) } else { (2, 1) };
+                    let mut expected = vec![
+                        format!(
+                            "Encountered {} distinct tuple(s) which failed: String slice index starts at '3' but target has a length of '3'",
+                            expected_counts.0
+                        ),
+                        format!(
+                            "Encountered {} distinct tuple(s) which failed: String slice index starts at '4' but target has a length of '3'",
+                            expected_counts.1
+                        ),
+                    ];
+                    expected.sort();
+                    assert_eq!(expected, actual);
+                    assert!(diagnostics.iter().all(|diagnostic| {
+                        diagnostic.get_diagnostic_level() == ColumnarEngineDiagnosticLevel::Error
+                    }));
+                },
+            );
+        }
     }
 
     /// Scenario: Several bound tuples reference the same unconvertible Arrow source slot beside an unused bad slot.
