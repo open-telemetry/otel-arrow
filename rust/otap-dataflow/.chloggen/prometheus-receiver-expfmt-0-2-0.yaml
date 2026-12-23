@@ -19,4 +19,4 @@ issues: [3277]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Adds OpenMetrics 2.0 and Prometheus protobuf (including native histogram) decoding and linear-time OpenMetrics 1.0 `_created` lookahead to the experimental Prometheus scrape receiver.
+  Decodes OpenMetrics 2.0 and Prometheus protobuf (including native histograms) when a target returns them, plus linear-time OpenMetrics 1.0 `_created` lookahead. Default `Accept` still advertises OpenMetrics 1.0 and Prometheus text; configurable protocol preferences are a follow-up.
