@@ -530,6 +530,7 @@ impl PipelineStage for WasmNumberPointStage {
 /// Build `(metric_mask, dp_mask)` matching cumulative monotonic `Sum` rows whose
 /// `start_time_unix_nano` is absent, null, 0, or equal to `time_unix_nano`.
 /// Returns `None` when zero metrics or zero data points match.
+#[must_use]
 pub fn cumulative_missing_start_masks(
     records: &OtapArrowRecords,
 ) -> Option<(BooleanArray, BooleanArray)> {
@@ -573,6 +574,7 @@ pub fn cumulative_missing_start_masks(
 
 /// Build a metric-level mask selecting cumulative monotonic `Sum` rows.
 /// Returns `None` when zero metrics match.
+#[must_use]
 pub fn cumulative_monotonic_sum_metric_mask(records: &OtapArrowRecords) -> Option<BooleanArray> {
     let m_rb = records.get(ArrowPayloadType::UnivariateMetrics)?;
     let n_m = m_rb.num_rows();
