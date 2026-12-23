@@ -15,7 +15,7 @@ use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, StructArray,
     TimestampNanosecondArray, UInt16Array,
 };
-use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt16Type, UInt32Type};
 use arrow::error::ArrowError;
 use xxhash_rust::xxh3::xxh3_128;
@@ -502,6 +502,13 @@ pub fn mutate_number_points_with_mode(
         Vec::new()
     };
 
+    let is_dense = n_edits == num_rows
+        && plan
+            .row_indices
+            .iter()
+            .enumerate()
+            .all(|(i, &r)| r as usize == i);
+
     let mut new_starts = plan.start_time_unix_nano.as_ref().map(|_| {
         let mut v = vec![0i64; num_rows];
         if let Some(sc) = old_start {
@@ -509,12 +516,17 @@ pub fn mutate_number_points_with_mode(
         }
         v
     });
-    let is_dense = n_edits == num_rows
-        && plan
-            .row_indices
-            .iter()
-            .enumerate()
-            .all(|(i, &r)| r as usize == i);
+    // Preserve null validity for untouched rows; dense edits or all-valid input
+    // avoid allocating a validity bitmap.
+    let mut start_valid: Option<Vec<bool>> = if new_starts.is_some() && !is_dense {
+        match old_start {
+            Some(sc) if sc.null_count() == 0 => None,
+            Some(sc) => Some((0..num_rows).map(|r| sc.is_valid(r)).collect()),
+            None => Some(vec![false; num_rows]),
+        }
+    } else {
+        None
+    };
 
     let mut new_ints = plan.value_bits.as_ref().and_then(|_| {
         old_int.map(|c| {
@@ -568,6 +580,9 @@ pub fn mutate_number_points_with_mode(
         }
         if let (Some(dst), Some(src)) = (&mut new_starts, &plan.start_time_unix_nano) {
             dst[row] = src[i];
+            if let Some(ref mut valid) = start_valid {
+                valid[row] = true;
+            }
         }
         if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits) {
             match vk[i] {
@@ -636,7 +651,10 @@ pub fn mutate_number_points_with_mode(
 
     let start_arr: Option<ArrayRef> = match new_starts {
         Some(vals) => {
-            let full = TimestampNanosecondArray::new(ScalarBuffer::from(vals), None)
+            let nulls = start_valid
+                .filter(|v| v.iter().any(|&b| !b))
+                .map(|v| NullBuffer::new(BooleanBuffer::from(v)));
+            let full = TimestampNanosecondArray::new(ScalarBuffer::from(vals), nulls)
                 .with_timezone_opt(start_tz.clone());
             if let Some(ref filter) = keep_filter {
                 Some(arrow::compute::filter(&full, filter).map_err(|e| e.to_string())?)
@@ -1083,5 +1101,94 @@ mod tests {
                 .expect("project decoded");
         assert!(all_number_point_ids_plain(&encoded));
         assert_eq!(actual, expected);
+    }
+
+    /// Scenario: A sparse mutation updates `start_time_unix_nano` on one row while another
+    /// unselected row has a null start time backed by nonzero raw bytes (and also when the
+    /// column is initially absent).
+    /// Guarantees: Unselected null start times remain null and only explicitly updated rows
+    /// become valid.
+    #[test]
+    fn mutate_preserves_start_time_null_validity_for_unselected_rows() {
+        let mut records = make_two_dp_batch();
+        let dp_rb = records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("NumberDataPoints")
+            .clone();
+        let schema = dp_rb.schema();
+        let start_idx = schema
+            .index_of(consts::START_TIME_UNIX_NANO)
+            .expect("start_time column");
+
+        // Replace start_time with two null entries whose backing buffer has nonzero bytes.
+        let tz = dp_rb
+            .column(start_idx)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .and_then(|c| c.timezone().map(Arc::<str>::from));
+        let null_starts = TimestampNanosecondArray::new(
+            ScalarBuffer::from(vec![999_999i64, 888_888i64]),
+            Some(NullBuffer::new(BooleanBuffer::from(vec![false, false]))),
+        )
+        .with_timezone_opt(tz);
+        let mut cols = dp_rb.columns().to_vec();
+        cols[start_idx] = Arc::new(null_starts);
+        let with_nulls = RecordBatch::try_new(schema.clone(), cols).expect("batch with nulls");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, with_nulls)
+            .expect("set batch");
+
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![1],
+            start_time_unix_nano: Some(vec![1_234]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(records, &plan, &mut pool).expect("mutate");
+        let out_dp = out
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("NumberDataPoints");
+        let out_starts = out_dp
+            .column_by_name(consts::START_TIME_UNIX_NANO)
+            .expect("start_time")
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("timestamp");
+        assert!(out_starts.is_null(0), "unselected null row must stay null");
+        assert!(out_starts.is_valid(1), "updated row must become valid");
+        assert_eq!(out_starts.value(1), 1_234);
+
+        // Also verify when start_time_unix_nano is initially absent from the schema.
+        let mut absent = make_two_dp_batch();
+        let mut fields_no_start: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+        let _ = fields_no_start.remove(start_idx);
+        let mut cols_no_start = dp_rb.columns().to_vec();
+        let _ = cols_no_start.remove(start_idx);
+        let rb_no_start = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(
+                fields_no_start,
+                schema.metadata().clone(),
+            )),
+            cols_no_start,
+        )
+        .expect("batch without start_time");
+        absent
+            .set(ArrowPayloadType::NumberDataPoints, rb_no_start)
+            .expect("set absent");
+        let out_absent = mutate_number_points(absent, &plan, &mut pool).expect("mutate absent");
+        let absent_starts = out_absent
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("NumberDataPoints")
+            .column_by_name(consts::START_TIME_UNIX_NANO)
+            .expect("start_time added")
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("timestamp");
+        assert!(
+            absent_starts.is_null(0),
+            "unselected row must be null when column was initially absent"
+        );
+        assert!(absent_starts.is_valid(1));
+        assert_eq!(absent_starts.value(1), 1_234);
     }
 }
