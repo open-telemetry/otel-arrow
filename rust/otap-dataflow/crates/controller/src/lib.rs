@@ -2409,22 +2409,20 @@ impl<
         let join_handle = thread::Builder::new()
             .name("os-signal-handler".into())
             .spawn(move || {
-                rt.block_on(async {
-                    let exit = run_shutdown_signal_listener(
-                        &mut signals,
-                        request_shutdown,
-                        &listener_cancellation_token,
-                    )
-                    .await;
-                    if let SignalListenerExit::ForceExit(signal_name) = exit {
-                        raw_error!(
-                            "shutdown.force_exit",
-                            signal = signal_name,
-                            message = "Second termination signal received, forcing immediate exit"
-                        );
-                        std::process::exit(1);
-                    }
-                });
+                let exit = run_shutdown_signal_listener_thread(
+                    rt,
+                    &mut signals,
+                    request_shutdown,
+                    &listener_cancellation_token,
+                );
+                if let SignalListenerExit::ForceExit(signal_name) = exit {
+                    raw_error!(
+                        "shutdown.force_exit",
+                        signal = signal_name,
+                        message = "Second termination signal received, forcing immediate exit"
+                    );
+                    std::process::exit(1);
+                }
             })
             .map_err(|source| Error::ThreadSpawnError {
                 thread_name: "os-signal-handler".to_owned(),
@@ -3151,7 +3149,7 @@ async fn run_shutdown_signal_listener(
 async fn dispatch_signal_shutdown(request_shutdown: ShutdownRequest) {
     let mut last_err = None;
     for attempt in 0..SIGNAL_SHUTDOWN_MAX_ATTEMPTS {
-        match request_shutdown_on_worker(Arc::clone(&request_shutdown)).await {
+        match request_shutdown_blocking(Arc::clone(&request_shutdown)).await {
             Ok(()) => {
                 otel_info!(
                     "shutdown.signal_dispatched",
@@ -3177,30 +3175,42 @@ async fn dispatch_signal_shutdown(request_shutdown: ShutdownRequest) {
     }
 }
 
-/// Runs one blocking shutdown request on a dedicated thread.
+/// Runs the listener on its dedicated runtime until cancellation or a forced exit.
 ///
-/// A plain thread is used instead of `spawn_blocking` because dropping the
-/// listener runtime would wait for blocking tasks, stalling controller teardown.
-/// The thread is detached; the request itself is bounded by the shutdown deadline.
-/// If the thread cannot be started, the request runs inline so shutdown still
-/// begins, at the cost of delaying a second signal until it returns.
-async fn request_shutdown_on_worker(
+/// The runtime is shut down without waiting for an in-flight shutdown request:
+/// dropping it would block on that `spawn_blocking` task, stalling controller
+/// teardown. The request itself is bounded by the shutdown deadline.
+fn run_shutdown_signal_listener_thread(
+    runtime: tokio::runtime::Runtime,
+    signals: &mut impl TerminationSignalSource,
+    request_shutdown: ShutdownRequest,
+    cancellation: &CancellationToken,
+) -> SignalListenerExit {
+    let exit = runtime.block_on(run_shutdown_signal_listener(
+        signals,
+        request_shutdown,
+        cancellation,
+    ));
+    runtime.shutdown_background();
+    exit
+}
+
+/// Runs one blocking shutdown request off the listener runtime.
+async fn request_shutdown_blocking(
     request_shutdown: ShutdownRequest,
 ) -> Result<(), ControlPlaneError> {
-    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let worker_request = Arc::clone(&request_shutdown);
-    let spawned = thread::Builder::new()
-        .name("os-signal-shutdown".into())
-        .spawn(move || {
-            let _ = result_tx.send(worker_request(SIGNAL_SHUTDOWN_TIMEOUT_SECS));
-        });
-    if spawned.is_err() {
-        // The caller logs the outcome of the inline request.
+    // Tokio panics when the OS refuses to start a blocking thread. Request
+    // shutdown inline instead so it still begins, at the cost of delaying a
+    // second signal until the request returns. The caller logs the outcome.
+    let Ok(task) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::spawn_blocking(move || worker_request(SIGNAL_SHUTDOWN_TIMEOUT_SECS))
+    })) else {
         return request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS);
-    }
-    result_rx.await.unwrap_or_else(|_| {
+    };
+    task.await.unwrap_or_else(|error| {
         Err(ControlPlaneError::Internal {
-            message: "signal shutdown thread exited without a result".to_owned(),
+            message: format!("signal shutdown request failed to join: {error}"),
         })
     })
 }
@@ -7014,13 +7024,13 @@ groups:
                     .build()
                     .expect("failed to build signal-listener runtime");
                 let mut signals = ScriptedSignals(signal_rx);
-                let result = rt.block_on(run_shutdown_signal_listener(
+                // Report only after the production runtime teardown has returned.
+                let result = run_shutdown_signal_listener_thread(
+                    rt,
                     &mut signals,
                     request_shutdown,
                     &listener_cancellation,
-                ));
-                // Report only after runtime teardown, which production also waits for.
-                drop(rt);
+                );
                 let _ = exit_tx.send(result);
             });
             let blocked = Self {
