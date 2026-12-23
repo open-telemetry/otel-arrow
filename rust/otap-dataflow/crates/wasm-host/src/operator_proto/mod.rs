@@ -242,6 +242,138 @@ fn arm_guard(
     Ok(())
 }
 
+/// Accumulates optional per-chunk operator outputs while preserving per-chunk
+/// omission semantics and validating paired `value_kind`/`value_bits` presence.
+struct ChunkMutationMerger {
+    total: usize,
+    keep: Option<Vec<bool>>,
+    start_times: Option<Vec<i64>>,
+    start_time_mask: Option<Vec<bool>>,
+    saw_none_starts: bool,
+    value_kind: Option<Vec<u8>>,
+    value_bits: Option<Vec<u64>>,
+    value_mask: Option<Vec<bool>>,
+    saw_none_values: bool,
+}
+
+impl ChunkMutationMerger {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            keep: None,
+            start_times: None,
+            start_time_mask: None,
+            saw_none_starts: false,
+            value_kind: None,
+            value_bits: None,
+            value_mask: None,
+            saw_none_values: false,
+        }
+    }
+
+    fn merge_chunk(
+        &mut self,
+        start: usize,
+        chunk_len: usize,
+        keep: Option<&[bool]>,
+        start_time_unix_nano: Option<&[i64]>,
+        value_kind: Option<&[u8]>,
+        value_bits: Option<&[u64]>,
+    ) -> QueryResult<()> {
+        let end = start + chunk_len;
+        if let Some(k) = keep {
+            if k.len() != chunk_len {
+                return Err(QueryError::ExecutionError {
+                    cause: "mismatched keep mask length from operator".into(),
+                });
+            }
+            let buf = self.keep.get_or_insert_with(|| vec![true; self.total]);
+            buf[start..end].copy_from_slice(k);
+        }
+
+        if let Some(s) = start_time_unix_nano {
+            if s.len() != chunk_len {
+                return Err(QueryError::ExecutionError {
+                    cause: "mismatched start_time length from operator".into(),
+                });
+            }
+            if self.saw_none_starts && self.start_time_mask.is_none() {
+                self.start_time_mask = Some(vec![false; self.total]);
+            }
+            let buf = self.start_times.get_or_insert_with(|| vec![0; self.total]);
+            buf[start..end].copy_from_slice(s);
+            if let Some(ref mut mask) = self.start_time_mask {
+                mask[start..end].fill(true);
+            }
+        } else {
+            self.saw_none_starts = true;
+            if self.start_times.is_some() && self.start_time_mask.is_none() {
+                let mut mask = vec![false; self.total];
+                mask[..start].fill(true);
+                self.start_time_mask = Some(mask);
+            }
+        }
+
+        match (value_kind, value_bits) {
+            (Some(vk), Some(vb)) => {
+                if vk.len() != chunk_len {
+                    return Err(QueryError::ExecutionError {
+                        cause: "mismatched value_kind length from operator".into(),
+                    });
+                }
+                if vb.len() != chunk_len {
+                    return Err(QueryError::ExecutionError {
+                        cause: "mismatched value_bits length from operator".into(),
+                    });
+                }
+                if self.saw_none_values && self.value_mask.is_none() {
+                    self.value_mask = Some(vec![false; self.total]);
+                }
+                let kbuf = self.value_kind.get_or_insert_with(|| vec![0; self.total]);
+                let bbuf = self.value_bits.get_or_insert_with(|| vec![0; self.total]);
+                kbuf[start..end].copy_from_slice(vk);
+                bbuf[start..end].copy_from_slice(vb);
+                if let Some(ref mut mask) = self.value_mask {
+                    mask[start..end].fill(true);
+                }
+            }
+            (None, None) => {
+                self.saw_none_values = true;
+                if self.value_bits.is_some() && self.value_mask.is_none() {
+                    let mut mask = vec![false; self.total];
+                    mask[..start].fill(true);
+                    self.value_mask = Some(mask);
+                }
+            }
+            _ => {
+                return Err(QueryError::ExecutionError {
+                    cause: "value_kind and value_bits must both be present or absent in chunk"
+                        .into(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn into_mutation(self, row_indices: Vec<u32>) -> (usize, number_points::NumberPointMutation) {
+        let dropped = self
+            .keep
+            .as_ref()
+            .map_or(0, |k| k.iter().filter(|&&b| !b).count());
+        let mutation = number_points::NumberPointMutation {
+            row_indices,
+            keep: self.keep,
+            start_time_unix_nano: self.start_times,
+            start_time_mask: self.start_time_mask,
+            value_kind: self.value_kind,
+            value_bits: self.value_bits,
+            value_mask: self.value_mask,
+        };
+        (dropped, mutation)
+    }
+}
+
 /// Configuration for [`WasmNumberPointStage`].
 #[derive(Debug, Clone)]
 pub struct WasmNumberPointConfig {
@@ -396,10 +528,7 @@ impl WasmNumberPointStage {
         }
 
         let chunk_size = self.max_chunk_rows.unwrap_or(total).max(1);
-        let mut all_keep: Option<Vec<bool>> = None;
-        let mut all_starts: Option<Vec<i64>> = None;
-        let mut all_kinds: Option<Vec<u8>> = None;
-        let mut all_bits: Option<Vec<u64>> = None;
+        let mut merger = ChunkMutationMerger::new(total);
 
         for start in (0..total).step_by(chunk_size) {
             let end = (start + chunk_size).min(total);
@@ -443,54 +572,17 @@ impl WasmNumberPointStage {
                 })?;
             self.poisoned = false;
 
-            if let Some(k) = out.keep {
-                if k.len() != chunk_len {
-                    return Err(QueryError::ExecutionError {
-                        cause: "mismatched keep mask length from operator".into(),
-                    });
-                }
-                let buf = all_keep.get_or_insert_with(|| vec![true; total]);
-                buf[start..end].copy_from_slice(&k);
-            }
-            if let Some(s) = out.start_time_unix_nano {
-                if s.len() != chunk_len {
-                    return Err(QueryError::ExecutionError {
-                        cause: "mismatched start_time length from operator".into(),
-                    });
-                }
-                let buf = all_starts.get_or_insert_with(|| vec![0; total]);
-                buf[start..end].copy_from_slice(&s);
-            }
-            if let Some(vk) = out.value_kind {
-                if vk.len() != chunk_len {
-                    return Err(QueryError::ExecutionError {
-                        cause: "mismatched value_kind length from operator".into(),
-                    });
-                }
-                let buf = all_kinds.get_or_insert_with(|| vec![0; total]);
-                buf[start..end].copy_from_slice(&vk);
-            }
-            if let Some(vb) = out.value_bits {
-                if vb.len() != chunk_len {
-                    return Err(QueryError::ExecutionError {
-                        cause: "mismatched value_bits length from operator".into(),
-                    });
-                }
-                let buf = all_bits.get_or_insert_with(|| vec![0; total]);
-                buf[start..end].copy_from_slice(&vb);
-            }
+            merger.merge_chunk(
+                start,
+                chunk_len,
+                out.keep.as_deref(),
+                out.start_time_unix_nano.as_deref(),
+                out.value_kind.as_deref(),
+                out.value_bits.as_deref(),
+            )?;
         }
 
-        let dropped = all_keep
-            .as_ref()
-            .map_or(0, |k| k.iter().filter(|&&b| !b).count());
-        let mutation = number_points::NumberPointMutation {
-            row_indices: slice.row_indices,
-            keep: all_keep,
-            start_time_unix_nano: all_starts,
-            value_kind: all_kinds,
-            value_bits: all_bits,
-        };
+        let (dropped, mutation) = merger.into_mutation(slice.row_indices);
         let out = number_points::mutate_number_points_with_mode(
             otap_batch,
             &mutation,
@@ -825,5 +917,165 @@ impl PipelineStage for WasmStringEditStage {
 
     fn parent_behavior(&self) -> ParentBehavior {
         ParentBehavior::Preserves
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+    use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+        AggregationTemporality, Metric, MetricsData, NumberDataPoint, ResourceMetrics,
+        ScopeMetrics, Sum,
+    };
+    use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
+    use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
+
+    fn make_two_point_batch() -> OtapArrowRecords {
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("m")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(55u64)
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(100)
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(66u64)
+                                    .time_unix_nano(2_000u64)
+                                    .value_int(250)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        otlp_to_otap(&OtlpProtoMessage::Metrics(md))
+    }
+
+    /// Scenario: One chunk omits optional start_time and value outputs while another chunk
+    /// provides them (in both chunk orders), and the merged mutation is applied across all
+    /// `ValueApplyMode` variants.
+    /// Guarantees: Omitted chunks retain their original start times and values instead of
+    /// being zero-filled.
+    #[test]
+    fn chunk_merger_preserves_omitted_chunk_outputs() {
+        for mode in [
+            ValueApplyMode::Replace,
+            ValueApplyMode::SubtractBaseline,
+            ValueApplyMode::SubtractBaselineArrow,
+        ] {
+            // Chunk 0 omits outputs; chunk 1 supplies them.
+            let mut m1 = ChunkMutationMerger::new(2);
+            m1.merge_chunk(0, 1, None, None, None, None).expect("c0");
+            let v1 = if mode == ValueApplyMode::Replace {
+                999u64
+            } else {
+                50u64
+            };
+            m1.merge_chunk(1, 1, None, Some(&[777]), Some(&[0]), Some(&[v1]))
+                .expect("c1");
+            let (_, plan1) = m1.into_mutation(vec![0, 1]);
+            let mut pool = IdBitmapPool::new();
+            let out1 = number_points::mutate_number_points_with_mode(
+                make_two_point_batch(),
+                &plan1,
+                mode,
+                &mut pool,
+            )
+            .expect("apply 1");
+            let dp1 = out1.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+            let starts1 = dp1
+                .column_by_name(consts::START_TIME_UNIX_NANO)
+                .expect("start")
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .expect("ts");
+            let ints1 = dp1
+                .column_by_name(consts::INT_VALUE)
+                .expect("int")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            assert_eq!(starts1.value(0), 55, "mode={mode:?}");
+            assert_eq!(starts1.value(1), 777, "mode={mode:?}");
+            assert_eq!(ints1.value(0), 100, "mode={mode:?}");
+            let expected_v1 = if mode == ValueApplyMode::Replace {
+                999
+            } else {
+                200
+            };
+            assert_eq!(ints1.value(1), expected_v1, "mode={mode:?}");
+
+            // Chunk 0 supplies outputs; chunk 1 omits them.
+            let mut m2 = ChunkMutationMerger::new(2);
+            let v0 = if mode == ValueApplyMode::Replace {
+                888u64
+            } else {
+                25u64
+            };
+            m2.merge_chunk(0, 1, None, Some(&[444]), Some(&[0]), Some(&[v0]))
+                .expect("c0");
+            m2.merge_chunk(1, 1, None, None, None, None).expect("c1");
+            let (_, plan2) = m2.into_mutation(vec![0, 1]);
+            let out2 = number_points::mutate_number_points_with_mode(
+                make_two_point_batch(),
+                &plan2,
+                mode,
+                &mut pool,
+            )
+            .expect("apply 2");
+            let dp2 = out2.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+            let starts2 = dp2
+                .column_by_name(consts::START_TIME_UNIX_NANO)
+                .expect("start")
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .expect("ts");
+            let ints2 = dp2
+                .column_by_name(consts::INT_VALUE)
+                .expect("int")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            assert_eq!(starts2.value(0), 444, "mode={mode:?}");
+            assert_eq!(starts2.value(1), 66, "mode={mode:?}");
+            let expected_v0 = if mode == ValueApplyMode::Replace {
+                888
+            } else {
+                75
+            };
+            assert_eq!(ints2.value(0), expected_v0, "mode={mode:?}");
+            assert_eq!(ints2.value(1), 250, "mode={mode:?}");
+        }
+    }
+
+    /// Scenario: A chunk supplies `value_kind` without `value_bits` (or vice versa).
+    /// Guarantees: `ChunkMutationMerger::merge_chunk` rejects the mismatch immediately instead
+    /// of hiding it across chunks.
+    #[test]
+    fn chunk_merger_rejects_mismatched_value_kind_and_bits_per_chunk() {
+        let mut merger = ChunkMutationMerger::new(2);
+        assert!(
+            merger
+                .merge_chunk(0, 1, None, None, Some(&[0]), None)
+                .is_err()
+        );
+        assert!(
+            merger
+                .merge_chunk(1, 1, None, None, None, Some(&[42]))
+                .is_err()
+        );
     }
 }
