@@ -71,6 +71,7 @@ where
     let mut merged_values = ValueOrRefSet::with_hasher(RandomState::new());
     let mut failures = ConversionFailures::default();
     let mut failed_indexes: [AHashSet<usize>; COUNT] = std::array::from_fn(|_| AHashSet::new());
+    let mut reported_failures = AHashSet::new();
     let track_failures =
         diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
     let distinct_tuples = values
@@ -98,8 +99,11 @@ where
             return None;
         }
         let result = merge(inputs).into_value(|error| {
-            diagnostic_receiver
-                .add_diagnostic_if_enabled(TResult::diagnostic_level(&error), || error.to_string());
+            let level = TResult::diagnostic_level(&error);
+            let message = error.to_string();
+            if reported_failures.insert((level.get_name().to_owned(), message.clone())) {
+                diagnostic_receiver.add_diagnostic_if_enabled(level, || message);
+            }
         });
         match result {
             ValueOrRef::Null => None,

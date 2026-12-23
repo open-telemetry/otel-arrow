@@ -530,6 +530,67 @@ mod tests {
         );
     }
 
+    /// Scenario: One row-wise batch has valid, out-of-range, and zero-length slice tuples, including distinct invalid tuples.
+    /// Guarantees: Only invalid rows become null, valid rows are preserved, and equivalent range errors are reported once.
+    #[test]
+    fn slice_row_bounds_report_distinct_out_of_range_tuples_once() {
+        let records = TestRecords::new().with_values(HashMap::from([
+            (
+                "values".into(),
+                build_dictionary(
+                    vec![Some(0), Some(0), Some(0), Some(0)],
+                    vec![string("abc")],
+                ),
+            ),
+            (
+                "starts".into(),
+                build_dictionary(
+                    vec![Some(0), Some(1), Some(2), Some(1)],
+                    vec![
+                        ValueOrRef::Integer(1),
+                        ValueOrRef::Integer(3),
+                        ValueOrRef::Integer(0),
+                    ],
+                ),
+            ),
+            (
+                "lengths".into(),
+                build_dictionary(
+                    vec![Some(0), Some(0), Some(1), Some(2)],
+                    vec![
+                        ValueOrRef::Integer(1),
+                        ValueOrRef::Integer(0),
+                        ValueOrRef::Integer(2),
+                    ],
+                ),
+            ),
+        ]));
+        let expression = slice(
+            column("values"),
+            Some(column("starts")),
+            Some(column("lengths")),
+        );
+        run_scalar_expression_test_with_state(
+            state(records).with_diagnostic_level(ColumnarEngineDiagnosticLevel::Error),
+            &expression,
+            |result, diagnostics| {
+                assert_rows(
+                    result,
+                    &[string("b"), ValueOrRef::Null, string(""), ValueOrRef::Null],
+                );
+                assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
+                assert_eq!(
+                    "String slice index starts at '3' but target has a length of '3'",
+                    diagnostics[0].get_message()
+                );
+                assert_eq!(
+                    ColumnarEngineDiagnosticLevel::Error,
+                    diagnostics[0].get_diagnostic_level()
+                );
+            },
+        );
+    }
+
     /// Scenario: Several bound tuples reference the same unconvertible Arrow source slot beside an unused bad slot.
     /// Guarantees: Conversion failure produces null rows and one aggregate warning counting only the referenced slot.
     #[test]
@@ -657,5 +718,49 @@ mod tests {
                 assert!(diagnostics.is_empty(), "{diagnostics:?}");
             },
         );
+    }
+
+    /// Scenario: The source dictionary contains nulls, a supported string, and an unsupported integer.
+    /// Guarantees: Null input remains quietly null, supported input is sliced, and only the integer emits a warning.
+    #[test]
+    fn slice_null_and_unsupported_source_values() {
+        let values = build_dictionary(
+            vec![Some(0), Some(1), Some(2), None],
+            vec![ValueOrRef::Null, ValueOrRef::Integer(7), string("abc")],
+        );
+        let expression = slice(column("values"), Some(literal("1")), None);
+        for (level, warning_count) in [
+            (ColumnarEngineDiagnosticLevel::Warn, 1),
+            (ColumnarEngineDiagnosticLevel::Error, 0),
+        ] {
+            let records =
+                TestRecords::new().with_values(HashMap::from([("values".into(), values.clone())]));
+            run_scalar_expression_test_with_state(
+                state(records).with_diagnostic_level(level),
+                &expression,
+                |result, diagnostics| {
+                    assert_rows(
+                        result,
+                        &[
+                            ValueOrRef::Null,
+                            ValueOrRef::Null,
+                            string("bc"),
+                            ValueOrRef::Null,
+                        ],
+                    );
+                    assert_eq!(warning_count, diagnostics.len(), "{diagnostics:?}");
+                    if let [warning] = diagnostics {
+                        assert_eq!(
+                            ColumnarEngineDiagnosticLevel::Warn,
+                            warning.get_diagnostic_level()
+                        );
+                        assert_eq!(
+                            "Cannot take a slice of 'Integer' input",
+                            warning.get_message()
+                        );
+                    }
+                },
+            );
+        }
     }
 }

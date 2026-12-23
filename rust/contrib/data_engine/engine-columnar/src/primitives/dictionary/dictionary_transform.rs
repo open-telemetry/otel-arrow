@@ -551,9 +551,14 @@ pub(crate) fn report_referenced_comparison_failures<
     if !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn) {
         return;
     }
-    report_referenced_evaluation_failures(diagnostic_receiver, keys, value_count, failures, |_| {
-        ColumnarEngineDiagnosticLevel::Warn
-    });
+    report_referenced_evaluation_failures(
+        diagnostic_receiver,
+        keys,
+        value_count,
+        failures,
+        ColumnarEngineDiagnosticLevel::Warn,
+        |_| ColumnarEngineDiagnosticLevel::Warn,
+    );
 }
 
 fn report_referenced_evaluation_failures<
@@ -565,9 +570,11 @@ fn report_referenced_evaluation_failures<
     keys: impl Iterator<Item = Option<usize>>,
     value_count: usize,
     failures: Vec<IndexedFailure<TError>>,
+    max_diagnostic_level: ColumnarEngineDiagnosticLevel,
     diagnostic_level: impl Fn(&TError) -> ColumnarEngineDiagnosticLevel,
 ) {
-    if failures.is_empty() {
+    if failures.is_empty() || !diagnostic_receiver.is_diagnostic_level_enabled(max_diagnostic_level)
+    {
         return;
     }
     if let [failure] = failures.as_slice() {
@@ -703,6 +710,7 @@ where
         keys.iter().map(|key| key.map(|key| key.as_usize())),
         value_count,
         outcome.failures,
+        TResult::MAX_DIAGNOSTIC_LEVEL,
         TResult::diagnostic_level,
     );
     let (mut transformed_values, value_index_lookup) = outcome.output;
@@ -844,6 +852,7 @@ where
         keys.iter().map(|key| key.map(usize::from)),
         value_count,
         outcome.failures,
+        TResult::MAX_DIAGNOSTIC_LEVEL,
         TResult::diagnostic_level,
     );
     let (mut transformed_values, value_index_lookup) = outcome.output;
