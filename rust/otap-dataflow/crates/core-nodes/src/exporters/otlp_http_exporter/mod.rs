@@ -1515,7 +1515,7 @@ impl HttpClientPool {
         let cancel = CancellationToken::new();
         let stopped = cancel.clone();
         // reqwest's platform verifier may read the native trust store.
-        // Keep that blocking I/O off the pipeline core, with only one
+        // Keep that blocking I/O off the pipeline thread, with only one
         // bounded pool-construction job active per exporter.
         let handle =
             tokio::task::spawn_blocking(move || -> Result<Vec<Client>, HttpClientError> {
