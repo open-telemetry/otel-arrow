@@ -3437,6 +3437,10 @@ async fn consensus_disconnect_does_not_nack_completed_ack() {
     assert_eq!(receipt.wait_for_outcome().await, TrackedPublishOutcome::Ack);
 }
 
+/// Scenario: A `BalancedOnly` topic is inspected before any group subscribes, after subscribing
+/// and publishing two messages, and after receiving one message.
+/// Guarantees: Unsubscribed topics report no groups, balanced subscriptions return `None` for
+/// broadcast unread, and `queue_depth` tracks buffered vs consumed messages accurately.
 #[tokio::test]
 async fn topic_metrics_snapshot_reports_balanced_queue_depth_and_capacity() {
     let broker = TopicBroker::<u64>::new();
@@ -3477,6 +3481,10 @@ async fn topic_metrics_snapshot_reports_balanced_queue_depth_and_capacity() {
     assert_eq!(after_recv.balanced_groups[0].capacity, 3);
 }
 
+/// Scenario: Fast and slow subscribers read from a 3-capacity (4-slot aligned) `BroadcastOnly`
+/// ring while 6 messages are published, causing the slow subscriber to lag.
+/// Guarantees: `retained_messages` stays occupied after fast consumption, and each subscriber's
+/// `broadcast_unread_messages` tracks its own cursor and remaining retained messages after lag.
 #[tokio::test]
 async fn topic_metrics_snapshot_and_unread_track_broadcast_retention_and_lag() {
     let broker = TopicBroker::<u64>::new();
@@ -3543,6 +3551,9 @@ async fn topic_metrics_snapshot_and_unread_track_broadcast_retention_and_lag() {
     assert_eq!(slow_sub.broadcast_unread_messages(), Some(3));
 }
 
+/// Scenario: A subscriber on a 2-slot `BroadcastOnly` topic with `on_lag: Disconnect` falls
+/// behind 4 published messages and observes `RecvItem::Lagged`.
+/// Guarantees: After lag disconnection, `broadcast_unread_messages` reports `Some(0)`.
 #[tokio::test]
 async fn broadcast_disconnect_on_lag_reports_zero_unread_after_lag() {
     let broker = TopicBroker::<u64>::new();
@@ -3571,6 +3582,10 @@ async fn broadcast_disconnect_on_lag_reports_zero_unread_after_lag() {
     assert_eq!(sub.broadcast_unread_messages(), Some(0));
 }
 
+/// Scenario: A `Mixed` topic has two independent balanced consumer groups (`g1` consuming, `g2`
+/// idle) alongside a broadcast ring.
+/// Guarantees: `metrics_snapshot` reports each balanced group's `queue_depth` and `capacity`
+/// independently while sharing the broadcast ring retention snapshot.
 #[tokio::test]
 async fn mixed_topic_metrics_snapshot_reports_all_balanced_groups_and_broadcast_ring() {
     let broker = TopicBroker::<u64>::new();
@@ -3632,6 +3647,10 @@ async fn mixed_topic_metrics_snapshot_reports_all_balanced_groups_and_broadcast_
     assert_eq!(ring.capacity, 4);
 }
 
+/// Scenario: `FastBroadcastRing` sequences are reserved out of order, committed out of order,
+/// and reserved past ring capacity (wrapping) without immediate commits.
+/// Guarantees: Uncommitted reservations are excluded from `retained_messages` and
+/// `unread_messages_from`, wrapping reservations advance the lower bound without underflow.
 #[test]
 fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
     let ring = FastBroadcastRing::<u64>::new(4);
@@ -3684,6 +3703,10 @@ fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
     assert_eq!(ring.unread_messages_from(1, false), 4);
 }
 
+/// Scenario: Sequence 1 is reserved and left uncommitted while sequences 2..=12 are reserved
+/// and committed in a 4-slot ring, followed by a late `commit_slot(1)` call.
+/// Guarantees: Evicted pending reservations are pruned from `pending`, `commit_slot(1)` returns
+/// `false`, and `unread_messages_from` remains bounded and accurate without slot scans.
 #[test]
 fn broadcast_ring_evicted_reservation_pruned_and_late_commit_safe() {
     let ring = FastBroadcastRing::<u64>::new(4);
@@ -3711,6 +3734,10 @@ fn broadcast_ring_evicted_reservation_pruned_and_late_commit_safe() {
     assert_eq!(ring.unread_messages_from(1, false), 4);
 }
 
+/// Scenario: A 2-slot ring interleaves pending reservations and commits across ring wraps
+/// (seq 1 pending, 2 committed, 3/4 reserved, 3 committed, 5 reserved, 4 committed).
+/// Guarantees: Each `unread_messages_from` snapshot sees one atomic window and never
+/// double-counts slots from different ring generations.
 #[test]
 fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
     let ring = FastBroadcastRing::<u64>::new(2);
@@ -3945,6 +3972,9 @@ async fn broadcast_unread_returns_zero_when_lagged_under_disconnect_policy() {
     assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
 }
 
+/// Scenario: Three messages are published to a broadcast subscriber that receives each via
+/// `recv_delivery()` and holds the `Delivery` permit before calling `commit()`.
+/// Guarantees: Unread exclusion starts as soon as a delivery is permitted, not when committed.
 #[tokio::test]
 async fn broadcast_unread_excludes_in_flight_permitted_delivery() {
     let broker = TopicBroker::<u64>::new();

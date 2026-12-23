@@ -1336,6 +1336,10 @@ mod tests {
         });
     }
 
+    /// Scenario: A broadcast `topic_receiver` forwards one message into a full capacity-1 downstream
+    /// channel, holds a second message in `pending_forward`, and leaves two more unread in the ring.
+    /// Guarantees: `CollectTelemetry` reports `topic.broadcast.subscriber.unread.messages == 2`,
+    /// excluding both downstream-delivered and in-flight `pending_forward` messages.
     #[test]
     fn broadcast_receiver_reports_unread_messages_on_collect_telemetry() {
         let rt = setup_test_runtime();
@@ -1490,6 +1494,10 @@ mod tests {
         });
     }
 
+    /// Scenario: A broadcast `topic_receiver` with `on_lag: Disconnect` falls behind a 2-slot
+    /// ring after 4 publishes, causing its subscription to lag-disconnect and terminate naturally.
+    /// Guarantees: The receiver exits cleanly and emits a terminal `topic.broadcast.subscriber`
+    /// snapshot with `unread.messages == 0`.
     #[test]
     fn broadcast_receiver_emits_zero_unread_terminal_snapshot_on_disconnect() {
         let rt = setup_test_runtime();
