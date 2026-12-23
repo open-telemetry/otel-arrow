@@ -82,6 +82,12 @@ fn build_wasip2_guest(env_var: &str, plugin_dir: &str, artifact_name: &str) -> P
     let toolchain = std::env::var("WASIP2_TOOLCHAIN").unwrap_or_else(|_| "stable".into());
     let status = Command::new("rustup")
         .current_dir(&crate_dir)
+        // Host coverage flags and wrappers must not instrument the WASM
+        // guest, whose target does not provide the profiler runtime.
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .args([
             "run",
             &toolchain,
