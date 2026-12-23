@@ -1046,6 +1046,27 @@ mod tests {
         use otel_arrow_dfe_telemetry::event::{ObservedEvent, ObservedEventReporter};
         use otel_arrow_dfe_telemetry::tracing_init::{ProviderSetup, TracingSetup};
 
+        // Parallel lifecycle tests use the same tracing callsites. A thread-local
+        // subscriber does not isolate their process-wide interest cache.
+        const CHILD: &str = "OTAP_SCOPE_LOG_IDENTITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "extension::scope::host::tests::provider_logs_carry_declaration_identity_for_duplicate_ids",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated provider log test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "isolated provider log test: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let telemetry = InternalTelemetrySystem::default();
         let registry = telemetry.registry();
         let controller = ControllerContext::new(registry.clone());
