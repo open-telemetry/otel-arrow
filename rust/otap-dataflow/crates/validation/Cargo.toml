@@ -52,6 +52,7 @@ akv-database-bindings = [
 ]
 crypto-default = ["crypto-ring"]
 crypto-ring = [
+    "testcontainers/ring",
     "otel-arrow-dfe-admin-api/crypto-ring",
     "otel-arrow-dfe-contrib-extensions?/crypto-ring",
     "otel-arrow-dfe-contrib-nodes?/crypto-ring",
@@ -61,6 +62,7 @@ crypto-ring = [
     "otel-arrow-dfe-otap/crypto-ring",
 ]
 crypto-aws-lc = [
+    "testcontainers/aws-lc-rs",
     "otel-arrow-dfe-admin-api/crypto-aws-lc",
     "otel-arrow-dfe-contrib-extensions?/crypto-aws-lc",
     "otel-arrow-dfe-contrib-nodes?/crypto-aws-lc",
