@@ -3182,18 +3182,26 @@ async fn dispatch_signal_shutdown(request_shutdown: ShutdownRequest) {
 /// A plain thread is used instead of `spawn_blocking` because dropping the
 /// listener runtime would wait for blocking tasks, stalling controller teardown.
 /// The thread is detached; the request itself is bounded by the shutdown deadline.
+/// If the thread cannot be started, the request runs inline so shutdown still
+/// begins, at the cost of delaying a second signal until it returns.
 async fn request_shutdown_on_worker(
     request_shutdown: ShutdownRequest,
 ) -> Result<(), ControlPlaneError> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let _detached = thread::Builder::new()
+    let worker_request = Arc::clone(&request_shutdown);
+    if let Err(error) = thread::Builder::new()
         .name("os-signal-shutdown".into())
         .spawn(move || {
-            let _ = result_tx.send(request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS));
+            let _ = result_tx.send(worker_request(SIGNAL_SHUTDOWN_TIMEOUT_SECS));
         })
-        .map_err(|error| ControlPlaneError::Internal {
-            message: format!("failed to start signal shutdown thread: {error}"),
-        })?;
+    {
+        otel_warn!(
+            "shutdown.signal_dispatch_inline",
+            error = %error,
+            message = "Failed to start signal shutdown thread; requesting shutdown on the listener thread"
+        );
+        return request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS);
+    }
     result_rx.await.unwrap_or_else(|_| {
         Err(ControlPlaneError::Internal {
             message: "signal shutdown thread exited without a result".to_owned(),
@@ -7015,6 +7023,8 @@ groups:
                     request_shutdown,
                     &listener_cancellation,
                 ));
+                // Report only after runtime teardown, which production also waits for.
+                drop(rt);
                 let _ = exit_tx.send(result);
             });
             let blocked = Self {
@@ -7049,6 +7059,9 @@ groups:
         fn drop(&mut self) {
             self.cancellation.cancel();
             drop(self.release_dispatch.take());
+            // A second signal also ends the listener, so cleanup cannot hang if
+            // cancellation regresses.
+            let _ = self.signals.send("SIGTERM");
             if let Some(listener) = self.listener.take() {
                 let joined = listener.join();
                 if !thread::panicking() {
