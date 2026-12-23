@@ -9280,9 +9280,9 @@ dependencies = [
 
 [[package]]
 name = "prometheus-expfmt"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7aeaef8251c1479676732a1d1800ad1e3738063cbdbad992ffca247300548b6"
+checksum = "e5b9b15fcd3a357f977f3a30ed76e6abfc8a8c5e7bb1ba6d0537c15a169bdb9e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

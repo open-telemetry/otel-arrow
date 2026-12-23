@@ -98,10 +98,9 @@ arrow-array = { version = "59.3" }
 arrow-cast = { version = "59.3" }
 arrow-ord = { version = "59.3" }
 arrow-select = { version = "59.3" }
-# prometheus-expfmt 0.2.0 accepts Arrow >=59, <61 (prometheus/scrape.rs#82) and exposes
-# arrow_array::RecordBatch in its public API. Keep arrow-* aligned on 59.x in Cargo.lock when
-# updating dependencies until this workspace moves to Arrow 60, or RecordBatch types diverge.
-prometheus-expfmt = { version = "0.2.0", default-features = false, features = ["arrow"] }
+# prometheus-expfmt 0.3.0 pins Arrow 59 (prometheus/scrape.rs#112) and exposes
+# arrow_array::RecordBatch in its public API; align versions when upgrading Arrow.
+prometheus-expfmt = { version = "0.3.0", default-features = false, features = ["arrow"] }
 wasmtime = { version = "48.0.11", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
 wasmtime-wasi = { version = "48.0.11", default-features = false, features = ["p3"] }
 wat = "1.262.0"
