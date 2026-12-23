@@ -598,6 +598,9 @@ pub(super) struct ControllerRuntimeState {
     pub(super) active_instances: usize,
     /// Whether engine-wide shutdown has been accepted and closed new launch admission.
     pub(super) global_shutdown_requested: bool,
+    /// Exit reports outlive runtime compaction and pipeline deletion. Admission is
+    /// closed, so at most one result per instance in the shutdown snapshot is kept.
+    pub(super) global_shutdown_exits: HashMap<DeployedPipelineKey, Result<(), String>>,
     /// The deadline for the global shutdown, if requested.
     pub(super) global_shutdown_deadline: Option<Instant>,
     /// Full producer queues awaiting another shutdown send, at most one per instance.
@@ -660,6 +663,19 @@ impl ControllerRuntimeState {
                 !(key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
                     && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID)
             })
+    }
+
+    /// Claim once under the registration lock; dispatch and retry outside it.
+    pub(super) fn take_shutdown_sender(
+        &mut self,
+        key: &DeployedPipelineKey,
+    ) -> Option<Arc<dyn PipelineAdminSender>> {
+        self.producer_shutdown_retries.remove(key).or_else(|| {
+            self.runtime_instances
+                .get_mut(key)
+                .filter(|instance| matches!(instance.lifecycle, RuntimeInstanceLifecycle::Active))
+                .and_then(|instance| instance.control_sender.take())
+        })
     }
 
     /// Automatic drain must also wait for scheduled recovery, even while a rollout owns it.

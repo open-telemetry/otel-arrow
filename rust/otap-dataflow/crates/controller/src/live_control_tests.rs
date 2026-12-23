@@ -13660,3 +13660,185 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
 }
+
+/// Scenario: the first producer drops its control receiver before reporting its exit.
+/// Guarantees: dispatch signals the next producer before waiting and reports the terminal outcome, not the channel error.
+#[test]
+fn global_shutdown_reconciles_exit_after_channel_closes() {
+    for exit in [
+        RuntimeInstanceExit::Success,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    ] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        let receiver =
+            register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+        drop(receiver);
+        let other = deployed_key("g1", "p2", 0, 0);
+        let (sender, received) = notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            other.clone(),
+            sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let (started, waiting) = std_mpsc::channel();
+        runtime
+            .state
+            .lock()
+            .expect("state")
+            .shutdown_exit_wait_started = Some(started);
+        let (result, signaled) = thread::scope(|scope| {
+            let dispatch = scope.spawn(|| runtime.request_shutdown_all(60));
+            let wait = waiting.recv_timeout(Duration::from_secs(30));
+            let signaled = received.try_recv();
+            runtime.note_instance_exit(key, exit.clone());
+            runtime.note_instance_exit(other, RuntimeInstanceExit::Success);
+            let result = dispatch.join().expect("shutdown dispatch");
+            assert!(runtime.wait_for_global_shutdown_completion());
+            let _ = wait.expect("shutdown must wait for the pending exit");
+            (result, signaled)
+        });
+        assert_eq!(signaled.as_deref(), Ok("global shutdown"));
+        match exit {
+            RuntimeInstanceExit::Success => result.expect("closed channel followed by clean exit"),
+            RuntimeInstanceExit::Error(error) => {
+                let Err(ControlPlaneError::Internal { message }) = result else {
+                    panic!("expected producer failure: {result:?}");
+                };
+                assert!(message.contains(&error.message), "{message}");
+            }
+        }
+    }
+}
+
+/// Scenario: the control channel closes without an exit report by the original completion deadline.
+/// Guarantees: dispatch reports a timeout instead of accepting closure or starting a new wait budget.
+#[test]
+fn global_shutdown_times_out_on_closed_channel_without_exit() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    let receiver =
+        register_runtime_instance(&runtime, "g1", "p1", 0, 0, RuntimeInstanceLifecycle::Active);
+    drop(receiver);
+    runtime
+        .state
+        .lock()
+        .expect("state")
+        .global_shutdown_deadline = Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+
+    let result = runtime.request_shutdown_all(60);
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    let Err(ControlPlaneError::Internal { message }) = result else {
+        panic!("expected shutdown timeout: {result:?}");
+    };
+    assert!(
+        message.contains("timed out waiting for pipeline g1:p1"),
+        "{message}"
+    );
+}
+
+/// Scenario: a pipeline is deleted after failed-exit bookkeeping but before shutdown observes the closed channel.
+/// Guarantees: deleting the runtime record cannot hide the producer's failure from the shutdown caller.
+#[test]
+fn global_shutdown_preserves_failed_exit_across_deletion() {
+    struct DeletingSender(std::sync::Weak<ControllerRuntime<()>>);
+    impl PipelineAdminSender for DeletingSender {
+        fn try_send_shutdown(&self, _: Instant, _: String) -> Result<(), EngineError> {
+            let runtime = self.0.upgrade().expect("controller still running");
+            runtime.note_instance_exit(
+                deployed_key("g1", "p1", 0, 0),
+                RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+            );
+            assert_eq!(
+                runtime
+                    .request_delete_pipeline("g1", "p1", 5)
+                    .expect("delete stopped pipeline")
+                    .state,
+                "succeeded"
+            );
+            Err(EngineError::ChannelSendError {
+                error: "receiver dropped".into(),
+                closed: true,
+            })
+        }
+    }
+    let runtime = test_runtime(&engine_config_with_pipeline(simple_pipeline_yaml()));
+    register_runtime_instance_with_sender(
+        &runtime,
+        deployed_key("g1", "p1", 0, 0),
+        Arc::new(DeletingSender(Arc::downgrade(&runtime))),
+        RuntimeInstanceLifecycle::Active,
+    );
+    let result = runtime.request_shutdown_all(60);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    let Err(ControlPlaneError::Internal { message }) = result else {
+        panic!("expected deleted producer's failure: {result:?}");
+    };
+    assert!(message.contains("producer failed"), "{message}");
+}
+
+/// Scenario: a producer exits during shutdown dispatch without a rollout retaining its record.
+/// Guarantees: a clean exit satisfies the request, but a failed exit reaches the caller without skipping other producers.
+#[test]
+fn global_shutdown_preserves_exit_outcome_during_send() {
+    struct ExitingSender {
+        runtime: std::sync::Weak<ControllerRuntime<()>>,
+        key: DeployedPipelineKey,
+        exit: RuntimeInstanceExit,
+    }
+    impl PipelineAdminSender for ExitingSender {
+        fn try_send_shutdown(&self, _: Instant, _: String) -> Result<(), EngineError> {
+            self.runtime
+                .upgrade()
+                .expect("controller still running")
+                .note_instance_exit(self.key.clone(), self.exit.clone());
+            Err(EngineError::RuntimeMsgError {
+                error: "channel closed after exit".into(),
+            })
+        }
+    }
+    for exit in [
+        RuntimeInstanceExit::Success,
+        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime("producer failed".into())),
+    ] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        register_runtime_instance_with_sender(
+            &runtime,
+            key.clone(),
+            Arc::new(ExitingSender {
+                runtime: Arc::downgrade(&runtime),
+                key,
+                exit: exit.clone(),
+            }),
+            RuntimeInstanceLifecycle::Active,
+        );
+        let other = deployed_key("g1", "p2", 0, 0);
+        let (sender, received) = notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            other.clone(),
+            sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let result = runtime.request_shutdown_all(60);
+        runtime.note_instance_exit(other, RuntimeInstanceExit::Success);
+        assert!(runtime.wait_for_global_shutdown_completion());
+        assert_eq!(received.try_recv().as_deref(), Ok("global shutdown"));
+        assert!(runtime.all_instances_exited());
+        match exit {
+            RuntimeInstanceExit::Success => {
+                result.expect("a clean exit satisfies the shutdown request");
+                assert!(runtime.take_runtime_error().is_none());
+            }
+            RuntimeInstanceExit::Error(error) => {
+                let Err(ControlPlaneError::Internal { message }) = result else {
+                    panic!("dispatch must report the failed exit: {result:?}");
+                };
+                assert!(message.contains(&error.message), "{message}");
+            }
+        }
+    }
+}
