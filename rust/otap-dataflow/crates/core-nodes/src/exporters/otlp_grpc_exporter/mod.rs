@@ -3459,12 +3459,15 @@ mod tests {
         let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
         let _ = metrics_rx; // not inspected in this test
 
-        // Start the mock server.
+        // Start the mock server. The listener is bound before the exporter
+        // sends anything, so the first export always finds the server.
         let listening_addr: SocketAddr = format!("{grpc_addr}:{grpc_port}").parse().unwrap();
+        let tcp_listener = tokio_rt
+            .block_on(TcpListener::bind(listening_addr))
+            .expect("failed to bind mock server");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_handle = tokio_rt.spawn(async move {
-            let tcp_listener = TcpListener::bind(listening_addr).await.unwrap();
             let tcp_stream = TcpListenerStream::new(tcp_listener);
             Server::builder()
                 .add_service(LogsServiceServer::new(mock_service))
@@ -3502,9 +3505,6 @@ mod tests {
             shutdown_tx: tokio::sync::oneshot::Sender<()>,
         ) -> ExportOutcome {
             use prost::Message;
-
-            // Give the server a moment to bind.
-            tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Send a logs payload.
             let req = ExportLogsServiceRequest::default();
@@ -3637,8 +3637,9 @@ mod tests {
         );
     }
 
-    /// Guarantees: a response without a partial-success field, or with zero
-    /// rejected items, is a full success.
+    /// Scenario: logs, metrics, and traces return successful responses that
+    /// either omit the partial-success field or report zero rejected items.
+    /// Guarantees: each response is classified as a full success.
     #[test]
     fn export_outcome_treats_zero_or_absent_rejections_as_success() {
         assert!(export_outcome(logs_response(None)).is_ok());
@@ -3649,7 +3650,9 @@ mod tests {
         assert!(export_outcome(traces_response(Some((0, "warning")))).is_ok());
     }
 
-    /// Guarantees: a failed call keeps its status-based classification.
+    /// Scenario: the export call fails with an `UNAVAILABLE` status.
+    /// Guarantees: the failure keeps its status-based error type and status
+    /// code, rather than being treated as a partial rejection.
     #[test]
     fn export_outcome_classifies_failed_calls_by_status() {
         let result: Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> =
@@ -3663,10 +3666,11 @@ mod tests {
         }
     }
 
-    /// Guarantees: when the backend accepts the request but rejects some items,
-    /// the exporter does not acknowledge the request. It sends a permanent NACK,
-    /// because OTLP forbids retrying partial success, and the reason carries the
-    /// rejected count.
+    /// Scenario: a mock logs backend accepts the export but reports two
+    /// rejected log records with a server message.
+    /// Guarantees: the exporter does not acknowledge the request. It sends a
+    /// permanent NACK, because OTLP forbids retrying partial success, and the
+    /// reason carries the server message and the rejected count.
     #[test]
     fn test_partial_rejection_produces_permanent_nack() {
         use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess;
@@ -3688,8 +3692,9 @@ mod tests {
         }
     }
 
-    /// Guarantees: a partial-success field with zero rejected items is
-    /// acknowledged.
+    /// Scenario: a mock logs backend accepts the export and returns a
+    /// partial-success field with zero rejected items and a warning message.
+    /// Guarantees: the exporter acknowledges the request.
     #[test]
     fn test_zero_rejected_partial_success_is_acked() {
         use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess;
