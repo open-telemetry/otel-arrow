@@ -793,7 +793,11 @@ impl EntityRegistry {
     /// Every call creates a distinct entity with a fresh uid. Entities are
     /// never deduplicated or looked up by attribute values. The caller owns
     /// the entity and holds a reference on it.
-    pub fn register<E: Entity>(&self, entity: E, extra_scope: &[KeyValue]) -> EntityKey;
+    pub fn register<E: Entity>(
+        &self,
+        entity: E,
+        extra_scope: &[ScopeAttribute],
+    ) -> EntityKey;
 
     /// Releases the owner's reference once. Later calls with the same key do
     /// nothing. The entity is removed when its last reference is released.
@@ -819,16 +823,19 @@ impl EntityRegistry {
   once at registration and cached.
 - `extra_scope` carries additional scope attributes for this entity only, such
   as the `custom` map of user-configured node attributes. They are not projected
-  onto other entities.
+  onto other entities. Their keys are static, so names that are only known at
+  runtime go inside a map value.
 - A registration is rejected when it reaches two different targets of one type,
   when an `extra_scope` key collides with another scope attribute of the entity,
-  or when a relationship target is not registered. Rejecting it means a panic in
-  debug builds and tests. Release builds log an error and still register the
-  entity:
-  - Of two targets of one type, only the first is projected. Both relationships
-    and their references are kept.
+  when a relationship target is not registered, or when the declaration does not
+  allow the target's type. Rejecting it means a panic in debug builds and tests.
+  Release builds log an error and still register the entity:
+  - Of two targets of one type, only the first is projected, and nothing that is
+    reached only through the other one. A target of the entity's own type is not
+    projected either. The relationships and their references are kept.
   - A colliding `extra_scope` key is left out.
   - A relationship to an unregistered target is dropped and holds no reference.
+  - A target of a type that is not declared is kept and projected.
 - The `id` of a channel is `hyperedge:<hash>` for pdata channels,
   `<node>:control` for the control channel of a node, and
   `extension:<extension>:control` for the control channel of an extension.
