@@ -3189,17 +3189,13 @@ async fn request_shutdown_on_worker(
 ) -> Result<(), ControlPlaneError> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let worker_request = Arc::clone(&request_shutdown);
-    if let Err(error) = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("os-signal-shutdown".into())
         .spawn(move || {
             let _ = result_tx.send(worker_request(SIGNAL_SHUTDOWN_TIMEOUT_SECS));
-        })
-    {
-        otel_warn!(
-            "shutdown.signal_dispatch_inline",
-            error = %error,
-            message = "Failed to start signal shutdown thread; requesting shutdown on the listener thread"
-        );
+        });
+    if spawned.is_err() {
+        // The caller logs the outcome of the inline request.
         return request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS);
     }
     result_rx.await.unwrap_or_else(|_| {
