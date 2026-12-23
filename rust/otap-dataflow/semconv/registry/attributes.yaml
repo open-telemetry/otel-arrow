@@ -2690,7 +2690,7 @@ attributes:
 - key: warning
   type: string
   stability: development
-  brief: The warning message recorded by OTAP Dataflow internal telemetry.
+  brief: The bounded warning category recorded by OTAP Dataflow internal telemetry.
 - key: watching_parent
   type: string
   stability: development

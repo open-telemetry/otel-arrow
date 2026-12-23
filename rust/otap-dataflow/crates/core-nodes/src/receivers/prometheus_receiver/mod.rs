@@ -39,8 +39,8 @@ use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use prometheus_expfmt::arrow::{ArrowDecoder, DecodeOptions, OtapMetricRecords};
 use prometheus_expfmt::format::{
-    DEFAULT_SCRAPE_PROTOCOLS, EscapingScheme, ResolvedScrapeFormat, ScrapeProtocol, accept_header,
-    resolve_scrape_format,
+    DEFAULT_SCRAPE_PROTOCOLS, EscapingScheme, ResolvedScrapeFormat, ScrapeFormatWarning,
+    ScrapeProtocol, accept_header, resolve_scrape_format,
 };
 use reqwest::Url;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -262,6 +262,18 @@ pub(crate) fn build_accept_header(enable_open_metrics: bool) -> String {
         ]
     };
     accept_header(protocols, EscapingScheme::AllowUtf8)
+}
+
+/// Maps a [`ScrapeFormatWarning`] to a bounded, low-cardinality category so fallback telemetry
+/// never logs raw `Content-Type` header values returned by scrape targets.
+fn scrape_format_warning_category(warning: &ScrapeFormatWarning) -> &'static str {
+    match warning {
+        ScrapeFormatWarning::BlankContentType { .. } => "blank_content_type",
+        ScrapeFormatWarning::UnparsableContentType { .. } => "unparsable_content_type",
+        ScrapeFormatWarning::OpenMetrics2Disabled { .. } => "openmetrics2_disabled",
+        ScrapeFormatWarning::UnsupportedContentType { .. } => "unsupported_content_type",
+        _ => "unknown",
+    }
 }
 
 /// Determines the exposition [`prometheus_expfmt::format::Format`] from an HTTP `Content-Type`
@@ -632,8 +644,8 @@ impl TargetScraper {
         if let Some(warning) = resolved.warning {
             otel_warn!(
                 "prometheus_receiver.content_type_fallback",
-                target = target_url.as_str(),
-                warning = warning.to_string(),
+                target = target_instance_id(target_url),
+                warning = scrape_format_warning_category(&warning),
                 message = "falling back to Prometheus text 0.0.4 after Content-Type warning"
             );
         }
@@ -1890,11 +1902,48 @@ mod tests {
             assert!(resolved.warning.is_none(), "header={header}");
         }
 
-        for missing_or_unknown in [None, Some(""), Some("application/json")] {
-            let resolved = resolve_response_format(missing_or_unknown);
+        for (missing_or_unknown, enable_om2, expected_category) in [
+            (None, true, "blank_content_type"),
+            (Some(""), true, "blank_content_type"),
+            (
+                Some("text/plain; badparam"),
+                true,
+                "unparsable_content_type",
+            ),
+            (
+                Some("application/openmetrics-text; version=2.0.0; secret=tok"),
+                false,
+                "openmetrics2_disabled",
+            ),
+            (
+                Some("application/json; secret=tok"),
+                true,
+                "unsupported_content_type",
+            ),
+        ] {
+            let resolved = if enable_om2 {
+                resolve_response_format(missing_or_unknown)
+            } else {
+                resolve_scrape_format(
+                    missing_or_unknown,
+                    Some(ScrapeProtocol::PrometheusText0_0_4),
+                    false,
+                )
+                .expect("fallback protocol prevents errors")
+            };
             assert_eq!(resolved.format, Format::TEXT);
-            assert!(resolved.warning.is_some(), "header={missing_or_unknown:?}");
+            let warning = resolved
+                .warning
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected warning for header={missing_or_unknown:?}"));
+            let category = scrape_format_warning_category(warning);
+            assert_eq!(category, expected_category, "header={missing_or_unknown:?}");
+            assert!(!category.contains("tok"));
         }
+
+        let url_with_secret =
+            Url::parse("https://user:pass@127.0.0.1:9090/metrics?token=secret").expect("valid url");
+        assert_eq!(target_instance_id(&url_with_secret), "127.0.0.1:9090");
     }
 
     /// Scenario: a target serves an OpenMetrics 2.0 payload with a counter (`st@`) and an integer
