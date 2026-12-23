@@ -127,13 +127,14 @@ see "Deferred to later phases" for what a real limits design still owes.
   - `epoch` (opt-in): enables Wasmtime epoch interruption driven by one
     process-wide lazy background ticker thread (`10 ms` tick interval) shared
     across active epoch-guarded engines and stopped when the last one drops.
-    On each tick, a running guest yields cooperatively to the pipeline's
-    Tokio runtime (`tokio::task::yield_now`) so Ack/Nack handling, telemetry
-    timers, I/O, and shutdown keep making progress on the core thread; once
-    the 30-second guest-call deadline expires, the callback interrupts the
-    guest with `Trap::Interrupt`. Avoids fuel codegen overhead for
-    compute-heavy plugins, trading deterministic instruction counts for
-    coarse wall-clock bounds and one shared ticker thread.
+    After an initial 10-20 ms slice (so fast batches never yield spuriously on
+    a tick boundary), a still-running guest yields cooperatively to the
+    pipeline's Tokio runtime (`tokio::task::yield_now`) every 10 ms tick so
+    Ack/Nack handling, telemetry timers, I/O, and shutdown keep making progress
+    on the core thread; once the 30-second guest-call deadline expires, the
+    callback interrupts the guest with `Trap::Interrupt`. Avoids fuel codegen
+    overhead for compute-heavy plugins, trading deterministic instruction counts
+    for coarse wall-clock bounds and one shared ticker thread.
   - Neither guard can preempt synchronous native host kernels. Prefer `fuel`
     for deterministic instruction limits with zero background threads; opt
     into `epoch` for compute-heavy plugins where fuel codegen or compile

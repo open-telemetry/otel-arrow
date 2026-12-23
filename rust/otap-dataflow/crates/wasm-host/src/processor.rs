@@ -145,9 +145,24 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 
 /// Interval at which the background epoch ticker advances the engine epoch.
 const EPOCH_TICK_INTERVAL_MS: u64 = 10;
-/// Epoch ticks between cooperative async yields to the pipeline executor under
-/// [`ExecutionGuard::Epoch`].
+/// Initial epoch ticks before the first cooperative yield on a guest call.
+///
+/// Using 2 ticks (10-20 ms with a 10 ms shared ticker) ensures normal sub-10 ms
+/// calls never hit `epoch_deadline_callback`, allocate a yield future, or
+/// suspend their fiber simply for straddling a global tick boundary.
+const EPOCH_INITIAL_YIELD_TICKS: u64 = 2;
+/// Epoch ticks between subsequent cooperative async yields once a guest call
+/// runs past its initial slice under [`ExecutionGuard::Epoch`].
 const EPOCH_YIELD_INTERVAL_TICKS: u64 = 1;
+
+/// Initial epoch deadline ticks for one guest call.
+fn initial_epoch_deadline_ticks(timeout: Duration) -> u64 {
+    if timeout <= Duration::from_millis(EPOCH_TICK_INTERVAL_MS) {
+        EPOCH_YIELD_INTERVAL_TICKS
+    } else {
+        EPOCH_INITIAL_YIELD_TICKS
+    }
+}
 
 /// Mechanism used by Wasmtime to interrupt runaway guest execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -696,7 +711,7 @@ impl WasmProcessor {
             ExecutionGuard::Fuel => store.set_fuel(GUEST_FUEL_PER_CALL),
             ExecutionGuard::Epoch => {
                 store.data_mut().arm_epoch_deadline(guest_call_timeout);
-                store.set_epoch_deadline(EPOCH_YIELD_INTERVAL_TICKS);
+                store.set_epoch_deadline(initial_epoch_deadline_ticks(guest_call_timeout));
                 Ok(())
             }
         }
@@ -1166,6 +1181,11 @@ mod tests {
         state.arm_epoch_deadline_at(t0, Duration::MAX);
         assert!(!state.epoch_deadline_expired(t0));
         assert!(!state.epoch_deadline_expired(t0 + Duration::from_secs(3600)));
+
+        assert_eq!(initial_epoch_deadline_ticks(Duration::ZERO), 1);
+        assert_eq!(initial_epoch_deadline_ticks(Duration::from_millis(10)), 1);
+        assert_eq!(initial_epoch_deadline_ticks(Duration::from_millis(11)), 2);
+        assert_eq!(initial_epoch_deadline_ticks(GUEST_CALL_TIMEOUT), 2);
     }
 
     /// RAII guard that kills and reaps a watchdog child process if it is still
