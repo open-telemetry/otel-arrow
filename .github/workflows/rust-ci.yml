@@ -644,7 +644,7 @@ jobs:
       - name: Build the test collector
         run: make otelarrowcol
       - name: Install stable wasm guest target
-        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3 --target wasm32-wasip2
         working-directory: ./rust/otap-dataflow
       - name: Prebuild WASM guest plugins
         # wasm-host tests build these guests at runtime. A cold build inside a
@@ -657,6 +657,10 @@ jobs:
           for plugin in severity-filter test-plugin; do
             (cd "crates/wasm-host/plugins/$plugin" &&
               rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
+          for plugin in metric-start-time-p2-udo log-redact-p2-udo; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip2)
           done
         working-directory: ./rust/otap-dataflow
       - name: Download nextest archive
@@ -727,7 +731,7 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Install stable wasm guest target
-        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3 --target wasm32-wasip2
         working-directory: ./rust/otap-dataflow
       - name: Prebuild WASM guest plugins
         # See test_required_linux: avoid cold guest builds under the test timeout.
@@ -737,6 +741,10 @@ jobs:
           for plugin in severity-filter test-plugin; do
             (cd "crates/wasm-host/plugins/$plugin" &&
               rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
+          for plugin in metric-start-time-p2-udo log-redact-p2-udo; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip2)
           done
         working-directory: ./rust/otap-dataflow
       - name: Download nextest archive
@@ -840,7 +848,7 @@ jobs:
       - name: Build the test collector
         run: make otelarrowcol
       - name: Install stable wasm guest target
-        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip3 --target wasm32-wasip2
         working-directory: ./rust/otap-dataflow
       - name: Prebuild WASM guest plugins
         # See test_required_linux: avoid cold guest builds under the test timeout.
@@ -850,6 +858,10 @@ jobs:
           for plugin in severity-filter test-plugin; do
             (cd "crates/wasm-host/plugins/$plugin" &&
               rustup run stable cargo build --locked --release --target wasm32-wasip3)
+          done
+          for plugin in metric-start-time-p2-udo log-redact-p2-udo; do
+            (cd "crates/wasm-host/plugins/$plugin" &&
+              rustup run stable cargo build --locked --release --target wasm32-wasip2)
           done
         working-directory: ./rust/otap-dataflow
       - name: Run tests with coverage
