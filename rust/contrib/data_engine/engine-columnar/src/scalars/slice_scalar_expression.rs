@@ -7,13 +7,23 @@ use crate::{
     execution_context::ExecutionContext, resolved_value::*, scalars::execute_scalar_expression, *,
 };
 
+/// Defaults apply only to omitted operands. A supplied null or invalid bound
+/// yields null for the affected rows.
 pub fn execute_slice_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     context: &'a ExecutionContext<'a, 'pipeline, TRecords>,
     expression: &'pipeline SliceScalarExpression,
 ) -> ResolvedScalarValue<'pipeline, 'a> {
     let source = execute_scalar_expression(context, expression.get_source());
-    let start = resolve_bound(context, expression.get_range_start(), "start");
-    let length = resolve_bound(context, expression.get_range_length(), "length");
+    let start = expression.get_range_start().map_or_else(
+        || Ok(ResolvedScalarValue::new_int(0)),
+        |operand| resolve_bound(context, operand, "start"),
+    );
+    let length_operand = expression.get_range_length();
+    let length = length_operand.map_or_else(
+        || Ok(ResolvedScalarValue::new_null()),
+        |operand| resolve_bound(context, operand, "length"),
+    );
+    let length_omitted = length_operand.is_none();
     let receiver = context.get_diagnostic_receiver();
     let diagnostics = receiver.bind(expression);
 
@@ -30,30 +40,42 @@ pub fn execute_slice_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords<
     if let (ResolvedScalarValue::Single(start), ResolvedScalarValue::Single(length)) =
         (&start, &length)
     {
-        let start = bound_value(start).unwrap_or_default();
-        let length = bound_value(length);
+        let Some((start, length)) = slice_bounds(start, length, length_omitted) else {
+            return source.map_into(
+                |_| ResolvedScalarValue::new_null(),
+                |dictionary| {
+                    ResolvedScalarValue::Dictionary(Dictionary::new_null(
+                        dictionary.keys().data_type(),
+                        dictionary.len(),
+                    ))
+                },
+                |_| unreachable!("tables were rejected"),
+            );
+        };
         return source.map_into(
-            |value| match slice_value(value, start, length, expression.get_query_location()) {
-                Ok(value) => ResolvedScalarValue::Single(value),
-                Err(error) => {
-                    let level = match error {
-                        SliceError::Unsupported(_) => ColumnarEngineDiagnosticLevel::Warn,
-                        SliceError::Range(_) => ColumnarEngineDiagnosticLevel::Error,
-                    };
-                    diagnostics.add_diagnostic_if_enabled(level, || error.to_string());
-                    ResolvedScalarValue::new_null()
-                }
+            |value| {
+                ResolvedScalarValue::Single(
+                    SliceEvaluation(slice_value(
+                        value,
+                        start,
+                        length,
+                        expression.get_query_location(),
+                    ))
+                    .into_value(|error| {
+                        diagnostics.add_diagnostic_if_enabled(error.level(), || error.to_string());
+                    }),
+                )
             },
             |dictionary| {
                 ResolvedScalarValue::Dictionary(dictionary.evaluate_into_any(
                     &diagnostics,
                     |value| {
-                        slice_value(
+                        SliceEvaluation(slice_value(
                             value.clone(),
                             start,
                             length,
                             expression.get_query_location(),
-                        )
+                        ))
                     },
                 ))
             },
@@ -72,25 +94,21 @@ pub fn execute_slice_scalar_expression<'a, 'pipeline, TRecords: ColumnarRecords<
         &diagnostics,
         inputs,
         |[source, start, length]| {
-            slice_value(
-                source,
-                bound_value(&start).unwrap_or_default(),
-                bound_value(&length),
-                expression.get_query_location(),
-            )
+            SliceEvaluation(match slice_bounds(&start, &length, length_omitted) {
+                Some((start, length)) => {
+                    slice_value(source, start, length, expression.get_query_location())
+                }
+                None => Ok(ValueOrRef::Null),
+            })
         },
     ))
 }
 
-// Missing or invalid bounds keep the prototype's defaults: zero start, unbounded length.
 fn resolve_bound<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     context: &'a ExecutionContext<'a, 'pipeline, TRecords>,
-    operand: Option<&'pipeline ScalarExpression>,
+    operand: &'pipeline ScalarExpression,
     name: &str,
 ) -> Result<ResolvedScalarValue<'pipeline, 'a>, ()> {
-    let Some(operand) = operand else {
-        return Ok(ResolvedScalarValue::new_null());
-    };
     let location = operand.get_query_location();
     let receiver = context.get_diagnostic_receiver();
     let diagnostics = receiver.bind(operand);
@@ -99,23 +117,19 @@ fn resolve_bound<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
             let value = match validate_bound(location, name, &value) {
                 Ok(value) => value,
                 Err(error) => {
-                    diagnostics
-                        .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Error, || {
-                            error.into_parts().1
-                        });
+                    diagnostics.add_diagnostic_if_enabled(error.level(), || error.to_string());
                     ValueOrRef::Null
                 }
             };
             Ok(ResolvedScalarValue::Single(value))
         }
         ResolvedScalarValue::Dictionary(dictionary) => Ok(ResolvedScalarValue::Dictionary(
-            dictionary.evaluate_into_any(&diagnostics, |value| match value {
-                ValueOrRef::Null => Ok(ValueOrRef::Null),
-                value => validate_bound(location, name, value),
+            dictionary.evaluate_into_any(&diagnostics, |value| {
+                SliceEvaluation(validate_bound(location, name, value))
             }),
         )),
         ResolvedScalarValue::Table(_) => {
-            diagnostics.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
+            diagnostics.add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Error, || {
                 format!("Range {name} for a slice expression should be an integer type, encountered 'Table' type")
             });
             Err(())
@@ -127,9 +141,22 @@ fn validate_bound<'a>(
     location: &QueryLocation,
     name: &str,
     value: &ValueOrRef<'a>,
-) -> Result<ValueOrRef<'a>, ExpressionError> {
+) -> Result<ValueOrRef<'a>, SliceError> {
     SliceScalarExpression::validate_resolved_range_value(location, name, value.to_value())?;
     Ok(value.clone())
+}
+
+fn slice_bounds(
+    start: &ValueOrRef<'_>,
+    length: &ValueOrRef<'_>,
+    length_omitted: bool,
+) -> Option<(usize, Option<usize>)> {
+    let length = if length_omitted {
+        None
+    } else {
+        Some(bound_value(length)?)
+    };
+    Some((bound_value(start)?, length))
 }
 
 fn bound_value(value: &ValueOrRef<'_>) -> Option<usize> {
@@ -146,6 +173,33 @@ enum SliceError {
     Unsupported(ValueType),
     #[error(transparent)]
     Range(#[from] ExpressionError),
+}
+
+impl SliceError {
+    fn level(&self) -> ColumnarEngineDiagnosticLevel {
+        match self {
+            Self::Unsupported(_) => ColumnarEngineDiagnosticLevel::Warn,
+            Self::Range(_) => ColumnarEngineDiagnosticLevel::Error,
+        }
+    }
+}
+
+struct SliceEvaluation<'a>(Result<ValueOrRef<'a>, SliceError>);
+
+impl<'a> ValueEvaluationResult<'a> for SliceEvaluation<'a> {
+    type Error = SliceError;
+
+    const MAX_DIAGNOSTIC_LEVEL: ColumnarEngineDiagnosticLevel =
+        ColumnarEngineDiagnosticLevel::Error;
+    const EVALUATE_FAILED_CONVERSIONS: bool = false;
+
+    fn diagnostic_level(error: &SliceError) -> ColumnarEngineDiagnosticLevel {
+        error.level()
+    }
+
+    fn into_value(self, on_error: impl FnOnce(SliceError)) -> ValueOrRef<'a> {
+        self.0.into_value(on_error)
+    }
 }
 
 fn slice_value<'a>(
@@ -188,7 +242,7 @@ fn slice_value<'a>(
 mod tests {
     use std::collections::HashMap;
 
-    use arrow::array::{UInt8Array, UInt64Array};
+    use arrow::array::{StringArray, UInt8Array, UInt64Array};
 
     use crate::test_helpers::*;
 
@@ -281,50 +335,82 @@ mod tests {
         }
     }
 
-    /// Scenario: A scalar slice receives an invalid bound or starts at the end of its input.
-    /// Guarantees: Invalid operands report an error and use their defaults; out-of-range slices report an error and return null.
+    /// Scenario: A supplied bound is negative, non-integer, null, or outside the source range.
+    /// Guarantees: Scalar and dictionary evaluation both return null and report the same error at Error verbosity.
     #[test]
-    fn slice_invalid_scalar_ranges() {
-        for (input, start, length, expected, message) in [
-            (r#""abc""#, Some("-1"), None, r#""abc""#, "Range start"),
-            ("[0, 1]", Some("1"), Some("false"), "[1]", "Range length"),
-            (
-                r#""a\u00e9""#,
-                Some("2"),
-                None,
-                "null",
-                "String slice index",
-            ),
-            ("[0, 1]", Some("2"), None, "null", "Array slice index"),
+    fn slice_invalid_ranges_across_representations() {
+        for (is_start, input, bound, message) in [
+            (true, "abc", "-1", "Range start"),
+            (false, "abc", "false", "Range length"),
+            (true, "abc", "null", "Range start"),
+            (false, "abc", "null", "Range length"),
+            (true, "a\u{e9}", "2", "String slice index"),
         ] {
-            let expression = slice(literal(input), start.map(literal), length.map(literal));
-            let ScalarExpression::Static(expected) = literal(expected) else {
-                unreachable!()
-            };
-            run_scalar_expression_test_with_state(
-                state(TestRecords::new()),
-                &expression,
-                |result, diagnostics| {
-                    let ResolvedScalarValue::Single(value) = result else {
-                        panic!("expected scalar, got {result:?}");
-                    };
-                    assert_eq!(expected.to_value(), value.to_value());
-                    assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
-                    assert_eq!(
-                        ColumnarEngineDiagnosticLevel::Error,
-                        diagnostics[0].get_diagnostic_level()
-                    );
-                    assert!(
-                        diagnostics[0].get_message().starts_with(message),
-                        "{diagnostics:?}"
-                    );
-                },
-            );
+            for (dictionary_source, dictionary_bound) in
+                [(false, false), (true, false), (true, true)]
+            {
+                let source = if dictionary_source {
+                    column("values")
+                } else {
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), input),
+                    ))
+                };
+                let scalar_bound = literal(bound);
+                let fixture_bound = match bound {
+                    "false" => ValueOrRef::Boolean(false),
+                    "null" => ValueOrRef::Null,
+                    bound => ValueOrRef::Integer(bound.parse().expect("integer fixture bound")),
+                };
+                let records = TestRecords::new().with_values(HashMap::from([
+                    (
+                        "values".into(),
+                        build_dictionary(vec![Some(0), Some(0)], vec![string(input)]),
+                    ),
+                    (
+                        "bounds".into(),
+                        build_dictionary(vec![Some(0), Some(0)], vec![fixture_bound]),
+                    ),
+                ]));
+                let bound = if dictionary_bound {
+                    column("bounds")
+                } else {
+                    scalar_bound
+                };
+                let expression = if is_start {
+                    slice(source, Some(bound), None)
+                } else {
+                    slice(source, None, Some(bound))
+                };
+                run_scalar_expression_test_with_state(
+                    state(records).with_diagnostic_level(ColumnarEngineDiagnosticLevel::Error),
+                    &expression,
+                    |result, diagnostics| {
+                        if dictionary_source {
+                            assert_rows(result, &[ValueOrRef::Null, ValueOrRef::Null]);
+                        } else {
+                            assert!(matches!(
+                                result,
+                                ResolvedScalarValue::Single(ValueOrRef::Null)
+                            ));
+                        }
+                        assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
+                        assert_eq!(
+                            ColumnarEngineDiagnosticLevel::Error,
+                            diagnostics[0].get_diagnostic_level()
+                        );
+                        assert!(
+                            diagnostics[0].get_message().starts_with(message),
+                            "{diagnostics:?}"
+                        );
+                    },
+                );
+            }
         }
     }
 
     /// Scenario: A fixed range slices repeated owned strings and arrays alongside null and unused values.
-    /// Guarantees: Nested Unicode slices preserve their boundaries, and only referenced failures produce warnings.
+    /// Guarantees: Nested Unicode slices preserve their boundaries, and only referenced failures produce errors.
     #[test]
     fn slice_dictionary_with_fixed_bounds() {
         let records = TestRecords::new().with_values(HashMap::from([(
@@ -373,14 +459,14 @@ mod tests {
     }
 
     /// Scenario: Row-wise slicing combines independent source and bound keys, with repeated invalid and missing bounds.
-    /// Guarantees: Rows retain order and defaults; a referenced invalid bound warns once on the operand, and unused bounds do not warn.
+    /// Guarantees: Invalid and null bounds null out only their rows, diagnostics point to their operands, and unused bounds do not report.
     #[test]
     fn slice_dictionary_with_row_bounds() {
         let records = TestRecords::new().with_values(HashMap::from([
             (
                 "values".into(),
                 build_dictionary(
-                    vec![Some(0), Some(0), Some(1), Some(1), None],
+                    vec![Some(0), Some(0), Some(1), Some(1), Some(1)],
                     vec![
                         string("hello"),
                         ValueOrRef::Array([ValueOrRef::Integer(0), ValueOrRef::Integer(1)].into()),
@@ -390,7 +476,7 @@ mod tests {
             (
                 "starts".into(),
                 build_dictionary(
-                    vec![Some(0), None, Some(1), Some(1), None],
+                    vec![Some(0), None, Some(1), Some(1), Some(0)],
                     vec![
                         ValueOrRef::Integer(1),
                         string("invalid"),
@@ -401,7 +487,7 @@ mod tests {
             (
                 "lengths".into(),
                 build_dictionary(
-                    vec![Some(0), Some(0), None, Some(0), Some(0)],
+                    vec![Some(0), Some(0), Some(0), Some(0), Some(0)],
                     vec![ValueOrRef::Integer(2)],
                 ),
             ),
@@ -418,28 +504,28 @@ mod tests {
             state(records),
             &expression,
             |result, diagnostics| {
-                let full_array =
-                    ValueOrRef::Array([ValueOrRef::Integer(0), ValueOrRef::Integer(1)].into());
                 assert_rows(
                     result,
                     &[
                         string("el"),
-                        string("he"),
-                        full_array.clone(),
-                        full_array,
                         ValueOrRef::Null,
+                        ValueOrRef::Null,
+                        ValueOrRef::Null,
+                        ValueOrRef::Array([ValueOrRef::Integer(1)].into()),
                     ],
                 );
-                assert_eq!(1, diagnostics.len(), "{diagnostics:?}");
-                assert_eq!(
-                    ColumnarEngineDiagnosticLevel::Warn,
-                    diagnostics[0].get_diagnostic_level()
-                );
-                assert!(diagnostics[0].get_message().starts_with("Range start"));
-                assert!(std::ptr::addr_eq(
-                    diagnostics[0].get_expression(),
-                    s.get_range_start().unwrap() as &dyn Expression,
-                ));
+                assert_eq!(2, diagnostics.len(), "{diagnostics:?}");
+                for diagnostic in diagnostics {
+                    assert_eq!(
+                        ColumnarEngineDiagnosticLevel::Error,
+                        diagnostic.get_diagnostic_level()
+                    );
+                    assert!(diagnostic.get_message().starts_with("Range start"));
+                    assert!(std::ptr::addr_eq(
+                        diagnostic.get_expression(),
+                        s.get_range_start().unwrap() as &dyn Expression,
+                    ));
+                }
             },
         );
     }
@@ -479,7 +565,7 @@ mod tests {
     }
 
     /// Scenario: A scalar source is broadcast over valid, missing, and unconvertible Arrow lengths.
-    /// Guarantees: Zero gives an empty slice, missing or failed lengths use the remainder, and disabling warnings leaves results unchanged.
+    /// Guarantees: Zero gives an empty slice, null and failed lengths yield null, and only conversion diagnostics are filtered at Error.
     #[test]
     fn slice_scalar_source_with_arrow_lengths() {
         let lengths = Dictionary::new(
@@ -507,18 +593,69 @@ mod tests {
                 |result, diagnostics| {
                     assert_rows(
                         result,
-                        &[string(""), string("bc"), string("bc"), string("bc")],
+                        &[
+                            string(""),
+                            ValueOrRef::Null,
+                            ValueOrRef::Null,
+                            ValueOrRef::Null,
+                        ],
                     );
-                    assert_eq!(warning_count, diagnostics.len(), "{diagnostics:?}");
-                    if let [warning] = diagnostics {
-                        assert!(warning.get_message().contains("Encountered 1 UInt64"));
+                    assert_eq!(1 + warning_count, diagnostics.len(), "{diagnostics:?}");
+                    assert_eq!(
+                        warning_count,
+                        diagnostics
+                            .iter()
+                            .filter(
+                                |d| d.get_diagnostic_level() == ColumnarEngineDiagnosticLevel::Warn
+                            )
+                            .count()
+                    );
+                    for diagnostic in diagnostics {
+                        match diagnostic.get_diagnostic_level() {
+                            ColumnarEngineDiagnosticLevel::Error => assert!(
+                                diagnostic.get_message().contains("encountered 'Null' type")
+                            ),
+                            ColumnarEngineDiagnosticLevel::Warn => {
+                                assert!(diagnostic.get_message().contains("Encountered 1 UInt64"))
+                            }
+                            level => panic!("unexpected diagnostic level {level:?}"),
+                        }
                         assert!(std::ptr::addr_eq(
-                            warning.get_expression(),
+                            diagnostic.get_expression(),
                             s.get_range_length().unwrap() as &dyn Expression,
                         ));
                     }
                 },
             );
         }
+    }
+
+    /// Scenario: A repeated Arrow UTF-8 value contains multibyte characters and a null row.
+    /// Guarantees: The result slices on character boundaries, preserves the null row, and keeps Arrow buffer storage.
+    #[test]
+    fn slice_arrow_unicode_strings() {
+        let values = Dictionary::new(
+            UInt8Array::from(vec![Some(0), None, Some(0)]).into(),
+            StringArray::from(vec!["a\u{e9}\u{1f600}z"]).into(),
+        )
+        .expect("valid dictionary");
+        let records = TestRecords::new().with_values(HashMap::from([("values".into(), values)]));
+        let expression = slice(column("values"), Some(literal("1")), Some(literal("2")));
+        run_scalar_expression_test_with_state(
+            state(records),
+            &expression,
+            |result, diagnostics| {
+                let ResolvedScalarValue::Dictionary(dictionary) = &result else {
+                    panic!("expected dictionary, got {result:?}");
+                };
+                assert!(matches!(
+                    dictionary.get_value(0),
+                    Ok(ValueOrRef::String(StringValueOrRef::Buffer(_)))
+                ));
+                let expected = string("\u{e9}\u{1f600}");
+                assert_rows(result, &[expected.clone(), ValueOrRef::Null, expected]);
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            },
+        );
     }
 }

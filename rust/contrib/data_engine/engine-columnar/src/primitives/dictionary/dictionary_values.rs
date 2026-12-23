@@ -202,16 +202,17 @@ impl<'a> DictionaryValueArray<'a> {
         let collector = SetValueCollector {
             transform,
             track_failures: diagnostic_receiver
-                .is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+                .is_diagnostic_level_enabled(TResult::MAX_DIAGNOSTIC_LEVEL),
         };
         let outcome = if length == self.len() {
             self.collect_values(collector)
         } else {
             self.collect_values(PrefixValueCollector(collector, length))
         };
-        report_comparison_failures(
+        report_evaluation_failures(
             diagnostic_receiver,
             outcome.failures.into_iter().map(|failure| failure.error),
+            TResult::diagnostic_level,
         );
         outcome.output
     }
@@ -709,6 +710,15 @@ struct SetValueCollector<FTransform> {
 pub(crate) trait ValueEvaluationResult<'a> {
     type Error: Display;
 
+    /// Highest severity an evaluator can report; controls whether to retain failures.
+    const MAX_DIAGNOSTIC_LEVEL: ColumnarEngineDiagnosticLevel = ColumnarEngineDiagnosticLevel::Warn;
+    /// Whether a failed Arrow read should be evaluated as an ordinary null input.
+    const EVALUATE_FAILED_CONVERSIONS: bool = true;
+
+    fn diagnostic_level(_error: &Self::Error) -> ColumnarEngineDiagnosticLevel {
+        ColumnarEngineDiagnosticLevel::Warn
+    }
+
     fn into_value(self, on_error: impl FnOnce(Self::Error)) -> ValueOrRef<'a>;
 
     fn collect_set<I, TValue, FTransform>(
@@ -786,17 +796,24 @@ where
     {
         let mut failures = Vec::new();
         let output = iter_into_set(values.enumerate().map(|(index, value)| {
-            let value = recover_value_conversion(value, |error| {
-                if self.track_failures {
-                    record_indexed_failure(
-                        &mut failures,
-                        IndexedFailure {
-                            source_index: index,
-                            error: DictionaryComparisonFailure::Conversion(error),
-                        },
-                    );
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    if self.track_failures {
+                        record_indexed_failure(
+                            &mut failures,
+                            IndexedFailure {
+                                source_index: index,
+                                error: DictionaryComparisonFailure::Conversion(error),
+                            },
+                        );
+                    }
+                    if !TResult::EVALUATE_FAILED_CONVERSIONS {
+                        return ValueOrRef::Null;
+                    }
+                    ValueOrRef::Null
                 }
-            });
+            };
             record_value_result(
                 (self.transform)(&value),
                 index,
@@ -1191,6 +1208,20 @@ pub(crate) fn report_comparison_failures<
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     failures: impl IntoIterator<Item = DictionaryComparisonFailure<TError>>,
 ) {
+    report_evaluation_failures(diagnostic_receiver, failures, |_| {
+        ColumnarEngineDiagnosticLevel::Warn
+    });
+}
+
+pub(crate) fn report_evaluation_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TError: Display,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    failures: impl IntoIterator<Item = DictionaryComparisonFailure<TError>>,
+    diagnostic_level: impl Fn(&TError) -> ColumnarEngineDiagnosticLevel,
+) {
     let mut integer_conversion_failures = 0;
     let mut datetime_conversion_failures = 0;
     for failure in failures {
@@ -1206,9 +1237,7 @@ pub(crate) fn report_comparison_failures<
                     error.to_string()
                 }),
             DictionaryComparisonFailure::Comparison(error) => diagnostic_receiver
-                .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-                    error.to_string()
-                }),
+                .add_diagnostic_if_enabled(diagnostic_level(&error), || error.to_string()),
         }
     }
     report_value_conversion_failures(

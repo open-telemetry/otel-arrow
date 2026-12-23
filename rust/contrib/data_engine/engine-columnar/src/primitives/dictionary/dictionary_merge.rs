@@ -9,7 +9,8 @@ use arrow::{array::*, datatypes::*};
 use crate::*;
 
 /// Evaluates each referenced tuple of value indexes once. Missing keys and
-/// failed Arrow conversions are passed to the evaluator as nulls.
+/// failed Arrow conversions are passed to the evaluator as nulls unless the
+/// evaluator opts to propagate conversion failures directly.
 pub(crate) fn merge<'a, TDiagnostics, FMerge, TResult, const COUNT: usize>(
     diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
     values: [Dictionary<'a>; COUNT],
@@ -77,6 +78,7 @@ where
         .any(|value| matches!(value.keys(), DictionaryKeyArray::UniqueValues(_)));
 
     let mut evaluate = |indexes: [Option<usize>; COUNT]| {
+        let mut skip_evaluation = false;
         let inputs = std::array::from_fn(|i| {
             let Some(index) = indexes[i] else {
                 return ValueOrRef::Null;
@@ -84,6 +86,7 @@ where
             match values[i].values().get_value_at(index) {
                 Ok(value) => value,
                 Err(error) => {
+                    skip_evaluation |= !TResult::EVALUATE_FAILED_CONVERSIONS;
                     if track_failures && failed_indexes[i].insert(index) {
                         failures.record(error);
                     }
@@ -91,11 +94,12 @@ where
                 }
             }
         });
+        if skip_evaluation {
+            return None;
+        }
         let result = merge(inputs).into_value(|error| {
             diagnostic_receiver
-                .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || {
-                    error.to_string()
-                });
+                .add_diagnostic_if_enabled(TResult::diagnostic_level(&error), || error.to_string());
         });
         match result {
             ValueOrRef::Null => None,
