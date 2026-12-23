@@ -531,7 +531,7 @@ mod tests {
     }
 
     /// Scenario: Indexed and implicit keys encode repeated tuples, equivalent errors, and different range failures.
-    /// Guarantees: Outputs match row-for-row and diagnostics count each distinct failing tuple for its error.
+    /// Guarantees: Outputs match row-for-row and diagnostics count distinct failing tuples in first-seen order.
     #[test]
     fn slice_row_bounds_aggregate_failures_by_distinct_tuple() {
         for implicit_keys in [false, true] {
@@ -618,13 +618,12 @@ mod tests {
                             ValueOrRef::Null,
                         ],
                     );
-                    let mut actual = diagnostics
+                    let actual = diagnostics
                         .iter()
                         .map(|diagnostic| diagnostic.get_message().to_owned())
                         .collect::<Vec<_>>();
-                    actual.sort();
                     let expected_counts = if implicit_keys { (3, 1) } else { (2, 1) };
-                    let mut expected = vec![
+                    let expected = vec![
                         format!(
                             "Encountered {} distinct tuple(s) which failed: String slice index starts at '3' but target has a length of '3'",
                             expected_counts.0
@@ -634,11 +633,86 @@ mod tests {
                             expected_counts.1
                         ),
                     ];
-                    expected.sort();
                     assert_eq!(expected, actual);
                     assert!(diagnostics.iter().all(|diagnostic| {
                         diagnostic.get_diagnostic_level() == ColumnarEngineDiagnosticLevel::Error
                     }));
+                },
+            );
+        }
+    }
+
+    /// Scenario: A row-wise slice batch contains a valid string, an unsupported integer, and an out-of-range string.
+    /// Guarantees: Row results are stable, warnings and errors follow row order, and Error verbosity filters only the warning.
+    #[test]
+    fn slice_row_bounds_keep_mixed_diagnostic_order_and_levels() {
+        let values = build_dictionary(
+            vec![Some(0), Some(1), Some(0)],
+            vec![string("abc"), ValueOrRef::Integer(7)],
+        );
+        let starts = build_dictionary(
+            vec![Some(0), Some(0), Some(1)],
+            vec![ValueOrRef::Integer(0), ValueOrRef::Integer(3)],
+        );
+        let expression = slice(
+            ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                    StaticScalarExpression::String(StringScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        "values",
+                    )),
+                )]),
+            )),
+            Some(ScalarExpression::Source(SourceScalarExpression::new(
+                QueryLocation::new_fake(),
+                ValueAccessor::new_with_selectors(vec![ScalarExpression::Static(
+                    StaticScalarExpression::String(StringScalarExpression::new(
+                        QueryLocation::new_fake(),
+                        "starts",
+                    )),
+                )]),
+            ))),
+            None,
+        );
+        let expected_rows = [string("abc"), ValueOrRef::Null, ValueOrRef::Null];
+        let unsupported =
+            "Encountered 1 distinct tuple(s) which failed: Cannot take a slice of 'Integer' input";
+        let range = "Encountered 1 distinct tuple(s) which failed: String slice index starts at '3' but target has a length of '3'";
+
+        for (level, expected_diagnostics) in [
+            (
+                ColumnarEngineDiagnosticLevel::Warn,
+                vec![
+                    (ColumnarEngineDiagnosticLevel::Warn, unsupported),
+                    (ColumnarEngineDiagnosticLevel::Error, range),
+                ],
+            ),
+            (
+                ColumnarEngineDiagnosticLevel::Error,
+                vec![(ColumnarEngineDiagnosticLevel::Error, range)],
+            ),
+        ] {
+            let records = TestRecords::new().with_values(HashMap::from([
+                ("values".into(), values.clone()),
+                ("starts".into(), starts.clone()),
+            ]));
+            run_scalar_expression_test_with_state(
+                state(records).with_diagnostic_level(level),
+                &expression,
+                |result, diagnostics| {
+                    assert_rows(result, &expected_rows);
+                    assert_eq!(
+                        expected_diagnostics.len(),
+                        diagnostics.len(),
+                        "{diagnostics:?}"
+                    );
+                    for (diagnostic, (expected_level, expected_message)) in
+                        diagnostics.iter().zip(&expected_diagnostics)
+                    {
+                        assert_eq!(*expected_level, diagnostic.get_diagnostic_level());
+                        assert_eq!(*expected_message, diagnostic.get_message());
+                    }
                 },
             );
         }

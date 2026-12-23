@@ -5,6 +5,7 @@ use std::collections::hash_map::Entry;
 
 use ahash::{AHashMap, AHashSet, RandomState};
 use arrow::{array::*, datatypes::*};
+use indexmap::IndexMap;
 
 use crate::*;
 
@@ -72,7 +73,7 @@ where
     let mut merged_values = ValueOrRefSet::with_hasher(RandomState::new());
     let mut failures = ConversionFailures::default();
     let mut failed_indexes: [AHashSet<usize>; COUNT] = std::array::from_fn(|_| AHashSet::new());
-    let mut reported_failures: AHashMap<(usize, String), usize> = AHashMap::new();
+    let mut reported_failures: IndexMap<(usize, String), usize> = IndexMap::new();
     let track_failures =
         diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn);
     let distinct_tuples = values
