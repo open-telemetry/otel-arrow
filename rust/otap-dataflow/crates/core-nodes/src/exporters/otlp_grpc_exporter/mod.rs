@@ -3617,8 +3617,10 @@ mod tests {
         }
     }
 
-    /// Guarantees: a successful response that rejected items is a partial
-    /// rejection for every signal, using that signal's rejected-count field.
+    /// Scenario: logs, metrics, and traces return successful responses with
+    /// nonzero rejected-item counts and server messages.
+    /// Guarantees: each signal produces a partial rejection using its own
+    /// rejected-count field and preserves the server message.
     #[test]
     fn export_outcome_reports_rejected_items_as_partial_rejection() {
         assert_partial_rejection(
