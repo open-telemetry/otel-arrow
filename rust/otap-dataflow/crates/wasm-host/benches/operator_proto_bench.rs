@@ -9,18 +9,19 @@
 //!    (`conditional_split`) on a 50/50 mixed Sum/Gauge batch (1,000 dp).
 //! 4. Log string redaction (`passthrough_0pct`, `match_10pct`, `match_100pct`).
 //!
-//! Recommended CLI invocation:
+//! Recommended CLI invocation (from `rust/otap-dataflow`):
 //! ```sh
-//! rustup run 1.100.1 cargo build --release --target wasm32-wasip2 \
+//! export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+//! rustup run stable cargo build --release --target wasm32-wasip2 \
 //!   --manifest-path crates/wasm-host/plugins/metric-start-time-p2-udo/Cargo.toml
-//! rustup run 1.100.1 cargo build --release --target wasm32-wasip2 \
+//! rustup run stable cargo build --release --target wasm32-wasip2 \
 //!   --manifest-path crates/wasm-host/plugins/log-redact-p2-udo/Cargo.toml
 //! for i in $(seq 1 6); do
-//!   cargo +1.100.1 bench -p otel-arrow-dfe-wasm-host --features wasm \
+//!   cargo bench -p otel-arrow-dfe-wasm-host --features wasm \
 //!     --bench operator_proto_bench -- --warm-up-time 1 --measurement-time 2 \
 //!     --sample-size 30
-//!   benchfmt criterion /tmp/cargo_targets/open-telemetry_otel-arrow/criterion \
-//!     --pkg otel_arrow_dfe::wasm_p2_proto --cpu 2 >> /tmp/gh_scratch/proto_bench.txt
+//!   benchfmt criterion "$CARGO_TARGET_DIR/criterion" \
+//!     --pkg otel_arrow_dfe::wasm_p2_proto --cpu 2 >> "${bench:-proto_bench}.txt"
 //! done
 //! ```
 
@@ -182,14 +183,35 @@ fn build_logs_batch(count: usize, match_every: Option<usize>) -> OtapArrowRecord
     otlp_to_otap(&OtlpProtoMessage::Logs(ld))
 }
 
-fn artifact(env_var: &str, file: &str) -> PathBuf {
+fn artifact(env_var: &str, plugin_dir: &str, file: &str) -> PathBuf {
     if let Ok(p) = std::env::var(env_var) {
         return PathBuf::from(p);
     }
-    let target = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/cargo_targets/open-telemetry_otel-arrow"));
-    target.join("wasm32-wasip2").join("release").join(file)
+    let rel = PathBuf::from("wasm32-wasip2").join("release").join(file);
+    if let Ok(target) = std::env::var("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(target).join(&rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("plugins")
+        .join(plugin_dir);
+    let local = crate_dir.join("target").join(&rel);
+    if local.exists() {
+        return local;
+    }
+    if let Ok(out) = std::process::Command::new("cargo")
+        .current_dir(&crate_dir)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        && out.status.success()
+        && let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(dir) = meta["target_directory"].as_str()
+    {
+        return PathBuf::from(dir).join(&rel);
+    }
+    local
 }
 
 fn log_meta(name: &str, path: &PathBuf) {
@@ -205,9 +227,14 @@ fn log_meta(name: &str, path: &PathBuf) {
 fn bench_operators(c: &mut Criterion) {
     let metric_path = artifact(
         "METRIC_START_TIME_P2_WASM",
+        "metric-start-time-p2-udo",
         "metric_start_time_p2_udo_guest.wasm",
     );
-    let redact_path = artifact("LOG_REDACT_P2_WASM", "log_redact_p2_udo_guest.wasm");
+    let redact_path = artifact(
+        "LOG_REDACT_P2_WASM",
+        "log-redact-p2-udo",
+        "log_redact_p2_udo_guest.wasm",
+    );
     log_meta("metric_start_time_p2", &metric_path);
     log_meta("log_redact_p2", &redact_path);
 
