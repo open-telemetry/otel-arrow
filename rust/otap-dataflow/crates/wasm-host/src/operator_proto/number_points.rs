@@ -121,9 +121,11 @@ impl NumberPointScratch {
 }
 
 fn is_plain_field(f: &Field) -> bool {
+    // Missing encoding metadata means the batch may be transport-encoded (e.g.,
+    // from the Go OTAP exporter), matching `pdata::schema::is_id_plain_encoded`.
     f.metadata()
         .get(consts::metadata::COLUMN_ENCODING)
-        .is_none_or(|v| v == consts::metadata::encodings::PLAIN)
+        .is_some_and(|v| v == consts::metadata::encodings::PLAIN)
 }
 
 /// Return `true` when all metric and number-datapoint ID/parent-ID columns are
@@ -1008,5 +1010,78 @@ mod tests {
         assert!(out.get(ArrowPayloadType::NumberDpAttrs).is_none());
         assert!(out.get(ArrowPayloadType::UnivariateMetrics).is_none());
         assert!(out.get(ArrowPayloadType::ResourceAttrs).is_none());
+    }
+
+    /// Scenario: A transport-encoded metrics batch arrives without `COLUMN_ENCODING` field metadata
+    /// (matching Go OTAP exporter output).
+    /// Guarantees: `all_number_point_ids_plain` treats missing metadata as encoded and
+    /// `project_number_points_with_masks` decodes delta IDs before reading or dropping rows.
+    #[test]
+    fn metadata_free_transport_batch_is_decoded_before_projection() {
+        fn strip_field(f: &Field) -> Arc<Field> {
+            let mut meta = f.metadata().clone();
+            let _ = meta.remove(consts::metadata::COLUMN_ENCODING);
+            let dt = match f.data_type() {
+                DataType::Struct(children) => {
+                    DataType::Struct(children.iter().map(|c| strip_field(c)).collect())
+                }
+                other => other.clone(),
+            };
+            Arc::new(Field::new(f.name(), dt, f.is_nullable()).with_metadata(meta))
+        }
+
+        let mut plain = make_two_dp_batch();
+        let mut scratch = NumberPointScratch::default();
+        let fields = NumberPointFields::SERIES_HASH | NumberPointFields::VALUE;
+        let expected =
+            project_number_points_with_masks(&mut plain, None, None, fields, &mut scratch)
+                .expect("project plain");
+
+        let mut encoded = make_two_dp_batch();
+        encoded.encode_transport_optimized().expect("encode");
+        for pt in encoded.allowed_payload_types().to_vec() {
+            if let Some(rb) = encoded.get(pt) {
+                let new_fields: Vec<Arc<Field>> = rb
+                    .schema_ref()
+                    .fields()
+                    .iter()
+                    .map(|f| strip_field(f))
+                    .collect();
+                let new_schema = Arc::new(Schema::new_with_metadata(
+                    new_fields,
+                    rb.schema_ref().metadata().clone(),
+                ));
+                let cols: Vec<ArrayRef> = rb
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| {
+                        if let DataType::Struct(children) = new_schema.field(i).data_type()
+                            && let Some(sa) = col.as_any().downcast_ref::<StructArray>()
+                        {
+                            let (_, child_cols, nulls) = sa.clone().into_parts();
+                            Arc::new(
+                                StructArray::try_new(children.clone(), child_cols, nulls)
+                                    .expect("rebuilt struct"),
+                            ) as ArrayRef
+                        } else {
+                            Arc::clone(col)
+                        }
+                    })
+                    .collect();
+                let stripped = RecordBatch::try_new(new_schema, cols).expect("stripped batch");
+                encoded.set(pt, stripped).expect("set stripped");
+            }
+        }
+
+        assert!(
+            !all_number_point_ids_plain(&encoded),
+            "missing COLUMN_ENCODING metadata must not be treated as PLAIN"
+        );
+        let actual =
+            project_number_points_with_masks(&mut encoded, None, None, fields, &mut scratch)
+                .expect("project decoded");
+        assert!(all_number_point_ids_plain(&encoded));
+        assert_eq!(actual, expected);
     }
 }
