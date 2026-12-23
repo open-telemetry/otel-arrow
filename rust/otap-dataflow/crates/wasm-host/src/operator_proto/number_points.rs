@@ -97,10 +97,16 @@ pub struct NumberPointMutation {
     pub keep: Option<Vec<bool>>,
     /// Optional replacement `start_time_unix_nano` timestamps aligned with `row_indices`.
     pub start_time_unix_nano: Option<Vec<i64>>,
+    /// Optional per-entry mask restricting which `start_time_unix_nano` entries apply
+    /// (used when only some chunks supply start times). `None` applies all entries.
+    pub start_time_mask: Option<Vec<bool>>,
     /// Optional replacement value kind tags (`0=i64`, `1=f64`) aligned with `row_indices`.
     pub value_kind: Option<Vec<u8>>,
     /// Optional replacement bit-exact values aligned with `row_indices`.
     pub value_bits: Option<Vec<u64>>,
+    /// Optional per-entry mask restricting which `(value_kind, value_bits)` entries apply
+    /// (used when only some chunks supply value updates). `None` applies all entries.
+    pub value_mask: Option<Vec<bool>>,
 }
 
 /// Reusable scratch buffers for [`project_number_points_with_masks`].
@@ -465,6 +471,11 @@ pub fn mutate_number_points_with_mode(
     {
         return Err("mismatched start_time_unix_nano length in NumberPointMutation".into());
     }
+    if let Some(ref m) = plan.start_time_mask
+        && m.len() != n_edits
+    {
+        return Err("mismatched start_time_mask length in NumberPointMutation".into());
+    }
     if plan.value_kind.is_some() != plan.value_bits.is_some() {
         return Err("value_kind and value_bits must both be present or absent".into());
     }
@@ -472,6 +483,11 @@ pub fn mutate_number_points_with_mode(
         && (vk.len() != n_edits || vb.len() != n_edits)
     {
         return Err("mismatched value array lengths in NumberPointMutation".into());
+    }
+    if let Some(ref m) = plan.value_mask
+        && m.len() != n_edits
+    {
+        return Err("mismatched value_mask length in NumberPointMutation".into());
     }
 
     let any_dropped = plan.keep.as_ref().is_some_and(|k| k.contains(&false));
@@ -516,9 +532,10 @@ pub fn mutate_number_points_with_mode(
         }
         v
     });
-    // Preserve null validity for untouched rows; dense edits or all-valid input
-    // avoid allocating a validity bitmap.
-    let mut start_valid: Option<Vec<bool>> = if new_starts.is_some() && !is_dense {
+    // Preserve null validity for untouched rows; dense edits with full coverage
+    // or all-valid input avoid allocating a validity bitmap.
+    let full_start_coverage = is_dense && plan.start_time_mask.is_none();
+    let mut start_valid: Option<Vec<bool>> = if new_starts.is_some() && !full_start_coverage {
         match old_start {
             Some(sc) if sc.null_count() == 0 => None,
             Some(sc) => Some((0..num_rows).map(|r| sc.is_valid(r)).collect()),
@@ -528,9 +545,10 @@ pub fn mutate_number_points_with_mode(
         None
     };
 
+    let full_value_coverage = is_dense && plan.value_mask.is_none();
     let mut new_ints = plan.value_bits.as_ref().and_then(|_| {
         old_int.map(|c| {
-            if is_dense && mode != ValueApplyMode::SubtractBaseline {
+            if full_value_coverage && mode != ValueApplyMode::SubtractBaseline {
                 Vec::with_capacity(num_rows)
             } else {
                 c.values().to_vec()
@@ -539,14 +557,14 @@ pub fn mutate_number_points_with_mode(
     });
     let mut new_dbls = plan.value_bits.as_ref().and_then(|_| {
         old_dbl.map(|c| {
-            if is_dense && mode != ValueApplyMode::SubtractBaseline {
+            if full_value_coverage && mode != ValueApplyMode::SubtractBaseline {
                 Vec::with_capacity(num_rows)
             } else {
                 c.values().to_vec()
             }
         })
     });
-    let use_arrow_sub = is_dense && mode == ValueApplyMode::SubtractBaselineArrow;
+    let use_arrow_sub = full_value_coverage && mode == ValueApplyMode::SubtractBaselineArrow;
     if use_arrow_sub {
         // Dense Arrow path collects contiguous baseline buffers and delegates
         // subtraction to `arrow::compute::kernels::numeric::{sub_wrapping, sub}`.
@@ -556,7 +574,7 @@ pub fn mutate_number_points_with_mode(
         if let Some(ref mut dv) = new_dbls {
             dv.resize(num_rows, 0.0);
         }
-    } else if is_dense && mode == ValueApplyMode::Replace {
+    } else if full_value_coverage && mode == ValueApplyMode::Replace {
         if let Some(ref mut iv) = new_ints {
             iv.resize(num_rows, 0);
         }
@@ -578,13 +596,17 @@ pub fn mutate_number_points_with_mode(
             }
             continue;
         }
-        if let (Some(dst), Some(src)) = (&mut new_starts, &plan.start_time_unix_nano) {
+        if let (Some(dst), Some(src)) = (&mut new_starts, &plan.start_time_unix_nano)
+            && plan.start_time_mask.as_ref().is_none_or(|m| m[i])
+        {
             dst[row] = src[i];
             if let Some(ref mut valid) = start_valid {
                 valid[row] = true;
             }
         }
-        if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits) {
+        if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits)
+            && plan.value_mask.as_ref().is_none_or(|m| m[i])
+        {
             match vk[i] {
                 0 => {
                     if let Some(ref mut iv) = new_ints {
@@ -985,6 +1007,7 @@ mod tests {
             start_time_unix_nano: Some(vec![0, 1_000]),
             value_kind: Some(vec![0, 0]),
             value_bits: Some(vec![0, 15]),
+            ..Default::default()
         };
         let out = mutate_number_points(records, &plan, &mut pool).expect("mutate");
 
