@@ -378,10 +378,10 @@ channel and is not duplicated by the exporter.
 
 `error.type` is one of `encoding`, `context`, `authentication`,
 `authorization`, `timeout`, `throttled`, `unavailable`, `rejected`,
-`server_error`, `transport`, or `other`. `context` means the request context
-does not match the exporter's header propagation; such requests are
-permanently rejected. Successful exports and Ack/Nack notification failures do not emit
-this metric.
+`server_error`, `transport`, `partial_rejection`, or `other`. `context` means
+the request context does not match the exporter's header propagation; such
+requests are permanently rejected. Successful exports, zero-rejection partial
+successes, and Ack/Nack notification failures do not emit this metric.
 
 #### `exporter.otlp_grpc.authentication`
 
@@ -402,6 +402,7 @@ Authentication `source` is the name of the HTTP client auth implementation (ex:
 | `otlp.exporter.grpc.shutdown` | `info` | Exporter shutdown. |
 | `otlp.exporter.grpc.export_error` | `warn` | A gRPC export request did not complete successfully. |
 | `otlp.exporter.grpc.header_skip` | `debug` | A propagated transport header was skipped while building gRPC metadata. |
+| `otlp.exporter.grpc.zero_partial_rejected` | `debug` | A partial-success response rejected zero items and was treated as success. |
 | `otlp.exporter.grpc.auth.invalid` | `warn` | A credential from the auth provider could not be turned into a valid header. |
 | `otlp.exporter.grpc.auth.stream_closed` | `warn` | The auth provider closed its refresh stream; the last credential (if any) is reused and no longer refreshes. |
 
@@ -410,8 +411,10 @@ Authentication `source` is the name of the HTTP client auth implementation (ex:
 - `max_in_flight` bounds concurrent export RPCs inside the node.
 - `num_connections` only improves distribution when the downstream endpoint can
   balance separate connections.
-- OTLP partial success responses are treated as export failures by the current
-  implementation.
+- An OTLP partial-success response that rejects one or more items is treated
+  as a failed export and NACKed permanently, because OTLP forbids retrying
+  partial success. A partial-success response with zero rejected items is
+  treated as success.
 
 ## Related Docs
 
