@@ -45,17 +45,43 @@ use otel_arrow_dfe_wasm_host::operator_proto::{
 
 const CUM: AggregationTemporality = AggregationTemporality::Cumulative;
 
+fn guest_target_dir(toolchain: &str, crate_dir: &std::path::Path) -> PathBuf {
+    let out = Command::new("rustup")
+        .current_dir(crate_dir)
+        .args([
+            "run",
+            toolchain,
+            "cargo",
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("invoke cargo metadata for wasm32-wasip2 guest");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed for {crate_dir:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse cargo metadata JSON");
+    PathBuf::from(
+        meta["target_directory"]
+            .as_str()
+            .expect("cargo metadata missing target_directory"),
+    )
+}
+
 fn build_wasip2_guest(env_var: &str, plugin_dir: &str, artifact_name: &str) -> PathBuf {
     if let Ok(p) = std::env::var(env_var) {
         return PathBuf::from(p);
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let crate_dir = manifest_dir.join("plugins").join(plugin_dir);
-    let target_dir = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| crate_dir.join("target"));
-    let toolchain = std::env::var("WASIP2_TOOLCHAIN").unwrap_or_else(|_| "1.100.1".into());
+    let toolchain = std::env::var("WASIP2_TOOLCHAIN").unwrap_or_else(|_| "stable".into());
     let status = Command::new("rustup")
+        .current_dir(&crate_dir)
         .args([
             "run",
             &toolchain,
@@ -64,17 +90,21 @@ fn build_wasip2_guest(env_var: &str, plugin_dir: &str, artifact_name: &str) -> P
             "--release",
             "--target",
             "wasm32-wasip2",
-            "--manifest-path",
         ])
-        .arg(crate_dir.join("Cargo.toml"))
-        .env("CARGO_TARGET_DIR", &target_dir)
         .status()
         .expect("invoke rustup cargo build for wasm32-wasip2");
-    assert!(status.success(), "building {plugin_dir} failed");
-    target_dir
+    assert!(
+        status.success(),
+        "building {plugin_dir} failed; ensure the `{toolchain}` toolchain and \
+         wasm32-wasip2 target are installed \
+         (`rustup toolchain install {toolchain} --profile minimal --target wasm32-wasip2`)"
+    );
+    let wasm = guest_target_dir(&toolchain, &crate_dir)
         .join("wasm32-wasip2")
         .join("release")
-        .join(artifact_name)
+        .join(artifact_name);
+    assert!(wasm.exists(), "guest wasm not found at {wasm:?}");
+    wasm
 }
 
 fn metric_wasm() -> &'static PathBuf {
