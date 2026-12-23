@@ -193,6 +193,10 @@ pub struct DecodedField {
     pub value: EtwAttributeValue,
 }
 
+/// Lowercase hex digits for rendering bytes as text. Shared with the encoder,
+/// which renders opaque payload bytes as a hex string.
+pub(super) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 /// A GUID in canonical (big-endian display) byte order.
 ///
 /// The 16 bytes are stored in the exact order they appear in the standard
@@ -202,10 +206,10 @@ pub struct DecodedField {
 ///
 /// Windows stores `Data1`/`Data2`/`Data3` little-endian in memory, so the byte
 /// swap into display order is applied **once**, here at the session boundary
-/// (see [`CanonicalGuid::from_guid_parts`] and [`From<Guid>`]). Downstream
-/// encoders therefore only perform hex/dash formatting and never need to know
-/// the source byte order, so a value that is already canonical cannot be
-/// silently byte-swapped a second time.
+/// (see [`CanonicalGuid::from_guid_parts`] and [`From<Guid>`]). Formatting
+/// (see [`CanonicalGuid::to_ascii_bytes`]) therefore only renders hex digits
+/// and dashes and never needs to know the source byte order, so a value that
+/// is already canonical cannot be silently byte-swapped a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CanonicalGuid(pub [u8; 16]);
 
@@ -232,6 +236,36 @@ impl CanonicalGuid {
     pub fn is_zero(&self) -> bool {
         self.0 == [0u8; 16]
     }
+
+    /// Render the GUID as lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in
+    /// a fixed 36-byte stack buffer, avoiding a heap allocation.
+    ///
+    /// This is the only GUID formatter: the encoder appends the returned bytes
+    /// directly as string bytes, and [`Display`](std::fmt::Display) writes the
+    /// same text. The output is always ASCII.
+    #[must_use]
+    pub fn to_ascii_bytes(&self) -> [u8; 36] {
+        // Positions of the four '-' separators in the canonical GUID layout.
+        const DASH_AT: [usize; 4] = [8, 13, 18, 23];
+
+        let bytes = &self.0;
+        let mut out = [b'-'; 36];
+        let mut src_idx = 0;
+        let mut out_idx = 0;
+        while out_idx < out.len() {
+            if DASH_AT.contains(&out_idx) {
+                // Leave the pre-filled '-' in place and advance past it.
+                out_idx += 1;
+                continue;
+            }
+            let byte = bytes[src_idx];
+            out[out_idx] = HEX_DIGITS[(byte >> 4) as usize];
+            out[out_idx + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
+            src_idx += 1;
+            out_idx += 2;
+        }
+        out
+    }
 }
 
 impl From<Guid> for CanonicalGuid {
@@ -242,28 +276,9 @@ impl From<Guid> for CanonicalGuid {
 
 impl std::fmt::Display for CanonicalGuid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let b = &self.0;
-        write!(
-            f,
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
-             {:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5],
-            b[6],
-            b[7],
-            b[8],
-            b[9],
-            b[10],
-            b[11],
-            b[12],
-            b[13],
-            b[14],
-            b[15]
-        )
+        let ascii = self.to_ascii_bytes();
+        // `to_ascii_bytes` only writes hex digits and '-', so this cannot fail.
+        f.write_str(std::str::from_utf8(&ascii).expect("GUID text is ASCII"))
     }
 }
 
@@ -2226,6 +2241,36 @@ mod tests {
             CanonicalGuid::from(guid).to_string(),
             "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716"
         );
+    }
+
+    /// Scenario: A typed GUID is converted at the session boundary via
+    /// `CanonicalGuid::from(Guid::from_u128(..))` and rendered with
+    /// `to_ascii_bytes`, as the encoder does for GUID attributes.
+    /// Guarantees: The typed value flows through to the canonical dashed hex
+    /// string unchanged (dashes at positions 8/13/18/23), pinning the
+    /// typed-value -> canonical-string contract so a future canonical-byte
+    /// producer cannot be silently byte-swapped again.
+    #[test]
+    fn to_ascii_bytes_renders_canonical_from_typed_guid() {
+        // `Guid::from_u128` maps the u128's big-endian bits into the GUID
+        // fields, so `CanonicalGuid::from` yields exactly the u128's
+        // big-endian bytes -- the canonical display order.
+        let guid = CanonicalGuid::from(Guid::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d));
+        let formatted = guid.to_ascii_bytes();
+        let s = std::str::from_utf8(&formatted).expect("to_ascii_bytes emits ASCII");
+
+        assert_eq!(s, "1c95126e-7eea-49a9-a3fe-a378b03ddb4d");
+    }
+
+    /// Scenario: The all-zero canonical GUID is rendered with
+    /// `to_ascii_bytes`.
+    /// Guarantees: Every hex digit is '0' and the four dashes remain at their
+    /// canonical positions, covering the zero/edge case.
+    #[test]
+    fn to_ascii_bytes_all_zero() {
+        let formatted = CanonicalGuid([0u8; 16]).to_ascii_bytes();
+        let s = std::str::from_utf8(&formatted).expect("to_ascii_bytes emits ASCII");
+        assert_eq!(s, "00000000-0000-0000-0000-000000000000");
     }
 
     // -- Provider name -> GUID resolution --

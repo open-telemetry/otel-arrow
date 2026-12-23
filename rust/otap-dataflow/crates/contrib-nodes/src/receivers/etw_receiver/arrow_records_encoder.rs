@@ -6,7 +6,6 @@
 //! Converts [`EtwEventData`] into OTAP Arrow log record batches, following
 //! the same builder pattern used by the Linux `user_events_receiver`.
 
-use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use otel_arrow_dfe_pdata::encode::Result;
@@ -16,7 +15,7 @@ use otel_arrow_dfe_pdata::encode::record::{
 use otel_arrow_dfe_pdata::otap::{Logs, OtapArrowRecords};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 
-use super::session::{CanonicalGuid, EtwAttributeValue, EtwEventData};
+use super::session::{CanonicalGuid, EtwAttributeValue, EtwEventData, HEX_DIGITS};
 
 // -- ETW level -> OTel severity number mapping ---------------------------------
 
@@ -75,51 +74,14 @@ const fn etw_level_to_severity_text(level: u8) -> Option<&'static str> {
 
 /// Typed attribute value for Arrow encoding.
 enum AttrValue<'a> {
-    Str(Cow<'a, str>),
+    Str(&'a str),
     Int(i64),
     Double(f64),
     Bool(bool),
     Bytes(&'a [u8]),
-    /// Rendered as the dashed string by [`format_guid`] when appended.
+    /// Rendered as the dashed string by [`CanonicalGuid::to_ascii_bytes`] when
+    /// appended.
     Guid(CanonicalGuid),
-}
-
-/// Lowercase hex digits used when formatting GUID byte arrays.
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// Format a 16-byte canonical GUID into a fixed 36-byte stack buffer as
-/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, avoiding a heap allocation.
-///
-/// The input is a [`CanonicalGuid`], whose bytes are already in big-endian
-/// display order: any little-endian in-memory byte swap was performed once, at
-/// the session boundary, when the value was produced. This function therefore
-/// only renders hex digits and inserts the four dashes; it has no knowledge of
-/// the source byte order and cannot double-swap a value that is already
-/// canonical.
-///
-/// Returns the buffer, which is always ASCII, so it can be appended directly
-/// as string bytes.
-fn format_guid(guid: &CanonicalGuid) -> [u8; 36] {
-    // Positions of the four '-' separators in the canonical GUID layout.
-    const DASH_AT: [usize; 4] = [8, 13, 18, 23];
-
-    let bytes = &guid.0;
-    let mut out = [b'-'; 36];
-    let mut src_idx = 0;
-    let mut out_idx = 0;
-    while out_idx < out.len() {
-        if DASH_AT.contains(&out_idx) {
-            // Leave the pre-filled '-' in place and advance past it.
-            out_idx += 1;
-            continue;
-        }
-        let byte = bytes[src_idx];
-        out[out_idx] = HEX_DIGITS[(byte >> 4) as usize];
-        out[out_idx + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
-        src_idx += 1;
-        out_idx += 2;
-    }
-    out
 }
 
 /// Map a decoder-produced [`EtwAttributeValue`] to the encoder's borrowing
@@ -130,7 +92,7 @@ fn format_guid(guid: &CanonicalGuid) -> [u8; 36] {
 /// match -- adding a new [`EtwAttributeValue`] variant is a compile error here.
 fn decode_field_value(value: &EtwAttributeValue) -> AttrValue<'_> {
     match value {
-        EtwAttributeValue::Str(s) => AttrValue::Str(Cow::Borrowed(s)),
+        EtwAttributeValue::Str(s) => AttrValue::Str(s),
         EtwAttributeValue::Int(i) => AttrValue::Int(*i),
         EtwAttributeValue::Double(d) => AttrValue::Double(*d),
         EtwAttributeValue::Bool(b) => AttrValue::Bool(*b),
@@ -236,10 +198,7 @@ impl EtwArrowRecordsBuilder {
         // Provider GUID as a dashed string (e.g. "d2387720-2907-5677-8625-c1bdc4155197").
         self.append_attr("etw.provider.id", AttrValue::Guid(event.provider_id));
         if let Some(provider_name) = event.provider_name.as_deref() {
-            self.append_attr(
-                "etw.provider.name",
-                AttrValue::Str(Cow::Borrowed(provider_name)),
-            );
+            self.append_attr("etw.provider.name", AttrValue::Str(provider_name));
         }
 
         // Activity ID -- only emit when non-zero (provider set a correlation ID)
@@ -251,7 +210,7 @@ impl EtwArrowRecordsBuilder {
         // not the runtime container ID. Resolve it to `container.id` (via the
         // process session and the HCS compute system) in a separate design/PR.
         if let Some(id) = &event.source_container_id {
-            self.append_attr("etw.container.id", AttrValue::Str(Cow::Borrowed(id)));
+            self.append_attr("etw.container.id", AttrValue::Str(id));
         }
 
         // Attributes: TDH-decoded fields
@@ -278,7 +237,7 @@ impl EtwArrowRecordsBuilder {
             AttrValue::Guid(guid) => self
                 .log_attrs
                 .any_values_builder
-                .append_str(&format_guid(&guid)),
+                .append_str(&guid.to_ascii_bytes()),
             AttrValue::Bytes(b) => {
                 // Encode raw bytes as a lowercase hex string for observability.
                 // Manual lookup into a single buffer avoids the per-byte
@@ -381,6 +340,21 @@ mod tests {
         }
     }
 
+    /// Decodes a string column to plain UTF-8, keeping row order and nulls so
+    /// tests can match its rows against other columns.
+    fn utf8_column(batch: &arrow::array::RecordBatch, name: &str) -> arrow::array::StringArray {
+        use arrow::array::AsArray;
+        use arrow::datatypes::DataType;
+
+        let column = batch
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("missing column `{name}`"));
+        arrow::compute::cast(column, &DataType::Utf8)
+            .unwrap_or_else(|e| panic!("cast column `{name}` to Utf8: {e}"))
+            .as_string::<i32>()
+            .clone()
+    }
+
     #[test]
     fn build_creates_logs_and_attributes_batches() {
         let mut builder = EtwArrowRecordsBuilder::new();
@@ -474,7 +448,7 @@ mod tests {
     /// own record, the host event gets none, and `container.id` is not emitted.
     #[test]
     fn source_container_identity_is_per_event() {
-        use arrow::array::{Array, StringArray, UInt16Array};
+        use arrow::array::{Array, UInt16Array};
         use arrow::datatypes::DataType;
 
         let mut builder = EtwArrowRecordsBuilder::new();
@@ -493,12 +467,8 @@ mod tests {
         let attrs = batch
             .get(ArrowPayloadType::LogAttrs)
             .expect("log attributes");
-        let keys = arrow::compute::cast(attrs.column_by_name("key").unwrap(), &DataType::Utf8)
-            .expect("decode keys");
-        let keys = keys.as_any().downcast_ref::<StringArray>().unwrap();
-        let values = arrow::compute::cast(attrs.column_by_name("str").unwrap(), &DataType::Utf8)
-            .expect("decode strings");
-        let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+        let keys = utf8_column(attrs, "key");
+        let values = utf8_column(attrs, "str");
         let parents = arrow::compute::cast(
             attrs.column_by_name("parent_id").unwrap(),
             &DataType::UInt16,
@@ -698,8 +668,7 @@ mod tests {
     /// dashed GUID text, so a search for the GUID a producer logged matches.
     #[test]
     fn guid_attributes_are_emitted_as_dashed_strings() {
-        use arrow::array::{Array, StringArray};
-        use arrow::datatypes::DataType;
+        use arrow::array::Array;
 
         // Display order is the big-endian bytes of the GUID read as one
         // 128-bit number.
@@ -721,12 +690,8 @@ mod tests {
         let attrs = batch
             .get(ArrowPayloadType::LogAttrs)
             .expect("attrs batch present");
-        let keys = arrow::compute::cast(attrs.column_by_name("key").unwrap(), &DataType::Utf8)
-            .expect("decode keys");
-        let keys = keys.as_any().downcast_ref::<StringArray>().unwrap();
-        let values = arrow::compute::cast(attrs.column_by_name("str").unwrap(), &DataType::Utf8)
-            .expect("decode strings");
-        let values = values.as_any().downcast_ref::<StringArray>().unwrap();
+        let keys = utf8_column(attrs, "key");
+        let values = utf8_column(attrs, "str");
         let str_attr = |key: &str| {
             let row = (0..attrs.num_rows()).find(|&row| keys.value(row) == key)?;
             (!values.is_null(row)).then(|| values.value(row))
@@ -744,37 +709,5 @@ mod tests {
             str_attr("CorrelationId"),
             Some("fb66daf4-b995-48fe-b7da-1a7d724a3036")
         );
-    }
-
-    // Scenario: a typed GUID produced at the session boundary via
-    //           `CanonicalGuid::from(one_collect::Guid::from_u128(..))` is
-    //           rendered by `format_guid`.
-    // Guarantees: the typed value flows through to the canonical dashed hex
-    //             string unchanged (dashes at positions 8/13/18/23), pinning
-    //             the typed-value -> canonical-string contract so a future
-    //             canonical-byte producer cannot be silently byte-swapped
-    //             again.
-    #[test]
-    fn format_guid_renders_canonical_from_typed_guid() {
-        use one_collect::Guid;
-
-        // `Guid::from_u128` maps the u128's big-endian bits into the GUID
-        // fields, so `CanonicalGuid::from` yields exactly the u128's
-        // big-endian bytes -- the canonical display order.
-        let guid = CanonicalGuid::from(Guid::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d));
-        let formatted = format_guid(&guid);
-        let s = core::str::from_utf8(&formatted).expect("format_guid emits ASCII");
-
-        assert_eq!(s, "1c95126e-7eea-49a9-a3fe-a378b03ddb4d");
-    }
-
-    // Scenario: format_guid is fed the all-zero canonical GUID.
-    // Guarantees: every hex digit is '0' and the four dashes remain at their
-    //             canonical positions, covering the zero/edge case.
-    #[test]
-    fn format_guid_all_zero() {
-        let formatted = format_guid(&CanonicalGuid([0u8; 16]));
-        let s = core::str::from_utf8(&formatted).expect("format_guid emits ASCII");
-        assert_eq!(s, "00000000-0000-0000-0000-000000000000");
     }
 }
