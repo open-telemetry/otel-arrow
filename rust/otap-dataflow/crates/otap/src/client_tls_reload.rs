@@ -86,6 +86,7 @@ pub struct ClientTlsProvider {
     config: Option<TlsClientConfig>,
     /// Endpoint URI, used to reproduce the scheme-driven load decisions.
     endpoint_uri: String,
+    /// Selects HTTP or gRPC TLS policy during initial capture and later reloads.
     transport: ClientTlsTransport,
     /// Interval between reload checks, or `None` when reload is disabled.
     reload_interval: Option<Duration>,
