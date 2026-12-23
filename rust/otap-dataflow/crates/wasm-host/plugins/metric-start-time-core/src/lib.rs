@@ -124,7 +124,7 @@ impl SumCache {
         bits: u64,
     ) -> Option<(i64, u64)> {
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_seen_ns = ts;
+            entry.last_seen_ns = entry.last_seen_ns.max(ts);
             let is_reset = entry.value_kind != kind
                 || if kind == 1 {
                     f64::from_bits(bits) < f64::from_bits(entry.last_bits)
@@ -211,16 +211,15 @@ impl SumCache {
         let mut out_bits = Vec::with_capacity(n);
         let mut any_dropped = false;
 
-        let max_ts = time_unix_nano.iter().copied().max().unwrap_or(0);
-        self.maybe_gc(max_ts);
-
+        // Run GC per point rather than against the call's max timestamp so
+        // expiration cannot depend on how the host chunks a batch across calls.
         for i in 0..n {
+            let ts = time_unix_nano[i];
+            self.maybe_gc(ts);
             let key = (series_hash_lo[i], series_hash_hi[i]);
             let kind = value_kind[i];
             let bits = value_bits[i];
-            if let Some((start_ts, init_bits)) =
-                self.process_point_baseline(key, time_unix_nano[i], kind, bits)
-            {
+            if let Some((start_ts, init_bits)) = self.process_point_baseline(key, ts, kind, bits) {
                 keep.push(true);
                 start_times.push(start_ts);
                 let out = if subtract {
@@ -283,5 +282,41 @@ mod tests {
         // Transition back to int=50 at t=50 reseeds again.
         assert_eq!(cache.process_point_baseline(key, 50, 0, 50), None);
         assert_eq!(cache.process_point_baseline(key, 60, 0, 80), Some((50, 50)));
+    }
+
+    /// Scenario: With a 1-second GC interval and series A seeded at t=0, a follow-up batch
+    /// contains A at t=0.9s and B at t=1.5s, evaluated both in one call and in 1-row chunks.
+    /// Guarantees: Both evaluations keep A (refreshed before B advances GC) and drop/seed B.
+    #[test]
+    fn gc_expiration_is_independent_of_chunk_boundaries() {
+        let cfg = || PluginConfig {
+            gc_interval_secs: 1,
+            max_series: 100,
+        };
+        let mut single = SumCache::new(cfg());
+        let mut chunked = SumCache::new(cfg());
+
+        // Seed series A at t=0 with value 100.
+        let _ = single.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
+        let _ = chunked.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
+
+        // Next batch: A at t=0.9s (value 140), B at t=1.5s (value 50).
+        let lo = [1u64, 2u64];
+        let hi = [0u64, 0u64];
+        let ts = [900_000_000i64, 1_500_000_000i64];
+        let kinds = [0u8, 0u8];
+        let vals = [140u64, 50u64];
+
+        let out_single = single.evaluate_batch(&lo, &hi, &ts, &kinds, &vals);
+        let c0 = chunked.evaluate_batch(&lo[0..1], &hi[0..1], &ts[0..1], &kinds[0..1], &vals[0..1]);
+        let c1 = chunked.evaluate_batch(&lo[1..2], &hi[1..2], &ts[1..2], &kinds[1..2], &vals[1..2]);
+
+        assert_eq!(out_single.keep, Some(vec![true, false]));
+        assert_eq!(out_single.start_times[0], 0);
+        assert_eq!(out_single.value_bits[0], 40);
+        assert_eq!(c0.keep, None);
+        assert_eq!(c0.start_times, vec![0]);
+        assert_eq!(c0.value_bits, vec![40]);
+        assert_eq!(c1.keep, Some(vec![false]));
     }
 }
