@@ -5280,6 +5280,59 @@ mod test {
         _test_traces_data_all_fields(&otap_traces_view);
     }
 
+    /// Scenario: One span has more than 256 distinct event and link attribute parents.
+    /// Guarantees: The trace view preserves each child's attributes after transport decoding.
+    #[test]
+    fn trace_view_preserves_attributes_with_wide_parent_dictionaries() {
+        use crate::testing::round_trip::{decode_traces, to_otap_traces};
+        use crate::views::otap::OtapTracesView;
+
+        let mut span = Span {
+            trace_id: vec![1; 16],
+            span_id: vec![1; 8],
+            ..Default::default()
+        };
+        for id in 1_u64..=257 {
+            span.events.push(Event {
+                name: "event".into(),
+                time_unix_nano: id,
+                // Transport groups equal values. Parity puts event attributes in
+                // two runs, unlike links, so swapping the indexes is observable.
+                attributes: vec![KeyValue::new("parity", AnyValue::new_int((id % 2) as i64))],
+                ..Default::default()
+            });
+            span.links.push(Link {
+                trace_id: vec![2; 16],
+                span_id: id.to_be_bytes().to_vec(),
+                attributes: vec![KeyValue::new("link.id", AnyValue::new_int(id as i64))],
+                ..Default::default()
+            });
+        }
+        let mut records = to_otap_traces(vec![span.clone()]);
+        records.encode_transport_optimized().unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+        for payload in [
+            ArrowPayloadType::SpanEventAttrs,
+            ArrowPayloadType::SpanLinkAttrs,
+        ] {
+            let batch = decoded.as_ref().get(payload).unwrap();
+            let parents = batch.column_by_name(consts::PARENT_ID).unwrap();
+            assert!(parents.as_any().is::<DictionaryArray<UInt16Type>>());
+        }
+
+        let view = OtapTracesView::try_from(&decoded).unwrap();
+        let output = decode_traces(encode_spans_otap_batch(&view).unwrap());
+        let actual = &output.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(actual.events.len(), span.events.len());
+        assert_eq!(actual.links.len(), span.links.len());
+        for (event, expected) in actual.events.iter().zip(&span.events) {
+            assert_eq!(event, expected);
+        }
+        for (link, expected) in actual.links.iter().zip(&span.links) {
+            assert_eq!(link, expected);
+        }
+    }
+
     #[test]
     fn test_traces_all_fields_proto_bytes() {
         let traces_data = _generate_traces_data_all_fields();

@@ -11,7 +11,9 @@ use std::ops::Range;
 
 use arrow::array::{Array, RecordBatch, StructArray, UInt16Array};
 
-use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor};
+use crate::arrays::{
+    MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor, UInt32ArrayAccessor,
+};
 use crate::otlp::attributes::{Attribute16Arrays, Attribute32Arrays, AttributeValueType};
 use crate::otlp::common::AnyValueArrays;
 use crate::schema::consts;
@@ -805,45 +807,21 @@ pub(crate) fn build_attribute_index(batch: &RecordBatch) -> BTreeMap<u16, Vec<us
     index
 }
 
-/// Build an inverted index from u32 parent_id to list of row indices.
-pub(crate) fn build_attribute_index_u32(batch: &RecordBatch) -> BTreeMap<u32, Vec<usize>> {
-    let parent_id_col = match batch.column_by_name(consts::PARENT_ID) {
-        Some(col) => col,
-        None => return BTreeMap::new(),
-    };
-
+/// Group rows by logical parent ID, regardless of the dictionary key width.
+pub(crate) fn build_u32_parent_index(
+    parent_id: &UInt32ArrayAccessor<'_>,
+) -> BTreeMap<u32, Vec<usize>> {
     let mut index: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-
-    if let Some(parent_id_array) = parent_id_col
-        .as_any()
-        .downcast_ref::<arrow::array::UInt32Array>()
-    {
-        for i in 0..batch.num_rows() {
-            if parent_id_array.is_valid(i) {
-                let pid = parent_id_array.value(i);
-                index.entry(pid).or_default().push(i);
-            }
-        }
-    } else if let Some(dict_array) = parent_id_col
-        .as_any()
-        .downcast_ref::<arrow::array::DictionaryArray<arrow::datatypes::UInt8Type>>()
-        && let Some(values) = dict_array
-            .values()
-            .as_any()
-            .downcast_ref::<arrow::array::UInt32Array>()
-    {
-        for i in 0..batch.num_rows() {
-            if dict_array.is_valid(i) {
-                let key = dict_array.keys().value(i) as usize;
-                if values.is_valid(key) {
-                    let pid = values.value(key);
-                    index.entry(pid).or_default().push(i);
-                }
-            }
+    for i in 0..parent_id.len() {
+        if let Some(pid) = parent_id.value_at(i) {
+            index.entry(pid).or_default().push(i);
         }
     }
-
     index
+}
+
+pub(crate) fn build_attr32_index(attrs: &Attribute32Arrays<'_>) -> BTreeMap<u32, Vec<usize>> {
+    build_u32_parent_index(&attrs.parent_id)
 }
 
 #[cfg(test)]

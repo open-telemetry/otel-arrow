@@ -42,7 +42,7 @@ use otel_arrow_dfe_pdata_views::views::trace::{
 
 use crate::views::otap::common::{
     Otap32AttributeIter, OtapAttributeIter, OtapAttributeView, RowGroup, RowGroupIter,
-    build_attribute_index, build_attribute_index_u32, group_by_resource_id, group_by_scope_id,
+    build_attr32_index, build_attribute_index, group_by_resource_id, group_by_scope_id,
 };
 
 // ===== Main View =====
@@ -128,19 +128,12 @@ impl<'a> OtapTracesView<'a> {
             }
         }
 
-        // 4. Pre-compute attribute mappings
+        // Pre-compute mappings for u16 parent IDs.
         let resource_attrs_map = resource_attrs
             .map(build_attribute_index)
             .unwrap_or_default();
         let scope_attrs_map = scope_attrs.map(build_attribute_index).unwrap_or_default();
         let span_attrs_map = span_attrs.map(build_attribute_index).unwrap_or_default();
-        let event_attrs_map = event_attrs
-            .map(build_attribute_index_u32)
-            .unwrap_or_default();
-        let link_attrs_map = link_attrs
-            .map(build_attribute_index_u32)
-            .unwrap_or_default();
-
         let events_map = events_batch
             .map(crate::views::otap::common::build_u16_index)
             .unwrap_or_default();
@@ -148,9 +141,24 @@ impl<'a> OtapTracesView<'a> {
             .map(crate::views::otap::common::build_u16_index)
             .unwrap_or_default();
 
-        // 6. Cache event/link columns
+        // Cache the validated columns before indexing event and link attributes.
         let event_columns = events_batch.map(SpanEventArrays::try_from).transpose()?;
         let link_columns = links_batch.map(SpanLinkArrays::try_from).transpose()?;
+        let resource_attrs = resource_attrs
+            .map(Attribute16Arrays::try_from)
+            .transpose()?;
+        let scope_attrs = scope_attrs.map(Attribute16Arrays::try_from).transpose()?;
+        let span_attrs = span_attrs.map(Attribute16Arrays::try_from).transpose()?;
+        let event_attrs = event_attrs.map(Attribute32Arrays::try_from).transpose()?;
+        let link_attrs = link_attrs.map(Attribute32Arrays::try_from).transpose()?;
+        let event_attrs_map = event_attrs
+            .as_ref()
+            .map(build_attr32_index)
+            .unwrap_or_default();
+        let link_attrs_map = link_attrs
+            .as_ref()
+            .map(build_attr32_index)
+            .unwrap_or_default();
 
         Ok(Self {
             columns,
@@ -158,13 +166,11 @@ impl<'a> OtapTracesView<'a> {
             scope_columns,
             event_columns,
             link_columns,
-            resource_attrs: resource_attrs
-                .map(Attribute16Arrays::try_from)
-                .transpose()?,
-            scope_attrs: scope_attrs.map(Attribute16Arrays::try_from).transpose()?,
-            span_attrs: span_attrs.map(Attribute16Arrays::try_from).transpose()?,
-            event_attrs: event_attrs.map(Attribute32Arrays::try_from).transpose()?,
-            link_attrs: link_attrs.map(Attribute32Arrays::try_from).transpose()?,
+            resource_attrs,
+            scope_attrs,
+            span_attrs,
+            event_attrs,
+            link_attrs,
 
             resource_groups,
             scope_groups_map,
