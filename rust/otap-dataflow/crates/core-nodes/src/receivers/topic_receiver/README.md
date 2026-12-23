@@ -95,7 +95,8 @@ sets may also be attached by the pipeline telemetry policy.
 
 #### `topic.broadcast.subscriber`
 
-Registered only when `subscription.mode` is `broadcast`.
+Registered only when `subscription.mode` is `broadcast` and
+`policies.telemetry.runtime_metrics` is `basic` or higher.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |

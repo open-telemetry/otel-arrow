@@ -64,7 +64,7 @@ use otel_arrow_dfe_config::topic::{
     TopicImplSelectionPolicy, TopicScope, TopicSpec,
 };
 use otel_arrow_dfe_config::{
-    DeployedPipelineKey, ExtensionId, PipelineGroupId, PipelineId, PipelineKey,
+    DeployedPipelineKey, ExtensionId, MetricLevel, PipelineGroupId, PipelineId, PipelineKey,
     SubscriptionGroupName, TopicName, pipeline::PipelineConfig,
 };
 use otel_arrow_dfe_engine::PipelineFactory;
@@ -1863,6 +1863,11 @@ impl<
         let engine_registry = controller_ctx.telemetry_registry();
         let engine_reporter = metrics_reporter.clone();
         let engine_metrics_memory_pressure_state = memory_pressure_state.clone();
+        let topic_metrics_enabled =
+            otel_arrow_dfe_config::policy::Policies::resolve([&engine_config.policies])
+                .telemetry
+                .runtime_metrics
+                >= MetricLevel::Basic;
         let topic_handles = runtime.declared_topics().topic_handles();
         #[cfg(test)]
         let fail_final_console_metrics = options.fail_final_console_metrics;
@@ -1875,11 +1880,13 @@ impl<
                 console_baseline,
                 process_metrics_enabled,
             );
-        let mut topic_monitor = otel_arrow_dfe_engine::topic_metrics::TopicMetricsMonitor::new(
-            engine_registry,
-            engine_reporter,
-            topic_handles,
-        );
+        let mut topic_monitor = topic_metrics_enabled.then(|| {
+            otel_arrow_dfe_engine::topic_metrics::TopicMetricsMonitor::new(
+                engine_registry,
+                engine_reporter,
+                topic_handles,
+            )
+        });
         let engine_metrics_handle = spawn_thread_local_task(
             "engine-metrics",
             admin_tracing_setup.clone(),
@@ -1896,9 +1903,10 @@ impl<
                             if fail_final_console_metrics {
                                 return Err(otel_arrow_dfe_telemetry::error::Error::MetricsCollectorNotRunning);
                             }
-                            if let Err(err) = topic_monitor
-                                .finish_reporting_until(Instant::now() + Duration::from_secs(5))
-                                .await
+                            if let Some(topic_monitor) = &mut topic_monitor
+                                && let Err(err) = topic_monitor
+                                    .finish_reporting_until(Instant::now() + Duration::from_secs(5))
+                                    .await
                             {
                                 otel_warn!(
                                     "topic.metrics.final_reporting.fail",
@@ -1918,12 +1926,14 @@ impl<
                                     error = err.to_string()
                                 );
                             }
-                            topic_monitor.update();
-                            if let Err(err) = topic_monitor.report() {
-                                otel_warn!(
-                                    "topic.metrics.reporting.fail",
-                                    error = err.to_string()
-                                );
+                            if let Some(topic_monitor) = &mut topic_monitor {
+                                topic_monitor.update();
+                                if let Err(err) = topic_monitor.report() {
+                                    otel_warn!(
+                                        "topic.metrics.reporting.fail",
+                                        error = err.to_string()
+                                    );
+                                }
                             }
                         }
                     }
@@ -6925,6 +6935,10 @@ groups:
         });
     }
 
+    /// Scenario: A configuration declares one global topic (`shared`) and one group-local topic
+    /// (`local_t`).
+    /// Guarantees: `DeclaredTopics::topic_handles` returns each unique topic handle once under its
+    /// canonical scoped name.
     #[test]
     fn declared_topics_collects_unique_topic_handles() {
         let yaml = r#"
@@ -6958,6 +6972,10 @@ groups:
         assert_eq!(names, vec!["global::shared", "group::g1::local_t"]);
     }
 
+    /// Scenario: The controller runs with a global `force_mixed` broadcast topic (capacity 3,
+    /// aligned to 4 slots) under the default `runtime_metrics: basic` policy.
+    /// Guarantees: The controller's `engine-metrics` task reports `topic.broadcast` for
+    /// `global::ingress` with `retained.messages == 0` and `capacity == 4`.
     #[test]
     fn controller_reports_topic_metrics_in_telemetry_registry() {
         if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
@@ -7049,6 +7067,101 @@ groups: {}
             reported.expect("topic metrics should appear in telemetry registry");
         assert_eq!(retained, Some(0));
         assert_eq!(capacity, Some(4));
+        std::process::exit(0);
+    }
+
+    /// Scenario: The controller runs with a global `force_mixed` topic and top-level
+    /// `policies.telemetry.runtime_metrics: none`, then shuts down cleanly (flushing final engine
+    /// metrics).
+    /// Guarantees: No `topic.broadcast` or `topic.balanced` metric sets are reported in the
+    /// telemetry registry.
+    #[test]
+    fn controller_omits_topic_metrics_when_runtime_metrics_none() {
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::controller_omits_topic_metrics_when_runtime_metrics_none",
+            );
+            return;
+        }
+
+        let (options, context_rx) = admin_shutdown_test_options();
+        let config = OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+policies:
+  telemetry:
+    runtime_metrics: none
+engine:
+  http_admin:
+    bind_address: "127.0.0.1:0"
+  telemetry:
+    metrics_sampling_interval: "100ms"
+    logs:
+      providers:
+        global: noop
+        engine: noop
+        admin: noop
+        internal: noop
+  controller:
+    extensions:
+      observe_shutdown:
+        type: urn:test:extension:observe_shutdown
+topics:
+  ingress:
+    impl_selection: force_mixed
+    policies:
+      broadcast:
+        queue_capacity: 3
+groups: {}
+"#,
+        )
+        .expect("topic metrics disabled controller test config");
+
+        let controller = thread::spawn(move || {
+            Controller::new(test_pipeline_factory()).run_forever_with_options(config, options)
+        });
+        let context = context_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller extension starts");
+
+        // Wait until the `engine-metrics` loop has ticked and reported `engine` at least once
+        // before shutting down, ensuring topic metrics would have been emitted if enabled.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let saw_engine_metric = loop {
+            let mut found = false;
+            context
+                .telemetry_registry
+                .visit_current_metrics(|desc, _, _| {
+                    if desc.name == "engine" {
+                        found = true;
+                    }
+                });
+            if found {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err("timed out waiting for engine metrics tick in telemetry registry");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        let _ = context.control_plane.shutdown_all(5);
+        let result = controller.join().expect("controller thread finishes");
+        result.expect("controller shuts down cleanly");
+        saw_engine_metric.expect("engine metrics loop should tick before shutdown");
+
+        let mut saw_topic_metric = false;
+        context
+            .telemetry_registry
+            .visit_current_metrics(|desc, _, _| {
+                if desc.name == "topic.broadcast" || desc.name == "topic.balanced" {
+                    saw_topic_metric = true;
+                }
+            });
+        assert!(
+            !saw_topic_metric,
+            "topic metrics must not be registered when top-level runtime_metrics is none"
+        );
         std::process::exit(0);
     }
 }

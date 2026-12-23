@@ -188,7 +188,9 @@ impl TopicReceiver {
         subscription: &Subscription<OtapPdata>,
         metrics_reporter: &mut otel_arrow_dfe_telemetry::reporter::MetricsReporter,
     ) {
-        if let Some(unread) = subscription.broadcast_unread_messages() {
+        if metrics.broadcast_subscriber.is_some()
+            && let Some(unread) = subscription.broadcast_unread_messages()
+        {
             metrics.set_broadcast_unread_messages(unread);
         }
         _ = metrics.report(metrics_reporter);
@@ -198,7 +200,9 @@ impl TopicReceiver {
         metrics: &mut TopicReceiverMetrics,
         subscription: &Subscription<OtapPdata>,
     ) -> Vec<otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot> {
-        if let Some(unread) = subscription.broadcast_unread_messages() {
+        if metrics.broadcast_subscriber.is_some()
+            && let Some(unread) = subscription.broadcast_unread_messages()
+        {
             metrics.set_broadcast_unread_messages(unread);
         }
         metrics.terminal_snapshots()
@@ -730,6 +734,7 @@ impl local::Receiver<OtapPdata> for TopicReceiver {
 #[cfg(test)]
 mod tests {
     use super::{TOPIC_RECEIVER, TOPIC_RECEIVER_URN, TopicReceiver, TopicSubscriptionConfig};
+    use otel_arrow_dfe_config::MetricLevel;
     use otel_arrow_dfe_config::node::NodeUserConfig;
     use otel_arrow_dfe_config::topic::TopicAckPropagationMode;
     use otel_arrow_dfe_engine::config::ReceiverConfig;
@@ -741,7 +746,9 @@ mod tests {
     use otel_arrow_dfe_engine::message::Sender as PDataSender;
     use otel_arrow_dfe_engine::node::NodeWithPDataSender;
     use otel_arrow_dfe_engine::testing::exporter::create_test_pipeline_context;
-    use otel_arrow_dfe_engine::testing::{create_not_send_channel, setup_test_runtime, test_node};
+    use otel_arrow_dfe_engine::testing::{
+        create_not_send_channel, set_test_runtime_metrics, setup_test_runtime, test_node,
+    };
     use otel_arrow_dfe_engine::topic::{
         PipelineTopicBinding, TopicBroadcastAckMode, TopicBroadcastOnLagPolicy, TopicBroker,
         TopicOptions, TopicSet, TrackedPublishOutcome,
@@ -1329,6 +1336,10 @@ mod tests {
         });
     }
 
+    /// Scenario: A broadcast `topic_receiver` forwards one message into a full capacity-1 downstream
+    /// channel, holds a second message in `pending_forward`, and leaves two more unread in the ring.
+    /// Guarantees: `CollectTelemetry` reports `topic.broadcast.subscriber.unread.messages == 2`,
+    /// excluding both downstream-delivered and in-flight `pending_forward` messages.
     #[test]
     fn broadcast_receiver_reports_unread_messages_on_collect_telemetry() {
         let rt = setup_test_runtime();
@@ -1475,10 +1486,18 @@ mod tests {
                 })
                 .await
                 .expect("shutdown should send");
-            let _ = receiver_task.await;
+            let receiver_result = tokio::time::timeout(Duration::from_secs(2), receiver_task)
+                .await
+                .expect("receiver should stop promptly after shutdown")
+                .expect("receiver task should join");
+            assert!(receiver_result.is_ok(), "receiver should stop cleanly");
         });
     }
 
+    /// Scenario: A broadcast `topic_receiver` with `on_lag: Disconnect` falls behind a 2-slot
+    /// ring after 4 publishes, causing its subscription to lag-disconnect and terminate naturally.
+    /// Guarantees: The receiver exits cleanly and emits a terminal `topic.broadcast.subscriber`
+    /// snapshot with `unread.messages == 0`.
     #[test]
     fn broadcast_receiver_emits_zero_unread_terminal_snapshot_on_disconnect() {
         let rt = setup_test_runtime();
@@ -1568,6 +1587,122 @@ mod tests {
                 .position(|m| m.name == "unread.messages")
                 .expect("unread.messages metric exists");
             assert_eq!(subscriber_snap.get_metrics()[unread_idx].to_u64_lossy(), 0);
+        });
+    }
+
+    /// Scenario: A broadcast topic receiver starts with `runtime_metrics: none` while unread
+    /// messages sit in the ring, then collects telemetry and shuts down.
+    /// Guarantees: Neither periodic telemetry nor terminal snapshots emit
+    /// `topic.broadcast.subscriber`.
+    #[test]
+    fn broadcast_receiver_omits_unread_gauge_when_runtime_metrics_none() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let broker = TopicBroker::<OtapPdata>::new();
+            let topic_name = otel_arrow_dfe_config::TopicName::parse("broadcast_metrics_none")
+                .expect("topic name should parse");
+            let handle = broker
+                .create_in_memory_topic(
+                    topic_name.clone(),
+                    TopicOptions::BroadcastOnly {
+                        capacity: 4,
+                        on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                        ack_mode: TopicBroadcastAckMode::First,
+                    },
+                )
+                .expect("topic should be created");
+
+            let receiver_set = TopicSet::new("receiver-set");
+            _ = receiver_set.insert(topic_name, PipelineTopicBinding::from(handle.clone()));
+
+            let mut receiver_ctx = create_test_pipeline_context();
+            set_test_runtime_metrics(&mut receiver_ctx, MetricLevel::None);
+            receiver_ctx.set_topic_set(receiver_set);
+
+            let receiver_node = test_node("topic_receiver");
+            let mut receiver_user_cfg = NodeUserConfig::new_receiver_config(TOPIC_RECEIVER_URN);
+            receiver_user_cfg.config = json!({
+                "topic": "broadcast_metrics_none",
+                "subscription": { "mode": "broadcast" }
+            });
+
+            let mut receiver = (TOPIC_RECEIVER.create)(
+                receiver_ctx,
+                receiver_node.clone(),
+                Arc::new(receiver_user_cfg),
+                &ReceiverConfig::new("topic_receiver"),
+                &otel_arrow_dfe_engine::capability::registry::Capabilities::empty(),
+            )
+            .expect("topic receiver should be created");
+
+            let (receiver_output_tx, _receiver_output_rx) = create_not_send_channel::<OtapPdata>(1);
+            receiver
+                .set_pdata_sender(
+                    receiver_node,
+                    "".into(),
+                    PDataSender::Local(LocalSender::mpsc(receiver_output_tx)),
+                )
+                .expect("receiver output channel should be wired");
+
+            handle
+                .publish(Arc::new(create_test_pdata()))
+                .await
+                .expect("publish should succeed");
+
+            let receiver_ctrl = receiver.control_sender();
+            let (runtime_ctrl_tx, _runtime_ctrl_rx) = runtime_ctrl_msg_channel::<OtapPdata>(32);
+            let (pipeline_completion_tx, _pipeline_completion_rx) =
+                pipeline_completion_msg_channel::<OtapPdata>(32);
+            let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(64);
+            let receiver_task = tokio::task::spawn_local(async move {
+                receiver
+                    .start(
+                        runtime_ctrl_tx,
+                        pipeline_completion_tx,
+                        metrics_reporter,
+                        otel_arrow_dfe_engine::Interests::empty(),
+                        otel_arrow_dfe_engine::testing::test_pipeline_runtime_services(),
+                    )
+                    .await
+            });
+
+            let (flush_tx, flush_rx) = MetricsReporter::create_new_and_receiver(64);
+            receiver_ctrl
+                .send(NodeControlMsg::CollectTelemetry {
+                    metrics_reporter: flush_rx,
+                })
+                .await
+                .expect("CollectTelemetry should send");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Ok(s) = flush_tx.recv_async().await {
+                    assert_ne!(
+                        s.descriptor().name,
+                        "topic.broadcast.subscriber",
+                        "broadcast unread gauge must not be registered at runtime_metrics: none"
+                    );
+                }
+            })
+            .await
+            .expect("timed out waiting for CollectTelemetry flush");
+
+            receiver_ctrl
+                .send(NodeControlMsg::Shutdown {
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reason: "test shutdown".to_owned(),
+                })
+                .await
+                .expect("shutdown should send");
+            let terminal = tokio::time::timeout(Duration::from_secs(2), receiver_task)
+                .await
+                .expect("receiver should stop promptly after shutdown")
+                .expect("receiver task should join")
+                .expect("receiver should exit cleanly");
+            assert!(
+                terminal
+                    .into_metrics()
+                    .iter()
+                    .all(|s| s.descriptor().name != "topic.broadcast.subscriber")
+            );
         });
     }
 }

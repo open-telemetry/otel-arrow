@@ -105,7 +105,9 @@ impl<T: Send + Sync + 'static> TopicMetricsMonitor<T> {
                             },
                         )
                     });
-                metrics.retained_messages.set(ring_snap.retained_messages);
+                metrics
+                    .retained_messages
+                    .set(ring_snap.retained_messages as u64);
                 metrics.capacity.set(ring_snap.capacity as u64);
             }
         }
@@ -168,6 +170,11 @@ mod tests {
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use std::sync::Arc;
 
+    /// Scenario: A `TopicMetricsMonitor` tracks one balanced topic (with a consumer group after
+    /// partial consumption and full drain) and one broadcast topic (3-capacity aligned to 4 slots
+    /// after 6 publishes).
+    /// Guarantees: `topic.balanced` and `topic.broadcast` export the expected occupancy, capacity,
+    /// and entity attributes, update to `0` after draining, and unregister cleanly on drop.
     #[tokio::test]
     async fn topic_metrics_monitor_reports_balanced_and_broadcast_gauges() {
         let registry = TelemetryRegistryHandle::new();
@@ -311,6 +318,10 @@ mod tests {
         assert_eq!(registry.metric_set_count(), 0);
     }
 
+    /// Scenario: A `TopicMetricsMonitor` with a running `InternalTelemetrySystem` collector flushes
+    /// final metrics via `finish_reporting_until`.
+    /// Guarantees: The final `topic.balanced.queue.depth` sample is reliably flushed and visible
+    /// in the exported telemetry batch before the deadline.
     #[tokio::test]
     async fn topic_metrics_monitor_finish_reporting_until_flushes_with_collector() {
         let telemetry = otel_arrow_dfe_telemetry::InternalTelemetrySystem::default();

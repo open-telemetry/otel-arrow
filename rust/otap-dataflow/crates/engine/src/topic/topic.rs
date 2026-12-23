@@ -27,7 +27,7 @@ use otel_arrow_dfe_config::topic::{TopicBroadcastAckMode, TopicBroadcastOnLagPol
 use otel_arrow_dfe_config::{SubscriptionGroupName, TopicName};
 use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 struct QueuedEnvelope<T> {
@@ -134,13 +134,33 @@ fn try_acquire_balanced_permit(
 
 type BalancedPermitVec = SmallVec<[OwnedSemaphorePermit; 4]>;
 
+struct RingSeqState {
+    next_seq: u64,
+    committed_seq: u64,
+    // Strictly sorted ascending active uncommitted sequences inside the retained window.
+    pending: VecDeque<u64>,
+}
+
+#[cfg(test)]
+pub(super) struct SeqStateTestGuard<'a>(parking_lot::MutexGuard<'a, RingSeqState>);
+
+#[cfg(test)]
+impl SeqStateTestGuard<'_> {
+    pub(super) fn committed_seq(&self) -> u64 {
+        self.0.committed_seq
+    }
+
+    pub(super) fn is_seq_pending(&self, seq: u64) -> bool {
+        self.0.pending.binary_search(&seq).is_ok()
+    }
+}
+
 pub(crate) struct FastBroadcastRing<T: Send + Sync + 'static> {
     slots: Box<[Mutex<Option<(u64, Envelope<T>)>>]>,
     capacity: usize,
     mask: usize,
     write_seq: AtomicU64,
-    committed_seq: AtomicU64,
-    completed_commits: AtomicU64,
+    seq_state: Mutex<RingSeqState>,
     retained_slots: AtomicUsize,
     waker_set: WakerSet,
     closed: AtomicBool,
@@ -161,8 +181,11 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
             capacity: cap,
             mask,
             write_seq: AtomicU64::new(0),
-            committed_seq: AtomicU64::new(0),
-            completed_commits: AtomicU64::new(0),
+            seq_state: Mutex::new(RingSeqState {
+                next_seq: 0,
+                committed_seq: 0,
+                pending: VecDeque::new(),
+            }),
             retained_slots: AtomicUsize::new(0),
             waker_set: WakerSet::new(),
             closed: AtomicBool::new(false),
@@ -196,7 +219,16 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
     /// [`BroadcastReadResult::NotReady`] for that window and the reader re-parks
     /// on the waker, which fires from `commit_slot`.
     pub(crate) fn reserve_seq(&self) -> u64 {
-        self.write_seq.fetch_add(1, Ordering::Release) + 1
+        let mut state = self.seq_state.lock();
+        state.next_seq += 1;
+        let seq = state.next_seq;
+        state.pending.push_back(seq);
+        let oldest_retained = seq.saturating_sub(self.capacity as u64) + 1;
+        while state.pending.front().is_some_and(|&s| s < oldest_retained) {
+            let _ = state.pending.pop_front();
+        }
+        self.write_seq.store(seq, Ordering::Release);
+        seq
     }
 
     /// Write the envelope into the slot reserved by [`FastBroadcastRing::reserve_seq`]
@@ -219,12 +251,22 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
             if was_empty {
                 _ = self.retained_slots.fetch_add(1, Ordering::Release);
             }
-            _ = self.committed_seq.fetch_max(seq, Ordering::AcqRel);
+        }
+        // Update sequence bookkeeping before releasing `slot` so subscribers cannot
+        // observe `Ready` via `try_read` while `unread_messages_from` still treats
+        // `seq` as pending. Lock order is strictly `slots[idx]` -> `seq_state`.
+        {
+            let mut state = self.seq_state.lock();
+            if state.pending.back() == Some(&seq) {
+                let _ = state.pending.pop_back();
+            } else if let Ok(pos) = state.pending.binary_search(&seq) {
+                let _ = state.pending.remove(pos);
+            }
+            if can_commit && seq > state.committed_seq {
+                state.committed_seq = seq;
+            }
         }
         drop(slot);
-        // Increment completion count after `committed_seq` so `unread_messages_from`
-        // can detect any active reserve/commit gap.
-        _ = self.completed_commits.fetch_add(1, Ordering::Release);
         self.waker_set.wake_all();
         can_commit
     }
@@ -274,32 +316,44 @@ impl<T: Send + Sync + 'static> FastBroadcastRing<T> {
         self.write_seq.load(Ordering::Acquire)
     }
 
-    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64) -> u64 {
-        let completed = self.completed_commits.load(Ordering::Acquire);
-        let committed_seq = self.committed_seq.load(Ordering::Acquire);
-        if committed_seq == 0 || next_unread_seq > committed_seq {
+    pub(crate) fn unread_messages_from(&self, next_unread_seq: u64, zero_on_lag: bool) -> u64 {
+        let state = self.seq_state.lock();
+        if state.committed_seq == 0 || next_unread_seq > state.committed_seq {
             return 0;
         }
-        let cap = self.capacity as u64;
-        let oldest_retained = committed_seq.saturating_sub(cap) + 1;
-        let effective_read = next_unread_seq.max(oldest_retained);
-        if completed == committed_seq {
-            return committed_seq - effective_read + 1;
+        // Match `try_read`'s retained lower bound (`write_seq - cap + 1`) so
+        // reserved wrapping writes immediately exclude slots that already lag.
+        let oldest_retained = state.next_seq.saturating_sub(self.capacity as u64) + 1;
+        if zero_on_lag && next_unread_seq < oldest_retained {
+            return 0;
         }
-        (effective_read..=committed_seq)
-            .filter(|&seq| {
-                let idx = ((seq - 1) as usize) & self.mask;
-                let slot = self.slots[idx].lock();
-                matches!(&*slot, Some((slot_seq, _)) if *slot_seq >= seq)
-            })
-            .count() as u64
+        let effective_read = next_unread_seq.max(oldest_retained);
+        if effective_read > state.committed_seq {
+            return 0;
+        }
+        let window_len = state.committed_seq - effective_read + 1;
+        let start = state.pending.partition_point(|&s| s < effective_read);
+        let end = state.pending.partition_point(|&s| s <= state.committed_seq);
+        let uncommitted = end.saturating_sub(start) as u64;
+        window_len.saturating_sub(uncommitted)
     }
 
     pub(crate) fn metrics_snapshot(&self) -> BroadcastRingMetricsSnapshot {
         BroadcastRingMetricsSnapshot {
-            retained_messages: self.retained_slots.load(Ordering::Acquire) as u64,
+            retained_messages: self.retained_slots.load(Ordering::Acquire),
             capacity: self.capacity,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_seq_state_for_test(&self) -> SeqStateTestGuard<'_> {
+        SeqStateTestGuard(self.seq_state.lock())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_slot_populated_if_unlocked_for_test(&self, seq: u64) -> Option<bool> {
+        let idx = ((seq - 1) as usize) & self.mask;
+        self.slots[idx].try_lock().map(|slot| slot.is_some())
     }
 
     pub(crate) fn register_waker(&self, waker: &Waker) {
@@ -1309,7 +1363,8 @@ impl<T: Send + Sync + 'static> BroadcastSub<T> {
             return 0;
         }
         let next_unread_seq = permitted_seq.map_or(read_seq, |seq| seq + 1);
-        self.ring.unread_messages_from(next_unread_seq)
+        let zero_on_lag = self.on_lag == TopicBroadcastOnLagPolicy::Disconnect;
+        self.ring.unread_messages_from(next_unread_seq, zero_on_lag)
     }
 }
 

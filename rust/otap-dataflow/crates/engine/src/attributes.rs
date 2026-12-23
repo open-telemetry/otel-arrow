@@ -386,6 +386,9 @@ mod tests {
         );
     }
 
+    /// Scenario: `TopicAttributeSet` and `TopicBalancedGroupAttributeSet` are serialized for
+    /// telemetry entity registration.
+    /// Guarantees: They emit the expected `topic` and `topic.group` scope attribute keys and values.
     #[test]
     fn topic_attribute_sets_serialize_expected_scope_keys() {
         let topic_attrs = TopicAttributeSet {
