@@ -37,9 +37,11 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::time;
 use tracelogging_dynamic as tld;
 
@@ -1356,8 +1358,18 @@ const ES_SCALARS_EVENT: &str = "EsScalars";
 const ES_BLOB_EVENT: &str = "EsBlob";
 const ES_PING_EVENT: &str = "EsPing";
 const ES_MIXED_TL_EVENT: &str = "EsMixedTl";
+const ES_EXPECTED_EVENTS: [&str; 4] = [
+    ES_SCALARS_EVENT,
+    ES_BLOB_EVENT,
+    ES_PING_EVENT,
+    ES_MIXED_TL_EVENT,
+];
 /// `EVENT_DESCRIPTOR.Id` of EventSource manifest chunk events.
 const ES_MANIFEST_EVENT_ID: i64 = 0xFFFE;
+/// Small enough to split the test manifest into several chunk events.
+const ES_MANIFEST_CHUNK_BYTES: usize = 512;
+/// Failure guard for the receiver to deliver every expected event.
+const ES_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Scenario: A GUID-only subscription to a manifest-mode EventSource
 /// provider that is not registered with the OS receives the in-band
@@ -1366,8 +1378,9 @@ const ES_MANIFEST_EVENT_ID: i64 = 0xFFFE;
 /// Guarantees: Payload events are decoded from the in-band manifest (event
 /// name from `symbol`, typed attributes including `byte[]`), the provider
 /// name comes from each event's metadata (distinct manifest and TraceLogging
-/// names under one GUID), the TraceLogging event still decodes, manifest
-/// chunks are counted but never forwarded, and no pass reports decode errors.
+/// names under one GUID), the TraceLogging event still decodes, every
+/// manifest chunk is counted and none is forwarded, and no event reports a
+/// decode error.
 #[test]
 #[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
 fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
@@ -1407,17 +1420,24 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
         test_runtime.config(),
     );
 
+    let manifest = eventsource_manifest(
+        &format!("{provider_name}.Manifest"),
+        &session::CanonicalGuid::from(provider_guid).to_string(),
+    );
+    let manifest_chunks = manifest.len().div_ceil(ES_MANIFEST_CHUNK_BYTES) as u64;
+
     let producer_name = provider_name.clone();
+    let (seen_tx, seen_rx) = watch::channel(BTreeSet::new());
     test_runtime
         .set_receiver(receiver_wrapper)
         .run_test(move |ctx| {
             Box::pin(run_then_shutdown(ctx, async move {
-                run_eventsource_producer(&producer_name).await;
+                run_eventsource_producer(&producer_name, &manifest, seen_rx).await;
             })) as Pin<Box<dyn Future<Output = ()>>>
         })
-        .run_validation(eventsource_validation(provider_name));
+        .run_validation_concurrent(eventsource_validation(provider_name, seen_tx));
 
-    // Include every snapshot so a successful resend cannot mask an earlier failure.
+    // Counters reset on every report, so sum all the snapshots.
     let snapshots: Vec<_> = reports
         .try_iter()
         .filter(|snapshot| snapshot.descriptor().name == "receiver.etw.decode")
@@ -1440,7 +1460,11 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
             })
             .sum::<u64>()
     };
-    assert!(total("manifest.events") > 0, "no manifest chunks counted");
+    assert_eq!(
+        total("manifest.events"),
+        manifest_chunks,
+        "every manifest chunk must be counted as metadata"
+    );
     assert_eq!(total("errors"), 0, "unexpected ETW decode failures");
 }
 
@@ -1534,6 +1558,16 @@ impl EventSourceEmitter {
         Self { handle }
     }
 
+    /// Whether a session has enabled this registration at the level and
+    /// keywords [`Self::write_event`] uses.
+    #[allow(unsafe_code)]
+    fn is_enabled(&self) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Etw::EventProviderEnabled;
+
+        // SAFETY: live registration; the call only reads its enable state.
+        unsafe { EventProviderEnabled(self.handle, 4, 0xF000_0000_0000) != 0 }
+    }
+
     #[allow(unsafe_code)]
     fn write(&self, id: u16, level: u8, opcode: u8, task: u16, keyword: u64, payload: &[u8]) {
         use windows_sys::Win32::System::Diagnostics::Etw::{
@@ -1595,12 +1629,18 @@ fn utf16z(s: &str) -> Vec<u8> {
     out
 }
 
-async fn run_eventsource_producer(provider_name: &str) {
+/// Writes the manifest and every expected event once, then waits until
+/// validation has seen all of [`ES_EXPECTED_EVENTS`].
+async fn run_eventsource_producer(
+    provider_name: &str,
+    manifest: &str,
+    mut seen: watch::Receiver<BTreeSet<&'static str>>,
+) {
     let provider_guid = one_collect::guid_from_provider_name(provider_name);
 
     // A TraceLogging registration under the same name has the same GUID
-    // (the EventSource name hash); it doubles as the "is enabled" probe and
-    // writes the mixed-mode self-describing event.
+    // (the EventSource name hash) and writes the mixed-mode self-describing
+    // event.
     let tl_provider = Box::pin(tld::Provider::new(provider_name, &tld::Provider::options()));
     // SAFETY: pinned for the rest of this function; unregisters on drop.
     #[allow(unsafe_code)]
@@ -1613,11 +1653,7 @@ async fn run_eventsource_producer(provider_name: &str) {
         provider_name,
     )
     .await;
-
-    let manifest = eventsource_manifest(
-        &format!("{provider_name}.Manifest"),
-        &session::CanonicalGuid::from(provider_guid).to_string(),
-    );
+    wait_until_enabled(|| emitter.is_enabled(), provider_name).await;
 
     let mut scalars = Vec::new();
     scalars.extend_from_slice(&(-7i32).to_le_bytes());
@@ -1632,53 +1668,64 @@ async fn run_eventsource_producer(provider_name: &str) {
     blob.extend_from_slice(&[1, 2, 3, 4, 5]);
     blob.extend_from_slice(&9i32.to_le_bytes());
 
-    // Like EventSource on enable: manifest first (several 512-byte chunks),
-    // then payload events. Repeated a few times (identical re-sends, as
-    // EventSource does on every enable) to tolerate startup races.
-    for _ in 0..3 {
-        emitter.write_manifest(manifest.as_bytes(), 512);
-        emitter.write_event(1, 65533, &scalars);
-        emitter.write_event(2, 65532, &blob);
-        emitter.write_event(3, 65531, &[]);
-        let r = tld::EventBuilder::new()
-            .reset(ES_MIXED_TL_EVENT, tld::Level::Informational, 0x1, 0)
-            .add_i32("Value", 4242, tld::OutType::Default, 0)
-            .write(&tl_provider, None, None);
-        assert_eq!(r, 0, "tld EventBuilder::write returned errno {r}");
-        time::sleep(Duration::from_millis(200)).await;
-    }
+    // Like EventSource on enable: the manifest first, then payload events.
+    emitter.write_manifest(manifest.as_bytes(), ES_MANIFEST_CHUNK_BYTES);
+    emitter.write_event(1, 65533, &scalars);
+    emitter.write_event(2, 65532, &blob);
+    emitter.write_event(3, 65531, &[]);
+    let r = tld::EventBuilder::new()
+        .reset(ES_MIXED_TL_EVENT, tld::Level::Informational, 0x1, 0)
+        .add_i32("Value", 4242, tld::OutType::Default, 0)
+        .write(&tl_provider, None, None);
+    assert_eq!(r, 0, "tld EventBuilder::write returned errno {r}");
 
-    // Allow the kernel flush timer and the receiver's batch timer to run.
-    time::sleep(Duration::from_secs(5)).await;
+    let all_seen = seen.wait_for(|seen| seen.len() == ES_EXPECTED_EVENTS.len());
+    let outcome = time::timeout(ES_DELIVERY_TIMEOUT, all_seen)
+        .await
+        .map(|seen| seen.is_ok());
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => panic!("validation ended before observing every expected event"),
+        Err(_) => {
+            print_running_etw_sessions();
+            panic!(
+                "receiver did not deliver every expected event within {ES_DELIVERY_TIMEOUT:?}: \
+                 expected {ES_EXPECTED_EVENTS:?}, saw {:?}",
+                *seen.borrow()
+            );
+        }
+    }
 }
 
+/// Collects receiver output until the channel closes after shutdown,
+/// reporting each expected event through `seen` as it arrives, then asserts on
+/// everything the receiver forwarded.
 fn eventsource_validation(
     provider_name: String,
+    seen: watch::Sender<BTreeSet<&'static str>>,
 ) -> impl FnOnce(
     otel_arrow_dfe_engine::testing::receiver::NotSendValidateContext<OtapPdata>,
 ) -> Pin<Box<dyn Future<Output = ()>>> {
     move |mut ctx| {
         Box::pin(async move {
-            let deadline = Instant::now() + Duration::from_secs(15);
             let mut batches: Vec<OtapArrowRecords> = Vec::new();
             let our_pid = std::process::id();
-            let expected = [
-                ES_SCALARS_EVENT,
-                ES_BLOB_EVENT,
-                ES_PING_EVENT,
-                ES_MIXED_TL_EVENT,
-            ];
 
-            while Instant::now() < deadline
-                && !expected.iter().all(|e| has_event(&batches, e, our_pid))
-            {
-                if let Ok(Ok(pdata)) = time::timeout(Duration::from_millis(500), ctx.recv()).await {
-                    let records = pdata
-                        .payload_ref()
-                        .otap_ref()
-                        .expect("expected native OTAP payload from ETW receiver");
-                    batches.push(records.clone());
-                }
+            // `run_then_shutdown` always stops the receiver, which closes
+            // this channel once its last batch has been read.
+            while let Ok(pdata) = ctx.recv().await {
+                let records = pdata
+                    .payload_ref()
+                    .otap_ref()
+                    .expect("expected native OTAP payload from ETW receiver");
+                seen.send_modify(|seen| {
+                    seen.extend(
+                        ES_EXPECTED_EVENTS
+                            .into_iter()
+                            .filter(|event| find_event_row(records, event, our_pid).is_some()),
+                    );
+                });
+                batches.push(records.clone());
             }
 
             let provider_id =
