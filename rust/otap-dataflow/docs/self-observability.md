@@ -236,6 +236,14 @@ Configure processor range `flow_metrics` under
 | Extension channel endpoint | `extension.channel.attrs` | `channel.id`, `channel.mode`, `channel.impl`, plus `extension.attrs` |
 | Processor flow range | `flow.attrs` | `flow.id`, `flow.node.start`, `flow.node.end`, `flow.purpose`, `flow.node.decision`, plus `pipeline.attrs` |
 
+For extensions and their channels, `scope.kind` identifies where the extension
+is declared, not which pipeline uses it. An `engine` host leaves the pipeline
+attributes at their defaults. A `group` host sets only `pipeline.group.id`.
+A `pipeline` host sets the full pipeline identity. Engine and group hosts
+always report `extension.variant` as `shared`; a pipeline host can report
+`local` or `shared`. InfluxDB line protocol omits tags with empty values, so
+`pipeline.id` is absent for both engine and group hosts.
+
 ## Metrics reference
 
 ### Engine, pipeline, and runtime

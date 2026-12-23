@@ -114,12 +114,14 @@ version: otel_dataflow/v1
 policies: {}
 codecs: {}
 topics: {}
+extensions: {}
 engine: {}
 groups:
     default:
         topics: {}
         policies: {}
         codecs: {}
+        extensions: {}
         pipelines:
             main:
                 type: otap
@@ -141,6 +143,7 @@ Optional root fields:
 - `policies`: top-level policy defaults.
 - `codecs`: optional codec bindings and named configurations inherited by pipelines.
 - `topics`: global topic declarations.
+- `extensions`: providers shared by regular pipelines across groups.
 - `engine`: engine-wide settings.
 
 Most simple configurations only need `version` and `groups`.
@@ -230,7 +233,7 @@ Common node fields:
   processors.
 - `default_output`: optional default output port used by nodes that emit without
   selecting a port.
-- `capabilities`: optional bindings from capability name to pipeline extension.
+- `capabilities`: optional bindings from capability names to visible extensions.
 - `entity`: optional node entity enrichment metadata.
 - `header_capture`: receiver-only transport header capture override.
 - `header_propagation`: exporter-only transport header propagation override.
@@ -288,6 +291,74 @@ Policies are scoped by hierarchy. For regular pipelines, precedence is:
 Policy overrides apply by policy family rather than by deep-merging every
 nested field. The process-wide memory limiter is only supported at top-level
 `policies.resources.memory_limiter`.
+
+### Extension Scopes
+
+Choose where to declare an extension based on which nodes should share it:
+
+- Root `extensions`: one instance for all regular pipelines.
+- `groups.<group>.extensions`: one instance for pipelines in that group only.
+- Pipeline `extensions`: a separate instance per pipeline core, even for a
+  shared provider. Local-only providers must use this scope.
+
+Root and group extensions must support shared execution. A node's `capabilities`
+binding selects the nearest declaration by id: pipeline, then group, then root.
+The entire declaration wins. If it lacks the requested capability, binding
+fails validation instead of falling back to a broader scope. Group IDs
+must be unique within the engine, and pipeline IDs within each group.
+An OTLP HTTP or gRPC exporter can bind only one authentication provider,
+even when the providers are declared at different scopes.
+
+For example, with the [OAuth 2.0 extension](../crates/contrib-extensions/src/oauth2_client_auth/README.md)
+enabled, the `ingest` group can share one token cache across its exporters:
+
+```yaml
+version: otel_dataflow/v1
+groups:
+    ingest:
+        extensions:
+            auth:
+                type: extension:oauth2_client_auth
+                config:
+                    grant_type: client_credentials
+                    token_url: https://idp.example.com/oauth2/token
+                    client_id: ingest
+                    client_secret_file: /etc/secrets/oauth2_client_secret
+                    scopes: [telemetry.write]
+        pipelines:
+            main:
+                nodes:
+                    input:
+                        type: receiver:otlp
+                        config:
+                            protocols:
+                                grpc:
+                                    listening_addr: "127.0.0.1:4317"
+                    output:
+                        type: exporter:otlp_grpc
+                        capabilities:
+                            bearer_token_provider: auth
+                        config:
+                            grpc_endpoint: https://otlp.example.com:4317
+                connections:
+                    - from: input
+                      to: output
+```
+
+To share `auth` across groups, move the `extensions` block to the root,
+alongside `groups`. The exporter binding stays the same.
+
+The engine starts root extensions, then group extensions, then regular
+pipelines. At each step it waits for providers that signal readiness. For
+example, `auth` must obtain its first token before pipelines start. A timeout
+fails startup. Graceful shutdown reverses this order.
+
+If a root or group extension fails at runtime, the engine shuts down all
+pipelines, including those in other groups. Pipeline recovery cannot replace
+a shared provider that other pipelines still use.
+
+Changing a root or group declaration requires an engine restart. Pipeline
+declarations can change through [live replacement](admin/live-reconfiguration.md).
 
 ### Conditional Transport Header Propagation
 
@@ -605,8 +676,8 @@ engine:
 ```
 
 Observability pipelines use the same node and connection model as regular
-pipelines. Pipeline-scoped extensions can provide capabilities to observability
-nodes and are declared in the pipeline's `extensions` section. They support
+pipelines. Observability nodes can bind only to extensions declared in their
+own pipeline, not to root or group extensions. Observability pipelines support
 `channel_capacity`, `health`, and `telemetry` policies, but resource policies
 are intentionally not supported there. The pipeline is mandatory and must
 contain exactly one connected internal telemetry receiver. The receiver

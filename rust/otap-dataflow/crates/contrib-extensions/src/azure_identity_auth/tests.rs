@@ -129,8 +129,7 @@ fn validate_config_hook_accepts_valid_config() {
 fn factory_is_registered_with_capability() {
     assert_eq!(AZURE_IDENTITY_AUTH_EXTENSION.name, AZURE_IDENTITY_AUTH_URN);
     let capabilities = AZURE_IDENTITY_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("active extension advertises capabilities");
     assert!(
         capabilities.shared.contains(&"bearer_token_provider"),

@@ -59,7 +59,7 @@ fn factory_wires_capability_and_startup_readiness() {
     let factory = &AZURE_KEY_VAULT_SASL_AUTH_EXTENSION;
     assert_eq!(factory.name, AZURE_KEY_VAULT_SASL_AUTH_URN);
     assert_eq!(
-        factory.capabilities.as_ref().unwrap().shared,
+        factory.capabilities().unwrap().shared,
         vec!["sasl_credential_provider"]
     );
     let (ctx, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();

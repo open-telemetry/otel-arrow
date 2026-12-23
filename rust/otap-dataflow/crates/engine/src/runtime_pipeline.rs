@@ -16,7 +16,7 @@ use crate::completion_emission_metrics::{
 use crate::context::PipelineContext;
 use crate::control::{
     ControlSenders, Controllable, NodeControlMsg, PipelineCompletionMsgReceiver,
-    PipelineCompletionMsgSender, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
+    PipelineCompletionMsgSender, RuntimeControlMsg, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
 };
 use crate::entity_context::{
     NodeTaskContext, NodeTelemetryGuard, NodeTelemetryHandle, instrument_with_node_context,
@@ -313,13 +313,12 @@ pub(crate) async fn report_terminal_metrics(
     terminal_state: TerminalState,
     terminal_metrics_deadline: &TerminalMetricsDeadline,
 ) {
-    let deadline = terminal_state.deadline();
-    terminal_metrics_deadline.record(deadline);
+    let deadline = terminal_metrics_deadline.for_report(terminal_state.deadline());
     report_metric_snapshots(
         metrics_reporter,
         terminal_state.into_metrics(),
         "terminal",
-        terminal_metrics_deadline.get(),
+        deadline,
     )
     .await;
 }
@@ -328,7 +327,7 @@ pub(crate) async fn report_terminal_metrics(
 ///
 /// Reporting continues after individual failures, but every operation shares
 /// one absolute `deadline` so a long sequence cannot extend shutdown.
-async fn report_metric_snapshots(
+pub(crate) async fn report_metric_snapshots(
     metrics_reporter: &MetricsReporter,
     snapshots: impl IntoIterator<Item = MetricSetSnapshot>,
     phase: &'static str,
@@ -496,7 +495,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         control_plane_metrics_flush_interval: Duration,
         memory_pressure_rx: watch::Receiver<MemoryPressureChanged>,
         runtime_ctrl_msg_tx: RuntimeCtrlMsgSender<PData>,
-        runtime_ctrl_msg_rx: RuntimeCtrlMsgReceiver<PData>,
+        mut runtime_ctrl_msg_rx: RuntimeCtrlMsgReceiver<PData>,
         pipeline_completion_msg_tx: PipelineCompletionMsgSender<PData>,
         pipeline_completion_msg_rx: PipelineCompletionMsgReceiver<PData>,
     ) -> Result<Vec<()>, Error> {
@@ -584,17 +583,34 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             return Err(barrier_err);
         }
 
-        // TODO: make the readiness gate interruptible by an operator stop.
-        // `wait_all_ready` blocks here (bounded by each probe's timeout) before
-        // the runtime control-message manager is spawned, so a shutdown request
-        // that arrives during startup is only handled once the gate resolves or
-        // times out. With a long timeout override this can delay an operator
-        // stop. Plumbing the runtime control receiver into this wait is a
-        // follow-up; today the per-probe timeout bounds the worst-case wait.
-        if let Err(readiness_err) = rt.block_on(extension_lifecycle.wait_all_ready()) {
-            extension_lifecycle.initiate_shutdown(Some("extension readiness gate failed"));
-            rt.block_on(extension_lifecycle.drain_until_deadline());
-            return Err(readiness_err);
+        // Before nodes start, only the controller can send runtime control.
+        // Prefer an admitted stop to readiness: a late probe must not start
+        // consumers after their shared providers have begun draining.
+        let readiness = rt.block_on(async {
+            tokio::select! {
+                biased;
+                message = runtime_ctrl_msg_rx.recv() => match message {
+                    Ok(RuntimeControlMsg::Shutdown { deadline, reason }) => Ok(Some((deadline, reason))),
+                    _ => Err(Error::InternalError {
+                        message: "unexpected runtime control before node startup".into(),
+                    }),
+                },
+                result = extension_lifecycle.wait_all_ready() => result.map(|()| None),
+            }
+        });
+        match readiness {
+            Ok(None) => {}
+            Ok(Some((deadline, reason))) => {
+                terminal_metrics_deadline.record(deadline);
+                extension_lifecycle.initiate_shutdown_until(Some(&reason), deadline);
+                rt.block_on(extension_lifecycle.drain_until_deadline());
+                return Ok(Vec::new());
+            }
+            Err(error) => {
+                extension_lifecycle.initiate_shutdown(Some("extension readiness gate failed"));
+                rt.block_on(extension_lifecycle.drain_until_deadline());
+                return Err(error);
+            }
         }
 
         let mut control_senders = ControlSenders::default();
@@ -1555,6 +1571,31 @@ mod tests {
                 .expect_err("collector task should be cancelled")
                 .is_cancelled()
         );
+    }
+
+    /// Scenario: a provider returns an expired terminal deadline while its host still has grace and the collector is blocked.
+    /// Guarantees: only that report stops waiting; the host phase deadline remains unchanged.
+    #[tokio::test(start_paused = true)]
+    async fn host_terminal_reporting_honors_the_individual_deadline() {
+        let metrics_system = InternalTelemetrySystem::default();
+        let reporter = metrics_system.reporter();
+        let _collection_loop = metrics_system.collector().run_collection_loop();
+        let deadline = TerminalMetricsDeadline::host_owned();
+        let now = tokio::time::Instant::now();
+        let phase_deadline = now.into_std() + Duration::from_secs(5);
+        deadline.record(phase_deadline);
+
+        report_terminal_metrics(
+            &reporter,
+            TerminalState::new(
+                now.into_std() - Duration::from_secs(1),
+                std::iter::empty::<MetricSetSnapshot>(),
+            ),
+            &deadline,
+        )
+        .await;
+        assert_eq!(tokio::time::Instant::now(), now);
+        assert_eq!(deadline.get(), phase_deadline);
     }
 
     /// Scenario: A fatal receiver hands off zero, one, or two snapshots to a blocked one-slot collector.

@@ -8,6 +8,7 @@
 
 use crate::node::{NodeId, NodeName};
 use otel_arrow_dfe_channel::error::SendError;
+use otel_arrow_dfe_config::extension::ExtensionDeclarationScope;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::{NodeUrn, PortName, TopicName};
 use otel_arrow_dfe_telemetry::event::ErrorSummary;
@@ -363,6 +364,27 @@ pub enum Error {
         plugin_urn: String,
     },
 
+    /// An extension declaration requires a shared variant at its scope.
+    #[error(
+        "Extension `{extension}` cannot be declared at {declaration_scope} because it does not provide a shared variant"
+    )]
+    ExtensionDeclarationRequiresSharedVariant {
+        /// The configured extension identifier.
+        extension: ExtensionId,
+        /// Scope containing the extension declaration.
+        declaration_scope: ExtensionDeclarationScope,
+    },
+
+    /// A controller-hosted extension failed at its declaration scope.
+    #[error("Extension failure at {declaration_scope}: {source}")]
+    ExtensionScopeFailure {
+        /// Scope hosting the failed provider.
+        declaration_scope: ExtensionDeclarationScope,
+        /// Original provider or host failure.
+        #[source]
+        source: Box<Error>,
+    },
+
     /// Capability registration failed for an extension.
     #[error("Failed to register capabilities for extension `{extension}`: {message}")]
     CapabilityRegistrationFailed {
@@ -447,7 +469,7 @@ pub enum Error {
     /// An opted-in extension did not signal ready within its configured timeout.
     #[error(
         "Extension `{extension}` ({variant}) did not signal readiness within {timeout:?}; \
-         pipeline startup aborted on the readiness gate"
+         startup aborted on the readiness gate"
     )]
     ExtensionReadinessTimeout {
         /// Id of the extension.
@@ -461,7 +483,7 @@ pub enum Error {
     /// An opted-in extension dropped its readiness signaller without firing.
     #[error(
         "Extension `{extension}` ({variant}) dropped its readiness signaller without \
-         signaling ready; pipeline startup aborted on the readiness gate"
+         signaling ready; startup aborted on the readiness gate"
     )]
     ExtensionReadinessSignallerDropped {
         /// Id of the extension.
@@ -632,6 +654,7 @@ impl Error {
             Error::IoError { .. } => "IoError",
             Error::JoinTaskError { .. } => "JoinTaskError",
             Error::ExtensionExitedBeforeShutdown { .. } => "ExtensionExitedBeforeShutdown",
+            Error::ExtensionScopeFailure { .. } => "ExtensionScopeFailure",
             Error::ExtensionReadinessTimeout { .. } => "ExtensionReadinessTimeout",
             Error::ExtensionReadinessSignallerDropped { .. } => {
                 "ExtensionReadinessSignallerDropped"
@@ -654,6 +677,9 @@ impl Error {
             Error::UnknownExporter { .. } => "UnknownExporter",
             Error::ExtensionAlreadyExists { .. } => "ExtensionAlreadyExists",
             Error::UnknownExtension { .. } => "UnknownExtension",
+            Error::ExtensionDeclarationRequiresSharedVariant { .. } => {
+                "ExtensionDeclarationRequiresSharedVariant"
+            }
             Error::CapabilityRegistrationFailed { .. } => "CapabilityRegistrationFailed",
             Error::CapabilityResolutionFailed { .. } => "CapabilityResolutionFailed",
             Error::UnknownNode { .. } => "UnknownNode",

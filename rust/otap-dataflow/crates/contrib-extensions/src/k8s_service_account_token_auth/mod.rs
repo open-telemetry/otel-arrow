@@ -32,12 +32,12 @@ use std::sync::Arc;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
-use otel_arrow_dfe_engine::ExtensionFactory;
 use otel_arrow_dfe_engine::capability::auth::bearer_token_authorizer::BearerTokenAuthorizer;
 use otel_arrow_dfe_engine::config::ExtensionConfig;
 use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind};
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 
 use self::authorizer::{LocalK8sServiceAccountTokenAuth, SharedK8sServiceAccountTokenAuth};
@@ -113,7 +113,7 @@ pub static K8S_SERVICE_ACCOUNT_TOKEN_AUTH_EXTENSION: ExtensionFactory = Extensio
     name: K8S_SERVICE_ACCOUNT_TOKEN_AUTH_URN,
     description: "Passive extension exposing BearerTokenAuthorizer (shared + local variants) via Kubernetes TokenReview",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         (shared: SharedK8sServiceAccountTokenAuth, local: LocalK8sServiceAccountTokenAuth) => [BearerTokenAuthorizer]
     )),
     create,

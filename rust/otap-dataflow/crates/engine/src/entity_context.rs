@@ -57,6 +57,8 @@ tokio::task_local! {
     /// Task-local context for nodes, including entity keys and telemetry handle.
     /// This task local can be used by our internal telemetry instrumentation to associate metrics
     /// and events with the correct node entity or the correct input/output channels.
+    /// Extension tasks set only `entity_key` (their extension entity) so their logs
+    /// carry the extension's declaration scope.
     static NODE_TASK_CONTEXT: NodeTaskContext;
 }
 

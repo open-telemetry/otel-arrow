@@ -139,8 +139,7 @@ fn factory_is_registered_with_capability() {
         FLAT_FILE_API_KEY_AUTH_URN
     );
     let capabilities = FLAT_FILE_API_KEY_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("active extension advertises capabilities");
     assert!(capabilities.shared.contains(&"api_key_provider"));
 }

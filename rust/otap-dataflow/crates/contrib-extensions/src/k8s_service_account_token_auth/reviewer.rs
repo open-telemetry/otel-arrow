@@ -74,30 +74,29 @@ pub(crate) struct Reviewer {
 }
 
 impl Reviewer {
-    /// Constructs a reviewer from an in-cluster (or kubeconfig) client
-    /// configuration.
-    ///
-    /// Uses [`kube::Client::try_default`], which infers in-cluster config from
-    /// the projected service-account token and cluster CA when running inside a
-    /// pod, and otherwise falls back to the local kubeconfig.
-    pub(crate) async fn try_new(
+    /// Constructs a reviewer from the inferred in-cluster or kubeconfig settings.
+    pub(crate) fn try_new(
         audiences: Vec<String>,
         request_timeout: Duration,
+        config: Result<kube::Config, kube::config::InferConfigError>,
     ) -> Result<Self, Error> {
         // kube talks to the API server over rustls, which needs a process-wide
         // crypto provider installed. Mirror the other auth extensions and ensure
         // one is present before any TLS handshake.
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
-        let client = kube::Client::try_default().await.map_err(|source| {
-            otel_warn!(
-                "k8s_service_account_token_auth.client_init_failed",
-                error = %source,
-                message = "kubernetes client init failed; failing closed"
-            );
-            Error::ClientInit {
-                source: Arc::new(source),
-            }
-        })?;
+        let client = config
+            .map_err(kube::Error::InferConfig)
+            .and_then(kube::Client::try_from)
+            .map_err(|source| {
+                otel_warn!(
+                    "k8s_service_account_token_auth.client_init_failed",
+                    error = %source,
+                    message = "kubernetes client init failed; failing closed"
+                );
+                Error::ClientInit {
+                    source: Arc::new(source),
+                }
+            })?;
         Ok(Self {
             client,
             audiences,

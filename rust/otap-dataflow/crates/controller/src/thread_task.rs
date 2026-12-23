@@ -22,6 +22,11 @@ pub struct ThreadLocalTaskHandle<T, E> {
 }
 
 impl<T, E> ThreadLocalTaskHandle<T, E> {
+    /// Allows the controller to cancel a task while another thread owns its join.
+    pub(crate) fn cancellation_token(&self) -> CancellationToken {
+        self.cancel_token.clone()
+    }
+
     /// Request a graceful shutdown by cancelling the token.
     fn shutdown(&mut self) {
         self.cancel_token.cancel();

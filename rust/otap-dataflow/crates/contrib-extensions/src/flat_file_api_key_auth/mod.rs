@@ -21,7 +21,6 @@ use std::time::Duration;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
-use otel_arrow_dfe_engine::ExtensionFactory;
 use otel_arrow_dfe_engine::capability::auth::api_key_provider::ApiKeyProvider;
 use otel_arrow_dfe_engine::capability::auth::{ApiKey, ApiKeyAttributes};
 use otel_arrow_dfe_engine::config::ExtensionConfig;
@@ -29,6 +28,7 @@ use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind};
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 use tokio::sync::watch;
 
@@ -123,7 +123,7 @@ pub static FLAT_FILE_API_KEY_AUTH_EXTENSION: ExtensionFactory = ExtensionFactory
     name: FLAT_FILE_API_KEY_AUTH_URN,
     description: "Active+Shared extension exposing ApiKeyProvider via a supplied API key",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: FlatFileApiKeyAuthExtension => [ApiKeyProvider]
     )),
     create,

@@ -591,7 +591,7 @@ fn test_extension_set_iter() {
 fn test_background_shared() {
     // `.background().shared(...).build()` produces a bundle with a single
     // shared variant whose runtime lifecycle is Active (engine-driven event
-    // loop). Authors will pair this with `capabilities: None` on the factory.
+    // loop). The factory declares Background(ExtensionVariant::Shared).
     let (n, u, c) = ext_config("bg-shared");
     let mut set = ExtensionWrapper::builder(n, u, &c)
         .background()

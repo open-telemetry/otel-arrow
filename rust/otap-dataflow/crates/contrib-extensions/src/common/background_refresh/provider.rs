@@ -4,7 +4,7 @@
 //! The generic background provider extension: `Arc<Inner>` state, and the
 //! background refresh loop driven by the active `Extension::start()` task.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -28,8 +28,8 @@ use otel_arrow_dfe_engine::shared::capability::auth::sasl_credential_provider::S
 use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension as SharedExtension};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use rand::RngExt;
-use tokio::sync::watch;
 use tokio::sync::watch::Receiver;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::WatchStream;
 
 use super::metrics::{BackgroundProviderMetrics, BackgroundProviderMetricsTracker};
@@ -134,8 +134,12 @@ struct Inner<
     tx: watch::Sender<Option<T>>,
     /// Pre-tagged capability error builder.
     cap_err: CapabilityErrorSource<C>,
-    /// Coalesces concurrent slow-path fetches onto one in-flight request.
+    /// Only direct, pre-start callers can contend with the first host fetch.
     fetch_lock: tokio::sync::Mutex<()>,
+    /// After start, even a cache miss must run on the extension host: the
+    /// requesting pipeline can disappear while the source is using its runtime.
+    /// Retain the closed sender on exit so callers cannot restart acquisition.
+    requests: OnceLock<mpsc::Sender<RefreshReply<T>>>,
     /// Negative cache + retry-backoff state. Used to throttle slow-path retries
     /// so a failing source is not stampeded.
     failures: Mutex<FailureState>,
@@ -143,6 +147,8 @@ struct Inner<
     /// `.await`, so a `std` `Mutex` is appropriate.
     metrics: Mutex<BackgroundProviderMetricsTracker<M>>,
 }
+
+type RefreshReply<T> = oneshot::Sender<Result<T, CapabilityError>>;
 
 /// Refresh policy for [`BackgroundProviderExtension`].
 pub struct BackgroundProviderRefreshPolicy {
@@ -259,6 +265,7 @@ impl<S: BackgroundProviderSource<T>, M: BackgroundProviderMetrics, T: Clone, C: 
                 tx,
                 cap_err: CapabilityErrorSource::new(name.to_owned().into()),
                 fetch_lock: tokio::sync::Mutex::new(()),
+                requests: OnceLock::new(),
                 failures: Mutex::new(FailureState::default()),
                 metrics: Mutex::new(metrics),
             }),
@@ -267,34 +274,57 @@ impl<S: BackgroundProviderSource<T>, M: BackgroundProviderMetrics, T: Clone, C: 
 
     /// Returns the current valid value for the provider's configured scope(s).
     ///
-    /// The fast path reads a cached value; on a cache miss the provider
-    /// performs a credential call. A provider that shares its cache and refresh
-    /// state across cloned instances will coalesce concurrent misses into a
-    /// single call. Returns an [`CapabilityError`] if no value can be produced.
+    /// Cache hits avoid the request queue. Once started, the provider loop
+    /// coalesces misses across clones and owns the acquisition even if the
+    /// requesting pipeline exits.
     pub async fn get_value(&self) -> Result<T, CapabilityError> {
-        // Fast path: lock-free read of the watch cache.
         if let Some(token) = self.current_fresh_value() {
             return Ok(token);
         }
 
-        // Slow path: coalesce concurrent cache-miss callers onto a single
-        // in-flight token call, with a double-check after acquiring the lock.
-        let _guard = self.inner.fetch_lock.lock().await;
+        // Standalone callers can populate the cache before start. Recheck
+        // ownership under the lock in case startup raced this call.
+        if self.inner.requests.get().is_none() {
+            let _guard = self.inner.fetch_lock.lock().await;
+            if let Some(result) = self.cached_result() {
+                return result;
+            }
+            if self.inner.requests.get().is_none() {
+                return self
+                    .refresh_once()
+                    .await
+                    .map_err(|err| self.inner.cap_err.error(err));
+            }
+        }
+
+        // Only one request can queue behind the host's current acquisition.
+        // Reserve before allocating a reply; waiting callers recheck the cache
+        // as capacity becomes available rather than forwarding every miss.
+        let stopped = || self.inner.cap_err.error("credential provider stopped");
+        let requests = self.inner.requests.get().ok_or_else(stopped)?;
+        let permit = requests.reserve().await.map_err(|_| stopped())?;
+        if let Some(result) = self.cached_result() {
+            return result;
+        }
+        let (reply, result) = oneshot::channel();
+        permit.send(reply);
+        result.await.map_err(|_| stopped())?
+    }
+
+    fn cached_result(&self) -> Option<Result<T, CapabilityError>> {
         if let Some(token) = self.current_fresh_value() {
-            return Ok(token);
+            return Some(Ok(token));
         }
         // Negative cache: if the most recent acquisition failed within the
         // cooldown window, surface the throttle instead of hitting the token
         // endpoint again. The background loop keeps retrying on its own cadence.
         if self.recently_failed() {
-            return Err(self
+            return Some(Err(self
                 .inner
                 .cap_err
-                .error("value acquisition throttled after recent failure"));
+                .error("value acquisition throttled after recent failure")));
         }
-        self.refresh_once()
-            .await
-            .map_err(|err| self.inner.cap_err.error(err))
+        None
     }
 
     /// Returns the cached value if it is present and still comfortably before
@@ -520,10 +550,16 @@ pub(crate) fn jitter_refresh(target: tokio::time::Instant) -> tokio::time::Insta
     target - Duration::from_secs(jitter)
 }
 
-async fn wait_for_refresh(next_refresh: Option<tokio::time::Instant>) {
-    match next_refresh {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
+async fn wait_for_refresh<T>(
+    next_refresh: Option<tokio::time::Instant>,
+    requests: &mut mpsc::Receiver<RefreshReply<T>>,
+) -> Option<RefreshReply<T>> {
+    let Some(deadline) = next_refresh else {
+        return requests.recv().await;
+    };
+    tokio::select! {
+        _ = tokio::time::sleep_until(deadline) => None,
+        reply = requests.recv() => reply,
     }
 }
 
@@ -575,6 +611,13 @@ impl<
         effect_handler: EffectHandler,
     ) -> Result<TerminalState, EngineError> {
         let inner = Arc::clone(&self.inner);
+        let (tx, mut requests) = mpsc::channel(1);
+        inner
+            .requests
+            .set(tx)
+            .map_err(|_| EngineError::ExtensionAlreadyExists {
+                extension: effect_handler.extension_id(),
+            })?;
         // Refresh immediately on startup.
         let mut next_refresh = Some(tokio::time::Instant::now());
         // The engine holds data-path node startup until we signal readiness
@@ -603,11 +646,14 @@ impl<
                         }
                     }
                 }
-                _ = wait_for_refresh(next_refresh) => {
-                    // The acquisition itself: take the same `fetch_lock` the
-                    // slow-path `get_value` uses so a scheduled refresh and a
-                    // concurrent cache-miss fetch coalesce onto one in-flight
-                    // value call instead of both hitting the source.
+                reply = wait_for_refresh(next_refresh, &mut requests) => {
+                    // A request queued during an acquisition shares its outcome.
+                    // A scheduled refresh, however, must not skip a usable value:
+                    // it refreshes ahead of the expiry safety margin.
+                    if let Some(result) = self.cached_result() && let Some(reply) = reply {
+                        let _ = reply.send(result);
+                        continue;
+                    }
                     // The refresh is scoped to this block so shutdown drops it
                     // before stopping source work it may have left running.
                     let step = {
@@ -618,15 +664,8 @@ impl<
                             let mut rx = inner.tx.subscribe();
                             let _ = rx.borrow_and_update();
                             let _guard = inner.fetch_lock.lock().await;
-                            // Only coalesce when a concurrent slow-path `get_value`
-                            // actually published a fresh value while we waited for
-                            // the lock. We must NOT skip merely because the cached
-                            // value is still "usable": the loop refreshes ahead of
-                            // expiry, but a value stays usable until ~30 s before
-                            // expiry, so reusing it here would defer the planned
-                            // early refresh far too long.
-                            // Once acquisition also reuses a value published before
-                            // start(), not only one published while awaiting the lock.
+                            // Coalesce with a pre-start fetch. Once acquisition
+                            // also reuses values published before start().
                             if (matches!(
                                 inner.refresh_policy.strategy,
                                 BackgroundProviderRefreshStrategy::Once
@@ -673,18 +712,18 @@ impl<
                         RefreshStep::Closed => return Ok(TerminalState::default()),
                     };
 
-                    match outcome {
+                    match &outcome {
                         Ok(value) => {
                             next_refresh = inner
                                 .refresh_policy
-                                .next_refresh(S::expires_on(&value));
+                                .next_refresh(S::expires_on(value));
                             if !ready_signaled {
                                 effect_handler.signal_ready();
                                 ready_signaled = true;
                             }
                         }
                         Err(error) => {
-                            inner.source.log_refresh_failure(&error);
+                            inner.source.log_refresh_failure(error);
                             // Bounded exponential backoff with jitter so many
                             // per-core extensions do not stampede the source
                             // on the same cadence during an outage.
@@ -696,6 +735,9 @@ impl<
                             ));
                             next_refresh = Some(tokio::time::Instant::now() + backoff);
                         }
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(outcome.map_err(|err| inner.cap_err.error(err)));
                     }
                 }
             }

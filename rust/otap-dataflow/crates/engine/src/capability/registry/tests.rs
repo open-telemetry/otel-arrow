@@ -1457,8 +1457,7 @@ fn test_register_into_background_no_op() {
         .build()
         .expect("background bundle builds");
 
-    // Background factories use `capabilities: None`, which `register_into`
-    // treats as a no-op. The registry stays empty.
+    // Background factories pass no capabilities to the registry.
     let mut registry = CapabilityRegistry::new();
     bundle
         .register_into(None, &mut registry)

@@ -303,6 +303,15 @@ impl<PData> NamedFactory for ExporterFactory<PData> {
     }
 }
 
+/// Static execution metadata used before constructing an extension.
+#[derive(Clone)]
+pub enum ExtensionKind {
+    /// Active or passive provider. Its capability lists identify its variants.
+    Provider(capability::ExtensionCapabilities),
+    /// Engine-driven task with exactly one variant and no node bindings.
+    Background(extension::wrapper::ExtensionVariant),
+}
+
 /// A factory for creating extensions.
 ///
 /// Extension factories are NOT generic over PData -- extensions never process
@@ -315,13 +324,8 @@ pub struct ExtensionFactory {
     pub description: &'static str,
     /// URL to the extension's documentation.
     pub documentation_url: &'static str,
-    /// The capabilities this extension provides.
-    ///
-    /// `Some(caps)` for active or passive extensions (caps lists are
-    /// non-empty by macro construction). `None` marks a Background
-    /// extension -- engine-driven event loop with no capabilities
-    /// exposed to nodes; `register_into` skips capability registration.
-    pub capabilities: Option<capability::ExtensionCapabilities>,
+    /// Must match the variants returned by `create`.
+    pub kind: ExtensionKind,
     /// A function that creates a new extension instance.
     pub create: fn(
         ext_ctx: &ExtensionContext,
@@ -332,6 +336,28 @@ pub struct ExtensionFactory {
     /// Validates the node-specific config statically, without creating the component.
     pub validate_config:
         fn(config: &serde_json::Value) -> Result<(), otel_arrow_dfe_config::error::Error>,
+}
+
+impl ExtensionFactory {
+    /// Whether this factory can be hosted outside a pipeline instance.
+    #[must_use]
+    pub fn supports_shared_variant(&self) -> bool {
+        match &self.kind {
+            ExtensionKind::Provider(caps) => !caps.shared.is_empty(),
+            ExtensionKind::Background(variant) => {
+                *variant == extension::wrapper::ExtensionVariant::Shared
+            }
+        }
+    }
+
+    /// Capabilities advertised to nodes, absent for background tasks.
+    #[must_use]
+    pub fn capabilities(&self) -> Option<&capability::ExtensionCapabilities> {
+        match &self.kind {
+            ExtensionKind::Provider(caps) => Some(caps),
+            ExtensionKind::Background(_) => None,
+        }
+    }
 }
 
 impl NamedFactory for ExtensionFactory {
@@ -895,6 +921,36 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
     /// from the Internal Telemetry System.
     pub fn build(
         self: &PipelineFactory<PData>,
+        pipeline_ctx: PipelineContext,
+        config: PipelineConfig,
+        channel_capacity_policy: ChannelCapacityPolicy,
+        telemetry_policy: TelemetryPolicy,
+        codecs_config: ResolvedCodecsConfig,
+        rate_limiter_policies: BTreeMap<String, RateLimiterPolicy>,
+        rate_limiter_scope: Option<RateLimiterDeclarationScope>,
+        internal_telemetry: Option<InternalTelemetrySettings>,
+    ) -> Result<RuntimePipeline<PData>, Error>
+    where
+        PData: Unwindable,
+    {
+        self.build_with_inherited_extensions(
+            pipeline_ctx,
+            config,
+            channel_capacity_policy,
+            telemetry_policy,
+            codecs_config,
+            rate_limiter_policies,
+            rate_limiter_scope,
+            internal_telemetry,
+            extension::scope::InheritedExtensionRegistrations::default(),
+        )
+    }
+
+    /// Builds a runtime pipeline with shared capability providers inherited
+    /// from engine and pipeline-group extension scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_inherited_extensions(
+        self: &PipelineFactory<PData>,
         mut pipeline_ctx: PipelineContext,
         mut config: PipelineConfig,
         channel_capacity_policy: ChannelCapacityPolicy,
@@ -903,6 +959,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         rate_limiter_policies: BTreeMap<String, RateLimiterPolicy>,
         rate_limiter_scope: Option<RateLimiterDeclarationScope>,
         internal_telemetry: Option<InternalTelemetrySettings>,
+        mut inherited_extensions: extension::scope::InheritedExtensionRegistrations,
     ) -> Result<RuntimePipeline<PData>, Error>
     where
         PData: Unwindable,
@@ -1010,16 +1067,13 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         // bodies run inside this same `build` call, so extension `start()`
         // side effects (which happen later, in `run_forever`) cannot be
         // observed by capability construction.
-        let known_extensions: HashSet<otel_arrow_dfe_config::ExtensionId> =
+        inherited_extensions.remove_shadowed_by(config.extensions());
+        let mut known_extensions: HashSet<otel_arrow_dfe_config::ExtensionId> =
             config.extensions().keys().cloned().collect();
+        inherited_extensions.extend_known_extensions(&mut known_extensions);
         let mut capability_registry = capability::registry::CapabilityRegistry::new();
-        // Each entry tracks (extension id, bundle, is_background). The
-        // `is_background` flag is captured here while we still have the
-        // factory in hand -- Background extensions register zero
-        // capabilities (`factory.capabilities == None`), and the
-        // post-build pruning step uses this flag to keep them
-        // unconditionally (they are engine-driven and do not need a
-        // node binding to be useful).
+        inherited_extensions.register_into(&mut capability_registry)?;
+        // Background tasks have no node bindings but must survive pruning.
         let mut extension_bundles: Vec<(
             otel_arrow_dfe_config::ExtensionId,
             ExtensionBundle,
@@ -1053,13 +1107,14 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 &mut build_state.channel_metrics,
                 basic_runtime_metrics_enabled,
             );
+            let capabilities = factory.capabilities();
             bundle
-                .register_into(factory.capabilities.as_ref(), &mut capability_registry)
+                .register_into(capabilities, &mut capability_registry)
                 .map_err(|e| Error::CapabilityRegistrationFailed {
                     extension: ext_id.clone(),
                     message: format!("{e}"),
                 })?;
-            let is_background = factory.capabilities.is_none();
+            let is_background = capabilities.is_none();
             extension_bundles.push((ext_id.clone(), bundle, is_background, entity_keys));
         }
 
@@ -1230,7 +1285,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         // consumed) are made silently -- no warning, since the extension
         // as a whole is serving its purpose.
         //
-        //   1. **Background extension** (`factory.capabilities == None`):
+        //   1. **Background extension**:
         //      always kept. Background extensions are engine-driven and
         //      register zero capabilities, so they cannot appear in any
         //      node's binding map and cannot show up in the consumed
@@ -1419,6 +1474,43 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         Ok(pipeline)
     }
 
+    /// Looks up a node's static wiring constraints without constructing the node.
+    pub fn node_wiring_contract(
+        &self,
+        node_config: &NodeUserConfig,
+    ) -> Result<wiring_contract::WiringContract, Error> {
+        let kind = node_config.kind();
+        let normalized =
+            otel_arrow_dfe_config::node_urn::validate_plugin_urn(node_config.r#type.as_ref(), kind)
+                .map_err(|e| Error::ConfigError(Box::new(e)))?;
+        Ok(match kind {
+            otel_arrow_dfe_config::node::NodeKind::Receiver => {
+                self.get_receiver_factory_map()
+                    .get(normalized.as_str())
+                    .ok_or(Error::UnknownReceiver {
+                        plugin_urn: normalized,
+                    })?
+                    .wiring_contract
+            }
+            otel_arrow_dfe_config::node::NodeKind::Processor => {
+                self.get_processor_factory_map()
+                    .get(normalized.as_str())
+                    .ok_or(Error::UnknownProcessor {
+                        plugin_urn: normalized,
+                    })?
+                    .wiring_contract
+            }
+            otel_arrow_dfe_config::node::NodeKind::Exporter => {
+                self.get_exporter_factory_map()
+                    .get(normalized.as_str())
+                    .ok_or(Error::UnknownExporter {
+                        plugin_urn: normalized,
+                    })?
+                    .wiring_contract
+            }
+        })
+    }
+
     /// Validate output fanout and combine topic requirements for directly connected destinations.
     pub fn resolve_connection_wiring_contracts(
         &self,
@@ -1428,48 +1520,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             HashMap::new();
 
         for (node_name, node_config) in config.node_iter() {
-            let contract = match node_config.kind() {
-                otel_arrow_dfe_config::node::NodeKind::Receiver => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Receiver,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_receiver_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownReceiver {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-                otel_arrow_dfe_config::node::NodeKind::Processor => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Processor,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_processor_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownProcessor {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-                otel_arrow_dfe_config::node::NodeKind::Exporter => {
-                    let normalized = otel_arrow_dfe_config::node_urn::validate_plugin_urn(
-                        node_config.r#type.as_ref(),
-                        otel_arrow_dfe_config::node::NodeKind::Exporter,
-                    )
-                    .map_err(|e| Error::ConfigError(Box::new(e)))?;
-                    self.get_exporter_factory_map()
-                        .get(normalized.as_str())
-                        .ok_or(Error::UnknownExporter {
-                            plugin_urn: normalized,
-                        })?
-                        .wiring_contract
-                }
-            };
-
+            let contract = self.node_wiring_contract(node_config)?;
             _ = contracts_by_node.insert(node_name.as_ref().to_string().into(), contract);
         }
 
@@ -3051,7 +3102,7 @@ mod test {
             name: "urn:test:example",
             description: "test extension",
             documentation_url: "",
-            capabilities: None,
+            kind: ExtensionKind::Background(extension::wrapper::ExtensionVariant::Local),
             create: dummy_create,
             validate_config: dummy_validate,
         };
@@ -3099,7 +3150,7 @@ mod test {
             name: "urn:test:example",
             description: "test",
             documentation_url: "",
-            capabilities: None,
+            kind: ExtensionKind::Background(extension::wrapper::ExtensionVariant::Local),
             create: dummy_create,
             validate_config: dummy_validate,
         };
@@ -3149,7 +3200,7 @@ mod test {
             name: "urn:otel:extension:test_ext",
             description: "test extension that registers an entity via ext_ctx",
             documentation_url: "",
-            capabilities: None,
+            kind: ExtensionKind::Background(ExtensionVariant::Local),
             create: entity_registering_create,
             validate_config: dummy_validate,
         };

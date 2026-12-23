@@ -558,8 +558,7 @@ fn validate_config_hook_accepts_valid_config() {
 fn factory_is_registered_with_capability() {
     assert_eq!(OAUTH2_CLIENT_AUTH_EXTENSION.name, OAUTH2_CLIENT_AUTH_URN);
     let capabilities = OAUTH2_CLIENT_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("active extension advertises capabilities");
     assert!(
         capabilities.shared.contains(&"bearer_token_provider"),

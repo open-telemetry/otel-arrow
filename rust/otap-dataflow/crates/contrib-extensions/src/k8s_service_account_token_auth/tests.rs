@@ -331,8 +331,7 @@ fn factory_is_registered_with_capability() {
         K8S_SERVICE_ACCOUNT_TOKEN_AUTH_URN
     );
     let capabilities = K8S_SERVICE_ACCOUNT_TOKEN_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("extension advertises capabilities");
     assert!(
         capabilities.shared.contains(&"bearer_token_authorizer"),
@@ -417,6 +416,81 @@ fn make_core(allowed: Option<Vec<&str>>) -> Core {
             resource_attributes: None,
         }],
     )
+}
+
+/// Scenario: the first inferred configuration contains an invalid CA certificate.
+/// Guarantees: client initialization fails closed without caching the failure or blocking a later retry.
+#[tokio::test]
+async fn reviewer_retries_after_client_init_failure() {
+    let core = make_core(None);
+    let config = kube::Config::new("https://localhost".parse().unwrap());
+    let mut invalid = config.clone();
+    invalid.root_cert = Some(vec![b"not a certificate".to_vec()]);
+    assert!(matches!(
+        core.reviewer(async || Ok(invalid)).await,
+        Err(Error::ClientInit { .. })
+    ));
+    let reviewer = core
+        .reviewer(async || Ok(config))
+        .await
+        .expect("retry with corrected configuration");
+    let cached = core
+        .reviewer(async || panic!("client rebuilt"))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&reviewer, &cached));
+}
+
+/// Scenario: the first pipeline to initialize a shared reviewer shuts down.
+/// Guarantees: a replacement pipeline can still issue TokenReviews through
+/// the original client while the extension host is running.
+#[test]
+fn shared_reviewer_survives_first_consumer_shutdown() {
+    use tokio::runtime::Builder;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let host = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (core, server) = host.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(path("/apis/authentication.k8s.io/v1/tokenreviews"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "status": { "authenticated": false }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        (make_core(None), server)
+    });
+    let consumer = || Builder::new_current_thread().enable_all().build().unwrap();
+    let first = consumer();
+    let reviewer = first.block_on(async {
+        let reviewer = core
+            .reviewer(async || Ok(kube::Config::new(server.uri().parse().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(
+            core.decide("first").await.unwrap(),
+            AuthzDecision::deny(DenyReason::InvalidCredential)
+        );
+        reviewer
+    });
+    drop(first);
+
+    consumer().block_on(async {
+        let reused = core
+            .reviewer(async || panic!("client rebuilt"))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&reviewer, &reused));
+        assert_eq!(
+            core.decide("replacement").await.unwrap(),
+            AuthzDecision::deny(DenyReason::InvalidCredential)
+        );
+    });
 }
 
 /// Scenario: admit an authenticated identity when no allow-list is configured.

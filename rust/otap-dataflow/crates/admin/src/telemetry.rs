@@ -1066,12 +1066,7 @@ fn agg_line_protocol_text(groups: &[AggregateGroup], timestamp_millis: Option<i6
         // Tags from grouped attributes only
         let mut tags = String::new();
         for (k, v) in &g.attributes {
-            let _ = write!(
-                &mut tags,
-                ",{}={}",
-                escape_lp_tag_key(k),
-                escape_lp_tag_value(&v.to_string_value())
-            );
+            write_lp_tag(&mut tags, k, &v.to_string_value());
         }
         let mut fields = String::new();
         let mut first = true;
@@ -1740,6 +1735,18 @@ fn format_line_protocol(
     out
 }
 
+// Line protocol cannot represent an empty tag value (e.g. an engine host's pipeline ID).
+fn write_lp_tag(tags: &mut String, key: &str, value: &str) {
+    if !value.is_empty() {
+        let _ = write!(
+            tags,
+            ",{}={}",
+            escape_lp_tag_key(key),
+            escape_lp_tag_value(value)
+        );
+    }
+}
+
 /// Appends InfluxDB line-protocol tags for scope and measurement attributes.
 ///
 /// When a scope attribute key collides with an item attribute key, the scope
@@ -1750,42 +1757,29 @@ fn write_lp_tags(
     attributes: &dyn AttributeSetHandler,
     item_attributes: &[(&str, &str)],
 ) {
-    if item_attributes.is_empty() {
-        for (key, value) in attributes.iter_attributes() {
-            let _ = write!(
-                tags,
-                ",{}={}",
-                escape_lp_tag_key(key),
-                escape_lp_tag_value(&value.to_string_value())
-            );
-        }
-        return;
-    }
-
-    let item_escaped: Vec<String> = item_attributes
+    let items: Vec<_> = item_attributes
         .iter()
-        .map(|(k, _)| escape_lp_tag_key(k))
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(key, value)| (escape_lp_tag_key(key), *value))
         .collect();
-    let has_scope_collision = attributes
-        .iter_attributes()
-        .any(|(key, _)| item_escaped.contains(&escape_lp_tag_key(key)));
+    let is_item_key = |escaped: &str| items.iter().any(|(key, _)| key == escaped);
+    let has_scope_collision = !items.is_empty()
+        && attributes
+            .iter_attributes()
+            .any(|(key, _)| is_item_key(&escape_lp_tag_key(key)));
 
     if !has_scope_collision {
         for (key, value) in attributes.iter_attributes() {
-            let _ = write!(
-                tags,
-                ",{}={}",
-                escape_lp_tag_key(key),
-                escape_lp_tag_value(&value.to_string_value())
-            );
+            write_lp_tag(tags, key, &value.to_string_value());
         }
     } else {
         let scope_attrs: Vec<(&str, String)> = attributes
             .iter_attributes()
             .map(|(k, v)| (k, v.to_string_value()))
+            .filter(|(_, value)| !value.is_empty())
             .collect();
-        let mut used_keys = HashSet::with_capacity(scope_attrs.len() + item_escaped.len());
-        for k in &item_escaped {
+        let mut used_keys = HashSet::with_capacity(scope_attrs.len() + items.len());
+        for (k, _) in &items {
             let _ = used_keys.insert(k.clone());
         }
         for &(key, _) in &scope_attrs {
@@ -1793,7 +1787,7 @@ fn write_lp_tags(
         }
         for (key, value) in scope_attrs {
             let escaped_key = escape_lp_tag_key(key);
-            let tag_key = if item_escaped.contains(&escaped_key) {
+            let tag_key = if is_item_key(&escaped_key) {
                 distinct_scope_lp_tag_key(key, &mut used_keys)
             } else {
                 escaped_key
@@ -1802,7 +1796,7 @@ fn write_lp_tags(
         }
     }
 
-    for ((_, value), escaped_key) in item_attributes.iter().zip(&item_escaped) {
+    for (escaped_key, value) in items {
         let _ = write!(tags, ",{}={}", escaped_key, escape_lp_tag_value(value));
     }
 }
@@ -3479,13 +3473,20 @@ mod tests {
         assert!(!output.contains("# TYPE request_duration histogram"));
     }
 
-    /// Ensures line-protocol rendering outputs all MMSC sub-fields for a metric.
+    /// Scenario: aggregated latency metrics have an unset pipeline ID and a populated group ID.
+    /// Guarantees: line protocol omits the empty tag and preserves the group and all four MMSC fields.
     #[test]
     fn test_agg_line_protocol_mmsc_metrics() {
         let groups = vec![AggregateGroup {
             name: "latency_metrics".to_string(),
             fields: MMSC_METRICS_DESCRIPTOR.metrics.to_vec(),
-            attributes: HashMap::new(),
+            attributes: HashMap::from([
+                ("pipeline.id".into(), AttributeValue::String(String::new())),
+                (
+                    "pipeline.group.id".into(),
+                    AttributeValue::String("east".into()),
+                ),
+            ]),
             metrics: {
                 let mut m = HashMap::new();
                 let _ = m.insert(
@@ -3503,6 +3504,10 @@ mod tests {
 
         let output = agg_line_protocol_text(&groups, Some(1000));
 
+        assert!(
+            output.starts_with("latency_metrics,pipeline.group.id=east "),
+            "{output}"
+        );
         // All four sub-fields should appear in a single line
         assert!(output.contains("request_duration_min=1.5"));
         assert!(output.contains("request_duration_max=100"));
@@ -6268,6 +6273,49 @@ mod tests {
     struct LineProtocolAuthScopeAttributes {
         #[attribute_key = "extension.id"]
         extension_id: String,
+    }
+
+    /// Scenario: engine and group providers have unset pipeline attributes, with and without item tags.
+    /// Guarantees: only nonempty tags are emitted and omitted item keys do not rename scope tags.
+    #[test]
+    fn line_protocol_omits_empty_scope_and_item_tags() {
+        #[attribute_set(scope, name = "test.host.scope")]
+        #[derive(Debug, Clone)]
+        struct HostScope {
+            #[attribute_key = "pipeline.id"]
+            pipeline: String,
+            #[attribute_key = "pipeline.group.id"]
+            group: String,
+            #[attribute_key = "scope.kind"]
+            kind: String,
+        }
+
+        let mut tags = String::new();
+        let mut scope = HostScope {
+            pipeline: String::new(),
+            group: String::new(),
+            kind: "engine".into(),
+        };
+        write_lp_tags(&mut tags, &scope, &[]);
+        assert_eq!(tags, ",scope.kind=engine");
+        tags.clear();
+        scope.group = "east".into();
+        scope.kind = "group".into();
+        write_lp_tags(
+            &mut tags,
+            &scope,
+            &[("scope.kind", ""), ("extension.id", "auth")],
+        );
+        assert_eq!(
+            tags,
+            ",pipeline.group.id=east,scope.kind=group,extension.id=auth"
+        );
+        tags.clear();
+        write_lp_tags(&mut tags, &scope, &[("scope.kind", "item")]);
+        assert_eq!(
+            tags,
+            ",pipeline.group.id=east,otel_scope_scope.kind=group,scope.kind=item"
+        );
     }
 
     #[attribute_set(item, registration)]

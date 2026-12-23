@@ -362,8 +362,7 @@ fn factory_registers_typed_shared_capability_and_readiness() {
             .any(|factory| std::ptr::eq(factory, &FLAT_FILE_SASL_AUTH_EXTENSION))
     );
     let capabilities = FLAT_FILE_SASL_AUTH_EXTENSION
-        .capabilities
-        .as_ref()
+        .capabilities()
         .expect("factory advertises capabilities");
     assert_eq!(capabilities.shared, &["sasl_credential_provider"]);
     assert!(capabilities.local.is_empty());

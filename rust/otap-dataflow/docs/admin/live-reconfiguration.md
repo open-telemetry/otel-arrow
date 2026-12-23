@@ -98,7 +98,9 @@ traffic flip across the whole pipeline.
   reconfiguration.
 - Empty pipeline groups can be created through the group lifecycle endpoint.
   The first endpoint version allows group-level settings but rejects create
-  payloads that already contain pipelines or group-local topic declarations.
+  payloads that contain pipelines, group-local topics, or group extensions.
+- Adding, removing, or changing a root or group extension requires an engine
+  restart. This includes deleting a group that declares extensions.
 - Full-engine reconciliation rejects desired configs that would change runtime
   topic profiles. Deleting or restoring pipelines that use `receiver:topic` or
   `exporter:topic` can therefore be rejected even when the YAML is otherwise
@@ -118,6 +120,8 @@ traffic flip across the whole pipeline.
 | Configuration area | Live behavior | Rejection kind or action |
 | --- | --- | --- |
 | Regular pipeline topology, node config, and pipeline-level policies | Applied through create, replace, resize, or no-op rollout | Accepted when validation and planning succeed |
+| Pipeline extensions and capability bindings | Applied with the pipeline configuration | Accepted when validation and planning succeed |
+| Root or group extension declarations | Shared instances remain active across pipeline rollouts | Restart required |
 | `engine.telemetry.logs.level` | Applied to running log subscribers | Accepted |
 | `engine.custom` | Committed as application-owned metadata | Accepted |
 | Other current or future `engine` fields | Startup-owned unless an explicit live-apply path is added | `unsupported_mutation`; restart required |
@@ -127,9 +131,9 @@ traffic flip across the whole pipeline.
 | System observability pipeline | Created at startup | `unsupported_mutation`; restart required |
 | Top-level policies, or group policies inherited by current or requested pipelines | Shared inheritance cannot be committed atomically across several pipeline rollouts | `unsupported_mutation`; move effective settings to pipeline-level policies and retry |
 
-Policies on empty groups are metadata-only and may be reconciled. Admission
-rejects a group policy change when either the current or requested group
-contains pipelines.
+Policies on groups without pipelines or extensions are metadata-only and may
+be reconciled. Admission rejects a group policy change when either the current
+or requested group contains pipelines.
 
 `unsupported_mutation` means the submitted configuration cannot be applied by
 this live operation. The message and table identify whether the caller should
@@ -161,6 +165,12 @@ engine validation on that candidate snapshot. That validation does not make the
 operation a whole-config transaction: another logical pipeline can commit before
 this rollout commits, and commit applies only the accepted pipeline back into
 the latest live config.
+
+Pipeline replacement, rollback, and recovery reuse the running root and group
+extensions. Each new pipeline instance creates its own pipeline extensions.
+For example, removing a pipeline-local declaration exposes a group or root
+declaration with the same id to the replacement, without changing the provider
+used by other pipelines.
 
 The API intentionally leaves room to adjust the consistency scope later. If
 group-level invariants become mutable outside full-engine reconciliation, the
@@ -332,7 +342,11 @@ growth.
 - Global shutdown dispatch: `POST /groups/shutdown` snapshots active instances
   and attempts shutdown delivery to all of them. One failed send does not
   prevent later instances from receiving shutdown. Dispatch is idempotent for
-  instances that already accepted shutdown.
+  instances that already accepted shutdown. A pipeline already draining for
+  a rollout keeps its deadline, even if the global timeout is shorter. During
+  graceful shutdown, regular pipelines drain first, then group extensions stop,
+  followed by root extensions.
+  The system observability pipeline stops last.
 - Observed-state compaction: after active controller work no longer needs old
   generations, the controller compacts retained instance status to the selected
   serving view. During active rollout overlap, status still exposes both old and
@@ -558,13 +572,14 @@ Returns the committed `PipelineGroupConfig` for one group.
 `POST /groups/{group}`
 
 Creates one empty pipeline group. The request body is a `PipelineGroupConfig`.
-The first endpoint version rejects payloads that include pipelines or
-group-local topic declarations. Group-level policies are allowed.
+The endpoint rejects payloads that include pipelines, group-local topics,
+or group extensions. Group-level policies are allowed.
 
 `DELETE /groups/{group}?timeout_secs=<seconds>`
 
 Gracefully drains and deletes every logical pipeline in the group, then removes
-the empty group from the committed live config.
+the empty group from the committed live config. Groups that declare extensions
+cannot be deleted live, even when no pipelines remain.
 
 Status codes:
 

@@ -9,6 +9,9 @@
 //! to conflict detection and bounded history retention.
 
 use super::*;
+use otel_arrow_dfe_config::pipeline::PipelineExtensions;
+use otel_arrow_dfe_config::policy::Policies;
+use otel_arrow_dfe_engine::extension::scope::ExtensionHostRuntimePolicy;
 
 // Each non-noop rollout owns an OS thread, even when pipelines share cores.
 const MAX_RECONCILE_WORKERS: usize = 4;
@@ -720,12 +723,8 @@ impl<
         // original-name retention is checked when bindings compile. An absent group-level policy block is treated like
         // one that only declares context entries, so moving context declarations
         // between scopes is not mistaken for a shared-policy change.
-        fn normalized_group_policies(
-            policies: Option<&otel_arrow_dfe_config::policy::Policies>,
-        ) -> otel_arrow_dfe_config::policy::Policies {
-            policies
-                .map(otel_arrow_dfe_config::policy::Policies::without_context)
-                .unwrap_or_default()
+        fn normalized_group_policies(policies: Option<&Policies>) -> Policies {
+            policies.map(Policies::without_context).unwrap_or_default()
         }
 
         let top_level_changed =
@@ -744,7 +743,7 @@ impl<
                                 || !desired_group.pipelines.is_empty())
                     }
                     None => {
-                        desired_normalized != otel_arrow_dfe_config::policy::Policies::default()
+                        desired_normalized != Policies::default()
                             && !desired_group.pipelines.is_empty()
                     }
                 }
@@ -758,6 +757,96 @@ impl<
         Ok(())
     }
 
+    /// A partial request may omit hosted providers, but cannot add or change them.
+    /// Restore omitted declarations before validating the requested node bindings.
+    fn prepare_reconcile_extension_scopes(
+        current: &OtelDataflowSpec,
+        desired: &mut OtelDataflowSpec,
+        delete_missing: bool,
+    ) -> Result<(), ControlPlaneError> {
+        let retain_unchanged = |live: &PipelineExtensions, requested: &mut PipelineExtensions| {
+            if delete_missing {
+                return live == requested;
+            }
+            if requested
+                .iter()
+                .any(|(id, declaration)| live.get(id) != Some(declaration))
+            {
+                return false;
+            }
+            *requested = live.clone();
+            true
+        };
+        if !retain_unchanged(&current.extensions, &mut desired.extensions) {
+            return Err(ControlPlaneError::UnsupportedMutation {
+                message: "request would require runtime engine extension mutation; restart the engine to change top-level extensions".to_owned(),
+            });
+        }
+        for (id, group) in &mut desired.groups {
+            if let Some(live_group) = current.groups.get(id) {
+                if !retain_unchanged(&live_group.extensions, &mut group.extensions) {
+                    return Err(ControlPlaneError::UnsupportedMutation {
+                        message: format!(
+                            "request would require runtime extension mutation for pipeline group `{id}`; restart the engine to change group extensions"
+                        ),
+                    });
+                }
+            } else if !group.extensions.is_empty() {
+                return Err(ControlPlaneError::UnsupportedMutation {
+                    message: format!(
+                        "creating pipeline group `{id}` with extensions requires an engine restart"
+                    ),
+                });
+            }
+        }
+        if delete_missing
+            && let Some((id, _)) = current.groups.iter().find(|(id, group)| {
+                !group.extensions.is_empty() && !desired.groups.contains_key(*id)
+            })
+        {
+            return Err(ControlPlaneError::UnsupportedMutation {
+                message: format!(
+                    "deleting pipeline group `{id}` with hosted extensions requires an engine restart"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_live_extension_host_policies_unchanged(
+        current: &OtelDataflowSpec,
+        target: &OtelDataflowSpec,
+    ) -> Result<(), ControlPlaneError> {
+        fn host_policy(engine: &Policies, group: Option<&Policies>) -> ExtensionHostRuntimePolicy {
+            ExtensionHostRuntimePolicy::from_resolved(&Policies::resolve(
+                group.into_iter().chain([engine]),
+            ))
+        }
+
+        if !current.extensions.is_empty()
+            && host_policy(&current.policies, None) != host_policy(&target.policies, None)
+        {
+            return Err(ControlPlaneError::UnsupportedMutation {
+                message: "request would change runtime policies used by hosted engine extensions; restart the engine to change their channel capacity or telemetry policy".to_owned(),
+            });
+        }
+        // Even a group without pipelines can have a running extension host.
+        for (id, group) in &current.groups {
+            if !group.extensions.is_empty()
+                && let Some(target_group) = target.groups.get(id)
+                && host_policy(&current.policies, group.policies.as_ref())
+                    != host_policy(&target.policies, target_group.policies.as_ref())
+            {
+                return Err(ControlPlaneError::UnsupportedMutation {
+                    message: format!(
+                        "request would change runtime policies used by hosted extensions in pipeline group `{id}`; restart the engine to change their channel capacity or telemetry policy"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Rejects target changes that do not have a complete live-apply path.
     fn validate_reconcile_capabilities(
         current_config: &OtelDataflowSpec,
@@ -766,6 +855,7 @@ impl<
         Self::validate_live_engine_config_supported(current_config, target_config)?;
         Self::validate_topic_profiles_unchanged(current_config, target_config)?;
         Self::validate_live_memory_limiter_unchanged(current_config, target_config)?;
+        Self::validate_live_extension_host_policies_unchanged(current_config, target_config)?;
         Self::validate_live_shared_policies_unchanged(current_config, target_config)
     }
 
@@ -917,13 +1007,6 @@ impl<
             )
         };
 
-        let candidate_pipeline = request.pipeline.clone();
-        candidate_pipeline
-            .validate(&pipeline_group_id, &pipeline_id)
-            .map_err(|err| ControlPlaneError::InvalidRequest {
-                message: err.to_string(),
-            })?;
-
         let mut candidate_config = planning_config
             .cloned()
             .unwrap_or_else(|| live_config.clone());
@@ -939,8 +1022,9 @@ impl<
             })?;
         _ = group_cfg
             .pipelines
-            .insert(pipeline_id.clone(), candidate_pipeline.clone());
+            .insert(pipeline_id.clone(), request.pipeline.clone());
 
+        // Pipeline-only validation cannot see inherited extension declarations.
         candidate_config
             .validate()
             .map_err(|err| ControlPlaneError::InvalidRequest {
@@ -1178,19 +1262,29 @@ impl<
         } else {
             Arc::new(target_listener_group_snapshot)
         };
-        let target_context_bindings = if matches!(action, RolloutAction::NoOp) {
-            current_deployment
-                .as_ref()
-                .map(|deployment| Arc::clone(&deployment.context_bindings))
-                .ok_or_else(|| ControlPlaneError::Internal {
-                    message: "no-op rollout has no committed context bindings".to_owned(),
-                })?
+        let (context_bindings, inherited_extensions) = if matches!(action, RolloutAction::NoOp) {
+            let Some(current) = &current_deployment else {
+                return Err(ControlPlaneError::Internal {
+                    message: "no-op rollout has no committed deployment".to_owned(),
+                });
+            };
+            (
+                Arc::clone(&current.context_bindings),
+                current.inherited_extensions.clone(),
+            )
         } else {
-            context_bindings
+            (
+                context_bindings,
+                self.inherited_extensions_for_pipeline(
+                    &resolved_pipeline.pipeline_group_id,
+                    &resolved_pipeline.pipeline,
+                ),
+            )
         };
         let mut target_deployment = LogicalPipelineDeployment::new(
             resolved_pipeline,
-            target_context_bindings,
+            inherited_extensions,
+            context_bindings,
             target_generation,
             target_pipeline_placement,
             target_listener_group_snapshot,
@@ -1808,6 +1902,12 @@ impl<
                     .to_owned(),
             });
         }
+        if !group.extensions.is_empty() {
+            return Err(ControlPlaneError::InvalidRequest {
+                message: "pipeline group creation with extensions requires an engine restart"
+                    .to_owned(),
+            });
+        }
         group
             .validate(&pipeline_group_id)
             .map_err(|err| ControlPlaneError::InvalidRequest {
@@ -1885,6 +1985,7 @@ impl<
             policies,
             codecs,
             topics,
+            extensions,
             engine,
             groups,
         } = desired_config.clone();
@@ -1893,18 +1994,21 @@ impl<
         target.policies = policies;
         target.codecs = codecs;
         target.topics = topics;
+        target.extensions = extensions;
         target.engine = engine;
         for (pipeline_group_id, desired_group) in groups {
             let PipelineGroupConfig {
                 policies,
                 codecs,
                 topics,
+                extensions,
                 pipelines,
             } = desired_group;
             let group = target.groups.entry(pipeline_group_id.clone()).or_default();
             group.policies = policies;
             group.codecs = codecs;
             group.topics = topics;
+            group.extensions = extensions;
             for (pipeline_id, pipeline) in pipelines {
                 _ = group.pipelines.insert(pipeline_id, pipeline);
             }
@@ -2553,6 +2657,13 @@ impl<
             let Some(group) = state.live_config.groups.get(&pipeline_group_id) else {
                 return Err(ControlPlaneError::GroupNotFound);
             };
+            if !group.extensions.is_empty() {
+                return Err(ControlPlaneError::InvalidRequest {
+                    message: format!(
+                        "deleting pipeline group `{pipeline_group_id}` with hosted extensions requires an engine restart"
+                    ),
+                });
+            }
             let mut ids: Vec<_> = group.pipelines.keys().cloned().collect();
             for pipeline_key in state.logical_pipelines.keys() {
                 if pipeline_key.pipeline_group_id() == &pipeline_group_id
@@ -2639,7 +2750,12 @@ impl<
         );
 
         let live_config = self.engine_config_snapshot();
-        let desired_config = request.config;
+        let mut desired_config = request.config;
+        Self::prepare_reconcile_extension_scopes(
+            &live_config,
+            &mut desired_config,
+            request.delete_missing,
+        )?;
         desired_config
             .validate()
             .map_err(|err| ControlPlaneError::InvalidRequest {

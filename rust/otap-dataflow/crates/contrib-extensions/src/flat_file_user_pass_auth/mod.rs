@@ -21,7 +21,6 @@ use std::time::Duration;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
-use otel_arrow_dfe_engine::ExtensionFactory;
 use otel_arrow_dfe_engine::capability::auth::BasicAuthCredential;
 use otel_arrow_dfe_engine::capability::auth::basic_auth_provider::BasicAuthProvider;
 use otel_arrow_dfe_engine::config::ExtensionConfig;
@@ -29,6 +28,7 @@ use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind};
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 use tokio::sync::watch;
 
@@ -126,7 +126,7 @@ pub static FLAT_FILE_USER_PASS_AUTH_EXTENSION: ExtensionFactory = ExtensionFacto
     name: FLAT_FILE_USER_PASS_AUTH_URN,
     description: "Active+Shared extension exposing BasicAuthProvider via the supplied username and password",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: FlatFileUserPassAuthExtension => [BasicAuthProvider]
     )),
     create,

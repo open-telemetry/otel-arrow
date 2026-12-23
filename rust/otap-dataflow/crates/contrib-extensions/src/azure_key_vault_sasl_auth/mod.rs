@@ -29,7 +29,6 @@ use std::sync::Arc;
 use linkme::distributed_slice;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
-use otel_arrow_dfe_engine::ExtensionFactory;
 use otel_arrow_dfe_engine::capability::auth::{
     SaslCredential, sasl_credential_provider::SaslCredentialProvider,
 };
@@ -38,6 +37,7 @@ use otel_arrow_dfe_engine::context::ExtensionContext;
 use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
+use otel_arrow_dfe_engine::{ExtensionFactory, ExtensionKind};
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
 use tokio::sync::watch;
 
@@ -111,7 +111,7 @@ pub static AZURE_KEY_VAULT_SASL_AUTH_EXTENSION: ExtensionFactory = ExtensionFact
     name: AZURE_KEY_VAULT_SASL_AUTH_URN,
     description: "Active+Shared startup SASL credential provider backed by Azure Key Vault",
     documentation_url: "",
-    capabilities: Some(extension_capabilities!(
+    kind: ExtensionKind::Provider(extension_capabilities!(
         shared: AzureKeyVaultSaslAuthExtension => [SaslCredentialProvider]
     )),
     create,

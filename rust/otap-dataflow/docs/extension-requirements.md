@@ -31,7 +31,7 @@ The extension system should:
   * thread-per-core execution
   * minimal synchronization
   * local hot-path access
-* support **future hierarchical scopes** (global, group, pipeline)
+* support **hierarchical scopes** (engine, group, pipeline)
 * allow extensions to run **background tasks**
 
 ## Non-Goals
@@ -145,10 +145,9 @@ This approach improves:
 The extension system integrates directly into the engine's configuration
 hierarchy.
 
-For phase 1, extensions are declared at the **pipeline level** and consumed by
-nodes within that pipeline.
-
-Example:
+Nodes bind to a visible extension by id. See the
+[configuration guide](configuration.md#extension-scopes) for a shared provider.
+The following example illustrates pipeline-local bindings:
 
 ```yaml
 version: otel_dataflow/v1
@@ -328,37 +327,23 @@ These extension implementation bounds are distinct from capability trait
 bounds. The generated local capability trait adds no `Send` or `Sync`
 requirement, while the generated shared capability trait requires
 `Send + Sync`. This allows a shared capability handle to be retained behind
-shared references by concurrent consumers without changing the Phase 1
-per-pipeline extension instance boundary.
+shared references by concurrent consumers.
 
 ## Extension Scopes
 
-### Phase 1 - Pipeline Scope
+| Declaration | Instances per declaration | Visible to | Execution model |
+| --- | --- | --- | --- |
+| Engine (root) | One per engine | All regular pipelines | Shared |
+| Group | One per group | Only pipelines in that group | Shared |
+| Pipeline | One per pipeline core | Only nodes in that pipeline | Local or shared |
 
-In phase 1, extensions are declared at the **pipeline level** and consumed by
-nodes within that pipeline.
+The nearest declaration wins for the entire id: pipeline, then group, then
+engine. Capabilities from different declarations never merge. The observability
+pipeline uses only its own extensions.
 
-Two execution models are supported by extension providers. The execution model
-expresses the *type constraints* the implementation accepts; the actual
-*sharing boundary* of an instance is determined by the scope at which it is
-declared (pipeline scope in Phase 1).
-
-| Execution Model | Type Constraints  | Phase 1 Sharing Boundary (pipeline scope)                     |
-|-----------------|-------------------|---------------------------------------------------------------|
-| `local`         | `!Send`           | One instance per pipeline instance (per core)                 |
-| `shared`        | `Send + Clone`    | One instance per pipeline instance (per core); cloned on bind |
-
-The supported model is declared by the extension provider implementation.
-
-> **Phase 1 note on `shared`.** Because Phase 1 only supports pipeline scope,
-> a `shared` extension is still instantiated *per pipeline instance* (i.e., per
-> core) -- it is not yet shared across cores. The `Send + Clone` bounds are
-> what makes true cross-core sharing possible *later*, when extensions can be
-> declared at higher scopes (group, engine). At those scopes, a single
-> `shared` instance will be cloned to each pipeline instance, giving genuine
-> cross-core sharing of state behind `Arc`. Until then, treat `shared` as
-> "per-pipeline-instance, ready to be hoisted to a broader scope without code
-> changes" rather than "one instance for the whole engine".
+Engine and group declarations use the shared variant because capabilities
+cross pipeline threads. A local-only provider must stay at pipeline scope.
+Declaring a shared provider at pipeline scope does not share it across cores.
 
 ### Local Execution Model Advantages
 
@@ -539,7 +524,7 @@ A typical pattern is:
 
 ### 6. Shared scopes should avoid making every call cross-core
 
-For non-local `pipeline` scope and future broader scopes, implementations should
+For shared providers at any scope, implementations should
 avoid designs where every capability call requires cross-core communication.
 
 A better pattern is usually:

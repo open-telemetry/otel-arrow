@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+#[path = "extension_scope_tests.rs"]
+mod extension_scope_tests;
 #[path = "work_coordinator_tests.rs"]
 mod work_coordinator_tests;
 use async_trait::async_trait;
@@ -775,6 +777,7 @@ fn test_runtime_with_log_filter_and_topology(
         topology,
         log_filter,
         log_filter_handle,
+        ExtensionScopeRegistry::default(),
     )
 }
 
@@ -784,6 +787,7 @@ fn test_runtime_with_supplied_log_filter_and_topology(
     topology: NumaTopology,
     log_filter: RuntimeLogFilter,
     log_filter_handle: RuntimeLogFilterHandle,
+    extension_scope_registry: ExtensionScopeRegistry,
 ) -> (
     Arc<ControllerRuntime<()>>,
     RuntimeLogFilterHandle,
@@ -811,6 +815,7 @@ fn test_runtime_with_supplied_log_filter_and_topology(
             observed_state_handle,
             engine_event_reporter,
             metrics_reporter,
+            extension_scope_registry,
             declared_topics,
             context.runtime_requirements,
             context.bindings,
@@ -1180,8 +1185,11 @@ fn register_committed_pipeline(
     let listener_group_snapshot = Arc::new(listener_group::snapshot_for_pipeline(
         &resolved, &placement, 0,
     ));
+    let inherited_extensions =
+        runtime.inherited_extensions_for_pipeline(&resolved.pipeline_group_id, &resolved.pipeline);
     let deployment = LogicalPipelineDeployment::new(
         resolved,
+        inherited_extensions,
         context_bindings,
         generation,
         placement,
@@ -7187,6 +7195,7 @@ fn initial_config_activation_applies_log_level_before_noop_reconciliation() {
             NumaTopology::unknown(),
             log_filter,
             log_filter_handle,
+            ExtensionScopeRegistry::default(),
         );
 
     assert_eq!(log_filter_handle.effective_level().as_str(), "info");

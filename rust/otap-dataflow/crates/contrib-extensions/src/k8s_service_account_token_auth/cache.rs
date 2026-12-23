@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use otel_arrow_dfe_engine::capability::auth::AuthzDecision;
@@ -108,6 +108,13 @@ impl SharedDecisionCache {
     where
         Fut: Future<Output = Result<AuthzDecision, Error>>,
     {
+        // Declared before the lease so that, if this future is dropped while
+        // awaiting, the lease releases its handle before the cleanup runs.
+        let mut cleanup = SharedFlightCleanup {
+            cache: self,
+            key,
+            flight: None,
+        };
         let lease = match self.entries.lock() {
             Ok(mut entries) => entries.slot(key, Instant::now()),
             // A poisoned lock degrades to an uncached decision: the caller still
@@ -115,14 +122,9 @@ impl SharedDecisionCache {
             Err(_) => SlotLease::untracked(SharedSlot::empty()),
         };
 
-        let mut cleanup = SharedFlightCleanup {
-            cache: self,
-            key,
-            cell: lease.handle(),
-            armed: lease.tracked && lease.complete_on_success,
-        };
+        cleanup.arm(&lease);
         let result = lease.handle().get_or_init(decide).await;
-        cleanup.armed = false;
+        cleanup.flight = None;
         match result {
             Ok(decision) => {
                 if lease.complete_on_success
@@ -236,20 +238,49 @@ impl LocalDecisionCache {
 }
 
 /// Removes an abandoned shared flight when its last waiter is dropped.
+///
+/// Runs after the waiter's own handle is released. Waiters on other threads
+/// can each see their peers' handles until those are released, so only a
+/// check made after releasing can reliably observe that just the cache entry
+/// is left.
 struct SharedFlightCleanup<'a> {
     cache: &'a SharedDecisionCache,
     key: TokenDigest,
-    cell: &'a SharedSlot,
-    armed: bool,
+    /// The armed flight. A `Weak` keeps the allocation, and so its address,
+    /// valid for the identity check without counting as a waiter.
+    flight: Option<Weak<OnceCell<FlightResult>>>,
+}
+
+impl SharedFlightCleanup<'_> {
+    /// Arms cleanup when `lease` waits on an in-flight entry.
+    fn arm(&mut self, lease: &SlotLease<SharedSlot>) {
+        if lease.tracked && lease.complete_on_success {
+            self.flight = Some(Arc::downgrade(lease.handle()));
+        }
+    }
 }
 
 impl Drop for SharedFlightCleanup<'_> {
     fn drop(&mut self) {
-        if !self.armed || Arc::strong_count(self.cell) != 2 {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        // Skips the lock while another waiter still holds a handle; that waiter
+        // completes the flight or runs its own cleanup after releasing.
+        if flight.strong_count() != 1 {
             return;
         }
         if let Ok(mut entries) = self.cache.entries.lock() {
-            entries.remove(&self.key, self.cell);
+            // Rechecked under the guard: new waiters join only under it, and
+            // another waiter may have already completed or removed the entry.
+            let abandoned = entries.entries.get(&self.key).is_some_and(|entry| {
+                entry.expires_at.is_none()
+                    && std::ptr::eq(Arc::as_ptr(&entry.cell), flight.as_ptr())
+                    && Arc::strong_count(&entry.cell) == 1
+            });
+            if abandoned {
+                let _ = entries.entries.remove(&self.key);
+            }
         }
     }
 }
@@ -441,5 +472,99 @@ impl<S: SlotHandle> Entries<S> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Joins the flight for `key` as a shared waiter would, returning its
+    /// armed cleanup and lease so tests can order their drops explicitly.
+    fn join(
+        cache: &SharedDecisionCache,
+        key: TokenDigest,
+    ) -> (SharedFlightCleanup<'_>, SlotLease<SharedSlot>) {
+        let mut cleanup = SharedFlightCleanup {
+            cache,
+            key,
+            flight: None,
+        };
+        let lease = cache
+            .entries
+            .lock()
+            .expect("cache lock must not be poisoned")
+            .slot(key, Instant::now());
+        cleanup.arm(&lease);
+        (cleanup, lease)
+    }
+
+    /// Scenario: two shared waiters on one in-flight review are cancelled on
+    /// different threads, and both release their slot handles before either
+    /// cleanup inspects the entry.
+    /// Guarantees: the abandoned entry is removed exactly once without
+    /// disturbing the other cleanup, so a distinct token can claim the only
+    /// cache slot instead of staying uncached behind a flight nobody awaits.
+    #[test]
+    fn shared_cache_reclaims_a_flight_abandoned_by_concurrent_waiters() {
+        let cache = SharedDecisionCache::new(Duration::from_secs(300), 1);
+        let key = digest("abandoned");
+        let (first_cleanup, first_lease) = join(&cache, key);
+        let (second_cleanup, second_lease) = join(&cache, key);
+
+        drop(first_lease);
+        drop(second_lease);
+        drop(first_cleanup);
+        drop(second_cleanup);
+
+        let next = cache
+            .entries
+            .lock()
+            .expect("cache lock must not be poisoned")
+            .slot(digest("next"), Instant::now());
+        assert!(
+            next.is_tracked(),
+            "concurrently cancelled waiters must not pin the cache slot"
+        );
+    }
+
+    /// Scenario: one shared waiter is cancelled and releases its handle, then
+    /// another waiter on the same flight completes it before the cancelled
+    /// waiter's cleanup runs.
+    /// Guarantees: the late cleanup leaves the completed decision cached, so a
+    /// cancellation never discards a result other requests can reuse.
+    #[test]
+    fn shared_cache_cleanup_keeps_a_flight_completed_by_another_waiter() {
+        let cache = SharedDecisionCache::new(Duration::from_secs(300), 1);
+        let key = digest("completed");
+        let (cancelled_cleanup, cancelled_lease) = join(&cache, key);
+        let (mut finished_cleanup, finished_lease) = join(&cache, key);
+
+        drop(cancelled_lease);
+        finished_lease
+            .handle()
+            .set(Ok(AuthzDecision::allow_anonymous()))
+            .expect("the flight must accept its decision");
+        finished_cleanup.flight = None;
+        cache
+            .entries
+            .lock()
+            .expect("cache lock must not be poisoned")
+            .complete(&key, finished_lease.handle(), Instant::now());
+        drop(finished_lease);
+        drop(finished_cleanup);
+        drop(cancelled_cleanup);
+
+        let entries = cache
+            .entries
+            .lock()
+            .expect("cache lock must not be poisoned");
+        assert!(
+            entries
+                .live_cell(&key, Instant::now())
+                .and_then(|cell| cell.get())
+                .is_some_and(Result::is_ok),
+            "a late cleanup must not remove a completed decision"
+        );
     }
 }

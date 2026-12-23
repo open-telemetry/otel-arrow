@@ -66,6 +66,8 @@ pub struct WiringContract {
     pub output_fanout: OutputFanoutRule,
     /// Requirements for direct topic destinations of this node.
     pub topic_requirements: TopicRequirements,
+    /// At most one of these capabilities may be bound to this node.
+    pub exclusive_capabilities: &'static [&'static str],
 }
 
 impl WiringContract {
@@ -73,6 +75,7 @@ impl WiringContract {
     pub const UNRESTRICTED: Self = Self {
         output_fanout: OutputFanoutRule::Unrestricted,
         topic_requirements: TopicRequirements::empty(),
+        exclusive_capabilities: &[],
     };
 
     /// Creates an unrestricted wiring contract.
