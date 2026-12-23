@@ -421,6 +421,9 @@ pub(super) struct RuntimeInstanceRecord {
     // The controller drops this sender once shutdown is requested so the
     // pipeline control loop can observe channel closure after node tasks exit.
     pub(super) control_sender: Option<Arc<dyn PipelineAdminSender>>,
+    /// A rollout or per-pipeline drain already offered to this instance.
+    /// The runtime ignores further shutdown messages once draining.
+    pub(super) drain_deadline: Option<Instant>,
     /// Compiled context bindings used by this runtime instance.
     pub(super) context_bindings: Arc<CompiledContextBindings>,
     /// Write-once marker that synchronously linearizes readiness before later runtime exit.
@@ -665,6 +668,16 @@ impl ControllerRuntimeState {
     pub(super) fn active_producer_keys(&self) -> impl Iterator<Item = &DeployedPipelineKey> {
         self.active_instance_keys()
             .filter(|key| !is_observability_instance(key))
+    }
+
+    /// Fallback when a coordinator cannot wait for each producer individually.
+    pub(super) fn producer_completion_deadline(&self) -> Option<Instant> {
+        let global = self.global_shutdown_deadline?;
+        let drain = self
+            .active_producer_keys()
+            .filter_map(|key| self.runtime_instances.get(key)?.drain_deadline)
+            .fold(global, Instant::max);
+        Some(pipeline_shutdown_completion_deadline(drain))
     }
 
     /// Claim once under the registration lock; dispatch and retry outside it.
