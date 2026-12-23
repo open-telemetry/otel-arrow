@@ -755,23 +755,28 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                         ))
                     }
                     //send data
-                    Message::PData(mut pdata) => {
+                    Message::PData(pdata) => {
                         let signal_type = pdata.signal_type();
                         let mut attempt = self.metrics.boundary.attempt(signal_type);
-                        attempt.set_item_count_with(|| pdata.num_items() as u64);
 
                         let (delivery, records) = match effect_handler
                             .prepare_otap_work(pdata)
                             .await
                         {
-                            Ok(prepared) => prepared,
+                            Ok((delivery, records)) => {
+                                // Refresh from materialized OTAP records so encoded codec inputs
+                                // without a pre-decode count report accurate item counts.
+                                attempt.set_item_count_with(|| records.num_items() as u64);
+                                (delivery, records)
+                            }
                             Err(error) => {
+                                let (error, mut pdata) = error.into_parts();
+                                attempt.set_item_count_with(|| pdata.num_items() as u64);
                                 self.metrics.record_failed_attempt(
                                     signal_type,
                                     attempt,
                                     OtapExporterErrorType::PayloadConversion,
                                 );
-                                let (error, pdata) = error.into_parts();
                                 effect_handler
                                     .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
                                     .await?;
@@ -1012,6 +1017,49 @@ enum FirstPdataOutcome {
     ReportedDirectly,
 }
 
+enum FirstPdataAttempt {
+    Pending(ExporterAttempt),
+    Completed(
+        OtapExporterErrorType,
+        bool,
+        CompletedExporterAttempt<(), OtapExporterErrorType>,
+    ),
+}
+
+fn complete_first_pdata_error(
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
+    error_type: OtapExporterErrorType,
+    permanent: bool,
+) {
+    let mut slot = first_attempt_slot.lock();
+    if let Some(FirstPdataAttempt::Pending(attempt)) = slot.take() {
+        let completed = OtapExporterTerminalMetrics::complete_error_attempt(attempt, error_type);
+        *slot = Some(FirstPdataAttempt::Completed(
+            error_type, permanent, completed,
+        ));
+    }
+}
+
+async fn report_first_pdata_failure(
+    pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
+    first_pdata: OtapPdata,
+    first_pdata_outcome_tx: oneshot::Sender<FirstPdataOutcome>,
+) {
+    if let Ok(permit) = pdata_metrics_tx.reserve().await
+        && let Some(FirstPdataAttempt::Completed(error_type, permanent, completed)) =
+            first_attempt_slot.lock().take()
+    {
+        permit.send(PDataMetricsUpdate::Failed(
+            first_pdata,
+            completed,
+            error_type,
+            permanent,
+        ));
+        _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
+    }
+}
+
 async fn stream_arrow_batches<T: StreamingArrowService>(
     mut client: T,
     ipc_compression: Option<arrow_ipc::CompressionType>,
@@ -1058,7 +1106,8 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                 // into the stream, so we can record and NACK exactly once if connection fails
                 // before the stream settles it.
                 let first_pdata_fallback = first_pdata.clone();
-                let first_attempt_slot = Arc::new(Mutex::new(Some(first_attempt)));
+                let first_attempt_slot =
+                    Arc::new(Mutex::new(Some(FirstPdataAttempt::Pending(first_attempt))));
                 // The request stream settles the first pdata's terminal
                 // outcome exactly once (see `FirstPdataOutcome`) and reports
                 // it here; the shutdown/connect-error fallback below awaits
@@ -1199,7 +1248,7 @@ async fn fail_stream_open_pdata(
     pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
     correlation_rx: &mut Receiver<CorrelatedPdata>,
     first_pdata_fallback: OtapPdata,
-    first_attempt_slot: &Mutex<Option<ExporterAttempt>>,
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
     first_pdata_outcome_rx: oneshot::Receiver<FirstPdataOutcome>,
     error_type: OtapExporterErrorType,
 ) {
@@ -1239,15 +1288,28 @@ async fn fail_stream_open_pdata(
     let fallback_attempt = (!drained && !already_reported)
         .then(|| first_attempt_slot.lock().take())
         .flatten();
-    if let Some(first_attempt) = fallback_attempt {
-        send_failed_attempt(
-            pdata_metrics_tx,
-            first_pdata_fallback,
-            first_attempt,
-            error_type,
-            false,
-        )
-        .await;
+    match fallback_attempt {
+        Some(FirstPdataAttempt::Pending(first_attempt)) => {
+            send_failed_attempt(
+                pdata_metrics_tx,
+                first_pdata_fallback,
+                first_attempt,
+                error_type,
+                false,
+            )
+            .await;
+        }
+        Some(FirstPdataAttempt::Completed(orig_error_type, orig_permanent, completed)) => {
+            _ = pdata_metrics_tx
+                .send(PDataMetricsUpdate::Failed(
+                    first_pdata_fallback,
+                    completed,
+                    orig_error_type,
+                    orig_permanent,
+                ))
+                .await;
+        }
+        None => {}
     }
 }
 
@@ -1255,7 +1317,7 @@ async fn fail_stream_open_pdata(
 fn create_req_stream(
     first_pdata: OtapPdata,
     mut first_batch: OtapArrowRecords,
-    first_attempt_slot: Arc<Mutex<Option<ExporterAttempt>>>,
+    first_attempt_slot: Arc<Mutex<Option<FirstPdataAttempt>>>,
     remaining_batches_rx: Arc<tokio::sync::Mutex<Receiver<StreamBatch>>>,
     ipc_compression: Option<arrow_ipc::CompressionType>,
     pdata_metrics_tx: Sender<PDataMetricsUpdate>,
@@ -1272,7 +1334,9 @@ fn create_req_stream(
         let bar_result = encode_batch_for_stream(&mut producer, &mut first_batch, &request_metrics);
         match bar_result {
             Ok(bar) => {
-                if let Some(attempt) = first_attempt_slot.lock().as_mut() {
+                if let Some(FirstPdataAttempt::Pending(attempt)) =
+                    first_attempt_slot.lock().as_mut()
+                {
                     attempt.set_payload_size_with(|| bar.encoded_len());
                 }
                 let correlation_depth =
@@ -1284,10 +1348,11 @@ fn create_req_stream(
                             elapsed_seconds(correlation_start),
                             correlation_depth,
                         );
-                        let attempt = first_attempt_slot
-                            .lock()
-                            .take()
-                            .expect("first attempt must remain available until correlated");
+                        let Some(FirstPdataAttempt::Pending(attempt)) =
+                            first_attempt_slot.lock().take()
+                        else {
+                            unreachable!("first attempt must remain pending until correlated");
+                        };
                         permit.send(CorrelatedPdata {
                             batch_id: bar.batch_id,
                             pdata: first_pdata,
@@ -1297,44 +1362,34 @@ fn create_req_stream(
                         yield bar;
                     }
                     Err(_) => {
-                        if let Ok(permit) = pdata_metrics_tx.reserve().await {
-                            let attempt = first_attempt_slot
-                                .lock()
-                                .take()
-                                .expect("first attempt must remain available until reported");
-                            let completed = OtapExporterTerminalMetrics::complete_error_attempt(
-                                attempt,
-                                OtapExporterErrorType::Internal,
-                            );
-                            permit.send(PDataMetricsUpdate::Failed(
-                                first_pdata,
-                                completed,
-                                OtapExporterErrorType::Internal,
-                                false,
-                            ));
-                            _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
-                        }
+                        complete_first_pdata_error(
+                            &first_attempt_slot,
+                            OtapExporterErrorType::Internal,
+                            false,
+                        );
+                        report_first_pdata_failure(
+                            &pdata_metrics_tx,
+                            &first_attempt_slot,
+                            first_pdata,
+                            first_pdata_outcome_tx,
+                        )
+                        .await;
                     }
                 }
             }
             Err(()) => {
-                if let Ok(permit) = pdata_metrics_tx.reserve().await {
-                    let attempt = first_attempt_slot
-                        .lock()
-                        .take()
-                        .expect("first attempt must remain available until reported");
-                    let completed = OtapExporterTerminalMetrics::complete_error_attempt(
-                        attempt,
-                        OtapExporterErrorType::Encoding,
-                    );
-                    permit.send(PDataMetricsUpdate::Failed(
-                        first_pdata,
-                        completed,
-                        OtapExporterErrorType::Encoding,
-                        true,
-                    ));
-                    _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
-                }
+                complete_first_pdata_error(
+                    &first_attempt_slot,
+                    OtapExporterErrorType::Encoding,
+                    true,
+                );
+                report_first_pdata_failure(
+                    &pdata_metrics_tx,
+                    &first_attempt_slot,
+                    first_pdata,
+                    first_pdata_outcome_tx,
+                )
+                .await;
             }
         };
 
@@ -2681,8 +2736,8 @@ mod tests {
     #[tokio::test]
     async fn test_fail_stream_open_pdata_awaits_late_published_correlation() {
         use super::{
-            CorrelatedPdata, FirstPdataOutcome, OtapExporterErrorType, PDataMetricsUpdate,
-            fail_stream_open_pdata,
+            CorrelatedPdata, FirstPdataAttempt, FirstPdataOutcome, OtapExporterErrorType,
+            PDataMetricsUpdate, fail_stream_open_pdata,
         };
         use parking_lot::Mutex;
 
@@ -2693,7 +2748,9 @@ mod tests {
         let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
         let correlated_pdata = OtapPdata::new_default(log_message.into());
         let fallback_pdata = correlated_pdata.clone();
-        let attempt_slot = Mutex::new(Some(test_attempt(SignalType::Logs)));
+        let attempt_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
 
         tokio::join!(
             fail_stream_open_pdata(
@@ -2711,10 +2768,9 @@ mod tests {
                 // outer drain that would otherwise fire before the
                 // correlation actually lands in the channel.
                 tokio::task::yield_now().await;
-                let attempt = attempt_slot
-                    .lock()
-                    .take()
-                    .expect("test attempt should be present");
+                let Some(FirstPdataAttempt::Pending(attempt)) = attempt_slot.lock().take() else {
+                    panic!("test attempt should be pending");
+                };
                 correlation_tx
                     .send(CorrelatedPdata {
                         batch_id: 1,
@@ -2794,7 +2850,10 @@ mod tests {
     /// cloned first pdata as failed, so shutdown never silently drops it.
     #[tokio::test]
     async fn test_fail_stream_open_pdata_reports_fallback_when_outcome_sender_dropped() {
-        use super::{OtapExporterErrorType, PDataMetricsUpdate, fail_stream_open_pdata};
+        use super::{
+            FirstPdataAttempt, OtapExporterErrorType, PDataMetricsUpdate,
+            complete_first_pdata_error, fail_stream_open_pdata,
+        };
         use parking_lot::Mutex;
 
         let (_correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel(1);
@@ -2804,12 +2863,14 @@ mod tests {
 
         let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
         let fallback_pdata = OtapPdata::new_default(log_message.into());
-        let attempt_slot = Mutex::new(Some(test_attempt(SignalType::Logs)));
+        let attempt_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
 
         fail_stream_open_pdata(
             &metrics_tx,
             &mut correlation_rx,
-            fallback_pdata,
+            fallback_pdata.clone(),
             &attempt_slot,
             outcome_rx,
             OtapExporterErrorType::Shutdown,
@@ -2821,8 +2882,35 @@ mod tests {
             .expect("timed out waiting for Failed")
             .expect("metrics channel closed");
         match update {
-            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Shutdown, _) => {}
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Shutdown, false) => {}
             _ => panic!("expected the fallback pdata to be reported as failed"),
+        }
+
+        let (_correlation_tx2, mut correlation_rx2) = tokio::sync::mpsc::channel(1);
+        let (outcome_tx2, outcome_rx2) = tokio::sync::oneshot::channel();
+        drop(outcome_tx2);
+        let completed_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
+        complete_first_pdata_error(&completed_slot, OtapExporterErrorType::Encoding, true);
+
+        fail_stream_open_pdata(
+            &metrics_tx,
+            &mut correlation_rx2,
+            fallback_pdata,
+            &completed_slot,
+            outcome_rx2,
+            OtapExporterErrorType::Shutdown,
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(1), metrics_rx.recv())
+            .await
+            .expect("timed out waiting for pre-completed Failed")
+            .expect("metrics channel closed");
+        match update {
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Encoding, true) => {}
+            _ => panic!("expected pre-completed encoding failure to be preserved"),
         }
     }
 
