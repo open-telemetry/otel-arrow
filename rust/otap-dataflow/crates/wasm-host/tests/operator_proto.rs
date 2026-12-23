@@ -386,6 +386,62 @@ fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
     assert_eq!(starts.len(), 1_000);
     assert!(starts.iter().all(|&s| s == 1_000));
     assert!(ints.iter().all(|&v| v == 400));
+
+    // GC boundaries must produce identical results whether evaluated in one call or 1-row chunks:
+    // with a 1s interval and series A seeded at t=0, a batch with A at t=0.9s and B at t=1.5s
+    // must keep A in both modes.
+    let make_gc_batch = |points: &[(&str, u64, i64)]| {
+        let dps: Vec<_> = points
+            .iter()
+            .map(|(series, ts, val)| {
+                NumberDataPoint::build()
+                    .start_time_unix_nano(0u64)
+                    .time_unix_nano(*ts)
+                    .attributes(vec![kv_str("series", series)])
+                    .value_int(*val)
+                    .finish()
+            })
+            .collect();
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("gc_test_total")
+                        .data_sum(Sum::new(CUM, true, dps))
+                        .finish(),
+                ],
+            )],
+        )]);
+        otlp_to_otap(&OtlpProtoMessage::Metrics(md))
+    };
+    let gc_seed = make_gc_batch(&[("A", 0, 100)]);
+    let gc_next = make_gc_batch(&[("A", 900_000_000, 140), ("B", 1_500_000_000, 50)]);
+
+    let mut gc_single_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
+    gc_single_cfg.config_json = r#"{"gc_interval_secs": 1}"#.into();
+    let mut gc_single = WasmNumberPointStage::try_new(gc_single_cfg).expect("gc single");
+    let _ = gc_single
+        .apply_batch_with_masks(gc_seed.clone(), None, None, None)
+        .expect("gc single seed");
+    let out_single = gc_single
+        .apply_batch_with_masks(gc_next.clone(), None, None, None)
+        .expect("gc single next");
+
+    let mut gc_chunk1_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
+    gc_chunk1_cfg.config_json = r#"{"gc_interval_secs": 1}"#.into();
+    gc_chunk1_cfg.max_chunk_rows = Some(1);
+    let mut gc_chunk1 = WasmNumberPointStage::try_new(gc_chunk1_cfg).expect("gc chunk1");
+    let _ = gc_chunk1
+        .apply_batch_with_masks(gc_seed, None, None, None)
+        .expect("gc chunk1 seed");
+    let out_chunk1 = gc_chunk1
+        .apply_batch_with_masks(gc_next, None, None, None)
+        .expect("gc chunk1 next");
+
+    assert_eq!(read_int_and_start(&out_single), (vec![0], vec![40]));
+    assert_eq!(read_int_and_start(&out_chunk1), (vec![0], vec![40]));
 }
 
 fn build_logs_batch(entries: &[(&str, Option<(&str, &str)>)]) -> OtapArrowRecords {
