@@ -63,9 +63,8 @@ const fn etw_level_to_severity_text(level: u8) -> Option<&'static str> {
         3 => Some("WARNING"),
         4 => Some("INFO"),
         5 => Some("VERBOSE"),
-        // TODO: Manifest-based events can define their own levels in the
-        // 16-255 range. We will need to handle the mapping for those once
-        // manifest-based event support is implemented.
+        // TODO: Map provider-defined levels (16-255), which manifests can
+        // name. one_collect does not expose level names yet.
         _ => None,
     }
 }
@@ -165,9 +164,9 @@ impl EtwArrowRecordsBuilder {
 
         self.logs.append_id(Some(self.curr_log_id));
 
-        // Event name: prefer the TDH event name (e.g. "AppStarted") over
-        // the numeric event ID.  Fall back to "etw.<event_id>" for
-        // manifest-based events where TDH doesn't provide a name.
+        // Event name: prefer the decoded name (e.g. "AppStarted") over the
+        // numeric event ID. Fall back to "etw.<event_id>" when no schema
+        // provides a name.
         if event.event_name.is_empty() {
             let fallback = format!("etw.{}", event.event_id);
             self.logs.append_event_name(Some(fallback.as_bytes()));
@@ -213,7 +212,7 @@ impl EtwArrowRecordsBuilder {
             self.append_attr("etw.container.id", AttrValue::Str(id));
         }
 
-        // Attributes: TDH-decoded fields
+        // Attributes: decoded payload fields
         for field in &event.decoded_fields {
             if field.name.is_empty() {
                 continue;

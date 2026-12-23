@@ -39,7 +39,23 @@
 //! provider database, and TraceLogging / `EventSource` providers fall back to
 //! the standard name-hash convention. Set `kind: manifest` to require a
 //! registered provider, or `kind: tracelogging` to derive the GUID from the
-//! name without any OS lookup.
+//! name without any OS lookup. The name hash applies to `EventSource`
+//! providers in both self-describing and manifest mode.
+//!
+//! Manifest-mode .NET `EventSource` providers are decoded from the manifest
+//! they emit in-band (no OS registration needed). The manifest is written at
+//! level `LogAlways` with keywords `0x00FF_FFFF_FFFF_FFFF`, so it is delivered
+//! at any configured `level` and for any `keywords` mask except one that only
+//! uses the top eight (channel) bits. The provider sends it when enabled.
+//! An `event_ids` allow-list that omits `0xFFFE` (65534) filters out the
+//! manifest chunks, leaving only the OS-registered schema for these events.
+//!
+//! Until the process's in-band manifest is complete, the decoder falls back
+//! to Windows TDH. A registered event might be named `Request` by TDH but
+//! `RequestStart` by the in-band manifest. If neither schema is available,
+//! the receiver emits `etw.<id>` with no decoded fields and counts a decode
+//! error. Route manifest-mode events by `etw.provider.id` and `etw.event.id`
+//! rather than by name.
 //!
 //! The optional `etw.provider.name` attribute uses the name decoded from the
 //! current event. If that name is unavailable, the receiver uses the configured
@@ -367,14 +383,15 @@ impl Config {
                     });
                 }
 
-                // event_ids is only meaningful for providers that resolve to a
-                // stable event ID. Tracelogging providers resolve by name-hash, so
-                // their events cannot be filtered by EventDescriptor.Id. Reject this
-                // combination at config time.
+                // event_ids requires a registered manifest provider. `kind:
+                // tracelogging` resolves by name hash with no OS lookup, so the
+                // receiver cannot confirm that ETW will apply the filter, even
+                // for manifest-mode EventSource events, which carry real IDs.
+                // Reject this combination at config time.
                 if provider.kind == Some(ProviderKind::Tracelogging) {
                     return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                         error: format!(
-                            "provider[{i}]: 'event_ids' is not supported for 'kind: tracelogging' - TraceLogging/EventSource events report EventDescriptor.Id = 0, so ID filtering cannot select individual events"
+                            "provider[{i}]: 'event_ids' is not supported for 'kind: tracelogging' - it requires a named provider that resolves to a registered ETW manifest provider (TraceLogging and self-describing EventSource events report EventDescriptor.Id = 0)"
                         ),
                     });
                 }
@@ -642,6 +659,7 @@ struct EventCountsDelta {
     total: u64,
     dropped_slow_worker: u64,
     invalid: u64,
+    manifest_events: u64,
     kernel_events_lost: u64,
     kernel_real_time_buffers_lost: u64,
     kernel_log_buffers_lost: u64,
@@ -658,6 +676,7 @@ impl EventCountsDelta {
         self.total == 0
             && self.dropped_slow_worker == 0
             && self.invalid == 0
+            && self.manifest_events == 0
             && self.kernel_events_lost == 0
             && self.kernel_real_time_buffers_lost == 0
             && self.kernel_log_buffers_lost == 0
@@ -682,6 +701,9 @@ impl EventCountsDelta {
         }
         if self.invalid > 0 {
             metrics.decode.errors.add(self.invalid);
+        }
+        if self.manifest_events > 0 {
+            metrics.decode.manifest_events.add(self.manifest_events);
         }
         if self.kernel_events_lost > 0 {
             metrics.session.events_lost.add(self.kernel_events_lost);
@@ -734,6 +756,7 @@ fn take_event_counts(telemetry: &session::SessionWideMetrics) -> EventCountsDelt
         total: telemetry.total.swap(0, Ordering::Relaxed),
         dropped_slow_worker: claim_if_nonzero(&telemetry.dropped_slow_worker),
         invalid: claim_if_nonzero(&telemetry.decode_failed),
+        manifest_events: claim_if_nonzero(&telemetry.manifest_events),
         kernel_events_lost: claim_if_nonzero(&telemetry.kernel_events_lost),
         kernel_real_time_buffers_lost: claim_if_nonzero(&telemetry.kernel_real_time_buffers_lost),
         kernel_log_buffers_lost: claim_if_nonzero(&telemetry.kernel_log_buffers_lost),
@@ -1456,6 +1479,34 @@ mod tests {
             3
         );
         assert_eq!(metrics.decode.errors.get(), 2);
+    }
+
+    /// Scenario: EventSource manifest chunks were consumed as metadata.
+    /// Guarantees: The chunk count is claimed exactly once in the decode metric
+    /// set and does not inflate `events.received` or `decode.errors`.
+    #[test]
+    fn take_event_counts_claims_manifest_counters_outside_ingress() {
+        let telemetry = SessionWideMetrics::default();
+        let _ = telemetry.total.fetch_add(4, Ordering::Relaxed);
+        let _ = telemetry.manifest_events.fetch_add(6, Ordering::Relaxed);
+
+        let deltas = take_event_counts(&telemetry);
+        assert_eq!(
+            deltas,
+            EventCountsDelta {
+                total: 4,
+                manifest_events: 6,
+                ..Default::default()
+            }
+        );
+        assert_eq!(telemetry.manifest_events.load(Ordering::Relaxed), 0);
+        assert!(take_event_counts(&telemetry).is_empty());
+
+        let mut metrics = EtwReceiverMetrics::new_test();
+        deltas.apply(&mut metrics);
+        assert_eq!(metrics.events.received.get(), 4);
+        assert_eq!(metrics.decode.errors.get(), 0);
+        assert_eq!(metrics.decode.manifest_events.get(), 6);
     }
 
     /// Scenario: Claiming kernel trace stats updates event loss and buffer metrics.
