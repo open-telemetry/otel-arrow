@@ -394,15 +394,26 @@ fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
     let seed = build_sum_batch(10, 100, 1_000, 500, 0);
     let steady = build_sum_batch(10, 100, 2_000, 900, 0);
 
-    // 1,000 rows exceed 16 KiB per canonical lift (each output row is >= 17 bytes).
+    // 1,000 rows exceed 16 KiB per canonical lift (each output row is >= 17 bytes),
+    // so the very first unchunked call must fail with hostcall-fuel exhaustion.
     let mut tight_unchunked = WasmNumberPointConfig::new(metric_wasm().clone());
     tight_unchunked.max_hostcall_bytes = 16 * 1024;
     let mut stage_fail = WasmNumberPointStage::try_new(tight_unchunked).expect("stage");
-    let _ = stage_fail.apply_batch_with_masks(seed.clone(), None, None, None);
-    let unchunked_err = stage_fail.apply_batch_with_masks(steady.clone(), None, None, None);
+    let first_err = stage_fail
+        .apply_batch_with_masks(seed.clone(), None, None, None)
+        .expect_err("expected 1,000 rows to exceed 16 KiB canonical lift budget without chunking")
+        .to_string();
     assert!(
-        unchunked_err.is_err(),
-        "expected 1,000 rows to exceed 16 KiB canonical lift budget without chunking"
+        first_err.contains("fuel allocated for hostcalls has been exhausted"),
+        "expected canonical-lift hostcall fuel error, got: {first_err}"
+    );
+    let poisoned_err = stage_fail
+        .apply_batch_with_masks(steady.clone(), None, None, None)
+        .expect_err("trapped instance must stay poisoned")
+        .to_string();
+    assert!(
+        poisoned_err.contains("poisoned"),
+        "expected poisoned instance error after trap, got: {poisoned_err}"
     );
 
     // Chunking into 200 rows keeps each lift well under 16 KiB and matches single call.
