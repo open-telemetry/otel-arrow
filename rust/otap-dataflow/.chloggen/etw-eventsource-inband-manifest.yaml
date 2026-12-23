@@ -4,4 +4,4 @@ note: >-
   ETW receiver now decodes manifest-mode .NET EventSource providers from the manifest they emit in-band, without OS manifest registration.
 issues: [5169]
 subtext: >-
-  EventSource manifest chunk events are no longer forwarded as empty log records or counted in receiver.etw.decode.errors; they are counted in receiver.etw.decode.manifest.events.
+  EventSource manifest chunks are now counted in receiver.etw.decode.manifest.events instead of being forwarded as empty log records. For EventSource providers also registered with Windows, event names can change, for example from Request to RequestStart.

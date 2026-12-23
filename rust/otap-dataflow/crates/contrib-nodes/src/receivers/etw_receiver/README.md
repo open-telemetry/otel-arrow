@@ -27,6 +27,17 @@ config:
     max_duration: 100ms
 ```
 
+### .NET EventSource providers
+
+Subscribe by name or GUID; no manifest needs to be installed on the host. The
+receiver decodes each process's events with the manifest that process sends
+when the provider is enabled.
+
+That manifest takes precedence over one registered with Windows, which can
+change event names: Windows reports the task name (`Request`), while the
+EventSource manifest gives the method name (`RequestStart`). Route these events
+by `etw.provider.id` and `etw.event.id` rather than by name.
+
 ## Windows containers
 
 Set `enable_in_containers: true` on a provider to also collect its events from
