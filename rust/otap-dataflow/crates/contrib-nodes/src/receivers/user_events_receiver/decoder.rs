@@ -552,6 +552,11 @@ mod tests {
         assert_eq!(decoded.attributes[1].1, "/checkout");
     }
 
+    /// Scenario: A byte array field with a little-endian u32 length prefix is
+    /// read from a well-formed payload, from one whose length runs past the end
+    /// of the payload, and from one that ends inside the prefix.
+    /// Guarantees: Only the bytes covered by the length are returned, without
+    /// the prefix or trailing data, and both malformed payloads yield `None`.
     #[test]
     fn tracefs_field_bytes_reads_u32_length_prefixed_array() {
         let blob = field(

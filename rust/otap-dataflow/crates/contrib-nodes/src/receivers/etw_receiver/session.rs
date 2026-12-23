@@ -3101,12 +3101,14 @@ mod tests {
         assert_eq!(fields[1].value, EtwAttributeValue::Int(123));
     }
 
+    /// Scenario: An EventSource `byte[]` argument, which one_collect's in-band
+    /// manifest path describes as a `binary` field with a u32 length prefix,
+    /// sits between two fixed-size fields.
+    /// Guarantees: The length prefix is consumed rather than surfaced, the
+    /// bytes become `EtwAttributeValue::Bytes`, and the field after them stays
+    /// aligned.
     #[test]
     fn extract_handles_eventsource_byte_array() {
-        // EventSource `byte[]` arguments decode (via one_collect's in-band
-        // manifest path) to a `binary` field with a u32 length prefix. The
-        // prefix is consumed by the framework, the bytes surface as
-        // `EtwAttributeValue::Bytes`, and the following field stays aligned.
         use one_collect::event::{EventField, EventFormat, LocationType};
 
         let mut format = EventFormat::new();
