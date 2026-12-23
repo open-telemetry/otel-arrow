@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::{Either, select};
 use linkme::distributed_slice;
+use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
@@ -39,6 +40,7 @@ use otel_arrow_dfe_otap::accessory::context::split_contexts::{Contexts, Outbound
 use otel_arrow_dfe_otap::accessory::slots::Key;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
+use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 use serde::{Deserialize, Serialize};
 use slotmap::Key as _;
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -47,7 +49,7 @@ use wasmtime::{Config, Engine, Store};
 use crate::bindings::KernelProcessor;
 use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
 use crate::host::{
-    GuestCounterActivity, HostPdata, HostState, MAX_GUEST_HOSTCALL_BYTES, add_wasi_clocks_to_linker,
+    HostPdata, HostServiceActivity, HostState, MAX_GUEST_HOSTCALL_BYTES, add_wasi_clocks_to_linker,
 };
 use crate::metrics::WasmProcessorAllMetrics;
 
@@ -96,45 +98,27 @@ async fn with_guest_call_timeout<F: Future>(future: F, timeout: Duration) -> Res
     }
 }
 
-/// Fold one `drain_counter_add_calls()` result into the processor's telemetry
-/// counters.
+/// Fold one `drain_host_service_activity()` result into the processor's
+/// telemetry counters.
 ///
-/// `value` is guest-supplied, so the cumulative total saturates instead of
-/// overflowing. Observing that total also prevents independent report
-/// intervals from overflowing a downstream delta accumulator.
-fn fold_guest_counter_metrics(
-    metrics: &mut WasmProcessorAllMetrics,
-    activity: GuestCounterActivity,
-) {
-    metrics.pdata.guest_counter_add_calls.add(activity.accepted);
-    metrics
-        .pdata
-        .guest_counter_add_rejected_name_len
-        .add(activity.rejected_name_len);
-    metrics
-        .pdata
-        .guest_counter_add_rejected_cardinality
-        .add(activity.rejected_cardinality);
+/// `counter_add_value` is guest-supplied, so the cumulative total saturates
+/// instead of overflowing. Observing that total also prevents independent
+/// report intervals from overflowing a downstream delta accumulator.
+fn fold_host_service_metrics(metrics: &mut WasmProcessorAllMetrics, activity: HostServiceActivity) {
+    for (operation, reason, count) in activity.iter_calls() {
+        metrics.record_host_service_calls(operation, reason, count);
+    }
     metrics.guest_counter_add_value_total = metrics
         .guest_counter_add_value_total
-        .saturating_add(activity.value);
+        .saturating_add(activity.counter_add_value);
     metrics
         .pdata
         .guest_counter_add_value
         .observe(metrics.guest_counter_add_value_total);
-}
-
-/// Fold one `drain_host_service_budget_calls()` result into the processor's
-/// telemetry counters.
-fn fold_guest_host_service_budget(
-    metrics: &mut WasmProcessorAllMetrics,
-    (calls_rejected, log_truncated): (u64, u64),
-) {
     metrics
         .pdata
-        .guest_host_service_calls_rejected
-        .add(calls_rejected);
-    metrics.pdata.guest_log_message_truncated.add(log_truncated);
+        .guest_log_message_truncated
+        .add(activity.log_messages_truncated);
 }
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
@@ -333,10 +317,8 @@ impl WasmProcessor {
         // `CollectTelemetry` to report it. The failure itself is surfaced by
         // the `otel_warn!` below plus the returned config error, which is
         // what an operator actually sees when a pipeline refuses to start.
-        let drained = store.data_mut().drain_counter_add_calls();
-        fold_guest_counter_metrics(&mut metrics, drained);
-        let budget_drained = store.data_mut().drain_host_service_budget_calls();
-        fold_guest_host_service_budget(&mut metrics, budget_drained);
+        let drained = store.data_mut().drain_host_service_activity();
+        fold_host_service_metrics(&mut metrics, drained);
 
         let init_result = match init_result {
             Ok(result) => result,
@@ -397,10 +379,8 @@ impl WasmProcessor {
     }
 
     fn drain_host_service_counters(&mut self) {
-        let drained = self.store.data_mut().drain_counter_add_calls();
-        fold_guest_counter_metrics(&mut self.metrics, drained);
-        let budget_drained = self.store.data_mut().drain_host_service_budget_calls();
-        fold_guest_host_service_budget(&mut self.metrics, budget_drained);
+        let drained = self.store.data_mut().drain_host_service_activity();
+        fold_host_service_metrics(&mut self.metrics, drained);
     }
 
     /// Push `batch` into the handle table, invoke the guest `process`, and
@@ -539,6 +519,7 @@ impl WasmProcessor {
         delivery: PdataDelivery,
         mut outputs: Vec<NativeOutput>,
         flow_compute: Option<u64>,
+        drop_delta: Option<(SignalType, u64)>,
         effect_handler: &local::EffectHandler<OtapPdata>,
     ) -> Result<(), EngineError> {
         self.prepare_output_info(effect_handler);
@@ -550,7 +531,7 @@ impl WasmProcessor {
             };
             if !valid {
                 self.poisoned = true;
-                self.metrics.pdata.guest_process_errors.add(1);
+                self.metrics.record_guest_process(Outcome::Failure);
                 return Err(EngineError::ProcessorError {
                     processor: effect_handler.processor_id(),
                     kind: ProcessorErrorKind::Other,
@@ -560,8 +541,15 @@ impl WasmProcessor {
                 });
             }
         }
+        if let Some((signal_type, dropped_items)) = drop_delta {
+            self.metrics
+                .record_dropped_items(signal_type, dropped_items);
+            effect_handler.record_flow_dropped_items(signal_type, dropped_items);
+        }
+        // Routable outputs complete the guest call; later send failures are
+        // downstream delivery errors, not guest failures.
+        self.metrics.record_guest_process(Outcome::Success);
         if outputs.is_empty() {
-            self.metrics.pdata.pdata_dropped.add(1);
             let mut pdata = delivery.into_pdata();
             if let Some(ns) = flow_compute {
                 pdata.start_flow_metric();
@@ -706,16 +694,10 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                     pdata.complete_processor_without_output(effect_handler);
                     return effect_handler.notify_ack(AckMsg::new(pdata)).await;
                 }
-                let input_items = effect_handler
-                    .is_flow_decision()
-                    .then(|| records.num_items());
-                self.metrics.pdata.guest_process_calls.add(1);
-                let rows_in = records
-                    .root_record_batch()
-                    .map_or(0, |b| b.num_rows() as u64);
+                let input_items = records.num_items();
 
                 let result = self.run_guest(records).await.map_err(|e| {
-                    self.metrics.pdata.guest_process_errors.add(1);
+                    self.metrics.record_guest_process(Outcome::Failure);
                     EngineError::ProcessorError {
                         processor: processor_id.clone(),
                         kind: ProcessorErrorKind::Other,
@@ -724,33 +706,15 @@ impl local::Processor<OtapPdata> for WasmProcessor {
                     }
                 });
 
-                self.metrics
-                    .records_for(signal_type)
-                    .records_in
-                    .add(rows_in);
-
-                if let Ok(ref outputs) = result {
-                    if let Some(input_items) = input_items {
-                        // Duplicated rows can mask filtering in other outputs.
-                        let output_items = outputs.iter().map(|out| out.records.num_items()).sum();
-                        effect_handler.record_flow_dropped_items(
-                            signal_type,
-                            input_items.saturating_sub(output_items) as u64,
-                        );
-                    }
-                    let rows_out = outputs
-                        .iter()
-                        .map(|out| {
-                            out.records
-                                .root_record_batch()
-                                .map_or(0, |b| b.num_rows() as u64)
-                        })
-                        .sum();
-                    self.metrics
-                        .records_for(signal_type)
-                        .records_out
-                        .add(rows_out);
-                }
+                let drop_delta = if let Ok(outputs) = &result {
+                    // Duplicated rows can mask filtering in other outputs.
+                    let output_items: usize =
+                        outputs.iter().map(|out| out.records.num_items()).sum();
+                    let dropped_items = input_items.saturating_sub(output_items) as u64;
+                    Some((signal_type, dropped_items))
+                } else {
+                    None
+                };
 
                 // Capture kernel activity for both successful and failed calls.
                 let kc = self.store.data_mut().drain_kernel_counters();
@@ -758,7 +722,7 @@ impl local::Processor<OtapPdata> for WasmProcessor {
 
                 self.drain_host_service_counters();
 
-                self.dispatch_outputs(delivery, result?, flow_compute, effect_handler)
+                self.dispatch_outputs(delivery, result?, flow_compute, drop_delta, effect_handler)
                     .await
             }
         }
@@ -805,6 +769,8 @@ fn create_wasm_processor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::HostServiceCallAttributes;
+    use otel_arrow_dfe_telemetry::common_attributes::{OutcomeAttributes, SignalAttributes};
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1107,6 +1073,15 @@ mod tests {
         }
     }
 
+    fn guest_process_calls(processor: &WasmProcessor, outcome: Outcome) -> u64 {
+        processor
+            .metrics
+            .guest_process
+            .get(OutcomeAttributes { outcome })
+            .guest_process_calls
+            .get()
+    }
+
     fn ack_output(pdata: OtapPdata) -> AckMsg<OtapPdata> {
         let route = pdata.source_route().expect("child correlation");
         let mut ack = AckMsg::new(pdata);
@@ -1158,6 +1133,31 @@ mod tests {
         }
     }
 
+    /// Scenario: A real guest returns routable output, then a poisoned instance rejects the next `process` call.
+    /// Guarantees: Each guest call records exactly one terminal outcome: success for routable output, failure for a rejected call.
+    #[tokio::test]
+    async fn guest_process_records_one_outcome_per_call() {
+        let mut h = output_harness(&["only"], None);
+        h.processor = guest_processor(&serde_json::json!({"outputs": [null]}));
+        h.processor
+            .process(Message::PData(untracked_input()), &mut h.effect)
+            .await
+            .unwrap();
+        assert!(h.outputs.get_mut("only").unwrap().try_recv().is_ok());
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 1);
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 0);
+
+        h.processor.poisoned = true;
+        assert!(
+            h.processor
+                .process(Message::PData(untracked_input()), &mut h.effect)
+                .await
+                .is_err()
+        );
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 1);
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 1);
+    }
+
     /// Scenario: Multiple outputs complete out of order with successes and/or failures.
     /// Guarantees: All children settle before admission resumes, with original data and correct retry classification.
     #[tokio::test]
@@ -1169,6 +1169,7 @@ mod tests {
                     tracked_input().into_delivery(),
                     vec![native_output(None, "A"), native_output(Some("b"), "B")],
                     Some(11),
+                    None,
                     &h.effect,
                 )
                 .await
@@ -1221,7 +1222,7 @@ mod tests {
     }
 
     /// Scenario: A later destination is invalid or the default is ambiguous.
-    /// Guarantees: Preflight emits no earlier output and terminally poisons the guest.
+    /// Guarantees: Preflight emits no output, records no guest drops, terminally poisons the guest, and records one failed call.
     #[tokio::test]
     async fn output_preflight_rejects_entire_list() {
         for port in [None, Some("missing")] {
@@ -1232,6 +1233,7 @@ mod tests {
                         tracked_input().into_delivery(),
                         vec![native_output(Some("a"), "A"), native_output(port, "B")],
                         None,
+                        Some((SignalType::Logs, 1)),
                         &h.effect,
                     )
                     .await
@@ -1241,11 +1243,26 @@ mod tests {
             assert!(h.outputs.get_mut("b").unwrap().try_recv().is_err());
             assert!(h.processor.poisoned);
             assert!(h.completions.try_recv().is_err());
+            assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 1);
+            assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 0);
+            assert_eq!(
+                h.processor
+                    .metrics
+                    .dropped
+                    .get(SignalAttributes {
+                        signal: SignalType::Logs,
+                    })
+                    .dropped_items
+                    .get(),
+                0,
+                "invalid outputs must not count guest filtering as drops"
+            );
         }
     }
 
     /// Scenario: A tracked or untracked input fans out and a default or named route is closed, before or after a successful send.
-    /// Guarantees: Dispatch returns the channel error, skips later outputs, and emits no upstream completion.
+    /// Guarantees: Dispatch records guest drops after route validation but before sending, then
+    /// returns the channel error, skips later outputs, and emits no upstream completion.
     #[tokio::test]
     async fn output_route_failure_is_propagated() {
         for tracked in [false, true] {
@@ -1266,7 +1283,13 @@ mod tests {
                     };
                     let error = h
                         .processor
-                        .dispatch_outputs(input.into_delivery(), outputs, None, &h.effect)
+                        .dispatch_outputs(
+                            input.into_delivery(),
+                            outputs,
+                            None,
+                            Some((SignalType::Logs, 1)),
+                            &h.effect,
+                        )
                         .await
                         .expect_err("closed route must fail dispatch");
                     assert!(matches!(
@@ -1278,6 +1301,18 @@ mod tests {
                     assert!(h.outputs.get_mut("c").unwrap().try_recv().is_err());
                     assert!(h.completions.try_recv().is_err());
                     assert!(!h.processor.poisoned);
+                    assert_eq!(
+                        h.processor
+                            .metrics
+                            .dropped
+                            .get(SignalAttributes {
+                                signal: SignalType::Logs,
+                            })
+                            .dropped_items
+                            .get(),
+                        1,
+                        "valid guest filtering is counted before downstream delivery"
+                    );
                 }
             }
         }
@@ -1307,6 +1342,7 @@ mod tests {
                     native_output(Some("a"), "B"),
                     native_output(None, "C"),
                 ],
+                None,
                 None,
                 &h.effect,
             ));
@@ -1352,7 +1388,13 @@ mod tests {
     async fn output_drop_and_single_output_paths() {
         let mut h = output_harness(&[], None);
         h.processor
-            .dispatch_outputs(tracked_input().into_delivery(), vec![], None, &h.effect)
+            .dispatch_outputs(
+                tracked_input().into_delivery(),
+                vec![],
+                None,
+                None,
+                &h.effect,
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -1371,6 +1413,7 @@ mod tests {
                 .dispatch_outputs(
                     input.into_delivery(),
                     vec![native_output(None, "A")],
+                    None,
                     None,
                     &h.effect,
                 )
@@ -1416,6 +1459,7 @@ mod tests {
                             input.into_delivery(),
                             vec![native_output(port, "ERROR")],
                             Some(11),
+                            None,
                             &h.effect,
                         )
                         .await
@@ -1570,8 +1614,8 @@ mod tests {
                 }
                 assert!(!h.processor.poisoned);
                 assert!(h.processor.accept_pdata());
-                assert_eq!(h.processor.metrics.pdata.guest_process_calls.get(), 0);
-                assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
+                assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 0);
+                assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 0);
             }
         }
 
@@ -1593,8 +1637,8 @@ mod tests {
         assert!(h.outputs.get_mut("a").unwrap().try_recv().is_err());
         assert!(!h.processor.poisoned);
         assert!(h.processor.accept_pdata());
-        assert_eq!(h.processor.metrics.pdata.guest_process_calls.get(), 0);
-        assert_eq!(h.processor.metrics.pdata.guest_process_errors.get(), 0);
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Success), 0);
+        assert_eq!(guest_process_calls(&h.processor, Outcome::Failure), 0);
     }
 
     /// Scenario: A real guest tries to return 2000 cloned outputs, or one
@@ -1636,6 +1680,7 @@ mod tests {
             .dispatch_outputs(
                 input.into_delivery(),
                 vec![native_output(None, "A"), native_output(None, "B")],
+                None,
                 None,
                 &h.effect,
             )
@@ -1689,6 +1734,7 @@ mod tests {
                     tracked_input().into_delivery(),
                     (0..count).map(|_| native_output(None, "A")).collect(),
                     Some(11),
+                    None,
                     &probe.handler,
                 )
                 .await
@@ -2137,23 +2183,14 @@ mod tests {
         let mut metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
         let (snapshots, mut reporter) = MetricsReporter::create_new_and_receiver(2);
 
-        fold_guest_counter_metrics(
-            &mut metrics,
-            GuestCounterActivity {
-                value: u64::MAX,
-                ..GuestCounterActivity::default()
-            },
-        );
+        let mut activity = HostServiceActivity::default();
+        activity.counter_add_value = u64::MAX;
+        fold_host_service_metrics(&mut metrics, activity);
         reporter
             .report(&mut metrics.pdata)
             .expect("report first interval");
-        fold_guest_counter_metrics(
-            &mut metrics,
-            GuestCounterActivity {
-                value: 1,
-                ..GuestCounterActivity::default()
-            },
-        );
+        activity.counter_add_value = 1;
+        fold_host_service_metrics(&mut metrics, activity);
         reporter
             .report(&mut metrics.pdata)
             .expect("report second interval");
@@ -2169,7 +2206,7 @@ mod tests {
         let exported = batch
             .metric_sets
             .iter()
-            .find(|set| set.descriptor.name == "processor.wasm_processor.pdata")
+            .find(|set| set.descriptor.name == "processor.wasm_processor")
             .expect("exported processor metrics");
         let value_index = exported
             .descriptor
@@ -2178,6 +2215,66 @@ mod tests {
             .position(|field| field.name == "guest.counter.add.value")
             .expect("guest counter value field");
         assert_eq!(exported.values[value_index], MetricValue::U64(u64::MAX));
+    }
+
+    /// Scenario: One drained host-services interval contains accepted and
+    /// name-length/cardinality-refused `counter-add` calls, a rate-limited
+    /// `log` call, and `get-output-info` before wiring is available.
+    /// Guarantees: Each call is reported once under its operation with
+    /// `success/accepted` or `refused/<reason>`, so operators can tell
+    /// throttling, malformed names, and lost counts apart on one metric.
+    #[test]
+    fn host_service_calls_are_partitioned_by_operation_outcome_and_reason() {
+        use crate::metrics::{HostServiceOperation as Op, HostServiceReason as Reason};
+
+        let controller_ctx = ControllerContext::new(
+            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+        );
+        let pipeline_ctx =
+            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let mut metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
+
+        let expected = [
+            (Op::CounterAdd, Outcome::Success, Reason::Accepted, 3),
+            (Op::CounterAdd, Outcome::Refused, Reason::NameTooLong, 2),
+            (
+                Op::CounterAdd,
+                Outcome::Refused,
+                Reason::CardinalityLimit,
+                1,
+            ),
+            (Op::Log, Outcome::Refused, Reason::RateLimit, 1),
+            (Op::GetOutputInfo, Outcome::Refused, Reason::Unavailable, 1),
+        ];
+        let mut activity = HostServiceActivity::default();
+        for (operation, _, reason, count) in expected {
+            for _ in 0..count {
+                activity.record(operation, reason);
+            }
+        }
+        fold_host_service_metrics(&mut metrics, activity);
+
+        let calls = |operation, outcome, reason| {
+            metrics
+                .host_service
+                .get(HostServiceCallAttributes {
+                    operation,
+                    outcome,
+                    reason,
+                })
+                .guest_host_service_calls
+                .get()
+        };
+        for (operation, outcome, reason, count) in expected {
+            assert_eq!(
+                calls(operation, outcome, reason),
+                count,
+                "{operation:?}/{outcome:?}/{reason:?}"
+            );
+        }
+        assert_eq!(calls(Op::CounterAdd, Outcome::Success, Reason::Accepted), 3);
+        assert_eq!(calls(Op::CounterAdd, Outcome::Refused, Reason::Accepted), 0);
+        assert_eq!(calls(Op::Log, Outcome::Success, Reason::Accepted), 0);
     }
 
     /// Scenario: A successfully-constructed guest processes several pdata
@@ -2615,52 +2712,6 @@ mod tests {
                 }
             })
             .validate(|_ctx| async {});
-    }
-
-    /// Scenario: `WasmProcessorAllMetrics` is constructed and record
-    /// throughput counters are accessed per signal type.
-    /// Guarantees: `records_for` partitions counters by signal; each signal
-    /// type accumulates independently and increments are observable.
-    #[test]
-    fn metrics_records_for_partitions_by_signal_type() {
-        let controller_ctx = ControllerContext::new(
-            otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
-        );
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
-        let mut metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
-
-        metrics.records_for(SignalType::Logs).records_in.add(10);
-        metrics.records_for(SignalType::Logs).records_out.add(7);
-        metrics.records_for(SignalType::Metrics).records_in.add(5);
-        metrics.records_for(SignalType::Traces).records_in.add(3);
-
-        assert_eq!(
-            metrics.records_for(SignalType::Logs).records_in.get(),
-            10,
-            "logs records_in should be 10"
-        );
-        assert_eq!(
-            metrics.records_for(SignalType::Logs).records_out.get(),
-            7,
-            "logs records_out should be 7"
-        );
-        assert_eq!(
-            metrics.records_for(SignalType::Metrics).records_in.get(),
-            5,
-            "metrics records_in should be 5 independently of logs"
-        );
-        assert_eq!(
-            metrics.records_for(SignalType::Traces).records_in.get(),
-            3,
-            "traces records_in should be 3"
-        );
-        // Metrics records_out was never incremented -- should remain zero.
-        assert_eq!(
-            metrics.records_for(SignalType::Metrics).records_out.get(),
-            0,
-            "unincremented records_out should be zero"
-        );
     }
 
     /// Scenario: The `kernel-processor` world's WIT source is inspected for

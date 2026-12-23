@@ -476,14 +476,24 @@ params:
     rust:
       package: otel-arrow-dfe-core-nodes
       type: SignalTypeRouterMeasurementMetrics
-  - id: processor.wasm_processor.pdata
+  - id: processor.wasm_processor
     rust:
       package: otel-arrow-dfe-wasm-host
-      type: WasmProcessorMetrics
-  - id: processor.wasm_processor.pdata.records
-    rust:
-      package: otel-arrow-dfe-wasm-host
-      type: WasmProcessorRecordMetrics
+      types:
+      - type: WasmDroppedMetrics
+        metrics:
+        - processor.wasm_processor.dropped.items
+      - type: WasmGuestProcessMetrics
+        metrics:
+        - processor.wasm_processor.guest.process.calls
+      - type: WasmHostServiceMetrics
+        metrics:
+        - processor.wasm_processor.guest.host.service.calls
+      - type: WasmProcessorMetrics
+        metrics:
+        - processor.wasm_processor.guest.counter.add.value
+        - processor.wasm_processor.guest.log.message.truncated
+        - processor.wasm_processor.kernel.calls
   - id: receiver.database
     rust:
       package: otel-arrow-dfe-scraper
