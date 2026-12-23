@@ -63,6 +63,75 @@ events:
         sources:
         - crates/dev-nodes/src/receivers/traffic_generator/mod.rs
         availability: []
+- name: traffic_generator.file_replay.finished
+  brief: The traffic generator replayed every recorded batch and now waits for shutdown.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - info
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/file_replay.rs
+        availability: []
+- name: traffic_generator.file_replay.lines_skipped
+  brief: The traffic generator skipped lines of a recorded file that are not valid OTLP JSON or exceed max_line_bytes.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: path
+    requirement_level: required
+  - ref: skipped
+    requirement_level: required
+  - ref: first_line
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/file_replay.rs
+        availability: []
+- name: traffic_generator.file_replay.no_batches
+  brief: None of the files recorded for a signal contain usable data, so the traffic generator replays nothing for it.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: signal
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.traffic_generator
+        severity_levels:
+        - warn
+        sources:
+        - crates/dev-nodes/src/receivers/traffic_generator/file_replay.rs
+        availability: []
 - name: traffic_generator.open_run_behind
   brief: The traffic_generator.open_run_behind internal telemetry event occurred.
   stability: development

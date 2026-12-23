@@ -182,6 +182,31 @@ pub struct PreparedAdmission {
     mtime_unavailable: bool,
 }
 impl PreparedAdmission {
+    /// Only unrelated new files may share a registration. A later candidate
+    /// could associate with an earlier one even if only the shorter prefix
+    /// matches. Compare the fresh evidence, not the discovery observations.
+    #[cfg(feature = "experimental-filelog")]
+    pub(super) fn independent_registration(&self, earlier: &[Self]) -> bool {
+        let Decision::Register {
+            superseded: None,
+            reset: false,
+            ..
+        } = self.decision()
+        else {
+            return false;
+        };
+        let prefix = &self.seed.fingerprint;
+        let mut budget = association::BYTES_PER_STEP;
+        earlier.iter().all(|other| {
+            let common = prefix.len().min(other.seed.fingerprint.len());
+            if common > budget {
+                return false;
+            }
+            budget -= common;
+            common == 0 || prefix[..common] != other.seed.fingerprint[..common]
+        })
+    }
+
     /// Stable proposed key for discovery preflight; not yet durable.
     #[must_use]
     pub fn file_id(&self) -> cp::FileId {

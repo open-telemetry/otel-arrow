@@ -53,10 +53,8 @@ Enable the extension's feature gate together with the nodes that consume it:
 cargo build --release --features gcp-auth,otlp
 ```
 
-The default build includes `crypto-ring`. If you build with
-`--no-default-features`, enable one of the workspace `crypto-*` features
-(`crypto-ring`, `crypto-aws-lc`, `crypto-openssl`, or `crypto-symcrypt`) so the
-metadata HTTP client has a TLS crypto provider installed.
+The metadata HTTP client requires a TLS crypto provider. See the
+[cryptography guide](../../../../docs/crypto.md) for build instructions.
 
 ## Configuration
 
@@ -78,14 +76,16 @@ the `GCE_METADATA_HOST` environment variable is set) with the
 
 ## Telemetry
 
-Each extension instance registers the `extension.gcp_auth` metric set:
+Metric set: `extension.auth` (shared, with
+`extension.type="urn:otel:extension:gcp_auth"`).
 
-| Metric | Instrument | Unit | Description |
-| --- | --- | --- | --- |
-| `auth_successes` | `Counter<u64>` | `{acquisition}` | Number of successful token acquisitions. |
-| `auth_failures` | `Counter<u64>` | `{acquisition}` | Number of failed token acquisitions. |
-| `auth_token_publish` | `Counter<u64>` | `{token}` | Number of tokens published to consumers via the watch channel. |
-| `auth_success_latency` | `Mmsc` | `ms` | Latency of successful token acquisitions (min/max/sum/count). |
+| Metric | Metric set | Type | Unit | Description |
+| --- | --- | --- | --- | --- |
+| `acquisitions` | `extension.auth` | Counter | `{acquisition}` | Credential acquisitions partitioned by `outcome` (`success`, `failure`). |
+| `duration` | `extension.auth` | Mmsc | `s` | Acquisition duration in seconds partitioned by `outcome` (min/max/sum/count). |
 
-Failed background token refresh attempts also emit the
-`gcp_auth.token_refresh_failed` warning event with the acquisition error.
+Events:
+
+| Event | Severity | Description |
+| --- | --- | --- |
+| `gcp_auth.token_refresh_failed` | `warn` | A credential acquisition failed; the loop retries with backoff. |

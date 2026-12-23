@@ -233,42 +233,15 @@ params:
     rust:
       package: otel-arrow-dfe-validation
       type: ValidationExporterMetrics
-  - id: extension.azure_identity_auth
+  - id: extension.auth
+    availability: 'any (feature = "azure-identity-auth" , feature = "azure-key-vault-sasl-auth" , feature = "azure-key-vault-user-pass-auth" , feature = "gcp-auth" , feature = "oauth2-client-auth" , feature = "flat-file-api-key-auth" , feature = "flat-file-sasl-auth" , feature = "flat-file-user-pass-auth")'
     rust:
       package: otel-arrow-dfe-contrib-extensions
-      type: AzureIdentityAuthMetrics
-  - id: extension.azure_key_vault_sasl_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: AzureKeyVaultSaslAuthMetrics
-  - id: extension.azure_key_vault_user_pass_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: AzureKeyVaultUserPassAuthMetrics
-  - id: extension.flat_file_api_key_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: FlatFileApiKeyAuthMetrics
-  - id: extension.flat_file_sasl_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: FlatFileSaslAuthMetrics
-  - id: extension.flat_file_user_pass_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: FlatFileUserPassAuthMetrics
-  - id: extension.gcp_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: GcpAuthMetrics
+      type: AuthExtensionAcquisitionMetrics
   - id: extension.lifecycle
     rust:
       package: otel-arrow-dfe-engine
       type: ExtensionLifecycleMetrics
-  - id: extension.oauth2_client_auth
-    rust:
-      package: otel-arrow-dfe-contrib-extensions
-      type: OAuth2ClientAuthMetrics
   - id: flow.compute
     rust:
       package: otel-arrow-dfe-engine

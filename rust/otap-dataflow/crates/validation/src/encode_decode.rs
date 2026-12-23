@@ -91,10 +91,7 @@ mod test {
                 "all registries are definied under the model folder in semantic convention repo",
             );
 
-        let resolver_config = WeaverResolverConfig {
-            include_unreferenced: true,
-            ..WeaverResolverConfig::default()
-        };
+        let resolver_config = WeaverResolverConfig::default().with_include_unreferenced(true);
         let mut resolver = WeaverResolver::new(resolver_config);
         let resolved_schema =
             match resolver.load_and_resolve_schema(registry_repo, DefaultSchemaVisitor) {

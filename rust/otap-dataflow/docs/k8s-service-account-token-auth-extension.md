@@ -388,5 +388,5 @@ log-only and never metric labels); the plaintext token is never logged.
   (`MissingCredential`, `InvalidCredential`, `NotPermitted`); per-request detail
   goes only to logs, never to metric labels or untrusted callers.
 - **Crypto provider.** The `kube` client uses `rustls`, so the deployed binary
-  must install a process-wide crypto provider via exactly one `crypto-*` feature
-  (the workspace default is `crypto-ring`).
+  must install a process-wide crypto provider. See
+  [this document](crypto.md) for details.

@@ -47,8 +47,16 @@ experimental receiver:
 | Setting | Required value | What it means |
 | --- | --- | --- |
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
-| `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
 | `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
+
+### Idle partial flush
+
+- **`framing.force_flush_period`** (default `0s`): When set to a nonzero
+  whole-millisecond duration strictly less than `rotation.rotate_wait`, an
+  EOF-gated idle timer flushes buffered multiline records and unterminated
+  physical lines after `force_flush_period` of inactivity. If new bytes arrive
+  before the deadline expires, the timer is cancelled and framing continues
+  normally. Leave at `0s` to disable idle flushes.
 
 ### Startup and readiness
 
@@ -68,13 +76,15 @@ records retain their own framing state when a handle is closed and reopened.
 EOF reprobes are independent of directory discovery. Pending candidates and
 tracked identities remain bounded by their configured limits.
 
-There is still **one receiver-wide in-flight batch**, which may contain records
-from several files. Filelog waits for the destination's reply before reading the
-next batch:
+Filelog keeps up to `batch.max_in_flight` receiver-wide sealed batches in flight
+at once (default `1`, range `1..=64`), and each batch may contain records from
+several files:
 
-- **Ack:** the delivered bytes can be checkpointed.
-- **Nack:** the retained batch is retried during normal operation.
-- **No reply yet:** further reads remain paused.
+- **Ack:** releases the batch's payload buffers immediately and authorizes
+  checkpointing once every earlier in-flight batch has been checkpointed.
+- **Nack:** pauses new reads and new-batch dispatch while retrying the retained
+  batch during normal operation.
+- **Window full:** further reads remain paused until the oldest batch commits.
 
 Ack applies the batch's per-file progress together; a Nack advances none of those
 offsets. Retried batches are not reread or reframed. Slow downstream delivery
@@ -83,6 +93,12 @@ can progress. A full tracked-file table defers new identities without preventing
 validated recovery of existing ones, including before any readers have been
 rediscovered after restart. This slice does not remove tracked history
 automatically.
+
+With `batch.max_in_flight > 1`, checkpoint progress still advances strictly in
+window order, but retries can reorder downstream delivery across in-flight
+batches. A restart or drain timeout while an earlier batch is unacknowledged
+resumes from each file's last contiguous committed offset and can replay
+already-Acked later batches.
 
 During graceful shutdown, Filelog stops new reads and admissions, settles any
 outstanding registration write, and finishes processable buffered records from
@@ -94,8 +110,9 @@ normal identity and continuity checks.
 Processable already-owned data may drain within its existing memory
 reservations even under hard process pressure. It waits until the earlier of the
 engine's shutdown deadline and `drain_timeout`. If that time expires,
-unacknowledged bytes remain available for replay after restart. A Nack during
-shutdown does not trigger a resend. Previously acknowledged progress follows its
+unacknowledged bytes (and any already-Acked batches behind an unacknowledged
+earlier batch) remain available for replay after restart. A Nack during shutdown
+does not trigger a resend. Previously acknowledged progress follows its
 configured checkpoint sync deadline.
 
 ### File and directory checks
@@ -155,8 +172,21 @@ receiver; a restart alone does not clear these conditions.
 `file_id` and `failure_reason`, but no source path or log contents. One shared
 warning budget limits admission warnings to at most one per minute per running
 receiver, so additional blocked identities can be suppressed within that interval.
-Checkpoint corruption, required sync failures, and lease-integrity failures
-remain receiver-fatal; they are not converted into per-file quarantine.
+
+If another Filelog receiver in the same process already owns a file, this
+receiver skips that file and checks again on later discovery scans. It
+continues collecting other eligible files.
+
+After the other receiver releases the file, this receiver uses its own
+checkpoint and identity recovery rules. It does not inherit the other
+receiver's position. The configured `start_at` policy applies only if the
+file is new and unrelated to any of this receiver's saved identities.
+
+Filelog reports `filelog.local_locator_conflict` at most once per minute
+per receiver, independently of the admission warnings above. A conflict
+with the receiver's own lease is an invariant failure. It stops the receiver,
+as do lease-registry integrity failures, checkpoint corruption and required
+sync failures. None of these failures results in per-file quarantine.
 
 This containment applies to admission only. Decode failures, truncation,
 rotation, and broader runtime failure containment remain outstanding work.
