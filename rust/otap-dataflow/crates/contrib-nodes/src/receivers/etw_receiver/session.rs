@@ -1073,6 +1073,8 @@ fn is_manifest_metadata_error(error: &TdhDecodeError) -> bool {
     matches!(error, TdhDecodeError::InbandManifest)
 }
 
+// -- Per-session telemetry bridge ---------------------------------------------
+
 /// Counters written by the `!Send` `ProcessTrace` callback and read by the
 /// async per-core receivers.
 ///

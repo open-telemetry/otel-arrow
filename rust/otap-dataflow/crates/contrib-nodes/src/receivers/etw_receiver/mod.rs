@@ -383,14 +383,15 @@ impl Config {
                     });
                 }
 
-                // event_ids is only meaningful for providers that resolve to a
-                // stable event ID. Tracelogging providers resolve by name-hash, so
-                // their events cannot be filtered by EventDescriptor.Id. Reject this
-                // combination at config time.
+                // event_ids requires a registered manifest provider. `kind:
+                // tracelogging` resolves by name hash with no OS lookup, so the
+                // receiver cannot confirm that ETW will apply the filter, even
+                // for manifest-mode EventSource events, which carry real IDs.
+                // Reject this combination at config time.
                 if provider.kind == Some(ProviderKind::Tracelogging) {
                     return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                         error: format!(
-                            "provider[{i}]: 'event_ids' is not supported for 'kind: tracelogging' - TraceLogging/EventSource events report EventDescriptor.Id = 0, so ID filtering cannot select individual events"
+                            "provider[{i}]: 'event_ids' is not supported for 'kind: tracelogging' - it requires a named provider that resolves to a registered ETW manifest provider (TraceLogging and self-describing EventSource events report EventDescriptor.Id = 0)"
                         ),
                     });
                 }
