@@ -6,7 +6,10 @@
 
 use crate::attributes::AttributeSetHandler;
 use crate::descriptor::MetricsDescriptor;
-use crate::entity::{EntityRegistry, RegisterOutcome};
+use crate::entity::{
+    Entity, EntityRecord, EntityRegistry, NewEntity, RegisterOutcome, ScopeAttribute, Uid,
+    report_rejections,
+};
 use crate::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch, MetricExportCheckpoint,
     MetricSet, MetricSetHandler, MetricSetRegistry, MetricSetUnregister, MetricValue,
@@ -16,19 +19,77 @@ use crate::otel_debug;
 use crate::reporter::MetricsFlushHandle;
 use crate::semconv::SemConvRegistry;
 use parking_lot::Mutex;
-use slotmap::new_key_type;
+use slotmap::{Key, new_key_type};
 use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 new_key_type! {
     /// This key is used to identify a specific entity entry in the entity registry (slotmap index).
-    pub struct EntityKey;
+    pub(crate) struct EntitySlot;
 
     /// This key is used to identify a specific metrics entry in the metric set registry (slotmap
     /// index).
     pub struct MetricSetKey;
+}
+
+/// A `Copy` handle to a registered entity: its place in the registry and its uid.
+///
+/// A handle does not keep the entity registered. It stops resolving once the entity
+/// is removed, and never resolves to another entity of the same registry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct EntityKey {
+    slot: EntitySlot,
+    uid: Uid,
+}
+
+impl EntityKey {
+    pub(crate) const fn new(slot: EntitySlot, uid: Uid) -> Self {
+        Self { slot, uid }
+    }
+
+    pub(crate) const fn slot(self) -> EntitySlot {
+        self.slot
+    }
+
+    /// Returns the uid of a typed entity.
+    ///
+    /// Entities registered from a de-duplicated attribute set have no uid of their
+    /// own and return the nil UUID.
+    #[must_use]
+    pub const fn uid(self) -> Uid {
+        self.uid
+    }
+
+    /// Returns the registry index and version as one integer, which is unique among
+    /// the entities of one registry.
+    pub(crate) fn as_u64(self) -> u64 {
+        self.slot.data().as_ffi()
+    }
+}
+
+/// A null handle, which never resolves to an entity.
+impl Default for EntityKey {
+    fn default() -> Self {
+        Self::new(EntitySlot::default(), Uid::NIL)
+    }
+}
+
+/// Hashes only the slot, which already identifies the entity within a registry.
+impl Hash for EntityKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.slot.hash(state);
+    }
+}
+
+/// Prints the slot only, e.g. `EntityKey(1v3)`. Console logs contain this text when an
+/// entity cannot be looked up.
+impl Debug for EntityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EntityKey").field(&self.slot.data()).finish()
+    }
 }
 
 /// A sendable and cloneable handle on a telemetry registry.
@@ -175,7 +236,76 @@ impl TelemetryRegistryHandle {
         outcome.key()
     }
 
-    /// Unregisters an entity by key.
+    /// Registers a new typed entity and returns its handle.
+    ///
+    /// Every call creates a distinct entity with a fresh uid, whatever its
+    /// attributes. The caller owns the entity and releases it with
+    /// [`Self::unregister_entity`]. The entity stays registered while metric sets or
+    /// other entities still refer to it.
+    ///
+    /// `extra_scope` adds scope attributes to this entity only. Entities related to
+    /// it do not inherit them.
+    ///
+    /// The registry lock is held while the targets are looked up and their
+    /// attributes are copied into the scope of the new entity. The uid and the
+    /// attribute values are created before that, and logging happens after it.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions, panics if a relationship target is not registered or
+    /// has an undeclared type, if the scope would describe two entities of one type,
+    /// or if an `extra_scope` key repeats another scope attribute. Without them, an
+    /// error is logged and the entity is registered without the offending part. A
+    /// target with an undeclared type is kept, because it exists.
+    pub fn register_typed_entity<E: Entity>(
+        &self,
+        entity: E,
+        extra_scope: &[ScopeAttribute],
+    ) -> EntityKey {
+        self.register_typed_entity_with(entity, extra_scope, cfg!(debug_assertions))
+    }
+
+    /// Registers a typed entity. An invalid registration panics if `strict`, and is
+    /// logged otherwise. Tests use this to cover the behavior of release builds.
+    pub(crate) fn register_typed_entity_with<E: Entity>(
+        &self,
+        entity: E,
+        extra_scope: &[ScopeAttribute],
+        strict: bool,
+    ) -> EntityKey {
+        let entity = NewEntity::new(&entity, extra_scope);
+        let registered = self.registry.lock().entities.register_typed(entity);
+        if strict && !registered.rejections.is_empty() {
+            // The caller never receives the key, so nothing else could release it.
+            let _ = self.unregister_entity(registered.key);
+        }
+        report_rejections(E::TYPE, registered.key, &registered.rejections, strict);
+        otel_debug!(
+            "registry.define_entity",
+            schema = E::TYPE,
+            uid = %registered.key.uid(),
+            definition = registered.scope.attributes_to_string()
+        );
+        registered.key
+    }
+
+    /// Returns the type, attributes and relationships of a registered typed entity.
+    ///
+    /// The registry lock is held for one lookup.
+    #[must_use]
+    pub fn typed_entity(&self, entity_key: EntityKey) -> Option<Arc<EntityRecord>> {
+        self.registry.lock().entities.typed_record(entity_key)
+    }
+
+    /// Releases the caller's ownership of an entity. Returns true if this call
+    /// released a reference.
+    ///
+    /// The entity is removed when its last reference is released, which releases its
+    /// relationship targets in turn. The registry lock is held during that, for a time
+    /// proportional to the number of entities removed and their relationships.
+    ///
+    /// Repeated calls for a typed entity do nothing. An entity from
+    /// [`Self::register_entity`] is released once per registration instead.
     #[must_use]
     pub fn unregister_entity(&self, entity_key: EntityKey) -> bool {
         self.registry.lock().entities.unregister(entity_key)
@@ -379,7 +509,7 @@ impl TelemetryRegistryHandle {
             let had_deadline = metrics.next_unregister_deadline().is_some();
             let found = match metrics.unregister(metrics_key, now()) {
                 Some(MetricSetUnregister::Removed(entity_key)) => {
-                    let _ = entities.unregister(entity_key);
+                    let _ = entities.release(entity_key);
                     true
                 }
                 Some(MetricSetUnregister::Deferred) => true,

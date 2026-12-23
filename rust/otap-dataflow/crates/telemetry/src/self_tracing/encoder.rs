@@ -15,7 +15,6 @@ use otel_arrow_dfe_pdata::otlp::{BoundedBuf, EncodeFailure, EncodeResult, ProtoB
 use otel_arrow_dfe_pdata::proto::consts::{
     field_num::common::*, field_num::logs::*, field_num::resource::*, wire_types,
 };
-use slotmap::Key;
 use std::collections::HashMap;
 use std::time::SystemTime;
 use tracing::Level;
@@ -826,7 +825,7 @@ fn encode_scope_logs(
                     Err(MapError::NotRegistered) => {
                         buf.try_extend_slice(&encode_scope_attributes(std::iter::once((
                             "unregistered.entity",
-                            &AttributeValue::Int(entity_key.data().as_ffi() as i64),
+                            &AttributeValue::Int(entity_key.as_u64() as i64),
                         )))?)?;
                     }
                     Err(MapError::Failed(err)) => return Err(err),
@@ -870,8 +869,8 @@ pub fn encode_export_logs_request(
                 a.record
                     .context
                     .iter()
-                    .map(|key| key.data().as_ffi())
-                    .cmp(b.record.context.iter().map(|key| key.data().as_ffi()))
+                    .map(|key| key.as_u64())
+                    .cmp(b.record.context.iter().map(|key| key.as_u64()))
             })
     });
 
@@ -1156,7 +1155,7 @@ mod tests {
             scope.attributes,
             [KeyValue::new(
                 "unregistered.entity",
-                AnyValue::new_int(entity_key.data().as_ffi() as i64),
+                AnyValue::new_int(entity_key.as_u64() as i64),
             )]
         );
     }

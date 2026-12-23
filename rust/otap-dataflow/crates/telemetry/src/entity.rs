@@ -2,10 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! An entity registry recording the attribute sets associated with entities.
+//!
+//! The registry holds two kinds of entities. Both are referenced by an
+//! [`EntityKey`] and expose their scope attributes the same way, so metric sets and
+//! logs do not depend on the kind:
+//!
+//! - Typed entities, declared with `#[entity(...)]`. Every registration creates a
+//!   new entity with its own uid and its relationships. See [`Entity`].
+//! - De-duplicated attribute sets, where equal attributes share one entity. They
+//!   are only kept until everything that uses them has a typed entity.
+
+mod typed;
+
+pub use typed::{
+    Entity, EntityAttribute, EntityDescriptor, EntityRecord, Relationship, RelationshipType,
+    ScopeAttribute, Uid,
+};
+pub(crate) use typed::{NewEntity, report_rejections};
 
 use crate::attributes::{AttributeSetHandler, AttributeValue};
 use crate::descriptor::{AttributeValueType, AttributesDescriptor};
-use crate::registry::EntityKey;
+use crate::registry::{EntityKey, EntitySlot};
 use slotmap::SlotMap;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -21,22 +38,45 @@ pub struct EntityAttributeSet {
     sorted_indices: Arc<[usize]>,
 }
 
-/// A registry that maintains de-duplicated attribute sets for entities.
+/// A registry of typed entities and de-duplicated attribute sets.
 #[derive(Default)]
 pub struct EntityRegistry {
-    entities: SlotMap<EntityKey, EntityEntry>,
+    entities: SlotMap<EntitySlot, EntityEntry>,
+    /// Keys of the de-duplicated attribute sets. Typed entities are never listed.
     entities_by_signature: HashMap<EntityAttributeSet, EntityKey>,
+    /// Descriptors of the scopes of typed entities.
+    scope_descriptors: typed::ScopeDescriptors,
 }
 
-#[derive(Clone)]
 struct EntityEntry {
-    /// Shared attribute set for this entity.
+    /// Shared scope attributes of this entity.
     attrs: Arc<EntityAttributeSet>,
-    /// Reference count for deduplicated entities so we can keep a stable key while
-    /// multiple callers register the same attribute set. This is bookkeeping to
-    /// drop entities once no metric set or event references them, which is needed
-    /// for live reconfiguration without registry leaks.
+    /// Number of references held on this entity by its owners, by metric sets, and
+    /// by the typed entities related to it. The entity is removed with the last
+    /// one, which is needed for live reconfiguration without registry leaks.
     refs: usize,
+    kind: EntityKind,
+}
+
+enum EntityKind {
+    /// An attribute set that holds one owner reference per registration.
+    Deduplicated,
+    /// An entity with exactly one owner.
+    Typed(Box<typed::TypedEntity>),
+}
+
+impl EntityEntry {
+    fn typed(&self) -> Option<&typed::TypedEntity> {
+        match &self.kind {
+            EntityKind::Deduplicated => None,
+            EntityKind::Typed(typed) => Some(typed),
+        }
+    }
+
+    fn uid(&self) -> Uid {
+        self.typed()
+            .map_or(Uid::NIL, |typed| typed.record().key().uid())
+    }
 }
 
 impl AttributeSetHandler for EntityAttributeSet {
@@ -52,7 +92,13 @@ impl AttributeSetHandler for EntityAttributeSet {
 impl EntityAttributeSet {
     fn new(attrs: impl AttributeSetHandler) -> Self {
         let descriptor = attrs.descriptor();
-        let values: Arc<[AttributeValue]> = attrs.attribute_values().into();
+        Self::from_parts(descriptor, attrs.attribute_values().into())
+    }
+
+    fn from_parts(
+        descriptor: &'static AttributesDescriptor,
+        values: Arc<[AttributeValue]>,
+    ) -> Self {
         assert_eq!(
             descriptor.fields.len(),
             values.len(),
@@ -155,13 +201,13 @@ impl RegisterOutcome {
 }
 
 impl EntityRegistry {
-    /// Registers (or reuses) an entity for the provided attribute set and returns its key.
-    /// The boolean indicates whether a new entry was created.
+    /// Registers (or reuses) a de-duplicated entity for the provided attribute set.
+    /// The outcome indicates whether a new entry was created.
     #[must_use]
     pub(crate) fn register(&mut self, attrs: impl AttributeSetHandler) -> RegisterOutcome {
         let entity = EntityAttributeSet::new(attrs);
         if let Some(existing) = self.entities_by_signature.get(&entity) {
-            if let Some(entry) = self.entities.get_mut(*existing) {
+            if let Some(entry) = self.entities.get_mut(existing.slot()) {
                 entry.refs = entry.refs.saturating_add(1);
             }
             return RegisterOutcome::Existing(*existing);
@@ -169,15 +215,29 @@ impl EntityRegistry {
 
         let attrs = Arc::new(entity.clone());
 
-        let entity_key = self.entities.insert(EntityEntry { attrs, refs: 1 });
+        let slot = self.entities.insert(EntityEntry {
+            attrs,
+            refs: 1,
+            kind: EntityKind::Deduplicated,
+        });
+        let entity_key = EntityKey::new(slot, Uid::NIL);
         let _ = self.entities_by_signature.insert(entity, entity_key);
         RegisterOutcome::Created(entity_key)
     }
 
-    /// Increments the reference count for an existing entity key.
+    fn entry(&self, key: EntityKey) -> Option<&EntityEntry> {
+        self.entities.get(key.slot())
+    }
+
+    fn entry_mut(&mut self, key: EntityKey) -> Option<&mut EntityEntry> {
+        self.entities.get_mut(key.slot())
+    }
+
+    /// Adds a reference to a registered entity. Returns false if the key was not
+    /// found. Each reference must be returned with [`Self::release`].
     #[must_use]
     pub fn retain(&mut self, entity_key: EntityKey) -> bool {
-        if let Some(entry) = self.entities.get_mut(entity_key) {
+        if let Some(entry) = self.entry_mut(entity_key) {
             entry.refs = entry.refs.saturating_add(1);
             true
         } else {
@@ -185,21 +245,58 @@ impl EntityRegistry {
         }
     }
 
-    /// Unregisters an entity by key. Returns true if the key was found.
+    /// Releases a reference taken with [`Self::retain`]. Returns true if the key was
+    /// found.
+    ///
+    /// Removing an entity releases its references on its relationship targets, which
+    /// may remove them in turn. This is a loop, so a long chain cannot overflow the
+    /// stack.
+    #[must_use]
+    pub fn release(&mut self, entity_key: EntityKey) -> bool {
+        let found = self.entry(entity_key).is_some();
+        let mut pending = vec![entity_key];
+        while let Some(key) = pending.pop() {
+            let Some(entry) = self.entry_mut(key) else {
+                continue;
+            };
+            if entry.refs > 1 {
+                entry.refs -= 1;
+                continue;
+            }
+            let entry = self.entities.remove(key.slot()).expect("entry exists");
+            match entry.kind {
+                EntityKind::Deduplicated => {
+                    let _ = self.entities_by_signature.remove(entry.attrs.as_ref());
+                }
+                EntityKind::Typed(typed) => pending.extend(
+                    typed
+                        .record()
+                        .relationships()
+                        .iter()
+                        .map(|relationship| relationship.target),
+                ),
+            }
+        }
+        found
+    }
+
+    /// Releases an owner reference. Returns true if this call released one.
+    ///
+    /// A typed entity has one owner, so only the first call for its key releases
+    /// anything: [`EntityKey`] is `Copy`, and a second release would take the
+    /// reference of another holder. A de-duplicated entity has one owner reference
+    /// per registration, so each call releases one.
     #[must_use]
     pub fn unregister(&mut self, entity_key: EntityKey) -> bool {
-        let Some(entry) = self.entities.get_mut(entity_key) else {
+        let Some(entry) = self.entry_mut(entity_key) else {
             return false;
         };
-
-        if entry.refs > 1 {
-            entry.refs -= 1;
-            return true;
+        if let EntityKind::Typed(typed) = &mut entry.kind
+            && !typed.take_owner_reference()
+        {
+            return false;
         }
-
-        let entry = self.entities.remove(entity_key).expect("entry exists");
-        let _ = self.entities_by_signature.remove(entry.attrs.as_ref());
-        true
+        self.release(entity_key)
     }
 
     /// Returns the total number of registered entities.
@@ -217,13 +314,13 @@ impl EntityRegistry {
     /// Returns a reference to the attribute set for the given key, if it exists.
     #[must_use]
     pub fn get(&self, key: EntityKey) -> Option<&EntityAttributeSet> {
-        self.entities.get(key).map(|entry| entry.attrs.as_ref())
+        self.entry(key).map(|entry| entry.attrs.as_ref())
     }
 
     /// Returns a shared attribute set handle for the given key, if it exists.
     #[must_use]
     pub fn get_shared(&self, key: EntityKey) -> Option<Arc<EntityAttributeSet>> {
-        self.entities.get(key).map(|entry| entry.attrs.clone())
+        self.entry(key).map(|entry| entry.attrs.clone())
     }
 
     /// Visits all registered entities.
@@ -231,8 +328,8 @@ impl EntityRegistry {
     where
         F: FnMut(EntityKey, &dyn AttributeSetHandler),
     {
-        for (key, attrs) in self.entities.iter() {
-            f(key, attrs.attrs.as_ref());
+        for (slot, entry) in self.entities.iter() {
+            f(EntityKey::new(slot, entry.uid()), entry.attrs.as_ref());
         }
     }
 }

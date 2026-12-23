@@ -9,6 +9,10 @@
 //!     Field attributes:
 //!   - `#[metric(name = "field.name", unit = "{unit}")]`
 //!   - `#[attribute_key = "field.key"]`
+//!
+//! The [`macro@entity`] attribute declares an entity type.
+
+mod entity;
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -519,11 +523,7 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
     let attr_handler_path = quote!(#root::attributes::AttributeSetHandler);
     let descriptor_path = quote!(#root::descriptor::AttributesDescriptor);
     let field_path = quote!(#root::descriptor::AttributeField);
-    let value_type_path = quote!(#root::descriptor::AttributeValueType);
     let attr_value_path = quote!(#root::attributes::AttributeValue);
-
-    // Path to the AttributeEnum trait, used for enum-typed attribute fields.
-    let attr_enum_path = quote!(#root::attributes::AttributeEnum);
     let key_schema_path = quote!(#root::attributes::AttributeKeySchema);
     let key_schema_trait_path = quote!(#root::attributes::AttributeSetKeySchema);
 
@@ -556,27 +556,7 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
             continue;
         }
 
-        // Collect doc comments for description (concatenate all lines)
-        let mut desc_lines: Vec<String> = Vec::new();
-        for attr in &field.attrs {
-            if attr.meta.path().is_ident("doc")
-                && let syn::Meta::NameValue(nv) = &attr.meta
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(ls),
-                    ..
-                }) = &nv.value
-            {
-                let line = ls.value().trim().to_string();
-                if !line.is_empty() {
-                    desc_lines.push(line);
-                }
-            }
-        }
-        let description = if desc_lines.is_empty() {
-            format!("{ident} field")
-        } else {
-            desc_lines.join(" ")
-        };
+        let description = field_description(field, &ident);
 
         // Find #[attribute_key = "..."]
         let mut key_attr: Option<String> = None;
@@ -592,76 +572,9 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
         let derived_key = ident.to_string().replace('_', ".");
         let final_key = key_attr.unwrap_or(derived_key);
 
-        // Determine attribute value type based on field type
-        let (attr_type, iter_value) = match &field.ty {
-            syn::Type::Path(tp) => {
-                let seg_opt = tp.path.segments.last();
-                if let Some(seg) = seg_opt {
-                    let ident_ty = seg.ident.to_string();
-                    match ident_ty.as_str() {
-                        "String" => (
-                            quote!(#value_type_path::String),
-                            quote!(#attr_value_path::String(self.#ident.clone())),
-                        ),
-                        "u32" | "u64" | "usize" => (
-                            quote!(#value_type_path::Int),
-                            quote!(#attr_value_path::UInt(self.#ident as u64)),
-                        ),
-                        "i32" | "i64" | "isize" => (
-                            quote!(#value_type_path::Int),
-                            quote!(#attr_value_path::Int(self.#ident as i64)),
-                        ),
-                        "f32" | "f64" => (
-                            quote!(#value_type_path::Double),
-                            quote!(#attr_value_path::Double(self.#ident as f64)),
-                        ),
-                        "bool" => (
-                            quote!(#value_type_path::Boolean),
-                            quote!(#attr_value_path::Boolean(self.#ident)),
-                        ),
-                        _ => {
-                            // Check if it's a generic type like Cow<'static, str>
-                            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                                if ident_ty == "Cow" && ab.args.len() == 2 {
-                                    // Assume Cow<'static, str>
-                                    (
-                                        quote!(#value_type_path::String),
-                                        quote!(#attr_value_path::String(self.#ident.to_string())),
-                                    )
-                                } else {
-                                    // Any other path type is treated as an `AttributeEnum`
-                                    // (a closed-set enum attribute). Its string form is
-                                    // produced via `AttributeEnum::as_str`; a non-enum type
-                                    // yields a trait-bound error at the use site.
-                                    (
-                                        quote!(#value_type_path::String),
-                                        quote!(#attr_value_path::String(
-                                            #attr_enum_path::as_str(self.#ident).to_string()
-                                        )),
-                                    )
-                                }
-                            } else {
-                                // Bare path type (e.g. an enum `Signal`): treat as AttributeEnum.
-                                (
-                                    quote!(#value_type_path::String),
-                                    quote!(#attr_value_path::String(
-                                        #attr_enum_path::as_str(self.#ident).to_string()
-                                    )),
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    return syn::Error::new(field.ty.span(), "Unsupported attribute field type")
-                        .to_compile_error()
-                        .into();
-                }
-            }
-            _ => {
-                return syn::Error::new(field.ty.span(), "Unsupported attribute field type")
-                    .to_compile_error()
-                    .into();
-            }
+        let (attr_type, iter_value) = match attribute_field_tokens(&field.ty, &ident, &root) {
+            Ok(tokens) => tokens,
+            Err(error) => return error.to_compile_error().into(),
         };
 
         attr_field_idents.push(ident);
@@ -779,6 +692,95 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
         };
         generated.into()
     }
+}
+
+/// Returns the description of an attribute field: its doc comment joined into one
+/// line, or a placeholder when it has none.
+fn field_description(field: &syn::Field, ident: &syn::Ident) -> String {
+    let mut desc_lines: Vec<String> = Vec::new();
+    for attr in &field.attrs {
+        if attr.meta.path().is_ident("doc")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(ls),
+                ..
+            }) = &nv.value
+        {
+            let line = ls.value().trim().to_string();
+            if !line.is_empty() {
+                desc_lines.push(line);
+            }
+        }
+    }
+    if desc_lines.is_empty() {
+        format!("{ident} field")
+    } else {
+        desc_lines.join(" ")
+    }
+}
+
+/// Returns the `AttributeValueType` of an attribute field and the expression that
+/// reads its `AttributeValue` from `self`.
+fn attribute_field_tokens(
+    ty: &syn::Type,
+    ident: &syn::Ident,
+    root: &proc_macro2::TokenStream,
+) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    let value_type_path = quote!(#root::descriptor::AttributeValueType);
+    let attr_value_path = quote!(#root::attributes::AttributeValue);
+
+    let segment = match ty {
+        syn::Type::Path(tp) => tp.path.segments.last(),
+        _ => None,
+    };
+    let Some(segment) = segment else {
+        return Err(syn::Error::new(
+            ty.span(),
+            "Unsupported attribute field type",
+        ));
+    };
+    let is_cow = segment.ident == "Cow"
+        && matches!(
+            &segment.arguments,
+            syn::PathArguments::AngleBracketed(ab) if ab.args.len() == 2
+        );
+
+    Ok(match segment.ident.to_string().as_str() {
+        "String" => (
+            quote!(#value_type_path::String),
+            quote!(#attr_value_path::String(self.#ident.clone())),
+        ),
+        "u32" | "u64" | "usize" => (
+            quote!(#value_type_path::Int),
+            quote!(#attr_value_path::UInt(self.#ident as u64)),
+        ),
+        "i32" | "i64" | "isize" => (
+            quote!(#value_type_path::Int),
+            quote!(#attr_value_path::Int(self.#ident as i64)),
+        ),
+        "f32" | "f64" => (
+            quote!(#value_type_path::Double),
+            quote!(#attr_value_path::Double(self.#ident as f64)),
+        ),
+        "bool" => (
+            quote!(#value_type_path::Boolean),
+            quote!(#attr_value_path::Boolean(self.#ident)),
+        ),
+        // Assume Cow<'static, str>
+        _ if is_cow => (
+            quote!(#value_type_path::String),
+            quote!(#attr_value_path::String(self.#ident.to_string())),
+        ),
+        // Any other path type is treated as an `AttributeEnum` (a closed-set enum
+        // attribute). Its string form is produced via `AttributeEnum::as_str`; a
+        // non-enum type yields a trait-bound error at the use site.
+        _ => (
+            quote!(#value_type_path::String),
+            quote!(#attr_value_path::String(
+                #root::attributes::AttributeEnum::as_str(self.#ident).to_string()
+            )),
+        ),
+    })
 }
 
 /// Returns the path prefix used to reference the telemetry crate from generated
@@ -1314,6 +1316,44 @@ fn build_measurement_attribute_set_impl_for_fields(
             }
         }
     })
+}
+
+/// Declares an entity type and implements `otel_arrow_dfe_telemetry::entity::Entity`
+/// for the struct.
+///
+/// Arguments:
+///   - `type = "..."` (required): the entity type, in snake_case.
+///   - `scope_uid`: places the uid of the entity on scopes, as `<type>.uid`.
+///   - `resource`: the entity is described by the signal resource, so it is not
+///     projected onto scopes. It cannot be combined with `scope_uid`.
+///
+/// Every field is an attribute, reported as `<type>.<field>`, unless it is marked
+/// as a relationship:
+///   - `#[part_of(Target)]`, `#[runs_on(Target)]`, `#[member_of(Target)]`: exactly
+///     one target. The field is an `EntityKey`, and each marker may be used once.
+///   - `#[connected_to(Target, ...)]`: any number of targets, of any of the listed
+///     types. The field is an `EntityKey`, `Option<EntityKey>` or `Vec<EntityKey>`.
+///
+/// Attribute fields accept the types supported by `AttributeSetHandler`.
+///
+/// ```ignore
+/// #[entity(type = "port")]
+/// struct Port {
+///     /// Name of the port.
+///     id: String,
+///     #[part_of(Node)]
+///     node: EntityKey,
+///     #[connected_to(Channel)]
+///     channel: Option<EntityKey>,
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(attr as entity::EntityArgs);
+    let item = parse_macro_input!(item as DeriveInput);
+    entity::expand(args, item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 fn parse_metrics_name_attr(attr: &Attribute) -> Option<String> {
