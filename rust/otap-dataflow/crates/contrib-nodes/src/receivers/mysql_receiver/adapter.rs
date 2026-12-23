@@ -390,9 +390,8 @@ impl DriverAdapter for MySqlAdapter {
 fn check_cursor(query: &CompiledQuery, cursor: &Cursor) -> Result<()> {
     match cursor {
         Cursor::Snapshot | Cursor::Scalar(ScalarValue::Int64(_)) => {}
-        Cursor::Scalar(
-            ScalarValue::UInt64(_) | ScalarValue::String(_) | ScalarValue::Timestamp(_),
-        ) => {
+        Cursor::Scalar(ScalarValue::Timestamp(text)) if text.len() <= 40 => {}
+        Cursor::Scalar(_) => {
             return Err(MySqlResultError::Cursor.into());
         }
         Cursor::Composite(value) => {

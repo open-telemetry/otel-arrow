@@ -152,6 +152,64 @@ fn one_row_bytes(mode: &str, bytes: usize) -> u64 {
     page_bytes(&page.finish(MySqlResultEnd::Eof).unwrap())
 }
 
+/// Scenario: A timestamp-only poll resumes at the last acknowledged microsecond.
+/// Guarantees: Both native temporal types bind exactly, reject ties and preserve the cursor across event-time overrides.
+#[test]
+fn timestamp_only_polling() {
+    let mut raw = config(
+        "scalar",
+        2,
+        65536,
+        Some("SELECT ts, created FROM events WHERE ts > :last_ts ORDER BY ts"),
+    );
+    raw["watermark"] = json!({"mode":"scalar", "column":"ts", "bind":"last_ts",
+        "initial":{"type":"timestamp", "value":TIME}});
+    let plan = compile(raw.clone());
+    assert_eq!(
+        plan.query().output().timestamp_column.as_deref(),
+        Some("ts")
+    );
+    raw["query"]["event_time_column"] = json!("created");
+    let mapped = compile(raw);
+    assert_eq!(
+        mapped.query().output().timestamp_column.as_deref(),
+        Some("created")
+    );
+    assert_eq!(mapped.config_fingerprint(), plan.config_fingerprint());
+    let initial = plan.query().watermark().initial();
+    let value = Value::Date(2026, 1, 1, 0, 0, 0, 123456);
+    for ty in [MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP] {
+        let cols = [
+            column(b"ts", ty).with_decimals(6),
+            column(b"created", MYSQL_TYPE_DATETIME),
+        ];
+        let mut page = builder(&mapped, &cols, &initial);
+        let row = vec![
+            Some(value.clone()),
+            Some(Value::Date(2025, 1, 1, 0, 0, 0, 0)),
+        ];
+        assert!(page.push(row.clone()).unwrap().is_continue());
+        let page = page.finish(MySqlResultEnd::Eof).unwrap();
+        let saved = &page.rows[0].cursor;
+        assert_eq!(
+            saved,
+            &Cursor::Scalar(ScalarValue::Timestamp("2026-01-01T00:00:00.123456Z".into()))
+        );
+        assert_eq!(
+            prepare(&plan, &cols).parameters(saved).unwrap(),
+            [value.clone(), Value::UInt(3)]
+        );
+        assert!(builder(&plan, &cols, saved).push(row).is_err());
+        let coarse = [column(b"ts", ty).with_decimals(3), cols[1].clone()];
+        assert!(prepare(&plan, &coarse).parameters(saved).is_err());
+        let nullable = [
+            cols[0].clone().with_flags(ColumnFlags::empty()),
+            cols[1].clone(),
+        ];
+        assert!(MySqlResult::prepare(&mapped, &nullable, mapped.parameters().len()).is_err());
+    }
+}
+
 /// Scenario: A complete snapshot contains repeated rows and SQL NULLs with no cursor columns.
 /// Guarantees: Duplicate/null data is preserved and no synthetic key or progress is invented.
 #[test]

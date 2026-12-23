@@ -56,6 +56,7 @@ use MySqlResultError as Error;
 enum Keys {
     Snapshot,
     Scalar(usize),
+    ScalarTimestamp(usize),
     Composite { timestamp: usize, tie: usize },
 }
 
@@ -151,7 +152,12 @@ impl<'a> MySqlResult<'a> {
                     _ = integer_parameter(&native[index], *value)?;
                     Keys::Scalar(index)
                 }
-                ScalarValue::UInt64(_) | ScalarValue::String(_) | ScalarValue::Timestamp(_) => {
+                ScalarValue::Timestamp(text) => {
+                    let index = column_index(native, &spec.column)?;
+                    _ = timestamp_parameter(&native[index], text)?;
+                    Keys::ScalarTimestamp(index)
+                }
+                ScalarValue::UInt64(_) | ScalarValue::String(_) => {
                     return Err(Error::Cursor);
                 }
             },
@@ -176,11 +182,16 @@ impl<'a> MySqlResult<'a> {
         match cursor {
             Cursor::Snapshot => match self.keys {
                 Keys::Snapshot => {}
-                Keys::Scalar(_) | Keys::Composite { .. } => return Err(Error::Cursor),
+                Keys::Scalar(_) | Keys::ScalarTimestamp(_) | Keys::Composite { .. } => {
+                    return Err(Error::Cursor);
+                }
             },
             Cursor::Scalar(value) => match (self.keys, value) {
                 (Keys::Scalar(index), ScalarValue::Int64(value)) => {
                     _ = integer_parameter(&self.native[index], *value)?;
+                }
+                (Keys::ScalarTimestamp(index), ScalarValue::Timestamp(text)) => {
+                    _ = timestamp_parameter(&self.native[index], text)?;
                 }
                 (
                     _,
@@ -235,6 +246,11 @@ impl<'a> MySqlResult<'a> {
                     Keys::Scalar(index),
                     Cursor::Scalar(ScalarValue::Int64(value)),
                 ) => integer_parameter(&self.native[index], *value)?,
+                (
+                    MySqlParameter::Timestamp,
+                    Keys::ScalarTimestamp(index),
+                    Cursor::Scalar(ScalarValue::Timestamp(text)),
+                ) => timestamp_parameter(&self.native[index], text)?,
                 (
                     MySqlParameter::Timestamp,
                     Keys::Composite { timestamp, .. },
@@ -432,18 +448,20 @@ fn row_cursor(keys: Keys, columns: &[Column], values: &[Option<Value>]) -> Resul
         CellValue::Int64(value) => Ok(value),
         _ => Err(Error::Cursor),
     };
+    let timestamp_at = |index| match cursor_cell(&columns[index], &values[index])? {
+        CellValue::Timestamp(text) | CellValue::TimestampTz(text) => {
+            Ok(normalize_timestamp_cursor(&columns[index], &text)?)
+        }
+        _ => Err(Error::Cursor),
+    };
     match keys {
         Keys::Snapshot => Ok(Cursor::Snapshot),
         Keys::Scalar(index) => Ok(Cursor::Scalar(ScalarValue::Int64(integer(index)?))),
+        Keys::ScalarTimestamp(index) => {
+            Ok(Cursor::Scalar(ScalarValue::Timestamp(timestamp_at(index)?)))
+        }
         Keys::Composite { timestamp, tie } => {
-            let text = match cursor_cell(&columns[timestamp], &values[timestamp])? {
-                CellValue::Timestamp(text) | CellValue::TimestampTz(text) => text,
-                _ => return Err(Error::Cursor),
-            };
-            Ok(Cursor::composite(
-                normalize_timestamp_cursor(&columns[timestamp], &text)?,
-                integer(tie)?,
-            ))
+            Ok(Cursor::composite(timestamp_at(timestamp)?, integer(tie)?))
         }
     }
 }

@@ -16,6 +16,11 @@ Enable `mysql` explicitly to expose `MySqlReceiverConfig`,
 The root feature also enables `flat-file-user-pass-auth`. The optional `mysql_async`
 driver has defaults disabled and uses `minimal-rust`, `rustls-tls`, and `tls12`;
 the existing root `crypto-*` features select the provider.
+
+**Separate-layer scope:** The following transport details describe the
+metadata-limits qualification layer, not the driver currently compiled by this
+checkout.
+
 The transport uses an exact accepted upstream Git revision with the required
 packet/metadata bounds, until those APIs are available in a qualified registry
 release. No local patch or safety-reducing fallback is supplied.
@@ -46,7 +51,13 @@ or disable verification for local testing.
 ### Build and run the console example
 
 From `rust/otap-dataflow`, set `MYSQL_TARGET_DIR` to a private absolute build
-directory, then build with the committed lockfile. The first build requires
+directory, then build with the committed lockfile.
+
+**Separate-layer prerequisite:** The pinned-driver build instructions below
+require Git access. The current registry-based checkout does not use that
+repository and lacks the metadata limits described in the qualification
+contract.
+
 Git access to the pinned upstream repository. Ring works on Windows too;
 optionally select `crypto-symcrypt` when its native prerequisites are installed:
 
@@ -91,6 +102,28 @@ watermark:
 Snapshots poll the entire result again on subsequent intervals; duplicates,
 NULLs and unordered results are valid. A snapshot must fit completely in both
 row and byte limits; overflow fails instead of emitting a partial snapshot.
+For a timestamp-only scalar key, use a unique, non-null `DATETIME` (UTC)
+or `TIMESTAMP` that increases in commit-visible order. If timestamps can
+repeat, use composite mode instead to avoid skipping rows at page boundaries.
+
+```yaml
+query:
+  statement: >
+    SELECT updated_at, payload FROM events
+    WHERE updated_at > :last_timestamp ORDER BY updated_at ASC
+  max_rows_per_poll: 1000
+  max_batch_bytes: 4 MiB
+watermark:
+  mode: scalar
+  column: updated_at
+  bind: last_timestamp
+  initial: {type: timestamp, value: "2026-01-01T00:00:00Z"}
+```
+
+The timestamp must fit the column precision exactly (up to six fractional
+digits). It supplies event time unless `query.event_time_column` overrides it.
+The integer requirements below apply only to `int64` scalar keys.
+
 For a scalar key:
 
 ```yaml
@@ -169,6 +202,11 @@ shared controller, not a new scheduler, reservation system or allocator.
 
 ## Supported driver build
 
+The following describes the required transport for production qualification;
+the current Cargo manifest still resolves registry `mysql_async 0.37.1` and
+does not enable these metadata bounds. Keep this receiver in draft/qualification
+until the separate metadata-limits layer is applied and verified.
+
 `mysql_async` is pinned to accepted upstream merge commit
 [`0c88ee27cd1e1eef77e2db4c66edc254a64f545b`][driver-commit], which includes
 the allocation controls accepted in [blackbeam/mysql_async#415][driver-pr].
@@ -227,7 +265,7 @@ require actual strings in JSON and YAML; quote scalar-looking names such as
   `timeout: 30s`, and `fetch_size_rows: min(300, max_rows_per_poll)`.
   Explicit fetch sizes are never clamped. Shared `catch_up` defaults to
   32 pages and 10s.
-- `watermark`: shared `snapshot`, signed `int64` `scalar`, or `composite`
+- `watermark`: shared `snapshot`, `timestamp` or signed `int64` `scalar`, or `composite`
   timestamp-plus-signed-int64 shapes. Incremental modes require explicit
   initial values and bind names. Composite timezone must be UTC; the
   initial timestamp is syntax-checked and preserved, not converted.
@@ -242,7 +280,8 @@ validation is reused without changing its policies.
 Configuration deserialization checks only that SQL is nonempty and within
 the shared byte limit. Factory validation also calls
 `MySqlQueryPlan::prepare(&config)` to
-prepare snapshot, int64-scalar, or timestamp/int64-composite queries without
+prepare snapshot, timestamp-scalar, int64-scalar, or timestamp/int64-composite
+queries without
 I/O. The plan exposes the shared `query()`, native `driver_sql()`, ordered
 `parameters()`, `validate_columns()`, `config_fingerprint()`, and `page_limit()`.
 
@@ -315,7 +354,7 @@ time. The following defaults apply when the setting is omitted.
 
 Each row becomes a `database.query.row` log with all selected columns in its
 key/value body. The composite timestamp also supplies event time; snapshot and
-scalar modes use observation time. DATETIME has no inherent timezone: sources
+integer scalar modes use observation time. DATETIME has no inherent timezone: sources
 used as cursors/event time must represent **UTC**, not local civil time.
 The UTC session does not reinterpret stored DATETIME values. Unrepresentable
 OTLP event times use observation time without changing the exact body/cursor.

@@ -114,13 +114,19 @@ impl MySqlReceiverConfig {
         }
         match &raw.watermark {
             WatermarkConfig::Snapshot {} => {}
-            WatermarkConfig::Scalar { initial, .. } => {
-                if !matches!(initial, ScalarValue::Int64(_)) {
+            WatermarkConfig::Scalar { initial, .. } => match initial {
+                ScalarValue::Int64(_) => {}
+                ScalarValue::Timestamp(text) if text.len() <= 40 => {
+                    Cursor::Scalar(initial.clone())
+                        .validate()
+                        .map_err(|_| MySqlConfigError::new("invalid MySQL scalar timestamp"))?;
+                }
+                _ => {
                     return Err(MySqlConfigError::new(
-                        "MySQL scalar cursors support only signed int64 values",
+                        "MySQL scalar cursors require a signed int64 or valid timestamp",
                     ));
                 }
-            }
+            },
             WatermarkConfig::Composite {
                 timestamp,
                 tie_breaker,

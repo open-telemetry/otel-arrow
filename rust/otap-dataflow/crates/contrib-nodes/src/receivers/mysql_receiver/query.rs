@@ -6,7 +6,7 @@
 use super::{MySqlConfigError, MySqlReceiverConfig};
 use otel_arrow_dfe_scraper::database::{
     ColumnMetadata, CompiledQuery, DatabaseEndpoint, DatabaseSystem, LogicalSourceId, OutputConfig,
-    SourceQuery, WatermarkConfig,
+    ScalarValue, SourceQuery, WatermarkConfig,
 };
 use secrecy::zeroize::Zeroizing;
 use serde_json::json;
@@ -17,7 +17,7 @@ use std::fmt;
 pub enum MySqlParameter {
     /// The committed signed scalar cursor.
     ScalarInt64,
-    /// The committed composite timestamp, converted using validated live precision.
+    /// The committed scalar or composite timestamp at validated live precision.
     Timestamp,
     /// The committed signed composite tie-breaker.
     TieBreaker,
@@ -82,6 +82,10 @@ impl MySqlQueryPlan {
             .parameter_order()
             .iter()
             .map(|&role| match config.watermark() {
+                WatermarkConfig::Scalar {
+                    initial: ScalarValue::Timestamp(_),
+                    ..
+                } => MySqlParameter::Timestamp,
                 WatermarkConfig::Scalar { .. } => MySqlParameter::ScalarInt64,
                 WatermarkConfig::Composite { .. } if role == 0 => MySqlParameter::Timestamp,
                 WatermarkConfig::Composite { .. } => MySqlParameter::TieBreaker,
