@@ -186,7 +186,8 @@ Available `tls` fields:
 For mTLS, both a client certificate and key must be provided. The `tls`
 configuration uses the same shared `TlsClientConfig` struct as other
 exporters (e.g. the OTLP gRPC exporter), so the field names and behavior
-are consistent across the data plane.
+are consistent across the data plane. See
+[TLS configuration and behavior](../../../../../docs/tls.md).
 
 **Important notes:**
 

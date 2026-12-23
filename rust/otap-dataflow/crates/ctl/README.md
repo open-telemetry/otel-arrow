@@ -328,6 +328,9 @@ dfctl \
   engine status
 ```
 
+See [TLS configuration and behavior](../../docs/tls.md#client-settings) for how
+the client settings behave.
+
 ### Use `dfctl` in scripts
 
 Snapshot-style commands work well with `json` or `yaml`:

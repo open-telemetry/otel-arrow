@@ -239,8 +239,8 @@ engine:
 
 ### TLS/mTLS behaviour
 
-The configuration in the `tls` block will use the structure defined in [`otel_arrow_dfe_config::tls::TlsClientConfig`](
-https://github.com/open-telemetry/otel-arrow/blob/f45dc00642f0187020a4a46de796a07bf368d443/rust/otap-dataflow/crates/config/src/tls.rs#L49-L92)
+The `tls` block uses the shared client settings described in
+[TLS configuration and behavior](tls.md#client-settings).
 
 If the key is supplied without the certificate, or the certificate is
 configured without the key, configuration will be considered invalid at

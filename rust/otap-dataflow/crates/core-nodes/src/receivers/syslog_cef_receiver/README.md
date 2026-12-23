@@ -91,9 +91,13 @@ Exactly one of `protocol.tcp` or `protocol.udp` must be configured.
 `protocol.tcp.framing` accepts `newline` or `octet_counting` and defaults to
 `newline`.
 
-`protocol.tcp.tls` enables secure TCP (RFC 5425). `batch.max_batch_duration_ms`
-defaults to `100`, and `batch.max_size` defaults to `100` (values above `8192`
-are capped). Receiver batches may flush earlier to respect the hard 2 MiB byte limit.
+`protocol.tcp.tls` enables secure TCP (RFC 5425). See
+[TLS configuration and behavior](../../../../../docs/tls.md) for all fields and
+certificate reload.
+
+`batch.max_batch_duration_ms` defaults to `100`, and `batch.max_size` defaults to
+`100` (values above `8192` are capped). Receiver batches may flush earlier to
+respect the hard 2 MiB byte limit.
 
 The receiver supports pressure-aware `messages` rate limiting when the
 engine-level memory limiter is configured. UDP counts one datagram as one

@@ -195,8 +195,9 @@ by the `token_url` scheme: `https://` uses TLS configured by the `tls` block,
 while `http://` is plaintext and intended only for local development.
 
 `tls` is the engine's shared `TlsClientConfig` -- the same type the OTLP/HTTP
-exporter uses -- so the settings and their validation match the rest of the
-collector. The most relevant fields:
+exporter uses. See
+[TLS configuration and behavior](../../../../docs/tls.md) for all fields. The most
+relevant ones:
 
 | Field | Description |
 | --- | --- |

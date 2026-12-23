@@ -61,6 +61,9 @@ keepalive, HTTP/2 settings, TLS, proxy, and transport buffer settings.
 
 ### TLS certificate reload
 
+This section covers reload for this exporter. For all `tls` fields, see
+[TLS configuration and behavior](../../../../../docs/tls.md).
+
 By default, the exporter loads TLS material only at startup or pipeline
 reconfiguration. File changes do not take effect automatically, so an external
 controller can continue coordinating certificate publication with backend trust
@@ -112,10 +115,8 @@ and does not automatically roll back the installed generation.
 
 Ordinary multi-file CA/certificate/key replacements are not atomic. A matching
 certificate and key do not prove that all files belong to one update; coordinate
-publication accordingly. For files in one Kubernetes projected volume, each
-load captures a single `..data` generation. This does not make updates across
-separate volumes atomic. Kubernetes `subPath` mounts do not receive Secret or
-ConfigMap updates.
+publication accordingly. For files mounted from a Secret or ConfigMap, see
+[Kubernetes volumes](../../../../../docs/tls.md#kubernetes-secret-and-configmap-volumes).
 
 ### Static request headers
 
