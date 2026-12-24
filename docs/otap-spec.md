@@ -425,7 +425,7 @@ properties for the `resource` column's `id` field.
 | event_name                        | Utf8                  | Dict(u8), Dict(u16) | No       | -                            | -        | Event name                                        |
 | body                              | Struct                | -                   | No       | -                            | -        | Log body                                          |
 | body.type                         | UInt8                 | -                   | Yes      | -                            | -        | Body value type (same encoding as attribute type) |
-| body.str                          | Utf8                  | Dict(u16)           | No       | -                            | -        | String body (may be empty)                        |
+| body.str                          | Utf8                  | Dict(u16)           | No       | -                            | -        | String body (when body.type=1)                    |
 | body.int                          | Int64                 | Dict(u16)           | No       | -                            | -        | Integer body (when body.type=2)                   |
 | body.double                       | Float64               | -                   | No       | -                            | -        | Double body (when body.type=3)                    |
 | body.bool                         | Boolean               | -                   | No       | -                            | -        | Boolean body (when body.type=4)                   |
@@ -641,7 +641,7 @@ This is a value representing a union of one or more types:
 
 In OTAP this is implemented via multiple "value" columns either `str`, `int`,
 `double`, `bool`, `bytes`, or `ser`. `type` field that serves as the
-discriminant and note that multiple AnyValue types can map to the `bytes`
+discriminant and note that multiple AnyValue types can map to the `ser`
 column. See the below table for the exact mappings.
 
 This technique is used in all Payload Types that utilize Attribute16 and
