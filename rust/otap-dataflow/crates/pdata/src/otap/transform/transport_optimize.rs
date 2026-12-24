@@ -2281,6 +2281,70 @@ mod test {
     }
 
     #[test]
+    fn test_transport_encode_parent_id_for_exemplars_null_vs_zero() {
+        // A null int_value next to a real 0 is a value change (absolute parent ID), even
+        // though the bits behind the null slot are 0. Adjacent nulls are equal (delta).
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(consts::INT_VALUE, DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from_iter_values([10, 11, 12, 13])),
+                Arc::new(Int64Array::from(vec![Some(0), None, None, Some(0)])),
+            ],
+        )
+        .unwrap();
+
+        let encoded = transport_encode_parent_id_for_columns::<UInt32Type>(
+            &record_batch,
+            &[consts::INT_VALUE],
+        )
+        .unwrap();
+        let encoded = encoded.as_any().downcast_ref::<UInt32Array>().unwrap();
+        let expected = UInt32Array::from_iter_values([10, 11, 1, 13]);
+        assert_eq!(encoded, &expected);
+    }
+
+    #[test]
+    fn test_transport_encode_parent_id_for_exemplars_dict_int_value_null_keys() {
+        // Dictionary-encoded int_value whose null slots hold arbitrary, differing keys: the
+        // keys behind nulls must not decide equality.
+        let keys = UInt8Array::new(
+            vec![0u8, 1, 2, 0].into(),
+            Some(arrow::buffer::NullBuffer::from(vec![
+                true, false, false, true,
+            ])),
+        );
+        let values = Int64Array::from(vec![10, 20, 30]);
+        let int_values = DictionaryArray::<UInt8Type>::try_new(keys, Arc::new(values)).unwrap();
+        let record_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt32, false),
+                Field::new(
+                    consts::INT_VALUE,
+                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Int64)),
+                    true,
+                ),
+            ])),
+            vec![
+                Arc::new(UInt32Array::from_iter_values([10, 11, 12, 13])),
+                Arc::new(int_values),
+            ],
+        )
+        .unwrap();
+
+        let encoded = transport_encode_parent_id_for_columns::<UInt32Type>(
+            &record_batch,
+            &[consts::INT_VALUE],
+        )
+        .unwrap();
+        let encoded = encoded.as_any().downcast_ref::<UInt32Array>().unwrap();
+        let expected = UInt32Array::from_iter_values([10, 11, 1, 13]);
+        assert_eq!(encoded, &expected);
+    }
+
+    #[test]
     fn test_transport_encode_parent_ids_for_attributes_empty_batch() {
         let schema = Arc::new(Schema::new(vec![Field::new(
             consts::PARENT_ID,

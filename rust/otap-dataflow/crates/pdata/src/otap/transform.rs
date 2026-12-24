@@ -705,13 +705,12 @@ fn replace_materialized_parent_id_column(
 /// integer null slot only happens to hold 0, which would also compare equal to a real 0).
 pub(crate) fn create_next_exemplar_equality_array(arr: &ArrayRef) -> Result<BooleanArray> {
     let base = create_next_element_equality_array(arr)?;
-    let nulls = arr.logical_nulls();
+    let Some(nulls) = arr.logical_nulls() else {
+        return Ok(base);
+    };
     Ok((0..base.len())
         .map(|i| {
-            let (curr_null, next_null) = match &nulls {
-                Some(n) => (n.is_null(i), n.is_null(i + 1)),
-                None => (false, false),
-            };
+            let (curr_null, next_null) = (nulls.is_null(i), nulls.is_null(i + 1));
             Some(if curr_null || next_null {
                 curr_null && next_null
             } else {
