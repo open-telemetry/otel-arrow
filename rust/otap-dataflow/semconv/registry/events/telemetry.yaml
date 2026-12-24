@@ -143,6 +143,29 @@ events:
         sources:
         - crates/telemetry/src/entity/typed.rs
         availability: []
+- name: registry.metric_set.invalid
+  brief: The registry.metric_set.invalid internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: metric_set
+    requirement_level: required
+  - ref: uid
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-telemetry
+        severity_levels:
+        - error
+        sources:
+        - crates/telemetry/src/metrics/registration.rs
+        availability: []
 - name: tracing.subscriber.init
   brief: The tracing.subscriber.init internal telemetry event occurred.
   stability: development

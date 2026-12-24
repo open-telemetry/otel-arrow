@@ -4,8 +4,8 @@
 //! The telemetry registry component combining entity and metrics registries (see the ITS diagram
 //! architecture in the main [README.md](../README.md) file of this crate.
 
-use crate::attributes::AttributeSetHandler;
-use crate::descriptor::MetricsDescriptor;
+use crate::attributes::{AttributeSetHandler, CapturedAttributes, MeasurementAttributeSet};
+use crate::descriptor::{MeasurementAttributeDescriptor, MetricsDescriptor};
 use crate::entity::{
     Entity, EntityRecord, EntityRegistry, NewEntity, RegisterOutcome, ScopeAttribute, Uid,
     report_rejections,
@@ -14,6 +14,7 @@ use crate::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch, MetricExportCheckpoint,
     MetricSet, MetricSetHandler, MetricSetRegistry, MetricSetUnregister, MetricValue,
     MetricsIterator, RegistrationMetricSetHandler,
+    report_rejections as report_metric_set_rejections,
 };
 use crate::otel_debug;
 use crate::reporter::MetricsFlushHandle;
@@ -63,6 +64,11 @@ impl EntityKey {
     #[must_use]
     pub const fn uid(self) -> Uid {
         self.uid
+    }
+
+    /// Returns false for an entity registered from a de-duplicated attribute set.
+    pub(crate) fn is_typed(self) -> bool {
+        self.uid != Uid::NIL
     }
 
     /// Returns the registry index and version as one integer, which is unique among
@@ -341,15 +347,113 @@ impl TelemetryRegistryHandle {
         register(&mut registry.metrics, entity_key)
     }
 
+    /// Registers a metric set on an entity after checking it. An invalid registration
+    /// panics if `strict`, before anything is registered, and is logged otherwise.
     fn register_metric_set_for_existing_entity<R>(
         &self,
         entity_key: EntityKey,
-        register: impl FnOnce(&mut MetricSetRegistry, EntityKey) -> R,
+        descriptor: &'static MetricsDescriptor,
+        measurement_attributes: &'static [MeasurementAttributeDescriptor],
+        CapturedAttributes(registration_attributes): CapturedAttributes,
+        strict: bool,
+        register: impl FnOnce(&mut MetricSetRegistry, EntityKey, Vec<(String, String)>) -> R,
     ) -> R {
         let mut registry = self.registry.lock();
-        let retained = registry.entities.retain(entity_key);
-        debug_assert!(retained, "entity key must be registered before metrics");
-        register(&mut registry.metrics, entity_key)
+        let rejections = registry.metrics.check_registration(
+            &registry.entities,
+            entity_key,
+            descriptor,
+            measurement_attributes,
+            &registration_attributes,
+        );
+        let registered = if strict && !rejections.is_empty() {
+            None
+        } else {
+            let retained = registry.entities.retain(entity_key);
+            debug_assert!(retained, "entity key must be registered before metrics");
+            Some(register(
+                &mut registry.metrics,
+                entity_key,
+                registration_attributes,
+            ))
+        };
+        drop(registry);
+        report_metric_set_rejections(descriptor.name, entity_key, &rejections, strict);
+        registered.expect("reporting panics when the metric set is not registered")
+    }
+
+    /// Registers a metric set on an entity, with registration attributes that may come
+    /// from several attribute sets. Used by registrars.
+    ///
+    /// The registry lock is held while the metric set is compared with the scope and
+    /// the other metric sets of a typed entity. Logging happens after it.
+    ///
+    /// # Panics
+    ///
+    /// With debug assertions, panics if the entity is typed and a data point attribute
+    /// key has more than one source or repeats a scope attribute, or if the entity
+    /// already has a metric with the same full name and registration attributes.
+    /// Without them, an error is logged and the metric set is registered unchanged.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn register_metric_set_with_captured_attributes<
+        M: MetricSetHandler + Default + Debug + Send + Sync,
+    >(
+        &self,
+        entity_key: EntityKey,
+        attributes: CapturedAttributes,
+    ) -> MetricSet<M> {
+        self.register_metric_set_with(entity_key, attributes, cfg!(debug_assertions))
+    }
+
+    /// Tests use this to cover the behavior of release builds.
+    pub(crate) fn register_metric_set_with<M: MetricSetHandler + Default + Debug + Send + Sync>(
+        &self,
+        entity_key: EntityKey,
+        attributes: CapturedAttributes,
+        strict: bool,
+    ) -> MetricSet<M> {
+        self.register_metric_set_for_existing_entity(
+            entity_key,
+            M::default().descriptor(),
+            &[],
+            attributes,
+            strict,
+            MetricSetRegistry::register_with_registration_attributes::<M>,
+        )
+    }
+
+    /// Like [`Self::register_metric_set_with_captured_attributes`], for a metric set
+    /// with measurement attributes.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn register_measurement_metric_set_with_captured_attributes<
+        M: MeasurementMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        entity_key: EntityKey,
+        attributes: CapturedAttributes,
+    ) -> MeasurementMetricSet<M> {
+        self.register_measurement_metric_set_with(entity_key, attributes, cfg!(debug_assertions))
+    }
+
+    /// Tests use this to cover the behavior of release builds.
+    pub(crate) fn register_measurement_metric_set_with<
+        M: MeasurementMetricSetHandler + Debug + Send + Sync,
+    >(
+        &self,
+        entity_key: EntityKey,
+        attributes: CapturedAttributes,
+        strict: bool,
+    ) -> MeasurementMetricSet<M> {
+        self.register_metric_set_for_existing_entity(
+            entity_key,
+            M::default().descriptor(),
+            M::MeasurementAttributes::DESCRIPTORS,
+            attributes,
+            strict,
+            MetricSetRegistry::register_with_registration_and_measurement_attributes::<M>,
+        )
     }
 
     /// Registers a metric set type with the given scope attributes and returns a `MetricSet`
@@ -370,7 +474,7 @@ impl TelemetryRegistryHandle {
         &self,
         entity_key: EntityKey,
     ) -> MetricSet<T> {
-        self.register_metric_set_for_existing_entity(entity_key, MetricSetRegistry::register::<T>)
+        self.register_metric_set_with_captured_attributes(entity_key, CapturedAttributes::new())
     }
 
     /// Internal registrar operation for registration-time item attributes.
@@ -386,7 +490,8 @@ impl TelemetryRegistryHandle {
         scope_attrs: impl AttributeSetHandler + Send + Sync + 'static,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MetricSet<M> {
-        let registration_attributes = capture_registration_attributes(registration_attrs);
+        let CapturedAttributes(registration_attributes) =
+            CapturedAttributes::new().with(registration_attrs);
         self.register_metric_set_for_new_entity(scope_attrs, |metrics, entity_key| {
             metrics.register_with_registration_attributes(entity_key, registration_attributes)
         })
@@ -402,10 +507,10 @@ impl TelemetryRegistryHandle {
         entity_key: EntityKey,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MetricSet<M> {
-        let registration_attributes = capture_registration_attributes(registration_attrs);
-        self.register_metric_set_for_existing_entity(entity_key, |metrics, entity_key| {
-            metrics.register_with_registration_attributes(entity_key, registration_attributes)
-        })
+        self.register_metric_set_with_captured_attributes(
+            entity_key,
+            CapturedAttributes::new().with(registration_attrs),
+        )
     }
 
     /// Internal registrar operation for a measurement metric set.
@@ -430,9 +535,10 @@ impl TelemetryRegistryHandle {
         &self,
         entity_key: EntityKey,
     ) -> MeasurementMetricSet<M> {
-        self.register_metric_set_for_existing_entity(entity_key, |metrics, entity_key| {
-            metrics.register_with_measurement_attributes::<M>(entity_key)
-        })
+        self.register_measurement_metric_set_with_captured_attributes(
+            entity_key,
+            CapturedAttributes::new(),
+        )
     }
 
     /// Internal registrar operation for registration and measurement attributes.
@@ -445,7 +551,8 @@ impl TelemetryRegistryHandle {
         scope_attrs: impl AttributeSetHandler + Send + Sync + 'static,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MeasurementMetricSet<M> {
-        let registration_attributes = capture_registration_attributes(registration_attrs);
+        let CapturedAttributes(registration_attributes) =
+            CapturedAttributes::new().with(registration_attrs);
         self.register_metric_set_for_new_entity(scope_attrs, |metrics, entity_key| {
             metrics.register_with_registration_and_measurement_attributes::<M>(
                 entity_key,
@@ -464,13 +571,10 @@ impl TelemetryRegistryHandle {
         entity_key: EntityKey,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MeasurementMetricSet<M> {
-        let registration_attributes = capture_registration_attributes(registration_attrs);
-        self.register_metric_set_for_existing_entity(entity_key, |metrics, entity_key| {
-            metrics.register_with_registration_and_measurement_attributes::<M>(
-                entity_key,
-                registration_attributes,
-            )
-        })
+        self.register_measurement_metric_set_with_captured_attributes(
+            entity_key,
+            CapturedAttributes::new().with(registration_attrs),
+        )
     }
 
     /// Returns the configured unregister grace period (`Duration::ZERO` when
@@ -817,14 +921,6 @@ impl TelemetryRegistryHandle {
         reg.metrics
             .visit_current_with_item_attrs(&reg.entities, f, keep_all_zeroes);
     }
-}
-
-/// Captures registration attributes as owned strings for storage on a metric set entry.
-fn capture_registration_attributes(attrs: &dyn AttributeSetHandler) -> Vec<(String, String)> {
-    attrs
-        .iter_attributes()
-        .map(|(k, v)| (k.to_string(), v.to_string_value()))
-        .collect()
 }
 
 #[cfg(test)]

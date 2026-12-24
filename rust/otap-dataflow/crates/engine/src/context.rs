@@ -29,7 +29,7 @@ use otel_arrow_dfe_config::{
     NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey,
 };
 use otel_arrow_dfe_telemetry::InternalTelemetrySettings;
-use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
+use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, CapturedAttributes};
 use otel_arrow_dfe_telemetry::metrics::MetricSetRegistrar;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
@@ -159,13 +159,51 @@ pub struct PipelineContext {
     work_coordinators: Arc<crate::work_coordinator::CoordinatorBindings>,
 }
 
-/// Registrar that binds generated metric-set registration to an existing entity.
+/// Registrar that binds generated metric-set registration to an entity.
 ///
 /// Channel-owned metric sets use this when their scope is an input or output
 /// channel rather than the node entity selected by [`PipelineContext`] itself.
 pub struct EntityMetricSetRegistrar<'a> {
     pipeline_context: &'a PipelineContext,
-    entity_key: EntityKey,
+    /// The node entity selected by the context if `None`.
+    entity_key: Option<EntityKey>,
+    attributes: CapturedAttributes,
+}
+
+impl EntityMetricSetRegistrar<'_> {
+    /// Adds registration attributes to every metric set registered through the
+    /// returned registrar, in addition to the metric set's own ones.
+    ///
+    /// Use this for attributes that only some of the nodes sharing a metric set have.
+    /// Declare attributes that always apply on the metric set instead. On a typed
+    /// entity, a key must not repeat a scope attribute or another attribute of the
+    /// metric set.
+    #[must_use]
+    pub fn with_attributes(mut self, attrs: &impl AttributeSetHandler) -> Self {
+        self.attributes = self.attributes.with(attrs);
+        self
+    }
+
+    fn register<R>(
+        &self,
+        for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
+        metric_set_key: impl FnOnce(&R) -> MetricSetKey,
+    ) -> R {
+        let Some(entity_key) = self.entity_key else {
+            return self
+                .pipeline_context
+                .register_scoped_metrics(for_entity, metric_set_key);
+        };
+        let handle = &self
+            .pipeline_context
+            .controller_context
+            .telemetry_registry_handle;
+        let metrics = for_entity(handle, entity_key);
+        if let Some(telemetry) = current_node_telemetry_handle() {
+            telemetry.track_metric_set(metric_set_key(&metrics));
+        }
+        metrics
+    }
 }
 
 impl ControllerContext {
@@ -637,6 +675,17 @@ impl PipelineContext {
         metrics
     }
 
+    /// Returns a registrar for metric sets of the current node, which is what the
+    /// context itself registers them on.
+    #[must_use]
+    pub const fn metric_set_registrar(&self) -> EntityMetricSetRegistrar<'_> {
+        EntityMetricSetRegistrar {
+            pipeline_context: self,
+            entity_key: None,
+            attributes: CapturedAttributes::new(),
+        }
+    }
+
     /// Returns a registrar for metric sets scoped to an existing entity.
     #[must_use]
     pub const fn metric_set_registrar_for_entity(
@@ -645,7 +694,8 @@ impl PipelineContext {
     ) -> EntityMetricSetRegistrar<'_> {
         EntityMetricSetRegistrar {
             pipeline_context: self,
-            entity_key,
+            entity_key: Some(entity_key),
+            attributes: CapturedAttributes::new(),
         }
     }
 
@@ -687,13 +737,12 @@ impl PipelineContext {
     /// unregistered as part of node cleanup.
     ///
     /// Tests often construct nodes directly without the engine's entity scoping, so a
-    /// final fallback registers the set against this context's own attribute set via
-    /// `with_scope` (test builds only); production builds panic.
+    /// final fallback registers the set against this context's own attribute set (test
+    /// builds only); production builds panic.
     fn register_scoped_metrics<R>(
         &self,
         for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
         metric_set_key: impl FnOnce(&R) -> MetricSetKey,
-        with_scope: impl FnOnce(&Self, &TelemetryRegistryHandle) -> R,
     ) -> R {
         let handle = &self.controller_context.telemetry_registry_handle;
         if let Some(telemetry) = current_node_telemetry_handle() {
@@ -705,12 +754,15 @@ impl PipelineContext {
         } else {
             #[cfg(any(test, feature = "test-utils"))]
             {
-                with_scope(self, handle)
+                let entity_key = self.register_node_entity();
+                let metrics = for_entity(handle, entity_key);
+                // The metric set holds its own reference.
+                let _ = handle.unregister_entity(entity_key);
+                metrics
             }
 
             #[cfg(not(any(test, feature = "test-utils")))]
             {
-                let _ = with_scope;
                 panic!(
                     "node entity key not set; ensure node entity is registered and instrumented"
                 );
@@ -939,33 +991,40 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
     fn register_metric_set<M: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<M> {
-        self.pipeline_context
-            .register_metric_set_for_entity(self.entity_key)
+        let attributes = self.attributes.clone();
+        self.register(
+            |handle, entity_key| {
+                handle.register_metric_set_with_captured_attributes(entity_key, attributes)
+            },
+            MetricSet::metric_set_key,
+        )
     }
 
     fn register_registration_metric_set<M: RegistrationMetricSetHandler + Debug + Send + Sync>(
         &self,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MetricSet<M> {
-        let metrics = self
-            .pipeline_context
-            .controller_context
-            .telemetry_registry_handle
-            .register_metric_set_with_registration_attributes_for_entity::<M>(
-                self.entity_key,
-                registration_attrs,
-            );
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
-        metrics
+        let attributes = self.attributes.clone().with(registration_attrs);
+        self.register(
+            |handle, entity_key| {
+                handle.register_metric_set_with_captured_attributes(entity_key, attributes)
+            },
+            MetricSet::metric_set_key,
+        )
     }
 
     fn register_measurement_metric_set<M: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<M> {
-        self.pipeline_context
-            .register_measurement_metric_set_for_entity(self.entity_key)
+        let attributes = self.attributes.clone();
+        self.register(
+            |handle, entity_key| {
+                handle.register_measurement_metric_set_with_captured_attributes(
+                    entity_key, attributes,
+                )
+            },
+            MeasurementMetricSet::metric_set_key,
+        )
     }
 
     fn register_registration_and_measurement_metric_set<
@@ -974,18 +1033,15 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
         &self,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MeasurementMetricSet<M> {
-        let metrics = self
-            .pipeline_context
-            .controller_context
-            .telemetry_registry_handle
-            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<M>(
-                self.entity_key,
-                registration_attrs,
-            );
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
-        metrics
+        let attributes = self.attributes.clone().with(registration_attrs);
+        self.register(
+            |handle, entity_key| {
+                handle.register_measurement_metric_set_with_captured_attributes(
+                    entity_key, attributes,
+                )
+            },
+            MeasurementMetricSet::metric_set_key,
+        )
     }
 }
 
@@ -993,67 +1049,22 @@ impl MetricSetRegistrar for PipelineContext {
     fn register_metric_set<M: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<M> {
-        self.register_scoped_metrics(
-            |handle, entity_key| handle.register_metric_set_for_entity::<M>(entity_key),
-            MetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set::<M>(ctx.node_attribute_set())
-                } else {
-                    handle.register_metric_set::<M>(ctx.node_with_custom_attribute_set())
-                }
-            },
-        )
+        self.metric_set_registrar().register_metric_set()
     }
 
     fn register_registration_metric_set<M: RegistrationMetricSetHandler + Debug + Send + Sync>(
         &self,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MetricSet<M> {
-        self.register_scoped_metrics(
-            |handle, entity_key| {
-                handle.register_metric_set_with_registration_attributes_for_entity::<M>(
-                    entity_key,
-                    registration_attrs,
-                )
-            },
-            MetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_registration_attributes::<M>(
-                        ctx.node_attribute_set(),
-                        registration_attrs,
-                    )
-                } else {
-                    handle.register_metric_set_with_registration_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                        registration_attrs,
-                    )
-                }
-            },
-        )
+        self.metric_set_registrar()
+            .register_registration_metric_set(registration_attrs)
     }
 
     fn register_measurement_metric_set<M: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<M> {
-        self.register_scoped_metrics(
-            |handle, entity_key| {
-                handle.register_metric_set_with_measurement_attributes_for_entity::<M>(entity_key)
-            },
-            MeasurementMetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_measurement_attributes::<M>(
-                        ctx.node_attribute_set(),
-                    )
-                } else {
-                    handle.register_metric_set_with_measurement_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                    )
-                }
-            },
-        )
+        self.metric_set_registrar()
+            .register_measurement_metric_set()
     }
 
     fn register_registration_and_measurement_metric_set<
@@ -1062,29 +1073,8 @@ impl MetricSetRegistrar for PipelineContext {
         &self,
         registration_attrs: &M::RegistrationAttributes,
     ) -> MeasurementMetricSet<M> {
-        self.register_scoped_metrics(
-            |handle, entity_key| {
-                handle
-                    .register_metric_set_with_registration_and_measurement_attributes_for_entity::<M>(
-                    entity_key,
-                    registration_attrs,
-                )
-            },
-            MeasurementMetricSet::metric_set_key,
-            |ctx, handle| {
-                if ctx.node_telemetry_attrs.is_empty() {
-                    handle.register_metric_set_with_registration_and_measurement_attributes::<M>(
-                        ctx.node_attribute_set(),
-                        registration_attrs,
-                    )
-                } else {
-                    handle.register_metric_set_with_registration_and_measurement_attributes::<M>(
-                        ctx.node_with_custom_attribute_set(),
-                        registration_attrs,
-                    )
-                }
-            },
-        )
+        self.metric_set_registrar()
+            .register_registration_and_measurement_metric_set(registration_attrs)
     }
 }
 
@@ -1607,5 +1597,103 @@ mod tests {
 
         assert_eq!(registry.entity_count(), 0);
         assert_eq!(registry.metric_set_count(), 0);
+    }
+
+    /// Scenario: metric sets with and without their own registration attributes are
+    /// registered on the current node through `with_attributes`, called twice, and one is
+    /// registered without it.
+    /// Guarantees: the added attributes and the set's own ones are all on the data points,
+    /// only on the sets registered through that registrar, and node cleanup unregisters
+    /// every set.
+    #[test]
+    fn with_attributes_adds_to_the_registration_attributes_of_a_node() {
+        use crate::entity_context::{
+            NodeTelemetryGuard, NodeTelemetryHandle, with_node_telemetry_handle,
+        };
+        use otel_arrow_dfe_telemetry::instrument::Counter;
+        use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+
+        #[attribute_set(item, registration)]
+        #[derive(Debug)]
+        struct Topic {
+            topic: String,
+        }
+
+        #[attribute_set(item, registration)]
+        #[derive(Debug)]
+        struct Protocol {
+            protocol: String,
+        }
+
+        #[attribute_set(item, registration)]
+        #[derive(Debug)]
+        struct Port {
+            #[attribute_key = "port.id"]
+            port_id: String,
+        }
+
+        #[metric_set(name = "test.plain")]
+        #[derive(Debug, Default)]
+        struct Plain {
+            /// Items.
+            #[metric(unit = "{item}")]
+            items: Counter<u64>,
+        }
+
+        #[metric_set(name = "test.port", registration_attributes = Port)]
+        #[derive(Debug, Default)]
+        struct PerPort {
+            /// Items.
+            #[metric(unit = "{item}")]
+            items: Counter<u64>,
+        }
+
+        let registry = TelemetryRegistryHandle::new();
+        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
+        let node_entity = ctx.register_node_entity();
+        let handle = NodeTelemetryHandle::new(registry.clone(), node_entity);
+        let guard = NodeTelemetryGuard::new(handle.clone());
+
+        with_node_telemetry_handle(handle, || {
+            let registrar = ctx
+                .metric_set_registrar()
+                .with_attributes(&Topic { topic: "t".into() })
+                .with_attributes(&Protocol {
+                    protocol: "tcp".into(),
+                });
+            assert_eq!(Plain::register(&registrar).entity_key(), node_entity);
+            let _ = PerPort::register(
+                &registrar,
+                &Port {
+                    port_id: "out".into(),
+                },
+            );
+            let _ = Plain::register(&ctx);
+        });
+
+        let mut visited = Vec::new();
+        registry.visit_current_metrics_with_item_attrs(
+            |descriptor, _, attributes, _| {
+                let attributes: Vec<_> = attributes
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect();
+                visited.push((descriptor.name, attributes.join(",")));
+            },
+            true,
+        );
+        visited.sort();
+        assert_eq!(
+            visited,
+            [
+                ("test.plain", String::new()),
+                ("test.plain", "topic=t,protocol=tcp".into()),
+                ("test.port", "topic=t,protocol=tcp,port.id=out".into()),
+            ]
+        );
+
+        drop(guard);
+        assert_eq!(registry.metric_set_count(), 0);
+        assert_eq!(registry.entity_count(), 0);
     }
 }

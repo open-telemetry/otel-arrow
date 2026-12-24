@@ -118,6 +118,31 @@ pub trait AttributeSetHandler {
     }
 }
 
+/// Registration attributes copied out of one or more attribute sets, in the form in
+/// which they are attached to every data point of a metric set.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedAttributes(pub(crate) Vec<(String, String)>);
+
+impl CapturedAttributes {
+    /// Creates an empty list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Adds the attributes of a set. Repeated keys are kept, and are rejected when a
+    /// metric set is registered on a typed entity.
+    #[must_use]
+    pub fn with(mut self, attrs: &dyn AttributeSetHandler) -> Self {
+        self.0.extend(
+            attrs
+                .iter_attributes()
+                .map(|(key, value)| (key.to_owned(), value.to_string_value())),
+        );
+        self
+    }
+}
+
 /// Compile-time key schema for an [`AttributeSetHandler`].
 ///
 /// Generated implementations preserve composed attribute sets so metric-set

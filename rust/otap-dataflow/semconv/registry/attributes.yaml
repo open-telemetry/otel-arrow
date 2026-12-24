@@ -1388,6 +1388,10 @@ attributes:
   type: string
   stability: development
   brief: The metric value recorded by OTAP Dataflow internal telemetry.
+- key: metric_set
+  type: string
+  stability: development
+  brief: The metric_set value recorded by OTAP Dataflow internal telemetry.
 - key: metrics_endpoint
   type: string
   stability: development
