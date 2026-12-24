@@ -18,7 +18,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -41,7 +40,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -81,7 +79,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -109,7 +106,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -135,7 +131,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -164,7 +159,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -192,7 +186,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_data_explorer
@@ -217,7 +210,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -240,7 +232,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -263,7 +254,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -288,7 +278,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -308,7 +297,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -338,7 +326,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -365,7 +352,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -385,7 +371,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -408,7 +393,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -428,7 +412,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -453,7 +436,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -478,7 +460,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -501,7 +482,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -526,7 +506,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -569,7 +548,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -592,7 +570,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -621,7 +598,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.azure_monitor
@@ -648,7 +624,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -671,7 +646,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -696,7 +670,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -719,7 +692,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -742,7 +714,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -762,7 +733,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -785,7 +755,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -808,7 +777,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -837,7 +805,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -862,7 +829,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -887,7 +853,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -910,7 +875,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.clickhouse
@@ -933,7 +897,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -958,7 +921,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -981,7 +943,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1001,7 +962,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1024,7 +984,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1044,7 +1003,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1064,7 +1022,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1084,7 +1041,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1111,7 +1067,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.condense_attributes
@@ -1134,7 +1089,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1161,7 +1115,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1192,7 +1145,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1217,7 +1169,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1244,7 +1195,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1269,7 +1219,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1294,7 +1243,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1317,7 +1265,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1340,7 +1287,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1365,7 +1311,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1390,7 +1335,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1410,7 +1354,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1430,7 +1373,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1459,7 +1401,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.etw
@@ -1484,7 +1425,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1509,7 +1449,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1529,7 +1468,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1554,7 +1492,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1577,7 +1514,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1597,7 +1533,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1617,7 +1552,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1650,7 +1584,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1673,7 +1606,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.exporter.geneva
@@ -1698,7 +1630,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1721,7 +1652,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1746,7 +1676,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1766,7 +1695,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1789,7 +1717,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1809,7 +1736,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.geneva_metrics
@@ -1829,7 +1755,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1849,7 +1774,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1872,7 +1796,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1895,7 +1818,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1918,7 +1840,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1942,7 +1863,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -1967,7 +1887,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -1992,7 +1911,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2012,7 +1930,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2032,7 +1949,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2052,7 +1968,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2072,7 +1987,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2095,7 +2009,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2115,7 +2028,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2135,7 +2047,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2155,7 +2066,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2178,7 +2088,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2201,7 +2110,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2224,7 +2132,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2247,7 +2154,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2276,7 +2182,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -2300,7 +2205,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2323,7 +2227,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2348,7 +2251,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2371,7 +2273,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2396,7 +2297,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.kafka
@@ -2421,7 +2321,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2448,7 +2347,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2475,7 +2373,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2502,7 +2399,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2525,7 +2421,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2548,7 +2443,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2575,7 +2469,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2602,7 +2495,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2626,7 +2518,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2655,7 +2546,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2684,7 +2574,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2713,7 +2602,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2744,7 +2632,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2767,7 +2654,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2790,7 +2676,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2813,7 +2698,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2836,7 +2720,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2865,7 +2748,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2894,7 +2776,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2921,7 +2802,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2948,7 +2828,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2971,7 +2850,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -2991,7 +2869,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3024,7 +2901,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3055,7 +2931,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3086,7 +2961,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3109,7 +2983,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3136,7 +3009,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3159,7 +3031,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.kafka
@@ -3182,7 +3053,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3202,7 +3072,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3225,7 +3094,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3248,7 +3116,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3273,7 +3140,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3293,7 +3159,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3313,7 +3178,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3334,7 +3198,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3361,7 +3224,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - microsoft.processor.recordset_kql
@@ -3384,7 +3246,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.resource_validator
@@ -3404,7 +3265,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3424,7 +3284,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3449,7 +3308,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.user_events
@@ -3474,7 +3332,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.user_events
@@ -3499,7 +3356,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.user_events
@@ -3522,7 +3378,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3545,7 +3400,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3568,7 +3422,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3591,7 +3444,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3614,7 +3466,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3637,7 +3488,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3660,7 +3510,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-contrib-nodes
@@ -3683,7 +3532,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3714,7 +3562,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3745,7 +3592,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3776,7 +3622,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3807,7 +3652,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3834,7 +3678,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3857,7 +3700,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters
@@ -3882,7 +3724,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.windows_perf_counters

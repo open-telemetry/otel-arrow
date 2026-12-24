@@ -20,7 +20,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.exports
       rust:
         field: duration_seconds
@@ -44,5 +43,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.exports

@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.cancel.missed
   brief: Count of cancel attempts that found no live wakeup in the slot.
@@ -30,7 +29,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.cancel.removed
   brief: Count of cancel attempts that removed a live wakeup.
@@ -46,7 +44,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.capacity
   brief: Configured live wakeup slot capacity.
@@ -62,7 +59,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.live
   brief: Current number of live wakeups.
@@ -78,7 +74,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.pop.due
   brief: Count of wakeups popped for delivery to the processor.
@@ -94,7 +89,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.set.error_capacity
   brief: Count of set attempts rejected because the live-slot capacity was full.
@@ -110,7 +104,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.set.error_shutdown
   brief: Count of set attempts rejected after shutdown was latched.
@@ -126,7 +119,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.set.inserted
   brief: Count of newly inserted wakeups.
@@ -142,7 +134,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.set.replaced
   brief: Count of wakeups that replaced an existing live slot.
@@ -158,7 +149,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler
 - name: node.local_wakeup.scheduler.shutdown.cleared
   brief: Count of live wakeups dropped when shutdown was latched.
@@ -174,5 +164,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: node.local_wakeup.scheduler

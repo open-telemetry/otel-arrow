@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics
       availability: feature = "host-metrics"
 - name: receiver.host_metrics.families.scraped
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics
       availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrape.lag.ns
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics
       availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.skipped
@@ -65,7 +62,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics
       availability: feature = "host-metrics"
 - name: receiver.host_metrics.scrapes.started
@@ -82,6 +78,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics
       availability: feature = "host-metrics"

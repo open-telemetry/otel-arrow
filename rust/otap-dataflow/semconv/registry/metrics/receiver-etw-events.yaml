@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.etw.events
       availability: all (feature = "etw" , target_os = "windows")
 - name: receiver.etw.events.received
@@ -38,6 +37,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.etw.events
       availability: all (feature = "etw" , target_os = "windows")

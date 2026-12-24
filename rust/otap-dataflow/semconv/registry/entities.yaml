@@ -91,107 +91,32 @@ entities:
       parent_entities:
       - otap.extension.scope
 - type: otap.node
-  brief: An OTAP Dataflow node telemetry entity.
+  brief: A node of a pipeline instance.
   stability: development
   requirement_level: recommended
   identity:
   - ref: core.id
-  - ref: deployment.generation
+  - ref: custom
   - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
+  - ref: numa_node.id
   - ref: pipeline.id
+  - ref: pipeline.uid
+  - ref: pipeline_group.id
+  - ref: pipeline_instance.deployment_generation
   description:
-  - ref: node.type
+  - ref: node.kind
     requirement_level: required
   - ref: node.urn
     requirement_level: required
   annotations:
     otap_dataflow:
-      scope_descriptor: node.attrs
+      scope_descriptor: node
       rust:
         package: otel-arrow-dfe-engine
-        type: NodeAttributeSet
-        source: crates/engine/src/attributes.rs
+        type: Node
+        source: crates/engine/src/entities.rs
       parent_entities:
-      - otap.pipeline
-- type: otap.node.custom
-  brief: An OTAP Dataflow node custom telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: custom
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.custom.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: NodeWithCustomAttributeSet
-        source: crates/engine/src/attributes.rs
-      scope_variant_of: otap.node
-      dynamic_identity: true
-- type: otap.node.topic
-  brief: An OTAP Dataflow node topic telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: topic
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.topic.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: NodeWithTopicAttributeSet
-        source: crates/engine/src/attributes.rs
-      scope_variant_of: otap.node
-- type: otap.node.custom.topic
-  brief: An OTAP Dataflow node custom topic telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: custom
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: topic
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.custom.topic.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: NodeWithCustomTopicAttributeSet
-        source: crates/engine/src/attributes.rs
-      scope_variant_of: otap.node.custom
+      - otap.pipeline_instance
       dynamic_identity: true
 - type: otap.node.channel
   brief: An OTAP Dataflow node channel telemetry entity.
@@ -360,55 +285,3 @@ entities:
         source: crates/engine/src/attributes.rs
       scope_variant_of: otap.node.channel
       dynamic_identity: true
-- type: otap.node.custom.protocol
-  brief: A receiver node scoped to a transport protocol with user-defined telemetry attributes.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: custom
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: protocol
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.custom.protocol.attrs
-      rust:
-        package: otel-arrow-dfe-core-nodes
-        type: NodeWithCustomProtocolAttributeSet
-        source: crates/core-nodes/src/receivers/syslog_cef_receiver/mod.rs
-      scope_variant_of: otap.node.custom
-      dynamic_identity: true
-- type: otap.node.protocol
-  brief: A receiver node scoped to a transport protocol.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: protocol
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.protocol.attrs
-      rust:
-        package: otel-arrow-dfe-core-nodes
-        type: NodeWithProtocolAttributeSet
-        source: crates/core-nodes/src/receivers/syslog_cef_receiver/mod.rs
-      scope_variant_of: otap.node

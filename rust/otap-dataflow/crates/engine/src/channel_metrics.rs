@@ -7,7 +7,7 @@
 //! using channel endpoint attributes and can be correlated using `channel.id`
 //! and `channel.kind`.
 
-use crate::attributes::ChannelKind;
+use crate::attributes::{ChannelKind, PortAttributes};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_telemetry::attributes::AttributeEnum as _;
 use otel_arrow_dfe_telemetry::common_attributes::{
@@ -156,8 +156,7 @@ pub(crate) struct ControlChannelReceiverMetrics {
 }
 
 /// Ack/nack metrics for input messages, owned exclusively by the runtime control manager.
-/// Registered under the input channel entity key so they share the same
-/// channel attributes as the transport metrics.
+/// Registered on the node, once however many channels it reads from.
 #[metric_set(
     name = "node.input",
     measurement_attributes = SignalOutcomeAttributes
@@ -170,6 +169,9 @@ pub struct NodeInputMetrics {
 }
 
 /// Ack/nack completion duration associated with one node boundary.
+///
+/// Registered on the node. Receivers register it once per output port, with
+/// [`PortAttributes`], because they have no input.
 #[metric_set(
     name = "node.completion",
     measurement_attributes = SignalOutcomeAttributes
@@ -182,7 +184,7 @@ pub struct NodeCompletionMetrics {
     pub duration: HistogramNormal,
 }
 
-/// Optional per-signal item metrics for a node input channel.
+/// Optional per-signal item metrics for the input of a node.
 #[metric_set(
     name = "node.input",
     measurement_attributes = SignalOutcomeAttributes
@@ -194,7 +196,7 @@ pub struct NodeInputItemMetrics {
     pub items: Counter<u64>,
 }
 
-/// Optional per-signal logical payload-size metrics for a node input channel.
+/// Optional per-signal logical payload-size metrics for the input of a node.
 #[metric_set(
     name = "node.input",
     measurement_attributes = SignalOutcomeAttributes
@@ -207,10 +209,10 @@ pub struct NodeInputSizeMetrics {
 }
 
 /// Ack/nack metrics for output messages, owned exclusively by the runtime control manager.
-/// Registered under the output channel entity key so they share the same
-/// channel attributes as the transport metrics.
+/// Registered on the node, once per output port.
 #[metric_set(
     name = "node.output",
+    registration_attributes = PortAttributes,
     measurement_attributes = SignalOutcomeAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -220,9 +222,10 @@ pub struct NodeOutputMetrics {
     pub messages: Counter<u64>,
 }
 
-/// Optional per-signal item metrics for a node output channel.
+/// Optional per-signal item metrics for a node output port.
 #[metric_set(
     name = "node.output",
+    registration_attributes = PortAttributes,
     measurement_attributes = SignalOutcomeAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -232,9 +235,10 @@ pub struct NodeOutputItemMetrics {
     pub items: Counter<u64>,
 }
 
-/// Optional per-signal logical payload-size metrics for a node output channel.
+/// Optional per-signal logical payload-size metrics for a node output port.
 #[metric_set(
     name = "node.output",
+    registration_attributes = PortAttributes,
     measurement_attributes = SignalOutcomeAttributes
 )]
 #[derive(Debug, Default, Clone)]

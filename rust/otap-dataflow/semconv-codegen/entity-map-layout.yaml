@@ -8,15 +8,10 @@ params:
   - {type: otap.controller_extension, accent: context, x: 890, y: 269}
   - {type: otap.pipeline, accent: core, x: 402, y: 372}
   - {type: otap.runtime, accent: core, x: 646, y: 372}
-  - {type: otap.extension.scope, accent: extension, x: 36, y: 475}
-  - {type: otap.node, accent: node, x: 524, y: 475}
-  - {type: otap.flow, accent: context, x: 1012, y: 475}
-  - {type: otap.extension, accent: extension, x: 36, y: 578}
-  - {type: otap.node.custom, accent: node, x: 280, y: 578}
-  - {type: otap.node.topic, accent: node, x: 524, y: 578}
-  - {type: otap.node.channel, accent: node, x: 768, y: 578}
-  - {type: otap.node.protocol, accent: node, x: 1012, y: 578}
-  - {type: otap.extension.channel, accent: extension, x: 36, y: 681}
-  - {type: otap.node.custom.topic, accent: node, x: 280, y: 681}
-  - {type: otap.node.custom.protocol, accent: node, x: 524, y: 681}
-  - {type: otap.node.channel.custom, accent: node, x: 768, y: 681}
+  - {type: otap.node, accent: node, x: 890, y: 372}
+  - {type: otap.extension.scope, accent: extension, x: 280, y: 475}
+  - {type: otap.flow, accent: context, x: 524, y: 475}
+  - {type: otap.node.channel, accent: node, x: 890, y: 475}
+  - {type: otap.extension, accent: extension, x: 280, y: 578}
+  - {type: otap.node.channel.custom, accent: node, x: 890, y: 578}
+  - {type: otap.extension.channel, accent: extension, x: 280, y: 681}

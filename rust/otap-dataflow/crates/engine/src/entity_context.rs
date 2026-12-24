@@ -538,10 +538,6 @@ impl NodeTelemetryHandle {
         self.entity.track_metric_set(metrics_key);
     }
 
-    pub(crate) fn track_entity(&self, entity_key: EntityKey) {
-        self.entity.track_entity(entity_key);
-    }
-
     pub(crate) fn set_input_channel_key(&self, key: EntityKey) {
         let mut state = self.channels.borrow_mut();
         debug_assert!(

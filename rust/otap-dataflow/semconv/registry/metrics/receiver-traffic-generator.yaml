@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.completion.pending
   brief: Number of subscribed batches waiting for Ack/Nack completion.
@@ -30,7 +29,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.smooth.batch_interval
   brief: Smooth-mode configured interval between batches.
@@ -46,7 +44,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
       rust:
         field: smooth_batch_interval_ns
@@ -64,7 +61,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
       rust:
         field: smooth_batch_tick_lateness_duration_s
@@ -82,7 +78,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.smooth.late_remaining_items
   brief: Number of signal items remaining when smooth mode detects that a run is late.
@@ -98,7 +93,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.smooth.payload_generate_duration
   brief: Wall-clock time spent generating or cloning one smooth-mode payload.
@@ -114,7 +108,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
       rust:
         field: smooth_payload_generate_duration_s
@@ -133,7 +126,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
       rust:
         field: smooth_payload_send_duration_s
@@ -152,7 +144,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.smooth.runs_started
   brief: Number of smooth-mode production runs started.
@@ -168,7 +159,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator
 - name: receiver.traffic_generator.smooth.schedule_deadline_misses
   brief: Number of times smooth mode detects a missed scheduling boundary.
@@ -184,5 +174,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator

@@ -4,20 +4,13 @@
 //! Metrics for the fan-out processor.
 
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_engine::context::PipelineContext;
+use otel_arrow_dfe_engine::context::{PipelineContext, PortAttributes};
 use otel_arrow_dfe_telemetry::common_attributes::SignalAttributes;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
-
-/// Fixed destination context for fan-out timeout metrics.
-#[attribute_set(item, registration)]
-#[derive(Debug, Clone)]
-struct DestinationAttributes {
-    destination: String,
-}
+use otel_arrow_dfe_telemetry_macros::metric_set;
 
 #[metric_set(name = "processor.fanout")]
 #[derive(Debug, Default, Clone)]
@@ -38,7 +31,7 @@ struct FanoutOperationalMetrics {
 
 #[metric_set(
     name = "processor.fanout",
-    registration_attributes = DestinationAttributes,
+    registration_attributes = PortAttributes,
     measurement_attributes = SignalAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -65,8 +58,8 @@ impl FanoutMetrics {
         operational.max_inflight_config.set(max_inflight as u64);
         let timeouts = destinations
             .into_iter()
-            .map(|destination| {
-                FanoutTimeoutMetrics::register(pipeline_ctx, &DestinationAttributes { destination })
+            .map(|port_id| {
+                FanoutTimeoutMetrics::register(pipeline_ctx, &PortAttributes { port_id })
             })
             .collect();
         Self {
@@ -105,5 +98,35 @@ impl FanoutMetrics {
             reporter.report_measurement(timeouts)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: a fan-out processor with two destinations registers its metric sets.
+    /// Guarantees: timeouts are reported once per destination, under its output port id.
+    #[test]
+    fn timeouts_are_reported_per_output_port() {
+        let (pipeline_ctx, registry) = otel_arrow_dfe_engine::testing::test_pipeline_ctx();
+        let _metrics =
+            FanoutMetrics::register(&pipeline_ctx, 0, ["primary".into(), "backup".into()]);
+
+        let mut ports = Vec::new();
+        registry.visit_current_metrics_with_item_attrs(
+            |_, _, attributes, _| {
+                ports.extend(
+                    attributes
+                        .iter()
+                        .filter(|(key, _)| *key == "port.id")
+                        .map(|(_, port)| port.to_string()),
+                );
+            },
+            true,
+        );
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports, ["backup", "primary"]);
     }
 }

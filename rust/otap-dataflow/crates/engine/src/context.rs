@@ -7,12 +7,13 @@ use crate::Interests;
 use crate::attributes::{
     ChannelImplementation, ChannelKind, ChannelMode, ChannelType, CustomAttributeSet,
     EngineAttributeSet, ExtensionAttributeSet, ExtensionChannelAttributeSet,
-    ExtensionScopeAttributeSet, NodeChannelAttributeSet, NodeWithCustomChannelAttributeSet,
-    NodeWithCustomTopicAttributeSet, NodeWithTopicAttributeSet, PipelineAttributeSet,
-    config_map_to_telemetry,
+    ExtensionScopeAttributeSet, NodeAttributeSet, NodeChannelAttributeSet,
+    NodeWithCustomChannelAttributeSet, PipelineAttributeSet, config_map_to_telemetry,
 };
-pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::entities::{Core, Engine, InstanceEntities, InstanceOwner, NumaNode, PipelineInstance};
+pub use crate::attributes::{PortAttributes, TopicAttributes};
+use crate::entities::{
+    Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineInstance,
+};
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
     EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
@@ -30,7 +31,10 @@ use otel_arrow_dfe_config::{
     NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey,
 };
 use otel_arrow_dfe_telemetry::InternalTelemetrySettings;
-use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, CapturedAttributes};
+use otel_arrow_dfe_telemetry::attributes::{
+    AttributeSetHandler, AttributeValue, CapturedAttributes,
+};
+use otel_arrow_dfe_telemetry::entity::ScopeAttribute;
 use otel_arrow_dfe_telemetry::metrics::MetricSetRegistrar;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
@@ -247,6 +251,7 @@ pub struct PipelineContext {
 ///
 /// Channel-owned metric sets use this when their scope is an input or output
 /// channel rather than the node entity selected by [`PipelineContext`] itself.
+#[derive(Clone)]
 pub struct EntityMetricSetRegistrar<'a> {
     pipeline_context: &'a PipelineContext,
     /// The node entity selected by the context if `None`.
@@ -791,35 +796,6 @@ impl PipelineContext {
         }
     }
 
-    /// Returns a registrar for metric sets scoped by an additional `topic` attribute.
-    #[must_use]
-    pub fn metric_set_registrar_with_topic(
-        &self,
-        topic: Cow<'static, str>,
-    ) -> EntityMetricSetRegistrar<'_> {
-        let entity_key = self.register_topic_entity(topic);
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_entity(entity_key);
-        }
-        self.metric_set_registrar_for_entity(entity_key)
-    }
-
-    /// Registers an entity and tracks it for cleanup with the current node, if present.
-    #[must_use]
-    pub fn register_entity(
-        &self,
-        attributes: impl AttributeSetHandler + Send + Sync + 'static,
-    ) -> EntityKey {
-        let entity_key = self
-            .controller_context
-            .telemetry_registry_handle
-            .register_entity(attributes);
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_entity(entity_key);
-        }
-        entity_key
-    }
-
     /// Shared entity-resolution skeleton for the `register_*_metrics` family.
     ///
     /// Resolves the current node's telemetry scope in priority order -- active node
@@ -829,8 +805,8 @@ impl PipelineContext {
     /// unregistered as part of node cleanup.
     ///
     /// Tests often construct nodes directly without the engine's entity scoping, so a
-    /// final fallback registers the set against this context's own attribute set (test
-    /// builds only); production builds panic.
+    /// final fallback registers the set on a node entity of its own (test builds only);
+    /// production builds panic.
     fn register_scoped_metrics<R>(
         &self,
         for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
@@ -859,24 +835,6 @@ impl PipelineContext {
                     "node entity key not set; ensure node entity is registered and instrumented"
                 );
             }
-        }
-    }
-
-    fn register_topic_entity(&self, topic: Cow<'static, str>) -> EntityKey {
-        if self.node_telemetry_attrs.is_empty() {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(NodeWithTopicAttributeSet {
-                    node_attrs: self.node_attribute_set(),
-                    topic,
-                })
-        } else {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(NodeWithCustomTopicAttributeSet {
-                    node_custom_attrs: self.node_with_custom_attribute_set(),
-                    topic,
-                })
         }
     }
 
@@ -921,22 +879,47 @@ impl PipelineContext {
         )
     }
 
-    /// Registers the node entity for this context.
+    /// Registers the `node` entity for this context, as a part of its pipeline instance.
     ///
-    /// If the node has custom telemetry attributes configured, they are included
-    /// in the entity registration. Otherwise, only the base node attributes are used,
-    /// keeping telemetry output clean for nodes without custom attributes.
+    /// Every call creates a new entity, which the caller has to release. The attributes
+    /// that the user configured for the node are in the `custom` map of its scope. The
+    /// map is left out if there are none.
+    ///
+    /// Tests often create nodes without launching an instance, so test builds register
+    /// an instance for the node if there is none. It is released with the node.
+    ///
+    /// # Panics
+    ///
+    /// Panics in production builds if the instance is not registered.
     #[must_use]
     pub fn register_node_entity(&self) -> EntityKey {
-        if self.node_telemetry_attrs.is_empty() {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(self.node_attribute_set())
-        } else {
-            self.controller_context
-                .telemetry_registry_handle
-                .register_entity(self.node_with_custom_attribute_set())
-        }
+        #[cfg(any(test, feature = "test-utils"))]
+        let (instance, _test_instance) = match self.instance_entities {
+            Some(entities) => (entities, None),
+            None => {
+                let owner = crate::testing::register_test_instance(&mut self.clone());
+                (owner.entities(), Some(owner))
+            }
+        };
+        #[cfg(not(any(test, feature = "test-utils")))]
+        let instance = self.instance_entities();
+
+        let custom = (!self.node_telemetry_attrs.is_empty()).then(|| ScopeAttribute {
+            key: "custom",
+            brief: "Custom user-defined attributes",
+            value: AttributeValue::Map(config_map_to_telemetry(&self.node_telemetry_attrs)),
+        });
+        self.controller_context
+            .telemetry_registry_handle
+            .register_typed_entity(
+                Node {
+                    id: self.node_id.to_string(),
+                    urn: self.node_urn.to_string(),
+                    kind: self.node_kind,
+                    pipeline_instance: instance.instance,
+                },
+                custom.as_slice(),
+            )
     }
 
     fn engine_attribute_set(&self) -> EngineAttributeSet {
@@ -959,31 +942,12 @@ impl PipelineContext {
 
     /// Returns the node attribute set for the current node context.
     #[must_use]
-    pub fn node_attribute_set(&self) -> NodeAttributeSet {
+    fn node_attribute_set(&self) -> NodeAttributeSet {
         NodeAttributeSet {
             pipeline_attrs: self.pipeline_attribute_set(),
             node_id: self.node_id.clone(),
             node_urn: self.node_urn.clone().into(),
             node_type: self.node_kind.into(),
-        }
-    }
-
-    /// Returns whether the node has custom telemetry identity attributes.
-    #[must_use]
-    pub fn has_custom_node_attributes(&self) -> bool {
-        !self.node_telemetry_attrs.is_empty()
-    }
-
-    /// Returns the node attribute set extended with custom telemetry attributes.
-    ///
-    /// Only used when the node has non-empty `entity.extend.identity_attributes` configured.
-    #[must_use]
-    pub fn node_with_custom_attribute_set(&self) -> NodeWithCustomAttributeSet {
-        NodeWithCustomAttributeSet {
-            node_attrs: self.node_attribute_set(),
-            custom_attrs: CustomAttributeSet::new(config_map_to_telemetry(
-                &self.node_telemetry_attrs,
-            )),
         }
     }
 
@@ -1580,140 +1544,51 @@ mod tests {
         );
     }
 
-    fn register_test_topic(ctx: &PipelineContext) -> EntityKey {
-        ctx.register_topic_entity(Cow::Borrowed("test-topic"))
-    }
-
-    /// Scenario: a node configured with `entity.extend.identity_attributes` registers a topic entity.
-    /// Guarantees: the topic entity carries the configured custom attributes along with the topic name.
+    /// Scenario: two nodes of an instance are registered, one with custom attributes, and
+    /// their guards are dropped one after the other.
+    /// Guarantees: each is its own entity in the scope of the instance, the custom attributes
+    /// are in the `custom` map of only the node that has them, and dropping a guard releases
+    /// its node and nothing else.
     #[test]
-    fn register_topic_entity_includes_custom_attributes() {
+    fn node_entities_have_custom_attributes_and_are_released_with_their_guard() {
+        use crate::entity_context::{NodeTelemetryGuard, NodeTelemetryHandle};
+
         let registry = TelemetryRegistryHandle::new();
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
+        let mut plain = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
+        let _instance = crate::testing::register_test_instance(&mut plain);
+        let mut custom = plain.clone();
+        let _ = custom.node_telemetry_attrs.insert(
             "custom.identity.foo".to_string(),
             TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
         );
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let key = register_test_topic(&ctx);
+        let before = registry.entity_count();
 
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("topic entity registered");
-
-        assert_eq!(schema, "node.custom.topic.attrs");
-        assert!(
-            rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from topic entity: {rendered}"
-        );
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
-    }
-
-    /// Scenario: a node with no `entity.extend.identity_attributes` registers a topic entity.
-    /// Guarantees: the entity stays on the plain topic schema and emits no empty
-    /// `custom={}` attribute.
-    #[test]
-    fn register_topic_entity_omits_empty_custom_attributes() {
-        let registry = TelemetryRegistryHandle::new();
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let key = register_test_topic(&ctx);
-
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("topic entity registered");
-
-        assert_eq!(schema, "node.topic.attrs");
-        assert!(
-            !rendered.contains("custom="),
-            "nodes without custom attributes must not emit a custom attribute: {rendered}"
-        );
-    }
-
-    /// Scenario: a node registers a measurement metric set through a topic registrar.
-    /// Guarantees: the registered measurement set links to the topic entity, preserving
-    /// topic, node, and custom identity attributes when configured, and omitting empty custom attributes when not.
-    #[test]
-    fn topic_metric_registrar_links_entity_with_and_without_custom_attrs() {
-        use crate::flow_metrics::FlowInputMessageMetrics;
-
-        // Without custom attributes
-        let registry = TelemetryRegistryHandle::new();
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
-        let metrics = FlowInputMessageMetrics::register(&registrar);
-        let key = metrics.entity_key();
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("measurement set entity registered without custom attrs");
-        assert_eq!(schema, "node.topic.attrs");
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
-        assert!(
-            !rendered.contains("custom="),
-            "nodes without custom attributes must not emit a custom attribute: {rendered}"
-        );
-
-        // With custom attributes
-        let registry = TelemetryRegistryHandle::new();
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
-            "custom.identity.foo".to_string(),
-            TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
-        );
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let registrar = ctx.metric_set_registrar_with_topic(Cow::Borrowed("test-topic"));
-        let metrics = FlowInputMessageMetrics::register(&registrar);
-        let key = metrics.entity_key();
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("measurement set entity registered with custom attrs");
-        assert_eq!(schema, "node.custom.topic.attrs");
-        assert!(
-            rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from topic entity: {rendered}"
-        );
-        assert!(
-            rendered.contains("topic=test-topic") && rendered.contains("node.id=test-node"),
-            "base topic attributes must be preserved: {rendered}"
-        );
-    }
-
-    /// Scenario: a node registers an arbitrary child entity and metric set through generic APIs.
-    /// Guarantees: node cleanup unregisters both the child entity and its entity-bound metric set.
-    #[test]
-    fn generic_entity_registration_tracks_node_cleanup() {
-        use crate::entity_context::{
-            NodeTelemetryGuard, NodeTelemetryHandle, with_node_telemetry_handle,
+        let register = |ctx: &PipelineContext| {
+            let key = ctx.register_node_entity();
+            let (schema, rendered) = registry
+                .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
+                .expect("node entity registered");
+            assert_eq!(schema, "node");
+            assert!(
+                rendered.contains("node.id=test-node") && rendered.contains("pipeline.uid="),
+                "node and instance attributes missing: {rendered}"
+            );
+            let guard = NodeTelemetryGuard::new(NodeTelemetryHandle::new(registry.clone(), key));
+            (guard, rendered)
         };
-        use crate::flow_metrics::FlowInputMessageMetrics;
+        let (plain_guard, plain_scope) = register(&plain);
+        let (custom_guard, custom_scope) = register(&custom);
+        assert!(!plain_scope.contains("custom"), "{plain_scope}");
+        assert!(
+            custom_scope.contains("custom={custom.identity.foo=bar}"),
+            "{custom_scope}"
+        );
 
-        let registry = TelemetryRegistryHandle::new();
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let node_entity = ctx.register_node_entity();
-        let handle = NodeTelemetryHandle::new(registry.clone(), node_entity);
-        let guard = NodeTelemetryGuard::new(handle.clone());
-
-        with_node_telemetry_handle(handle, || {
-            let child_entity = ctx.register_entity(NodeWithTopicAttributeSet {
-                node_attrs: ctx.node_attribute_set(),
-                topic: Cow::Borrowed("child"),
-            });
-            let registrar = ctx.metric_set_registrar_for_entity(child_entity);
-            let _metrics = FlowInputMessageMetrics::register(&registrar);
-        });
-
-        assert_eq!(registry.entity_count(), 2);
-        assert_eq!(registry.metric_set_count(), 1);
-
-        drop(guard);
-
-        assert_eq!(registry.entity_count(), 0);
-        assert_eq!(registry.metric_set_count(), 0);
+        assert_eq!(registry.entity_count(), before + 2);
+        drop(plain_guard);
+        assert_eq!(registry.entity_count(), before + 1);
+        drop(custom_guard);
+        assert_eq!(registry.entity_count(), before);
     }
 
     /// Scenario: metric sets with and without their own registration attributes are
@@ -1811,7 +1686,7 @@ mod tests {
 
         drop(guard);
         assert_eq!(registry.metric_set_count(), 0);
-        assert_eq!(registry.entity_count(), 0);
+        assert!(registry.visit_entity(node_entity, |_| ()).is_none());
     }
 
     /// Scenario: pipelines are launched on cores with gaps between their ids, twice on one

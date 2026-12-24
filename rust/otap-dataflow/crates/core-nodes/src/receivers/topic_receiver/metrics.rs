@@ -5,7 +5,7 @@
 
 use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_engine::Interests;
-use otel_arrow_dfe_engine::context::PipelineContext;
+use otel_arrow_dfe_engine::context::{PipelineContext, TopicAttributes};
 use otel_arrow_dfe_otap::metrics::ReceiverMetrics;
 use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, HistogramNormal, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::{
@@ -197,7 +197,9 @@ impl TopicReceiverMetrics {
     /// Registers topic receiver metric sets for a pipeline node.
     #[must_use]
     pub fn register(pipeline_ctx: &PipelineContext, topic_name: String) -> Self {
-        let registrar = pipeline_ctx.metric_set_registrar_with_topic(topic_name.into());
+        let registrar = pipeline_ctx
+            .metric_set_registrar()
+            .with_attributes(&TopicAttributes { topic: topic_name });
         let interests = pipeline_ctx.node_interests();
         let duration_distribution = pipeline_ctx.node_duration_distribution();
         Self {
@@ -463,5 +465,32 @@ mod tests {
                 .iter()
                 .any(|snapshot| { snapshot.descriptor().name == "receiver.topic" })
         );
+    }
+
+    /// Scenario: the node registers its metric sets for a configured topic.
+    /// Guarantees: every set carries `topic` on its data points, and none in its scope.
+    #[test]
+    fn metric_sets_carry_the_topic_on_data_points() {
+        let (pipeline_ctx, registry) = test_pipeline_ctx_with_interests(
+            Interests::NODE_OUTPUT_METRICS | Interests::NODE_LOCAL_DURATION,
+        );
+        let _metrics = TopicReceiverMetrics::register(&pipeline_ctx, "raw".to_owned());
+
+        let mut sets = 0;
+        registry.visit_current_metrics_with_item_attrs(
+            |descriptor, scope, attributes, _| {
+                sets += 1;
+                assert!(!scope.attributes_to_string().contains("topic"));
+                assert!(
+                    attributes
+                        .iter()
+                        .any(|(key, value)| *key == "topic" && *value == "raw"),
+                    "{} has no topic",
+                    descriptor.name
+                );
+            },
+            true,
+        );
+        assert!(sets > 0);
     }
 }

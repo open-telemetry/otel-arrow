@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.journald.output
       availability: feature = "journald"
 - name: receiver.journald.output.dropped.fields
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.journald.output
       availability: feature = "journald"
 - name: receiver.journald.output.records
@@ -48,6 +46,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.journald.output
       availability: feature = "journald"

@@ -21,7 +21,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.transform
       availability: feature = "transform"
 - name: processor.transform.operations
@@ -45,6 +44,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.transform
       availability: feature = "transform"

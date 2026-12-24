@@ -38,24 +38,25 @@ standard `attributes` field instead. A scope's complete static key set is the
 union of its entity's `identity` and `description` attributes for non-resource
 entities. The engine resource alone carries `service.instance.id`: it provides
 context for a node but is not a node scope attribute. For example,
-`node.id` identifies a node within its execution context; `node.type` and
+`node.id` identifies a node within its execution context; `node.kind` and
 `node.urn` describe what kind of node it is. Both are required on the wire.
 Reading only `identity` does not reconstruct the complete scope.
 
 Two project annotations describe relationships between **types** of scope:
 `otap_dataflow.parent_entities` gives the enclosing scope context, while
-`otap_dataflow.scope_variant_of` names the scope extended by a custom, topic,
-or protocol variant. A variant is not a child runtime entity.
+`otap_dataflow.scope_variant_of` names the scope extended by a custom
+variant. A variant is not a child runtime entity.
 
 The [entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/pull/4798)
 proposes reporting logical entities and their running instances. Today's
-`otap.pipeline` is the scope that node, channel, flow, and extension signals
-extend. It describes a pipeline execution (including generation and core), not a
-logical pipeline across deployments. Signals of the execution itself belong to
-`otap.pipeline_instance` and `otap.runtime`. Likewise, `otap.node.channel`
-describes one node's channel endpoint, not a standalone channel or a connection
-to another endpoint. These conventions describe emitted telemetry; they do
-not declare runtime UIDs, lifecycle events, or live topology edges.
+`otap.pipeline` is the scope that channel, flow, and extension signals extend.
+It describes a pipeline execution (including generation and core), not a logical
+pipeline across deployments. Signals of the execution itself belong to
+`otap.pipeline_instance` and `otap.runtime`, and `otap.node` is part of the
+former. Likewise, `otap.node.channel` describes one node's channel endpoint, not
+a standalone channel or a connection to another endpoint. These conventions
+describe emitted telemetry; they do not declare runtime UIDs, lifecycle events,
+or live topology edges.
 
 Metrics use `<metric_set>.<instrument_name>` as their canonical convention name.
 Each metric records only its numeric `code_generation.metric_value_type`, its

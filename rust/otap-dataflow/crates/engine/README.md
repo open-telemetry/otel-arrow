@@ -725,7 +725,7 @@ questions:
 | Engine   | numa_node_id        | integer | NUMA node identifier.                                        |
 | Pipeline | pipeline_id         | string  | Pipeline identifier.                                         |
 | Node     | node_id             | string  | Node unique identifier (in scope of the pipeline).           |
-| Node     | node_type           | string  | Node type (e.g. "receiver", "processor", "exporter").        |
+| Node     | node_kind           | string  | Node kind (e.g. "receiver", "processor", "exporter").        |
 <!-- markdownlint-enable MD013 -->
 
 ### Drain Lifecycle Events

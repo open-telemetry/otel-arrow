@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.otap.batches
       availability: feature = "otap"
 - name: receiver.otap.batches.payload.size
@@ -37,7 +36,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.otap.batches
       availability: feature = "otap"
 - name: receiver.otap.batches.started
@@ -57,6 +55,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.otap.batches
       availability: feature = "otap"

@@ -19,6 +19,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_data_explorer
       availability: feature = "azure-data-explorer"

@@ -533,7 +533,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -592,7 +591,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -616,7 +614,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1244,7 +1241,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1281,7 +1277,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1324,7 +1319,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1354,7 +1348,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1409,7 +1402,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1441,7 +1433,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1471,7 +1462,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1495,7 +1485,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1519,7 +1508,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1553,7 +1541,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1578,7 +1565,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-controller
@@ -1602,7 +1588,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1623,7 +1608,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1647,7 +1631,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1673,7 +1656,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-otap
@@ -1700,7 +1682,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1726,7 +1707,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel-arrow-dfe-otap
@@ -1753,7 +1733,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1777,7 +1756,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1805,7 +1783,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1831,7 +1808,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main
@@ -1855,7 +1831,6 @@ events:
       - otap.engine
       - otap.pipeline_instance
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.controller.main

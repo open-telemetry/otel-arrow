@@ -102,7 +102,7 @@ Attributes:
 - `pipeline_instance.deployment_generation`: Deployment generation of the running
   instance.
 
-Node, channel, flow, and pipeline extension signals still use `numa.node.id`,
+Channel, flow, and pipeline extension signals still use `numa.node.id`,
 `pipeline.group.id`, and `deployment.generation`, and have no `pipeline.uid`.
 
 ### Node
@@ -117,7 +117,13 @@ Attributes:
 
 - `node.id`: Node unique identifier (in scope of the pipeline).
 - `node.urn`: Node plugin URN.
-- `node.type`: Node type (e.g. "receiver", "processor", "exporter").
+- `node.kind`: Node kind ("receiver", "processor", or "exporter"). Channel
+  signals still report it as `node.type`.
+- `custom`: Map of the attributes that the user configured for the node. Left out
+  if there are none.
+
+Metrics that measure one output port of a node have its id in the `port.id` data
+point attribute.
 
 The tracing target and exported `InstrumentationScope.name` identify the static
 component type that produced an event. They do not identify a configured node

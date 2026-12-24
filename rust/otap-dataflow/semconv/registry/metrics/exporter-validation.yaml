@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.validation
       rust:
         field: failed_checks
@@ -32,7 +31,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.validation
       rust:
         field: passed_checks
@@ -51,7 +49,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.validation
 - name: exporter.validation.valid
   brief: The value of the last comparison result 0 -> not valid 1 -> valid
@@ -67,5 +64,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.validation

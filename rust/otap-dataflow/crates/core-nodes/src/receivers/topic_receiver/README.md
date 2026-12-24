@@ -93,7 +93,7 @@ sets may also be attached by the pipeline telemetry policy.
 | `receiver.topic.downstream.backpressure.events` | `{event}` | | Number of downstream backpressure events (>= 500ms blocked). |
 | `receiver.topic.downstream.blocked.duration` | `s` | | Distribution of per-message downstream channel waits, using the configured duration tier. |
 
-All receiver metrics include the configured `topic` entity attribute.
+All receiver metrics include the configured `topic` as a data point attribute.
 
 ### Events
 

@@ -19,6 +19,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file.exports
       availability: feature = "file"

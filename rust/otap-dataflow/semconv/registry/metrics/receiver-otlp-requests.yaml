@@ -19,7 +19,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.otlp.requests
 - name: receiver.otlp.requests.rejected
   brief: Number of rejected requests.
@@ -40,7 +39,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.otlp.requests
       rust:
         field: requests

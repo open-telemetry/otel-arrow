@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.retry
 - name: processor.retry.retries.scheduled
   brief: Number of retries successfully scheduled after a downstream refusal.
@@ -36,5 +35,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.retry

@@ -31,5 +31,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.traffic_generator.smooth.payload.sends

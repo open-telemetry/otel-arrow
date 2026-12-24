@@ -311,7 +311,7 @@ fn capture_batch_metrics(
     let mut snapshot = BatchMetricsSnapshot::default();
     registry.visit_current_metrics_with_item_attrs(
         |desc, _attrs, dp_attrs, iter| {
-            if desc.name == "otap.processor.batch" {
+            if desc.name == "processor.batch" {
                 let signal_suffix = dp_attrs
                     .iter()
                     .find(|(k, _)| *k == "signal")

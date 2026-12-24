@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.flushes
   brief: ''
@@ -38,7 +37,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.metrics
   brief: Number of input metric records containing metric data.
@@ -61,7 +59,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.temporal_reaggregation
 - name: processor.temporal_reaggregation.operations
   brief: ''
@@ -80,5 +77,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.temporal_reaggregation

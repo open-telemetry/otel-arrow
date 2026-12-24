@@ -10,6 +10,8 @@ metrics:
   attributes:
   - ref: outcome
     requirement_level: recommended
+  - ref: port.id
+    requirement_level: recommended
   - ref: signal
     requirement_level: recommended
   entity_associations:
@@ -19,8 +21,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
+      - otap.node
       metric_set: node.completion
       rust:
         instrument: HistogramNormal

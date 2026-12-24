@@ -679,7 +679,7 @@ enum FlushReason {
 }
 
 /// Minimal, essential metrics for the batch processor.
-#[metric_set(name = "otap.processor.batch")]
+#[metric_set(name = "processor.batch")]
 #[derive(Debug, Default, Clone)]
 pub struct BatchProcessorMetrics {
     /// Number of flushes triggered by size threshold (all signals)
@@ -2036,13 +2036,10 @@ mod tests {
             "flush output metrics",
             async {
                 loop {
-                    let count = mmsc_metric_summary(
-                        registry,
-                        "otap.processor.batch",
-                        "flush.output.batches",
-                    );
+                    let count =
+                        mmsc_metric_summary(registry, "processor.batch", "flush.output.batches");
                     let size =
-                        mmsc_metric_summary(registry, "otap.processor.batch", "flush.output.bytes");
+                        mmsc_metric_summary(registry, "processor.batch", "flush.output.bytes");
                     if count.0 != 0 && size.0 != 0 {
                         assert_eq!(
                             count,
@@ -3201,11 +3198,7 @@ mod tests {
                 // first input only arms the timer; each subsequent input
                 // size-flushes one batch).
                 assert_eq!(
-                    mmsc_metric_count(
-                        &telemetry_registry,
-                        "otap.processor.batch",
-                        "flush.age.duration"
-                    ),
+                    mmsc_metric_count(&telemetry_registry, "processor.batch", "flush.age.duration"),
                     1,
                     "only the flush of the timer-armed partial batch should use timer age"
                 );
@@ -4477,7 +4470,7 @@ mod tests {
                 assert_eq!(
                     counter_metric_value(
                         &telemetry_registry,
-                        "otap.processor.batch",
+                        "processor.batch",
                         "split.budget.fallbacks"
                     ),
                     1,
@@ -4551,7 +4544,7 @@ mod tests {
                 assert_eq!(
                     counter_metric_value(
                         &telemetry_registry,
-                        "otap.processor.batch",
+                        "processor.batch",
                         "split.budget.fallbacks"
                     ),
                     1,
@@ -4664,7 +4657,7 @@ mod tests {
                 assert_eq!(
                     counter_metric_value(
                         &telemetry_registry,
-                        "otap.processor.batch",
+                        "processor.batch",
                         "split.budget.fallbacks"
                     ),
                     0,
@@ -5540,7 +5533,7 @@ mod tests {
             .validate(move |_| async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert_eq!(
-                    counter_metric_value(&registry, "otap.processor.batch", "passthrough.batches"),
+                    counter_metric_value(&registry, "processor.batch", "passthrough.batches"),
                     1,
                     "only B (in range on arrival) is passed through"
                 );

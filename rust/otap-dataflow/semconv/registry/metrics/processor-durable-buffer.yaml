@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.in.flight
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.read.errors
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.retries.scheduled
@@ -65,7 +62,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.bytes.cap
@@ -82,7 +78,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.bytes.used
@@ -99,7 +94,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.storage.utilization
@@ -116,6 +110,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer
       availability: feature = "durable-buffer"

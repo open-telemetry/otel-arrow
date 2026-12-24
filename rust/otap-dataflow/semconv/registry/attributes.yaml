@@ -519,10 +519,6 @@ attributes:
   type: int
   stability: development
   brief: The deployment_generation value recorded by OTAP Dataflow internal telemetry.
-- key: destination
-  type: string
-  stability: development
-  brief: The destination value recorded by OTAP Dataflow internal telemetry.
 - key: detail
   type: string
   stability: development
@@ -1444,6 +1440,20 @@ attributes:
   type: string
   stability: development
   brief: Node unique identifier (in scope of the pipeline).
+- key: node.kind
+  type:
+    members:
+    - id: receiver
+      value: receiver
+      stability: development
+    - id: processor
+      value: processor
+      stability: development
+    - id: exporter
+      value: exporter
+      stability: development
+  stability: development
+  brief: Kind of the node (`receiver`, `processor`, or `exporter`).
 - key: node.port
   type: string
   stability: development
@@ -1770,6 +1780,10 @@ attributes:
   type: any
   stability: development
   brief: The port value recorded by OTAP Dataflow internal telemetry.
+- key: port.id
+  type: string
+  stability: development
+  brief: Port id.
 - key: post_purge_usage_bytes
   type: int
   stability: development
@@ -2589,7 +2603,7 @@ attributes:
 - key: topic
   type: string
   stability: development
-  brief: Topic name associated with the node metrics.
+  brief: Topic that a topic receiver or exporter is configured for.
 - key: topic.source
   type:
     members:

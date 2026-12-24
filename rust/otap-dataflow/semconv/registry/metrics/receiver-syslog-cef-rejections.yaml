@@ -21,6 +21,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.syslog_cef.rejections
       availability: feature = "syslog-cef"

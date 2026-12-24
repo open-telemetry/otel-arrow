@@ -43,7 +43,8 @@ that point. Leave it out of `by` clauses to aggregate across restarts.
 
 ## Views
 
-The `scope_attributes` of a view selector have to use the new scope attributes.
+The `scope_attributes` of a view selector have to use the new scope attributes,
+and its `scope_name` the new names in [Renamed metrics](#renamed-metrics).
 
 ## Logs
 
