@@ -967,6 +967,16 @@ struct CorrelatedPdata {
     attempt: ExporterAttempt,
 }
 
+fn into_failed_update(
+    pdata: OtapPdata,
+    attempt: ExporterAttempt,
+    error_type: OtapExporterErrorType,
+    permanent: bool,
+) -> PDataMetricsUpdate {
+    let completed = OtapExporterTerminalMetrics::complete_error_attempt(attempt, error_type);
+    PDataMetricsUpdate::Failed(pdata, completed, error_type, permanent)
+}
+
 async fn send_failed_attempt(
     pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
     pdata: OtapPdata,
@@ -974,12 +984,17 @@ async fn send_failed_attempt(
     error_type: OtapExporterErrorType,
     permanent: bool,
 ) {
-    let completed = OtapExporterTerminalMetrics::complete_error_attempt(attempt, error_type);
-    _ = pdata_metrics_tx
-        .send(PDataMetricsUpdate::Failed(
-            pdata, completed, error_type, permanent,
-        ))
-        .await;
+    let update = into_failed_update(pdata, attempt, error_type, permanent);
+    _ = pdata_metrics_tx.send(update).await;
+}
+
+async fn send_failed_updates(
+    pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
+    updates: Vec<PDataMetricsUpdate>,
+) {
+    for update in updates {
+        _ = pdata_metrics_tx.send(update).await;
+    }
 }
 
 fn encode_batch_for_stream(
@@ -1273,44 +1288,40 @@ async fn fail_stream_open_pdata(
         Ok(FirstPdataOutcome::ReportedDirectly) => true,
     };
 
-    let mut drained = false;
+    // Complete all drained attempts before awaiting any channel send so
+    // backpressure on `pdata_metrics_tx` cannot inflate `exporter.attempted.duration`.
+    let mut updates = Vec::new();
     while let Ok(correlated) = correlation_rx.try_recv() {
-        drained = true;
-        send_failed_attempt(
-            pdata_metrics_tx,
+        updates.push(into_failed_update(
             correlated.pdata,
             correlated.attempt,
             error_type,
             false,
-        )
-        .await;
+        ));
     }
-    let fallback_attempt = (!drained && !already_reported)
+    let fallback_attempt = (updates.is_empty() && !already_reported)
         .then(|| first_attempt_slot.lock().take())
         .flatten();
     match fallback_attempt {
         Some(FirstPdataAttempt::Pending(first_attempt)) => {
-            send_failed_attempt(
-                pdata_metrics_tx,
+            updates.push(into_failed_update(
                 first_pdata_fallback,
                 first_attempt,
                 error_type,
                 false,
-            )
-            .await;
+            ));
         }
         Some(FirstPdataAttempt::Completed(orig_error_type, orig_permanent, completed)) => {
-            _ = pdata_metrics_tx
-                .send(PDataMetricsUpdate::Failed(
-                    first_pdata_fallback,
-                    completed,
-                    orig_error_type,
-                    orig_permanent,
-                ))
-                .await;
+            updates.push(PDataMetricsUpdate::Failed(
+                first_pdata_fallback,
+                completed,
+                orig_error_type,
+                orig_permanent,
+            ));
         }
         None => {}
     }
+    send_failed_updates(pdata_metrics_tx, updates).await;
 }
 
 #[allow(tail_expr_drop_order)]
@@ -1582,16 +1593,15 @@ async fn fail_correlated_pdata(
         _ = correlated_by_batch_id.insert(correlated.batch_id, correlated);
     }
 
-    for (_, correlated) in correlated_by_batch_id.drain() {
-        send_failed_attempt(
-            pdata_metrics_tx,
-            correlated.pdata,
-            correlated.attempt,
-            error_type,
-            false,
-        )
-        .await;
-    }
+    // Complete all drained attempts before awaiting any channel send so
+    // backpressure on `pdata_metrics_tx` cannot inflate `exporter.attempted.duration`.
+    let updates: Vec<PDataMetricsUpdate> = correlated_by_batch_id
+        .drain()
+        .map(|(_, correlated)| {
+            into_failed_update(correlated.pdata, correlated.attempt, error_type, false)
+        })
+        .collect();
+    send_failed_updates(pdata_metrics_tx, updates).await;
 }
 
 #[cfg(test)]
