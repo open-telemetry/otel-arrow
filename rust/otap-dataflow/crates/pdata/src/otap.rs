@@ -93,11 +93,7 @@ impl<'a> TryFrom<Cow<'a, OtapArrowRecords>> for DecodedOtapArrowRecords<'a> {
 
     fn try_from(mut records: Cow<'a, OtapArrowRecords>) -> Result<Self> {
         for &payload in records.allowed_payload_types() {
-            let Some(batch) = records.get(payload) else {
-                continue;
-            };
-            if needs_id_decoding(payload, batch) {
-                let decoded = remove_transport_optimized_encodings(payload, batch)?;
+            if let Some(decoded) = records.decoded_batch_for_view(payload)? {
                 records.to_mut().set(payload, decoded)?;
             }
         }
@@ -113,12 +109,16 @@ impl<'a> TryFrom<&'a OtapArrowRecords> for DecodedOtapArrowRecords<'a> {
     }
 }
 
-// Callers with exclusive access can decode in place and lend the result to the view.
+/// Decodes in place. If a later batch fails, earlier batches remain decoded.
 impl<'a> TryFrom<&'a mut OtapArrowRecords> for DecodedOtapArrowRecords<'a> {
     type Error = error::Error;
 
     fn try_from(records: &'a mut OtapArrowRecords) -> Result<Self> {
-        records.decode_transport_optimized_ids()?;
+        for &payload in records.allowed_payload_types() {
+            if let Some(decoded) = records.decoded_batch_for_view(payload)? {
+                records.set(payload, decoded)?;
+            }
+        }
         Ok(Self(Cow::Borrowed(records)))
     }
 }
@@ -130,6 +130,14 @@ impl AsRef<OtapArrowRecords> for DecodedOtapArrowRecords<'_> {
 }
 
 impl OtapArrowRecords {
+    // Views need logical IDs, not rewritten metadata on empty batches.
+    fn decoded_batch_for_view(&self, payload: ArrowPayloadType) -> Result<Option<RecordBatch>> {
+        self.get(payload)
+            .filter(|batch| needs_id_decoding(payload, batch))
+            .map(|batch| remove_transport_optimized_encodings(payload, batch))
+            .transpose()
+    }
+
     /// Set the record batch for the given payload type. The batch is validated
     /// against the OTAP schema spec before storing.
     pub fn set(&mut self, payload_type: ArrowPayloadType, record_batch: RecordBatch) -> Result<()> {
@@ -1338,6 +1346,36 @@ mod test {
             assert!(matches!(decoded.0, Cow::Owned(_)));
             assert_eq!(decoded.as_ref(), &plain);
         }
+    }
+
+    /// Scenario: An encoded attribute batch sits beside plain logs and an empty encoded batch.
+    /// Guarantees: Mutable and shared view preparation replace only the nonempty encoded batch.
+    #[test]
+    fn view_preparation_skips_plain_and_empty_batches() {
+        use ArrowPayloadType::{LogAttrs, Logs, ResourceAttrs};
+        let mut records = crate::testing::round_trip::to_otap_logs(vec![Default::default()]);
+        let attrs = attrs_from_data::<UInt16Type>(
+            vec![(1, "same"), (1, "same")],
+            consts::metadata::encodings::QUASI_DELTA,
+        );
+        records.set(ResourceAttrs, attrs.slice(0, 0)).unwrap();
+        records.set(LogAttrs, attrs.clone()).unwrap();
+        let original = records.clone();
+        let shared = DecodedOtapArrowRecords::try_from(&original).unwrap();
+        let in_place = DecodedOtapArrowRecords::try_from(&mut records).unwrap();
+        for prepared in [shared.as_ref(), in_place.as_ref()] {
+            for payload in [Logs, ResourceAttrs] {
+                assert!(
+                    Arc::ptr_eq(
+                        original.get(payload).unwrap().schema_ref(),
+                        prepared.get(payload).unwrap().schema_ref(),
+                    ),
+                    "unexpected rewrite of {payload:?}"
+                );
+            }
+            assert_ne!(prepared.get(LogAttrs), Some(&attrs));
+        }
+        assert_eq!(shared.as_ref(), in_place.as_ref());
     }
 
     /// Scenario: Only an empty attribute batch carries encoded IDs.

@@ -5225,24 +5225,26 @@ mod test {
     }
 
     /// Scenario: Transport encoding sorts metrics by type.
-    /// Guarantees: The view reproduces the same metric associations as explicit ID decoding.
+    /// Guarantees: Each metric retains its original points, exemplars and attributes.
     #[test]
     fn transport_view_preserves_metric_associations() {
+        use crate::testing::round_trip::decode_metrics;
         use crate::views::otap::OtapMetricsView;
 
         let mut records = encode_metrics_otap_batch(&_generate_metrics_data_all_fields()).unwrap();
+        let mut input = decode_metrics(records.clone());
         records.encode_transport_optimized().unwrap();
-        // Transport sorts by metric type. Compare to explicit decoding of the
-        // same sorted batch, without relaxing the plain-view ordering tests.
-        let read = |records: &OtapArrowRecords| {
-            let decoded = DecodedOtapArrowRecords::try_from(records).unwrap();
-            let view = OtapMetricsView::try_from(&decoded).unwrap();
-            encode_metrics_otap_batch(&view).unwrap()
-        };
-        let mut control = records.clone();
-        control.decode_transport_optimized_ids().unwrap();
-        assert_ne!(records, control);
-        assert_eq!(read(&records), read(&control));
+        let decoded = DecodedOtapArrowRecords::try_from(&records).unwrap();
+        let view = OtapMetricsView::try_from(&decoded).unwrap();
+        let mut output = decode_metrics(encode_metrics_otap_batch(&view).unwrap());
+
+        // Compare to the plain batch, allowing only the metric order to change.
+        for data in [&mut input, &mut output] {
+            data.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        assert_eq!(output, input);
     }
 
     /// Scenario: Multiple spans have distinct event timestamps and link IDs.
