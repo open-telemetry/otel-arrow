@@ -47,8 +47,16 @@ experimental receiver:
 | Setting | Required value | What it means |
 | --- | --- | --- |
 | `follow_symlinks` | `false` | The file itself must not be a symlink. Its parent directory may be a symlink. |
-| `framing.force_flush_period` | `0s` | An unterminated record waits for more input; an idle timer does not flush it. |
 | `rotation.on_truncate` | `fail` | Reading a truncated file as a new stream (`read_new`) is not supported. |
+
+### Idle partial flush
+
+- **`framing.force_flush_period`** (default `0s`): When set to a nonzero
+  whole-millisecond duration strictly less than `rotation.rotate_wait`, an
+  EOF-gated idle timer flushes buffered multiline records and unterminated
+  physical lines after `force_flush_period` of inactivity. If new bytes arrive
+  before the deadline expires, the timer is cancelled and framing continues
+  normally. Leave at `0s` to disable idle flushes.
 
 ### Startup and readiness
 
@@ -164,8 +172,21 @@ receiver; a restart alone does not clear these conditions.
 `file_id` and `failure_reason`, but no source path or log contents. One shared
 warning budget limits admission warnings to at most one per minute per running
 receiver, so additional blocked identities can be suppressed within that interval.
-Checkpoint corruption, required sync failures, and lease-integrity failures
-remain receiver-fatal; they are not converted into per-file quarantine.
+
+If another Filelog receiver in the same process already owns a file, this
+receiver skips that file and checks again on later discovery scans. It
+continues collecting other eligible files.
+
+After the other receiver releases the file, this receiver uses its own
+checkpoint and identity recovery rules. It does not inherit the other
+receiver's position. The configured `start_at` policy applies only if the
+file is new and unrelated to any of this receiver's saved identities.
+
+Filelog reports `filelog.local_locator_conflict` at most once per minute
+per receiver, independently of the admission warnings above. A conflict
+with the receiver's own lease is an invariant failure. It stops the receiver,
+as do lease-registry integrity failures, checkpoint corruption and required
+sync failures. None of these failures results in per-file quarantine.
 
 This containment applies to admission only. Decode failures, truncation,
 rotation, and broader runtime failure containment remain outstanding work.

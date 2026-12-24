@@ -13,8 +13,10 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/protobuf/proto"
 
@@ -256,6 +258,61 @@ func TestProducerConsumerTraces(t *testing.T) {
 				[]json.Marshaler{ptraceotlp.NewExportRequestFromTraces(traces)},
 				[]json.Marshaler{ptraceotlp.NewExportRequestFromTraces(received[0])},
 			)
+		})
+	}
+}
+
+// Scenario: one traces batch holds two resources whose attributes differ only
+// in a value type, or in a string value that contains "," and ":".
+// Guarantees: the round trip keeps two resources, each with its own span and
+// its own attribute values and types.
+func TestProducerConsumerTracesKeepsDistinctResources(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b func(pcommon.Map)
+	}{
+		{"string vs int", func(m pcommon.Map) { m.PutStr("k", "1") }, func(m pcommon.Map) { m.PutInt("k", 1) }},
+		{"bool vs string", func(m pcommon.Map) { m.PutBool("k", true) }, func(m pcommon.Map) { m.PutStr("k", "true") }},
+		{
+			"value with separators vs two attributes",
+			func(m pcommon.Map) { m.PutStr("a", "1,b:2") },
+			func(m pcommon.Map) { m.PutStr("a", "1"); m.PutStr("b", "2") },
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			traces := ptrace.NewTraces()
+			want := map[string]map[string]any{}
+			for i, set := range []func(pcommon.Map){c.a, c.b} {
+				rs := traces.ResourceSpans().AppendEmpty()
+				set(rs.Resource().Attributes())
+				span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				span.SetName(fmt.Sprint("span", i))
+				span.SetTraceID(pcommon.TraceID{1})
+				span.SetSpanID(pcommon.SpanID{byte(i + 1)})
+				want[span.Name()] = rs.Resource().Attributes().AsRaw()
+			}
+
+			producer := NewProducer()
+			defer func() { require.NoError(t, producer.Close()) }()
+			batch, err := producer.BatchArrowRecordsFromTraces(traces)
+			require.NoError(t, err)
+			consumer := NewConsumer()
+			t.Cleanup(func() { require.NoError(t, consumer.Close()) })
+			received, err := consumer.TracesFrom(batch)
+			require.NoError(t, err)
+			require.Len(t, received, 1)
+
+			got := map[string]map[string]any{}
+			for i := 0; i < received[0].ResourceSpans().Len(); i++ {
+				rs := received[0].ResourceSpans().At(i)
+				spans := rs.ScopeSpans().At(0).Spans()
+				for j := 0; j < spans.Len(); j++ {
+					got[spans.At(j).Name()] = rs.Resource().Attributes().AsRaw()
+				}
+			}
+			require.Equal(t, 2, received[0].ResourceSpans().Len())
+			require.Equal(t, want, got)
 		})
 	}
 }

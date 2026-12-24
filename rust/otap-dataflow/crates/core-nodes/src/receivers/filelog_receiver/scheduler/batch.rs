@@ -9,7 +9,7 @@ use super::super::{
     delivery::{BatchView, RetainedBatch},
     metadata::FileMetadataAttributes,
 };
-use super::{CommittedFrontierGuard, Frame, ReaderKey};
+use super::{Frame, ReaderKey};
 use hashbrown::HashMap;
 use std::{rc::Rc, time::Instant};
 
@@ -22,7 +22,7 @@ pub(crate) struct Output {
     pub key: ReaderKey,
     pub epoch: u32,
     pub frame: Frame,
-    pub guard: CommittedFrontierGuard,
+    pub frontier: super::cp::CommittedFrontierWindow,
 }
 
 /// Failure explicitly returns ownership. The scheduler retains this output and
@@ -61,7 +61,8 @@ pub(crate) trait BatchSink {
     fn failed(&self) -> bool {
         false
     }
-    /// Descriptor pressure must resolve an open batch before pinned handles can be reclaimed.
+    /// Descriptor pressure and fail-policy idle completion must resolve an open
+    /// batch before pinned handles are reclaimed or a decode failure halts work.
     fn flush(&mut self) -> Flow {
         Flow::Continue
     }
@@ -259,7 +260,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
             file_id: output.file_id,
             epoch: output.epoch,
             frame: output.frame,
-            guard: output.guard,
+            frontier: output.frontier,
             observed_time_unix_nano: (self.observed_time)(),
             metadata: Rc::clone(&source.metadata),
         };
@@ -282,7 +283,7 @@ impl<C: Fn() -> Instant> BatchSink for Batcher<C> {
                         key,
                         epoch: record.epoch,
                         frame: record.frame,
-                        guard: record.guard,
+                        frontier: record.frontier,
                     },
                 })
             }

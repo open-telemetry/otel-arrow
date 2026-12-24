@@ -3748,8 +3748,9 @@ fn apply_inserts_upserts_and_updates<T: ArrowPrimitiveType>(
                 .map_err(|e| Error::ColumnLengthMismatch { source: e })?;
             existing_id_set.try_populate_from_id_column(&existing_parent_ids)?;
 
-            let mut parent_ids =
-                Vec::with_capacity((parent_id_set.len() - existing_id_set.len()) as usize);
+            let mut parent_ids = Vec::with_capacity(
+                parent_id_set.len().saturating_sub(existing_id_set.len()) as usize,
+            );
             for id in parent_id_set.iter() {
                 if existing_id_set.contains(id) {
                     continue;
@@ -9292,6 +9293,55 @@ mod insert_tests {
             .downcast_dict::<StringArray>()
             .unwrap();
         assert_eq!(vals.value(0), "original_value");
+    }
+
+    /// Scenario: attribute rows reference parent IDs absent from the parent ID column (resources
+    /// with no logs, #5147), so attrs parents outnumber the parent batch's IDs.
+    /// Guarantees: insert does not underflow; it keeps existing values and inserts only for
+    /// populated parents that lack the key.
+    #[test]
+    fn test_insert_with_attrs_for_parents_missing_from_id_column() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+        ]));
+        let tx = AttributesTransform {
+            rename: None,
+            delete: None,
+            insert: Some(InsertTransform::new(BTreeMap::from([(
+                "tenant.id".into(),
+                LiteralValue::Str("fallback".into()),
+            )]))),
+            upsert: None,
+            update: None,
+            hash: None,
+        };
+        let ids: ArrayRef = Arc::new(UInt16Array::from_iter_values([2]));
+
+        // (attrs parent IDs carrying tenant.id, expected inserts)
+        for (parents, expected_inserts) in [(vec![0u16, 1, 2], 0u64), (vec![0, 1], 1)] {
+            let n = parents.len();
+            let str_type = AttributeValueType::Str as u8;
+            let input = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt16Array::from_iter_values(parents)),
+                    Arc::new(UInt8Array::from_iter_values(vec![str_type; n])),
+                    Arc::new(StringArray::from_iter_values(vec!["tenant.id"; n])),
+                    // distinct values keep parent IDs from being read as delta-encoded runs
+                    Arc::new(StringArray::from_iter_values(
+                        (0..n).map(|i| format!("v{i}")),
+                    )),
+                ],
+            )
+            .unwrap();
+
+            let (result, stats) = transform_attributes_with_stats(&input, &ids, &tx).unwrap();
+            assert_eq!(stats.inserted_entries, expected_inserts);
+            assert_eq!(result.num_rows(), n + expected_inserts as usize);
+        }
     }
 
     #[test]

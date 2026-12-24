@@ -201,6 +201,9 @@ you:
 Follow the [Code of
 Conduct](https://github.com/open-telemetry/community/blob/main/code-of-conduct.md).
 
+Follow the [OpenTelemetry Generative AI Contribution
+Policy](https://github.com/open-telemetry/community/blob/main/policies/genai.md).
+
 Align with any specific style guides, such as [Go Style
 Guide.](https://google.github.io/styleguide/go/)
 
@@ -254,10 +257,15 @@ repro is not viable, an explanation must be provided in the description.
 Use the
 [Feature Request template](https://github.com/open-telemetry/otel-arrow/issues/new?template=feature_request.yaml).
 Focus on the use case and the problem you are solving, not a specific
-implementation. For larger changes that will need design consensus (new
-components, protocol changes, breaking changes), call that out in the
-description so a maintainer can sponsor a proposal discussion before
-implementation begins.
+implementation, and keep the issue concise (see
+[Keep Issues, PR Descriptions, and Comments Concise](#keep-issues-pr-descriptions-and-comments-concise)).
+For larger changes that need design consensus (new components, protocol
+changes, breaking changes), open a design PR instead of pasting a full
+specification into an issue body, and link a brief tracking issue. Use the
+[RFC process](./rust/otap-dataflow/rfcs/README.md) for OTAP-Dataflow designs,
+`docs/` or the relevant component directory for other repository designs, or an
+[OTEP](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/README.md)
+for cross-SIG specification changes.
 
 ### Tasks and other issues
 
@@ -298,7 +306,10 @@ review expectations, role boundaries, and ownership maintenance.
   [Keep Pull Requests Small and Incremental](#keep-pull-requests-small-and-incremental)
   below for the expectations this project applies.
 - Make sure the PR title reflects the contribution.
-- Write a summary that helps understand the change.
+- Write a concise summary (1 to 2 paragraphs) that helps understand the change,
+  using collapsible `<details>` sections for long logs, tables, or benchmarks.
+  See
+  [Keep Issues, PR Descriptions, and Comments Concise](#keep-issues-pr-descriptions-and-comments-concise).
 - Include usage examples in the summary, where applicable.
 - Include benchmarks (before/after) in the summary, for contributions that are
   performance enhancements.
@@ -347,6 +358,36 @@ thoroughly -- for example, when it bundles unrelated changes or is large
 enough that no single reviewer can give every component close attention.
 A large but cohesive PR with a clear scope and a description explaining
 why it is reviewed as one unit is fine.
+
+### Keep Issues, PR Descriptions, and Comments Concise
+
+GitHub issues, PR descriptions, and comment threads are for human discussion,
+whether written manually or with AI assistance. Long documents pasted into
+descriptions or comments are hard to read, force excessive scrolling, and lack
+inline review or diff history.
+
+**Guidelines:**
+
+- **Lead with 1 to 2 short paragraphs.** State the problem, decision, or change
+  up front so a reader can grasp the point without scrolling.
+- **Collapse supporting details.** Put logs, benchmark tables, command output,
+  and extended breakdowns inside `<details><summary>...</summary></details>`
+  blocks instead of expanding them inline.
+- **Put large proposals, specs, and evidence in Markdown files.** Review
+  substantial designs in pull requests so reviewers can leave line-anchored
+  comments and track revisions:
+  - OTAP-Dataflow designs: follow the
+    [RFC process](./rust/otap-dataflow/rfcs/README.md) in
+    `rust/otap-dataflow/rfcs/` and keep the tracking issue brief.
+  - Repository-wide proposals, specs, or supporting evidence (such as
+    benchmarks or conformance reports): check them in under `docs/` or the
+    relevant component directory and link to them from the issue or PR.
+  - Cross-SIG OpenTelemetry specification changes: use the
+    [OTEP process](https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/README.md).
+- **Keep agent-oriented artifacts in files.** Detailed context, checklists, or
+  specs meant primarily for AI agents belong in checked-in files (for example
+  under `docs/`, `rfcs/`, or `.github/skills/`), not in GitHub issue or PR
+  descriptions.
 
 ### How to Get PRs Merged
 

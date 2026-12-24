@@ -12,8 +12,9 @@ Triage records decisions; workflow status records progress:
 ```mermaid
 flowchart TB
     subgraph Triage["Triage: what should we do?"]
-        New["Needs decision (default)"] --> Review{"Review"}
-        Review --> Pending["Needs information / discussion / decision"]
+        Undecided["Blank (awaiting a decision)"] --> Review{"Review"}
+        Review -->|Decision still open| Undecided
+        Review --> Pending["Needs information / discussion"]
         Pending --> Review
         Review --> Accepted
         Review --> Deferred
@@ -37,19 +38,17 @@ Use the Project's single-select **Triage** field, not `triage:*` labels:
 
 | Triage | Meaning |
 | --- | --- |
-| Needs decision | Default for new issues; awaiting a scope or accept/defer/decline decision. |
+| (blank) | Awaiting a scope or accept/defer/decline decision. |
 | Needs information | Awaiting reproduction details or clarification. |
 | Needs discussion | Needs design discussion or maintainer/SIG input. |
 | Accepted | Work we want, without a delivery commitment. |
 | Deferred | Postponed; record why and when to revisit. |
 
-- Project auto-add brings new issues into the Project, with _Triage_ defaulting
-  to Needs decision.
+- Project auto-add brings new issues into the Project with Triage unset. Leave
+  Triage blank while a decision is pending unless another value fits.
 - Issues must belong to the Project to have a Triage value.
 - Triagers update Triage manually. Reopening an issue or author replies don't
   reset it.
-- A blank Triage value means missing metadata, not a separate stage. Set it to
-  Needs decision unless another value fits.
 - Repository issue searches don't show Project Triage.
 
 ### Workflow status
@@ -93,7 +92,7 @@ These views share the same Project items:
 
 | View | Configuration |
 | --- | --- |
-| [Issue Triage][triage-view] | Board grouped by Triage; `is:issue is:open`; include all five values and keep blank items visible to catch missing metadata. |
+| [Issue Triage][triage-view] | Board grouped by Triage; `is:issue is:open -triage:Deferred`; keep the **No Triage** column visible as the decision queue. |
 | [Stale][stale-view] | Table; `is:issue is:open label:stale`; Updated descending. |
 | [Active Work][active-view] | Board grouped by Status; `is:issue is:open status:Todo,"In progress","In review"`; optional Workstream swimlanes. |
 | [Open backlog][backlog-view] | Table; `is:issue is:open`; show assignees, labels, Priority, Triage, Status, Parent issue, Sub-issue progress, Created, Updated. |
@@ -106,10 +105,9 @@ edits, not just implementation activity.
 
 ### Triagers
 
-Review Needs decision, aiming for a first response within a week. Fill in
-missing Triage values, set metadata, request information, record decisions,
-and escalate design/scope questions. Revisit replies, reopened/stale issues,
-and quiet work.
+Review the **No Triage** column, aiming for a first response within a week.
+Set metadata, request information, record decisions, and escalate design/scope
+questions. Revisit replies, reopened/stale issues, and quiet work.
 
 **Triagers need repository Triage access and Project write access.**
 Repository access alone does not permit editing Project fields. See the

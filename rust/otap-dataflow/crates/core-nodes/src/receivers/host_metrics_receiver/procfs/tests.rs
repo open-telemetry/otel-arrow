@@ -2095,10 +2095,7 @@ fn load_semconv_registry() -> ResolvedRegistry {
     let mut semconv_errors = Vec::new();
     let registry_repo = RegistryRepo::try_new(None, &registry_path, &mut semconv_errors)
         .expect("semantic convention registry");
-    let resolver_config = WeaverResolverConfig {
-        include_unreferenced: true,
-        ..WeaverResolverConfig::default()
-    };
+    let resolver_config = WeaverResolverConfig::default().with_include_unreferenced(true);
     let mut resolver = WeaverResolver::new(resolver_config);
     let resolved_schema =
         match resolver.load_and_resolve_schema(registry_repo, DefaultSchemaVisitor) {

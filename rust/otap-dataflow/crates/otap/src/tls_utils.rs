@@ -8,6 +8,7 @@ use notify::{Event, RecursiveMode, Watcher};
 use otel_arrow_dfe_config::tls::TlsClientConfig;
 use otel_arrow_dfe_config::tls::TlsServerConfig;
 use otel_arrow_dfe_telemetry::{otel_debug, otel_error, otel_info, otel_warn};
+use parking_lot::Mutex;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -279,22 +280,26 @@ impl ClientTlsFilePaths {
         };
 
         let mut projected_generations = Vec::new();
-        pin_projected_path(&mut paths.ca, &mut projected_generations).await?;
-        pin_projected_path(&mut paths.cert, &mut projected_generations).await?;
-        pin_projected_path(&mut paths.key, &mut projected_generations).await?;
+        for path in [&mut paths.ca, &mut paths.cert, &mut paths.key]
+            .into_iter()
+            .flatten()
+        {
+            *path = pin_projected_path(path, &mut projected_generations).await?;
+        }
         Ok(paths)
     }
 }
 
 async fn pin_projected_path(
-    path: &mut Option<PathBuf>,
+    configured_path: &Path,
     projected_generations: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<(), io::Error> {
-    let Some(configured_path) = path.as_ref() else {
-        return Ok(());
-    };
+) -> Result<PathBuf, io::Error> {
     let Some(root) = projected_volume_root(configured_path).await? else {
-        return Ok(());
+        return Ok(
+            pin_to_captured_generation(configured_path, projected_generations)
+                .await
+                .unwrap_or_else(|| configured_path.to_path_buf()),
+        );
     };
     let relative = safe_relative_path(configured_path, &root).ok_or_else(|| {
         io::Error::new(
@@ -305,19 +310,56 @@ async fn pin_projected_path(
             ),
         )
     })?;
+    let root_key = canonicalize_volume_root(&root).await?;
 
     let generation_dir = if let Some((_, generation)) = projected_generations
         .iter()
-        .find(|(projected_root, _)| projected_root == &root)
+        .find(|(projected_root, _)| projected_root == &root_key)
     {
         generation.clone()
     } else {
-        let generation = tokio::fs::canonicalize(root.join("..data")).await?;
-        projected_generations.push((root, generation.clone()));
+        let generation = tokio::fs::canonicalize(root_key.join("..data")).await?;
+        projected_generations.push((root_key, generation.clone()));
         generation
     };
-    *path = Some(generation_dir.join(relative));
-    Ok(())
+    Ok(generation_dir.join(relative))
+}
+
+/// Resolves a path below a projected volume whose generation was already captured.
+///
+/// On Windows, Kubernetes' AtomicWriter briefly removes `..data` while publishing a new
+/// generation, so a later path in the same volume may no longer look projected. Reusing
+/// the captured generation keeps all files of one identity from the same generation.
+async fn pin_to_captured_generation(
+    configured_path: &Path,
+    projected_generations: &[(PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+    if projected_generations.is_empty() {
+        return None;
+    }
+    for ancestor in configured_path.ancestors().skip(1) {
+        let Ok(ancestor_key) = canonicalize_volume_root(ancestor).await else {
+            continue;
+        };
+        if let Some((_, generation)) = projected_generations
+            .iter()
+            .find(|(projected_root, _)| projected_root == &ancestor_key)
+        {
+            return safe_relative_path(configured_path, ancestor)
+                .map(|relative| generation.join(relative));
+        }
+    }
+    None
+}
+
+/// Canonicalizes a projected-volume root. A bare relative path such as `tls.crt` has
+/// the empty path as its root, which means the current directory.
+async fn canonicalize_volume_root(root: &Path) -> Result<PathBuf, io::Error> {
+    if root.as_os_str().is_empty() {
+        tokio::fs::canonicalize(".").await
+    } else {
+        tokio::fs::canonicalize(root).await
+    }
 }
 
 /// Finds the projected-volume root whose top-level entry points through
@@ -888,9 +930,27 @@ async fn add_system_trust_anchors_if_enabled(
 pub async fn add_system_trust_anchors_to_root_cert_store(
     store: &mut RootCertStore,
 ) -> Result<(), io::Error> {
-    // Use cached system roots if available, otherwise load them.
-    // Cloning the Vec<CertificateDer> is cheap (ref-counted inner data).
-    // OnceCell ensures only one task loads the certificates, preventing race conditions.
+    let roots = load_system_certificates_der().await?;
+
+    // Best-effort: accept that some system certs might not parse.
+    let (added, ignored) = store.add_parsable_certificates(roots);
+    otel_debug!(
+        "tls.native_cert.loaded",
+        added = added,
+        ignored = ignored,
+        message = "Loaded system CA certificates"
+    );
+
+    Ok(())
+}
+
+/// Loads the same cached native certificates used by the root-store helper.
+///
+/// Use this for TLS libraries that accept DER but not an injected root store.
+/// Native loading runs on the calling runtime's blocking pool. Its allocations
+/// are platform-controlled, not bounded by the TLS file limit. Callers must
+/// validate the returned certificates and reject an empty usable trust set.
+pub async fn load_system_certificates_der() -> Result<Vec<CertificateDer<'static>>, io::Error> {
     static SYSTEM_ROOTS: OnceCell<Vec<CertificateDer<'static>>> = OnceCell::const_new();
 
     let roots = SYSTEM_ROOTS
@@ -916,16 +976,7 @@ pub async fn add_system_trust_anchors_to_root_cert_store(
         .await?
         .clone();
 
-    // Best-effort: accept that some system certs might not parse.
-    let (added, ignored) = store.add_parsable_certificates(roots);
-    otel_debug!(
-        "tls.native_cert.loaded",
-        added = added,
-        ignored = ignored,
-        message = "Loaded system CA certificates"
-    );
-
-    Ok(())
+    Ok(roots)
 }
 
 /// Creates a TLS stream from a TCP listener stream and a TLS acceptor.
@@ -1009,9 +1060,8 @@ pub struct LazyReloadableCertResolver {
     cert_path: PathBuf,
     key_path: PathBuf,
 
-    /// Last known modification times (Arc for sharing with async reload tasks)
-    cert_mtime: Arc<AtomicU64>,
-    key_mtime: Arc<AtomicU64>,
+    /// Last accepted file modification times, retaining native timestamp precision.
+    mtimes: Arc<Mutex<(SystemTime, SystemTime)>>,
 
     /// Last time we checked mtime (unix timestamp in seconds)
     last_check_time: AtomicU64,
@@ -1025,6 +1075,9 @@ pub struct LazyReloadableCertResolver {
 
 impl LazyReloadableCertResolver {
     /// Creates a new LazyReloadableCertResolver
+    ///
+    /// Reads the configured paths directly. [`build_reloadable_server_config`] instead
+    /// reads the initial certificate and key from one Kubernetes projected-volume generation.
     pub fn new(
         cert_path: PathBuf,
         key_path: PathBuf,
@@ -1033,20 +1086,51 @@ impl LazyReloadableCertResolver {
         let cert_key = load_certified_key_sync(&cert_path, &key_path)?;
         let cert_mtime = get_mtime(&cert_path)?;
         let key_mtime = get_mtime(&key_path)?;
+        Ok(Self::with_initial_identity(
+            cert_path,
+            key_path,
+            check_interval,
+            cert_key,
+            (cert_mtime, key_mtime),
+        ))
+    }
+
+    /// Creates a resolver whose initial certificate and key come from one projected generation.
+    async fn new_pinned(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        check_interval: Option<Duration>,
+    ) -> Result<Self, io::Error> {
+        let (cert_key, mtimes) = load_certified_key_async(&cert_path, &key_path).await?;
+        Ok(Self::with_initial_identity(
+            cert_path,
+            key_path,
+            check_interval,
+            cert_key,
+            mtimes,
+        ))
+    }
+
+    fn with_initial_identity(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        check_interval: Option<Duration>,
+        cert_key: CertifiedKey,
+        mtimes: (SystemTime, SystemTime),
+    ) -> Self {
         let now = current_timestamp();
 
-        Ok(Self {
+        Self {
             cert_key: Arc::new(ArcSwap::from_pointee(cert_key)),
             cert_path,
             key_path,
-            cert_mtime: Arc::new(AtomicU64::new(cert_mtime)),
-            key_mtime: Arc::new(AtomicU64::new(key_mtime)),
+            mtimes: Arc::new(Mutex::new(mtimes)),
             last_check_time: AtomicU64::new(now),
             check_interval_secs: check_interval
                 .map(|d| d.as_secs())
                 .unwrap_or(DEFAULT_RELOAD_INTERVAL_SECS), // Default: 5 minutes
             is_reloading: Arc::new(AtomicBool::new(false)),
-        })
+        }
     }
 
     /// Check if enough time has passed, then check mtime and reload if needed.
@@ -1094,8 +1178,7 @@ impl LazyReloadableCertResolver {
         };
 
         // Compare with cached mtimes
-        let last_cert_mtime = self.cert_mtime.load(Ordering::Relaxed);
-        let last_key_mtime = self.key_mtime.load(Ordering::Relaxed);
+        let (last_cert_mtime, last_key_mtime) = *self.mtimes.lock();
 
         if current_cert_mtime == last_cert_mtime && current_key_mtime == last_key_mtime {
             return false; // No change
@@ -1114,8 +1197,7 @@ impl LazyReloadableCertResolver {
         let cert_path = self.cert_path.clone();
         let key_path = self.key_path.clone();
         let cert_key = Arc::clone(&self.cert_key);
-        let cert_mtime = Arc::clone(&self.cert_mtime);
-        let key_mtime = Arc::clone(&self.key_mtime);
+        let mtimes = Arc::clone(&self.mtimes);
         let is_reloading = Arc::clone(&self.is_reloading);
 
         // Spawn async reload - doesn't block the current handshake
@@ -1123,10 +1205,9 @@ impl LazyReloadableCertResolver {
         // Using drop() to explicitly ignore the JoinHandle and satisfy clippy::let_underscore_future.
         drop(tokio::spawn(async move {
             match load_certified_key_async(&cert_path, &key_path).await {
-                Ok(new_cert) => {
+                Ok((new_cert, loaded_mtimes)) => {
                     cert_key.store(Arc::new(new_cert));
-                    cert_mtime.store(current_cert_mtime, Ordering::Relaxed);
-                    key_mtime.store(current_key_mtime, Ordering::Relaxed);
+                    *mtimes.lock() = loaded_mtimes;
                     otel_info!(
                         "tls.cert_reloaded",
                         cert = ?cert_path,
@@ -1795,12 +1876,8 @@ fn current_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn get_mtime(path: &Path) -> Result<u64, io::Error> {
-    std::fs::metadata(path)?
-        .modified()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(io::Error::other)
+fn get_mtime(path: &Path) -> Result<SystemTime, io::Error> {
+    std::fs::metadata(path)?.modified()
 }
 
 /// Parses a certified key from PEM-encoded certificate and key bytes.
@@ -1830,16 +1907,71 @@ fn parse_certified_key(
     Ok(CertifiedKey::new(certs, signing_key))
 }
 
-/// Async version for background reloads - doesn't block handshakes
+/// Async load for startup and background reloads - doesn't block handshakes.
+///
+/// Returns the identity with the modification times of the files it was read from,
+/// so a rotation between the change check and this read is detected on the next check.
 async fn load_certified_key_async(
     cert_path: &Path,
     key_path: &Path,
-) -> Result<CertifiedKey, io::Error> {
-    // Use async file I/O - doesn't block
-    let cert_pem = read_file_with_limit_async(cert_path).await?;
-    let key_pem = read_file_with_limit_async(key_path).await?;
+) -> Result<(CertifiedKey, (SystemTime, SystemTime)), io::Error> {
+    let (pinned_cert, mtimes, cert_pem, key_pem) =
+        read_pinned_server_identity(cert_path, key_path).await?;
+    Ok((
+        parse_certified_key(&cert_pem, &key_pem, &pinned_cert)?,
+        mtimes,
+    ))
+}
 
-    parse_certified_key(&cert_pem, &key_pem, cert_path)
+async fn resolve_server_identity_paths(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, PathBuf), io::Error> {
+    let mut projected_generations = Vec::new();
+    let cert_path = pin_projected_path(cert_path, &mut projected_generations).await?;
+    let key_path = pin_projected_path(key_path, &mut projected_generations).await?;
+    Ok((cert_path, key_path))
+}
+
+/// Reads a server identity from one projected-volume generation.
+///
+/// Kubernetes removes the previous generation right after publishing a new one, so a
+/// read that races the swap is retried against the new generation.
+async fn read_pinned_server_identity(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(PathBuf, (SystemTime, SystemTime), Vec<u8>, Vec<u8>), io::Error> {
+    read_pinned_server_identity_with_after_certificate_read(cert_path, key_path, || {}).await
+}
+
+async fn read_pinned_server_identity_with_after_certificate_read<F>(
+    cert_path: &Path,
+    key_path: &Path,
+    mut after_certificate_read: F,
+) -> Result<(PathBuf, (SystemTime, SystemTime), Vec<u8>, Vec<u8>), io::Error>
+where
+    F: FnMut(),
+{
+    const ATTEMPTS: usize = 3;
+    let mut attempt = 1;
+    loop {
+        let result = async {
+            let (cert, key) = resolve_server_identity_paths(cert_path, key_path).await?;
+            // Record modification times before reading, so a later replacement triggers a reload.
+            let mtimes = (get_mtime(&cert)?, get_mtime(&key)?);
+            let cert_pem = read_file_with_limit_async(&cert).await?;
+            after_certificate_read();
+            let key_pem = read_file_with_limit_async(&key).await?;
+            Ok::<_, io::Error>((cert, mtimes, cert_pem, key_pem))
+        }
+        .await;
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && attempt < ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Sync version for initial load in constructor
@@ -1890,11 +2022,14 @@ pub async fn build_reloadable_server_config(
         (&config.config.cert_file, &config.config.key_file)
     {
         // File-based: use lazy reloader
-        let cert_resolver = Arc::new(LazyReloadableCertResolver::new(
-            cert_path.clone(),
-            key_path.clone(),
-            check_interval,
-        )?);
+        let cert_resolver = Arc::new(
+            LazyReloadableCertResolver::new_pinned(
+                cert_path.clone(),
+                key_path.clone(),
+                check_interval,
+            )
+            .await?,
+        );
         builder.with_cert_resolver(cert_resolver)
     } else if let (Some(cert_pem), Some(key_pem)) =
         (&config.config.cert_pem, &config.config.key_pem)
@@ -2198,7 +2333,46 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    fn set_pair_mtime(cert_path: &Path, key_path: &Path, modified: SystemTime) {
+        for path in [cert_path, key_path] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("Open TLS file to set its modification time")
+                .set_modified(modified)
+                .expect("Set TLS file modification time");
+            assert_eq!(
+                fs::metadata(path)
+                    .expect("Read TLS file metadata")
+                    .modified()
+                    .expect("Read TLS file modification time"),
+                modified
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn replace_projected_generation(root: &Path, target: &str) {
+        use std::os::unix::fs::symlink;
+
+        let replacement = root.join("..data_tmp");
+        symlink(target, &replacement).expect("Prepare replacement generation");
+        fs::rename(replacement, root.join("..data")).expect("Swap projected generation");
+    }
+
+    async fn wait_for_certificate_reload(resolver: &LazyReloadableCertResolver) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while resolver.is_reloading.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Certificate reload should finish and release its reload lock");
+    }
+
+    /// Scenario: replace a valid server identity within the same timestamp second.
+    /// Guarantees: the resolver observes subsecond changes and installs the new pair.
+    #[tokio::test]
     async fn test_lazy_reload_resolver() {
         crate::crypto::ensure_crypto_provider();
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2210,50 +2384,404 @@ mod tests {
         generate_cert(path, "cert1", "localhost");
         let _ = fs::copy(path.join("cert1.crt"), &cert_path).expect("Copy cert1.crt");
         let _ = fs::copy(path.join("cert1.key"), &key_path).expect("Copy cert1.key");
+        let timestamp_second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_millis(100),
+        );
 
-        // 2. Create resolver with short interval
         let resolver = LazyReloadableCertResolver::new(
             cert_path.clone(),
             key_path.clone(),
-            Some(Duration::from_millis(500)),
+            Some(Duration::ZERO),
         )
         .expect("Failed to create resolver");
 
         let initial_cert = resolver.current_cert_key();
         assert!(!initial_cert.cert.is_empty());
 
-        // 3. Wait for interval to expire
-        tokio::time::sleep(Duration::from_millis(600)).await;
-
-        // 4. Update cert file (ensure mtime changes)
-        // Sleep a bit to ensure FS mtime granularity (some systems are 1s)
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-
         generate_cert(path, "cert2", "otherhost");
         let _ = fs::copy(path.join("cert2.crt"), &cert_path).expect("Copy cert2.crt");
         let _ = fs::copy(path.join("cert2.key"), &key_path).expect("Copy cert2.key");
+        set_pair_mtime(
+            &cert_path,
+            &key_path,
+            timestamp_second + Duration::from_millis(900),
+        );
 
-        // 5. Trigger reload (async - returns false immediately)
         let reloaded = resolver.check_and_reload_if_interval_expired();
         assert!(!reloaded, "Async reload returns false immediately");
+        wait_for_certificate_reload(&resolver).await;
+        assert_ne!(initial_cert.cert, resolver.current_cert_key().cert);
 
-        // 6. Poll for async reload to complete (avoids flaky fixed-duration sleep)
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let new_cert = resolver.current_cert_key();
-            if initial_cert.cert != new_cert.cert {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "Cert should have changed within 5s timeout"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        // 7. Trigger again immediately - should not reload (interval not expired)
         let reloaded_again = resolver.check_and_reload_if_interval_expired();
-        assert!(!reloaded_again, "Should not reload again immediately");
+        assert!(!reloaded_again, "Async reload returns false immediately");
+        assert!(
+            !resolver.is_reloading.load(Ordering::Acquire),
+            "Unchanged files should not start another reload"
+        );
+    }
+
+    /// Scenario: a server starts from a projected Secret that later changes generation.
+    /// Guarantees: startup reads one generation and records its file times, and the next
+    /// reload activates the replacement generation.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_reload_resolver_pins_projected_generation_at_startup() {
+        use std::os::unix::fs::symlink;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        let modified = SystemTime::now() + Duration::from_secs(60);
+        set_pair_mtime(
+            &second.join("identity/server.crt"),
+            &second.join("identity/server.key"),
+            modified,
+        );
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let resolver = LazyReloadableCertResolver::new_pinned(
+            root.join("identity/server.crt"),
+            root.join("identity/server.key"),
+            Some(Duration::ZERO),
+        )
+        .await
+        .expect("Load projected server identity");
+        let first_cert = first.join("identity/server.crt");
+        let first_key = first.join("identity/server.key");
+        let original =
+            load_certified_key_sync(&first_cert, &first_key).expect("Read first generation");
+        assert_eq!(resolver.current_cert_key().cert, original.cert);
+        assert_eq!(
+            *resolver.mtimes.lock(),
+            (
+                get_mtime(&first_cert).expect("First certificate time"),
+                get_mtime(&first_key).expect("First key time")
+            )
+        );
+
+        symlink("..second", root.join("..data_tmp")).expect("Prepare replacement generation");
+        fs::rename(root.join("..data_tmp"), root.join("..data"))
+            .expect("Swap projected generation");
+        let _ = resolver.check_and_reload_if_interval_expired();
+        wait_for_certificate_reload(&resolver).await;
+        let replacement = load_certified_key_sync(
+            &second.join("identity/server.crt"),
+            &second.join("identity/server.key"),
+        )
+        .expect("Read second generation");
+        assert_eq!(resolver.current_cert_key().cert, replacement.cert);
+        assert_eq!(*resolver.mtimes.lock(), (modified, modified));
+    }
+
+    /// Scenario: the projected Secret changes again after a reload is scheduled but before
+    /// the reload reads it.
+    /// Guarantees: the resolver records the file times of the generation it installed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_reload_records_times_of_the_generation_it_reads() {
+        use std::os::unix::fs::symlink;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let generations = ["..first", "..second", "..third"].map(|name| root.join(name));
+        for (index, generation) in generations.iter().enumerate() {
+            let identity_dir = generation.join("identity");
+            fs::create_dir_all(&identity_dir).expect("Create Secret generation");
+            tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false)
+                .write_to_dir(&identity_dir, "server");
+            let modified = SystemTime::now() + Duration::from_secs(60 * (index as u64 + 1));
+            set_pair_mtime(
+                &identity_dir.join("server.crt"),
+                &identity_dir.join("server.key"),
+                modified,
+            );
+        }
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+        let resolver = LazyReloadableCertResolver::new_pinned(
+            root.join("identity/server.crt"),
+            root.join("identity/server.key"),
+            Some(Duration::ZERO),
+        )
+        .await
+        .expect("Load projected server identity");
+
+        replace_projected_generation(root, "..second");
+        // The test runtime is single-threaded, so the reload task runs only once the test yields.
+        let _ = resolver.check_and_reload_if_interval_expired();
+        replace_projected_generation(root, "..third");
+        wait_for_certificate_reload(&resolver).await;
+
+        let third_cert = generations[2].join("identity/server.crt");
+        let third_key = generations[2].join("identity/server.key");
+        let third =
+            load_certified_key_sync(&third_cert, &third_key).expect("Read third generation");
+        assert_eq!(resolver.current_cert_key().cert, third.cert);
+        assert_eq!(
+            *resolver.mtimes.lock(),
+            (
+                get_mtime(&third_cert).expect("Third certificate time"),
+                get_mtime(&third_key).expect("Third key time")
+            )
+        );
+    }
+
+    /// Scenario: a projected Secret changes generation after server paths are captured.
+    /// Guarantees: a capture keeps one identity generation and the next reload uses the new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_identity_paths_pin_projected_generation_across_swap() {
+        use std::os::unix::fs::symlink;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+        let cert_path = root.join("identity/server.crt");
+        let key_path = root.join("identity/server.key");
+        let (captured_cert, captured_key) = resolve_server_identity_paths(&cert_path, &key_path)
+            .await
+            .expect("Capture server identity paths");
+
+        symlink("..second", root.join("..data_tmp")).expect("Prepare replacement generation");
+        fs::rename(root.join("..data_tmp"), root.join("..data"))
+            .expect("Swap projected generation");
+        let cert_pem = read_file_with_limit_async(&captured_cert)
+            .await
+            .expect("Read captured certificate");
+        let key_pem = read_file_with_limit_async(&captured_key)
+            .await
+            .expect("Read captured key");
+        let captured = parse_certified_key(&cert_pem, &key_pem, &captured_cert)
+            .expect("Captured identity remains coherent");
+        let original = load_certified_key_sync(
+            &first.join("identity/server.crt"),
+            &first.join("identity/server.key"),
+        )
+        .expect("Read original identity");
+        assert_eq!(captured.cert, original.cert);
+        let (replacement, _) = load_certified_key_async(&cert_path, &key_path)
+            .await
+            .expect("Read replacement identity");
+        assert_ne!(replacement.cert, captured.cert);
+    }
+
+    /// Scenario: a bare relative TLS path whose projected-volume root is the empty path.
+    /// Guarantees: the empty root resolves to the current directory instead of failing.
+    #[tokio::test]
+    async fn empty_projected_volume_root_resolves_to_current_directory() {
+        let canonical = canonicalize_volume_root(Path::new(""))
+            .await
+            .expect("Canonicalize empty volume root");
+
+        assert_eq!(
+            canonical,
+            fs::canonicalize(".").expect("Canonicalize current directory")
+        );
+    }
+
+    /// Scenario: certificate and key paths reach one volume through different root spellings.
+    /// Guarantees: a swap between path resolutions cannot mix projected generations.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projected_identity_paths_share_generation_across_root_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        // Pinned paths are canonical; temp dirs can sit behind symlinks (macOS `/var`).
+        let base = fs::canonicalize(directory.path()).expect("Canonicalize temp directory");
+        let root = base.join("volume");
+        let alias = base.join("volume-alias");
+        fs::create_dir_all(&root).expect("Create projected volume root");
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+        }
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+        symlink(&root, &alias).expect("Create root alias");
+
+        let mut projected_generations = Vec::new();
+        let captured_cert = pin_projected_path(
+            &root.join("identity/server.crt"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture certificate generation");
+
+        replace_projected_generation(&root, "..second");
+
+        let captured_key = pin_projected_path(
+            &alias.join("identity/server.key"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture key generation through alias");
+
+        assert_eq!(captured_cert, first.join("identity/server.crt"));
+        assert_eq!(captured_key, first.join("identity/server.key"));
+        assert_eq!(projected_generations.len(), 1);
+    }
+
+    /// Scenario: Kubernetes on Windows removes `..data` while publishing a new generation.
+    /// Guarantees: a later path in an already captured volume keeps the captured generation,
+    /// and paths outside that volume are left unchanged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn projected_path_reuses_captured_generation_while_data_link_is_missing() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let base = fs::canonicalize(directory.path()).expect("Canonicalize temp directory");
+        let root = base.join("volume");
+        let first = root.join("..first");
+        fs::create_dir_all(first.join("identity")).expect("Create Secret generation");
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let mut projected_generations = Vec::new();
+        let captured_cert = pin_projected_path(
+            &root.join("identity/server.crt"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture certificate generation");
+
+        fs::remove_file(root.join("..data")).expect("Remove generation link as on Windows");
+
+        let captured_key = pin_projected_path(
+            &root.join("identity/server.key"),
+            &mut projected_generations,
+        )
+        .await
+        .expect("Capture key generation without ..data");
+        let unrelated = base.join("other/server.key");
+        let unrelated_path = pin_projected_path(&unrelated, &mut projected_generations)
+            .await
+            .expect("Resolve path outside the projected volume");
+
+        assert_eq!(captured_cert, first.join("identity/server.crt"));
+        assert_eq!(captured_key, first.join("identity/server.key"));
+        assert_eq!(unrelated_path, unrelated);
+    }
+
+    /// Scenario: Kubernetes removes a generation after startup reads its certificate.
+    /// Guarantees: startup retries with replacement bytes and records their modification times.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_retries_cleanup_race_with_fresh_generation_and_mtimes() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        // Pinned paths are canonical; temp dirs can sit behind symlinks (macOS `/var`).
+        let root = &fs::canonicalize(directory.path()).expect("Canonicalize temp directory");
+        let first = root.join("..first");
+        let second = root.join("..second");
+        for generation in [&first, &second] {
+            fs::create_dir_all(generation.join("identity")).expect("Create Secret generation");
+            let identity =
+                tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
+            identity.write_to_dir(&generation.join("identity"), "server");
+        }
+        let modified = SystemTime::now() + Duration::from_secs(60);
+        let second_cert = second.join("identity/server.crt");
+        let second_key = second.join("identity/server.key");
+        set_pair_mtime(&second_cert, &second_key, modified);
+        symlink("..first", root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let mut swapped = false;
+        let (captured_cert, mtimes, cert_pem, key_pem) =
+            read_pinned_server_identity_with_after_certificate_read(
+                &root.join("identity/server.crt"),
+                &root.join("identity/server.key"),
+                || {
+                    if !swapped {
+                        replace_projected_generation(root, "..second");
+                        fs::remove_dir_all(&first).expect("Remove old Secret generation");
+                        swapped = true;
+                    }
+                },
+            )
+            .await
+            .expect("Retry startup with the replacement generation");
+
+        assert!(swapped, "The first captured generation should be removed");
+        assert_eq!(captured_cert, second_cert);
+        assert_eq!(mtimes, (modified, modified));
+        assert_eq!(
+            cert_pem,
+            fs::read(&second_cert).expect("Read replacement certificate")
+        );
+        assert_eq!(
+            key_pem,
+            fs::read(&second_key).expect("Read replacement key")
+        );
+    }
+
+    /// Scenario: Kubernetes removes each generation after startup reads its certificate.
+    /// Guarantees: startup stops after three attempts and returns the final missing-file error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_cleanup_race_stops_after_three_attempts() {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDir::new().expect("Create projected Secret directory");
+        let root = directory.path();
+        let generation_names = ["..first", "..second", "..third", "..fourth"];
+        for name in generation_names {
+            let identity = root.join(name).join("identity");
+            fs::create_dir_all(&identity).expect("Create Secret generation");
+            fs::write(identity.join("server.crt"), b"certificate").expect("Write certificate");
+            fs::write(identity.join("server.key"), b"private key").expect("Write private key");
+        }
+        symlink(generation_names[0], root.join("..data")).expect("Publish first generation");
+        symlink("..data/identity", root.join("identity")).expect("Project identity directory");
+
+        let mut attempts = 0;
+        let error = read_pinned_server_identity_with_after_certificate_read(
+            &root.join("identity/server.crt"),
+            &root.join("identity/server.key"),
+            || {
+                let captured_generation = generation_names[attempts];
+                attempts += 1;
+                replace_projected_generation(root, generation_names[attempts]);
+                fs::remove_dir_all(root.join(captured_generation))
+                    .expect("Remove captured Secret generation");
+            },
+        )
+        .await
+        .expect_err("Exhausted startup retries should return an error");
+
+        assert_eq!(attempts, 3);
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read_link(root.join("..data")).expect("Read current Secret generation"),
+            PathBuf::from("..fourth")
+        );
     }
 
     #[tokio::test]
@@ -3477,6 +4005,22 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Scenario: DER consumers and RootCertStore consumers load the cached platform trust.
+    /// Guarantees: Both public helpers expose the same native certificates and usable anchors.
+    #[tokio::test]
+    async fn native_der_matches_shared_trust_store() {
+        let native = load_system_certificates_der().await.expect("native DER");
+        let cached = load_system_certificates_der().await.expect("cached DER");
+        assert_eq!(native, cached);
+        let mut expected = RootCertStore::empty();
+        let _ = expected.add_parsable_certificates(native);
+        let mut actual = RootCertStore::empty();
+        add_system_trust_anchors_to_root_cert_store(&mut actual)
+            .await
+            .expect("native root store");
+        assert_eq!(actual.roots, expected.roots);
     }
 
     /// Scenario: read a sparse TLS file larger than the configured maximum.
