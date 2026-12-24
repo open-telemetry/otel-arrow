@@ -2282,8 +2282,7 @@ mod test {
 
     #[test]
     fn test_transport_encode_parent_id_for_exemplars_null_vs_zero() {
-        // A null int_value next to a real 0 is a value change (absolute parent ID), even
-        // though the bits behind the null slot are 0. Adjacent nulls are equal (delta).
+        // Null next to a real 0 is a change (absolute ID); adjacent nulls are equal (delta).
         let record_batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new(consts::PARENT_ID, DataType::UInt32, false),
@@ -2308,8 +2307,7 @@ mod test {
 
     #[test]
     fn test_transport_encode_parent_id_for_exemplars_dict_int_value_null_keys() {
-        // Dictionary-encoded int_value whose null slots hold arbitrary, differing keys: the
-        // keys behind nulls must not decide equality.
+        // Null slots carry different dict keys (1, 2); keys behind nulls must not decide equality.
         let keys = UInt8Array::new(
             vec![0u8, 1, 2, 0].into(),
             Some(arrow::buffer::NullBuffer::from(vec![
