@@ -582,6 +582,7 @@ groups:
             None,
             None,
             None,
+            None,
         )
         .expect_err("context replacement rejected");
     assert!(
@@ -638,6 +639,11 @@ groups: {{}}
         pipeline_id: resolved.pipeline_id.clone(),
         cores: vec![CorePlacement::from_core_id(core, &NumaTopology::unknown())],
     };
+    let entity = PipelineEntityOwner::register(
+        &runtime.controller_context,
+        register_group_entity(&runtime.controller_context, &resolved.pipeline_group_id),
+        &resolved.pipeline_id,
+    );
     let deployment = LogicalPipelineDeployment::new(
         resolved,
         runtime
@@ -649,6 +655,7 @@ groups: {{}}
         0,
         placement,
         Arc::new(ListenerGroupSnapshot::empty()),
+        entity,
     );
     let id = runtime
         .launch_regular_pipeline_instance(&deployment, core.id, 0)

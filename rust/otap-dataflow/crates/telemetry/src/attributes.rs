@@ -7,6 +7,7 @@
 use crate::descriptor::{
     AttributeField, AttributeValueType, AttributesDescriptor, MeasurementAttributeDescriptor,
 };
+use otel_arrow_dfe_config::node::NodeKind;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -228,6 +229,19 @@ pub trait AttributeEnum: Copy {
     /// Returns the string form of this value.
     fn as_str(self) -> &'static str {
         Self::VARIANTS[self.variant_index()]
+    }
+}
+
+impl AttributeEnum for NodeKind {
+    const CARDINALITY: usize = 3;
+    const VARIANTS: &'static [&'static str] = &["receiver", "processor", "exporter"];
+
+    fn variant_index(self) -> usize {
+        match self {
+            Self::Receiver => 0,
+            Self::Processor => 1,
+            Self::Exporter => 2,
+        }
     }
 }
 

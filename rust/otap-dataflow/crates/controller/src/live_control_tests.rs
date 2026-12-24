@@ -1180,12 +1180,21 @@ fn register_committed_pipeline(
     let listener_group_snapshot = Arc::new(listener_group::snapshot_for_pipeline(
         &resolved, &placement, 0,
     ));
+    let entity = runtime
+        .register_pipeline_entity(&resolved.pipeline_group_id, &resolved.pipeline_id)
+        .unwrap_or_else(|| {
+            // Some tests register pipelines in groups that are not in the live configuration.
+            let context = &runtime.controller_context;
+            let group = register_group_entity(context, &resolved.pipeline_group_id);
+            PipelineEntityOwner::register(context, group, &resolved.pipeline_id)
+        });
     let deployment = LogicalPipelineDeployment::new(
         resolved,
         context_bindings,
         generation,
         placement,
         listener_group_snapshot,
+        entity,
     );
     runtime.register_committed_pipeline(&deployment);
 }
@@ -13560,6 +13569,7 @@ fn state_dir_changes_rejected_by_control_plane_entry_points() {
                 None,
                 None,
                 None,
+                None,
             ) {
                 Err(error) => error,
                 Ok(_) => panic!("rollout must reject state directory mutation"),
@@ -13659,4 +13669,199 @@ fn state_dir_untrusted_ancestor_rejected_at_startup() {
         .unwrap_err();
     assert!(matches!(error, Error::StateDirectory(_)));
     assert!(!path.exists());
+}
+
+fn entity_test_config(
+    receiver_urn: &str,
+    core_count: usize,
+    replacement: bool,
+) -> OtelDataflowSpec {
+    let pipeline = rollback_test_pipeline_yaml(core_count, replacement)
+        .replace("urn:test:receiver:example", receiver_urn);
+    engine_config_with_pipeline(&pipeline)
+}
+
+/// Returns the entity of the live pipeline and of the group it is part of.
+fn live_entities(runtime: &ControllerRuntime<()>, pipeline_id: &str) -> (EntityKey, EntityKey) {
+    let state = runtime.state.lock().unwrap();
+    let key = PipelineKey::new("g1".into(), pipeline_id.to_owned().into());
+    let entity = &state.logical_pipelines[&key].entity;
+    (entity.key(), entity.group.key())
+}
+
+fn wait_for_entity_count(runtime: &ControllerRuntime<()>, expected: usize) {
+    let registry = runtime.controller_context.telemetry_registry();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while registry.entity_count() != expected {
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected} entities, found {}",
+            registry.entity_count()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Scenario: a pipeline is created, resized, replaced, rolled back after a failed
+/// replacement, deleted, and created again.
+/// Guarantees: one entity describes the pipeline until it is deleted, which releases it,
+/// and the recreated pipeline gets an entity with a new uid in the same group.
+#[test]
+fn pipeline_entity_lives_as_long_as_the_logical_pipeline() {
+    let runtime = test_runtime_with_factory(
+        &empty_pipeline_group_config(),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let registry = runtime.controller_context.telemetry_registry();
+    let reconcile = |receiver_urn, core_count, replacement| {
+        let config = entity_test_config(receiver_urn, core_count, replacement);
+        let status = runtime
+            .reconcile_engine_config(reconcile_request(config, true))
+            .expect("reconcile should run");
+        (status.state, live_entities(&runtime, "p1"))
+    };
+    let succeeded = EngineConfigReconcileState::Succeeded;
+
+    let (state, created) = reconcile("urn:test:receiver:example", 1, false);
+    assert_eq!(state, succeeded);
+    assert_eq!(
+        reconcile("urn:test:receiver:example", 2, false),
+        (succeeded, created)
+    );
+    assert_eq!(
+        reconcile("urn:test:receiver:example", 2, true),
+        (succeeded, created)
+    );
+    assert_eq!(
+        reconcile("urn:test:receiver:failing", 2, false),
+        (EngineConfigReconcileState::Failed, created)
+    );
+    assert!(registry.typed_entity(created.0).is_some());
+
+    let _ = runtime
+        .request_delete_pipeline("g1", "p1", 5)
+        .expect("pipeline should be deleted");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while registry.typed_entity(created.0).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "pipeline entity was not released"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(registry.typed_entity(created.1).is_some());
+
+    let (state, recreated) = reconcile("urn:test:receiver:example", 1, false);
+    assert_eq!(state, succeeded);
+    assert_ne!(recreated.0.uid(), created.0.uid());
+    assert_eq!(recreated.1, created.1);
+    shut_down_test_instances(&runtime);
+}
+
+/// Scenario: creating the only pipeline of a live group fails before readiness.
+/// Guarantees: the entity of the pipeline is released and that of the group is kept.
+#[test]
+fn failed_create_releases_the_pipeline_entity() {
+    let runtime = test_runtime_with_factory(
+        &empty_pipeline_group_config(),
+        &STARTUP_FAILING_PIPELINE_FACTORY,
+    );
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
+    let registry = runtime.controller_context.telemetry_registry();
+    let pipeline = plan.target_deployment.entity.key();
+    let group = plan.target_deployment.entity.group.key();
+    assert!(registry.typed_entity(pipeline).is_some());
+
+    Arc::clone(&runtime).run_rollout(plan);
+
+    assert!(registry.typed_entity(pipeline).is_none());
+    assert!(registry.typed_entity(group).is_some());
+}
+
+/// Scenario: one reconcile adds a group with two pipelines.
+/// Guarantees: both pipelines are part of one group entity, which is the one the
+/// controller keeps for the live group.
+#[test]
+fn reconcile_shares_one_entity_between_pipelines_of_a_new_group() {
+    let runtime = test_runtime_with_factory(
+        &empty_engine_config(),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    let pipeline = || rollback_test_pipeline_yaml(1, false);
+    let desired = reconcile_create_config(&[("p1", pipeline()), ("p2", pipeline())]);
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect("reconcile should run");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Succeeded);
+    let (p1, p1_group) = live_entities(&runtime, "p1");
+    let (p2, p2_group) = live_entities(&runtime, "p2");
+    assert_ne!(p1, p2);
+    assert_eq!(p1_group, p2_group);
+    let live_group =
+        runtime.state.lock().unwrap().group_entities[&PipelineGroupId::from("g1")].key();
+    assert_eq!(p1_group, live_group);
+    shut_down_test_instances(&runtime);
+}
+
+/// Scenario: a reconcile adds a group with two pipelines, and neither becomes ready.
+/// Guarantees: the group does not become live, and its entity and those of its pipelines
+/// are released.
+#[test]
+fn reconcile_releases_the_entity_of_a_group_whose_creates_all_fail() {
+    let runtime =
+        test_runtime_with_factory(&empty_engine_config(), &STARTUP_FAILING_PIPELINE_FACTORY);
+    // The engine and core entities outlive the pipelines, so register them up front.
+    for core in available_core_ids() {
+        let _ = runtime.controller_context.core_entity(core.id, 0);
+    }
+    let _ = runtime.controller_context.engine_entity();
+    let registry = runtime.controller_context.telemetry_registry();
+    let before = registry.entity_count();
+    let pipeline = || rollback_test_pipeline_yaml(1, false);
+    let desired = reconcile_create_config(&[("p1", pipeline()), ("p2", pipeline())]);
+
+    let status = runtime
+        .reconcile_engine_config(reconcile_request(desired, true))
+        .expect("reconcile should run");
+
+    assert_eq!(status.state, EngineConfigReconcileState::Failed);
+    {
+        let state = runtime.state.lock().unwrap();
+        assert!(state.live_config.groups.is_empty());
+        assert!(state.group_entities.is_empty());
+    }
+    wait_for_entity_count(&runtime, before);
+}
+
+/// Scenario: a group is deleted and recreated while the create of its first pipeline is
+/// still running.
+/// Guarantees: deleting the group drops the controller's reference to its entity, the
+/// create does not commit into the recreated group, and dropping its plan releases the
+/// old group entity.
+#[test]
+fn create_does_not_commit_into_a_recreated_group() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let registry = runtime.controller_context.telemetry_registry();
+    let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
+    let old_group = plan.target_deployment.entity.group.key();
+
+    let _ = runtime
+        .request_delete_group("g1", 5)
+        .expect("group should be deleted");
+    assert!(runtime.state.lock().unwrap().group_entities.is_empty());
+    let _ = runtime
+        .create_group("g1", PipelineGroupConfig::new())
+        .expect("group should be recreated");
+
+    let error = runtime
+        .commit_pipeline_deployment(&plan)
+        .expect_err("the group is not the planned one");
+    assert_eq!(error, "pipeline group was recreated during the rollout");
+    assert!(runtime.state.lock().unwrap().logical_pipelines.is_empty());
+
+    assert!(registry.typed_entity(old_group).is_some());
+    drop(plan);
+    assert!(registry.typed_entity(old_group).is_none());
 }

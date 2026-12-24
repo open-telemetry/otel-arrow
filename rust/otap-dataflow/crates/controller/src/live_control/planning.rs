@@ -823,6 +823,7 @@ impl<
             None,
             None,
             None,
+            None,
         )?;
         self.spawn_rollout(plan)
     }
@@ -839,6 +840,7 @@ impl<
             pipeline_group_id,
             pipeline_id,
             request,
+            None,
             None,
             None,
             None,
@@ -888,6 +890,7 @@ impl<
         prepared_context_bindings: Option<Arc<CompiledContextBindings>>,
         engine_operation_id: Option<&str>,
         projected_reserved_core_ids: Option<&BTreeSet<usize>>,
+        planned_group_entity: Option<&Arc<EntityOwner>>,
     ) -> Result<CandidateRolloutPlan, ControlPlaneError> {
         let pipeline_group_id: PipelineGroupId = pipeline_group_id.to_owned().into();
         let pipeline_id: PipelineId = pipeline_id.to_owned().into();
@@ -1188,12 +1191,23 @@ impl<
         } else {
             context_bindings
         };
+        let entity = match (&current_deployment, planned_group_entity) {
+            (Some(current), _) => Some(Arc::clone(&current.entity)),
+            (None, Some(group)) => Some(PipelineEntityOwner::register(
+                &self.controller_context,
+                Arc::clone(group),
+                &pipeline_id,
+            )),
+            (None, None) => self.register_pipeline_entity(&pipeline_group_id, &pipeline_id),
+        }
+        .ok_or(ControlPlaneError::GroupNotFound)?;
         let mut target_deployment = LogicalPipelineDeployment::new(
             resolved_pipeline,
             target_context_bindings,
             target_generation,
             target_pipeline_placement,
             target_listener_group_snapshot,
+            entity,
         );
 
         if matches!(action, RolloutAction::NoOp) {
@@ -1476,6 +1490,12 @@ impl<
             // A worker can record its terminal exit under this mutex just
             // before its failure callback runs. Do not commit in that gap.
             if matches!(plan.action, RolloutAction::Create) {
+                let planned_group = plan.target_deployment.entity.group.key();
+                if let Some(group) = state.group_entities.get(&plan.pipeline_group_id)
+                    && group.key() != planned_group
+                {
+                    return Err("pipeline group was recreated during the rollout".to_owned());
+                }
                 let owner = Arc::downgrade(&plan.target_deployment.work_coordinators);
                 for instance in state.runtime_instances.values() {
                     if let Some(candidate) = &instance.coordinator_owner
@@ -1501,6 +1521,10 @@ impl<
                     plan.pipeline_id.clone(),
                     plan.target_deployment.resolved.pipeline.clone(),
                 );
+            let _ = state
+                .group_entities
+                .entry(plan.pipeline_group_id.clone())
+                .or_insert_with(|| Arc::clone(&plan.target_deployment.entity.group));
             _ = state
                 .logical_pipelines
                 .insert(plan.pipeline_key.clone(), plan.target_deployment.clone());
@@ -1826,6 +1850,8 @@ impl<
                 message: error.to_string(),
             })?;
 
+        // Registered before taking the lock, because registration logs. Dropped on failure.
+        let group_entity = register_group_entity(&self.controller_context, &pipeline_group_id);
         let mut state = self
             .state
             .lock()
@@ -1847,6 +1873,7 @@ impl<
                 message: err.to_string(),
             })?;
         state.live_config = candidate_config;
+        let _ = state.group_entities.insert(pipeline_group_id, group_entity);
         state.config_revision += 1;
         Ok(group)
     }
@@ -1860,7 +1887,40 @@ impl<
         state.live_config.clone()
     }
 
-    fn apply_reconcile_success(&self, desired_config: &OtelDataflowSpec) {
+    /// Returns the entity of every group in `target_config`, registering those of groups
+    /// that are not live yet.
+    ///
+    /// The pipelines of a new group are planned and launched before the group enters the
+    /// live configuration. The first commit in the group or the end of the reconcile hands
+    /// its entity to the controller state. Otherwise it is released with the last plan.
+    fn reconcile_group_entities(
+        &self,
+        target_config: &OtelDataflowSpec,
+    ) -> HashMap<PipelineGroupId, Arc<EntityOwner>> {
+        let live = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .group_entities
+            .clone();
+        target_config
+            .groups
+            .keys()
+            .map(|id| {
+                let entity = live
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| register_group_entity(&self.controller_context, id));
+                (id.clone(), entity)
+            })
+            .collect()
+    }
+
+    fn apply_reconcile_success(
+        &self,
+        desired_config: &OtelDataflowSpec,
+        group_entities: HashMap<PipelineGroupId, Arc<EntityOwner>>,
+    ) {
         self.log_filter_handle
             .apply(desired_config.engine.telemetry.logs.level.as_ref());
         let mut state = self
@@ -1868,6 +1928,7 @@ impl<
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.live_config = desired_config.clone();
+        state.group_entities = group_entities;
         state.config_revision += 1;
     }
 
@@ -2611,6 +2672,7 @@ impl<
                 });
             }
             let _ = state.live_config.groups.remove(&pipeline_group_id);
+            let _ = state.group_entities.remove(&pipeline_group_id);
             state.config_revision += 1;
         }
 
@@ -2725,6 +2787,7 @@ impl<
             })
             .collect();
 
+        let group_entities = self.reconcile_group_entities(&target_config);
         let mut projected_exclusive_core_ids = BTreeSet::new();
         let mut projected_controller_chosen_core_ids = BTreeSet::new();
         let mut rollout_plans = Vec::new();
@@ -2742,6 +2805,7 @@ impl<
                 Some(Arc::clone(&target_context_bindings)),
                 Some(guard.operation_id()),
                 Some(&projected_exclusive_core_ids),
+                group_entities.get(pipeline_key.pipeline_group_id()),
             )?;
             let current_conflicting_core_ids =
                 self.current_reserved_conflicting_core_ids(&pipeline_key, &plan.rollout);
@@ -2856,7 +2920,7 @@ impl<
             }
         }
 
-        self.apply_reconcile_success(&target_config);
+        self.apply_reconcile_success(&target_config, group_entities);
         status.state = EngineConfigReconcileState::Succeeded;
         status.updated_at = timestamp_now();
         Ok(status)

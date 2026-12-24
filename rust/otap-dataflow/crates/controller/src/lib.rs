@@ -147,7 +147,8 @@ pub use controller_monitor::{
 };
 
 use live_control::{
-    ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment, PipelineLaunch,
+    ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment, PipelineEntityOwner,
+    PipelineLaunch, register_group_entity,
 };
 use placement::{CorePlacement, PipelinePlacement, PlacementPlanner, PlacementSnapshot};
 
@@ -1751,12 +1752,20 @@ impl<
             pipeline_id: observability_pipeline.pipeline_id.clone(),
             cores: vec![CorePlacement::from_core_id(observability_core, &topology)],
         };
+        // The system group is not part of the live configuration, so its entities are owned
+        // by this deployment, until the engine shuts down.
+        let observability_entity = PipelineEntityOwner::register(
+            &controller_ctx,
+            register_group_entity(&controller_ctx, &observability_pipeline.pipeline_group_id),
+            &observability_pipeline.pipeline_id,
+        );
         let observability_deployment = LogicalPipelineDeployment::new(
             observability_pipeline,
             Arc::clone(&context.bindings),
             0,
             observability_placement,
             Arc::new(ListenerGroupSnapshot::empty()),
+            observability_entity,
         );
 
         let runtime = Arc::new(ControllerRuntime::new(
@@ -1899,6 +1908,12 @@ impl<
         'bootstrap: for (pipeline_entry, pipeline_placement) in
             pipelines.iter().zip(placement_snapshot.pipelines.iter())
         {
+            let pipeline_entity = runtime
+                .register_pipeline_entity(
+                    &pipeline_entry.pipeline_group_id,
+                    &pipeline_entry.pipeline_id,
+                )
+                .expect("startup groups are in the live configuration");
             let deployment = LogicalPipelineDeployment::new(
                 pipeline_entry.clone(),
                 Arc::clone(&context.bindings),
@@ -1909,6 +1924,7 @@ impl<
                     pipeline_placement,
                     placement_snapshot.generation,
                 )),
+                pipeline_entity,
             );
             let num_cores = pipeline_placement.core_count();
 

@@ -248,6 +248,12 @@ impl<
             pipeline_key.deployment_generation,
             core_placement.numa_node_id,
         );
+        pipeline_ctx.set_placement_entities(PlacementEntities {
+            pipeline: deployment.entity.key(),
+            core: self
+                .controller_context
+                .core_entity(core_id, core_placement.numa_node_id),
+        });
         pipeline_ctx.set_topic_set(topic_set);
         pipeline_ctx.set_work_coordinators(Arc::clone(&coordinators.bindings));
         pipeline_ctx

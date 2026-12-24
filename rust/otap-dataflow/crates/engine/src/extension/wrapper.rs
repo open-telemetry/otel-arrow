@@ -31,6 +31,7 @@ use otel_arrow_dfe_config::ExtensionId;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
 use otel_arrow_dfe_telemetry::otel_debug;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use otel_arrow_dfe_telemetry_macros::AttributeEnum;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -180,7 +181,7 @@ impl EffectHandler {
 
 /// Identifies a physical extension variant within an [`ExtensionBundle`].
 /// A single `ExtensionId` may register both `Local` and `Shared` variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, AttributeEnum)]
 pub enum ExtensionVariant {
     /// `!Send` variant scheduled onto the host `LocalRuntime`.
     Local,

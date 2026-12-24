@@ -88,6 +88,7 @@ pub mod control;
 mod control_plane_metrics;
 pub mod effect_handler;
 pub mod engine_metrics;
+pub mod entities;
 pub mod entity_context;
 pub mod flow_metrics;
 pub(crate) mod indexed_min_heap;

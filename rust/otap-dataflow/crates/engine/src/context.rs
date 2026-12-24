@@ -12,6 +12,7 @@ use crate::attributes::{
     PipelineAttributeSet, config_map_to_telemetry,
 };
 pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
+use crate::entities::{Core, Engine, NumaNode};
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
     EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
@@ -36,11 +37,12 @@ use otel_arrow_dfe_telemetry::metrics::{
     RegistrationMetricSetHandler,
 };
 use otel_arrow_dfe_telemetry::registry::{EntityKey, MetricSetKey, TelemetryRegistryHandle};
+use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use uuid::Uuid;
 
 /// A shared, immutable mapping from otel_arrow_dfe_config node names
@@ -101,6 +103,86 @@ pub struct ControllerContext {
     container_id: Cow<'static, str>,
     memory_pressure_state: MemoryPressureState,
     state_directory: Option<crate::state_dir::StateDirectory>,
+    /// Shared by every clone, so that the engine has one set of these entities.
+    entities: Arc<ControllerEntities>,
+}
+
+/// The entities that are registered once per engine. They are released when the last
+/// context is dropped.
+#[derive(Debug)]
+struct ControllerEntities {
+    registry: TelemetryRegistryHandle,
+    engine: OnceLock<EntityKey>,
+    /// Indexed by core id. Core ids are unique across the host, but the process may not
+    /// be allowed to use all of them, so there can be gaps.
+    ///
+    /// The lock is only taken when a pipeline instance is launched, never while it runs.
+    cores: Mutex<Vec<Option<CoreEntity>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CoreEntity {
+    key: EntityKey,
+    numa_node_id: usize,
+    numa_node: EntityKey,
+}
+
+impl ControllerEntities {
+    fn new(registry: TelemetryRegistryHandle) -> Self {
+        Self {
+            registry,
+            engine: OnceLock::new(),
+            cores: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn engine(&self) -> EntityKey {
+        *self
+            .engine
+            .get_or_init(|| self.registry.register_typed_entity(Engine {}, &[]))
+    }
+
+    fn core(&self, core_id: usize, numa_node_id: usize) -> EntityKey {
+        let mut cores = self.cores.lock();
+        if let Some(core) = cores.get(core_id).copied().flatten() {
+            return core.key;
+        }
+        let numa_node = cores
+            .iter()
+            .flatten()
+            .find(|core| core.numa_node_id == numa_node_id)
+            .map(|core| core.numa_node)
+            .unwrap_or_else(|| {
+                let id = numa_node_id as u32;
+                self.registry.register_typed_entity(NumaNode { id }, &[])
+            });
+        let id = core_id as u32;
+        let key = self
+            .registry
+            .register_typed_entity(Core { id, numa_node }, &[]);
+        if cores.len() <= core_id {
+            cores.resize(core_id + 1, None);
+        }
+        cores[core_id] = Some(CoreEntity {
+            key,
+            numa_node_id,
+            numa_node,
+        });
+        key
+    }
+}
+
+impl Drop for ControllerEntities {
+    fn drop(&mut self) {
+        // Cores of one NUMA node share its key, and releasing a key again does nothing.
+        for core in self.cores.get_mut().iter().flatten() {
+            let _ = self.registry.unregister_entity(core.key);
+            let _ = self.registry.unregister_entity(core.numa_node);
+        }
+        if let Some(engine) = self.engine.get() {
+            let _ = self.registry.unregister_entity(*engine);
+        }
+    }
 }
 
 /// Parameters required to create a pipeline context.
@@ -157,6 +239,17 @@ pub struct PipelineContext {
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
     work_coordinators: Arc<crate::work_coordinator::CoordinatorBindings>,
+    /// The `pipeline` and `core` entities of this instance, when a controller launched it.
+    placement_entities: Option<PlacementEntities>,
+}
+
+/// The entities that a pipeline instance is related to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacementEntities {
+    /// The `pipeline` that the instance is part of.
+    pub pipeline: EntityKey,
+    /// The `core` that the instance runs on.
+    pub core: EntityKey,
 }
 
 /// Registrar that binds generated metric-set registration to an entity.
@@ -225,6 +318,7 @@ impl ControllerContext {
     #[must_use]
     pub fn new(telemetry_registry_handle: TelemetryRegistryHandle) -> Self {
         Self {
+            entities: Arc::new(ControllerEntities::new(telemetry_registry_handle.clone())),
             telemetry_registry_handle,
             process_instance_id: PROCESS_INSTANCE_ID.clone(),
             host_id: HOST_ID.clone(),
@@ -247,6 +341,7 @@ impl ControllerContext {
         container_id: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
+            entities: Arc::new(ControllerEntities::new(telemetry_registry_handle.clone())),
             telemetry_registry_handle,
             process_instance_id: process_instance_id.into(),
             host_id: host_id.into(),
@@ -336,6 +431,21 @@ impl ControllerContext {
     pub fn register_engine_entity(&self) -> EntityKey {
         self.telemetry_registry_handle
             .register_entity(EngineEntityAttributeSet)
+    }
+
+    /// Returns the `engine` entity, registering it on first use.
+    #[must_use]
+    pub fn engine_entity(&self) -> EntityKey {
+        self.entities.engine()
+    }
+
+    /// Returns the entity of a core, registering it and its NUMA node on first use.
+    ///
+    /// Every pipeline on the core shares the entity. `numa_node_id` is 0 when the NUMA
+    /// node is unknown.
+    #[must_use]
+    pub fn core_entity(&self, core_id: usize, numa_node_id: usize) -> EntityKey {
+        self.entities.core(core_id, numa_node_id)
     }
 
     /// Returns auto-detected OpenTelemetry resource semantic-convention attributes.
@@ -445,6 +555,7 @@ impl PipelineContext {
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
             work_coordinators: Arc::default(),
+            placement_entities: None,
         }
     }
 
@@ -562,6 +673,18 @@ impl PipelineContext {
     /// Sets a shared controller-resolved listener-group placement snapshot.
     pub fn set_listener_group_snapshot_arc(&mut self, snapshot: Arc<ListenerGroupSnapshot>) {
         self.listener_group_snapshot = snapshot;
+    }
+
+    /// Sets the entities that this pipeline instance is related to.
+    pub const fn set_placement_entities(&mut self, entities: PlacementEntities) {
+        self.placement_entities = Some(entities);
+    }
+
+    /// Returns the entities that this pipeline instance is related to, if a controller
+    /// launched it.
+    #[must_use]
+    pub const fn placement_entities(&self) -> Option<PlacementEntities> {
+        self.placement_entities
     }
 
     /// Returns the controller-resolved listener-group placement snapshot.
@@ -978,6 +1101,7 @@ impl PipelineContext {
             admission: crate::admission::AdmissionBinder::none(),
             internal_telemetry: None,
             node_names: self.node_names.clone(),
+            placement_entities: self.placement_entities,
             topic_set: self.topic_set.clone(),
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),
@@ -1694,6 +1818,48 @@ mod tests {
 
         drop(guard);
         assert_eq!(registry.metric_set_count(), 0);
+        assert_eq!(registry.entity_count(), 0);
+    }
+
+    /// Scenario: pipelines are launched on cores with gaps between their ids, twice on one
+    /// core, and on a core whose NUMA node is unknown and so reported as 0.
+    /// Guarantees: every core and NUMA node has one entity, shared by all context clones,
+    /// and all of them are released with the last context.
+    #[test]
+    fn core_entities_are_registered_once_per_engine() {
+        let registry = TelemetryRegistryHandle::new();
+        let controller = ControllerContext::new(registry.clone());
+        let engine = controller.engine_entity();
+        let core_5 = controller.core_entity(5, 1);
+        let core_2 = controller.core_entity(2, 1);
+        let unknown = controller.core_entity(9, 0);
+
+        let clone = controller.clone();
+        assert_eq!(clone.engine_entity(), engine);
+        assert_eq!(clone.core_entity(5, 1), core_5);
+        assert_eq!(clone.core_entity(2, 1), core_2);
+
+        // The engine, three cores and two NUMA nodes.
+        assert_eq!(registry.entity_count(), 6);
+        let numa_node = |core| {
+            let core = registry.typed_entity(core).expect("core is registered");
+            core.relationships()[0].target
+        };
+        assert_eq!(numa_node(core_5), numa_node(core_2));
+        let node = registry
+            .typed_entity(numa_node(unknown))
+            .expect("NUMA node is registered");
+        assert_eq!(
+            node.attributes().collect::<Vec<_>>(),
+            [(
+                "id",
+                &otel_arrow_dfe_telemetry::attributes::AttributeValue::UInt(0)
+            )]
+        );
+
+        drop(controller);
+        assert_eq!(registry.entity_count(), 6);
+        drop(clone);
         assert_eq!(registry.entity_count(), 0);
     }
 }

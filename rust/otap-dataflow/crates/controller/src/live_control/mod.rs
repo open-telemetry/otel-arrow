@@ -25,12 +25,15 @@ use otel_arrow_dfe_admin::{
     ReconfigureRequest, RolloutCoreStatus, RolloutStatus, ShutdownCoreStatus, ShutdownStatus,
 };
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
+use otel_arrow_dfe_engine::context::PlacementEntities;
+use otel_arrow_dfe_engine::entities::{EntityOwner, Pipeline, PipelineGroup};
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_state::conditions::ConditionStatus;
 use otel_arrow_dfe_state::phase::PipelinePhase;
 use otel_arrow_dfe_state::pipeline_status::{
     PipelineRolloutState, PipelineRolloutSummary, RuntimeInstanceKey,
 };
+use otel_arrow_dfe_telemetry::registry::EntityKey;
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
@@ -55,7 +58,8 @@ use self::state::{
     TopicRuntimeProfile, is_expired, timestamp_now,
 };
 pub(crate) use self::state::{
-    LogicalPipelineDeployment, PanicReport, RuntimeInstanceError, RuntimeInstanceExit,
+    LogicalPipelineDeployment, PanicReport, PipelineEntityOwner, RuntimeInstanceError,
+    RuntimeInstanceExit, register_group_entity,
 };
 
 /// Logical diagnostic thread ID; CPU affinity is selected independently by core ID.
@@ -229,6 +233,11 @@ impl<
         live_config: OtelDataflowSpec,
     ) -> Self {
         log_filter_handle.apply(live_config.engine.telemetry.logs.level.as_ref());
+        let group_entities = live_config
+            .groups
+            .keys()
+            .map(|id| (id.clone(), register_group_entity(&controller_context, id)))
+            .collect();
         Self {
             pipeline_factory,
             controller_context,
@@ -246,6 +255,7 @@ impl<
             memory_pressure_tx,
             state: Mutex::new(ControllerRuntimeState {
                 live_config,
+                group_entities,
                 config_revision: 0,
                 latest_context_bindings: context_bindings,
                 logical_pipelines: HashMap::new(),
@@ -332,6 +342,26 @@ impl<
         _ = state
             .logical_pipelines
             .insert(pipeline_key, deployment.clone());
+    }
+
+    /// Registers the entity of a new pipeline in a group of the live configuration.
+    pub(super) fn register_pipeline_entity(
+        &self,
+        group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+    ) -> Option<Arc<PipelineEntityOwner>> {
+        let group = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .group_entities
+            .get(group_id)
+            .cloned()?;
+        Some(PipelineEntityOwner::register(
+            &self.controller_context,
+            group,
+            pipeline_id,
+        ))
     }
 
     /// Allocates the next controller-local logical thread identifier.
