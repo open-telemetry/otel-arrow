@@ -4,6 +4,7 @@
 //! The entity types that describe a running engine, and an owner that releases them.
 
 use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
+use crate::entity_context::InstanceScope;
 use crate::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_telemetry::entity::Entity;
@@ -187,5 +188,184 @@ impl EntityOwner {
 impl Drop for EntityOwner {
     fn drop(&mut self) {
         let _ = self.registry.unregister_entity(self.key);
+    }
+}
+
+/// The entities of a pipeline instance that its engine-level metric sets belong to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceEntities {
+    /// The `pipeline_instance` itself.
+    pub instance: EntityKey,
+    /// The `runtime` that executes the instance.
+    pub runtime: EntityKey,
+}
+
+/// Owns the entities of one pipeline instance and releases them on drop.
+///
+/// The controller creates it before it spawns the thread of the instance, while the
+/// deployment still holds the pipeline entity. The instance holds references of its own
+/// from then on, so the pipeline and core stay registered however late the thread starts.
+/// The thread then takes the owner over with [`Self::enter`].
+#[derive(Debug)]
+#[must_use = "dropping the owner releases the entities"]
+pub struct InstanceOwner {
+    instance: EntityOwner,
+    runtime: EntityOwner,
+}
+
+impl InstanceOwner {
+    pub(crate) fn register(registry: TelemetryRegistryHandle, instance: PipelineInstance) -> Self {
+        let instance = EntityOwner::register(registry.clone(), instance);
+        let runtime = EntityOwner::register(
+            registry,
+            Runtime {
+                pipeline_instance: instance.key(),
+            },
+        );
+        Self { instance, runtime }
+    }
+
+    /// Returns the handles of the owned entities.
+    #[must_use]
+    pub const fn entities(&self) -> InstanceEntities {
+        InstanceEntities {
+            instance: self.instance.key(),
+            runtime: self.runtime.key(),
+        }
+    }
+
+    /// Attributes the telemetry of the current thread to the instance until the returned
+    /// scope is dropped, which also releases the entities.
+    pub fn enter(self) -> InstanceScope {
+        InstanceScope::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ControllerContext;
+    use crate::control_plane_metrics::{
+        PipelineCompletionMetricsState, RuntimeControlMetricsState,
+    };
+    use crate::engine_metrics::EngineMetricsMonitor;
+    use crate::entity_context::instance_entity_key;
+    use crate::pipeline_metrics::PipelineMetricsMonitor;
+    use otel_arrow_dfe_config::policy::MetricLevel;
+    use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const INSTANCE_SCOPE: &[&str] = &[
+        "core.id=3",
+        "numa_node.id=1",
+        "pipeline.id=pipe",
+        "pipeline.uid=<uid>",
+        "pipeline_group.id=group",
+        "pipeline_instance.deployment_generation=7",
+    ];
+
+    /// The sorted scope attributes of every registered metric set, without the random uid.
+    fn metric_set_scopes(
+        registry: &TelemetryRegistryHandle,
+    ) -> BTreeMap<&'static str, Vec<String>> {
+        let mut scopes = BTreeMap::new();
+        registry.visit_current_metrics_with_zeroes(
+            |descriptor, attributes, _| {
+                let mut scope: Vec<_> = attributes
+                    .iter_attributes()
+                    .map(|(key, value)| match key {
+                        "pipeline.uid" => format!("{key}=<uid>"),
+                        _ => format!("{key}={}", value.to_string_value()),
+                    })
+                    .collect();
+                scope.sort();
+                let _ = scopes.insert(descriptor.name, scope);
+            },
+            true,
+        );
+        scopes
+    }
+
+    fn pipeline_context(controller: &ControllerContext) -> crate::context::PipelineContext {
+        controller.pipeline_context_with_placement("group".into(), "pipe".into(), 3, 1, 0, 7, 1)
+    }
+
+    /// Scenario: the engine and pipeline monitors register their metric sets.
+    /// Guarantees: engine sets have an empty scope, and the sets of the instance and of its
+    /// runtime carry the identity of the instance and of everything it is part of or runs on.
+    #[test]
+    fn engine_level_metric_sets_have_the_scope_of_their_entity() {
+        let registry = TelemetryRegistryHandle::new();
+        let controller = ControllerContext::new(registry.clone());
+        let (_metrics_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
+        let _engine = EngineMetricsMonitor::new(
+            registry.clone(),
+            controller.engine_entity(),
+            reporter.clone(),
+            controller.memory_pressure_state(),
+        );
+        let mut context = pipeline_context(&controller);
+        let _instance = crate::testing::register_test_instance(&mut context);
+        let _control =
+            RuntimeControlMetricsState::new(&context, reporter.clone(), MetricLevel::Basic, 0, 0);
+        let _completion =
+            PipelineCompletionMetricsState::new(&context, reporter, MetricLevel::Basic);
+        let _pipeline = PipelineMetricsMonitor::new(context);
+
+        let scopes = metric_set_scopes(&registry);
+
+        for set in ["engine", "engine.console_output"] {
+            assert!(scopes[set].is_empty(), "{set}: {:?}", scopes[set]);
+        }
+        for set in [
+            "pipeline",
+            "pipeline.completion",
+            "pipeline.runtime_control",
+            "tokio.runtime",
+        ] {
+            assert_eq!(scopes[set], INSTANCE_SCOPE, "{set}");
+        }
+    }
+
+    /// Scenario: the pipeline entity is released, as after a failed create, before the thread
+    /// of the instance starts to run.
+    /// Guarantees: the thread still registers metric sets with the full scope, its logs are
+    /// attributed to the instance, and leaving the scope releases every entity.
+    #[test]
+    fn instance_of_a_late_thread_outlives_the_pipeline_owner() {
+        let registry = TelemetryRegistryHandle::new();
+        let controller = ControllerContext::new(registry.clone());
+        // The controller keeps the engine and core entities, so register them before counting.
+        let _ = controller.engine_entity();
+        let core = controller.core_entity(3, 1);
+        let before = registry.entity_count();
+        let mut context = pipeline_context(&controller);
+        let (start_tx, start_rx) = mpsc::channel::<InstanceOwner>();
+        let thread_registry = registry.clone();
+
+        // Releases its parents before it returns.
+        let instance = crate::testing::register_test_instance(&mut context);
+        let key = instance.entities().instance;
+        let thread = std::thread::spawn(move || {
+            let instance = start_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the instance should be handed over")
+                .enter();
+            let monitor = PipelineMetricsMonitor::new(context);
+            assert_eq!(instance_entity_key(), Some(key));
+            let scopes = metric_set_scopes(&thread_registry);
+            drop(monitor);
+            drop(instance);
+            assert_eq!(instance_entity_key(), None);
+            scopes
+        });
+        start_tx.send(instance).expect("the thread should wait");
+        let scopes = thread.join().expect("the thread should not panic");
+
+        assert_eq!(scopes["pipeline"], INSTANCE_SCOPE);
+        assert_eq!(registry.entity_count(), before);
+        assert!(registry.typed_entity(core).is_some());
     }
 }

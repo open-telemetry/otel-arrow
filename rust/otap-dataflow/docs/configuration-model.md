@@ -551,6 +551,10 @@ The monitor periodically records controller-level metrics under
 observed state and telemetry registry state; it does not reconfigure or shut
 down pipelines.
 
+`telemetry.entities` counts every registered telemetry entity, including those
+that own no metrics, such as cores, NUMA nodes, pipeline groups, and each
+controller extension.
+
 ### Custom Embedder Configuration
 
 `engine.custom` is an optional map for applications that embed the dataflow

@@ -133,7 +133,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       wire:
         scope_names:
         - otel-arrow-dfe-admin
@@ -160,7 +160,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       wire:
         scope_names:
         - otel-arrow-dfe-admin

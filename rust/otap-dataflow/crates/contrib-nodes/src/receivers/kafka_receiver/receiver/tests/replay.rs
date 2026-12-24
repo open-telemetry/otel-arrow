@@ -21,7 +21,6 @@ use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{
     AckMsg, NackMsg, NodeControlMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
 };
-use otel_arrow_dfe_engine::entity_context::set_pipeline_entity_key;
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_engine::exporter::ExporterWrapper;
 use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
@@ -615,7 +614,7 @@ fn run_retry_topology_pipeline(bootstrap_servers: String) {
     );
     install_test_context_bindings(&mut pipeline_ctx, &OTAP_PIPELINE_FACTORY, config.clone())
         .expect("test context bindings should compile");
-    let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
+    let instance = otel_arrow_dfe_engine::testing::register_test_instance(&mut pipeline_ctx);
     let channel_capacity_policy = ChannelCapacityPolicy::default();
     let runtime_pipeline = OTAP_PIPELINE_FACTORY
         .build(
@@ -669,8 +668,7 @@ fn run_retry_topology_pipeline(bootstrap_servers: String) {
     let metrics_reporter = telemetry_system.reporter();
     let event_reporter = observed_state_store.reporter(SendPolicy::default());
     let run_result = {
-        let _pipeline_entity_guard =
-            set_pipeline_entity_key(pipeline_ctx.metrics_registry(), pipeline_entity_key);
+        let _instance = instance.enter();
         let (_memory_pressure_tx, memory_pressure_rx) = tokio::sync::watch::channel(
             otel_arrow_dfe_engine::memory_limiter::MemoryPressureChanged::initial(),
         );

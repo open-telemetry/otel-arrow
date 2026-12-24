@@ -25,7 +25,6 @@ use otel_arrow_dfe_admin::{
     ReconfigureRequest, RolloutCoreStatus, RolloutStatus, ShutdownCoreStatus, ShutdownStatus,
 };
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
-use otel_arrow_dfe_engine::context::PlacementEntities;
 use otel_arrow_dfe_engine::entities::{EntityOwner, Pipeline, PipelineGroup};
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_state::conditions::ConditionStatus;

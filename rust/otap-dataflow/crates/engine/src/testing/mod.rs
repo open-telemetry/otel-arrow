@@ -18,6 +18,8 @@ use crate::Interests;
 use crate::attributes::{ExtensionScopeAttributeSet, PipelineAttributeSet};
 use crate::context::{ControllerContext, ExtensionContext, PipelineContext};
 use crate::control::NodeControlMsg;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::entities::{EntityOwner, InstanceOwner, Pipeline, PipelineGroup};
 use crate::runtime::build_local_runtime;
 use crate::runtime_services::PipelineRuntimeServices;
 use otel_arrow_dfe_channel::mpsc;
@@ -46,6 +48,29 @@ pub mod processor;
 pub mod receiver;
 
 pub use node::{test_node, test_nodes};
+
+/// Registers the entities of a pipeline instance for a context that no controller launched.
+///
+/// The parents are released again right away. The instance keeps them registered.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn register_test_instance(context: &mut PipelineContext) -> InstanceOwner {
+    let registry = context.metrics_registry();
+    let group = EntityOwner::register(
+        registry.clone(),
+        PipelineGroup {
+            id: context.pipeline_group_id().to_string(),
+            engine: context.controller_context.engine_entity(),
+        },
+    );
+    let pipeline = EntityOwner::register(
+        registry,
+        Pipeline {
+            id: context.pipeline_id().to_string(),
+            pipeline_group: group.key(),
+        },
+    );
+    context.register_instance(pipeline.key())
+}
 
 /// Creates instrumented shared MPMC endpoints and a terminal metrics snapshot reader.
 ///

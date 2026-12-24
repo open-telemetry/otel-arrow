@@ -21,7 +21,7 @@
 //!       - selector:
 //!           scope_name: pipeline
 //!           scope_attributes:
-//!             pipeline.group.id: pipeline-group-a
+//!             pipeline_group.id: pipeline-group-a
 //!           instrument_name: uptime
 //!         stream:
 //!           name: process_uptime

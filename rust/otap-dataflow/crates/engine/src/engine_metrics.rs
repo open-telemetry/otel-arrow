@@ -222,8 +222,8 @@ pub struct EngineMetricsMonitor {
 impl EngineMetricsMonitor {
     /// Creates a new engine metrics monitor.
     ///
-    /// The caller must have already registered the engine entity via
-    /// [`ControllerContext::register_engine_entity`](crate::context::ControllerContext::register_engine_entity).
+    /// `entity_key` is the engine entity, from
+    /// [`ControllerContext::engine_entity`](crate::context::ControllerContext::engine_entity).
     /// Standalone callers start console counters at construction; controller runs
     /// use [`Self::with_console_baseline`] to include startup diagnostics.
     #[must_use]
@@ -415,7 +415,7 @@ mod tests {
     fn engine_metrics_reports_nonzero_memory() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
 
         let mut monitor = EngineMetricsMonitor::new(
@@ -469,7 +469,7 @@ mod tests {
     fn engine_metrics_report_succeeds() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
 
         let mut monitor = EngineMetricsMonitor::new(
@@ -486,7 +486,7 @@ mod tests {
     fn engine_metrics_cpu_utilization_in_range() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
 
         let mut monitor = EngineMetricsMonitor::new(
@@ -527,7 +527,7 @@ mod tests {
             100,
         );
 
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
         let mut monitor = EngineMetricsMonitor::new(registry, entity_key, reporter, state);
 
@@ -591,7 +591,7 @@ mod tests {
     fn engine_metrics_expose_dropped_console_diagnostics() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (_rx, reporter) = MetricsReporter::create_new_and_receiver(16);
         // The stream below is private to this test, so its counters start at zero.
         let mut monitor = EngineMetricsMonitor::with_console_baseline(
@@ -671,7 +671,7 @@ mod tests {
         let (_first_rx, first_reporter) = MetricsReporter::create_new_and_receiver(16);
         let mut first_run = EngineMetricsMonitor::with_console_baseline(
             first_registry,
-            first_controller.register_engine_entity(),
+            first_controller.engine_entity(),
             first_reporter,
             first_controller.memory_pressure_state(),
             ServiceStats::default(),
@@ -711,7 +711,7 @@ mod tests {
         let (_second_rx, second_reporter) = MetricsReporter::create_new_and_receiver(16);
         let mut second_run = EngineMetricsMonitor::with_console_baseline(
             second_registry,
-            second_controller.register_engine_entity(),
+            second_controller.engine_entity(),
             second_reporter,
             second_controller.memory_pressure_state(),
             first_run_totals,
@@ -742,7 +742,7 @@ mod tests {
     fn console_output_streams_share_one_registration() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (rx, reporter) = MetricsReporter::create_new_and_receiver(16);
         let registered_before = registry.metric_set_count();
         let mut monitor = EngineMetricsMonitor::with_console_baseline(
@@ -824,7 +824,7 @@ mod tests {
     fn disabled_process_metrics_report_only_console_output() {
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let entity_key = controller.register_engine_entity();
+        let entity_key = controller.engine_entity();
         let (rx, reporter) = MetricsReporter::create_new_and_receiver(16);
         let registered_before = registry.metric_set_count();
         let mut monitor = EngineMetricsMonitor::with_console_baseline(

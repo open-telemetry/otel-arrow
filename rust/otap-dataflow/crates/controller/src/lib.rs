@@ -76,9 +76,8 @@ use otel_arrow_dfe_engine::control::{
     RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender, pipeline_completion_msg_channel,
     runtime_ctrl_msg_channel,
 };
-use otel_arrow_dfe_engine::entity_context::{
-    node_entity_key, pipeline_entity_key, set_pipeline_entity_key,
-};
+use otel_arrow_dfe_engine::entities::{ControllerExtension, EntityOwner, InstanceOwner};
+use otel_arrow_dfe_engine::entity_context::{instance_entity_key, node_entity_key};
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_engine::listener_group::ListenerGroupSnapshot;
 use otel_arrow_dfe_engine::memory_limiter::{
@@ -97,7 +96,7 @@ use otel_arrow_dfe_telemetry::event::{EngineEvent, ErrorSummary, ObservedEventRe
 use otel_arrow_dfe_telemetry::output_service::{
     OutputService, OutputServiceConfig, ServiceStats, ShutdownOutcome,
 };
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry::{
     InternalTelemetrySettings, InternalTelemetrySystem, TracingSetup,
@@ -240,6 +239,8 @@ pub struct ControllerExtensionContext {
     pub observed_state: ObservedStateHandle,
     /// Shared telemetry registry used by the engine and admin telemetry endpoints.
     pub telemetry_registry: TelemetryRegistryHandle,
+    /// Entity of this extension. Metric sets of the extension belong to it.
+    pub entity: EntityKey,
     /// Initial bootstrap configuration used to start the controller.
     pub engine_config: OtelDataflowSpec,
 }
@@ -386,6 +387,7 @@ fn merge_resource_defaults(
 
 struct PreparedControllerExtension {
     extension_id: ExtensionId,
+    entity: EntityOwner,
     task_factory: ControllerExtensionTaskFactory,
 }
 
@@ -523,8 +525,8 @@ impl TopicWiringVertex {
 fn engine_context() -> LogContext {
     if let Some(node) = node_entity_key() {
         smallvec![node]
-    } else if let Some(pipeline) = pipeline_entity_key() {
-        smallvec![pipeline]
+    } else if let Some(instance) = instance_entity_key() {
+        smallvec![instance]
     } else {
         smallvec![]
     }
@@ -1799,7 +1801,7 @@ impl<
             &options,
             Arc::clone(&control_plane),
             obs_state_handle.clone(),
-            telemetry_registry.clone(),
+            &controller_ctx,
         )?;
 
         // Start aggregation before the engine observability pipeline. The receiver's
@@ -1853,7 +1855,7 @@ impl<
         // Start the engine-wide metrics collection task.
         // This samples engine-level metrics (e.g. RSS) on a fixed interval and
         // reports them once per engine, rather than duplicating across pipelines.
-        let engine_entity_key = controller_ctx.register_engine_entity();
+        let engine_entity_key = controller_ctx.engine_entity();
         let engine_registry = controller_ctx.telemetry_registry();
         let engine_reporter = metrics_reporter.clone();
         let engine_metrics_memory_pressure_state = memory_pressure_state.clone();
@@ -2210,8 +2212,9 @@ impl<
         options: &ControllerRunOptions,
         control_plane: Arc<dyn ControlPlane>,
         observed_state: ObservedStateHandle,
-        telemetry_registry: TelemetryRegistryHandle,
+        controller_context: &ControllerContext,
     ) -> Result<Vec<PreparedControllerExtension>, Error> {
+        let telemetry_registry = controller_context.telemetry_registry();
         let mut prepared_extensions =
             Vec::with_capacity(engine_config.engine.controller.extensions.len());
         // ControllerExtensions stores entries in a HashMap. Sort by extension
@@ -2231,12 +2234,20 @@ impl<
             })?;
             let extension_id = extension_id.clone();
             let extension_config = Arc::clone(extension);
+            let entity = EntityOwner::register(
+                telemetry_registry.clone(),
+                ControllerExtension {
+                    id: extension_id.to_string(),
+                    engine: controller_context.engine_entity(),
+                },
+            );
             let context = ControllerExtensionContext {
                 extension_id: extension_id.clone(),
                 extension: extension_config,
                 control_plane: Arc::clone(&control_plane),
                 observed_state: observed_state.clone(),
                 telemetry_registry: telemetry_registry.clone(),
+                entity: entity.key(),
                 engine_config: engine_config.clone(),
             };
             let task_factory = (factory.start)(context).map_err(|source| {
@@ -2247,6 +2258,7 @@ impl<
             })?;
             prepared_extensions.push(PreparedControllerExtension {
                 extension_id,
+                entity,
                 task_factory,
             });
         }
@@ -2263,6 +2275,7 @@ impl<
         for prepared_extension in prepared_extensions {
             let PreparedControllerExtension {
                 extension_id,
+                entity,
                 task_factory,
             } = prepared_extension;
             let thread_name = format!("controller-extension-{}", extension_id.as_ref());
@@ -2275,6 +2288,7 @@ impl<
                 move |cancellation_token| {
                     let task = task_factory(cancellation_token);
                     async move {
+                        let _entity = entity;
                         match task.await {
                             Ok(()) => Ok(()),
                             Err(source) => {
@@ -2910,6 +2924,7 @@ impl<
         telemetry_reporting_interval: Duration,
         pipeline_factory: &'static PipelineFactory<PData>,
         pipeline_context: PipelineContext,
+        instance: InstanceOwner,
         obs_evt_reporter: ObservedEventReporter,
         metrics_reporter: MetricsReporter,
         runtime_ctrl_msg_tx: RuntimeCtrlMsgSender<PData>,
@@ -2943,12 +2958,9 @@ impl<
             let span = otel_info_span!("pipeline_thread", core.id = core_id.id);
             let _guard = span.enter();
 
-            // The controller creates a pipeline instance into a dedicated thread. The corresponding
-            // entity is registered here for proper context tracking and set into thread-local storage
-            // in order to be accessible by all components within this thread.
-            let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-            let _pipeline_entity_guard =
-                set_pipeline_entity_key(pipeline_context.metrics_registry(), pipeline_entity_key);
+            // Attribute the logs of this thread to the instance, and release its entities
+            // when the pipeline exits or fails to build.
+            let _instance = instance.enter();
 
             // Rollback can reuse a stopped core and generation. Start its new
             // lifecycle before admission, even when its old status is retained.
@@ -3562,7 +3574,7 @@ groups:
         let context = ControllerContext::new(registry.clone());
         let mut monitor = EngineMetricsMonitor::new(
             registry.clone(),
-            context.register_engine_entity(),
+            context.engine_entity(),
             telemetry.reporter(),
             context.memory_pressure_state(),
         );
@@ -3876,7 +3888,7 @@ groups: {}
         let context = ControllerContext::new(registry.clone());
         let mut monitor = EngineMetricsMonitor::new(
             registry,
-            context.register_engine_entity(),
+            context.engine_entity(),
             telemetry.reporter(),
             context.memory_pressure_state(),
         );
@@ -4956,6 +4968,57 @@ groups: {{}}
             .expect("extension factory should be registered");
         (factory.validate_config)(&serde_json::json!({ "accepted_by_latest": true }))
             .expect("duplicate registration should keep the latest factory");
+    }
+
+    /// Scenario: extensions without metric sets run until the controller stops.
+    /// Guarantees: each extension is started with a registered `controller_extension` entity
+    /// that has its id, and the entity is released when the extension ends.
+    #[test]
+    fn every_controller_extension_has_an_entity() {
+        const EXTENSION_URN: &str = "urn:test:extension:entity";
+
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_observed = Arc::clone(&observed);
+        let mut registry = ControllerExtensionRegistry::empty();
+        registry.register(
+            EXTENSION_URN.into(),
+            move |context| {
+                let record = context
+                    .telemetry_registry
+                    .typed_entity(context.entity)
+                    .expect("the entity should be registered");
+                let id = record
+                    .attributes()
+                    .map(|(key, value)| format!("{key}={}", value.to_string_value()))
+                    .collect::<Vec<_>>();
+                factory_observed.lock().unwrap().push((
+                    record.entity_type(),
+                    id,
+                    context.telemetry_registry.clone(),
+                    context.entity,
+                ));
+                Ok(Box::new(|_cancellation_token| Box::pin(async { Ok(()) })))
+            },
+            otel_arrow_dfe_config::validation::no_config,
+        );
+
+        Controller::new(test_pipeline_factory())
+            .run_till_shutdown_with_options(
+                controller_extensions_engine_config(EXTENSION_URN),
+                ControllerRunOptions {
+                    extensions: registry,
+                    ..Default::default()
+                },
+            )
+            .expect("controller should run test extensions");
+
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 2);
+        for ((entity_type, id, registry, key), expected) in observed.iter().zip(["alpha", "beta"]) {
+            assert_eq!(*entity_type, "controller_extension");
+            assert_eq!(id, &[format!("id={expected}")]);
+            assert!(registry.typed_entity(*key).is_none());
+        }
     }
 
     #[test]

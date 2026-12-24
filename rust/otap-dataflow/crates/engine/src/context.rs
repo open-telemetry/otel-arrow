@@ -6,13 +6,13 @@
 use crate::Interests;
 use crate::attributes::{
     ChannelImplementation, ChannelKind, ChannelMode, ChannelType, CustomAttributeSet,
-    EngineAttributeSet, EngineEntityAttributeSet, ExtensionAttributeSet,
-    ExtensionChannelAttributeSet, ExtensionScopeAttributeSet, NodeChannelAttributeSet,
-    NodeWithCustomChannelAttributeSet, NodeWithCustomTopicAttributeSet, NodeWithTopicAttributeSet,
-    PipelineAttributeSet, config_map_to_telemetry,
+    EngineAttributeSet, ExtensionAttributeSet, ExtensionChannelAttributeSet,
+    ExtensionScopeAttributeSet, NodeChannelAttributeSet, NodeWithCustomChannelAttributeSet,
+    NodeWithCustomTopicAttributeSet, NodeWithTopicAttributeSet, PipelineAttributeSet,
+    config_map_to_telemetry,
 };
 pub use crate::attributes::{NodeAttributeSet, NodeWithCustomAttributeSet};
-use crate::entities::{Core, Engine, NumaNode};
+use crate::entities::{Core, Engine, InstanceEntities, InstanceOwner, NumaNode, PipelineInstance};
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
     EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
@@ -206,7 +206,7 @@ pub struct PipelineContextParams {
 /// A lightweight/cloneable pipeline context.
 #[derive(Clone, Debug)]
 pub struct PipelineContext {
-    controller_context: ControllerContext,
+    pub(crate) controller_context: ControllerContext,
     pipeline_context_params: PipelineContextParams,
     deployment_generation: u64,
     pipeline_telemetry_attrs: HashMap<String, TelemetryAttribute>,
@@ -239,17 +239,8 @@ pub struct PipelineContext {
     /// Selected immutable codec metadata for node construction, never mutable codec state.
     codec_registry: Option<Arc<otel_arrow_dfe_pdata_codec::CodecRegistry>>,
     work_coordinators: Arc<crate::work_coordinator::CoordinatorBindings>,
-    /// The `pipeline` and `core` entities of this instance, when a controller launched it.
-    placement_entities: Option<PlacementEntities>,
-}
-
-/// The entities that a pipeline instance is related to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlacementEntities {
-    /// The `pipeline` that the instance is part of.
-    pub pipeline: EntityKey,
-    /// The `core` that the instance runs on.
-    pub core: EntityKey,
+    /// Set once the entities of this instance are registered.
+    instance_entities: Option<InstanceEntities>,
 }
 
 /// Registrar that binds generated metric-set registration to an entity.
@@ -423,16 +414,6 @@ impl ControllerContext {
         )
     }
 
-    /// Registers the engine-level entity for engine-wide metrics with no scope attributes.
-    ///
-    /// Returns the [`EntityKey`] to pass to
-    /// [`EngineMetricsMonitor::new`](crate::engine_metrics::EngineMetricsMonitor::new).
-    #[must_use]
-    pub fn register_engine_entity(&self) -> EntityKey {
-        self.telemetry_registry_handle
-            .register_entity(EngineEntityAttributeSet)
-    }
-
     /// Returns the `engine` entity, registering it on first use.
     #[must_use]
     pub fn engine_entity(&self) -> EntityKey {
@@ -555,7 +536,7 @@ impl PipelineContext {
             compiled_context_bindings: Arc::new(CompiledContextBindings::empty()),
             codec_registry: None,
             work_coordinators: Arc::default(),
-            placement_entities: None,
+            instance_entities: None,
         }
     }
 
@@ -673,18 +654,6 @@ impl PipelineContext {
     /// Sets a shared controller-resolved listener-group placement snapshot.
     pub fn set_listener_group_snapshot_arc(&mut self, snapshot: Arc<ListenerGroupSnapshot>) {
         self.listener_group_snapshot = snapshot;
-    }
-
-    /// Sets the entities that this pipeline instance is related to.
-    pub const fn set_placement_entities(&mut self, entities: PlacementEntities) {
-        self.placement_entities = Some(entities);
-    }
-
-    /// Returns the entities that this pipeline instance is related to, if a controller
-    /// launched it.
-    #[must_use]
-    pub const fn placement_entities(&self) -> Option<PlacementEntities> {
-        self.placement_entities
     }
 
     /// Returns the controller-resolved listener-group placement snapshot.
@@ -911,12 +880,36 @@ impl PipelineContext {
         }
     }
 
-    /// Registers the pipeline entity for this context.
+    /// Registers the entities of this pipeline instance and attributes the engine-level
+    /// metric sets of this context, and of contexts derived from it, to them.
+    ///
+    /// `pipeline` is the entity of the pipeline that the instance runs.
+    pub fn register_instance(&mut self, pipeline: EntityKey) -> InstanceOwner {
+        debug_assert!(self.instance_entities.is_none());
+        let params = &self.pipeline_context_params;
+        let owner = InstanceOwner::register(
+            self.metrics_registry(),
+            PipelineInstance {
+                deployment_generation: self.deployment_generation,
+                pipeline,
+                core: self
+                    .controller_context
+                    .core_entity(params.core_id, params.numa_node_id),
+            },
+        );
+        self.instance_entities = Some(owner.entities());
+        owner
+    }
+
+    /// Returns the entities of this pipeline instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Self::register_instance`] was not called on this context or a parent.
     #[must_use]
-    pub fn register_pipeline_entity(&self) -> EntityKey {
-        self.controller_context
-            .telemetry_registry_handle
-            .register_entity(self.pipeline_attribute_set())
+    pub const fn instance_entities(&self) -> InstanceEntities {
+        self.instance_entities
+            .expect("the pipeline instance has to be registered before its metric sets")
     }
 
     /// Returns an [`ExtensionContext`] scoped to this pipeline.
@@ -1101,7 +1094,7 @@ impl PipelineContext {
             admission: crate::admission::AdmissionBinder::none(),
             internal_telemetry: None,
             node_names: self.node_names.clone(),
-            placement_entities: self.placement_entities,
+            instance_entities: self.instance_entities,
             topic_set: self.topic_set.clone(),
             listener_group_snapshot: Arc::clone(&self.listener_group_snapshot),
             compiled_context_bindings: self.compiled_context_bindings.clone(),

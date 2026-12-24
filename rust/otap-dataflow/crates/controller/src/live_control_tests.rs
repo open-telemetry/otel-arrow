@@ -394,6 +394,18 @@ fn startup_failing_receiver_create(
     )
 }
 
+fn build_failing_receiver_create(
+    _pipeline_ctx: PipelineContext,
+    _node: otel_arrow_dfe_engine::node::NodeId,
+    _node_config: Arc<NodeUserConfig>,
+    _receiver_config: &ReceiverConfig,
+    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+    Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+        error: "simulated build failure".to_owned(),
+    })
+}
+
 fn ready_then_failing_receiver_create(
     _pipeline_ctx: PipelineContext,
     node: otel_arrow_dfe_engine::node::NodeId,
@@ -664,6 +676,32 @@ static STARTUP_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
 
 static STARTUP_FAILING_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
     STARTUP_FAILING_RECEIVER_FACTORIES,
+    TEST_PROCESSOR_FACTORIES,
+    RECOVERY_TEST_EXPORTER_FACTORIES,
+    &[],
+);
+
+static BUILD_FAILING_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
+    ReceiverFactory {
+        name: "urn:test:receiver:example",
+        create: build_failing_receiver_create,
+        work_coordinators: None,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:otel:receiver:internal_telemetry",
+        create: recovery_test_receiver_create,
+        work_coordinators: None,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+];
+
+static BUILD_FAILING_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
+    BUILD_FAILING_RECEIVER_FACTORIES,
     TEST_PROCESSOR_FACTORIES,
     RECOVERY_TEST_EXPORTER_FACTORIES,
     &[],
@@ -13864,4 +13902,39 @@ fn create_does_not_commit_into_a_recreated_group() {
     assert!(registry.typed_entity(old_group).is_some());
     drop(plan);
     assert!(registry.typed_entity(old_group).is_none());
+}
+
+/// Scenario: an instance is launched and shut down, and another one fails to build.
+/// Guarantees: once the thread of either instance is gone, its entities are released and only
+/// those that the deployment holds are left.
+#[test]
+fn instance_entities_are_released_when_the_instance_ends() {
+    for (factory, builds) in [
+        (&RECOVERY_TEST_PIPELINE_FACTORY, true),
+        (&BUILD_FAILING_PIPELINE_FACTORY, false),
+    ] {
+        let runtime = test_runtime_with_factory(&empty_pipeline_group_config(), factory);
+        let plan =
+            prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
+        let deployment = &plan.target_deployment;
+        let core = deployment.placement.cores[0];
+        // The controller keeps the core entity, so register it before counting.
+        let _ = runtime
+            .controller_context
+            .core_entity(core.core_id.id, core.numa_node_id);
+        let registry = runtime.controller_context.telemetry_registry();
+        let before = registry.entity_count();
+
+        let _ = runtime
+            .launch_regular_pipeline_instance(deployment, core.core_id.id, 0)
+            .expect("the instance should launch");
+        if builds {
+            // At least the instance and its runtime.
+            assert!(registry.entity_count() >= before + 2);
+            shut_down_test_instances(&runtime);
+        }
+
+        wait_for_entity_count(&runtime, before);
+        assert!(registry.typed_entity(deployment.entity.key()).is_some());
+    }
 }

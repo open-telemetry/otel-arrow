@@ -91,7 +91,7 @@ pub struct RunningProcessor<PData> {
     /// Flow and component metric snapshots.
     pub measurements: flume::Receiver<MetricSetSnapshot>,
     node_metrics: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
-    _pipeline_scope: crate::entity_context::PipelineEntityScope,
+    _pipeline_scope: crate::entity_context::InstanceScope,
 }
 
 impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProcessor<PData> {
@@ -100,17 +100,14 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
     /// `context` must have the processor's node identity.
     pub fn new(
         mut processor: ProcessorWrapper<PData>,
-        context: PipelineContext,
+        mut context: PipelineContext,
         ports: &[PortName],
         interests: Interests,
         policy: TelemetryPolicy,
     ) -> Self {
         let node = processor.node_id();
         assert_eq!(node.index, 0);
-        let pipeline_scope = crate::entity_context::set_pipeline_entity_key(
-            context.metrics_registry(),
-            context.register_pipeline_entity(),
-        );
+        let pipeline_scope = crate::testing::register_test_instance(&mut context).enter();
         let (input, input_rx) = mpsc::Channel::new(8);
         let (output_tx, output) = mpsc::Channel::new(8);
         processor

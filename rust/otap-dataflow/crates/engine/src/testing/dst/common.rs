@@ -4,7 +4,6 @@
 use crate::clock;
 use crate::context::{ControllerContext, PipelineContext, PipelineContextParams};
 use crate::control::{ControlSenders, Frame, NodeControlMsg, RouteData, runtime_ctrl_msg_channel};
-use crate::entity_context::set_pipeline_entity_key;
 use crate::memory_limiter::MemoryPressureChanged;
 use crate::message::{Receiver, Sender};
 use crate::pipeline_ctrl::{NodeMetricHandles, RuntimeCtrlMsgManager};
@@ -116,7 +115,7 @@ pub(super) fn build_manager<PData>(
 ) -> (
     RuntimeCtrlMsgManager<PData>,
     crate::control::RuntimeCtrlMsgSender<PData>,
-    crate::entity_context::PipelineEntityScope,
+    crate::entity_context::InstanceScope,
     PipelineContext,
 ) {
     let (pipeline_tx, pipeline_rx) = runtime_ctrl_msg_channel(pipeline_capacity);
@@ -136,10 +135,9 @@ pub(super) fn build_manager<PData>(
         thread_id: 0,
         numa_node_id: 0,
     };
-    let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-    let pipeline_entity_key = pipeline_context.register_pipeline_entity();
+    let mut pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
     let pipeline_entity_guard =
-        set_pipeline_entity_key(pipeline_context.metrics_registry(), pipeline_entity_key);
+        crate::testing::register_test_instance(&mut pipeline_context).enter();
     let (_memory_pressure_tx, memory_pressure_rx) =
         watch::channel(MemoryPressureChanged::initial());
 

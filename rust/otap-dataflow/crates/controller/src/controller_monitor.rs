@@ -45,8 +45,8 @@ use otel_arrow_dfe_config::extension::ExtensionUserConfig;
 use otel_arrow_dfe_state::store::ObservedStateHandle;
 use otel_arrow_dfe_telemetry::instrument::Gauge;
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
+use otel_arrow_dfe_telemetry_macros::metric_set;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
@@ -159,6 +159,7 @@ fn start_controller_monitor_extension(
         context.extension_id.clone(),
         context.observed_state,
         context.telemetry_registry,
+        context.entity,
         config,
     );
 
@@ -170,22 +171,6 @@ fn start_controller_monitor_extension(
                 .map_err(|source| Box::new(source) as ControllerExtensionError)
         })
     }))
-}
-
-#[attribute_set(scope, name = "controller.monitor.attrs")]
-#[derive(Debug, Clone)]
-struct ControllerMonitorAttributes {
-    /// Configured controller monitor extension instance identifier.
-    #[attribute_key = "extension.id"]
-    extension_id: String,
-}
-
-impl ControllerMonitorAttributes {
-    fn new(extension_id: &ExtensionId) -> Self {
-        Self {
-            extension_id: extension_id.as_ref().to_owned(),
-        }
-    }
 }
 
 #[metric_set(name = "controller.monitor")]
@@ -221,11 +206,11 @@ impl ControllerMonitor {
         extension_id: ExtensionId,
         observed_state: ObservedStateHandle,
         telemetry_registry: TelemetryRegistryHandle,
+        entity: EntityKey,
         config: ControllerMonitorConfig,
     ) -> Self {
-        let metrics = telemetry_registry.register_metric_set::<ControllerMonitorMetrics>(
-            ControllerMonitorAttributes::new(&extension_id),
-        );
+        let metrics =
+            telemetry_registry.register_metric_set_for_entity::<ControllerMonitorMetrics>(entity);
         Self {
             extension_id,
             observed_state,
@@ -321,6 +306,7 @@ impl Drop for ControllerMonitor {
 mod tests {
     use super::*;
     use otel_arrow_dfe_config::observed_state::ObservedStateSettings;
+    use otel_arrow_dfe_engine::entities::{ControllerExtension, Engine};
     use otel_arrow_dfe_state::store::ObservedStateStore;
     use std::collections::HashMap;
 
@@ -330,6 +316,17 @@ mod tests {
             description: None,
             config,
         }
+    }
+
+    fn extension_entity(registry: &TelemetryRegistryHandle) -> EntityKey {
+        let engine = registry.register_typed_entity(Engine {}, &[]);
+        registry.register_typed_entity(
+            ControllerExtension {
+                id: "controller_monitor".to_owned(),
+                engine,
+            },
+            &[],
+        )
     }
 
     fn monitor_test_parts() -> (
@@ -381,6 +378,8 @@ mod tests {
         assert!(matches!(err, ControllerMonitorError::ZeroInterval));
     }
 
+    /// Scenario: the monitor is created for its controller extension entity and publishes.
+    /// Guarantees: the snapshot has every gauge, and its scope is that of the extension.
     #[test]
     fn controller_monitor_publishes_snapshot_metrics() {
         let (telemetry_registry, observed_state, config) = monitor_test_parts();
@@ -388,6 +387,7 @@ mod tests {
             "controller_monitor".into(),
             observed_state,
             telemetry_registry.clone(),
+            extension_entity(&telemetry_registry),
             config,
         );
 
@@ -395,8 +395,19 @@ mod tests {
 
         let mut values = HashMap::new();
         telemetry_registry.visit_current_metrics_with_zeroes(
-            |descriptor, _attributes, metrics| {
+            |descriptor, attributes, metrics| {
                 if descriptor.name == "controller.monitor" {
+                    let scope: Vec<_> = attributes
+                        .iter_attributes()
+                        .map(|(key, value)| (key.to_owned(), value.to_string_value()))
+                        .collect();
+                    assert_eq!(
+                        scope,
+                        [(
+                            "controller_extension.id".to_owned(),
+                            "controller_monitor".to_owned()
+                        )]
+                    );
                     for (field, value) in metrics {
                         let _ = values.insert(field.name, value.to_u64_lossy());
                     }
@@ -415,10 +426,12 @@ mod tests {
     #[tokio::test]
     async fn controller_monitor_task_stops_on_cancellation() {
         let (telemetry_registry, observed_state, config) = monitor_test_parts();
+        let entity = extension_entity(&telemetry_registry);
         let monitor = ControllerMonitor::new(
             "controller_monitor".into(),
             observed_state,
             telemetry_registry,
+            entity,
             config,
         );
         let cancellation_token = CancellationToken::new();

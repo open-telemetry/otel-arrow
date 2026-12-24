@@ -248,12 +248,9 @@ impl<
             pipeline_key.deployment_generation,
             core_placement.numa_node_id,
         );
-        pipeline_ctx.set_placement_entities(PlacementEntities {
-            pipeline: deployment.entity.key(),
-            core: self
-                .controller_context
-                .core_entity(core_id, core_placement.numa_node_id),
-        });
+        // Registered here rather than in the thread: a thread that starts late could find
+        // the pipeline entity released by a failed create.
+        let instance = pipeline_ctx.register_instance(deployment.entity.key());
         pipeline_ctx.set_topic_set(topic_set);
         pipeline_ctx.set_work_coordinators(Arc::clone(&coordinators.bindings));
         pipeline_ctx
@@ -341,6 +338,7 @@ impl<
                         telemetry_reporting_interval,
                         pipeline_factory,
                         pipeline_ctx,
+                        instance,
                         engine_event_reporter,
                         metrics_reporter,
                         runtime_ctrl_msg_tx,

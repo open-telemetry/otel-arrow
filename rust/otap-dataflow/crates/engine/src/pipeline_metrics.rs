@@ -506,12 +506,11 @@ impl PipelineMetricsMonitor {
             .ok()
             .map(|handle| handle.metrics());
 
-        let entity_key = crate::entity_context::pipeline_entity_key().expect(
-            "pipeline entity key not set; ensure pipeline entity is registered and instrumented",
-        );
-        let metrics = pipeline_ctx.register_metric_set_for_entity::<PipelineMetrics>(entity_key);
+        let entities = pipeline_ctx.instance_entities();
+        let metrics =
+            pipeline_ctx.register_metric_set_for_entity::<PipelineMetrics>(entities.instance);
         let tokio_metrics =
-            pipeline_ctx.register_metric_set_for_entity::<TokioRuntimeMetrics>(entity_key);
+            pipeline_ctx.register_metric_set_for_entity::<TokioRuntimeMetrics>(entities.runtime);
 
         Self {
             start_time: now,
@@ -869,17 +868,14 @@ mod poll_time_tests {
             .unwrap();
             let raw = rt.handle().metrics();
             let registry = TelemetryRegistryHandle::new();
-            let ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+            let mut ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
                 "g".into(),
                 "p".into(),
                 0,
                 1,
                 0,
             );
-            let _entity = crate::entity_context::set_pipeline_entity_key(
-                ctx.metrics_registry(),
-                ctx.register_pipeline_entity(),
-            );
+            let _instance = crate::testing::register_test_instance(&mut ctx).enter();
             let mut monitor = {
                 let _entered = rt.enter();
                 PipelineMetricsMonitor::new(ctx)
@@ -961,12 +957,9 @@ mod jemalloc_tests {
     fn pipeline_metrics_monitor_black_box_updates_jemalloc() {
         let telemetry_registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(telemetry_registry);
-        let pipeline_ctx = controller.pipeline_context_with("grp".into(), "pipe".into(), 0, 1, 0);
-        let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
-        let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_ctx.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_ctx =
+            controller.pipeline_context_with("grp".into(), "pipe".into(), 0, 1, 0);
+        let _instance = crate::testing::register_test_instance(&mut pipeline_ctx).enter();
 
         let mut monitor = PipelineMetricsMonitor::new(pipeline_ctx);
 
@@ -1034,12 +1027,9 @@ mod non_jemalloc_tests {
     fn pipeline_metrics_monitor_does_not_update_memory_without_jemalloc() {
         let telemetry_registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(telemetry_registry);
-        let pipeline_ctx = controller.pipeline_context_with("grp".into(), "pipe".into(), 0, 1, 0);
-        let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
-        let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_ctx.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_ctx =
+            controller.pipeline_context_with("grp".into(), "pipe".into(), 0, 1, 0);
+        let _instance = crate::testing::register_test_instance(&mut pipeline_ctx).enter();
 
         let mut monitor = PipelineMetricsMonitor::new(pipeline_ctx);
 

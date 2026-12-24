@@ -59,27 +59,6 @@ pub struct EngineAttributeSet {
     pub numa_node_id: usize,
 }
 
-static ENGINE_ENTITY_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-    name: "engine",
-    fields: &[],
-};
-
-/// Empty attribute set for the engine-global entity. Process/host identity
-/// now lives on the OTel Resource layer, so engine-wide metrics carry no
-/// scope attributes.
-#[derive(Debug, Clone, Default, Hash)]
-pub struct EngineEntityAttributeSet;
-
-impl AttributeSetHandler for EngineEntityAttributeSet {
-    fn descriptor(&self) -> &'static AttributesDescriptor {
-        &ENGINE_ENTITY_DESCRIPTOR
-    }
-
-    fn attribute_values(&self) -> Cow<'_, [AttributeValue]> {
-        Cow::Borrowed(&[])
-    }
-}
-
 /// Pipeline attributes.
 #[attribute_set(scope, name = "pipeline.attrs")]
 #[derive(Debug, Clone, Default, Hash)]

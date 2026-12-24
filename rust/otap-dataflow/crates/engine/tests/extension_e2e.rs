@@ -1874,26 +1874,26 @@ static TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
 fn fresh_pipeline_env() -> (
     PipelineContext,
     InternalTelemetrySystem,
-    otel_arrow_dfe_telemetry::registry::EntityKey,
+    otel_arrow_dfe_engine::entities::InstanceOwner,
 ) {
     let telemetry_system = InternalTelemetrySystem::default();
     let registry = telemetry_system.registry();
     let controller_ctx = ControllerContext::new(registry);
-    let ctx = controller_ctx.pipeline_context_with(
+    let mut ctx = controller_ctx.pipeline_context_with(
         PipelineGroupId::from("test-group"),
         PipelineId::from("test-pipeline"),
         0,
         1,
         0,
     );
-    let entity_key = ctx.register_pipeline_entity();
-    (ctx, telemetry_system, entity_key)
+    let instance = otel_arrow_dfe_engine::testing::register_test_instance(&mut ctx);
+    (ctx, telemetry_system, instance)
 }
 
 fn run_pipeline_with_shutdown_after(
     runtime_pipeline: otel_arrow_dfe_engine::runtime_pipeline::RuntimePipeline<()>,
     pipeline_ctx: PipelineContext,
-    pipeline_entity_key: otel_arrow_dfe_telemetry::registry::EntityKey,
+    instance: otel_arrow_dfe_engine::entities::InstanceOwner,
     telemetry_system: InternalTelemetrySystem,
     shutdown_after: Duration,
 ) -> Result<Vec<()>, EngineError> {
@@ -1924,10 +1924,7 @@ fn run_pipeline_with_shutdown_after(
         });
     });
 
-    let _pipeline_entity_guard = otel_arrow_dfe_engine::entity_context::set_pipeline_entity_key(
-        pipeline_ctx.metrics_registry(),
-        pipeline_entity_key,
-    );
+    let _pipeline_entity_guard = instance.enter();
     let (_memory_pressure_tx, memory_pressure_rx) = tokio::sync::watch::channel(
         otel_arrow_dfe_engine::memory_limiter::MemoryPressureChanged::initial(),
     );
@@ -1950,12 +1947,12 @@ fn build_test_runtime_pipeline(
 ) -> (
     otel_arrow_dfe_engine::runtime_pipeline::RuntimePipeline<()>,
     PipelineContext,
-    otel_arrow_dfe_telemetry::registry::EntityKey,
+    otel_arrow_dfe_engine::entities::InstanceOwner,
     InternalTelemetrySystem,
 ) {
     let config = PipelineConfig::from_yaml("test-group".into(), "test-pipeline".into(), yaml)
         .expect("yaml config parses + validates");
-    let (pipeline_ctx, telemetry_system, entity_key) = fresh_pipeline_env();
+    let (pipeline_ctx, telemetry_system, instance) = fresh_pipeline_env();
     let runtime_pipeline = TEST_PIPELINE_FACTORY
         .build(
             pipeline_ctx.clone(),
@@ -1968,7 +1965,7 @@ fn build_test_runtime_pipeline(
             None,
         )
         .expect("pipeline builds");
-    (runtime_pipeline, pipeline_ctx, entity_key, telemetry_system)
+    (runtime_pipeline, pipeline_ctx, instance, telemetry_system)
 }
 
 fn build_test_pipeline_with_unconsumed_explicit_binding(
@@ -1976,7 +1973,7 @@ fn build_test_pipeline_with_unconsumed_explicit_binding(
 ) -> Result<otel_arrow_dfe_engine::runtime_pipeline::RuntimePipeline<()>, EngineError> {
     let config = PipelineConfig::from_yaml("test-group".into(), "test-pipeline".into(), yaml)
         .expect("yaml config parses + validates");
-    let (pipeline_ctx, _telemetry_system, _entity_key) = fresh_pipeline_env();
+    let (pipeline_ctx, _telemetry_system, _instance) = fresh_pipeline_env();
     let policy = RateLimiterPolicy {
         enforcement: RateLimitEnforcement::Enforce,
         aggregation: RateLimitAggregation::ReceiverInstance,
@@ -2262,7 +2259,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // Receiver consumed `require_local` at build time, before any
     // spawn. Neither variant has started yet.
@@ -2273,7 +2270,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -2357,7 +2354,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // Capability construction happened during build, before any task
     // was spawned -- assert start() is still false at this point.
@@ -2371,7 +2368,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -2423,14 +2420,14 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // 60s shutdown grace; if fail-fast works the test returns far sooner.
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(60),
     );
@@ -2483,12 +2480,12 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         // Short backstop: the pipeline is expected to fail on its own well before this.
         Duration::from_millis(100),
@@ -2568,7 +2565,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // Generous outer shutdown grace -- the test must return well before
     // it because the pipeline aborts on the failing extension's error
@@ -2578,7 +2575,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(60),
     );
@@ -2642,13 +2639,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     let pipeline_start = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -2891,12 +2888,12 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -2984,12 +2981,12 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -3425,7 +3422,7 @@ connections:
 "#
     );
 
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // Capabilities resolved at build time for all three node types.
     assert_eq!(
@@ -3447,7 +3444,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -3560,11 +3557,11 @@ connections:
 "#
     );
 
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -3641,7 +3638,7 @@ connections:
 "#
     );
 
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // Both processor and exporter create() called optional_local with
     // no provider; both must have observed Ok(None).
@@ -3661,7 +3658,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -3774,7 +3771,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     assert_eq!(
         probe.first_call_succeeded.load(Ordering::SeqCst),
@@ -3788,7 +3785,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -3851,7 +3848,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     assert_eq!(
         probe.first_call_succeeded.load(Ordering::SeqCst),
@@ -3863,7 +3860,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -4083,7 +4080,7 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_test_runtime_pipeline(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_test_runtime_pipeline(&yaml);
 
     // At build time (before run_forever spawns anything), the receiver
     // acquired the capability and read `count()`. The active extension
@@ -4107,7 +4104,7 @@ connections:
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(150),
     );
@@ -4341,7 +4338,7 @@ fn build_runtime_pipeline_with_ready_gate(
 ) -> (
     otel_arrow_dfe_engine::runtime_pipeline::RuntimePipeline<()>,
     PipelineContext,
-    otel_arrow_dfe_telemetry::registry::EntityKey,
+    otel_arrow_dfe_engine::entities::InstanceOwner,
     InternalTelemetrySystem,
 ) {
     const EXT_FACTORIES_PLUS_GATE: &[ExtensionFactory] = &[
@@ -4370,7 +4367,7 @@ fn build_runtime_pipeline_with_ready_gate(
 
     let config = PipelineConfig::from_yaml("test-group".into(), "test-pipeline".into(), yaml)
         .expect("yaml config parses + validates");
-    let (pipeline_ctx, telemetry_system, entity_key) = fresh_pipeline_env();
+    let (pipeline_ctx, telemetry_system, instance) = fresh_pipeline_env();
     let runtime_pipeline = PIPELINE_FACTORY
         .build(
             pipeline_ctx.clone(),
@@ -4383,7 +4380,7 @@ fn build_runtime_pipeline_with_ready_gate(
             None,
         )
         .expect("pipeline builds");
-    (runtime_pipeline, pipeline_ctx, entity_key, telemetry_system)
+    (runtime_pipeline, pipeline_ctx, instance, telemetry_system)
 }
 
 #[test]
@@ -4421,13 +4418,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(500),
     );
@@ -4478,13 +4475,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(30),
     );
@@ -4587,13 +4584,13 @@ connections:
         ext_b = ext_keys[1],
         ext_c = ext_keys[2],
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         ready_after + Duration::from_millis(250),
     );
@@ -4676,13 +4673,13 @@ connections:
         ext_fast = ext_keys[0],
         ext_slow = ext_keys[1],
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(60),
     );
@@ -4732,13 +4729,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(60),
     );
@@ -4791,13 +4788,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_millis(500),
     );
@@ -4846,13 +4843,13 @@ connections:
     to: exporter
 "#
     );
-    let (runtime_pipeline, ctx, entity_key, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
+    let (runtime_pipeline, ctx, instance, ts) = build_runtime_pipeline_with_ready_gate(&yaml);
 
     let started_at = Instant::now();
     let result = run_pipeline_with_shutdown_after(
         runtime_pipeline,
         ctx,
-        entity_key,
+        instance,
         ts,
         Duration::from_secs(30),
     );

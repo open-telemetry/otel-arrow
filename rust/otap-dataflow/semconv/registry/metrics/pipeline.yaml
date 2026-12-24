@@ -15,7 +15,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.context.switches.voluntary
@@ -33,7 +33,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.cpu.time
@@ -49,7 +49,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
 - name: pipeline.cpu.utilization
   brief: Difference in pipeline cpu time since the last measurement, divided by the elapsed time. Reported
@@ -65,7 +65,7 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
 - name: pipeline.memory.allocated
   brief: Memory allocated to the heap by the pipeline instance since start.
@@ -80,7 +80,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.memory.allocated.delta
@@ -96,7 +96,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
 - name: pipeline.memory.freed
   brief: Memory freed to the heap by the pipeline instance since start.
@@ -111,7 +111,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.memory.freed.delta
@@ -127,7 +127,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
 - name: pipeline.memory.usage
   brief: The amount of heap memory in use by the pipeline instance running on a specific core.
@@ -142,7 +142,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
 - name: pipeline.page.faults.major
   brief: Number of major page faults (requiring disk I/O) since start. Any non-trivial rate typically
@@ -158,7 +158,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.page.faults.minor
@@ -175,7 +175,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline
       recording: observed
 - name: pipeline.uptime
@@ -191,5 +191,5 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline

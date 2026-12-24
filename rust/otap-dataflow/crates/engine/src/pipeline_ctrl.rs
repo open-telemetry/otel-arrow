@@ -1447,8 +1447,7 @@ mod tests {
         }
     }
 
-    fn create_test_pipeline_context()
-    -> (PipelineContext, crate::entity_context::PipelineEntityScope) {
+    fn create_test_pipeline_context() -> (PipelineContext, crate::entity_context::InstanceScope) {
         let metrics_system = otel_arrow_dfe_telemetry::InternalTelemetrySystem::default();
         let controller_context = ControllerContext::new(metrics_system.registry());
         let pipeline_context_params = PipelineContextParams {
@@ -1459,13 +1458,10 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
-        (pipeline_context, pipeline_entity_guard)
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
+        (pipeline_context, instance)
     }
 
     fn create_mock_control_sender<PData>() -> (
@@ -1494,7 +1490,7 @@ mod tests {
     ) -> (
         RuntimeCtrlMsgManager<PData>,
         crate::control::RuntimeCtrlMsgSender<PData>,
-        crate::entity_context::PipelineEntityScope,
+        crate::entity_context::InstanceScope,
     ) {
         let (pipeline_tx, pipeline_rx) = runtime_ctrl_msg_channel(pipeline_capacity);
         let (_memory_pressure_tx, memory_pressure_rx) =
@@ -1516,12 +1512,9 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
 
         let (forced_shutdown_trigger, _) = ForcedShutdownTrigger::pair();
         let manager = RuntimeCtrlMsgManager::new(
@@ -1546,7 +1539,7 @@ mod tests {
             forced_shutdown_trigger,
         );
 
-        (manager, pipeline_tx, pipeline_entity_guard)
+        (manager, pipeline_tx, instance)
     }
 
     fn setup_test_manager_with_capacities<PData: Clone>(
@@ -1558,7 +1551,7 @@ mod tests {
         ControlSenders<PData>,
         HashMap<usize, Receiver<NodeControlMsg<PData>>>,
         Vec<NodeId>,
-        crate::entity_context::PipelineEntityScope,
+        crate::entity_context::InstanceScope,
     ) {
         let mut control_senders = ControlSenders::new();
         let mut control_receivers = HashMap::new();
@@ -1571,7 +1564,7 @@ mod tests {
             let _ = control_receivers.insert(node.index, receiver);
         }
 
-        let (manager, pipeline_tx, pipeline_entity_guard) =
+        let (manager, pipeline_tx, instance) =
             build_test_manager(pipeline_capacity, control_senders.clone());
         (
             manager,
@@ -1579,7 +1572,7 @@ mod tests {
             control_senders,
             control_receivers,
             nodes,
-            pipeline_entity_guard,
+            instance,
         )
     }
 
@@ -1588,23 +1581,11 @@ mod tests {
         crate::control::RuntimeCtrlMsgSender<PData>,
         HashMap<usize, Receiver<NodeControlMsg<PData>>>,
         Vec<NodeId>,
-        crate::entity_context::PipelineEntityScope,
+        crate::entity_context::InstanceScope,
     ) {
-        let (
-            manager,
-            pipeline_tx,
-            _control_senders,
-            control_receivers,
-            nodes,
-            pipeline_entity_guard,
-        ) = setup_test_manager_with_capacities(10, 10);
-        (
-            manager,
-            pipeline_tx,
-            control_receivers,
-            nodes,
-            pipeline_entity_guard,
-        )
+        let (manager, pipeline_tx, _control_senders, control_receivers, nodes, instance) =
+            setup_test_manager_with_capacities(10, 10);
+        (manager, pipeline_tx, control_receivers, nodes, instance)
     }
 
     /// Validates the core timer workflow:
@@ -1617,7 +1598,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_run_start_timer_integration() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node = nodes.first().expect("ok");
@@ -1683,7 +1664,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_run_cancel_timer_integration() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node = nodes.first().expect("ok");
@@ -1741,7 +1722,7 @@ mod tests {
         let _clock_guard = clock.install();
 
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node1 = nodes.first().expect("ok");
@@ -1816,7 +1797,7 @@ mod tests {
         let _clock_guard = clock.install();
 
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node = nodes.first().expect("ok");
@@ -1878,7 +1859,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_run_shutdown_integration() {
         async {
-            let (manager, pipeline_tx, _control_receivers, _, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, _control_receivers, _, _instance) =
                 setup_test_manager::<()>();
 
             // Start the manager in the background
@@ -1911,7 +1892,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_run_start_telemetry_timer_integration() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node = nodes.first().expect("ok");
@@ -1995,13 +1976,9 @@ mod tests {
                 thread_id: 0,
                 numa_node_id: 0,
             };
-            let pipeline_context =
+            let mut pipeline_context =
                 PipelineContext::new(controller_context, pipeline_context_params);
-            let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-            let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-                pipeline_context.metrics_registry(),
-                pipeline_entity_key,
-            );
+            let _instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
             let (_memory_pressure_tx, memory_pressure_rx) =
                 watch::channel(MemoryPressureChanged::initial());
 
@@ -2074,7 +2051,7 @@ mod tests {
         let _clock_guard = clock.install();
 
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             // Use different durations to test timer ordering
@@ -2158,8 +2135,7 @@ mod tests {
     /// Guarantees: the manager preserves the configured channels and initial timer state.
     #[tokio::test(flavor = "local")]
     async fn test_manager_creation() {
-        let (manager, _pipeline_tx, _control_receivers, _, _pipeline_entity_guard) =
-            setup_test_manager::<()>();
+        let (manager, _pipeline_tx, _control_receivers, _, _instance) = setup_test_manager::<()>();
 
         // Verify manager is created with correct initial state
         assert_eq!(
@@ -2198,7 +2174,7 @@ mod tests {
     /// Guarantees: the next entry popped is the earliest due timer.
     #[tokio::test(flavor = "local")]
     async fn test_timer_heap_ordering() {
-        let (mut manager, _pipeline_tx, _control_receivers, nodes, _pipeline_entity_guard) =
+        let (mut manager, _pipeline_tx, _control_receivers, nodes, _instance) =
             setup_test_manager::<()>();
 
         let node1 = nodes.first().expect("ok");
@@ -2262,7 +2238,7 @@ mod tests {
                 _control_senders,
                 mut control_receivers,
                 nodes,
-                _pipeline_entity_guard,
+                _instance,
             ) = setup_test_manager_with_capacities::<String>(128, 10);
 
             let noisy_node = nodes[0].clone();
@@ -2312,7 +2288,7 @@ mod tests {
                 _control_senders,
                 mut control_receivers,
                 nodes,
-                _pipeline_entity_guard,
+                _instance,
             ) = setup_test_manager_with_capacities::<String>(128, 10);
 
             let noisy_node = nodes[0].clone();
@@ -2359,7 +2335,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_shutdown_allows_nodes_to_send_cleanup_messages() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<()>();
 
             let node = nodes.first().expect("ok");
@@ -2429,7 +2405,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_duplicate_shutdown_ignored_during_draining() {
         async {
-            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, _control_receivers, _nodes, _instance) =
                 setup_test_manager::<()>();
 
             // Start the manager in the background
@@ -2476,7 +2452,7 @@ mod tests {
     #[tokio::test(flavor = "local", start_paused = true)]
     async fn duplicate_shutdown_preserves_original_deadline() {
         async {
-            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, _control_receivers, _nodes, _instance) =
                 setup_test_manager::<()>();
             let deadline = manager.terminal_metrics_deadline.clone();
             let forced_shutdown_signal = manager.forced_shutdown_trigger.subscribe();
@@ -2531,7 +2507,7 @@ mod tests {
         use crate::control::AckMsg;
 
         async {
-            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, _control_receivers, _nodes, _instance) =
                 setup_test_manager::<String>();
             let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
             let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
@@ -2601,7 +2577,7 @@ mod tests {
         use crate::control::NackMsg;
 
         async {
-            let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, _control_receivers, _nodes, _instance) =
                 setup_test_manager::<String>();
             let (return_tx, return_rx) = pipeline_completion_msg_channel(10);
             let (dispatcher_context, dispatcher_guard) = create_test_pipeline_context();
@@ -2669,7 +2645,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_draining_deadline_forces_shutdown() {
         async {
-                let (manager, pipeline_tx, _control_receivers, _nodes, _pipeline_entity_guard) =
+                let (manager, pipeline_tx, _control_receivers, _nodes, _instance) =
                     setup_test_manager::<()>();
 
                 // Start the manager in the background
@@ -2705,7 +2681,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_timer_tick_does_not_fire_during_draining() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<String>();
 
             let node = nodes.first().expect("ok");
@@ -2773,7 +2749,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_start_timer_ignored_during_draining() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<String>();
 
             let node = nodes.first().expect("ok");
@@ -2840,7 +2816,7 @@ mod tests {
     #[tokio::test(flavor = "local")]
     async fn test_start_telemetry_timer_ignored_during_draining() {
         async {
-            let (manager, pipeline_tx, mut control_receivers, nodes, _pipeline_entity_guard) =
+            let (manager, pipeline_tx, mut control_receivers, nodes, _instance) =
                 setup_test_manager::<String>();
 
             let node = nodes.first().expect("ok");
@@ -2950,7 +2926,7 @@ mod tests {
         telemetry_policy: TelemetryPolicy,
         pipeline_tx: crate::control::RuntimeCtrlMsgSender<TestPData>,
         nodes: Vec<NodeId>,
-        _guard: crate::entity_context::PipelineEntityScope,
+        _guard: crate::entity_context::InstanceScope,
         snapshot_rx: flume::Receiver<MetricSetSnapshot>,
         key_labels: HashMap<MetricSetKey, MetricLabel>,
         node_metric_handles: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
@@ -2990,12 +2966,9 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
 
         let registry = pipeline_context.metrics_registry();
 
@@ -3183,7 +3156,7 @@ mod tests {
             telemetry_policy,
             pipeline_tx,
             nodes,
-            _guard: pipeline_entity_guard,
+            _guard: instance,
             snapshot_rx,
             key_labels,
             node_metric_handles,
@@ -3360,7 +3333,7 @@ mod tests {
         runtime_metrics_key: Option<MetricSetKey>,
         snapshot_rx: flume::Receiver<MetricSetSnapshot>,
         engine_rx: flume::Receiver<EngineEvent>,
-        _guard: crate::entity_context::PipelineEntityScope,
+        _guard: crate::entity_context::InstanceScope,
     }
 
     struct MemoryPressureFanoutHarness<PData> {
@@ -3369,7 +3342,7 @@ mod tests {
         memory_pressure_tx: watch::Sender<MemoryPressureChanged>,
         control_receivers: HashMap<usize, Receiver<NodeControlMsg<PData>>>,
         nodes: Vec<NodeId>,
-        _guard: crate::entity_context::PipelineEntityScope,
+        _guard: crate::entity_context::InstanceScope,
     }
 
     fn setup_runtime_control_telemetry_harness<PData: Clone>(
@@ -3402,12 +3375,9 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
         let nodes = test_nodes(node_specs.iter().map(|(name, _, _)| *name).collect());
         let mut control_senders = ControlSenders::new();
         let mut control_receivers = HashMap::new();
@@ -3464,7 +3434,7 @@ mod tests {
             runtime_metrics_key,
             snapshot_rx,
             engine_rx,
-            _guard: pipeline_entity_guard,
+            _guard: instance,
         }
     }
 
@@ -3485,12 +3455,9 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
         let nodes = test_nodes(node_specs.iter().map(|(name, _, _)| *name).collect());
         let mut control_senders = ControlSenders::new();
         let mut control_receivers = HashMap::new();
@@ -3544,7 +3511,7 @@ mod tests {
             memory_pressure_tx,
             control_receivers,
             nodes,
-            _guard: pipeline_entity_guard,
+            _guard: instance,
         }
     }
 
@@ -3555,7 +3522,7 @@ mod tests {
         nodes: Vec<NodeId>,
         completion_metrics_key: Option<MetricSetKey>,
         snapshot_rx: flume::Receiver<MetricSetSnapshot>,
-        _guard: crate::entity_context::PipelineEntityScope,
+        _guard: crate::entity_context::InstanceScope,
     }
 
     fn setup_completion_telemetry_harness(metric_level: MetricLevel) -> CompletionTelemetryHarness {
@@ -3611,12 +3578,9 @@ mod tests {
             thread_id: 0,
             numa_node_id: 0,
         };
-        let pipeline_context = PipelineContext::new(controller_context, pipeline_context_params);
-        let pipeline_entity_key = pipeline_context.register_pipeline_entity();
-        let pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-            pipeline_context.metrics_registry(),
-            pipeline_entity_key,
-        );
+        let mut pipeline_context =
+            PipelineContext::new(controller_context, pipeline_context_params);
+        let instance = crate::testing::register_test_instance(&mut pipeline_context).enter();
 
         let nodes = test_nodes(vec!["receiver", "processor", "exporter"]);
         let mut control_senders = ControlSenders::new();
@@ -3655,7 +3619,7 @@ mod tests {
             nodes,
             completion_metrics_key,
             snapshot_rx,
-            _guard: pipeline_entity_guard,
+            _guard: instance,
         }
     }
 
@@ -6237,14 +6201,8 @@ mod tests {
         }
 
         async {
-            let (
-                manager,
-                pipeline_tx,
-                control_senders,
-                mut control_receivers,
-                nodes,
-                _pipeline_entity_guard,
-            ) = setup_test_manager_with_capacities::<TestPData>(128, 10);
+            let (manager, pipeline_tx, control_senders, mut control_receivers, nodes, _instance) =
+                setup_test_manager_with_capacities::<TestPData>(128, 10);
             let noisy_node = nodes[0].clone();
             let target = nodes[1].clone();
 
@@ -6525,7 +6483,7 @@ mod tests {
                     Sender::Shared(SharedSender::mpsc(tx_timer)),
                 );
 
-                let (mut manager, pipeline_tx, _pipeline_entity_guard) =
+                let (mut manager, pipeline_tx, _instance) =
                     build_test_manager(16, control_senders.clone());
                 manager.tick_timers.start(node_timer.index, Duration::from_millis(1));
                 tokio::time::sleep(Duration::from_millis(5)).await;

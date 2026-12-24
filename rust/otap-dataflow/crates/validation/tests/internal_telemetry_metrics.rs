@@ -299,14 +299,14 @@ groups: {{}}
     let telemetry_policy = observability_pipeline.policies.telemetry.clone();
     let codecs_config = observability_pipeline.codecs;
     let controller_context = ControllerContext::new(registry.clone());
-    let pipeline_context = controller_context.pipeline_context_with(
+    let mut pipeline_context = controller_context.pipeline_context_with(
         pipeline_group_id.clone(),
         pipeline_id.clone(),
         0,
         1,
         0,
     );
-    let pipeline_entity_key = pipeline_context.register_pipeline_entity();
+    let instance = otel_arrow_dfe_engine::testing::register_test_instance(&mut pipeline_context);
     let runtime_pipeline = OTAP_PIPELINE_FACTORY
         .build(
             pipeline_context.clone(),
@@ -346,10 +346,7 @@ groups: {{}}
     let (_memory_pressure_tx, memory_pressure_rx) = tokio::sync::watch::channel(
         otel_arrow_dfe_engine::memory_limiter::MemoryPressureChanged::initial(),
     );
-    let _pipeline_entity_guard = otel_arrow_dfe_engine::entity_context::set_pipeline_entity_key(
-        pipeline_context.metrics_registry(),
-        pipeline_entity_key,
-    );
+    let _instance = instance.enter();
     let run_result = runtime_pipeline.run_forever(
         pipeline_key,
         pipeline_context,

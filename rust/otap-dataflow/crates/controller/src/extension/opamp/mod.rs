@@ -1689,8 +1689,9 @@ mod test {
         observed_state::ObservedStateSettings,
         tls::{TlsClientConfig, TlsConfig, TlsServerConfig},
     };
+    use otel_arrow_dfe_engine::entities::{ControllerExtension, Engine};
     use otel_arrow_dfe_state::store::ObservedStateStore;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+    use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
     use otel_arrow_dfe_test_tls_certs::{ExtendedKeyUsage, generate_ca};
 
     use crate::extension::opamp::proto::opamp::v1::{
@@ -1704,6 +1705,17 @@ mod test {
     use super::*;
 
     mod util;
+
+    fn opamp_entity(registry: &TelemetryRegistryHandle) -> EntityKey {
+        let engine = registry.register_typed_entity(Engine {}, &[]);
+        registry.register_typed_entity(
+            ControllerExtension {
+                id: "opamp".to_owned(),
+                engine,
+            },
+            &[],
+        )
+    }
 
     /// Start a mock server, and the agent controller with the passed config. Messages will then
     /// be exchanged until the number of expected exchanges have occurred. Afterward, the requests
@@ -1764,6 +1776,7 @@ mod test {
             )),
             control_plane,
             observed_state: observed_state_store.handle(),
+            entity: opamp_entity(&telemetry_registry_handle),
             telemetry_registry: telemetry_registry_handle,
             engine_config: empty_engine_config(),
         };
@@ -1831,6 +1844,7 @@ mod test {
             )),
             control_plane,
             observed_state: observed_state_store.handle(),
+            entity: opamp_entity(&telemetry_registry_handle),
             telemetry_registry: telemetry_registry_handle,
             engine_config: empty_engine_config(),
         };
