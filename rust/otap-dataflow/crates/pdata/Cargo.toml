@@ -19,7 +19,8 @@ arrow = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-select = { workspace = true }
-datafusion = { workspace = true }
+datafusion-common = { workspace = true }
+datafusion-expr-common = { workspace = true }
 ciborium = { workspace = true }
 itertools = { workspace = true }
 otel-arrow-dfe-config = { workspace = true }

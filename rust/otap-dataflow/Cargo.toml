@@ -122,6 +122,8 @@ criterion = "0.8.0"
 csv-core = "0.1.13"
 data-encoding = "2.9.0"
 datafusion = { version = "55.1.0", default-features = false }
+datafusion-common = { version = "55.1.0", default-features = false }
+datafusion-expr-common = { version = "55.1.0", default-features = false }
 dhat = "0.3.3"
 libtest-mimic = "0.8.2"
 fluke-hpack = "0.3.1"
