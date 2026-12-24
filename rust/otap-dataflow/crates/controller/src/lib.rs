@@ -3196,23 +3196,20 @@ fn run_shutdown_signal_listener_thread(
 }
 
 /// Runs one blocking shutdown request off the listener runtime.
+///
+/// A panicking request is resumed on the listener thread rather than retried,
+/// so controller teardown reports it when joining the listener.
 async fn request_shutdown_blocking(
     request_shutdown: ShutdownRequest,
 ) -> Result<(), ControlPlaneError> {
-    let worker_request = Arc::clone(&request_shutdown);
-    // Tokio panics when the OS refuses to start a blocking thread. Request
-    // shutdown inline instead so it still begins, at the cost of delaying a
-    // second signal until the request returns. The caller logs the outcome.
-    let Ok(task) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::task::spawn_blocking(move || worker_request(SIGNAL_SHUTDOWN_TIMEOUT_SECS))
-    })) else {
-        return request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS);
-    };
-    task.await.unwrap_or_else(|error| {
-        Err(ControlPlaneError::Internal {
-            message: format!("signal shutdown request failed to join: {error}"),
-        })
-    })
+    match tokio::task::spawn_blocking(move || request_shutdown(SIGNAL_SHUTDOWN_TIMEOUT_SECS)).await
+    {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(ControlPlaneError::Internal {
+            message: format!("signal shutdown request was cancelled: {error}"),
+        }),
+    }
 }
 
 struct ShutdownSignalListenerHandle {
@@ -6976,45 +6973,39 @@ groups:
     }
 
     /// Termination signals scripted by a test.
-    struct ScriptedSignals(tokio::sync::mpsc::UnboundedReceiver<&'static str>);
+    struct ScriptedSignals {
+        signals: tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        /// Notified each time the listener starts waiting for a signal.
+        waits: std_mpsc::Sender<()>,
+    }
 
     impl TerminationSignalSource for ScriptedSignals {
         async fn recv(&mut self) -> &'static str {
-            match self.0.recv().await {
+            let _ = self.waits.send(());
+            match self.signals.recv().await {
                 Some(signal_name) => signal_name,
                 None => std::future::pending().await,
             }
         }
     }
 
-    /// A signal listener whose shutdown request blocks until the test releases it.
-    struct BlockedSignalShutdown {
+    /// A signal listener driven by scripted signals and a test-provided shutdown request.
+    struct ScriptedSignalListener {
         signals: tokio::sync::mpsc::UnboundedSender<&'static str>,
-        dispatch_entered: std_mpsc::Receiver<()>,
-        release_dispatch: Option<std_mpsc::Sender<()>>,
+        waits: std_mpsc::Receiver<()>,
+        waits_seen: usize,
         cancellation: CancellationToken,
         exit: std_mpsc::Receiver<SignalListenerExit>,
         listener: Option<thread::JoinHandle<()>>,
     }
 
-    impl BlockedSignalShutdown {
+    impl ScriptedSignalListener {
         /// Failure guard for transitions that complete without waiting on real time.
         const GUARD: Duration = Duration::from_secs(30);
 
-        /// Starts the listener and delivers the first signal; returns once dispatch is blocked.
-        fn start() -> Self {
+        fn start(request_shutdown: ShutdownRequest) -> Self {
             let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (entered_tx, dispatch_entered) = std_mpsc::channel();
-            let (release_dispatch, release_rx) = std_mpsc::channel::<()>();
-            let release_rx = std::sync::Mutex::new(release_rx);
-            let request_shutdown: ShutdownRequest = Arc::new(move |_| {
-                let _ = entered_tx.send(());
-                let _ = release_rx
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .recv();
-                Ok(())
-            });
+            let (waits_tx, waits) = std_mpsc::channel();
             let cancellation = CancellationToken::new();
             let listener_cancellation = cancellation.clone();
             let (exit_tx, exit) = std_mpsc::channel();
@@ -7023,7 +7014,10 @@ groups:
                     .enable_all()
                     .build()
                     .expect("failed to build signal-listener runtime");
-                let mut signals = ScriptedSignals(signal_rx);
+                let mut signals = ScriptedSignals {
+                    signals: signal_rx,
+                    waits: waits_tx,
+                };
                 // Report only after the production runtime teardown has returned.
                 let result = run_shutdown_signal_listener_thread(
                     rt,
@@ -7033,38 +7027,50 @@ groups:
                 );
                 let _ = exit_tx.send(result);
             });
-            let blocked = Self {
+            Self {
                 signals: signal_tx,
-                dispatch_entered,
-                release_dispatch: Some(release_dispatch),
+                waits,
+                waits_seen: 0,
                 cancellation,
                 exit,
                 listener: Some(listener),
-            };
-            blocked
-                .signals
-                .send("SIGTERM")
-                .expect("listener should accept the first signal");
-            blocked
-                .dispatch_entered
-                .recv_timeout(Self::GUARD)
-                .expect("first signal should start shutdown dispatch");
-            blocked
+            }
         }
 
-        /// Waits for the listener to finish while dispatch remains blocked.
-        fn exit_while_dispatch_blocked(&mut self) -> SignalListenerExit {
-            let exit = self.exit.recv_timeout(Self::GUARD);
-            // Unblock dispatch before asserting so a failing listener can be joined.
-            drop(self.release_dispatch.take());
-            exit.expect("listener should finish while shutdown dispatch is still blocked")
+        fn send(&self, signal_name: &'static str) {
+            self.signals
+                .send(signal_name)
+                .expect("listener should accept the signal");
+        }
+
+        /// Waits until the listener has started waiting for a signal `total` times.
+        fn wait_for_signal_waits(&mut self, total: usize) {
+            while self.waits_seen < total {
+                self.waits
+                    .recv_timeout(Self::GUARD)
+                    .expect("listener should wait for the next signal");
+                self.waits_seen += 1;
+            }
+        }
+
+        fn exit(&self) -> SignalListenerExit {
+            self.exit
+                .recv_timeout(Self::GUARD)
+                .expect("listener should finish")
+        }
+
+        /// Joins the listener thread, returning its panic, if any.
+        fn join(mut self) -> thread::Result<()> {
+            self.listener
+                .take()
+                .expect("listener already joined")
+                .join()
         }
     }
 
-    impl Drop for BlockedSignalShutdown {
+    impl Drop for ScriptedSignalListener {
         fn drop(&mut self) {
             self.cancellation.cancel();
-            drop(self.release_dispatch.take());
             // A second signal also ends the listener, so cleanup cannot hang if
             // cancellation regresses.
             let _ = self.signals.send("SIGTERM");
@@ -7077,6 +7083,60 @@ groups:
         }
     }
 
+    /// A signal listener whose shutdown request blocks until the test releases it.
+    struct BlockedSignalShutdown {
+        release_dispatch: Option<std_mpsc::Sender<()>>,
+        // Dropped after `Drop::drop` releases dispatch, so the listener can be joined.
+        listener: ScriptedSignalListener,
+    }
+
+    impl BlockedSignalShutdown {
+        /// Starts the listener and delivers the first signal; returns once dispatch is blocked.
+        fn start() -> Self {
+            let (entered_tx, dispatch_entered) = std_mpsc::channel();
+            let (release_dispatch, release_rx) = std_mpsc::channel::<()>();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let listener = ScriptedSignalListener::start(Arc::new(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .recv();
+                Ok(())
+            }));
+            let blocked = Self {
+                release_dispatch: Some(release_dispatch),
+                listener,
+            };
+            blocked.listener.send("SIGTERM");
+            dispatch_entered
+                .recv_timeout(ScriptedSignalListener::GUARD)
+                .expect("first signal should start shutdown dispatch");
+            blocked
+        }
+
+        fn release_dispatch(&mut self) {
+            drop(self.release_dispatch.take());
+        }
+
+        /// Waits for the listener to finish while dispatch remains blocked.
+        fn exit_while_dispatch_blocked(&mut self) -> SignalListenerExit {
+            let exit = self
+                .listener
+                .exit
+                .recv_timeout(ScriptedSignalListener::GUARD);
+            // Unblock dispatch before asserting so a failing listener can be joined.
+            self.release_dispatch();
+            exit.expect("listener should finish while shutdown dispatch is still blocked")
+        }
+    }
+
+    impl Drop for BlockedSignalShutdown {
+        fn drop(&mut self) {
+            self.release_dispatch();
+        }
+    }
+
     /// Scenario: a second termination signal arrives while the shutdown request from the
     /// first signal is still blocked inside the control plane.
     /// Guarantees: the listener reports the forced exit without waiting for dispatch to return.
@@ -7084,10 +7144,7 @@ groups:
     fn second_signal_forces_exit_while_shutdown_dispatch_is_blocked() {
         let mut blocked = BlockedSignalShutdown::start();
 
-        blocked
-            .signals
-            .send("SIGINT")
-            .expect("listener should accept the second signal");
+        blocked.listener.send("SIGINT");
 
         assert_eq!(
             blocked.exit_while_dispatch_blocked(),
@@ -7102,11 +7159,87 @@ groups:
     fn listener_cancellation_does_not_wait_for_blocked_shutdown_dispatch() {
         let mut blocked = BlockedSignalShutdown::start();
 
-        blocked.cancellation.cancel();
+        blocked.listener.cancellation.cancel();
 
         assert_eq!(
             blocked.exit_while_dispatch_blocked(),
             SignalListenerExit::Cancelled
         );
+    }
+
+    /// Scenario: the shutdown request from the first signal returns, and a second signal
+    /// arrives after the listener has gone back to waiting.
+    /// Guarantees: the listener keeps running without polling the completed dispatch again,
+    /// and the later signal still forces exit.
+    #[test]
+    fn second_signal_forces_exit_after_shutdown_dispatch_completes() {
+        let mut blocked = BlockedSignalShutdown::start();
+        // Waits so far: the first signal, then the next signal while dispatch is blocked.
+        blocked.listener.wait_for_signal_waits(2);
+
+        blocked.release_dispatch();
+        // The listener waits again only after the completed dispatch has been observed.
+        blocked.listener.wait_for_signal_waits(3);
+        blocked.listener.send("SIGINT");
+
+        assert_eq!(
+            blocked.listener.exit(),
+            SignalListenerExit::ForceExit("SIGINT")
+        );
+    }
+
+    /// Scenario: the control plane rejects every shutdown request from the first signal.
+    /// Guarantees: the listener makes exactly `SIGNAL_SHUTDOWN_MAX_ATTEMPTS` requests with
+    /// the signal shutdown timeout, then keeps waiting so a second signal still forces exit.
+    #[test]
+    fn rejected_shutdown_requests_are_retried_then_listener_keeps_waiting() {
+        let (calls_tx, calls) = std_mpsc::channel();
+        let mut listener = ScriptedSignalListener::start(Arc::new(move |timeout_secs| {
+            let _ = calls_tx.send(timeout_secs);
+            Err(ControlPlaneError::Internal {
+                message: "rejected by test".to_owned(),
+            })
+        }));
+
+        listener.send("SIGTERM");
+        for _ in 0..SIGNAL_SHUTDOWN_MAX_ATTEMPTS {
+            assert_eq!(
+                calls
+                    .recv_timeout(ScriptedSignalListener::GUARD)
+                    .expect("rejected shutdown request should be retried"),
+                SIGNAL_SHUTDOWN_TIMEOUT_SECS
+            );
+        }
+        // Waits: the first signal, the next signal during dispatch, then after giving up.
+        listener.wait_for_signal_waits(3);
+        listener.send("SIGINT");
+
+        assert_eq!(listener.exit(), SignalListenerExit::ForceExit("SIGINT"));
+        assert!(
+            calls.try_recv().is_err(),
+            "listener should stop requesting shutdown after the final attempt"
+        );
+    }
+
+    /// Scenario: the shutdown request from the first signal panics.
+    /// Guarantees: the panic is neither retried nor downgraded to a logged error; it fails
+    /// the listener thread so controller teardown reports it.
+    #[test]
+    fn panicking_shutdown_request_fails_the_listener_thread() {
+        let (calls_tx, calls) = std_mpsc::channel();
+        let listener = ScriptedSignalListener::start(Arc::new(move |_| {
+            let _ = calls_tx.send(());
+            panic!("injected shutdown request panic");
+        }));
+
+        listener.send("SIGTERM");
+
+        assert_eq!(
+            listener.exit.recv_timeout(ScriptedSignalListener::GUARD),
+            Err(std_mpsc::RecvTimeoutError::Disconnected),
+            "a panicking shutdown request should end the listener thread"
+        );
+        assert_eq!(calls.try_iter().count(), 1);
+        assert!(listener.join().is_err());
     }
 }
