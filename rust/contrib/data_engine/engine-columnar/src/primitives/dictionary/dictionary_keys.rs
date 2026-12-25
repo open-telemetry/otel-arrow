@@ -6,7 +6,9 @@ use std::marker::PhantomData;
 use arrow::{
     array::*,
     buffer::{MutableBuffer, NullBuffer},
+    compute::FilterPredicate,
     datatypes::*,
+    error::ArrowError,
 };
 
 use crate::*;
@@ -56,6 +58,74 @@ impl DictionaryKeyArray {
                 value_index: _,
             } => *length,
         }
+    }
+
+    // The predicate must be built from keep_rows.
+    pub(crate) fn filter_rows(
+        &mut self,
+        keep_rows: &BooleanArray,
+        predicate: &FilterPredicate,
+    ) -> Result<(), ArrowError> {
+        if self.len() != keep_rows.len() {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "dictionary has {} rows, but the keep mask has {}",
+                self.len(),
+                keep_rows.len(),
+            )));
+        }
+        if self.len() == predicate.count() {
+            return Ok(());
+        }
+
+        match self {
+            Self::SingleValue { length, .. } => *length = predicate.count(),
+            Self::BooleanArray { values, .. } => {
+                *values = predicate.filter(values)?.as_boolean().clone();
+            }
+            Self::KeyArray(_) | Self::UniqueValues(_) => {
+                macro_rules! select {
+                    ($ty:ty) => {
+                        self.filter_primitive_keys::<$ty>(keep_rows, predicate)?
+                            .into()
+                    };
+                }
+                *self = match self.data_type() {
+                    DictionaryKeyType::Int8 => select!(Int8Type),
+                    DictionaryKeyType::Int16 => select!(Int16Type),
+                    DictionaryKeyType::Int32 => select!(Int32Type),
+                    DictionaryKeyType::Int64 => select!(Int64Type),
+                    DictionaryKeyType::UInt8 => select!(UInt8Type),
+                    DictionaryKeyType::UInt16 => select!(UInt16Type),
+                    DictionaryKeyType::UInt32 => select!(UInt32Type),
+                    DictionaryKeyType::UInt64 => select!(UInt64Type),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn filter_primitive_keys<K: ArrowDictionaryKeyType>(
+        &self,
+        keep_rows: &BooleanArray,
+        predicate: &FilterPredicate,
+    ) -> Result<PrimitiveArray<K>, ArrowError> {
+        if let Self::KeyArray(keys) = self {
+            return Ok(predicate
+                .filter(keys.as_array())?
+                .as_primitive::<K>()
+                .clone());
+        }
+
+        // Implicit keys become explicit original row indexes without materializing dropped keys.
+        let mut builder = PrimitiveBuilder::<K>::with_capacity(predicate.count());
+        for row in keep_rows.values().set_indices() {
+            if keep_rows.is_valid(row) {
+                builder.append_value(
+                    K::Native::from_usize(row).expect("implicit indexes fit the declared key type"),
+                );
+            }
+        }
+        Ok(builder.finish())
     }
 
     pub fn is_empty(&self) -> bool {
