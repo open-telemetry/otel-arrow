@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798163160232,
+  "lastUpdate": 1798220151920,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Cijo Thomas",
-            "username": "cijothomas",
-            "email": "cijo.thomas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "2d53d89e89d477a39c38d39d863e942167f122ea",
-          "message": "docs: document saturation test workload characteristics (#3021)\n\nDocument that saturation tests use static 1KB log bodies with realistic\nentropy (512 unique bodies), distinguishing them from other tests that\nuse semantic_conventions (~300 byte logs). Also removes the stale TODO\nand adds scaling efficiency formula explanation with link to the\nscaling-efficiency benchmark page.",
-          "timestamp": "2026-05-18T23:28:48Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/2d53d89e89d477a39c38d39d863e942167f122ea"
-        },
-        "date": 1779157122764,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.23,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.81,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.993,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 14.99,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=16.0 MiB, error=7.0%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 17.29,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.8 MiB, error=2.5%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 18.24,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.5 MiB, error=1.2%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.98,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.7 MiB, error=1.3%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 29.35,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=28.2 MiB, error=4.0%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 40.47,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=41.1 MiB, error=1.6%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 40.94,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.9 MiB, error=0.1%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Yash Verma",
+            "username": "yashdotrv",
+            "email": "yashraj.dns@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "77bd95b05419e17832c1522004a6b2d3db39866a",
+          "message": "fix(engine): preserve requested Shutdown deadline when upstream closes after drain (#5043)\n\n## Related issue\n\n* Fixes #4998\n\n# Change summary\n\nFixes a bug in `InboxCore::recv_with_policy`\n(`rust/otap-dataflow/crates/engine/src/message.rs`) where calling\n`recv_when(false)` after queued `pdata` drained and upstream closed\nreplaced a latched (or queued) `NodeControlMsg::Shutdown` deadline with\na synthetic 1-second `\"pdata channel closed\"` deadline:\n\n- Moved the eager `!accept_pdata` closed-`pdata_rx` check out of the top\nof the `recv_with_policy` loop into the normal-mode section after\n`control_rx.try_recv()`.\n- Latched shutdowns (`shutting_down_deadline.is_some()`) now always\ncomplete via `shutdown_drain_complete()` and return `pending_shutdown`\nwith the originally requested deadline and reason.\n- Queued `Shutdown` messages in `control_rx` are read before checking\n`pdata_rx` closure, while unscheduled upstream closures without a\n`Shutdown` continue to emit `closed_pdata_shutdown()`.\n- Tightened `exporter_inbox_waits_for_upstream_closure_before_shutdown`\nto assert the returned `deadline` and `reason`, and added tests for\n150ms shutdown deadline preservation after drain/closure and when\n`pdata_tx` closes before `recv_when(false)`.\n\n\n## Validation\n\nRan inside `rust/otap-dataflow`:\n- cargo test --locked -p otel-arrow-dfe-engine --lib, and cargo fmt\n--check\n- cargo clippy --locked -p otel-arrow-dfe-engine --all-targets\n--all-features\n\n## User-facing changes\n\nShutdown deadlines requested for nodes using `recv_when(false)` (such as\nexporters draining during shutdown) are no longer extended to 1 second\nwhen the upstream `pdata` channel closes after drain (recorded in\n`rust/otap-dataflow/.chloggen/engine-inbox-shutdown-deadline.yaml`).\n\n---------\n\nCo-authored-by: Joshua MacDonald <jmacd@users.noreply.github.com>",
+          "timestamp": "2026-12-23T14:40:58Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/77bd95b05419e17832c1522004a6b2d3db39866a"
+        },
+        "date": 1798220150845,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 14.14,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.82,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.995,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.48,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=15.0 MiB, error=3.3%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 16.28,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.8 MiB, error=3.1%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 16.46,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.4 MiB, error=5.8%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.43,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.7 MiB, error=3.4%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.85,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.3 MiB, error=2.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.06,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.4 MiB, error=0.9%"
           }
         ]
       }
