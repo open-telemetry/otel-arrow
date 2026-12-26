@@ -284,6 +284,7 @@ impl<
                 #[cfg(test)]
                 shutdown_exit_wait_started: None,
                 global_shutdown_requested: false,
+                global_shutdown_exits: HashMap::new(),
                 global_shutdown_deadline: None,
                 producer_shutdown_retries: HashMap::new(),
                 global_shutdown_coordinators: 0,
