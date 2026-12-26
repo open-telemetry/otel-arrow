@@ -129,6 +129,9 @@ impl Display for ResolvedScalarValue<'_, '_> {
 #[derive(Debug)]
 pub(crate) enum ResolvedLogicalValue {
     Single(Option<bool>),
+    /// Results from `execute_logical_expression` are never uniform: all-true,
+    /// all-false, and all-null arrays fold to `Single`. A false/null mix may
+    /// still contain no true rows.
     Array {
         data_type: DictionaryKeyType,
         values: BooleanArray,

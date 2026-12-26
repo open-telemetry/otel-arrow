@@ -10,7 +10,10 @@ use roaring::RoaringBitmap;
 use crate::{engine_diagnostic::ColumnarEngineDiagnosticLevel, *};
 
 pub trait ColumnarRecordsFactory<const BATCH_SIZE: usize> {
-    type Records<'pipeline, 'record>: ColumnarRecords<'pipeline> + Into<Self::State<'pipeline>>;
+    /// Records are cloned (including pending writes) when a copying branch snapshots them.
+    type Records<'pipeline, 'record>: ColumnarRecords<'pipeline>
+        + Into<Self::State<'pipeline>>
+        + Clone;
     type State<'pipeline>;
 
     /// Creates records from `batches`, or resumes from `state` after a filter.

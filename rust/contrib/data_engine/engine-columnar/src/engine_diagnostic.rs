@@ -158,6 +158,7 @@ impl<'a, 'b, R: ColumnarEngineDiagnosticReceiver<'a>>
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ColumnarEngineDiagnosticReceiverImpl<'a, 'pipeline> {
     diagnostic_level: ColumnarEngineDiagnosticLevel,
     diagnostics: &'a RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
