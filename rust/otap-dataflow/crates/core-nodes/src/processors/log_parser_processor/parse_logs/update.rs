@@ -3,27 +3,36 @@
 
 //! Staged native OTAP field updates.
 
-use super::{DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser};
+use super::{AttrValue, DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser};
 use arrow::{
     array::{
-        Array, ArrayRef, DictionaryArray, Int32Array, Int32Builder, RecordBatch, StringArray,
-        StringBuilder, StructArray, TimestampNanosecondArray, TimestampNanosecondBuilder,
-        UInt8Array, UInt8Builder, UInt16Builder,
+        Array, ArrayRef, BinaryBuilder, BooleanArray, BooleanBuilder, DictionaryArray,
+        Float64Array, Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder,
+        RecordBatch, StringArray, StringBuilder, StructArray, TimestampNanosecondArray,
+        TimestampNanosecondBuilder, UInt8Array, UInt8Builder, UInt16Array, UInt16Builder,
     },
     compute::cast,
     datatypes::{ArrowDictionaryKeyType, DataType, Field, Schema, TimeUnit, UInt8Type, UInt16Type},
 };
 use hashbrown::HashTable;
-use otel_arrow_dfe_pdata::arrays::{
-    MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor, sanitize::CooperativeBudget,
+use otel_arrow_dfe_pdata::{
+    OtapArrowRecords,
+    arrays::{
+        ByteArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
+        sanitize::CooperativeBudget,
+    },
+    error::Result,
+    otlp::attributes::AttributeValueType,
+    proto::opentelemetry::arrow::v1::ArrowPayloadType,
+    schema::{FieldExt, consts},
 };
-use otel_arrow_dfe_pdata::{OtapArrowRecords, error::Result, schema::consts};
 use std::{
     collections::{
-        HashMap,
+        HashMap, HashSet,
         hash_map::{Entry, RandomState},
     },
     hash::BuildHasher,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -38,11 +47,36 @@ enum StagedBody {
     Arena { start: u32, len: u32 },
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
+struct StagedAttributes {
+    entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+    explicit_attrs: usize,
+}
+
+#[derive(Default, Clone)]
 struct StagedCandidate<'parser> {
     body: Option<StagedBody>,
     timestamp: Option<u64>,
     severity: Option<(&'parser str, u8)>,
+    attributes: Option<Rc<StagedAttributes>>,
+}
+
+impl StagedCandidate<'_> {
+    fn attr_entries(&self) -> &[(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)] {
+        self.attributes
+            .as_deref()
+            .map_or(&[], |attrs| attrs.entries.as_slice())
+    }
+
+    fn explicit_attrs(&self) -> usize {
+        self.attributes
+            .as_deref()
+            .map_or(0, |attrs| attrs.explicit_attrs)
+    }
+
+    fn has_attributes(&self) -> bool {
+        !self.attr_entries().is_empty()
+    }
 }
 
 fn dict_len(strings: &StringArrayAccessor<'_>) -> Option<usize> {
@@ -85,7 +119,126 @@ impl CachedBody {
     }
 }
 
-type DictCacheEntry<'parser> = std::result::Result<ParsedTemplate<'parser, CachedBody>, DataError>;
+#[derive(Clone)]
+enum CachedAttrs {
+    Ready(Option<Rc<StagedAttributes>>),
+    Deferred,
+}
+
+impl CachedAttrs {
+    fn from_vec(
+        entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+        explicit_attrs: usize,
+        deferred: bool,
+    ) -> Self {
+        if deferred {
+            Self::Deferred
+        } else {
+            Self::Ready(wrap_staged_attrs(entries, explicit_attrs))
+        }
+    }
+
+    fn into_staged(self) -> Option<Rc<StagedAttributes>> {
+        match self {
+            Self::Ready(attrs) => attrs,
+            Self::Deferred => unreachable!("deferred attributes only occur on failed fallback"),
+        }
+    }
+}
+
+fn wrap_staged_attrs(
+    entries: Vec<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>,
+    explicit_attrs: usize,
+) -> Option<Rc<StagedAttributes>> {
+    if entries.is_empty() {
+        None
+    } else {
+        Some(Rc::new(StagedAttributes {
+            entries,
+            explicit_attrs,
+        }))
+    }
+}
+
+fn staged_attrs_list_bytes(attrs: &StagedAttributes) -> usize {
+    size_of::<StagedAttributes>().saturating_add(
+        attrs
+            .entries
+            .len()
+            .saturating_mul(size_of::<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>()),
+    )
+}
+
+fn charge_attr_bytes(staged_attr_bytes: &mut usize, add: usize, limit: usize) -> Result<()> {
+    let next = staged_attr_bytes.saturating_add(add);
+    if next > limit {
+        return Err(compute_err(
+            "log parser staged attributes exceed max_batch_attribute_bytes",
+        ));
+    }
+    *staged_attr_bytes = next;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CachedTemplate<'parser> {
+    body: Option<CachedBody>,
+    timestamp: ParsedTimestamp,
+    severity: std::result::Result<Option<(&'parser str, u8)>, DataError>,
+    attributes: CachedAttrs,
+}
+
+impl<'parser> CachedTemplate<'parser> {
+    fn from_parsed(template: ParsedTemplate<'parser, CachedBody, Rc<str>, Rc<[u8]>>) -> Self {
+        Self {
+            body: template.body,
+            timestamp: template.timestamp,
+            severity: template.severity,
+            attributes: CachedAttrs::from_vec(
+                template.attributes,
+                template.explicit_attrs,
+                template.attrs_deferred,
+            ),
+        }
+    }
+
+    fn resolve(
+        self,
+        event: u64,
+        observed: u64,
+    ) -> std::result::Result<
+        (
+            Option<StagedBody>,
+            Option<u64>,
+            Option<(&'parser str, u8)>,
+            bool,
+            Option<Rc<StagedAttributes>>,
+        ),
+        DataError,
+    > {
+        let (timestamp, fallback) = match self.timestamp {
+            ParsedTimestamp::None => (None, false),
+            ParsedTimestamp::Value(value) => (Some(value), false),
+            ParsedTimestamp::ObservedFallback if event != 0 => (None, false),
+            ParsedTimestamp::ObservedFallback => {
+                if observed == 0 {
+                    return Err(DataError::Timestamp);
+                }
+                (Some(observed), true)
+            }
+        };
+        let severity = self.severity?;
+        Ok((
+            self.body.map(CachedBody::into_staged),
+            timestamp,
+            severity,
+            fallback,
+            self.attributes.into_staged(),
+        ))
+    }
+}
+
+type DictCacheEntry<'parser> = std::result::Result<CachedTemplate<'parser>, DataError>;
 
 enum DictCache<'parser> {
     Disabled,
@@ -127,8 +280,11 @@ impl<'parser> DictCache<'parser> {
             can_fallback
                 && matches!(
                     entry,
-                    Ok(ParsedTemplate {
+                    Ok(CachedTemplate {
                         body: Some(CachedBody::Deferred),
+                        ..
+                    }) | Ok(CachedTemplate {
+                        attributes: CachedAttrs::Deferred,
                         ..
                     })
                 )
@@ -136,17 +292,17 @@ impl<'parser> DictCache<'parser> {
         match self {
             Self::Disabled => parse(),
             Self::Dense(slots) => match &mut slots[key] {
-                Some(entry) if !needs_stage(entry) => *entry,
-                slot => *slot.insert(parse()),
+                Some(entry) if !needs_stage(entry) => entry.clone(),
+                slot => slot.insert(parse()).clone(),
             },
             Self::Sparse(map) => match map.entry(key) {
                 Entry::Occupied(mut occupied) => {
                     if needs_stage(occupied.get()) {
                         let _ = occupied.insert(parse());
                     }
-                    *occupied.get()
+                    occupied.get().clone()
                 }
-                Entry::Vacant(vacant) => *vacant.insert(parse()),
+                Entry::Vacant(vacant) => vacant.insert(parse()).clone(),
             },
         }
     }
@@ -248,6 +404,7 @@ struct UpdatedFields {
     body: bool,
     timestamp: bool,
     severity: bool,
+    attributes: bool,
 }
 
 impl Counts {
@@ -270,11 +427,13 @@ impl Counts {
     }
 }
 
+const MAX_U16_ROWS: usize = u16::MAX as usize + 1;
+
 impl Parser {
     pub(in super::super) async fn apply(
         &self,
         batch: OtapArrowRecords,
-    ) -> Result<(OtapArrowRecords, Counts)> {
+    ) -> Result<(Vec<OtapArrowRecords>, Counts)> {
         #[cfg(test)]
         let fail_after = self.fail_after;
         #[cfg(not(test))]
@@ -286,20 +445,20 @@ impl Parser {
         &self,
         mut batch: OtapArrowRecords,
         fail_after: Option<usize>,
-    ) -> Result<(OtapArrowRecords, Counts)> {
+    ) -> Result<(Vec<OtapArrowRecords>, Counts)> {
         let mut counts = Counts::default();
         if !matches!(batch, OtapArrowRecords::Logs(_)) {
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         }
         let Some(root) = batch.root_record_batch() else {
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         };
         let Some(body) = root
             .column_by_name(consts::BODY)
             .and_then(|array| array.as_any().downcast_ref::<StructArray>())
         else {
             counts.0[DataError::UnsupportedBody as usize] = root.num_rows() as u64;
-            return Ok((batch, counts));
+            return Ok((vec![batch], counts));
         };
         let time_type = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let event = column(root, consts::TIME_UNIX_NANO, &time_type)?;
@@ -336,9 +495,17 @@ impl Parser {
                 .map_err(arrow_error)?;
             output = replace(&output, consts::BODY, Arc::new(replacement))?;
         }
+        // Release `staged.input_strings` (which borrows `batch`) before mutating `batch`.
+        let StagedCandidates {
+            candidates: staged_candidates,
+            arena,
+            input_strings: _,
+        } = staged;
+        drop(arena);
         if updated.timestamp {
-            let mut replacement = TimestampNanosecondBuilder::with_capacity(staged.len());
-            for (row, candidate) in staged.candidates.iter().enumerate() {
+            let mut replacement =
+                TimestampNanosecondBuilder::with_capacity(staged_candidates.len());
+            for (row, candidate) in staged_candidates.iter().enumerate() {
                 budget.consume(1, size_of::<i64>()).await;
                 replacement.append_option(
                     candidate
@@ -360,15 +527,14 @@ impl Parser {
                 .transpose()?;
             let texts = update_strings(
                 root.column_by_name(consts::SEVERITY_TEXT),
-                staged
-                    .candidates
+                staged_candidates
                     .iter()
                     .map(|candidate| candidate.severity.map(|(text, _)| text)),
                 &mut budget,
             )
             .await?;
-            let mut replacement = Int32Builder::with_capacity(staged.len());
-            for (row, candidate) in staged.candidates.iter().enumerate() {
+            let mut replacement = Int32Builder::with_capacity(staged_candidates.len());
+            for (row, candidate) in staged_candidates.iter().enumerate() {
                 budget.consume(1, size_of::<i32>()).await;
                 replacement.append_option(
                     candidate
@@ -384,9 +550,84 @@ impl Parser {
             )?;
             output = replace(&output, consts::SEVERITY_TEXT, texts)?;
         }
-        drop(staged);
-        batch.set(batch.root_payload_type(), output)?;
-        Ok((batch, counts))
+        let out_batches = if updated.attributes {
+            if needs_split_for_u16_ids(&output, &staged_candidates, &mut budget).await? {
+                let existing_res = batch.get(ArrowPayloadType::ResourceAttrs);
+                let existing_scope = batch.get(ArrowPayloadType::ScopeAttrs);
+                let existing_log_attrs = batch.get(ArrowPayloadType::LogAttrs);
+                let num_rows = output.num_rows();
+                let mut chunks = Vec::with_capacity(num_rows.div_ceil(MAX_U16_ROWS));
+                for start in (0..num_rows).step_by(MAX_U16_ROWS) {
+                    let len = (num_rows - start).min(MAX_U16_ROWS);
+                    let chunk_logs = output.slice(start, len);
+                    let chunk_candidates = &staged_candidates[start..start + len];
+                    let (chunk_logs, chunk_log_attrs) = update_log_attributes(
+                        &chunk_logs,
+                        existing_log_attrs,
+                        chunk_candidates,
+                        true,
+                        &mut budget,
+                    )
+                    .await?;
+                    let chunk_res = filter_parent_attrs_for_chunk(
+                        &chunk_logs,
+                        consts::RESOURCE,
+                        existing_res,
+                        &mut budget,
+                    )
+                    .await?;
+                    let chunk_scope = filter_parent_attrs_for_chunk(
+                        &chunk_logs,
+                        consts::SCOPE,
+                        existing_scope,
+                        &mut budget,
+                    )
+                    .await?;
+                    let mut chunk_batch = OtapArrowRecords::Logs(Default::default());
+                    chunk_batch.set(ArrowPayloadType::Logs, chunk_logs)?;
+                    if let Some(ra) = chunk_res {
+                        chunk_batch.set(ArrowPayloadType::ResourceAttrs, ra)?;
+                    }
+                    if let Some(sa) = chunk_scope {
+                        chunk_batch.set(ArrowPayloadType::ScopeAttrs, sa)?;
+                    }
+                    if let Some(la) = chunk_log_attrs {
+                        chunk_batch.set(ArrowPayloadType::LogAttrs, la)?;
+                    }
+                    chunks.push(chunk_batch);
+                }
+                chunks
+            } else {
+                let (new_output, new_log_attrs) = update_log_attributes(
+                    &output,
+                    batch.get(ArrowPayloadType::LogAttrs),
+                    &staged_candidates,
+                    false,
+                    &mut budget,
+                )
+                .await?;
+                output = new_output;
+                if let Some(log_attrs) = new_log_attrs {
+                    batch.set(ArrowPayloadType::LogAttrs, log_attrs)?;
+                }
+                batch.set(batch.root_payload_type(), output)?;
+                vec![batch]
+            }
+        } else {
+            batch.set(batch.root_payload_type(), output)?;
+            vec![batch]
+        };
+        if updated.attributes {
+            for candidate in staged_candidates {
+                budget
+                    .consume(candidate.attr_entries().len().max(1), 0)
+                    .await;
+                drop(candidate);
+            }
+        } else {
+            drop(staged_candidates);
+        }
+        Ok((out_batches, counts))
     }
 
     async fn stage_candidates<'parser, 'batch>(
@@ -407,6 +648,39 @@ impl Parser {
             .transpose()?;
         let mut counts = Counts::default();
         let mut updated = UpdatedFields::default();
+        // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so attribute keys, repeated string values,
+        // and CBOR map/slice bytes are interned once per batch without per-row allocations on hits.
+        let max_batch_attr_bytes = self.max_batch_attribute_bytes();
+        let mut staged_attr_bytes = 0usize;
+        let interned_delta = std::cell::Cell::new(0usize);
+        let mut staged_strings = HashSet::<Rc<str>>::new();
+        let mut intern_str = |value: &str| -> Rc<str> {
+            if let Some(shared) = staged_strings.get(value) {
+                return Rc::clone(shared);
+            }
+            let shared: Rc<str> = Rc::from(value);
+            let _ = staged_strings.insert(Rc::clone(&shared));
+            interned_delta.set(
+                interned_delta
+                    .get()
+                    .saturating_add(value.len().saturating_add(size_of::<Rc<str>>() * 2)),
+            );
+            shared
+        };
+        let mut staged_bytes = HashSet::<Rc<[u8]>>::new();
+        let mut intern_bytes = |value: &[u8]| -> Rc<[u8]> {
+            if let Some(shared) = staged_bytes.get(value) {
+                return Rc::clone(shared);
+            }
+            let shared: Rc<[u8]> = Rc::from(value);
+            let _ = staged_bytes.insert(Rc::clone(&shared));
+            interned_delta.set(
+                interned_delta
+                    .get()
+                    .saturating_add(value.len().saturating_add(size_of::<Rc<[u8]>>() * 2)),
+            );
+            shared
+        };
         let mut arena = BodyArena::default();
         // Cache parsed templates per dictionary key so repeated dictionary values are parsed
         // at most once per distinct key, while bounding cache memory to O(min(rows, distinct_keys))
@@ -444,50 +718,89 @@ impl Parser {
             } else {
                 0
             };
+            let mut list_delta = 0usize;
             let outcome = match input {
                 None => Err(DataError::UnsupportedBody),
                 Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
                     let can_fallback = event_ts != 0 || observed_ts != 0;
                     let template = dict_cache.get_or_stage(dict_key, can_fallback, || {
-                        self.parse_with(text, None, |extracted, timestamp| {
-                            if !can_fallback
-                                && matches!(timestamp, ParsedTimestamp::ObservedFallback)
-                                && matches!(extracted, ExtractedStr::Borrowed(value) if !value.is_empty())
-                            {
-                                return Ok(CachedBody::Deferred);
+                        self.parse_with(
+                            text,
+                            None,
+                            |extracted, timestamp| {
+                                if !can_fallback
+                                    && matches!(timestamp, ParsedTimestamp::ObservedFallback)
+                                    && matches!(extracted, ExtractedStr::Borrowed(value) if !value.is_empty())
+                                {
+                                    return Ok(CachedBody::Deferred);
+                                }
+                                arena.stage(extracted).map(CachedBody::from_staged)
+                            },
+                            |timestamp| {
+                                can_fallback
+                                    || !matches!(timestamp, ParsedTimestamp::ObservedFallback)
+                            },
+                            &mut intern_str,
+                            &mut intern_bytes,
+                        )
+                        .map(|parsed| {
+                            let cached = CachedTemplate::from_parsed(parsed);
+                            if let CachedAttrs::Ready(Some(attrs)) = &cached.attributes {
+                                list_delta =
+                                    list_delta.saturating_add(staged_attrs_list_bytes(attrs));
                             }
-                            arena.stage(extracted).map(CachedBody::from_staged)
+                            cached
                         })
                     });
-                    template.and_then(|template| {
-                        let (body, timestamp, severity, fallback) =
-                            template.resolve(event_ts, observed_ts)?;
-                        Ok((
-                            body.map(CachedBody::into_staged),
-                            timestamp,
-                            severity,
-                            fallback,
-                        ))
-                    })
+                    template.and_then(|template| template.resolve(event_ts, observed_ts))
                 }
                 Some((_, text)) => self
-                    .parse_with(text, Some((event_ts, observed_ts)), |extracted, _| {
-                        arena.stage(extracted)
-                    })
-                    .and_then(|template| template.resolve(event_ts, observed_ts)),
+                    .parse_with(
+                        text,
+                        Some((event_ts, observed_ts)),
+                        |extracted, _| arena.stage(extracted),
+                        |_| true,
+                        &mut intern_str,
+                        &mut intern_bytes,
+                    )
+                    .and_then(|template| {
+                        let (body, timestamp, severity, fallback, attrs, explicit_attrs) =
+                            template.resolve(event_ts, observed_ts)?;
+                        let wrapped = wrap_staged_attrs(attrs, explicit_attrs);
+                        if let Some(attrs) = &wrapped {
+                            list_delta = list_delta.saturating_add(staged_attrs_list_bytes(attrs));
+                        }
+                        Ok((body, timestamp, severity, fallback, wrapped))
+                    }),
             };
+            let attr_delta = interned_delta.replace(0).saturating_add(list_delta);
+            if attr_delta > 0 {
+                charge_attr_bytes(&mut staged_attr_bytes, attr_delta, max_batch_attr_bytes)?;
+            }
             match outcome {
-                Ok((body, timestamp, severity, fallback)) => {
+                Ok((body, timestamp, severity, fallback, attributes)) => {
                     if fallback {
                         counts.record(DataError::ObservedFallback);
                     }
                     updated.body |= body.is_some();
                     updated.timestamp |= timestamp.is_some();
                     updated.severity |= severity.is_some();
+                    if let Some(attrs) = &attributes {
+                        updated.attributes = true;
+                        for (key, value) in &attrs.entries {
+                            let val_bytes = match value {
+                                AttrValue::Str(s) => s.len(),
+                                AttrValue::Map(b) | AttrValue::Slice(b) => b.len(),
+                                _ => 0,
+                            };
+                            budget.consume(1, key.len() + val_bytes).await;
+                        }
+                    }
                     candidates.push(StagedCandidate {
                         body,
                         timestamp,
                         severity,
+                        attributes,
                     });
                 }
                 Err(reason) => {
@@ -495,6 +808,14 @@ impl Parser {
                     candidates.push(StagedCandidate::default());
                 }
             }
+        }
+        for shared in staged_strings {
+            budget.consume(1, 0).await;
+            drop(shared);
+        }
+        for shared in staged_bytes {
+            budget.consume(1, 0).await;
+            drop(shared);
         }
         Ok((
             StagedCandidates {
@@ -676,6 +997,994 @@ fn replace(batch: &RecordBatch, name: &str, array: ArrayRef) -> Result<RecordBat
     .map_err(arrow_error)
 }
 
+fn compute_err(msg: impl Into<String>) -> otel_arrow_dfe_pdata::error::Error {
+    arrow_error(arrow::error::ArrowError::ComputeError(msg.into()))
+}
+
+fn replace_with_field(batch: &RecordBatch, field: Field, array: ArrayRef) -> Result<RecordBatch> {
+    let mut fields = batch.schema().fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    let field = Arc::new(field);
+    if let Some(index) = fields.iter().position(|f| f.name() == field.name()) {
+        fields[index] = field;
+        columns[index] = array;
+    } else {
+        fields.push(field);
+        columns.push(array);
+    }
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    RecordBatch::try_new(schema, columns).map_err(arrow_error)
+}
+
+async fn needs_split_for_u16_ids(
+    output: &RecordBatch,
+    candidates: &[StagedCandidate<'_>],
+    budget: &mut CooperativeBudget,
+) -> Result<bool> {
+    if output.num_rows() <= MAX_U16_ROWS {
+        return Ok(false);
+    }
+    let Some(id_col) = output.column_by_name(consts::ID) else {
+        return Ok(true);
+    };
+    let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+    for (row, candidate) in candidates.iter().enumerate() {
+        budget.consume(1, size_of::<u16>()).await;
+        if candidate.has_attributes() && accessor.value_at(row).is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn filter_parent_attrs_for_chunk(
+    chunk_logs: &RecordBatch,
+    struct_col_name: &str,
+    attrs: Option<&RecordBatch>,
+    budget: &mut CooperativeBudget,
+) -> Result<Option<RecordBatch>> {
+    let Some(attrs) = attrs.filter(|rb| rb.num_rows() > 0) else {
+        return Ok(None);
+    };
+    let Some(struct_arr) = chunk_logs
+        .column_by_name(struct_col_name)
+        .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+    else {
+        return Ok(None);
+    };
+    let Some(id_col) = struct_arr.column_by_name(consts::ID) else {
+        return Ok(None);
+    };
+    let id_accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+    let mut referenced = HashSet::new();
+    for row in 0..chunk_logs.num_rows() {
+        budget.consume(1, size_of::<u16>()).await;
+        if struct_arr.is_valid(row)
+            && let Some(id) = id_accessor.value_at(row)
+        {
+            let _ = referenced.insert(id);
+        }
+    }
+    if referenced.is_empty() {
+        return Ok(None);
+    }
+    let parent_col = attrs
+        .column_by_name(consts::PARENT_ID)
+        .ok_or_else(|| compute_err(format!("{struct_col_name} attrs missing parent_id column")))?;
+    let parent_ids = MaybeDictArrayAccessor::<UInt16Array>::try_new(parent_col)?;
+    let mut mask = BooleanBuilder::with_capacity(attrs.num_rows());
+    let mut kept = 0usize;
+    for row in 0..attrs.num_rows() {
+        budget.consume(1, size_of::<u16>()).await;
+        let keep = parent_ids
+            .value_at(row)
+            .is_some_and(|pid| referenced.contains(&pid));
+        kept += usize::from(keep);
+        mask.append_value(keep);
+    }
+    if kept == 0 {
+        return Ok(None);
+    }
+    if kept == attrs.num_rows() {
+        return Ok(Some(attrs.clone()));
+    }
+    let filtered =
+        arrow::compute::filter_record_batch(attrs, &mask.finish()).map_err(arrow_error)?;
+    Ok(Some(filtered))
+}
+
+async fn resolve_log_ids(
+    output: &RecordBatch,
+    candidates: &[StagedCandidate<'_>],
+    restrict_existing: bool,
+    budget: &mut CooperativeBudget,
+) -> Result<(RecordBatch, Vec<Option<u16>>, Option<HashMap<u16, u16>>)> {
+    let num_rows = output.num_rows();
+    let has_extracted = candidates.iter().any(StagedCandidate::has_attributes);
+    let (mut row_ids, needs_fill) = match output.column_by_name(consts::ID) {
+        Some(id_col) => {
+            let accessor = MaybeDictArrayAccessor::<UInt16Array>::try_new(id_col)?;
+            let mut row_ids = Vec::with_capacity(num_rows);
+            let mut needs_fill = false;
+            for (row, candidate) in candidates.iter().enumerate() {
+                budget.consume(1, size_of::<u16>()).await;
+                let id = accessor.value_at(row);
+                needs_fill |= id.is_none() && candidate.has_attributes();
+                row_ids.push(id);
+            }
+            (row_ids, needs_fill)
+        }
+        None => (Vec::new(), has_extracted),
+    };
+    if !needs_fill {
+        let filter_map = if restrict_existing {
+            // Restrict existing LogAttrs to parent_ids owned by this split chunk
+            // (empty map drops attrs owned by sibling chunks or orphans).
+            let mut map = HashMap::new();
+            for id in row_ids.iter().copied().flatten() {
+                budget.consume(1, size_of::<u16>()).await;
+                let _ = map.insert(id, id);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        return Ok((output.clone(), row_ids, filter_map));
+    }
+    if num_rows > MAX_U16_ROWS {
+        return Err(compute_err("log batch exceeds u16 id limit"));
+    }
+    row_ids.resize(num_rows, None);
+
+    // Reassign monotonic 0..num_rows IDs so downstream root-batch sorting by
+    // (resource_id, scope_id, id) preserves original log record order, and remap
+    // existing LogAttrs parent_id values accordingly (empty map drops orphans).
+    let mut old_to_new = HashMap::new();
+    let mut builder = UInt16Builder::with_capacity(num_rows);
+    for (row, slot) in row_ids.iter_mut().enumerate() {
+        budget.consume(1, size_of::<u16>()).await;
+        let new_id = row as u16;
+        if let Some(old_id) = *slot {
+            let _ = old_to_new.insert(old_id, new_id);
+        }
+        *slot = Some(new_id);
+        builder.append_value(new_id);
+    }
+    let field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
+    let updated = replace_with_field(output, field, Arc::new(builder.finish()))?;
+    Ok((updated, row_ids, Some(old_to_new)))
+}
+
+// Plans dictionary (u8/u16) vs native representation for byte/string columns and validates
+// Arrow's signed i32 offset limit upfront so column construction never triggers synchronous
+// dictionary-to-native replay.
+struct ByteColPlan<'a> {
+    dict: Option<(HashMap<&'a [u8], u16>, Vec<&'a [u8]>)>,
+    dict_bytes: usize,
+    total_bytes: usize,
+    count: usize,
+}
+
+impl<'a> ByteColPlan<'a> {
+    fn new() -> Self {
+        Self {
+            dict: Some((HashMap::new(), Vec::new())),
+            dict_bytes: 0,
+            total_bytes: 0,
+            count: 0,
+        }
+    }
+
+    fn record(&mut self, value: &'a [u8]) -> Result<()> {
+        self.count += 1;
+        self.total_bytes = self.total_bytes.saturating_add(value.len());
+        let Some((indices, values)) = &mut self.dict else {
+            let _ = checked_string_bytes(self.total_bytes, 0)?;
+            return Ok(());
+        };
+        if let Entry::Vacant(slot) = indices.entry(value) {
+            if values.len() > usize::from(u16::MAX) {
+                self.dict = None;
+                let _ = checked_string_bytes(self.total_bytes, 0)?;
+                return Ok(());
+            }
+            self.dict_bytes = checked_string_bytes(self.dict_bytes, value.len())?;
+            let idx = values.len() as u16;
+            values.push(value);
+            let _ = slot.insert(idx);
+        }
+        Ok(())
+    }
+}
+
+struct IntColPlan {
+    dict: Option<(HashMap<i64, u16>, Vec<i64>)>,
+    count: usize,
+}
+
+impl IntColPlan {
+    fn new() -> Self {
+        Self {
+            dict: Some((HashMap::new(), Vec::new())),
+            count: 0,
+        }
+    }
+
+    fn record(&mut self, value: i64) {
+        self.count += 1;
+        let Some((indices, values)) = &mut self.dict else {
+            return;
+        };
+        if let Entry::Vacant(slot) = indices.entry(value) {
+            if values.len() > usize::from(u16::MAX) {
+                self.dict = None;
+                return;
+            }
+            let idx = values.len() as u16;
+            values.push(value);
+            let _ = slot.insert(idx);
+        }
+    }
+}
+
+struct ExistingLogAttrs<'a> {
+    num_rows: usize,
+    parent_ids: MaybeDictArrayAccessor<'a, UInt16Array>,
+    keys: MaybeDictArrayAccessor<'a, StringArray>,
+    types: MaybeDictArrayAccessor<'a, UInt8Array>,
+    strs: Option<MaybeDictArrayAccessor<'a, StringArray>>,
+    ints: Option<MaybeDictArrayAccessor<'a, Int64Array>>,
+    doubles: Option<MaybeDictArrayAccessor<'a, Float64Array>>,
+    bools: Option<&'a BooleanArray>,
+    bytes: Option<ByteArrayAccessor<'a>>,
+    sers: Option<ByteArrayAccessor<'a>>,
+}
+
+impl<'a> ExistingLogAttrs<'a> {
+    fn try_new(existing: &'a RecordBatch) -> Result<Self> {
+        let req_col = |name: &str| {
+            existing
+                .column_by_name(name)
+                .ok_or_else(|| compute_err(format!("LogAttrs missing {name} column")))
+        };
+        Ok(Self {
+            num_rows: existing.num_rows(),
+            parent_ids: MaybeDictArrayAccessor::<UInt16Array>::try_new(req_col(
+                consts::PARENT_ID,
+            )?)?,
+            keys: MaybeDictArrayAccessor::<StringArray>::try_new(req_col(consts::ATTRIBUTE_KEY)?)?,
+            types: MaybeDictArrayAccessor::<UInt8Array>::try_new(req_col(consts::ATTRIBUTE_TYPE)?)?,
+            strs: existing
+                .column_by_name(consts::ATTRIBUTE_STR)
+                .map(MaybeDictArrayAccessor::<StringArray>::try_new)
+                .transpose()?,
+            ints: existing
+                .column_by_name(consts::ATTRIBUTE_INT)
+                .map(MaybeDictArrayAccessor::<Int64Array>::try_new)
+                .transpose()?,
+            doubles: existing
+                .column_by_name(consts::ATTRIBUTE_DOUBLE)
+                .map(MaybeDictArrayAccessor::<Float64Array>::try_new)
+                .transpose()?,
+            bools: existing
+                .column_by_name(consts::ATTRIBUTE_BOOL)
+                .map(|col| {
+                    col.as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| compute_err("LogAttrs bool column has unexpected type"))
+                })
+                .transpose()?,
+            bytes: existing
+                .column_by_name(consts::ATTRIBUTE_BYTES)
+                .map(ByteArrayAccessor::try_new)
+                .transpose()?,
+            sers: existing
+                .column_by_name(consts::ATTRIBUTE_SER)
+                .map(ByteArrayAccessor::try_new)
+                .transpose()?,
+        })
+    }
+
+    fn row_meta(
+        &self,
+        row: usize,
+        remap: Option<&HashMap<u16, u16>>,
+    ) -> Result<Option<(u16, &'a str, AttributeValueType)>> {
+        let (Some(raw_parent_id), Some(key), Some(raw_type)) = (
+            self.parent_ids.value_at(row),
+            self.keys.str_at(row),
+            self.types.value_at(row),
+        ) else {
+            return Ok(None);
+        };
+        let parent_id = match remap {
+            Some(remap) => match remap.get(&raw_parent_id) {
+                Some(&mapped) => mapped,
+                None => return Ok(None),
+            },
+            None => raw_parent_id,
+        };
+        let value_type = AttributeValueType::try_from(raw_type)
+            .map_err(|_| compute_err(format!("unsupported LogAttrs value type {raw_type}")))?;
+        Ok(Some((parent_id, key, value_type)))
+    }
+}
+
+enum StrColBuilder<'a> {
+    Dict8 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt8Builder,
+    },
+    Dict16 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(StringBuilder),
+}
+
+impl<'a> StrColBuilder<'a> {
+    async fn from_plan(
+        plan: ByteColPlan<'a>,
+        total_rows: usize,
+        allow_u8_dict: bool,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(StringBuilder::with_capacity(total_rows, plan.total_bytes));
+        };
+        let mut val_builder = StringBuilder::with_capacity(values.len(), plan.dict_bytes);
+        for val in values {
+            budget.consume(1, val.len()).await;
+            val_builder.append_value(
+                std::str::from_utf8(val).expect("planned string column contains valid UTF-8"),
+            );
+        }
+        let values: ArrayRef = Arc::new(val_builder.finish());
+        if allow_u8_dict && values.len() <= usize::from(u8::MAX) + 1 {
+            Self::Dict8 {
+                indices,
+                values,
+                keys: UInt8Builder::with_capacity(total_rows),
+            }
+        } else {
+            Self::Dict16 {
+                indices,
+                values,
+                keys: UInt16Builder::with_capacity(total_rows),
+            }
+        }
+    }
+
+    fn append_value(&mut self, value: &str) {
+        match self {
+            Self::Dict8 { indices, keys, .. } => {
+                keys.append_value(indices[value.as_bytes()] as u8);
+            }
+            Self::Dict16 { indices, keys, .. } => {
+                keys.append_value(indices[value.as_bytes()]);
+            }
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict8 { keys, .. } => keys.append_null(),
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict8 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt8Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum BinColBuilder<'a> {
+    Dict16 {
+        indices: HashMap<&'a [u8], u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(BinaryBuilder),
+}
+
+impl<'a> BinColBuilder<'a> {
+    async fn from_plan(
+        plan: ByteColPlan<'a>,
+        total_rows: usize,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(BinaryBuilder::with_capacity(total_rows, plan.total_bytes));
+        };
+        let mut val_builder = BinaryBuilder::with_capacity(values.len(), plan.dict_bytes);
+        for val in values {
+            budget.consume(1, val.len()).await;
+            val_builder.append_value(val);
+        }
+        Self::Dict16 {
+            indices,
+            values: Arc::new(val_builder.finish()),
+            keys: UInt16Builder::with_capacity(total_rows),
+        }
+    }
+
+    fn append_value(&mut self, value: &[u8]) {
+        match self {
+            Self::Dict16 { indices, keys, .. } => keys.append_value(indices[value]),
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum IntColBuilder {
+    Dict16 {
+        indices: HashMap<i64, u16>,
+        values: ArrayRef,
+        keys: UInt16Builder,
+    },
+    Native(Int64Builder),
+}
+
+impl IntColBuilder {
+    async fn from_plan(
+        plan: IntColPlan,
+        total_rows: usize,
+        budget: &mut CooperativeBudget,
+    ) -> Self {
+        let Some((indices, values)) = plan.dict else {
+            return Self::Native(Int64Builder::with_capacity(total_rows));
+        };
+        let mut val_builder = Int64Builder::with_capacity(values.len());
+        for val in values {
+            budget.consume(1, size_of::<i64>()).await;
+            val_builder.append_value(val);
+        }
+        Self::Dict16 {
+            indices,
+            values: Arc::new(val_builder.finish()),
+            keys: UInt16Builder::with_capacity(total_rows),
+        }
+    }
+
+    fn append_value(&mut self, value: i64) {
+        match self {
+            Self::Dict16 { indices, keys, .. } => keys.append_value(indices[&value]),
+            Self::Native(builder) => builder.append_value(value),
+        }
+    }
+
+    fn append_null(&mut self) {
+        match self {
+            Self::Dict16 { keys, .. } => keys.append_null(),
+            Self::Native(builder) => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> Result<ArrayRef> {
+        match self {
+            Self::Dict16 {
+                mut keys, values, ..
+            } => Ok(Arc::new(
+                DictionaryArray::<UInt16Type>::try_new(keys.finish(), values)
+                    .map_err(arrow_error)?,
+            )),
+            Self::Native(mut builder) => Ok(Arc::new(builder.finish())),
+        }
+    }
+}
+
+enum LogAttrCell<'a> {
+    Empty,
+    Str(&'a str),
+    Int(i64),
+    Double(f64),
+    Bool(bool),
+    Bytes(&'a [u8]),
+    Map(&'a [u8]),
+    Slice(&'a [u8]),
+}
+
+struct CooperativeLogAttrsBuilder<'a> {
+    parent_ids: UInt16Builder,
+    keys: StrColBuilder<'a>,
+    types: UInt8Builder,
+    strs: Option<StrColBuilder<'a>>,
+    ints: Option<IntColBuilder>,
+    doubles: Option<Float64Builder>,
+    bools: Option<BooleanBuilder>,
+    bytes: Option<BinColBuilder<'a>>,
+    sers: Option<BinColBuilder<'a>>,
+}
+
+impl<'a> CooperativeLogAttrsBuilder<'a> {
+    fn append(&mut self, parent_id: u16, key: &str, cell: LogAttrCell<'_>) {
+        let value_type = match cell {
+            LogAttrCell::Empty => AttributeValueType::Empty,
+            LogAttrCell::Str(_) => AttributeValueType::Str,
+            LogAttrCell::Int(_) => AttributeValueType::Int,
+            LogAttrCell::Double(_) => AttributeValueType::Double,
+            LogAttrCell::Bool(_) => AttributeValueType::Bool,
+            LogAttrCell::Bytes(_) => AttributeValueType::Bytes,
+            LogAttrCell::Map(_) => AttributeValueType::Map,
+            LogAttrCell::Slice(_) => AttributeValueType::Slice,
+        };
+        self.parent_ids.append_value(parent_id);
+        self.keys.append_value(key);
+        self.types.append_value(value_type as u8);
+        if let Some(c) = &mut self.strs {
+            match cell {
+                LogAttrCell::Str(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.ints {
+            match cell {
+                LogAttrCell::Int(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.doubles {
+            match cell {
+                LogAttrCell::Double(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.bools {
+            match cell {
+                LogAttrCell::Bool(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.bytes {
+            match cell {
+                LogAttrCell::Bytes(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+        if let Some(c) = &mut self.sers {
+            match cell {
+                LogAttrCell::Map(v) | LogAttrCell::Slice(v) => c.append_value(v),
+                _ => c.append_null(),
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<RecordBatch> {
+        let mut fields = Vec::with_capacity(9);
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(9);
+        let parent_id: ArrayRef = Arc::new(self.parent_ids.finish());
+        fields.push(
+            Field::new(consts::PARENT_ID, parent_id.data_type().clone(), false)
+                .with_plain_encoding(),
+        );
+        columns.push(parent_id);
+
+        let keys = self.keys.finish()?;
+        fields.push(Field::new(
+            consts::ATTRIBUTE_KEY,
+            keys.data_type().clone(),
+            false,
+        ));
+        columns.push(keys);
+
+        let types: ArrayRef = Arc::new(self.types.finish());
+        fields.push(Field::new(
+            consts::ATTRIBUTE_TYPE,
+            types.data_type().clone(),
+            false,
+        ));
+        columns.push(types);
+
+        if let Some(strs) = self.strs {
+            let arr = strs.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_STR,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(ints) = self.ints {
+            let arr = ints.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_INT,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(mut doubles) = self.doubles {
+            let arr: ArrayRef = Arc::new(doubles.finish());
+            fields.push(Field::new(
+                consts::ATTRIBUTE_DOUBLE,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(mut bools) = self.bools {
+            let arr: ArrayRef = Arc::new(bools.finish());
+            fields.push(Field::new(
+                consts::ATTRIBUTE_BOOL,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(bytes) = self.bytes {
+            let arr = bytes.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_BYTES,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        if let Some(sers) = self.sers {
+            let arr = sers.finish()?;
+            fields.push(Field::new(
+                consts::ATTRIBUTE_SER,
+                arr.data_type().clone(),
+                true,
+            ));
+            columns.push(arr);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(arrow_error)
+    }
+}
+
+async fn update_log_attributes<'a>(
+    output: &RecordBatch,
+    existing_attrs: Option<&'a RecordBatch>,
+    candidates: &'a [StagedCandidate<'_>],
+    restrict_existing: bool,
+    budget: &mut CooperativeBudget,
+) -> Result<(RecordBatch, Option<RecordBatch>)> {
+    let (updated_output, row_ids, parent_id_remap) =
+        resolve_log_ids(output, candidates, restrict_existing, budget).await?;
+
+    let existing = match existing_attrs {
+        Some(rb)
+            if rb.num_rows() > 0 && !parent_id_remap.as_ref().is_some_and(HashMap::is_empty) =>
+        {
+            Some(ExistingLogAttrs::try_new(rb)?)
+        }
+        _ => None,
+    };
+
+    let mut overridden: HashSet<(u16, &'a str)> = HashSet::new();
+    let mut unpacked_keys: HashSet<(u16, &'a str)> = HashSet::new();
+    let mut preserved_existing: HashSet<(u16, &'a str)> = HashSet::new();
+    if existing.is_some() {
+        let explicit_cap: usize = candidates.iter().map(StagedCandidate::explicit_attrs).sum();
+        let unpacked_cap: usize = candidates
+            .iter()
+            .map(|c| c.attr_entries().len() - c.explicit_attrs())
+            .sum();
+        overridden.reserve(explicit_cap);
+        unpacked_keys.reserve(unpacked_cap);
+        for (row, candidate) in candidates.iter().enumerate() {
+            let attrs = candidate.attr_entries();
+            if attrs.is_empty() {
+                continue;
+            }
+            let parent_id = row_ids[row].expect("assigned parent id");
+            let explicit = candidate.explicit_attrs();
+            for (idx, (key, _)) in attrs.iter().enumerate() {
+                budget.consume(1, 0).await;
+                if idx < explicit {
+                    let _ = overridden.insert((parent_id, key.as_ref()));
+                } else {
+                    let _ = unpacked_keys.insert((parent_id, key.as_ref()));
+                }
+            }
+        }
+    }
+
+    // Pass 1: cooperatively determine surviving row count, collisions, dictionary vs native
+    // layouts, and Arrow i32 byte budgets before allocating output column buffers.
+    let mut total_rows = 0usize;
+    let mut key_plan = ByteColPlan::new();
+    let mut str_plan = ByteColPlan::new();
+    let mut int_plan = IntColPlan::new();
+    let mut double_count = 0usize;
+    let mut bool_count = 0usize;
+    let mut bytes_plan = ByteColPlan::new();
+    let mut ser_plan = ByteColPlan::new();
+
+    if let Some(existing) = &existing {
+        for row in 0..existing.num_rows {
+            let Some((parent_id, key, value_type)) =
+                existing.row_meta(row, parent_id_remap.as_ref())?
+            else {
+                budget.consume(1, 0).await;
+                continue;
+            };
+            if overridden.contains(&(parent_id, key)) {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            if unpacked_keys.contains(&(parent_id, key)) {
+                let _ = preserved_existing.insert((parent_id, key));
+            }
+            total_rows += 1;
+            key_plan.record(key.as_bytes())?;
+            let val_bytes = match value_type {
+                AttributeValueType::Empty => 0,
+                AttributeValueType::Str => {
+                    let value = existing
+                        .strs
+                        .as_ref()
+                        .and_then(|col| col.str_at(row))
+                        .unwrap_or_default();
+                    str_plan.record(value.as_bytes())?;
+                    value.len()
+                }
+                AttributeValueType::Int => {
+                    int_plan.record(
+                        existing
+                            .ints
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    );
+                    0
+                }
+                AttributeValueType::Double => {
+                    double_count += 1;
+                    0
+                }
+                AttributeValueType::Bool => {
+                    if existing.bools.is_some_and(|col| col.is_valid(row)) {
+                        bool_count += 1;
+                    }
+                    0
+                }
+                AttributeValueType::Bytes => {
+                    let value = existing
+                        .bytes
+                        .as_ref()
+                        .and_then(|col| col.slice_at(row))
+                        .unwrap_or_default();
+                    bytes_plan.record(value)?;
+                    value.len()
+                }
+                AttributeValueType::Map | AttributeValueType::Slice => {
+                    if let Some(value) = existing.sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        ser_plan.record(value)?;
+                        value.len()
+                    } else {
+                        0
+                    }
+                }
+            };
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    for (row, candidate) in candidates.iter().enumerate() {
+        let attrs = candidate.attr_entries();
+        if attrs.is_empty() {
+            continue;
+        }
+        let parent_id = row_ids[row].expect("assigned parent id");
+        let explicit = candidate.explicit_attrs();
+        for (idx, (key, value)) in attrs.iter().enumerate() {
+            if idx >= explicit && preserved_existing.contains(&(parent_id, key.as_ref())) {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            total_rows += 1;
+            key_plan.record(key.as_bytes())?;
+            let val_bytes = match value {
+                AttrValue::Str(s) => {
+                    str_plan.record(s.as_bytes())?;
+                    s.len()
+                }
+                AttrValue::Int(v) => {
+                    int_plan.record(*v);
+                    0
+                }
+                AttrValue::Double(_) => {
+                    double_count += 1;
+                    0
+                }
+                AttrValue::Bool(_) => {
+                    bool_count += 1;
+                    0
+                }
+                AttrValue::Map(b) | AttrValue::Slice(b) => {
+                    ser_plan.record(b.as_ref())?;
+                    b.len()
+                }
+            };
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    if total_rows == 0 {
+        return Ok((updated_output, None));
+    }
+
+    // Pass 2: build each column directly in its planned representation (dictionary or native)
+    // with preallocated capacity and cooperative yielding on every row and byte copy.
+    let mut builder = CooperativeLogAttrsBuilder {
+        parent_ids: UInt16Builder::with_capacity(total_rows),
+        keys: StrColBuilder::from_plan(key_plan, total_rows, true, budget).await,
+        types: UInt8Builder::with_capacity(total_rows),
+        strs: if str_plan.count > 0 {
+            Some(StrColBuilder::from_plan(str_plan, total_rows, false, budget).await)
+        } else {
+            None
+        },
+        ints: if int_plan.count > 0 {
+            Some(IntColBuilder::from_plan(int_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+        doubles: (double_count > 0).then(|| Float64Builder::with_capacity(total_rows)),
+        bools: (bool_count > 0).then(|| BooleanBuilder::with_capacity(total_rows)),
+        bytes: if bytes_plan.count > 0 {
+            Some(BinColBuilder::from_plan(bytes_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+        sers: if ser_plan.count > 0 {
+            Some(BinColBuilder::from_plan(ser_plan, total_rows, budget).await)
+        } else {
+            None
+        },
+    };
+
+    if let Some(existing) = &existing {
+        for row in 0..existing.num_rows {
+            let Some((parent_id, key, value_type)) =
+                existing.row_meta(row, parent_id_remap.as_ref())?
+            else {
+                budget.consume(1, 0).await;
+                continue;
+            };
+            if overridden.contains(&(parent_id, key)) {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            // OTAP omits all-default str, int, double, and bytes columns
+            // (`default_values_optional: true`), so missing columns or null
+            // slots resolve to each type's default rather than `Empty`.
+            let (cell, val_bytes) = match value_type {
+                AttributeValueType::Empty => (LogAttrCell::Empty, 0),
+                AttributeValueType::Str => {
+                    let value = existing
+                        .strs
+                        .as_ref()
+                        .and_then(|col| col.str_at(row))
+                        .unwrap_or_default();
+                    (LogAttrCell::Str(value), value.len())
+                }
+                AttributeValueType::Int => (
+                    LogAttrCell::Int(
+                        existing
+                            .ints
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    ),
+                    0,
+                ),
+                AttributeValueType::Double => (
+                    LogAttrCell::Double(
+                        existing
+                            .doubles
+                            .as_ref()
+                            .and_then(|col| col.value_at(row))
+                            .unwrap_or_default(),
+                    ),
+                    0,
+                ),
+                AttributeValueType::Bool => (
+                    existing
+                        .bools
+                        .filter(|col| col.is_valid(row))
+                        .map_or(LogAttrCell::Empty, |col| LogAttrCell::Bool(col.value(row))),
+                    0,
+                ),
+                AttributeValueType::Bytes => {
+                    let value = existing
+                        .bytes
+                        .as_ref()
+                        .and_then(|col| col.slice_at(row))
+                        .unwrap_or_default();
+                    (LogAttrCell::Bytes(value), value.len())
+                }
+                AttributeValueType::Map | AttributeValueType::Slice => {
+                    if let Some(value) = existing.sers.as_ref().and_then(|col| col.slice_at(row)) {
+                        let cell = if matches!(value_type, AttributeValueType::Map) {
+                            LogAttrCell::Map(value)
+                        } else {
+                            LogAttrCell::Slice(value)
+                        };
+                        (cell, value.len())
+                    } else {
+                        (LogAttrCell::Empty, 0)
+                    }
+                }
+            };
+            builder.append(parent_id, key, cell);
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    for (row, candidate) in candidates.iter().enumerate() {
+        let attrs = candidate.attr_entries();
+        if attrs.is_empty() {
+            continue;
+        }
+        let parent_id = row_ids[row].expect("assigned parent id");
+        let explicit = candidate.explicit_attrs();
+        for (idx, (key, value)) in attrs.iter().enumerate() {
+            if idx >= explicit && preserved_existing.contains(&(parent_id, key.as_ref())) {
+                budget.consume(1, 0).await;
+                continue;
+            }
+            let (cell, val_bytes) = match value {
+                AttrValue::Str(s) => (LogAttrCell::Str(s.as_ref()), s.len()),
+                AttrValue::Int(v) => (LogAttrCell::Int(*v), 0),
+                AttrValue::Double(v) => (LogAttrCell::Double(*v), 0),
+                AttrValue::Bool(v) => (LogAttrCell::Bool(*v), 0),
+                AttrValue::Map(b) => (LogAttrCell::Map(b.as_ref()), b.len()),
+                AttrValue::Slice(b) => (LogAttrCell::Slice(b.as_ref()), b.len()),
+            };
+            builder.append(parent_id, key.as_ref(), cell);
+            budget.consume(1, key.len() + val_bytes).await;
+        }
+    }
+
+    let attrs_batch = builder.finish()?;
+    // Downstream consumers (BatchSorter, OtapLogsView, transport_optimize_encode_attrs)
+    // do not require LogAttrs sorted by parent_id, matching upsert_attributes.
+    Ok((updated_output, Some(attrs_batch)))
+}
+
 fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error::Error {
     otel_arrow_dfe_pdata::error::Error::WriteRecordBatch { source }
 }
@@ -683,7 +1992,6 @@ fn arrow_error(source: arrow::error::ArrowError) -> otel_arrow_dfe_pdata::error:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::UInt16Array;
     use otel_arrow_dfe_pdata::{
         otap::transform::sanitize::sanitize_otap_batch,
         proto::opentelemetry::{common::v1::AnyValue, logs::v1::LogRecord},
@@ -882,7 +2190,9 @@ mod tests {
             "limits":{"max_input_bytes":16384,"max_scratch_bytes":262144,"max_pattern_bytes":100,
                 "max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let (mut output, counts) = parser.apply(batch).await.unwrap();
+        let (mut outputs, counts) = parser.apply(batch).await.unwrap();
+        assert_eq!(outputs.len(), 1);
+        let mut output = outputs.pop().unwrap();
         assert_eq!(
             counts.0[DataError::Extraction as usize],
             repeated_rows as u64
@@ -966,7 +2276,9 @@ mod tests {
             "on_error":"preserve", "limits":{"max_input_bytes":1024,"max_scratch_bytes":8192,
                 "max_pattern_bytes":100,"max_compiled_regex_bytes":1024,"max_json_depth":4,"max_entries":10}});
         let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
-        let (mut output, counts) = parser.apply(batch).await.unwrap();
+        let (mut outputs, counts) = parser.apply(batch).await.unwrap();
+        assert_eq!(outputs.len(), 1);
+        let mut output = outputs.pop().unwrap();
         assert_eq!(
             counts.0[DataError::Extraction as usize],
             (repeated_rows + 1) as u64
@@ -1184,13 +2496,411 @@ mod tests {
                 })
                 .finish(),
         ]);
-        let (output, counts) = parser.apply(batch.clone()).await.unwrap();
-        assert_eq!(output, batch);
+        let (outputs, counts) = parser.apply(batch.clone()).await.unwrap();
+        assert_eq!(outputs, vec![batch]);
         assert_eq!(counts.0[DataError::UnsupportedBody as usize], 2);
         let batch = OtapArrowRecords::Metrics(Default::default());
-        let (output, counts) = parser.apply(batch.clone()).await.unwrap();
-        assert_eq!(output, batch);
+        let (outputs, counts) = parser.apply(batch.clone()).await.unwrap();
+        assert_eq!(outputs, vec![batch]);
         assert_eq!(counts.0, [0; 7]);
+    }
+
+    fn rb(cols: Vec<(&str, bool, ArrayRef)>) -> RecordBatch {
+        let fields = cols
+            .iter()
+            .map(|(name, nullable, col)| Field::new(*name, col.data_type().clone(), *nullable))
+            .collect::<Vec<_>>();
+        let arrays = cols.into_iter().map(|(_, _, col)| col).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    fn cand(k: &str, v: AttrValue<Rc<str>, Rc<[u8]>>) -> StagedCandidate<'static> {
+        StagedCandidate {
+            attributes: wrap_staged_attrs(vec![(Rc::from(k), v)], 1),
+            ..StagedCandidate::default()
+        }
+    }
+
+    /// Scenario: `resolve_log_ids` processes exact u16 boundaries (65536 and 65537 rows), attribute-less chunks, and partial-null IDs.
+    /// Guarantees: 65536 rows succeed, 65537 rows requiring ID fill fail in single-chunk resolution, attribute-less chunks skip ID synthesis, and partial-null batches skip remapping when null rows have no attributes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_log_ids_enforces_u16_bounds_and_partial_null_paths() {
+        let no_id = |rows| {
+            rb(vec![(
+                "dummy",
+                true,
+                Arc::new(UInt8Array::from(vec![0u8; rows])),
+            )])
+        };
+        let max_rows = MAX_U16_ROWS;
+        let mut candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        candidates[0] = cand("k", AttrValue::Int(1));
+        let (updated, ids, remap) = resolve_log_ids(
+            &no_id(max_rows),
+            &candidates,
+            false,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids.len(), max_rows);
+        assert_eq!(ids[max_rows - 1], Some(u16::MAX));
+        assert_eq!(remap, Some(HashMap::new()));
+        assert!(updated.column_by_name(consts::ID).is_some());
+
+        // Attribute-less chunk with no ID column does not synthesize IDs even at max size.
+        let empty_candidates: Vec<_> = (0..max_rows).map(|_| StagedCandidate::default()).collect();
+        let (unchanged, ids, remap) = resolve_log_ids(
+            &no_id(max_rows),
+            &empty_candidates,
+            true,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert!(unchanged.column_by_name(consts::ID).is_none());
+        assert!(ids.is_empty());
+        assert_eq!(remap, Some(HashMap::new()));
+
+        let over_rows = max_rows + 1;
+        let mut over_candidates: Vec<_> =
+            (0..over_rows).map(|_| StagedCandidate::default()).collect();
+        over_candidates[over_rows - 1] = cand("k", AttrValue::Int(1));
+        assert!(
+            resolve_log_ids(
+                &no_id(over_rows),
+                &over_candidates,
+                false,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .is_err()
+        );
+
+        let mut id_vals = vec![Some(0u16); over_rows];
+        id_vals[over_rows - 1] = None;
+        let over_with_null = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(id_vals)),
+        )]);
+        assert!(
+            resolve_log_ids(
+                &over_with_null,
+                &over_candidates,
+                false,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .is_err()
+        );
+
+        let partial_null = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(vec![Some(10), None, Some(20)])),
+        )]);
+        let (_, ids, remap) = resolve_log_ids(
+            &partial_null,
+            &[
+                cand("a", AttrValue::Bool(true)),
+                StagedCandidate::default(),
+                cand("b", AttrValue::Int(2)),
+            ],
+            false,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids, vec![Some(10), None, Some(20)]);
+        assert!(remap.is_none());
+    }
+
+    /// Scenario: `update_log_attributes` encounters orphaned LogAttrs, dictionary-encoded IDs/columns, null rows, and malformed schemas.
+    /// Guarantees: Orphans are dropped on missing or remapped IDs, dict/plain columns copy accurately, null metadata rows skip, and malformed schemas return errors.
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_log_attributes_drops_orphans_handles_malformed_and_dict_columns() {
+        use arrow::array::BinaryArray;
+
+        // 1. Orphan LogAttrs when Logs has no ID column must be dropped rather than attached to 0..N.
+        let logs_no_id = rb(vec![(
+            "dummy",
+            true,
+            Arc::new(UInt8Array::from(vec![0u8; 2])),
+        )]);
+        let orphan_attrs = rb(vec![
+            (
+                consts::PARENT_ID,
+                false,
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+            ),
+            (
+                consts::ATTRIBUTE_KEY,
+                false,
+                Arc::new(StringArray::from(vec!["leaked", "secret"])),
+            ),
+            (
+                consts::ATTRIBUTE_TYPE,
+                false,
+                Arc::new(UInt8Array::from(vec![AttributeValueType::Str as u8; 2])),
+            ),
+            (
+                consts::ATTRIBUTE_STR,
+                true,
+                Arc::new(StringArray::from(vec!["v0", "v1"])),
+            ),
+        ]);
+        let (_, result_attrs) = update_log_attributes(
+            &logs_no_id,
+            Some(&orphan_attrs),
+            &[cand("new", AttrValue::Int(1)), StagedCandidate::default()],
+            false,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        let result_attrs = result_attrs.unwrap();
+        assert_eq!(result_attrs.num_rows(), 1);
+        let keys = MaybeDictArrayAccessor::<StringArray>::try_new(
+            result_attrs.column_by_name(consts::ATTRIBUTE_KEY).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(keys.str_at(0), Some("new"));
+
+        // 2. Remapped partial-null Logs.id with dictionary-encoded columns drops orphan parent_id=99,
+        // skips null metadata rows, resolves missing/null Bool/Map/Slice to Empty, and preserves valid rows.
+        let dict_log_ids = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![Some(0), None]),
+            Arc::new(UInt16Array::from(vec![5u16])),
+        )
+        .unwrap();
+        let dict_pids = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![
+                Some(0),
+                Some(1),
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(0),
+            ]),
+            Arc::new(UInt16Array::from(vec![5u16, 99])),
+        )
+        .unwrap();
+        let dict_types = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0, 1, 1, 2, 3, 4, 5]),
+            Arc::new(UInt8Array::from(vec![
+                AttributeValueType::Double as u8,
+                AttributeValueType::Str as u8,
+                AttributeValueType::Bool as u8,
+                AttributeValueType::Map as u8,
+                AttributeValueType::Slice as u8,
+                AttributeValueType::Bytes as u8,
+            ])),
+        )
+        .unwrap();
+        let dict_doubles = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![Some(0), None, None, None, None, None, None]),
+            Arc::new(Float64Array::from(vec![2.5f64])),
+        )
+        .unwrap();
+        let existing_mixed = rb(vec![
+            (consts::PARENT_ID, true, Arc::new(dict_pids)),
+            (
+                consts::ATTRIBUTE_KEY,
+                true,
+                Arc::new(StringArray::from(vec![
+                    Some("d"),
+                    Some("orphan"),
+                    Some("null_pid"),
+                    Some("null_bool"),
+                    Some("null_map"),
+                    Some("null_slice"),
+                    Some("raw_bytes"),
+                ])),
+            ),
+            (consts::ATTRIBUTE_TYPE, true, Arc::new(dict_types)),
+            (consts::ATTRIBUTE_DOUBLE, true, Arc::new(dict_doubles)),
+            (
+                consts::ATTRIBUTE_BYTES,
+                true,
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(b"\x01\x02"),
+                ])),
+            ),
+        ]);
+        let (_, merged) = update_log_attributes(
+            &rb(vec![(consts::ID, true, Arc::new(dict_log_ids))]),
+            Some(&existing_mixed),
+            &[
+                StagedCandidate::default(),
+                cand("added", AttrValue::Str(Rc::from("ok"))),
+            ],
+            false,
+            &mut CooperativeBudget::default(),
+        )
+        .await
+        .unwrap();
+        let merged = merged.unwrap();
+        let merged_keys = MaybeDictArrayAccessor::<StringArray>::try_new(
+            merged.column_by_name(consts::ATTRIBUTE_KEY).unwrap(),
+        )
+        .unwrap();
+        let merged_types = MaybeDictArrayAccessor::<UInt8Array>::try_new(
+            merged.column_by_name(consts::ATTRIBUTE_TYPE).unwrap(),
+        )
+        .unwrap();
+        let by_key: HashMap<_, _> = (0..merged.num_rows())
+            .map(|r| {
+                (
+                    merged_keys.str_at(r).unwrap(),
+                    merged_types.value_at(r).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_key,
+            HashMap::from([
+                ("d", AttributeValueType::Double as u8),
+                ("null_bool", AttributeValueType::Empty as u8),
+                ("null_map", AttributeValueType::Empty as u8),
+                ("null_slice", AttributeValueType::Empty as u8),
+                ("raw_bytes", AttributeValueType::Bytes as u8),
+                ("added", AttributeValueType::Str as u8),
+            ])
+        );
+
+        // 3. Malformed LogAttrs schemas return errors cleanly.
+        let pid: ArrayRef = Arc::new(UInt16Array::from(vec![0u16]));
+        let key: ArrayRef = Arc::new(StringArray::from(vec!["a"]));
+        let ty_str: ArrayRef = Arc::new(UInt8Array::from(vec![1u8]));
+        let logs_with_id = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from(vec![Some(0u16)])),
+        )]);
+        let one_cand = [cand("k", AttrValue::Int(1))];
+        let bad_batches = [
+            rb(vec![
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+                (consts::ATTRIBUTE_TYPE, false, ty_str.clone()),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_TYPE, false, ty_str),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid.clone()),
+                (consts::ATTRIBUTE_KEY, false, key.clone()),
+                (
+                    consts::ATTRIBUTE_TYPE,
+                    false,
+                    Arc::new(UInt8Array::from(vec![AttributeValueType::Bool as u8])),
+                ),
+                (
+                    consts::ATTRIBUTE_BOOL,
+                    true,
+                    Arc::new(Int32Array::from(vec![1])),
+                ),
+            ]),
+            rb(vec![
+                (consts::PARENT_ID, false, pid),
+                (consts::ATTRIBUTE_KEY, false, key),
+                (
+                    consts::ATTRIBUTE_TYPE,
+                    false,
+                    Arc::new(UInt8Array::from(vec![255u8])),
+                ),
+            ]),
+        ];
+        for bad in &bad_batches {
+            assert!(
+                update_log_attributes(
+                    &logs_with_id,
+                    Some(bad),
+                    &one_cand,
+                    false,
+                    &mut CooperativeBudget::default(),
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    /// Scenario: Many rows unpack identical JSON attribute keys, string values, and nested maps/arrays.
+    /// Guarantees: Staging interns attribute keys, repeated string values, and CBOR map/slice bytes into single shared `Rc` allocations.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stage_candidates_shares_attribute_string_allocations() {
+        let rows = 32;
+        let strings = StringArray::from(vec![
+            r#"{"service":"checkout","meta":{"k":"v"},"tags":["a","b"]}"#;
+            rows
+        ]);
+        let body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1; rows])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true)),
+                Arc::new(strings) as ArrayRef,
+            ),
+        ]);
+        let config = serde_json::json!({
+            "format": "json",
+            "attributes": {"unpack_all": true},
+            "on_error": "preserve",
+            "limits": {
+                "max_input_bytes": 1024, "max_scratch_bytes": 16384,
+                "max_pattern_bytes": 100, "max_compiled_regex_bytes": 1024,
+                "max_json_depth": 4, "max_entries": 16
+            }
+        });
+        let parser = Parser::new(serde_json::from_value(config).unwrap()).unwrap();
+        let times = TimestampNanosecondArray::from(vec![0; rows]);
+        let (staged, _, updated) = parser
+            .stage_candidates(
+                &body,
+                &times,
+                &times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert!(updated.attributes);
+        let mut key_ptrs = HashSet::new();
+        let mut str_ptrs = HashSet::new();
+        let mut bytes_ptrs = HashSet::new();
+        for candidate in &staged.candidates {
+            assert_eq!(candidate.attr_entries().len(), 3);
+            for (k, v) in candidate.attr_entries() {
+                let _ = key_ptrs.insert(k.as_ptr());
+                match v {
+                    AttrValue::Str(s) => {
+                        let _ = str_ptrs.insert(s.as_ptr());
+                    }
+                    AttrValue::Map(b) | AttrValue::Slice(b) => {
+                        let _ = bytes_ptrs.insert(b.as_ptr());
+                    }
+                    other => panic!("unexpected attr value: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(key_ptrs.len(), 3);
+        assert_eq!(str_ptrs.len(), 1);
+        assert_eq!(bytes_ptrs.len(), 2);
     }
 
     /// Scenario: A 2048-row high-entropy StringArray batch is staged across regex, unescaped JSON,
@@ -1357,9 +3067,10 @@ mod tests {
                     })
                     .collect(),
             );
-            let (output, apply_counts) = parser.apply(batch).await.unwrap();
+            let (outputs, apply_counts) = parser.apply(batch).await.unwrap();
+            assert_eq!(outputs.len(), 1, "{mode}");
             assert_eq!(apply_counts.0, [0; 7], "{mode}");
-            let root = output.root_record_batch().unwrap();
+            let root = outputs[0].root_record_batch().unwrap();
             let out_body = root
                 .column_by_name(consts::BODY)
                 .unwrap()
@@ -1786,9 +3497,10 @@ mod tests {
             let body = StructArray::try_new(fields.into(), columns, body.nulls().cloned()).unwrap();
             let root = replace(root, consts::BODY, Arc::new(body)).unwrap();
             batch.set(batch.root_payload_type(), root).unwrap();
-            let (output, counts) = parser.apply(batch).await.unwrap();
+            let (outputs, counts) = parser.apply(batch).await.unwrap();
+            assert_eq!(outputs.len(), 1, "{format}");
             assert_eq!(counts.0, [0; 7], "{format}");
-            let out_body = output
+            let out_body = outputs[0]
                 .root_record_batch()
                 .unwrap()
                 .column_by_name(consts::BODY)
@@ -2010,5 +3722,251 @@ mod tests {
             assert_eq!(staged.candidates[4].severity, Some(("INFO", 9)), "{mode}");
             assert_eq!(staged.candidates[5].severity, Some(("INFO", 9)), "{mode}");
         }
+    }
+
+    /// Scenario: A byte column repeats one 64-KiB slice past i32::MAX logical bytes, then exceeds u16 dictionary cardinality.
+    /// Guarantees: Repeated dictionary entries stay accepted through 65,536 distinct values until the 65,537th entry forces native fallback and checks expanded bytes.
+    #[test]
+    fn byte_col_budget_tracks_dictionary_and_native_fallback() {
+        let shared = vec![b'x'; 64 * 1024];
+        let mut plan = ByteColPlan::new();
+        for _ in 0..32_768 {
+            plan.record(&shared).unwrap();
+        }
+        let unique: Vec<[u8; 4]> = (0..=u32::from(u16::MAX) + 1)
+            .map(u32::to_le_bytes)
+            .collect();
+        // 1 shared + 65,535 unique = 65,536 distinct values (exact u16 dictionary cap).
+        for entry in &unique[..usize::from(u16::MAX)] {
+            plan.record(entry).unwrap();
+        }
+        assert!(plan.dict.is_some());
+        // The 65,537th distinct value overflows u16 into native fallback and rejects > i32::MAX.
+        assert!(plan.record(&unique[usize::from(u16::MAX)]).is_err());
+
+        let mut small_native = ByteColPlan::new();
+        for entry in &unique {
+            small_native.record(entry).unwrap();
+        }
+        assert!(small_native.dict.is_none());
+    }
+
+    /// Scenario: Attribute values repeat a large dictionary-backed string and cross the 65,536-entry dictionary limit into native Utf8.
+    /// Guarantees: Two-pass column construction cooperates with a ready same-core task without synchronous dictionary-to-native replay and preserves all attribute values.
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_log_attributes_cooperates_across_dictionary_to_native_fallback() {
+        use std::cell::Cell;
+
+        let shared_repeats = 512usize;
+        let shared_text = "s".repeat(16 * 1024);
+        let unique_count = usize::from(u16::MAX) + 2;
+        let existing_keys: ArrayRef = Arc::new(
+            DictionaryArray::<UInt8Type>::try_new(
+                UInt8Array::from(vec![0u8; shared_repeats]),
+                Arc::new(StringArray::from(vec!["shared"])),
+            )
+            .unwrap(),
+        );
+        let existing_vals: ArrayRef = Arc::new(
+            DictionaryArray::<UInt16Type>::try_new(
+                UInt16Array::from(vec![0u16; shared_repeats]),
+                Arc::new(StringArray::from(vec![shared_text.as_str()])),
+            )
+            .unwrap(),
+        );
+        let existing = rb(vec![
+            (
+                consts::PARENT_ID,
+                false,
+                Arc::new(UInt16Array::from_iter_values(
+                    (0..shared_repeats).map(|i| i as u16),
+                )),
+            ),
+            (consts::ATTRIBUTE_KEY, false, existing_keys),
+            (
+                consts::ATTRIBUTE_TYPE,
+                false,
+                Arc::new(UInt8Array::from(vec![
+                    AttributeValueType::Str as u8;
+                    shared_repeats
+                ])),
+            ),
+            (consts::ATTRIBUTE_STR, true, existing_vals),
+        ]);
+        let logs = rb(vec![(
+            consts::ID,
+            true,
+            Arc::new(UInt16Array::from_iter_values(
+                (0..shared_repeats).map(|i| i as u16),
+            )),
+        )]);
+        let mut candidates: Vec<StagedCandidate<'_>> = (0..shared_repeats)
+            .map(|_| StagedCandidate::default())
+            .collect();
+        let attr_key: Rc<str> = Rc::from("uniq");
+        candidates[0].attributes = wrap_staged_attrs(
+            (0..unique_count)
+                .map(|i| {
+                    (
+                        Rc::clone(&attr_key),
+                        AttrValue::Str(Rc::from(format!("v{i}"))),
+                    )
+                })
+                .collect(),
+            unique_count,
+        );
+
+        let done = Rc::new(Cell::new(false));
+        let progress = Rc::new(Cell::new(0u64));
+        let local = tokio::task::LocalSet::new();
+        let attrs = local
+            .run_until(async {
+                let observer = tokio::task::spawn_local({
+                    let done = Rc::clone(&done);
+                    let progress = Rc::clone(&progress);
+                    async move {
+                        while !done.get() {
+                            progress.set(progress.get() + 1);
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                });
+                let mut budget = CooperativeBudget::default();
+                let (_, attrs) =
+                    update_log_attributes(&logs, Some(&existing), &candidates, false, &mut budget)
+                        .await
+                        .unwrap();
+                done.set(true);
+                observer.await.unwrap();
+                attrs.unwrap()
+            })
+            .await;
+
+        assert!(
+            progress.get() > 32,
+            "high-cardinality native fallback must cooperate across yields, saw {}",
+            progress.get()
+        );
+        assert_eq!(attrs.num_rows(), shared_repeats + unique_count);
+        let str_col = attrs.column_by_name(consts::ATTRIBUTE_STR).unwrap();
+        assert_eq!(str_col.data_type(), &DataType::Utf8);
+        let strs = str_col.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(strs.value(0), shared_text);
+        assert_eq!(strs.value(shared_repeats - 1), shared_text);
+        assert_eq!(strs.value(shared_repeats), "v0");
+        assert_eq!(
+            strs.value(shared_repeats + unique_count - 1),
+            format!("v{}", unique_count - 1)
+        );
+    }
+
+    /// Scenario: A batch stages wide JSON attributes both via a dictionary-shared body across 4,096 rows and via distinct native rows exceeding `max_batch_attribute_bytes`.
+    /// Guarantees: Dictionary-shared rows share one `Rc<StagedAttributes>` under a tight batch budget, while distinct rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stage_candidates_enforces_batch_attribute_memory_limit() {
+        let field_count = 512usize;
+        let obj: serde_json::Map<String, serde_json::Value> = (0..field_count)
+            .map(|i| (format!("k{i:04}"), serde_json::json!("val")))
+            .collect();
+        let wide_json = serde_json::to_string(&obj).unwrap();
+
+        let make_parser = |max_batch_attribute_bytes: usize| {
+            let config = serde_json::json!({
+                "format": "json",
+                "attributes": {"unpack_all": true},
+                "on_error": "preserve",
+                "limits": {
+                    "max_input_bytes": 65536,
+                    "max_scratch_bytes": 1048576,
+                    "max_pattern_bytes": 100,
+                    "max_compiled_regex_bytes": 1024,
+                    "max_json_depth": 4,
+                    "max_entries": 4096,
+                    "max_batch_attribute_bytes": max_batch_attribute_bytes
+                }
+            });
+            Parser::new(serde_json::from_value(config).unwrap()).unwrap()
+        };
+
+        // 4,096 dictionary-backed rows sharing one wide JSON body stage attributes once and fit in 256 KiB.
+        let dict_rows = 4096usize;
+        let dict = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0u16; dict_rows]),
+            Arc::new(StringArray::from(vec![wide_json.as_str()])),
+        )
+        .unwrap();
+        let dict_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8; dict_rows])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    dict.data_type().clone(),
+                    true,
+                )),
+                Arc::new(dict) as ArrayRef,
+            ),
+        ]);
+        let dict_times = TimestampNanosecondArray::from(vec![0; dict_rows]);
+        let parser = make_parser(256 * 1024);
+        let (staged, counts, updated) = parser
+            .stage_candidates(
+                &dict_body,
+                &dict_times,
+                &dict_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(counts.0, [0; 7]);
+        assert!(updated.attributes);
+        let first_ptr = staged.candidates[0]
+            .attributes
+            .as_ref()
+            .map(Rc::as_ptr)
+            .unwrap();
+        assert!(
+            staged
+                .candidates
+                .iter()
+                .all(|c| c.attributes.as_ref().map(Rc::as_ptr) == Some(first_ptr)),
+            "dictionary-shared rows must share one StagedAttributes allocation"
+        );
+
+        // Distinct native rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+        let native_rows = 32usize;
+        let native_inputs: Vec<String> = (0..native_rows)
+            .map(|r| format!(r#"{{"row":"r{r}","payload":"{}"}}"#, "x".repeat(256)))
+            .collect();
+        let native_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8; native_rows])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true)),
+                Arc::new(StringArray::from(native_inputs)) as ArrayRef,
+            ),
+        ]);
+        let native_times = TimestampNanosecondArray::from(vec![0; native_rows]);
+        let tight_parser = make_parser(1024);
+        let err = tight_parser
+            .stage_candidates(
+                &native_body,
+                &native_times,
+                &native_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .err()
+            .expect("exceeding max_batch_attribute_bytes must fail staging");
+        assert!(
+            err.to_string().contains("max_batch_attribute_bytes"),
+            "unexpected error: {err}"
+        );
     }
 }

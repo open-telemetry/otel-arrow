@@ -11,10 +11,10 @@
 ## Overview
 
 The log parser interprets already-framed string log bodies using regex,
-JSON Pointers, or headerless CSV. Mappings update body, event time, and severity
-atomically per record. Malformed records retain their original logical contents
-and order; valid neighbors are still parsed. Byte/map bodies and non-log signals
-pass through unchanged.
+JSON Pointers, or headerless CSV. Mappings update body, event time, severity,
+and optional log attributes atomically per record. Malformed records retain
+their original logical contents and order; valid neighbors are still parsed.
+Byte/map bodies and non-log signals pass through unchanged.
 
 This processor does not discover files, assemble multiline records, infer CSV
 headers, retry delivery, or advance checkpoints. Framing belongs upstream.
@@ -25,7 +25,7 @@ scoped or scalar parsing syntax is committed by this component.
 ## Configuration
 
 Put parser fields directly under `config`, without a `parse_logs` wrapper.
-The three examples below are complete node bodies; add graph connections to
+The examples below are complete node bodies; add graph connections to
 the default output. Unknown fields, query settings, and routing request-capacity
 settings are rejected at construction. Patterns and selectors are validated and
 compiled before records arrive.
@@ -34,7 +34,10 @@ compiled before records arrive.
 default when parsing removes sensitive data: unused Arrow buffer values are
 sanitized after parsing. Setting it to `true` permits unused values to remain.
 Channel capacity and pipeline resource policies provide runtime backpressure;
-this default-output-only processor does not allocate routing completion slots.
+single-batch forwarding allocates no completion slots, while oversized
+(> 65,536-row) batches that must assign u16 log IDs for attribute extraction
+are split into ordered chunks with bounded internal Ack/Nack completion
+tracking.
 
 ## Examples
 
@@ -62,6 +65,60 @@ Optional unmatched captures are missing values. Omitting `body` retains markers
 and internal newlines. Each receiver fragment is parsed independently; parsing
 does not reassemble fragments or remove provenance attributes.
 
+#### Extracting Regex Captures to Log Attributes (glog example)
+
+Use the optional `attributes` section to map named captures to specific OTAP log
+attribute keys (`mapping`) or emit all non-consumed named captures (`unpack_all: true`).
+Because regex captures are always strings, OpenTelemetry semantic-convention
+attributes that require integer values (such as `code.line.number` and
+`process.pid`) should be cast downstream in a `processor:transform` stage:
+
+```yaml
+nodes:
+  parse:
+    type: processor:log_parser
+    config:
+      format: regex
+      pattern: '(?s)(?P<sev>[IWEF])(?P<glog_ts>\d{4} \d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<source_file>[^:\s]+):(?P<source_line>\d+)\]\s+(?P<message>.*)'
+      body: {source: message}
+      severity: {source: sev, mapping: {I: 9, W: 13, E: 17, F: 21}}
+      attributes:
+        mapping:
+          source_file: code.file.path
+          source_line: code.line.number
+          pid: process.pid
+      on_error: preserve
+      limits:
+        max_input_bytes: 1048576
+        max_scratch_bytes: 8388608
+        max_pattern_bytes: 4096
+        max_compiled_regex_bytes: 1048576
+        max_json_depth: 32
+        max_entries: 4096
+  cast_ints:
+    type: processor:transform
+    config:
+      opl_query: |
+        logs
+        | if (attributes["code.line.number"] != null) {
+            set attributes["code.line.number"] = attributes["code.line.number"] as Integer
+          }
+        | if (attributes["process.pid"] != null) {
+            set attributes["process.pid"] = attributes["process.pid"] as Integer
+          }
+```
+
+Regex-extracted attributes are always strings, and unmatched optional captures
+are omitted. Guarding the downstream `as Integer` casts with `!= null` keeps
+preserved malformed records unchanged without inserting empty attributes. With
+`unpack_all: true`, `exclude` accepts named capture names to omit,
+`skip_consumed` (default `true`) omits captures used by `body`, `timestamp`, or
+`severity`, and `mapping` source and target names take precedence over
+`unpack_all`. `exclude` and explicit `skip_consumed` require `unpack_all: true`.
+Existing log attributes (such as `log.file.path`) are preserved on key
+collisions under `unpack_all`, while explicit `mapping` entries overwrite
+existing attributes.
+
 ### JSON
 
 ```yaml
@@ -83,8 +140,51 @@ config:
 
 JSON requires one complete object with no duplicate keys or trailing data.
 Sources are RFC 6901 JSON Pointers: `/a~1b` selects `a/b`, and `/nested/0/value`
-selects an array element's field. Present mapped values must be strings, not
-numbers or objects. JSON null is missing for timestamp mapping.
+selects an array element's field. Present mapped values for `body`, `timestamp`,
+and `severity` must be strings, not numbers or objects. JSON null is missing for
+timestamp mapping.
+
+#### Unpacking JSON Fields to Log Attributes
+
+For structured JSON logs, configure `attributes` with `unpack_all: true` and/or
+RFC 6901 pointer `mapping` entries:
+
+```yaml
+type: processor:log_parser
+config:
+  format: json
+  body: {source: /message}
+  timestamp: {source: /ts, format: rfc3339, on_missing: observed}
+  severity: {source: /sev, mapping: {ERROR: 17, INFO: 9}}
+  attributes:
+    unpack_all: true
+    exclude: [/secret]
+    skip_consumed: true
+    mapping:
+      /http/method: http.request.method
+  on_error: preserve
+  limits:
+    max_input_bytes: 1048576
+    max_scratch_bytes: 8388608
+    max_pattern_bytes: 4096
+    max_compiled_regex_bytes: 1048576
+    max_json_depth: 32
+    max_entries: 4096
+```
+
+JSON unpacking preserves scalar types (`string`, `int64`, `float64`, `bool`),
+falls back to `string` for unsigned integers larger than `i64::MAX`, preserves
+nested objects and arrays as native OTAP `Map` and `Slice` values (so
+downstream queries retain structured access), and omits top-level JSON `null`
+values and empty top-level keys. With `unpack_all: true`, `exclude` accepts
+top-level RFC 6901 JSON Pointers (such as `[/secret]`), `skip_consumed`
+(default `true`) omits top-level keys selected by `body`, `timestamp`, or
+`severity`, and `mapping` top-level sources and target keys take precedence
+over `unpack_all`. `exclude` and explicit `skip_consumed` require
+`unpack_all: true`. Existing log attributes on each record (such as
+`log.file.path`) are preserved on key collisions under `unpack_all`, while
+explicit `mapping` entries overwrite existing attributes. All JSON entries
+remain bounded by `limits.max_entries` and `limits.max_json_depth`.
 
 ### CSV
 
@@ -135,7 +235,10 @@ a header-looking row is ordinary data and no header state survives between rows.
   instead of emitting empty data.
 
 All six positive limits are required, including limits unused by the selected
-format. `max_entries` counts JSON members and array elements or CSV fields;
+format. An optional `max_batch_attribute_bytes` limit (default `67108864`, 64 MiB)
+bounds batch-level staged attribute memory (interned attribute keys/values plus
+distinct staged attribute lists); exceeding it aborts the batch as an internal
+error without partial output. `max_entries` counts JSON members and array elements or CSV fields;
 the JSON root container has depth one. JSON configuration caps `max_json_depth`
 at 64 to bound the recursive parser stack; deeper limits fail configuration.
 Input and conservative scratch reservations
@@ -160,12 +263,13 @@ CSV capacity is included in the scratch reservation before further growth.
 Regex workspace stays tied to its compiled pattern and its conservative bound.
 Workspace is initialized lazily after the per-record limit checks.
 
-Staged successful updates share equal body and severity strings within the batch,
-retaining one owned copy per distinct mapped string plus per-row references.
-Parsing still runs per record; timestamp fallback, errors and counters remain
-row-specific. Rebuilt body and severity-text columns preserve dictionary sharing
-instead of expanding unchanged strings per row. Output string bytes are checked against Arrow's signed
-32-bit offset limit before the value buffer is allocated. Dictionary updates
+Staged successful updates share equal body, severity, and extracted attribute
+strings (keys and string values) and serialized nested values within the batch,
+retaining one shared copy per distinct value plus per-row references. Parsing still runs per record;
+timestamp fallback, errors and counters remain row-specific. Rebuilt body and
+severity-text columns preserve dictionary sharing instead of expanding unchanged
+strings per row. Output string and `LogAttrs` byte columns are checked against
+Arrow's signed 32-bit offset limit before values are appended or allocated. Dictionary updates
 retain the input key width, promoting 8-bit keys to 16-bit keys when needed;
 more than 65,536 distinct output values are rejected rather than expanded into
 plain strings. These representation failures abort the batch as internal update
@@ -199,9 +303,11 @@ record parsing, candidate staging, native OTAP updates and sanitization. Neither
 measurement includes engine scheduling, output-channel delivery or receiver work.
 
 A separate current-thread scheduling probe processes 32 and 128 records, each
-at its configured input limit (about 64 KiB). It asserts another ready task makes
+at its configured input limit (about 64 KiB), plus a high-cardinality JSON
+attribute extraction case that crosses the 16-bit dictionary limit into native
+UTF-8 storage alongside repeated large values. It asserts another ready task makes
 progress and reports the longest processing poll and total batch time for each
-format. It includes transport-ID decoding, parser updates and sanitization, but
+workload. It includes transport-ID decoding, parser updates and sanitization, but
 not receiver or output-channel work. These measurements do not establish a
 hard latency bound. Processor tests separately cover atomic output and cancellation.
 

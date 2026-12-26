@@ -7,16 +7,21 @@ use super::ExtractedStr;
 use hashbrown::HashTable;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use smallvec::SmallVec;
-use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, ops::Range};
+use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, io::Write, ops::Range};
+
+use super::AttrValue;
 
 #[derive(Debug)]
 enum Value {
     Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
     BorrowedString(Range<usize>),
     String(Range<usize>),
     Object,
     Array,
-    Other,
 }
 
 #[derive(Debug)]
@@ -40,6 +45,7 @@ pub(super) struct Document<'input> {
     key_hasher: RandomState,
     max_entries: usize,
     max_depth: usize,
+    pub(super) top_level_count: usize,
     limit_hit: bool,
 }
 
@@ -79,6 +85,7 @@ impl<'input> Document<'input> {
             key_hasher: RandomState::new(),
             max_entries: capacity - 1,
             max_depth,
+            top_level_count: 0,
             limit_hit: false,
         };
         let mut deserializer = serde_json::Deserializer::from_str(input);
@@ -105,23 +112,32 @@ impl<'input> Document<'input> {
         start..self.text.len()
     }
 
-    fn contains_key(&self, hash: u64, parent: usize, key: &str) -> bool {
+    fn find_key_hashed(&self, hash: u64, parent: usize, key: &str) -> Option<usize> {
         self.keys
             .find(hash, |entry| {
                 let node = &self.nodes[entry.node_index];
                 node.parent == parent && &self.text[node.key.clone()] == key
             })
-            .is_some()
+            .map(|entry| entry.node_index)
     }
 
-    fn has_key(&self, parent: usize, key: &str) -> bool {
+    #[cfg(test)]
+    fn contains_key(&self, hash: u64, parent: usize, key: &str) -> bool {
+        self.find_key_hashed(hash, parent, key).is_some()
+    }
+
+    fn find_key(&self, parent: usize, key: &str) -> Option<usize> {
         if self.keys.capacity() == 0 {
-            return self.inline_keys.iter().any(|node_index| {
-                let node = &self.nodes[*node_index];
+            return self.inline_keys.iter().copied().find(|&node_index| {
+                let node = &self.nodes[node_index];
                 node.parent == parent && &self.text[node.key.clone()] == key
             });
         }
-        self.contains_key(self.key_hasher.hash_one((parent, key)), parent, key)
+        self.find_key_hashed(self.key_hasher.hash_one((parent, key)), parent, key)
+    }
+
+    fn has_key(&self, parent: usize, key: &str) -> bool {
+        self.find_key(parent, key).is_some()
     }
 
     fn index_key(&mut self, node_index: usize) {
@@ -155,38 +171,40 @@ impl<'input> Document<'input> {
         let _ = keys.insert_unique(entry.hash, entry, |entry| entry.hash);
     }
 
-    pub(super) fn lookup_extracted(
-        &self,
-        tokens: &[String],
-    ) -> Result<Option<ExtractedStr<'_>>, ()> {
+    fn lookup_index(&self, tokens: &[String]) -> Option<usize> {
         let mut current = 0;
         for token in tokens {
-            let mut children = self
-                .nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| node.parent == current);
-            let found = match self.nodes[current].value {
-                Value::Object => children.find(|(_, node)| &self.text[node.key.clone()] == token),
+            current = match self.nodes[current].value {
+                Value::Object => self.find_key(current, token)?,
                 Value::Array => {
                     if token.is_empty()
                         || !token.bytes().all(|byte| byte.is_ascii_digit())
                         || (token.starts_with('0') && token.len() > 1)
                     {
-                        return Ok(None);
+                        return None;
                     }
-                    let Some(index) = token.parse::<usize>().ok() else {
-                        return Ok(None);
-                    };
-                    children.nth(index)
+                    let index = token.parse::<usize>().ok()?;
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .skip(current + 1)
+                        .filter(|(_, node)| node.parent == current)
+                        .nth(index)?
+                        .0
                 }
-                _ => return Ok(None),
+                _ => return None,
             };
-            let Some((index, _)) = found else {
-                return Ok(None);
-            };
-            current = index;
         }
+        Some(current)
+    }
+
+    pub(super) fn lookup_extracted(
+        &self,
+        tokens: &[String],
+    ) -> Result<Option<ExtractedStr<'_>>, ()> {
+        let Some(current) = self.lookup_index(tokens) else {
+            return Ok(None);
+        };
         match &self.nodes[current].value {
             Value::Null => Ok(None),
             Value::BorrowedString(range) => Ok(Some(ExtractedStr::Input {
@@ -204,6 +222,140 @@ impl<'input> Document<'input> {
             .lookup_extracted(tokens)?
             .map(|value| value.as_str(self.input)))
     }
+
+    pub(super) fn lookup_attr_with<S, B>(
+        &self,
+        tokens: &[String],
+        scratch_buf: &mut Vec<u8>,
+        intern_str: &mut impl FnMut(&str) -> S,
+        intern_bytes: &mut impl FnMut(&[u8]) -> B,
+    ) -> Option<AttrValue<S, B>> {
+        self.lookup_index(tokens)
+            .and_then(|index| self.node_to_attr_with(index, scratch_buf, intern_str, intern_bytes))
+    }
+
+    pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, node)| node.parent == 0)
+            .map(|(index, node)| (&self.text[node.key.clone()], index))
+    }
+
+    pub(super) fn node_to_attr_with<S, B>(
+        &self,
+        index: usize,
+        scratch_buf: &mut Vec<u8>,
+        intern_str: &mut impl FnMut(&str) -> S,
+        intern_bytes: &mut impl FnMut(&[u8]) -> B,
+    ) -> Option<AttrValue<S, B>> {
+        match &self.nodes[index].value {
+            Value::Null => None,
+            Value::Bool(v) => Some(AttrValue::Bool(*v)),
+            Value::Int(v) => Some(AttrValue::Int(*v)),
+            Value::UInt(v) => Some(i64::try_from(*v).map(AttrValue::Int).unwrap_or_else(|_| {
+                scratch_buf.clear();
+                let _ = write!(scratch_buf, "{v}");
+                AttrValue::Str(intern_str(
+                    std::str::from_utf8(scratch_buf).expect("u64 formatting is ASCII"),
+                ))
+            })),
+            Value::Float(v) => Some(AttrValue::Double(*v)),
+            Value::BorrowedString(range) => {
+                Some(AttrValue::Str(intern_str(&self.input[range.clone()])))
+            }
+            Value::String(range) => Some(AttrValue::Str(intern_str(&self.text[range.clone()]))),
+            Value::Object => {
+                scratch_buf.clear();
+                let _ = self.write_cbor_node(index, scratch_buf);
+                Some(AttrValue::Map(intern_bytes(scratch_buf)))
+            }
+            Value::Array => {
+                scratch_buf.clear();
+                let _ = self.write_cbor_node(index, scratch_buf);
+                Some(AttrValue::Slice(intern_bytes(scratch_buf)))
+            }
+        }
+    }
+
+    // Encodes a subtree as RFC 8949 CBOR in a single O(subtree) pass using DFS pre-order layout.
+    // Indefinite-length containers (0xbf / 0x9f ... 0xff) match OTAP's CBOR encoder in pdata.
+    fn write_cbor_node(&self, index: usize, out: &mut Vec<u8>) -> usize {
+        match &self.nodes[index].value {
+            Value::Null => out.push(0xf6),
+            Value::Bool(v) => out.push(if *v { 0xf5 } else { 0xf4 }),
+            Value::Int(v) => {
+                if *v >= 0 {
+                    write_cbor_head(out, 0, *v as u64);
+                } else {
+                    // Major type 1 encodes negative integer `v` as `-1 - arg`; `!(v as u64)`
+                    // covers the full signed range including `i64::MIN` without overflow.
+                    write_cbor_head(out, 1, !(*v as u64));
+                }
+            }
+            Value::UInt(v) => {
+                if i64::try_from(*v).is_ok() {
+                    write_cbor_head(out, 0, *v);
+                } else {
+                    // OTLP AnyValue and OTAP CBOR decoders only support signed i64 integers,
+                    // so stringify u64 > i64::MAX consistently with top-level scalar extraction.
+                    let mut digits = [0u8; 20];
+                    let mut cursor = std::io::Cursor::new(&mut digits[..]);
+                    let _ = write!(cursor, "{v}");
+                    let len = cursor.position() as usize;
+                    let text =
+                        std::str::from_utf8(&digits[..len]).expect("u64 formatting is ASCII");
+                    write_cbor_text(out, text);
+                }
+            }
+            Value::Float(v) => {
+                // Always emit IEEE 754 float64 (0xfb) so OTAP CBOR views decode Double reliably.
+                out.push(0xfb);
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            Value::BorrowedString(range) => write_cbor_text(out, &self.input[range.clone()]),
+            Value::String(range) => write_cbor_text(out, &self.text[range.clone()]),
+            Value::Object | Value::Array => {
+                let is_obj = matches!(self.nodes[index].value, Value::Object);
+                out.push(if is_obj { 0xbf } else { 0x9f });
+                let mut cursor = index + 1;
+                while cursor < self.nodes.len() && self.nodes[cursor].parent == index {
+                    if is_obj {
+                        write_cbor_text(out, &self.text[self.nodes[cursor].key.clone()]);
+                    }
+                    cursor = self.write_cbor_node(cursor, out);
+                }
+                out.push(0xff);
+                return cursor;
+            }
+        }
+        index + 1
+    }
+}
+
+fn write_cbor_head(out: &mut Vec<u8>, major: u8, arg: u64) {
+    let prefix = major << 5;
+    if arg < 24 {
+        out.push(prefix | (arg as u8));
+    } else if let Ok(v) = u8::try_from(arg) {
+        out.push(prefix | 24);
+        out.push(v);
+    } else if let Ok(v) = u16::try_from(arg) {
+        out.push(prefix | 25);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else if let Ok(v) = u32::try_from(arg) {
+        out.push(prefix | 26);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        out.push(prefix | 27);
+        out.extend_from_slice(&arg.to_be_bytes());
+    }
+}
+
+fn write_cbor_text(out: &mut Vec<u8>, text: &str) {
+    write_cbor_head(out, 3, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
 }
 
 struct Seed<'document, 'input> {
@@ -265,19 +417,24 @@ impl<'de> Visitor<'de> for ValueVisitor<'_, 'de> {
         Ok(())
     }
 
-    fn visit_bool<Error: de::Error>(self, _: bool) -> Result<(), Error> {
-        self.document.nodes[self.index].value = Value::Other;
+    fn visit_bool<Error: de::Error>(self, value: bool) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Bool(value);
         Ok(())
     }
 
-    fn visit_i64<Error: de::Error>(self, _: i64) -> Result<(), Error> {
-        self.visit_bool(false)
+    fn visit_i64<Error: de::Error>(self, value: i64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Int(value);
+        Ok(())
     }
-    fn visit_u64<Error: de::Error>(self, _: u64) -> Result<(), Error> {
-        self.visit_bool(false)
+
+    fn visit_u64<Error: de::Error>(self, value: u64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::UInt(value);
+        Ok(())
     }
-    fn visit_f64<Error: de::Error>(self, _: f64) -> Result<(), Error> {
-        self.visit_bool(false)
+
+    fn visit_f64<Error: de::Error>(self, value: f64) -> Result<(), Error> {
+        self.document.nodes[self.index].value = Value::Float(value);
+        Ok(())
     }
 
     fn visit_borrowed_str<Error: de::Error>(self, value: &'de str) -> Result<(), Error> {
@@ -328,6 +485,9 @@ impl<'de> Visitor<'de> for ValueVisitor<'_, 'de> {
                 key,
                 depth: self.depth + 1,
             })?;
+            if self.index == 0 {
+                self.document.top_level_count += 1;
+            }
             self.document.index_key(node_index);
         }
         Ok(())
@@ -646,5 +806,175 @@ mod tests {
             Document::parse(r#"{"a":{"b":"ok"}}"#, 2, 1),
             Err(true)
         ));
+    }
+
+    /// Scenario: JSON contains nested containers with siblings, empty containers, escaped strings/keys, all scalar types, and i64/u64 boundaries.
+    /// Guarantees: `node_to_attr_with` and `write_cbor_node` preserve exact scalar types, stringify `u64 > i64::MAX`, emit OTLP-compatible CBOR for containers, and advance DFS cursors cleanly.
+    #[test]
+    fn node_to_attr_handles_all_scalars_and_nested_serialization() {
+        use otel_arrow_dfe_pdata::{
+            otlp::{ProtoBuffer, attributes::cbor::proto_encode_cbor_bytes},
+            proto::opentelemetry::common::v1::{AnyValue, KeyValue},
+        };
+        use prost::Message;
+
+        let decode_cbor = |bytes: &[u8]| -> AnyValue {
+            let mut proto_buf = ProtoBuffer::default();
+            proto_encode_cbor_bytes(bytes, &mut proto_buf).unwrap();
+            AnyValue::decode(proto_buf.as_ref()).unwrap()
+        };
+
+        let long_str = "z".repeat(300);
+        let input = format!(
+            concat!(
+                r#"{{"min":-9223372036854775808,"max":9223372036854775807,"#,
+                r#""over_i64":9223372036854775808,"max_u64":18446744073709551615,"#,
+                r#""flt":3.25,"t":true,"f":false,"nil":null,"empty_obj":{{}},"empty_arr":[],"#,
+                r#""deep":{{"inner":[null,true,false,-7,-25,-9223372036854775808,0,25,300,70000,9223372036854775807,18446744073709551615,1.5,"a\"b\\c\n","{}",{{}},[]],"#,
+                r#""k\"\\n":{{"x":1}}}},"after":"tail"}}"#
+            ),
+            long_str
+        );
+        let doc = Document::parse(&input, 64, 8).unwrap();
+        let mut buf = Vec::new();
+        let mut entries: std::collections::BTreeMap<_, _> = doc
+            .top_level_entries()
+            .map(|(k, i)| {
+                (
+                    k,
+                    doc.node_to_attr_with(i, &mut buf, &mut str::to_owned, &mut <[u8]>::to_vec),
+                )
+            })
+            .collect();
+
+        let Some(Some(AttrValue::Map(empty_obj))) = entries.remove("empty_obj") else {
+            panic!("expected Map for empty_obj");
+        };
+        assert_eq!(decode_cbor(&empty_obj), AnyValue::new_kvlist(vec![]));
+        let Some(Some(AttrValue::Slice(empty_arr))) = entries.remove("empty_arr") else {
+            panic!("expected Slice for empty_arr");
+        };
+        assert_eq!(decode_cbor(&empty_arr), AnyValue::new_array(vec![]));
+        let Some(Some(AttrValue::Map(deep))) = entries.remove("deep") else {
+            panic!("expected Map for deep");
+        };
+        assert_eq!(
+            decode_cbor(&deep),
+            AnyValue::new_kvlist(vec![
+                KeyValue::new(
+                    "inner",
+                    AnyValue::new_array(vec![
+                        AnyValue { value: None },
+                        AnyValue::new_bool(true),
+                        AnyValue::new_bool(false),
+                        AnyValue::new_int(-7),
+                        AnyValue::new_int(-25),
+                        AnyValue::new_int(i64::MIN),
+                        AnyValue::new_int(0),
+                        AnyValue::new_int(25),
+                        AnyValue::new_int(300),
+                        AnyValue::new_int(70000),
+                        AnyValue::new_int(i64::MAX),
+                        AnyValue::new_string("18446744073709551615"),
+                        AnyValue::new_double(1.5),
+                        AnyValue::new_string("a\"b\\c\n"),
+                        AnyValue::new_string(long_str),
+                        AnyValue::new_kvlist(vec![]),
+                        AnyValue::new_array(vec![]),
+                    ])
+                ),
+                KeyValue::new(
+                    "k\"\\n",
+                    AnyValue::new_kvlist(vec![KeyValue::new("x", AnyValue::new_int(1))])
+                ),
+            ])
+        );
+
+        let expected = std::collections::BTreeMap::from([
+            ("after", Some(AttrValue::Str("tail".into()))),
+            ("f", Some(AttrValue::Bool(false))),
+            ("flt", Some(AttrValue::Double(3.25))),
+            ("max", Some(AttrValue::Int(i64::MAX))),
+            (
+                "max_u64",
+                Some(AttrValue::Str("18446744073709551615".into())),
+            ),
+            ("min", Some(AttrValue::Int(i64::MIN))),
+            ("nil", None),
+            (
+                "over_i64",
+                Some(AttrValue::Str("9223372036854775808".into())),
+            ),
+            ("t", Some(AttrValue::Bool(true))),
+        ]);
+        assert_eq!(entries, expected);
+    }
+
+    /// Scenario: `lookup_attr_with` resolves root, nested array/object pointers, missing paths, null values, and scalar traversals.
+    /// Guarantees: Valid pointers return typed attributes (native CBOR Map/Slice for containers) while invalid traversals return `None`.
+    #[test]
+    fn lookup_attr_handles_pointers_and_traversal_edges() {
+        use otel_arrow_dfe_pdata::{
+            otlp::{ProtoBuffer, attributes::cbor::proto_encode_cbor_bytes},
+            proto::opentelemetry::common::v1::{AnyValue, KeyValue},
+        };
+        use prost::Message;
+
+        let input = r#"{"num":42,"nil":null,"arr":[10,{"ok":false},null]}"#;
+        let doc = Document::parse(input, 20, 4).unwrap();
+        let mut buf = Vec::new();
+        let lookup = |path: &[&str], buf: &mut Vec<u8>| {
+            let tokens: Vec<String> = path.iter().map(|s| (*s).into()).collect();
+            doc.lookup_attr_with(&tokens, buf, &mut str::to_owned, &mut <[u8]>::to_vec)
+        };
+
+        let Some(AttrValue::Map(root_cbor)) = lookup(&[], &mut buf) else {
+            panic!("expected Map for root pointer");
+        };
+        let mut proto_buf = ProtoBuffer::default();
+        proto_encode_cbor_bytes(&root_cbor, &mut proto_buf).unwrap();
+        assert_eq!(
+            AnyValue::decode(proto_buf.as_ref()).unwrap(),
+            AnyValue::new_kvlist(vec![
+                KeyValue::new("num", AnyValue::new_int(42)),
+                KeyValue::new("nil", AnyValue { value: None }),
+                KeyValue::new(
+                    "arr",
+                    AnyValue::new_array(vec![
+                        AnyValue::new_int(10),
+                        AnyValue::new_kvlist(vec![KeyValue::new("ok", AnyValue::new_bool(false))]),
+                        AnyValue { value: None },
+                    ])
+                ),
+            ])
+        );
+
+        let Some(AttrValue::Map(elem_cbor)) = lookup(&["arr", "1"], &mut buf) else {
+            panic!("expected Map for /arr/1");
+        };
+        let mut proto_buf = ProtoBuffer::default();
+        proto_encode_cbor_bytes(&elem_cbor, &mut proto_buf).unwrap();
+        assert_eq!(
+            AnyValue::decode(proto_buf.as_ref()).unwrap(),
+            AnyValue::new_kvlist(vec![KeyValue::new("ok", AnyValue::new_bool(false))])
+        );
+
+        assert!(matches!(
+            lookup(&["arr"], &mut buf),
+            Some(AttrValue::Slice(_))
+        ));
+        for (path, expected) in [
+            (&["arr", "0"][..], Some(AttrValue::Int(10))),
+            (&["arr", "1", "ok"], Some(AttrValue::Bool(false))),
+            (&["nil"], None),
+            (&["arr", "2"], None),
+            (&["arr", "3"], None),
+            (&["arr", "01"], None),
+            (&["missing"], None),
+            (&["num", "child"], None),
+            (&["nil", "child"], None),
+        ] {
+            assert_eq!(lookup(path, &mut buf), expected, "{path:?}");
+        }
     }
 }
