@@ -8558,8 +8558,11 @@ dependencies = [
  "arrow-cast",
  "arrow-select",
  "async-trait",
+ "criterion",
+ "datafusion",
  "futures",
  "futures-timer",
+ "hashbrown 0.17.2",
  "linkme",
  "otel-arrow-dfe-channel",
  "otel-arrow-dfe-config",
@@ -8567,9 +8570,11 @@ dependencies = [
  "otel-arrow-dfe-otap",
  "otel-arrow-dfe-pdata",
  "otel-arrow-dfe-pdata-codec",
+ "otel-arrow-dfe-query-engine",
  "otel-arrow-dfe-telemetry",
  "otel-arrow-dfe-telemetry-macros",
  "otel-arrow-dfe-wasm-guest-sdk",
+ "regex",
  "serde",
  "serde_json",
  "slotmap",
@@ -8580,6 +8585,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wat",
+ "xxhash-rust",
 ]
 
 [[package]]

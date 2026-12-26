@@ -1,0 +1,322 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure `subtract_initial_point` state machine shared across `metric_start_time`
+//! WASM prototype guests.
+//!
+//! Supports both direct subtraction inside WASM (`evaluate_batch`) and emitting
+//! baseline values for native Arrow subtraction on the host
+//! (`evaluate_batch_baselines`).
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use serde::Deserialize;
+
+/// Configuration shared by `metric_start_time` WASM guest plugins.
+#[derive(Debug, Deserialize)]
+pub struct PluginConfig {
+    #[serde(default = "default_gc_interval_secs")]
+    pub gc_interval_secs: u64,
+    #[serde(default = "default_max_series")]
+    pub max_series: usize,
+}
+
+const fn default_gc_interval_secs() -> u64 {
+    600
+}
+
+const fn default_max_series() -> usize {
+    500_000
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval_secs: default_gc_interval_secs(),
+            max_series: default_max_series(),
+        }
+    }
+}
+
+/// Identity hasher for `(u64, u64)` keys that are already 128-bit `xxh3_128`
+/// hashes computed on the host. Avoids redundant SipHash inside WASM.
+#[derive(Default)]
+pub struct PrehashedKeyHasher(u64);
+
+impl Hasher for PrehashedKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 ^= u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+}
+
+type FastSeriesMap<V> = HashMap<(u64, u64), V, BuildHasherDefault<PrehashedKeyHasher>>;
+
+#[derive(Clone, Copy)]
+struct InitialPoint {
+    start_time: i64,
+    value_kind: u8,
+    initial_bits: u64,
+    last_bits: u64,
+    last_seen_ns: i64,
+}
+
+/// Per-series cache for cumulative monotonic `Sum` `subtract_initial_point`.
+pub struct SumCache {
+    gc_interval_ns: i64,
+    max_series: usize,
+    last_gc_ns: i64,
+    entries: FastSeriesMap<InitialPoint>,
+}
+
+/// Output of evaluating a projected columnar slice against [`SumCache`].
+pub struct BatchEvaluation {
+    pub keep: Option<Vec<bool>>,
+    pub start_times: Vec<i64>,
+    pub value_bits: Vec<u64>,
+}
+
+impl SumCache {
+    #[must_use]
+    pub fn new(cfg: PluginConfig) -> Self {
+        Self {
+            gc_interval_ns: (cfg.gc_interval_secs as i64).saturating_mul(1_000_000_000),
+            max_series: cfg.max_series,
+            last_gc_ns: 0,
+            entries: FastSeriesMap::default(),
+        }
+    }
+
+    #[inline]
+    pub fn maybe_gc(&mut self, now_ns: i64) {
+        if self.gc_interval_ns > 0 && now_ns.saturating_sub(self.last_gc_ns) >= self.gc_interval_ns
+        {
+            let cutoff = now_ns.saturating_sub(self.gc_interval_ns);
+            self.entries.retain(|_, v| v.last_seen_ns >= cutoff);
+            self.last_gc_ns = now_ns;
+        }
+    }
+
+    /// Update state for one cumulative monotonic `Sum` point and return
+    /// `Some((start_time, initial_bits))` when kept, or `None` when the point
+    /// seeds a new series or triggers a counter reset.
+    #[inline]
+    pub fn process_point_baseline(
+        &mut self,
+        key: (u64, u64),
+        ts: i64,
+        kind: u8,
+        bits: u64,
+    ) -> Option<(i64, u64)> {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_seen_ns = entry.last_seen_ns.max(ts);
+            let is_reset = entry.value_kind != kind
+                || if kind == 1 {
+                    f64::from_bits(bits) < f64::from_bits(entry.last_bits)
+                } else {
+                    (bits as i64) < (entry.last_bits as i64)
+                };
+            if is_reset {
+                entry.value_kind = kind;
+                entry.start_time = ts;
+                entry.initial_bits = bits;
+                entry.last_bits = bits;
+                return None;
+            }
+            entry.last_bits = bits;
+            return Some((entry.start_time, entry.initial_bits));
+        }
+
+        if self.entries.len() < self.max_series {
+            let _ = self.entries.insert(
+                key,
+                InitialPoint {
+                    start_time: ts,
+                    value_kind: kind,
+                    initial_bits: bits,
+                    last_bits: bits,
+                    last_seen_ns: ts,
+                },
+            );
+        }
+        None
+    }
+
+    /// Evaluate a full projected batch and return adjusted values computed in place.
+    pub fn evaluate_batch(
+        &mut self,
+        series_hash_lo: &[u64],
+        series_hash_hi: &[u64],
+        time_unix_nano: &[i64],
+        value_kind: &[u8],
+        value_bits: &[u64],
+    ) -> BatchEvaluation {
+        self.evaluate_inner(
+            series_hash_lo,
+            series_hash_hi,
+            time_unix_nano,
+            value_kind,
+            value_bits,
+            true,
+        )
+    }
+
+    /// Evaluate a full projected batch and return raw baseline values so the
+    /// host can perform subtraction with native Arrow kernels.
+    pub fn evaluate_batch_baselines(
+        &mut self,
+        series_hash_lo: &[u64],
+        series_hash_hi: &[u64],
+        time_unix_nano: &[i64],
+        value_kind: &[u8],
+        value_bits: &[u64],
+    ) -> BatchEvaluation {
+        self.evaluate_inner(
+            series_hash_lo,
+            series_hash_hi,
+            time_unix_nano,
+            value_kind,
+            value_bits,
+            false,
+        )
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        series_hash_lo: &[u64],
+        series_hash_hi: &[u64],
+        time_unix_nano: &[i64],
+        value_kind: &[u8],
+        value_bits: &[u64],
+        subtract: bool,
+    ) -> BatchEvaluation {
+        let n = time_unix_nano.len();
+        let mut keep = Vec::with_capacity(n);
+        let mut start_times = Vec::with_capacity(n);
+        let mut out_bits = Vec::with_capacity(n);
+        let mut any_dropped = false;
+
+        // Run GC per point rather than against the call's max timestamp so
+        // expiration cannot depend on how the host chunks a batch across calls.
+        for i in 0..n {
+            let ts = time_unix_nano[i];
+            self.maybe_gc(ts);
+            let key = (series_hash_lo[i], series_hash_hi[i]);
+            let kind = value_kind[i];
+            let bits = value_bits[i];
+            if let Some((start_ts, init_bits)) = self.process_point_baseline(key, ts, kind, bits) {
+                keep.push(true);
+                start_times.push(start_ts);
+                let out = if subtract {
+                    if kind == 1 {
+                        (f64::from_bits(bits) - f64::from_bits(init_bits)).to_bits()
+                    } else {
+                        (bits as i64).wrapping_sub(init_bits as i64) as u64
+                    }
+                } else {
+                    init_bits
+                };
+                out_bits.push(out);
+            } else {
+                any_dropped = true;
+                keep.push(false);
+                start_times.push(0);
+                out_bits.push(0);
+            }
+        }
+
+        BatchEvaluation {
+            keep: any_dropped.then_some(keep),
+            start_times,
+            value_bits: out_bits,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: A cached series transitions from an integer point to double points and later
+    /// back to integer points.
+    /// Guarantees: Each numeric kind transition reseeds the series instead of reinterpreting
+    /// cached raw bits as the new numeric type.
+    #[test]
+    fn value_kind_transition_reseeds_instead_of_reinterpreting_bits() {
+        let mut cache = SumCache::new(PluginConfig::default());
+        let key = (1, 2);
+
+        // Seed as int=100 at t=10.
+        assert_eq!(cache.process_point_baseline(key, 10, 0, 100), None);
+        // Steady int=140 at t=20 subtracts int baseline 100.
+        assert_eq!(
+            cache.process_point_baseline(key, 20, 0, 140),
+            Some((10, 100))
+        );
+
+        // Transition to double=150.0 at t=30 must reseed (not reinterpret 100u64 as f64).
+        let d150 = 150.0f64.to_bits();
+        assert_eq!(cache.process_point_baseline(key, 30, 1, d150), None);
+        // Subsequent double=175.5 at t=40 uses double baseline 150.0 with start_time=30.
+        let d175 = 175.5f64.to_bits();
+        assert_eq!(
+            cache.process_point_baseline(key, 40, 1, d175),
+            Some((30, d150))
+        );
+
+        // Transition back to int=50 at t=50 reseeds again.
+        assert_eq!(cache.process_point_baseline(key, 50, 0, 50), None);
+        assert_eq!(cache.process_point_baseline(key, 60, 0, 80), Some((50, 50)));
+    }
+
+    /// Scenario: With a 1-second GC interval and series A seeded at t=0, a follow-up batch
+    /// contains A at t=0.9s and B at t=1.5s, evaluated both in one call and in 1-row chunks.
+    /// Guarantees: Both evaluations keep A (refreshed before B advances GC) and drop/seed B.
+    #[test]
+    fn gc_expiration_is_independent_of_chunk_boundaries() {
+        let cfg = || PluginConfig {
+            gc_interval_secs: 1,
+            max_series: 100,
+        };
+        let mut single = SumCache::new(cfg());
+        let mut chunked = SumCache::new(cfg());
+
+        // Seed series A at t=0 with value 100.
+        let _ = single.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
+        let _ = chunked.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
+
+        // Next batch: A at t=0.9s (value 140), B at t=1.5s (value 50).
+        let lo = [1u64, 2u64];
+        let hi = [0u64, 0u64];
+        let ts = [900_000_000i64, 1_500_000_000i64];
+        let kinds = [0u8, 0u8];
+        let vals = [140u64, 50u64];
+
+        let out_single = single.evaluate_batch(&lo, &hi, &ts, &kinds, &vals);
+        let c0 = chunked.evaluate_batch(&lo[0..1], &hi[0..1], &ts[0..1], &kinds[0..1], &vals[0..1]);
+        let c1 = chunked.evaluate_batch(&lo[1..2], &hi[1..2], &ts[1..2], &kinds[1..2], &vals[1..2]);
+
+        assert_eq!(out_single.keep, Some(vec![true, false]));
+        assert_eq!(out_single.start_times[0], 0);
+        assert_eq!(out_single.value_bits[0], 40);
+        assert_eq!(c0.keep, None);
+        assert_eq!(c0.start_times, vec![0]);
+        assert_eq!(c0.value_bits, vec![40]);
+        assert_eq!(c1.keep, Some(vec![false]));
+    }
+}

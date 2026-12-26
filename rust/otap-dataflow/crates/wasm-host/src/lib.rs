@@ -34,6 +34,9 @@
 mod host;
 #[cfg(feature = "wasm")]
 mod metrics;
+/// Experimental synchronous WASI P2 `PipelineStage` operator prototype for RFC #5243.
+#[cfg(feature = "wasm")]
+pub mod operator_proto;
 #[cfg(feature = "wasm")]
 mod processor;
 
