@@ -30,10 +30,9 @@ use crate::field_eval::{
     MAX_DICT_CACHE_SPARSE_ENTRIES, evaluate_attr_table,
 };
 use crate::model::{
-    Action, AttributePath, CustomPolicy, LogAdd, LogFieldSelector, LogMatcher, LogRecordField,
-    LogTargetSelector, LogTransformPolicy, MetricFilterPolicy, NumericValue, Policy,
-    PolicyDefinition, PolicyError, Predicate, SamplingConfig, SamplingMode, ScalarValue,
-    ScopeField, SpanSamplingPolicy,
+    Action, AttributePath, CustomPolicy, LogFieldSelector, LogMatcher, LogRecordField,
+    LogTransformPolicy, MetricFilterPolicy, NumericValue, Policy, PolicyDefinition, PolicyError,
+    Predicate, SamplingConfig, SamplingMode, ScalarValue, ScopeField, SpanSamplingPolicy,
 };
 use crate::otap_ops::{CborReadError, LogsBatchView};
 use crate::string_index::StringScanScratch;
@@ -138,7 +137,7 @@ fn test_keep_overrides_drop_precedence_and_evaluate_outputs() {
     ));
 }
 
-/// Scenario: Compile a mixed batch of valid, disabled, malformed, duplicate-ID, and unsupported policies (including `LogTransform`, `MetricFilter`, `SpanSampling`, and `CustomPolicy`), plus canonical duplicate predicates.
+/// Scenario: Compile a mixed batch of valid, disabled, malformed, duplicate-ID, and unsupported policies (`MetricFilter`, `SpanSampling`, and `CustomPolicy`), plus canonical duplicate predicates.
 /// Guarantees: Invalid/unsupported policies and both copies of duplicate IDs are rejected and kept inert while valid policies compile and execute; disabled policies are skipped silently; wildcard-free `Glob` deduplicates with `Equals(String)` and `-0.0` deduplicates with `+0.0`.
 #[test]
 fn test_compile_validation_error_isolation_and_dedup() {
@@ -225,15 +224,11 @@ fn test_compile_validation_error_isolation_and_dedup() {
             Action::Drop,
         ),
         Policy::log_transform(
-            "tx_unsupported",
+            "tx_empty_ops",
             LogTransformPolicy {
                 matches: vec![],
                 rename: vec![],
-                add: vec![LogAdd {
-                    target: LogTargetSelector::LogAttribute(AttributePath::single("k")),
-                    value: ScalarValue::String("v".into()),
-                    upsert: true,
-                }],
+                add: vec![],
                 remove: vec![],
                 redact: vec![],
             },
@@ -282,7 +277,7 @@ fn test_compile_validation_error_isolation_and_dedup() {
     assert!(error_ids.contains(&""));
     assert_eq!(error_ids.iter().filter(|&&id| id == "dup_id").count(), 2);
     assert!(error_ids.contains(&"bad_matchers"));
-    assert!(error_ids.contains(&"tx_unsupported"));
+    assert!(error_ids.contains(&"tx_empty_ops"));
     assert!(error_ids.contains(&"metric_unsupported"));
     assert!(error_ids.contains(&"span_unsupported"));
     assert!(error_ids.contains(&"custom_unsupported"));

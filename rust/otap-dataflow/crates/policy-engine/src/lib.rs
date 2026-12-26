@@ -11,6 +11,7 @@ mod field_eval;
 pub mod model;
 mod otap_ops;
 mod string_index;
+mod transform;
 
 #[cfg(test)]
 mod tests;

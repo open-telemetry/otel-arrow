@@ -316,7 +316,7 @@ where
     Ok(())
 }
 
-/// Compiled predicate evaluation plan for a single pipeline stage (keep or drop).
+/// Compiled predicate evaluation plan for a single pipeline stage (keep, drop, or transform).
 #[derive(Debug, Clone)]
 pub(crate) struct StagePlan {
     pub(crate) num_predicates: usize,

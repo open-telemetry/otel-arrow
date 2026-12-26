@@ -3,8 +3,9 @@
 
 //! Columnar OTAP (`OtapArrowRecords`) inspection and zero-copy CBOR path navigation.
 
-// Crate-internal accessors and CBOR helpers are exercised by unit tests until downstream engine
-// and transform modules wire them up.
+// CBOR map-mutation helpers (`cbor_item_depth`, `is_valid_single_cbor_item`,
+// `parse_cbor_map_entries`, `decode_cbor_value`) are exercised by unit tests until nested CBOR
+// log transforms wire them up.
 #![allow(dead_code)]
 
 use std::borrow::Cow;
