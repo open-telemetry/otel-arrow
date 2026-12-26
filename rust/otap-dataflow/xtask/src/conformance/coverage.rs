@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Match the source inventory to executable fixtures, manual evidence and inherited gaps.
-use super::{DOCS, read_base, repository_file};
+use super::{DFE, DOCS, git, read_base, repository_file};
 use crate::component_inventory::BaselineComponent;
 use anyhow::{Context, Result, bail, ensure};
+use otel_arrow_dfe_conformance_model::releases::{self, Outcome};
 use otel_arrow_dfe_conformance_model::{
     Catalog, Fixture, Observations, Operation, OperationOutcome, catalog,
 };
@@ -175,6 +176,8 @@ pub(super) struct CoverageReport {
     pub scenario_linked_operations: usize,
     pub exercised_operations: usize,
     pub source_components: Vec<String>,
+    /// Fixture outcomes grouped by URN. An empty map means no released configuration is checked.
+    pub released_configurations: BTreeMap<String, BTreeMap<String, Option<Outcome>>>,
     pub fixture_gap_reasons: BTreeMap<String, String>,
     pub unlinked_components: Vec<String>,
     pub startup_only: Vec<String>,
@@ -194,6 +197,24 @@ pub(super) fn missing_evidence_message(entries: &[String]) -> String {
         "Missing component operation evidence: {}",
         entries.join(", ")
     )
+}
+
+/// A parser and a historical example must not change together. Enumerate the
+/// base tree so deleting or renaming an input cannot hide it from discovery.
+/// New release examples and migration replacements may be added freely.
+fn check_release_inputs(base: &str, problems: &mut Vec<String>) -> Result<()> {
+    let directory = format!("{DFE}/{}", releases::FIXTURES);
+    let paths = git(&["ls-tree", "-r", "-z", "--name-only", base, "--", &directory])?;
+    for bytes in paths.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = std::str::from_utf8(bytes)?;
+        let original = git(&["show", &format!("{base}:{path}")])?;
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            || !fs::read(path).is_ok_and(|contents| contents == original)
+        {
+            problems.push(format!("keep released fixture {path} intact"));
+        }
+    }
+    Ok(())
 }
 
 /// Compare the executable promises independently of the current fixture inventory.
@@ -271,6 +292,7 @@ pub fn check(
     let mut has_prior_records = false;
     let mut prior_fixtures = BTreeMap::new();
     if let Some(base) = base {
+        check_release_inputs(base, problems)?;
         if let Some(bytes) = read_base(base, &format!("{DOCS}/checks.yaml"))? {
             problems.extend(lost_scenarios(
                 &serde_yaml::from_slice(&bytes)?,
@@ -472,7 +494,20 @@ pub fn check(
     if !write && rendered != doc {
         problems.push("stale support table; run cargo xtask conformance --write-support".into());
     }
+    let mut released_configurations: BTreeMap<_, BTreeMap<_, _>> = current
+        .keys()
+        .map(|urn| (urn.clone(), BTreeMap::new()))
+        .collect();
+    for (path, urns) in releases::corpus(Path::new(DFE))? {
+        for urn in urns {
+            let _ = released_configurations
+                .entry(urn)
+                .or_default()
+                .insert(path.clone(), observed.released_inputs.get(&path).cloned());
+        }
+    }
     Ok(CoverageReport {
+        released_configurations,
         registered_operations: total,
         scenario_linked_operations: executable,
         exercised_operations: exercised,
