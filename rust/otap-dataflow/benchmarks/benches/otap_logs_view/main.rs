@@ -17,11 +17,11 @@
 //! Direct Arrow is fastest but unrealistic (baseline only, no hierarchical access).
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otlp::{ProtoBuffer, ProtoBytesEncoder, logs::LogsProtoBytesEncoder};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceRequest;
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_views::views::common::AttributeView;
 use otel_arrow_dfe_pdata_views::views::logs::{
     LogRecordView, LogsDataView, ResourceLogsView, ScopeLogsView,
@@ -132,8 +132,10 @@ fn bench_otap_logs_view(c: &mut Criterion) {
             &input,
             |b, input| {
                 b.iter(|| {
-                    let view =
-                        OtapLogsView::try_from(input).expect("Failed to create OtapLogsView");
+                    let view_records =
+                        DecodedOtapArrowRecords::try_from(input).expect("decode OTAP IDs");
+                    let view = OtapLogsView::try_from(&view_records)
+                        .expect("Failed to create OtapLogsView");
                     let mut count = 0;
                     for resource in view.resources() {
                         for scope in resource.scopes() {

@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: pipeline
+note: The Azure Monitor exporter now permanently rejects native log batches that fail ID decoding or view construction and continues processing subsequent batches.
+issues: [5239]

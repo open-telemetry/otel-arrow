@@ -24,7 +24,7 @@ pub(crate) mod decode;
 pub mod encode;
 pub(crate) mod payload;
 
-pub use otap::OtapArrowRecords;
+pub use otap::{DecodedOtapArrowRecords, OtapArrowRecords};
 pub use otlp::OtlpProtoBytes;
 pub use payload::{OtapPayloadHelpers, count_otlp_items};
 

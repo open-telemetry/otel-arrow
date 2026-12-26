@@ -37,6 +37,7 @@ fn write_json<T: Serialize, W: Write>(value: &T, output: &mut W) -> Result<(), J
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DecodedOtapArrowRecords;
     use crate::encode::{
         encode_logs_otap_batch, encode_metrics_otap_batch, encode_spans_otap_batch,
     };
@@ -200,7 +201,8 @@ mod tests {
         assert!(log_attrs.column_by_name(consts::ATTRIBUTE_INT).is_none());
         assert!(log_attrs.column_by_name(consts::ATTRIBUTE_DOUBLE).is_none());
         // The bool column is always present because the encoder uses skip_all_false: false.
-        let view = OtapLogsView::try_from(&as_otap).unwrap();
+        let view_records = DecodedOtapArrowRecords::try_from(&as_otap).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).unwrap();
         let mut output = Vec::new();
         write_logs_json(&view, &mut output).unwrap();
         assert_eq!(
@@ -467,7 +469,8 @@ mod tests {
         let bytes = encoded(&request);
         let raw_view = RawLogsData::try_new(&bytes).unwrap();
         let records = encode_logs_otap_batch(&request).unwrap();
-        let otap_view = OtapLogsView::try_from(&records).unwrap();
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let otap_view = OtapLogsView::try_from(&view_records).unwrap();
         let mut owned_output = Vec::new();
         let mut raw_output = Vec::new();
         let mut otap_output = Vec::new();
@@ -492,7 +495,8 @@ mod tests {
         let bytes = encoded(&request);
         let raw_view = RawMetricsData::try_new(&bytes).unwrap();
         let records = encode_metrics_otap_batch(&request).unwrap();
-        let otap_view = OtapMetricsView::try_from(&records).unwrap();
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let otap_view = OtapMetricsView::try_from(&view_records).unwrap();
         let mut owned_output = Vec::new();
         let mut raw_output = Vec::new();
         let mut otap_output = Vec::new();
@@ -517,7 +521,8 @@ mod tests {
         let bytes = encoded(&request);
         let raw_view = RawTraceData::try_new(&bytes).unwrap();
         let records = encode_spans_otap_batch(&request).unwrap();
-        let otap_view = OtapTracesView::try_from(&records).unwrap();
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let otap_view = OtapTracesView::try_from(&view_records).unwrap();
         let mut owned_output = Vec::new();
         let mut raw_output = Vec::new();
         let mut otap_output = Vec::new();
@@ -606,7 +611,9 @@ mod tests {
                 .set(ArrowPayloadType::LogAttrs, patched)
                 .expect("replace log attrs batch");
 
-            let view = OtapLogsView::try_from(&records).expect("otap logs view");
+            let view_records =
+                DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+            let view = OtapLogsView::try_from(&view_records).expect("otap logs view");
             let mut output = Vec::new();
             assert!(
                 write_logs_json(&view, &mut output).is_err(),

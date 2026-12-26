@@ -124,7 +124,7 @@ where
     let mut acc: T::Native = T::Native::default(); // zero
 
     if let Some(nulls) = array.nulls() {
-        for (start, end) in BitSliceIterator::new(nulls.buffer().as_slice(), 0, array.len()) {
+        for (start, end) in nulls.valid_slices() {
             for delta in new_values.iter_mut().take(end).skip(start) {
                 acc += *delta;
                 *delta = acc;
@@ -4730,6 +4730,18 @@ mod test {
         let result_parent_ids = get_u32_array(&result, consts::PARENT_ID).unwrap();
         let expected = UInt32Array::from_iter_values(vec![1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(result_parent_ids, &expected);
+    }
+
+    /// Scenario: Nullable transport IDs are a slice of a larger Arrow buffer.
+    /// Guarantees: The prefix sum skips nulls at the slice's actual bit offset.
+    #[test]
+    fn delta_decoding_respects_sliced_validity() {
+        let ids = UInt16Array::from(vec![None, Some(0), Some(1), None, Some(1)]);
+        let decoded = remove_delta_encoding_from_column(&ids.slice(1, 4));
+        assert_eq!(
+            decoded,
+            UInt16Array::from(vec![Some(0), Some(1), None, Some(2)])
+        );
     }
 
     #[test]

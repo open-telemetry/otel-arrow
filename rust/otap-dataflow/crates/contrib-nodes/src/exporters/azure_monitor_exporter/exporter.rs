@@ -13,11 +13,11 @@ use otel_arrow_dfe_engine::local::exporter::{EffectHandler, Exporter};
 use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::http_client_auth::*;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 #[cfg(test)]
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, PdataEncoding, PdataView};
@@ -477,14 +477,25 @@ impl AzureMonitorExporter {
                 let log_entries = match view {
                     PdataView::Native(otap_records) => match otap_records.as_ref() {
                         OtapArrowRecords::Logs(_) => {
-                            let logs_view =
-                                OtapLogsView::try_from(otap_records.as_ref()).map_err(|e| {
-                                    let error = Error::LogsViewCreationFailed { source: e };
-                                    EngineError::InternalError {
-                                        message: error.to_string(),
-                                    }
-                                })?;
-                            Some(self.transformer.convert_to_log_analytics(&logs_view))
+                            let entries = DecodedOtapArrowRecords::try_from(otap_records).and_then(
+                                |decoded| {
+                                    let logs = OtapLogsView::try_from(&decoded)?;
+                                    Ok(self.transformer.convert_to_log_analytics(&logs))
+                                },
+                            );
+                            match entries {
+                                Ok(entries) => Some(entries),
+                                Err(source) => {
+                                    let error = Error::LogsViewCreationFailed { source };
+                                    effect_handler
+                                        .notify_nack(NackMsg::new_permanent(
+                                            error.to_string(),
+                                            OtapPdata::new(context, payload),
+                                        ))
+                                        .await?;
+                                    return Ok(());
+                                }
+                            }
                         }
                         OtapArrowRecords::Metrics(_) | OtapArrowRecords::Traces(_) => {
                             otel_warn!(
@@ -1254,6 +1265,97 @@ mod tests {
 
         assert_eq!(msg_id, 0, "refused pdata must not consume a message id");
         assert!(exporter.state.msg_to_data.is_empty());
+    }
+
+    /// Scenario: Native ID decoding fails, then log view creation fails, then valid logs arrive.
+    /// Guarantees: Each refusal returns the original delivery without retry, and the next export succeeds.
+    #[tokio::test]
+    async fn malformed_native_logs_are_permanently_nacked_and_export_continues() {
+        use arrow::array::{
+            ArrayRef, RecordBatch, StringArray, StructArray, UInt8Array, UInt16Array,
+        };
+        use otel_arrow_dfe_otap::testing::next_nack;
+        use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+        use otel_arrow_dfe_pdata::testing::round_trip::to_otap_logs;
+        use std::sync::Arc;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut exporter = exporter_targeting(server.uri()).await;
+        let mut auth = auth_with_cached_token().await;
+        let (handler, mut completions) = completion_harness();
+        let encodings = handler
+            .resolve_accepted_encodings(&[PdataEncoding::OTLP])
+            .unwrap();
+        let mut msg_id = 0;
+        let valid = to_otap_logs(vec![Default::default()]);
+
+        // Repeated keys make the quasi-delta decoder inspect the invalid value type.
+        let mut bad_ids = valid.clone();
+        let attrs = RecordBatch::try_from_iter([
+            (
+                "parent_id",
+                Arc::new(UInt16Array::from(vec![0, 1])) as ArrayRef,
+            ),
+            ("key", Arc::new(StringArray::from(vec!["k", "k"]))),
+            ("type", Arc::new(UInt8Array::from(vec![255, 255]))),
+        ])
+        .unwrap();
+        bad_ids.set(ArrowPayloadType::LogAttrs, attrs).unwrap();
+        assert!(DecodedOtapArrowRecords::try_from(&bad_ids).is_err());
+
+        // A body without its type column decodes but cannot form a log view.
+        let mut bad_body = valid.clone();
+        let body = StructArray::new_empty_fields(1, None);
+        let logs = RecordBatch::try_from_iter([("body", Arc::new(body) as ArrayRef)]).unwrap();
+        bad_body.set(ArrowPayloadType::Logs, logs).unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&bad_body).unwrap();
+        assert!(OtapLogsView::try_from(&decoded).is_err());
+
+        for (records, expect_ack) in [(bad_ids, false), (bad_body, false), (valid, true)] {
+            let call = TestCallData::new_with(msg_id, 42);
+            let pdata = OtapPdata::new_default(records.clone().into()).test_subscribe_to(
+                Interests::NACKS | Interests::ACKS | Interests::RETURN_DATA,
+                call.clone().into(),
+                42,
+            );
+            exporter
+                .handle_message(
+                    &handler,
+                    &encodings,
+                    Ok(Message::PData(pdata)),
+                    &mut msg_id,
+                    &mut auth,
+                )
+                .await
+                .unwrap();
+            if expect_ack {
+                exporter.handle_shutdown(&handler, &mut auth).await.unwrap();
+                assert!(matches!(
+                    completions.try_recv().unwrap(),
+                    PipelineCompletionMsg::DeliverAck { .. }
+                ));
+            } else {
+                let PipelineCompletionMsg::DeliverNack { nack } = completions.try_recv().unwrap()
+                else {
+                    panic!("expected a permanent NACK");
+                };
+                let (node_id, nack) = next_nack(nack).expect("expected NACK subscriber");
+                assert_eq!(node_id, 42);
+                assert!(nack.permanent);
+                assert_eq!(nack.reason, "Failed to create logs view");
+                assert_eq!(nack.refused.payload_ref().otap_ref(), Some(&records));
+                assert_eq!(
+                    TestCallData::try_from(nack.unwind.route.calldata).unwrap(),
+                    call
+                );
+            }
+            assert!(exporter.state.msg_to_data.is_empty());
+        }
     }
 
     /// Scenario: Empty legacy and generalized encoded OTLP logs arrive with a cached token.

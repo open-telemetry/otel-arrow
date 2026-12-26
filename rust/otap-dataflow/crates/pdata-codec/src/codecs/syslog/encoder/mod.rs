@@ -10,7 +10,7 @@ use otel_arrow_dfe_config::codecs::CodecConfiguration;
 use otel_arrow_dfe_pdata::otlp::{BoundedBuf, ProtoBuffer};
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otap::common::OtapAnyValueView;
-use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords, OtapPayloadHelpers};
 use otel_arrow_dfe_pdata_views::views::{
     common::{AnyValueView, AttributeView, ValueType},
     logs::{LogRecordView, LogsDataView, ResourceLogsView, ScopeLogsView},
@@ -302,10 +302,8 @@ impl SyslogEncoder {
                 "syslog batches must contain 1..={MAX_BATCH_ITEMS} logs"
             )));
         }
-        records
-            .decode_transport_optimized_ids()
-            .map_err(error_source)?;
-        let view = OtapLogsView::try_from(&*records).map_err(error_source)?;
+        let decoded = DecodedOtapArrowRecords::try_from(records).map_err(error_source)?;
+        let view = OtapLogsView::try_from(&decoded).map_err(error_source)?;
         append_batch(&mut self.buffer, MAGIC)?;
         append_batch(&mut self.buffer, &(count as u32).to_be_bytes())?;
         let mut encoded_size = BATCH_HEADER_LEN;

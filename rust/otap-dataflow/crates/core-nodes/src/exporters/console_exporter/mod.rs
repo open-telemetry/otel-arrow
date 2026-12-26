@@ -31,6 +31,7 @@ use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_engine::{ConsumerEffectHandlerExtension, ExporterFactory};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
+use otel_arrow_dfe_pdata::DecodedOtapArrowRecords;
 use otel_arrow_dfe_pdata::views::otap::{OtapLogsView, OtapMetricsView};
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
@@ -480,13 +481,16 @@ impl ConsoleExporter {
                     Err(ConsoleExportErrorType::OtlpViewCreation)
                 }
             },
-            PdataView::Native(records) => match OtapLogsView::try_from(records.as_ref()) {
-                Ok(logs_view) => self.formatter.print_logs_data(&logs_view, output).await,
-                Err(e) => {
+            PdataView::Native(records) => {
+                let conversion_error = |e| {
                     otel_error!("console.logs_view.otap_create_failed", error = ?e, message = "Failed to create OTAP logs view");
-                    Err(ConsoleExportErrorType::OtapViewCreation)
-                }
-            },
+                    ConsoleExportErrorType::OtapViewCreation
+                };
+                let decoded =
+                    DecodedOtapArrowRecords::try_from(records).map_err(conversion_error)?;
+                let logs_view = OtapLogsView::try_from(&decoded).map_err(conversion_error)?;
+                self.formatter.print_logs_data(&logs_view, output).await
+            }
         }
     }
 
@@ -519,17 +523,18 @@ impl ConsoleExporter {
                     Err(ConsoleExportErrorType::OtlpViewCreation)
                 }
             },
-            PdataView::Native(records) => match OtapMetricsView::try_from(records.as_ref()) {
-                Ok(metrics_view) => {
-                    self.formatter
-                        .print_metrics_data(&metrics_view, output)
-                        .await
-                }
-                Err(e) => {
+            PdataView::Native(records) => {
+                let conversion_error = |e| {
                     otel_warn!("console.metrics_view.otap_create_failed", error = ?e);
-                    Err(ConsoleExportErrorType::OtapViewCreation)
-                }
-            },
+                    ConsoleExportErrorType::OtapViewCreation
+                };
+                let decoded =
+                    DecodedOtapArrowRecords::try_from(records).map_err(conversion_error)?;
+                let metrics_view = OtapMetricsView::try_from(&decoded).map_err(conversion_error)?;
+                self.formatter
+                    .print_metrics_data(&metrics_view, output)
+                    .await
+            }
         }
     }
 
@@ -1403,7 +1408,8 @@ mod tests {
     fn pretty_metrics_support_otlp_and_otap_views() {
         let metrics_data = metrics_with_all_data_types();
         let records = encode_metrics_otap_batch(&metrics_data).expect("encode OTAP metrics");
-        let otap_view = OtapMetricsView::try_from(&records).expect("OTAP metrics view");
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let otap_view = OtapMetricsView::try_from(&view_records).expect("OTAP metrics view");
 
         for histogram_mode in [PrettyHistogramMode::Compact, PrettyHistogramMode::Raw] {
             let otlp_text =
@@ -1877,7 +1883,9 @@ mod tests {
         let otlp_values = format_record_json(&logs_data, &formatter);
 
         let otap_records = encode_logs_otap_batch(&logs_data).expect("encode OTAP logs");
-        let otap_view = OtapLogsView::try_from(&otap_records).expect("OTAP logs view");
+        let view_records =
+            DecodedOtapArrowRecords::try_from(&otap_records).expect("decode OTAP IDs");
+        let otap_view = OtapLogsView::try_from(&view_records).expect("OTAP logs view");
         let mut output = Vec::new();
         formatter
             .format_logs_data_to(&otap_view, &mut output)
