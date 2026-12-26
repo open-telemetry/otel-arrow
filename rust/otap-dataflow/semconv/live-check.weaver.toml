@@ -2,3 +2,13 @@
 # the registry version explicit through its supported configuration input.
 [registry]
 v2 = true
+
+# Legacy internal log events still emit the bare `error` attribute alongside
+# metrics that use the standard `error.type` attribute. Until legacy event
+# attributes are namespaced, suppress only the resulting `illegal_namespace`
+# collision on `error.type` for metrics so all other metric attribute
+# violations still fail live-check.
+[[live-check.finding_filters]]
+exclude = ["illegal_namespace"]
+signal_type = "metric"
+sample_names = ["error.type"]

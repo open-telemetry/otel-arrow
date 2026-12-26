@@ -5,9 +5,8 @@ name: df-engine-internal-observability
 #
 # Weaver first checks the static registry and its Rust source inventory, then
 # live-checks telemetry emitted by an exercised df_engine scenario. The scenario
-# manifest defines the events that run must cover; other emitted telemetry is
-# still included in Weaver's report and can be tightened as the registry and
-# scenarios mature.
+# manifests define the events and metric prefixes that run must cover; every
+# emitted metric is checked against the complete v2 registry.
 #
 # Long-term intent: this is the authoritative gate ensuring df_engine's
 # self-reported telemetry stays conformant with its declared contract.
@@ -172,7 +171,8 @@ jobs:
           state-dir: ${{ runner.temp }}/weaver-live-check-df-engine
           # Keep global findings report-only: generic resource attributes and
           # advisory-level findings are not yet suitable as a global gate. The
-          # next step gates the project events this scenario must exercise.
+          # next steps gate the project events and metrics this scenario must
+          # exercise.
           fail-on: 'none'
           # Keep using our own bundled upload (which also includes the
           # df_engine and weaver logs) below.
@@ -253,6 +253,45 @@ jobs:
             echo "| \`$name\` | $count | $worst |" >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$fail"
+      - name: Assert emitted metrics pass Weaver live-check
+        if: always()
+        working-directory: ${{ github.workspace }}
+        env:
+          REPORT_PATH: ${{ steps.weaver-stop.outputs['report-path'] }}
+        run: |
+          set -euo pipefail
+          REPORT="${REPORT_PATH:-}"
+          if [ -z "$REPORT" ] || [ ! -s "$REPORT" ]; then
+            echo "::error::No live-check report found (path='$REPORT')"
+            exit 1
+          fi
+
+          shopt -s nullglob
+          metric_files=(
+            rust/otap-dataflow/semconv/registry/metrics/*.yaml
+            rust/otap-dataflow/semconv/registry/metrics/*.yml
+          )
+          if [ "${#metric_files[@]}" -eq 0 ]; then
+            echo "::error::No semconv metric YAML files found under semconv/registry/metrics/"
+            exit 1
+          fi
+
+          raw_metrics="$(yq eval-all '.metrics[]?.name' "${metric_files[@]}")"
+          raw_prefixes="$(
+            yq eval '.required_prefixes[]' \
+              rust/otap-dataflow/semconv-live-check/internal-metrics.yaml
+          )"
+
+          declared_file="${RUNNER_TEMP}/declared-metrics.txt"
+          prefixes_file="${RUNNER_TEMP}/required-metric-prefixes.txt"
+          printf '%s\n' "$raw_metrics" | { grep -Ev '^(---|null)?$' || true; } | sort -u > "$declared_file"
+          printf '%s\n' "$raw_prefixes" | { grep -Ev '^(---|null)?$' || true; } | sort -u > "$prefixes_file"
+
+          python3 .github/workflows/scripts/check_weaver_metrics_live_check.py \
+            --report "$REPORT" \
+            --declared-metrics-file "$declared_file" \
+            --required-prefixes-file "$prefixes_file" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
       - name: Bundle live-check artifacts
         if: always()
         env:
