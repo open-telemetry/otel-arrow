@@ -39,6 +39,73 @@ fn prepare(raw: Value) -> Result<MySqlQueryPlan, MySqlConfigError> {
     MySqlQueryPlan::prepare(&config)
 }
 
+/// Scenario: A poller moves checkpoints, changes its output name, or starts at a later cursor.
+/// Guarantees: Logical identity follows the database and query, not the storage or starting point.
+#[test]
+fn logical_source_identity_tracks_query_range() {
+    let mut raw = config(SCALAR, "scalar");
+    let plan = prepare(raw.clone()).unwrap();
+    raw["source_id"] = json!("renamed");
+    raw["checkpoint"]["directory"] = json!("state/moved");
+    raw["watermark"]["initial"]["value"] = json!(42);
+    let moved = prepare(raw.clone()).unwrap();
+    assert_eq!(plan.logical_source_id, moved.logical_source_id);
+    assert_ne!(plan.config_fingerprint(), moved.config_fingerprint());
+
+    raw["connection"]["database"] = json!("archive");
+    assert_ne!(
+        plan.logical_source_id,
+        prepare(raw).unwrap().logical_source_id
+    );
+    let other = prepare(config(&SCALAR.replace("events", "history"), "scalar")).unwrap();
+    assert_ne!(plan.logical_source_id, other.logical_source_id);
+}
+
+/// Scenario: An operator declares a principal and schema, then revises their visibility.
+/// Guarantees: Each context change invalidates both logical identity and checkpoint compatibility.
+#[test]
+fn source_context_changes_both_identities() {
+    let mut raw = config(SCALAR, "scalar");
+    let legacy = prepare(raw.clone()).unwrap();
+    raw["source_context"] = json!({"principal": "reader", "schema": "events"});
+    let declared = prepare(raw.clone()).unwrap();
+    raw["source_context"]["revision"] = json!("2");
+    let revised = prepare(raw).unwrap();
+    for other in [legacy, revised] {
+        assert_ne!(declared.logical_source_id, other.logical_source_id);
+        assert_ne!(declared.config_fingerprint(), other.config_fingerprint());
+    }
+}
+
+/// Scenario: An event-time alias names an integer cursor or tie-breaker with different casing.
+/// Guarantees: The receiver rejects the conflict before connecting to MySQL.
+#[test]
+fn event_time_column_rejects_integer_keys() {
+    for (sql, mode) in [(SCALAR, "scalar"), (COMPOSITE, "composite")] {
+        let mut raw = config(sql, mode);
+        raw["query"]["event_time_column"] = json!("ID");
+        assert!(serde_json::from_value::<MySqlReceiverConfig>(raw).is_err());
+    }
+}
+
+/// Scenario: An event-time alias is malformed or at the MySQL result alias limit.
+/// Guarantees: Invalid aliases fail before connection while 256-character aliases remain valid.
+#[test]
+fn event_time_column_alias_validation() {
+    let mut raw = config("SELECT created_at FROM events", "snapshot");
+    for name in [
+        json!(null),
+        json!(" "),
+        json!("a\nb"),
+        json!("x".repeat(257)),
+    ] {
+        raw["query"]["event_time_column"] = name;
+        assert!(serde_json::from_value::<MySqlReceiverConfig>(raw.clone()).is_err());
+    }
+    raw["query"]["event_time_column"] = json!("x".repeat(256));
+    assert!(prepare(raw).is_ok());
+}
+
 /// Scenario: Snapshot, scalar and composite plans use shared compilation with MySQL placeholders.
 /// Guarantees: Only incremental queries bind a page limit and repeated timestamp roles stay ordered.
 #[test]

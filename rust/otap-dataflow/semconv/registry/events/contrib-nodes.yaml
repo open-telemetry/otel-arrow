@@ -3212,6 +3212,26 @@ events:
         - crates/contrib-nodes/src/receivers/mysql_receiver/worker.rs
         availability:
         - feature = "mysql"
+- name: mysql.adapter.owner_quarantined
+  brief: Emitted by OTAP Dataflow when MySQL session cleanup cannot be confirmed.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - error
+        sources:
+        - crates/contrib-nodes/src/receivers/mysql_receiver/adapter.rs
+        availability:
+        - feature = "mysql"
 - name: recordset_kql_processor.failure
   brief: The recordset_kql_processor.failure internal telemetry event occurred.
   stability: development

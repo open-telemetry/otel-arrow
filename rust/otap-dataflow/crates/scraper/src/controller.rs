@@ -1302,6 +1302,37 @@ async fn wait_database_retry(
     }
 }
 
+/// Preparation can pause before an encoder exists; keep only controls active until stop.
+async fn wait_preparation_paused(
+    phase: &'static str,
+    source_id: &str,
+    controls: &mut local::ControlChannel<OtapPdata>,
+    metrics: &mut Option<DatabaseReceiverMetrics>,
+    admission: &PollAdmission,
+    stopping: &StopState,
+) -> Result<StopRequest, Error> {
+    admission.interrupt_cycle();
+    otel_warn!(
+        "database_receiver.source_paused",
+        source_id = source_id,
+        phase = phase,
+        message = "Database preparation failed with a source-local error; source paused with checkpoint unchanged. Repair and restart or reconfigure this source to resume"
+    );
+    loop {
+        let Some(control) = handle_common_control(
+            controls.recv().await.map_err(Error::ChannelRecvError)?,
+            metrics,
+            admission,
+        ) else {
+            continue;
+        };
+        count_discarded_feedback(&control, metrics);
+        if let Some(stop) = stop_request(&control) {
+            return Ok(stopping.record(stop, Instant::now()));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_database<A: DriverAdapter>(
     adapter: &mut A,
@@ -1353,6 +1384,19 @@ async fn prepare_database<A: DriverAdapter>(
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
+                if A::should_pause_source(&error) {
+                    drop(error);
+                    return wait_preparation_paused(
+                        "reconnect",
+                        source_id,
+                        controls,
+                        metrics,
+                        admission,
+                        stopping,
+                    )
+                    .await
+                    .map(OperationOutcome::Stopped);
+                }
                 retry.failed::<A>(error, "reconnect", source_id, effects)?;
                 continue;
             }
@@ -1386,6 +1430,14 @@ async fn prepare_database<A: DriverAdapter>(
                     receiver_error(effects, ReceiverErrorKind::Configuration, error)
                 })?;
                 return Ok(OperationOutcome::Completed(columns));
+            }
+            Err(error) if A::should_pause_source(&error) => {
+                drop(error);
+                return wait_preparation_paused(
+                    "validate", source_id, controls, metrics, admission, stopping,
+                )
+                .await
+                .map(OperationOutcome::Stopped);
             }
             Err(error) => retry.failed::<A>(error, "validate", source_id, effects)?,
         }

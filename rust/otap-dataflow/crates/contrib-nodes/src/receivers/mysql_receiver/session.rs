@@ -424,6 +424,11 @@ impl MySqlSession {
         self.worker.retire();
     }
 
+    #[cfg(test)]
+    pub(super) fn worker_for_test(&mut self) -> &mut MySqlWorker {
+        &mut self.worker
+    }
+
     /// Confirms runtime disposal and off-pipeline native-thread join, not remote cancellation.
     pub async fn shutdown(&mut self) -> Result<(), MySqlWorkerError> {
         self.worker.shutdown().await

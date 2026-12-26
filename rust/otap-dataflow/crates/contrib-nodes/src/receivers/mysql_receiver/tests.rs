@@ -121,7 +121,7 @@ fn snapshot_and_signed_scalar_modes() {
     for initial in [
         json!({"type": "uint64", "value": 0}),
         json!({"type": "string", "value": "0"}),
-        json!({"type": "timestamp", "value": "2026-01-01T00:00:00Z"}),
+        json!({"type": "timestamp", "value": "not-a-timestamp"}),
         json!({"type": "int64", "value": 1.5}),
         json!({"type": "int64", "value": u64::MAX}),
     ] {

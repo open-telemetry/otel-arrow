@@ -4,6 +4,9 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[path = "controller_preparation_tests.rs"]
+mod preparation_tests;
+
 /// Scenario: A database remains unavailable through many retries, then recovers.
 /// Guarantees: Delays start at one second, double to a thirty-second cap without overflow,
 /// and only successful polling resets the schedule.
@@ -37,6 +40,7 @@ enum Action {
     Success,
     Transient,
     Permanent,
+    Pause,
     InvalidMapping,
     WaitForCancellation,
 }
@@ -47,6 +51,8 @@ enum RecoveryError {
     Transient,
     #[error("test terminal database failure")]
     Permanent,
+    #[error("test source-local database failure")]
+    SourceLocal,
 }
 
 #[derive(Clone)]
@@ -68,6 +74,9 @@ struct RecoveryAdapter {
     calls: Rc<RefCell<Vec<(Phase, Instant)>>>,
     cursors: Rc<RefCell<Vec<Cursor>>>,
     cancelled: Rc<Cell<bool>>,
+    pause_reached: Option<oneshot::Sender<()>>,
+    cleanup_started: Option<oneshot::Sender<()>>,
+    cleanup: Option<oneshot::Receiver<Result<(), RecoveryError>>>,
 }
 
 impl RecoveryAdapter {
@@ -82,6 +91,11 @@ impl RecoveryAdapter {
             "reconnect and revalidation precede execution"
         );
         self.calls.borrow_mut().push((phase, Instant::now()));
+        if action == Action::Pause
+            && let Some(ready) = self.pause_reached.take()
+        {
+            ready.send(()).expect("pause observer");
+        }
         action
     }
 
@@ -90,6 +104,7 @@ impl RecoveryAdapter {
             Action::Success => Ok(()),
             Action::Transient => Err(RecoveryError::Transient),
             Action::Permanent => Err(RecoveryError::Permanent),
+            Action::Pause => Err(RecoveryError::SourceLocal),
             _ => panic!("action requires its phase-specific handler"),
         }
     }
@@ -119,6 +134,10 @@ impl DriverAdapter for RecoveryAdapter {
 
     fn is_retryable(error: &Self::Error) -> bool {
         matches!(error, RecoveryError::Transient)
+    }
+
+    fn should_pause_source(error: &Self::Error) -> bool {
+        matches!(error, RecoveryError::SourceLocal)
     }
 
     async fn reconnect(&mut self, _query: &CompiledQuery) -> Result<(), Self::Error> {
@@ -159,6 +178,12 @@ impl DriverAdapter for RecoveryAdapter {
     }
 
     async fn shutdown(&mut self) -> Result<(), Self::Error> {
+        if let Some(started) = self.cleanup_started.take() {
+            started.send(()).expect("cleanup observer");
+        }
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup.await.expect("cleanup decision")?;
+        }
         self.inner
             .shutdown()
             .await
@@ -168,7 +193,9 @@ impl DriverAdapter for RecoveryAdapter {
     fn classify_error(error: &Self::Error) -> ReceiverErrorKind {
         match error {
             RecoveryError::Transient => ReceiverErrorKind::Transport,
-            RecoveryError::Permanent => ReceiverErrorKind::Configuration,
+            RecoveryError::Permanent | RecoveryError::SourceLocal => {
+                ReceiverErrorKind::Configuration
+            }
         }
     }
 }
@@ -181,9 +208,13 @@ enum Case {
     ExecuteSetup,
     Revalidate,
     Recurrent,
+    PermanentBegin,
     PermanentValidate,
     PermanentExecute,
     PermanentReconnect,
+    PermanentReconnectSetup,
+    PermanentRevalidate,
+    PermanentRevalidateSetup,
     InvalidMapping,
     DrainBackoff,
     ShutdownReconnect,
@@ -242,9 +273,20 @@ impl Case {
                 (Validate, Ok),
                 (Execute, Ok),
             ],
+            Self::PermanentBegin => vec![(Begin, Fail)],
             Self::PermanentValidate => vec![(Validate, Fail)],
             Self::PermanentExecute => vec![(Validate, Ok), (Execute, Fail)],
             Self::PermanentReconnect => vec![(Validate, Retry), (Reconnect, Fail)],
+            Self::PermanentReconnectSetup => vec![(Validate, Retry), (Begin, Fail)],
+            Self::PermanentRevalidate => vec![
+                (Validate, Ok),
+                (Execute, Retry),
+                (Reconnect, Ok),
+                (Validate, Fail),
+            ],
+            Self::PermanentRevalidateSetup => {
+                vec![(Validate, Retry), (Reconnect, Ok), (Begin, Fail)]
+            }
             Self::InvalidMapping => vec![
                 (Validate, Ok),
                 (Execute, Retry),
@@ -268,9 +310,13 @@ impl Case {
     fn terminal(self) -> bool {
         matches!(
             self,
-            Self::PermanentValidate
+            Self::PermanentBegin
+                | Self::PermanentValidate
                 | Self::PermanentExecute
                 | Self::PermanentReconnect
+                | Self::PermanentReconnectSetup
+                | Self::PermanentRevalidate
+                | Self::PermanentRevalidateSetup
                 | Self::InvalidMapping
         )
     }
@@ -354,6 +400,9 @@ fn run_recovery(case: Case) {
             calls: Rc::clone(&calls),
             cursors: Rc::clone(&cursors),
             cancelled: Rc::clone(&cancelled),
+            pause_reached: None,
+            cleanup_started: None,
+            cleanup: None,
         },
         query_with_polling(
             &config,
@@ -614,15 +663,19 @@ fn transient_database_failures_recover_without_pipeline_restart() {
     }
 }
 
-/// Scenario: Validation, execution, or reconnect fails permanently, or reconnection reveals invalid mapping.
+/// Scenario: Validation, execution, reconnect, revalidation, or preparation setup fails permanently, or reconnect reveals invalid mapping.
 /// Guarantees: Non-retryable failures remain explicit, never emit rows, never advance the checkpoint,
 /// and clean up ownership rather than entering an infinite retry loop.
 #[test]
 fn terminal_database_failures_are_not_retried() {
     for case in [
+        Case::PermanentBegin,
         Case::PermanentValidate,
         Case::PermanentExecute,
         Case::PermanentReconnect,
+        Case::PermanentReconnectSetup,
+        Case::PermanentRevalidate,
+        Case::PermanentRevalidateSetup,
         Case::InvalidMapping,
     ] {
         run_recovery(case);

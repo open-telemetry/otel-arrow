@@ -6,7 +6,7 @@
 use super::MySqlConfigError;
 use otel_arrow_dfe_scraper::database::{
     CatchUpConfig, CheckpointConfig, Cursor, MAX_QUERY_BYTES, PollingConfig, ScalarValue,
-    WatermarkConfig,
+    SourceContext, WatermarkConfig,
 };
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -16,8 +16,10 @@ use std::{fmt, path::Path, time::Duration};
 #[derive(Clone)]
 pub struct MySqlReceiverConfig {
     source_id: String,
+    pub(super) source_context: Option<SourceContext>,
     connection: MySqlConnectionConfig,
     statement: String,
+    pub(super) event_time_column: Option<String>,
     polling: PollingConfig,
     watermark: WatermarkConfig,
     checkpoint: CheckpointConfig,
@@ -41,7 +43,7 @@ impl fmt::Debug for MySqlReceiverConfig {
 }
 
 impl MySqlReceiverConfig {
-    /// Returns the logical source identity.
+    /// Returns the configured output and checkpoint source name.
     #[must_use]
     pub fn source_id(&self) -> &str {
         &self.source_id
@@ -102,15 +104,29 @@ impl MySqlReceiverConfig {
             "query.timeout must be between 1ms and 5min",
         )?;
         raw.watermark.validate()?;
+        if let Some(name) = raw.query.event_time_column.as_deref() {
+            _ = raw.watermark.event_time_column(Some(name))?;
+            if name.chars().count() > 256 || name.chars().any(char::is_control) {
+                return Err(MySqlConfigError::new(
+                    "query.event_time_column must contain at most 256 characters without controls",
+                ));
+            }
+        }
         match &raw.watermark {
             WatermarkConfig::Snapshot {} => {}
-            WatermarkConfig::Scalar { initial, .. } => {
-                if !matches!(initial, ScalarValue::Int64(_)) {
+            WatermarkConfig::Scalar { initial, .. } => match initial {
+                ScalarValue::Int64(_) => {}
+                ScalarValue::Timestamp(text) if text.len() <= 40 => {
+                    Cursor::Scalar(initial.clone())
+                        .validate()
+                        .map_err(|_| MySqlConfigError::new("invalid MySQL scalar timestamp"))?;
+                }
+                _ => {
                     return Err(MySqlConfigError::new(
-                        "MySQL scalar cursors support only signed int64 values",
+                        "MySQL scalar cursors require a signed int64 or valid timestamp",
                     ));
                 }
-            }
+            },
             WatermarkConfig::Composite {
                 timestamp,
                 tie_breaker,
@@ -127,8 +143,10 @@ impl MySqlReceiverConfig {
         raw.checkpoint.validate()?;
         Ok(Self {
             source_id: raw.source_id,
+            source_context: raw.source_context,
             connection,
             statement: raw.query.statement,
+            event_time_column: raw.query.event_time_column,
             polling,
             watermark: raw.watermark,
             checkpoint: raw.checkpoint,
@@ -283,6 +301,8 @@ struct TlsConfig {
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     source_id: String,
+    #[serde(default)]
+    source_context: Option<SourceContext>,
     connection: RawConnectionConfig,
     query: QueryConfig,
     watermark: WatermarkConfig,
@@ -315,6 +335,8 @@ struct RawConnectionConfig {
 #[serde(deny_unknown_fields)]
 struct QueryConfig {
     statement: String,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    event_time_column: Option<String>,
     #[serde(default = "default_interval", with = "humantime_serde")]
     interval: Duration,
     #[serde(default = "default_query_timeout", with = "humantime_serde")]

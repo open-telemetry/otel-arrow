@@ -5,7 +5,8 @@
 
 use super::{MySqlConfigError, MySqlReceiverConfig};
 use otel_arrow_dfe_scraper::database::{
-    ColumnMetadata, CompiledQuery, DatabaseSystem, OutputConfig, SourceQuery, WatermarkConfig,
+    ColumnMetadata, CompiledQuery, DatabaseEndpoint, DatabaseSystem, LogicalSourceId, OutputConfig,
+    ScalarValue, SourceQuery, WatermarkConfig,
 };
 use secrecy::zeroize::Zeroizing;
 use serde_json::json;
@@ -16,7 +17,7 @@ use std::fmt;
 pub enum MySqlParameter {
     /// The committed signed scalar cursor.
     ScalarInt64,
-    /// The committed composite timestamp, converted using validated live precision.
+    /// The committed scalar or composite timestamp at validated live precision.
     Timestamp,
     /// The committed signed composite tie-breaker.
     TieBreaker,
@@ -31,6 +32,7 @@ pub struct MySqlQueryPlan {
     source: SourceQuery,
     parameters: Vec<MySqlParameter>,
     fingerprint: String,
+    pub(super) logical_source_id: LogicalSourceId,
 }
 
 impl fmt::Debug for MySqlQueryPlan {
@@ -42,23 +44,17 @@ impl fmt::Debug for MySqlQueryPlan {
 impl MySqlQueryPlan {
     /// Prepares the shared read-only query contract without database or filesystem I/O.
     pub fn prepare(config: &MySqlReceiverConfig) -> Result<Self, MySqlConfigError> {
-        let output = match config.watermark() {
-            WatermarkConfig::Snapshot {} => OutputConfig::default(),
-            WatermarkConfig::Scalar { column, .. } => OutputConfig {
-                timestamp_column: None,
-                validation_columns: vec![column.clone()],
-            },
-            WatermarkConfig::Composite {
-                timestamp,
-                tie_breaker,
-            } => OutputConfig {
-                timestamp_column: Some(timestamp.column.clone()),
-                validation_columns: vec![tie_breaker.column.clone()],
+        let output = OutputConfig {
+            timestamp_column: config.event_time_column.clone(),
+            validation_columns: match config.watermark() {
+                WatermarkConfig::Snapshot {} => vec![],
+                WatermarkConfig::Scalar { column, .. } => vec![column.clone()],
+                WatermarkConfig::Composite { tie_breaker, .. } => vec![tie_breaker.column.clone()],
             },
         };
         let sql = SourceQuery::trim_statement(config.statement(), DatabaseSystem::MySql)
             .map_err(MySqlConfigError::from)?;
-        let query = CompiledQuery::compile(
+        let query = CompiledQuery::compile_receiver(
             sql,
             config.polling().clone(),
             config.watermark(),
@@ -86,6 +82,10 @@ impl MySqlQueryPlan {
             .parameter_order()
             .iter()
             .map(|&role| match config.watermark() {
+                WatermarkConfig::Scalar {
+                    initial: ScalarValue::Timestamp(_),
+                    ..
+                } => MySqlParameter::Timestamp,
                 WatermarkConfig::Scalar { .. } => MySqlParameter::ScalarInt64,
                 WatermarkConfig::Composite { .. } if role == 0 => MySqlParameter::Timestamp,
                 WatermarkConfig::Composite { .. } => MySqlParameter::TieBreaker,
@@ -95,12 +95,28 @@ impl MySqlQueryPlan {
         if !matches!(config.watermark(), WatermarkConfig::Snapshot {}) {
             parameters.push(MySqlParameter::PageLimit);
         }
-        let fingerprint = fingerprint(config, &query, source.fingerprint_sql())?;
+        let mut fingerprint = fingerprint(config, &query, source.fingerprint_sql())?;
+        if let Some(context) = &config.source_context {
+            fingerprint = context.checkpoint_fingerprint(&fingerprint);
+        }
+        let connection = config.connection();
+        let logical_source_id = LogicalSourceId::new(
+            DatabaseSystem::MySql,
+            DatabaseEndpoint::Network {
+                host: connection.host(),
+                port: connection.port(),
+                database: connection.database(),
+            },
+            source.fingerprint_sql(),
+            query.watermark(),
+            config.source_context.as_ref(),
+        );
         Ok(Self {
             query,
             source,
             parameters,
             fingerprint,
+            logical_source_id,
         })
     }
 
@@ -130,7 +146,7 @@ impl MySqlQueryPlan {
         &self.parameters
     }
 
-    /// Returns the source/query/cursor/mapping identity, excluding operational tuning.
+    /// Returns checkpoint identity, excluding tuning and event-time overrides.
     #[must_use]
     pub fn config_fingerprint(&self) -> &str {
         &self.fingerprint
@@ -185,7 +201,11 @@ fn fingerprint(
             cursor,
             (
                 "all_columns_v1",
-                &query.output().timestamp_column,
+                // Preserve the original mapping in existing checkpoint fingerprints.
+                query
+                    .watermark()
+                    .as_composite()
+                    .map(|spec| &spec.timestamp_column),
                 &query.output().validation_columns,
             ),
         ))
