@@ -27,6 +27,7 @@ otel-arrow-dfe-pdata-otlp-macros = { workspace = true }
 otel-arrow-dfe-pdata-otlp-model = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }
+hashbrown = { workspace = true }
 hex = { workspace = true }
 nix = { workspace = true }
 num_enum = { workspace = true }
@@ -47,6 +48,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+xxhash-rust = { workspace = true }
 
 [dev-dependencies]
 libtest-mimic.workspace = true
