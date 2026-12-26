@@ -15,7 +15,8 @@
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,9 +41,9 @@ use otel_arrow_dfe_otap::accessory::slots::Key;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use serde::{Deserialize, Serialize};
-use slotmap::Key as _;
+use slotmap::{DefaultKey, Key as _, SlotMap};
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Config, Engine, EngineWeak, Store, UpdateDeadline};
 
 use crate::bindings::KernelProcessor;
 use crate::bindings::exports::otel::otap_dataflow_plugin::processor::Output;
@@ -142,6 +143,249 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
     target = "otel.processor.wasm_processor",
 );
 
+/// Interval at which the background epoch ticker advances the engine epoch.
+const EPOCH_TICK_INTERVAL_MS: u64 = 10;
+/// Initial epoch ticks before the first cooperative yield on a guest call.
+///
+/// Using 2 ticks (10-20 ms with a 10 ms shared ticker) ensures normal sub-10 ms
+/// calls never hit `epoch_deadline_callback`, allocate a yield future, or
+/// suspend their fiber simply for straddling a global tick boundary.
+const EPOCH_INITIAL_YIELD_TICKS: u64 = 2;
+/// Epoch ticks between subsequent cooperative async yields once a guest call
+/// runs past its initial slice under [`ExecutionGuard::Epoch`].
+const EPOCH_YIELD_INTERVAL_TICKS: u64 = 1;
+
+/// Initial epoch deadline ticks for one guest call.
+fn initial_epoch_deadline_ticks(timeout: Duration) -> u64 {
+    if timeout <= Duration::from_millis(EPOCH_TICK_INTERVAL_MS) {
+        EPOCH_YIELD_INTERVAL_TICKS
+    } else {
+        EPOCH_INITIAL_YIELD_TICKS
+    }
+}
+
+/// Mechanism used by Wasmtime to interrupt runaway guest execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionGuard {
+    /// Deterministic instruction-counting fuel metering (default).
+    #[default]
+    Fuel,
+    /// Cooperative wall-clock epoch interruption that periodically yields to
+    /// the async executor and interrupts once the guest-call deadline expires
+    /// (avoids fuel-accounting codegen overhead and speeds up cold compilation).
+    Epoch,
+}
+
+struct TickerEntry {
+    engine: EngineWeak,
+    refs: usize,
+}
+
+#[derive(Default)]
+struct EpochTickerState {
+    entries: SlotMap<DefaultKey, TickerEntry>,
+    running: bool,
+    handle: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    spawn_count: usize,
+}
+
+/// Process-wide background ticker that drives all active epoch-guarded
+/// Wasmtime engines from a single OS thread.
+///
+/// The thread starts lazily on the first `ExecutionGuard::Epoch` registration
+/// and exits when the last guard drops, avoiding a dedicated OS thread per
+/// core/processor while keeping `ExecutionGuard::Fuel` thread-free.
+struct SharedEpochTicker {
+    tick_interval: Duration,
+    state: Mutex<EpochTickerState>,
+    wake: Condvar,
+}
+
+static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
+    Arc::new(SharedEpochTicker::new(Duration::from_millis(
+        EPOCH_TICK_INTERVAL_MS,
+    )))
+});
+
+impl SharedEpochTicker {
+    fn new(tick_interval: Duration) -> Self {
+        Self {
+            tick_interval,
+            state: Mutex::new(EpochTickerState::default()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn register(self: &Arc<Self>, engine: &Engine) -> Result<EpochTickerGuard, ConfigError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Deduplicate registrations referencing the same Engine so future
+        // shared-engine setups never advance one engine's epoch twice per tick.
+        let mut existing_key = None;
+        for (key, entry) in &mut state.entries {
+            if entry
+                .engine
+                .upgrade()
+                .is_some_and(|existing| Engine::same(&existing, engine))
+            {
+                entry.refs += 1;
+                existing_key = Some(key);
+                break;
+            }
+        }
+        let key = match existing_key {
+            Some(key) => key,
+            None => state.entries.insert(TickerEntry {
+                engine: engine.weak(),
+                refs: 1,
+            }),
+        };
+
+        let prev_handle = if !state.running {
+            let ticker = Arc::clone(self);
+            let handle = thread::Builder::new()
+                .name("wasm-epoch-ticker".into())
+                .spawn(move || ticker.run_loop())
+                .map_err(|e| {
+                    if let Some(entry) = state.entries.get_mut(key) {
+                        entry.refs -= 1;
+                        if entry.refs == 0 {
+                            let _ = state.entries.remove(key);
+                        }
+                    }
+                    ConfigError::InvalidUserConfig {
+                        error: format!("failed to spawn wasm epoch ticker thread: {e}"),
+                    }
+                })?;
+            state.running = true;
+            #[cfg(test)]
+            {
+                state.spawn_count += 1;
+            }
+            state.handle.replace(handle)
+        } else {
+            None
+        };
+        drop(state);
+
+        // Join any previously exited ticker thread outside the lock.
+        if let Some(handle) = prev_handle {
+            let _ = handle.join();
+        }
+        Ok(EpochTickerGuard {
+            ticker: Arc::clone(self),
+            key,
+        })
+    }
+
+    fn unregister(&self, key: DefaultKey) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.entries.get_mut(key) {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                let _ = state.entries.remove(key);
+            }
+        }
+        if state.entries.is_empty() {
+            self.wake.notify_one();
+        }
+    }
+
+    fn run_loop(&self) {
+        let mut upgraded = Vec::new();
+        let mut next_tick = std::time::Instant::now() + self.tick_interval;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.entries.is_empty() {
+                state.running = false;
+                return;
+            }
+            let now = std::time::Instant::now();
+            if next_tick > now {
+                let remaining = next_tick - now;
+                let (next_state, _) = self
+                    .wake
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next_state;
+                continue;
+            }
+            // Hold only weak references in the registry (per Wasmtime's
+            // `Engine::increment_epoch` guidance) and release the lock before
+            // ticking and dropping upgraded handles.
+            state
+                .entries
+                .retain(|_, entry| match entry.engine.upgrade() {
+                    Some(engine) => {
+                        upgraded.push(engine);
+                        true
+                    }
+                    None => false,
+                });
+            drop(state);
+
+            for engine in upgraded.drain(..) {
+                engine.increment_epoch();
+            }
+            next_tick = std::time::Instant::now() + self.tick_interval;
+            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_engine_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn spawn_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawn_count
+    }
+
+    #[cfg(test)]
+    fn join_when_idle(&self) {
+        let handle = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                state.entries.is_empty(),
+                "join_when_idle called while engines are still registered"
+            );
+            state.handle.take()
+        };
+        if let Some(handle) = handle {
+            handle
+                .join()
+                .expect("epoch ticker thread should exit cleanly");
+        }
+    }
+}
+
+/// RAII handle that unregisters an engine from its shared epoch ticker on drop.
+struct EpochTickerGuard {
+    ticker: Arc<SharedEpochTicker>,
+    key: DefaultKey,
+}
+
+impl EpochTickerGuard {
+    fn register(engine: &Engine) -> Result<Self, ConfigError> {
+        SHARED_EPOCH_TICKER.register(engine)
+    }
+}
+
+impl Drop for EpochTickerGuard {
+    fn drop(&mut self) {
+        self.ticker.unregister(self.key);
+    }
+}
+
 /// Configuration for the WASM processor node.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WasmProcessorConfig {
@@ -160,6 +404,9 @@ pub struct WasmProcessorConfig {
     /// Maximum inputs awaiting downstream completion (1..=1024).
     #[serde(default = "default_max_inflight")]
     pub max_inflight_inputs: usize,
+    /// Wasmtime guest interruption guard (`fuel` default or `epoch`).
+    #[serde(default)]
+    pub execution_guard: ExecutionGuard,
 }
 
 const fn default_max_outputs() -> usize {
@@ -194,6 +441,9 @@ struct NativeOutput {
 /// The wasmtime types are `!Send`/`!Sync`; the node is therefore a local
 /// (single-threaded) processor confined to one pipeline/core thread.
 pub struct WasmProcessor {
+    // Declared before `store`, `_component`, and `_engine` so unregistration
+    // completes before this processor drops its strong engine references.
+    _epoch_ticker: Option<EpochTickerGuard>,
     store: Store<HostState>,
     instance: KernelProcessor,
     metrics: WasmProcessorAllMetrics,
@@ -202,6 +452,7 @@ pub struct WasmProcessor {
     // in the hot path.
     _engine: Engine,
     _component: Component,
+    execution_guard: ExecutionGuard,
     guest_call_timeout: Duration,
     // Terminal after a guest-call or output-cleanup failure, including
     // host-detected violations that do not themselves trap Wasmtime.
@@ -220,30 +471,58 @@ impl WasmProcessor {
     /// so a misconfigured plugin fails pipeline *startup*, not a later
     /// runtime `process` call.
     ///
+    #[cfg(test)]
     fn from_path(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         metrics: WasmProcessorAllMetrics,
     ) -> Result<Self, ConfigError> {
-        Self::from_path_with_timeout(
+        Self::from_path_with_guard(
             wasm_path,
             plugin_config,
             node_name,
             metrics,
             GUEST_CALL_TIMEOUT,
+            ExecutionGuard::Fuel,
         )
     }
 
+    #[cfg(test)]
     fn from_path_with_timeout(
+        wasm_path: &PathBuf,
+        plugin_config: Option<&serde_json::Value>,
+        node_name: String,
+        metrics: WasmProcessorAllMetrics,
+        guest_call_timeout: Duration,
+    ) -> Result<Self, ConfigError> {
+        Self::from_path_with_guard(
+            wasm_path,
+            plugin_config,
+            node_name,
+            metrics,
+            guest_call_timeout,
+            ExecutionGuard::Fuel,
+        )
+    }
+
+    fn from_path_with_guard(
         wasm_path: &PathBuf,
         plugin_config: Option<&serde_json::Value>,
         node_name: String,
         mut metrics: WasmProcessorAllMetrics,
         guest_call_timeout: Duration,
+        execution_guard: ExecutionGuard,
     ) -> Result<Self, ConfigError> {
         let mut engine_config = Config::new();
-        let _ = engine_config.consume_fuel(true);
+        match execution_guard {
+            ExecutionGuard::Fuel => {
+                let _ = engine_config.consume_fuel(true);
+            }
+            ExecutionGuard::Epoch => {
+                let _ = engine_config.epoch_interruption(true);
+            }
+        }
         let _ = engine_config.wasm_component_model_async(true);
         let _ = engine_config.wasm_component_model_more_async_builtins(true);
         let _ = engine_config.wasm_component_model_async_stackful(true);
@@ -251,6 +530,10 @@ impl WasmProcessor {
         let engine = Engine::new(&engine_config).map_err(|e| ConfigError::InvalidUserConfig {
             error: format!("failed to configure wasm engine: {e}"),
         })?;
+        let epoch_ticker = match execution_guard {
+            ExecutionGuard::Epoch => Some(EpochTickerGuard::register(&engine)?),
+            ExecutionGuard::Fuel => None,
+        };
         let component = Component::from_file(&engine, wasm_path).map_err(|e| {
             ConfigError::InvalidUserConfig {
                 error: format!("failed to load wasm component at {wasm_path:?}: {e:?}"),
@@ -293,27 +576,48 @@ impl WasmProcessor {
         // including imports during instantiation and exported error results.
         store.set_hostcall_fuel(MAX_GUEST_HOSTCALL_BYTES);
         store.limiter(|state| state as &mut dyn wasmtime::ResourceLimiter);
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        if execution_guard == ExecutionGuard::Epoch {
+            // Yield via `tokio::task::yield_now()` on each tick rather than
+            // Wasmtime's default immediate re-wake so Tokio's single-threaded
+            // LocalRuntime drains ready tasks (Ack/Nack, shutdown) and polls
+            // its I/O and timer driver (telemetry ticks) instead of waiting for
+            // `event_interval` polls. Outside Tokio (e.g. sync initialization),
+            // `tokio::task::yield_now()` falls back to waking immediately.
+            store.epoch_deadline_callback(|store| {
+                if store
+                    .data()
+                    .epoch_deadline_expired(std::time::Instant::now())
+                {
+                    Ok(UpdateDeadline::Interrupt)
+                } else {
+                    Ok(UpdateDeadline::YieldCustom(
+                        EPOCH_YIELD_INTERVAL_TICKS,
+                        Box::pin(tokio::task::yield_now()),
+                    ))
+                }
+            });
+        }
+        Self::arm_guard(&mut store, execution_guard, guest_call_timeout).map_err(|e| {
+            ConfigError::InvalidUserConfig {
+                error: format!("failed to configure wasm execution guard: {e}"),
+            }
+        })?;
         let instance = futures::executor::block_on(KernelProcessor::instantiate_async(
             &mut store, &component, &linker,
         ))
         .map_err(|e| ConfigError::InvalidUserConfig {
-            error: format!("failed to instantiate wasm plugin: {e}"),
+            error: format!("failed to instantiate wasm plugin: {e:#}"),
         })?;
 
-        // Reset fuel after instantiation: instantiation runs guest code
-        // (component/core start functions), so without this `initialize`
+        // Reset execution budget after instantiation: instantiation runs guest
+        // code (component/core start functions), so without this `initialize`
         // would run on whatever budget instantiation happened to leave,
         // making startup failures depend on instantiation cost.
-        store
-            .set_fuel(GUEST_FUEL_PER_CALL)
-            .map_err(|e| ConfigError::InvalidUserConfig {
-                error: format!("failed to configure wasm execution fuel: {e}"),
-            })?;
+        Self::arm_guard(&mut store, execution_guard, guest_call_timeout).map_err(|e| {
+            ConfigError::InvalidUserConfig {
+                error: format!("failed to configure wasm execution guard: {e}"),
+            }
+        })?;
         // Call the guest's `initialize` export exactly once, before any
         // `process` call is ever attempted.
         store.data_mut().begin_guest_call();
@@ -380,11 +684,13 @@ impl WasmProcessor {
         }
 
         Ok(Self {
+            _epoch_ticker: epoch_ticker,
             store,
             instance,
             metrics,
             _engine: engine,
             _component: component,
+            execution_guard,
             guest_call_timeout,
             poisoned: false,
             max_outputs_per_call: default_max_outputs(),
@@ -394,6 +700,21 @@ impl WasmProcessor {
                     .expect("positive default"),
             ),
         })
+    }
+
+    fn arm_guard(
+        store: &mut Store<HostState>,
+        execution_guard: ExecutionGuard,
+        guest_call_timeout: Duration,
+    ) -> wasmtime::Result<()> {
+        match execution_guard {
+            ExecutionGuard::Fuel => store.set_fuel(GUEST_FUEL_PER_CALL),
+            ExecutionGuard::Epoch => {
+                store.data_mut().arm_epoch_deadline(guest_call_timeout);
+                store.set_epoch_deadline(initial_epoch_deadline_ticks(guest_call_timeout));
+                Ok(())
+            }
+        }
     }
 
     fn drain_host_service_counters(&mut self) {
@@ -412,7 +733,11 @@ impl WasmProcessor {
         if self.poisoned {
             return Err(wasmtime::Error::msg(WASM_INSTANCE_POISONED));
         }
-        self.store.set_fuel(GUEST_FUEL_PER_CALL)?;
+        Self::arm_guard(
+            &mut self.store,
+            self.execution_guard,
+            self.guest_call_timeout,
+        )?;
         let input = self
             .store
             .data_mut()
@@ -781,11 +1106,13 @@ fn create_wasm_processor(
 
     let metrics = WasmProcessorAllMetrics::new(&pipeline_ctx);
     config.validate()?;
-    let mut processor = WasmProcessor::from_path(
+    let mut processor = WasmProcessor::from_path_with_guard(
         &config.wasm_path,
         config.config.as_ref(),
         node.name.to_string(),
         metrics,
+        GUEST_CALL_TIMEOUT,
+        config.execution_guard,
     )?;
     processor.max_outputs_per_call = config.max_outputs_per_call;
     processor.contexts = Contexts::new(
@@ -808,6 +1135,230 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// Scenario: `WasmProcessorConfig` is deserialized with and without an
+    /// explicit `execution_guard` field.
+    /// Guarantees: Omitting `execution_guard` defaults to `ExecutionGuard::Fuel`
+    /// while `"epoch"` selects `ExecutionGuard::Epoch`.
+    #[test]
+    fn execution_guard_config_defaults_to_fuel_and_parses_epoch() {
+        let default_cfg: WasmProcessorConfig =
+            serde_json::from_value(serde_json::json!({ "wasm_path": "/plugin.wasm" }))
+                .expect("default config");
+        assert_eq!(default_cfg.execution_guard, ExecutionGuard::Fuel);
+
+        let epoch_cfg: WasmProcessorConfig = serde_json::from_value(serde_json::json!({
+            "wasm_path": "/plugin.wasm",
+            "execution_guard": "epoch"
+        }))
+        .expect("epoch config");
+        assert_eq!(epoch_cfg.execution_guard, ExecutionGuard::Epoch);
+    }
+
+    /// Scenario: `HostState` epoch deadline tracking is checked unarmed and
+    /// armed with zero, finite, and saturating (`Duration::MAX`) timeouts.
+    /// Guarantees: Unarmed states fail closed, zero timeouts expire immediately,
+    /// finite deadlines expire only at or after the configured instant, and
+    /// `Duration::MAX` neither panics nor prematurely expires.
+    #[test]
+    fn epoch_call_deadline_tracks_expiration_and_fails_closed() {
+        let t0 = std::time::Instant::now();
+        let mut state = HostState::new();
+        assert!(
+            state.epoch_deadline_expired(t0),
+            "unarmed epoch deadline must fail closed"
+        );
+
+        state.arm_epoch_deadline_at(t0, Duration::ZERO);
+        assert!(state.epoch_deadline_expired(t0));
+
+        state.arm_epoch_deadline_at(t0, Duration::from_millis(50));
+        assert!(!state.epoch_deadline_expired(t0));
+        assert!(!state.epoch_deadline_expired(t0 + Duration::from_millis(49)));
+        assert!(state.epoch_deadline_expired(t0 + Duration::from_millis(50)));
+        assert!(state.epoch_deadline_expired(t0 + Duration::from_millis(100)));
+
+        state.arm_epoch_deadline_at(t0, Duration::MAX);
+        assert!(!state.epoch_deadline_expired(t0));
+        assert!(!state.epoch_deadline_expired(t0 + Duration::from_secs(3600)));
+
+        assert_eq!(initial_epoch_deadline_ticks(Duration::ZERO), 1);
+        assert_eq!(initial_epoch_deadline_ticks(Duration::from_millis(10)), 1);
+        assert_eq!(initial_epoch_deadline_ticks(Duration::from_millis(11)), 2);
+        assert_eq!(initial_epoch_deadline_ticks(GUEST_CALL_TIMEOUT), 2);
+    }
+
+    /// RAII guard that kills and reaps a watchdog child process if it is still
+    /// running when the guard drops (on timeout or early panic).
+    struct ChildProcessGuard(Option<std::process::Child>);
+
+    impl Drop for ChildProcessGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Run `body` inside a child copy of the current test binary bounded by an
+    /// independent wall-clock deadline.
+    ///
+    /// Synchronous infinite Wasm loops never yield back to the Rust executor if
+    /// epoch interruption or ticker advancement regresses, so an in-executor
+    /// timeout cannot fire. Running the test body in a child process lets the
+    /// parent enforce a hard wall-clock bound, kill and reap a hung child, and
+    /// verify via a sentinel file that the target test actually executed.
+    fn run_with_process_watchdog(
+        child_env: &str,
+        test_name: &str,
+        timeout: Duration,
+        body: impl FnOnce(),
+    ) {
+        if let Some(sentinel) = std::env::var_os(child_env) {
+            body();
+            std::fs::write(sentinel, b"ok").expect("write watchdog completion sentinel");
+            return;
+        }
+
+        let sentinel_dir = tempfile::tempdir().expect("create watchdog sentinel directory");
+        let sentinel_path = sentinel_dir.path().join("done");
+        let child = std::process::Command::new(
+            std::env::current_exe().expect("current test executable path"),
+        )
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(child_env, &sentinel_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("spawn watchdog child test process");
+        let mut guard = ChildProcessGuard(Some(child));
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let status = guard
+                .0
+                .as_mut()
+                .expect("child handle")
+                .try_wait()
+                .expect("poll watchdog child process");
+            if let Some(status) = status {
+                let _ = guard.0.take();
+                assert!(
+                    status.success(),
+                    "watchdog child test `{test_name}` failed with status: {status}"
+                );
+                assert!(
+                    sentinel_path.is_file(),
+                    "watchdog child test `{test_name}` exited cleanly without running test body \
+                     (verify --exact test path)"
+                );
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                drop(guard);
+                panic!(
+                    "watchdog child test `{test_name}` exceeded {timeout:?} deadline \
+                     (epoch interruption or ticker advancement may have regressed)"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Scenario: Multiple epoch-interrupted Wasmtime engines (including a
+    /// duplicate registration of the same engine) register with one
+    /// `SharedEpochTicker`, unregister incrementally, and later re-register.
+    /// Guarantees: A single background OS thread ticks all registered engines,
+    /// duplicate registrations of the same engine are ref-counted without
+    /// duplicating entries, dropping one guard keeps remaining engines ticking,
+    /// dropping the final guard stops the thread cleanly, and subsequent
+    /// registration restarts it lazily.
+    #[test]
+    fn shared_epoch_ticker_multiplexes_engines_and_exits_when_idle() {
+        run_with_process_watchdog(
+            "OTAP_WASM_SHARED_TICKER_CHILD",
+            "processor::tests::shared_epoch_ticker_multiplexes_engines_and_exits_when_idle",
+            Duration::from_secs(20),
+            || {
+                fn new_epoch_engine() -> Engine {
+                    let mut cfg = Config::new();
+                    let _ = cfg.epoch_interruption(true);
+                    Engine::new(&cfg).expect("epoch-enabled engine")
+                }
+
+                fn run_spin_until_interrupt(engine: &Engine) {
+                    let module = wasmtime::Module::new(
+                        engine,
+                        wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#)
+                            .expect("valid spin WAT"),
+                    )
+                    .expect("compile spin module");
+                    let mut store = Store::new(engine, ());
+                    store.set_epoch_deadline(2);
+                    let instance = wasmtime::Instance::new(&mut store, &module, &[])
+                        .expect("instantiate spin module");
+                    let spin = instance
+                        .get_typed_func::<(), ()>(&mut store, "spin")
+                        .expect("spin export");
+                    let err = spin
+                        .call(&mut store, ())
+                        .expect_err("spinning guest must trap on epoch deadline");
+                    assert_eq!(
+                        err.downcast_ref::<wasmtime::Trap>(),
+                        Some(&wasmtime::Trap::Interrupt),
+                        "expected Trap::Interrupt, got: {err:#}"
+                    );
+                }
+
+                let ticker = Arc::new(SharedEpochTicker::new(Duration::from_millis(5)));
+                let engine_a = new_epoch_engine();
+                let engine_b = new_epoch_engine();
+
+                assert_eq!(ticker.spawn_count(), 0);
+                let guard_a = ticker.register(&engine_a).expect("register engine A");
+                let guard_b1 = ticker.register(&engine_b).expect("register engine B");
+                let guard_b2 = ticker
+                    .register(&engine_b)
+                    .expect("register duplicate engine B");
+                assert_eq!(
+                    ticker.spawn_count(),
+                    1,
+                    "multiple engines must share a single ticker thread"
+                );
+                assert_eq!(
+                    ticker.active_engine_count(),
+                    2,
+                    "duplicate registrations of the same engine must be ref-counted"
+                );
+
+                run_spin_until_interrupt(&engine_a);
+                run_spin_until_interrupt(&engine_b);
+
+                // Dropping engine A and one ref for engine B must keep engine B
+                // ticking on the same background thread.
+                drop(guard_a);
+                drop(guard_b2);
+                assert_eq!(ticker.active_engine_count(), 1);
+                assert_eq!(ticker.spawn_count(), 1);
+                run_spin_until_interrupt(&engine_b);
+
+                // Dropping the final guard must allow the ticker thread to exit
+                // cleanly.
+                drop(guard_b1);
+                assert_eq!(ticker.active_engine_count(), 0);
+                ticker.join_when_idle();
+
+                // A later registration must lazily restart the ticker thread.
+                let guard_c = ticker.register(&engine_a).expect("re-register engine A");
+                assert_eq!(ticker.spawn_count(), 2);
+                run_spin_until_interrupt(&engine_a);
+                drop(guard_c);
+                ticker.join_when_idle();
+            },
+        );
+    }
 
     /// Scenario: The host deadline races an operation that never completes,
     /// while initialization is driven without a Tokio runtime.
@@ -986,6 +1537,283 @@ mod tests {
         assert!(
             processor.store.data().table.is_empty(),
             "a rejected retry must not insert another input resource"
+        );
+    }
+
+    fn spinning_plugin_fixture() -> tempfile::NamedTempFile {
+        use std::io::Write;
+
+        const SPINNING_COMPONENT: &str = r#"
+            (component
+              (import "otel:otap-dataflow-plugin/otel-kernels@0.2.0"
+                (instance $kernels
+                  (export "pdata" (type (sub resource)))))
+              (alias export $kernels "pdata" (type $pdata))
+              (core module $libc
+                (memory (export "memory") 1))
+              (core instance $libc (instantiate $libc))
+              (core module $guest
+                (import "libc" "memory" (memory 1))
+                (func (export "initialize") (result i32)
+                  i32.const 16)
+                (func (export "process") (param i32) (result i32)
+                  (loop $spin
+                    br $spin)
+                  unreachable))
+              (core instance $guest
+                (instantiate $guest
+                  (with "libc" (instance $libc))))
+              (type $init-error (record (field "message" string)))
+              (func $initialize async
+                (result (result (error $init-error)))
+                (canon lift
+                  (core func $guest "initialize")
+                  (memory (core memory $libc "memory"))))
+              (type $output (record (field "port" (option string)) (field "data" (own $pdata))))
+              (func $process async (param "data" (own $pdata))
+                (result (list $output))
+                (canon lift
+                  (core func $guest "process")
+                  (memory (core memory $libc "memory"))))
+              (instance $lifecycle
+                (export "init-error" (type $init-error))
+                (export "initialize" (func $initialize)))
+              (instance $processor
+                (export "pdata" (type $pdata))
+                (export "output" (type $output))
+                (export "process" (func $process)))
+              (export "otel:otap-dataflow-plugin/lifecycle@0.2.0"
+                (instance $lifecycle))
+              (export "otel:otap-dataflow-plugin/processor@0.2.0"
+                (instance $processor)))
+        "#;
+
+        let mut fixture = tempfile::NamedTempFile::new().expect("create component fixture file");
+        fixture
+            .write_all(&wat::parse_str(SPINNING_COMPONENT).expect("valid component WAT"))
+            .expect("write component fixture");
+        fixture
+    }
+
+    /// Scenario: A plugin runs an infinite synchronous CPU loop inside
+    /// `process` while configured with `ExecutionGuard::Epoch`.
+    /// Guarantees: The epoch guard yields cooperatively and terminates the
+    /// guest once the overall call deadline expires, poisons the instance,
+    /// reclaims the input pdata resource, and rejects subsequent process calls,
+    /// all bounded by an independent child-process watchdog.
+    #[test]
+    fn runaway_guest_is_interrupted_by_epoch_guard_and_poisons_the_instance() {
+        run_with_process_watchdog(
+            "OTAP_WASM_EPOCH_SPIN_CHILD",
+            "processor::tests::runaway_guest_is_interrupted_by_epoch_guard_and_poisons_the_instance",
+            Duration::from_secs(20),
+            || {
+                let fixture = spinning_plugin_fixture();
+                let controller_ctx = ControllerContext::new(
+                    otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+                );
+                let pipeline_ctx =
+                    controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+                let mut processor = WasmProcessor::from_path_with_guard(
+                    &fixture.path().to_path_buf(),
+                    None,
+                    "epoch-spin-test".to_string(),
+                    WasmProcessorAllMetrics::new(&pipeline_ctx),
+                    Duration::from_millis(100),
+                    ExecutionGuard::Epoch,
+                )
+                .expect("a spinning guest still initializes cleanly under epoch guard");
+                assert!(!processor.poisoned);
+
+                let error =
+                    futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+                        .expect_err("an endless guest loop must stop under epoch guard");
+                // Because the epoch callback yields every tick while sharing
+                // `guest_call_timeout` with `with_guest_call_timeout`, either
+                // `Trap::Interrupt` or the outer deadline cancellation can win
+                // right on the boundary tick.
+                let is_epoch_interrupt =
+                    error.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt);
+                let is_call_timeout = error.to_string().contains("WASM plugin process timed out");
+                assert!(
+                    is_epoch_interrupt || is_call_timeout,
+                    "expected Trap::Interrupt or process timeout, got: {error:#}"
+                );
+                assert!(
+                    processor.poisoned,
+                    "an epoch-interrupted instance must be marked unusable"
+                );
+                assert!(
+                    processor.store.data().table.is_empty(),
+                    "epoch interruption must reclaim the input pdata resource"
+                );
+
+                let retry_error =
+                    futures::executor::block_on(processor.run_guest(build_logs_batch(&["ERROR"])))
+                        .expect_err("a poisoned instance must reject later process calls");
+                assert_eq!(retry_error.to_string(), WASM_INSTANCE_POISONED);
+            },
+        );
+    }
+
+    /// Scenario: A plugin runs an infinite synchronous CPU loop inside
+    /// `process` on a single-threaded Tokio `LocalRuntime` under
+    /// `ExecutionGuard::Epoch` alongside a sibling task using Tokio's scheduler
+    /// and timer driver.
+    /// Guarantees: The epoch callback yields cooperatively via
+    /// `tokio::task::yield_now()` so the sibling task and its Tokio timer
+    /// complete well before the guest's overall deadline, and dropping the
+    /// guest future cancels cleanly.
+    #[test]
+    fn epoch_guard_yields_to_tokio_tasks_and_timers_during_cpu_bound_guest() {
+        run_with_process_watchdog(
+            "OTAP_WASM_EPOCH_YIELD_CHILD",
+            "processor::tests::epoch_guard_yields_to_tokio_tasks_and_timers_during_cpu_bound_guest",
+            Duration::from_secs(20),
+            || {
+                let fixture = spinning_plugin_fixture();
+                let controller_ctx = ControllerContext::new(
+                    otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+                );
+                let pipeline_ctx =
+                    controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+                let mut processor = WasmProcessor::from_path_with_guard(
+                    &fixture.path().to_path_buf(),
+                    None,
+                    "epoch-yield-test".to_string(),
+                    WasmProcessorAllMetrics::new(&pipeline_ctx),
+                    Duration::from_secs(5),
+                    ExecutionGuard::Epoch,
+                )
+                .expect("spinning guest initializes cleanly under epoch guard");
+
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build_local(tokio::runtime::LocalOptions::default())
+                    .expect("build single-threaded LocalRuntime");
+
+                rt.block_on(async {
+                    let sibling = tokio::task::spawn_local(async {
+                        // Exercise both ready-queue scheduling and Tokio's
+                        // timer driver while the guest is spinning on this
+                        // thread.
+                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        42u32
+                    });
+
+                    // Poll the spinning guest first (`biased`) so the sibling
+                    // task can only make progress if the epoch callback yields
+                    // back to Tokio.
+                    let sibling_value = tokio::select! {
+                        biased;
+                        res = processor.run_guest(build_logs_batch(&["ERROR"])) => {
+                            panic!(
+                                "guest finished or timed out before sibling task made progress: {res:?}"
+                            );
+                        }
+                        res = sibling => res.expect("sibling local task should complete"),
+                    };
+                    assert_eq!(sibling_value, 42);
+                });
+            },
+        );
+    }
+
+    fn spinning_start_plugin_fixture() -> tempfile::NamedTempFile {
+        use std::io::Write;
+
+        const SPINNING_START_COMPONENT: &str = r#"
+            (component
+              (import "otel:otap-dataflow-plugin/otel-kernels@0.2.0"
+                (instance $kernels
+                  (export "pdata" (type (sub resource)))))
+              (alias export $kernels "pdata" (type $pdata))
+              (core module $libc
+                (memory (export "memory") 1))
+              (core instance $libc (instantiate $libc))
+              (core module $guest
+                (import "libc" "memory" (memory 1))
+                (func $spin
+                  (loop $l
+                    br $l))
+                (start $spin)
+                (func (export "initialize") (result i32)
+                  i32.const 16)
+                (func (export "process") (param i32) (result i32)
+                  i32.const 16))
+              (core instance $guest
+                (instantiate $guest
+                  (with "libc" (instance $libc))))
+              (type $init-error (record (field "message" string)))
+              (func $initialize async
+                (result (result (error $init-error)))
+                (canon lift
+                  (core func $guest "initialize")
+                  (memory (core memory $libc "memory"))))
+              (type $output (record (field "port" (option string)) (field "data" (own $pdata))))
+              (func $process async (param "data" (own $pdata))
+                (result (list $output))
+                (canon lift
+                  (core func $guest "process")
+                  (memory (core memory $libc "memory"))))
+              (instance $lifecycle
+                (export "init-error" (type $init-error))
+                (export "initialize" (func $initialize)))
+              (instance $processor
+                (export "pdata" (type $pdata))
+                (export "output" (type $output))
+                (export "process" (func $process)))
+              (export "otel:otap-dataflow-plugin/lifecycle@0.2.0"
+                (instance $lifecycle))
+              (export "otel:otap-dataflow-plugin/processor@0.2.0"
+                (instance $processor)))
+        "#;
+
+        let mut fixture = tempfile::NamedTempFile::new().expect("create component fixture file");
+        fixture
+            .write_all(&wat::parse_str(SPINNING_START_COMPONENT).expect("valid component WAT"))
+            .expect("write component fixture");
+        fixture
+    }
+
+    /// Scenario: A plugin component spins infinitely inside its core `start`
+    /// function during `instantiate_async` under `ExecutionGuard::Epoch` (where
+    /// `with_guest_call_timeout` is not wrapping instantiation).
+    /// Guarantees: The epoch deadline callback yields until the overall
+    /// deadline expires and then returns `UpdateDeadline::Interrupt`, failing
+    /// startup with a trap instead of looping forever.
+    #[test]
+    fn epoch_guard_interrupts_spinning_start_function_at_deadline() {
+        run_with_process_watchdog(
+            "OTAP_WASM_EPOCH_START_SPIN_CHILD",
+            "processor::tests::epoch_guard_interrupts_spinning_start_function_at_deadline",
+            Duration::from_secs(20),
+            || {
+                let fixture = spinning_start_plugin_fixture();
+                let controller_ctx = ControllerContext::new(
+                    otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::new(),
+                );
+                let pipeline_ctx =
+                    controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+                let result = WasmProcessor::from_path_with_guard(
+                    &fixture.path().to_path_buf(),
+                    None,
+                    "epoch-start-spin-test".to_string(),
+                    WasmProcessorAllMetrics::new(&pipeline_ctx),
+                    Duration::from_millis(60),
+                    ExecutionGuard::Epoch,
+                );
+                match result {
+                    Err(ConfigError::InvalidUserConfig { error }) => assert!(
+                        error.contains("failed to instantiate wasm plugin")
+                            && error.contains("interrupt"),
+                        "expected instantiation epoch interrupt, got: {error}"
+                    ),
+                    Ok(_) => panic!("spinning start function must not instantiate"),
+                    Err(error) => panic!("expected InvalidUserConfig, got: {error}"),
+                }
+            },
         );
     }
 

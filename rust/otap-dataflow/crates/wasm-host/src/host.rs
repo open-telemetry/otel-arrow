@@ -353,6 +353,13 @@ pub struct HostState {
     /// Accumulator for `log` messages truncated to `MAX_GUEST_LOG_MESSAGE_LEN`
     /// before being forwarded to telemetry. Drained by the processor.
     pub log_message_truncated: u64,
+    /// Whether an epoch wall-clock deadline has been armed for the active guest
+    /// call. Kept alongside `epoch_call_deadline` so unarmed stores fail closed
+    /// while overflowing timeouts (`Duration::MAX`) stay distinguishable.
+    epoch_deadline_armed: bool,
+    /// Wall-clock deadline checked by Wasmtime's epoch callback before yielding
+    /// or interrupting the active guest call.
+    epoch_call_deadline: Option<std::time::Instant>,
     #[cfg(test)]
     test_limiter_now: Option<std::time::Instant>,
 }
@@ -402,6 +409,8 @@ impl HostState {
             guest_copy_budget: GuestCopyBudget::new(),
             host_service_calls_rejected: 0,
             log_message_truncated: 0,
+            epoch_deadline_armed: false,
+            epoch_call_deadline: None,
             #[cfg(test)]
             test_limiter_now: None,
         }
@@ -456,6 +465,32 @@ impl HostState {
         self.guest_copy_budget.remaining = GUEST_COPY_BYTE_BURST;
         self.native_bytes_charged = 0;
         self.native_byte_limit = MIN_NATIVE_BYTES_PER_GUEST_CALL;
+    }
+
+    /// Arm the wall-clock deadline checked by Wasmtime's epoch deadline callback.
+    pub(crate) fn arm_epoch_deadline(&mut self, timeout: std::time::Duration) {
+        self.arm_epoch_deadline_at(std::time::Instant::now(), timeout);
+    }
+
+    /// Arm the epoch deadline relative to an explicit monotonic timestamp.
+    pub(crate) fn arm_epoch_deadline_at(
+        &mut self,
+        now: std::time::Instant,
+        timeout: std::time::Duration,
+    ) {
+        self.epoch_deadline_armed = true;
+        self.epoch_call_deadline = now.checked_add(timeout);
+    }
+
+    /// Return whether the armed epoch deadline has expired at `now`.
+    ///
+    /// Fails closed (`true`) when no deadline has been armed.
+    pub(crate) fn epoch_deadline_expired(&self, now: std::time::Instant) -> bool {
+        if !self.epoch_deadline_armed {
+            return true;
+        }
+        self.epoch_call_deadline
+            .is_some_and(|deadline| now >= deadline)
     }
 
     /// Reset per-entry budgets for a `process` call and insert its input.

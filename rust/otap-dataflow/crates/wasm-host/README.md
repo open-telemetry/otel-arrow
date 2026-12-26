@@ -117,9 +117,28 @@ Current experimental behavior is intentionally narrow:
 Every plugin instance runs under the following bounds. They are deliberately blunt;
 see "Deferred to later phases" for what a real limits design still owes.
 
-- **Fuel.** Each `initialize`/`process` call is granted a fixed
-  Wasmtime fuel budget, so a runaway guest traps instead of hanging the
-  pipeline thread.
+- **Execution guard (`execution_guard`).** Configurable per processor node:
+  - `fuel` (default): grants each `initialize`/`process` call a fixed
+    Wasmtime instruction budget (`10,000,000` fuel) and traps with
+    `OutOfFuel` on exhaustion. Spawns no background threads and gives
+    deterministic instruction bounds, at the cost of instruction-accounting
+    codegen overhead (~20% slower cold compile/instantiate and hot-loop
+    overhead).
+  - `epoch` (opt-in): enables Wasmtime epoch interruption driven by one
+    process-wide lazy background ticker thread (`10 ms` tick interval) shared
+    across active epoch-guarded engines and stopped when the last one drops.
+    After an initial 10-20 ms slice (so fast batches never yield spuriously on
+    a tick boundary), a still-running guest yields cooperatively to the
+    pipeline's Tokio runtime (`tokio::task::yield_now`) every 10 ms tick so
+    Ack/Nack handling, telemetry timers, I/O, and shutdown keep making progress
+    on the core thread; once the 30-second guest-call deadline expires, the
+    callback interrupts the guest with `Trap::Interrupt`. Avoids fuel codegen
+    overhead for compute-heavy plugins, trading deterministic instruction counts
+    for coarse wall-clock bounds and one shared ticker thread.
+  - Neither guard can preempt synchronous native host kernels. Prefer `fuel`
+    for deterministic instruction limits with zero background threads; opt
+    into `epoch` for compute-heavy plugins where fuel codegen or compile
+    overhead matters.
 - **Guest-call deadline.** Each `initialize`/`process` call has a provisional
   30-second host-owned deadline, including time suspended on component-model
   waitables. Initialization timeout fails pipeline construction; processing
@@ -207,11 +226,11 @@ host telemetry. `guest.counter.add.value` is reported as a cumulative total
 for the plugin instance, saturating at `u64::MAX` across reporting intervals.
 
 **Traps are terminal.** Wasmtime marks an instance permanently unusable after
-any trap, and this host does not re-instantiate. A trap during `process`
-(fuel exhaustion, a guest panic, or a kernel contract violation) fails that
-call, and the engine terminates a node whose `process` returns an error. The
-host records the instance as poisoned. Plugins should treat traps as fatal
-rather than as a per-batch error channel.
+any trap, and this host does not re-instantiate. A trap during `process` (fuel
+exhaustion, epoch interruption, a guest panic, or a kernel contract violation)
+fails that call, and the engine terminates a node whose `process` returns an
+error. The host records the instance as poisoned. Plugins should treat traps as
+fatal rather than as a per-batch error channel.
 
 Host-detected output cleanup failures and retained-resource violations also
 poison the instance, even when Wasmtime itself has not trapped. Later calls
@@ -257,6 +276,8 @@ nodes:
       wasm_path: "/plugins/severity_filter.wasm"
       max_outputs_per_call: 64
       max_inflight_inputs: 128
+      # Execution guard: "fuel" (default) or "epoch" (opt-in).
+      execution_guard: "fuel"
       # Optional freeform config. This sub-object -- and only this
       # sub-object -- is serialized to JSON and served to the guest by
       # `host-services.get-config`.
