@@ -31,6 +31,29 @@ fn conformance_is_the_advertised_entry_point() {
             assert!(help.contains("commit SHA"));
         }
         assert!(usage.contains("--check embedded-ui"));
+        assert!(usage.contains("--check semconv"));
+    }
+}
+
+/// Scenario: a contributor selects the registry check alongside a deployment or a coverage comparison.
+/// Guarantees: contradictory scopes are rejected before building the engine or starting a scan.
+#[test]
+fn semconv_rejects_conflicting_selectors() {
+    for other in [
+        &["--component", "urn:otel:processor:attribute"][..],
+        &["--base", "HEAD"],
+        &["--check", "embedded-ui"],
+        &["--check", "semconv"],
+        &["--with", "linux"],
+        &["--write-support"],
+    ] {
+        let out = xtask()
+            .args(["conformance", "--check", "semconv"])
+            .args(other)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr).unwrap().contains("--check"));
     }
 }
 
@@ -56,6 +79,88 @@ fn git(root: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&result.stderr)
     );
     String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+/// Scenario: a registry in a tiny workspace without an engine lists an attribute missing from Rust.
+/// Guarantees: the standalone and focused scans diagnose the same drift, write both reports on
+/// failure and give no credit for deployment, component coverage or UI emission.
+#[test]
+fn semconv_drift_is_a_blocking_source_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let workspace = root.join("rust/otap-dataflow");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(workspace.join("semconv/registry")).unwrap();
+    fs::create_dir_all(workspace.join("semconv-codegen")).unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        workspace.join("semconv-codegen/metric-sets.yaml"),
+        "params: {schema: otap-dataflow/metric-sets/1, metric_sets: []}\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("semconv/registry/attributes.yaml"),
+        "file_format: definition/2\nattributes:\n  - {key: stale_key, type: int, stability: development, brief: Removed}\n",
+    )
+    .unwrap();
+    git(root, &["init", "-b", "baseline"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "registry fixture"]);
+    let standalone = xtask()
+        .current_dir(&workspace)
+        .arg("semconv-check")
+        .output()
+        .unwrap();
+    assert!(!standalone.status.success());
+    let run = xtask()
+        .current_dir(root)
+        .args([
+            "conformance",
+            "--check",
+            "semconv",
+            "--metrics",
+            "scan.json",
+            "--html",
+            "scan.html",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("scan.json")).unwrap()).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "semconv");
+    assert_eq!(checks[0]["status"], "failed");
+    let diagnostic = checks[0]["error"].as_str().unwrap();
+    assert!(
+        diagnostic.contains("stale attribute definition stale_key"),
+        "{diagnostic}"
+    );
+    assert!(
+        String::from_utf8(standalone.stderr)
+            .unwrap()
+            .contains(diagnostic)
+    );
+    assert_eq!(
+        report["blocking_findings"],
+        serde_json::json!([format!("semconv: {diagnostic}")])
+    );
+    assert!(report["seed_results"].as_object().unwrap().is_empty());
+    assert!(report["rollouts"].as_object().unwrap().is_empty());
+    assert!(report["ui_signals"].as_array().unwrap().is_empty());
+    assert!(report["coverage"].is_null());
+    let html = fs::read_to_string(root.join("scan.html")).unwrap();
+    assert!(html.contains("Semantic-convention preflight"));
+    assert!(html.contains("Needs attention"));
+    for output in [html, String::from_utf8(run.stdout).unwrap()] {
+        assert!(output.contains("stale attribute definition stale_key"));
+    }
 }
 
 /// Scenario: a candidate lacks the factory for an unchanged fixture, then drops the fixture itself.
@@ -143,6 +248,13 @@ source = "../../crates/conformance/fixtures/fixtures.yaml"
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("missing.json")).unwrap()).unwrap();
     let findings = report["blocking_findings"].as_array().unwrap();
+    // The source check also fails in this workspace without a Cargo manifest.
+    // Its failure must survive the failed build and the coverage diagnostics.
+    assert!(
+        findings
+            .iter()
+            .any(|entry| entry.as_str().unwrap().starts_with("semconv: "))
+    );
     for op in ["add", "change", "remove"] {
         let gap = format!("{URN} {op}: eligible fixture has no linked factory");
         assert!(

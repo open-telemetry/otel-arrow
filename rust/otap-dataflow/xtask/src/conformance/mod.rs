@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Run local deployment scenarios and report their results and coverage.
+//! Run local deployment scenarios and independent source checks on the working tree.
 mod cli;
 mod coverage;
 mod evidence;
@@ -10,6 +10,7 @@ mod report;
 mod runner;
 
 use anyhow::{Context, Result, ensure};
+use cli::Check;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,12 +63,6 @@ pub fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let opt = cli::parse(args)?;
-    let mut catalog = catalog()?;
-    if opt.ui_only {
-        catalog.retain(|_, contract| {
-            contract.scenario == Some(otel_arrow_dfe_conformance_model::Scenario::EmbeddedUi)
-        });
-    }
     let root = String::from_utf8(git(&["rev-parse", "--show-toplevel"])?)?;
     let root = Path::new(root.trim());
     std::env::set_current_dir(root.join(DFE))?;
@@ -105,18 +100,35 @@ pub fn run(args: &[String]) -> Result<()> {
             .to_owned())
         })
         .transpose()?;
+    // Only deployment checks belong to the driver catalog. In particular, a
+    // registry-only run does not require any engine binaries or fixtures.
+    let mut catalog = match opt.check {
+        Some(Check::Semconv) => Default::default(),
+        _ => catalog()?,
+    };
+    if opt.check == Some(Check::EmbeddedUi) {
+        catalog.retain(|_, contract| {
+            contract.scenario == Some(otel_arrow_dfe_conformance_model::Scenario::EmbeddedUi)
+        });
+    }
+    let tools = (!opt.write && opt.check != Some(Check::Semconv)).then(runner::native_tools);
+    // Coverage paths are repository-relative. Set the working directory once before
+    // starting the independent registry scan, which overlaps deployment and coverage.
+    std::env::set_current_dir(root)?;
+    let now = Instant::now();
+    let registry = (!opt.write && opt.check != Some(Check::EmbeddedUi)).then(|| {
+        let workspace = root.join(DFE);
+        std::thread::spawn(move || crate::semconv::check_registry(&workspace))
+    });
     let mut problems = Vec::new();
-    let mut now = Instant::now();
     let mut observed = Observations::default();
-    if !opt.write {
-        let result = runner::collect(root, &sha, &opt, &mut observed, &mut problems, &mut now);
+    if let Some(tools) = tools {
+        let result = tools.and_then(|paths| {
+            runner::collect(root, &sha, &opt, &mut observed, &mut problems, paths)
+        });
         if let Err(error) = result {
             problems.push(format!("{error:#}"));
         }
-    }
-
-    std::env::set_current_dir(root)?;
-    if !opt.write {
         for (id, _) in catalog
             .iter()
             .filter(|(_, c)| c.selected(None) && c.scenario.is_some())
@@ -140,7 +152,7 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
     }
-    let coverage = if opt.ui_only {
+    let coverage = if opt.check.is_some() {
         None
     } else {
         super::component_inventory::conformance_inventory(&root.join(DFE))
@@ -167,8 +179,19 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("Generated {DOCS}/live-support.md");
         return Ok(());
     }
+    // Always finish both checks and write their diagnostics, even when one fails.
+    let registry = registry.map(|worker| {
+        worker
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("registry check panicked")))
+            .map_err(|error| format!("{error:#}"))
+    });
+    if let Some(Err(error)) = &registry {
+        problems.push(format!("semconv: {error}"));
+    }
     let report = report::Report {
         commit: &sha,
+        registry,
         observed,
         coverage,
         blocking_findings: problems,

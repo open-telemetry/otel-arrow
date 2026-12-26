@@ -3,6 +3,7 @@
 
 //! Presentation of evaluated evidence. Renderers only borrow the result.
 use super::{DOCS, coverage, html};
+use crate::semconv::RegistrySummary;
 use anyhow::{Result, ensure};
 use otel_arrow_dfe_conformance_model::{
     Catalog, ComponentReport, Observations, Operation, OperationOutcome, Rollout,
@@ -42,6 +43,8 @@ pub(super) fn operation_groups(rollouts: &BTreeMap<String, Rollout>) -> Vec<Oper
 
 pub(super) struct Report<'a> {
     pub commit: &'a str,
+    /// Source checks never contribute to the driver's deployment observations.
+    pub registry: Option<Result<RegistrySummary, String>>,
     pub observed: Observations,
     pub coverage: Option<coverage::CoverageReport>,
     pub blocking_findings: Vec<String>,
@@ -55,6 +58,8 @@ struct Check<'a> {
     status: &'static str,
     gap: Option<&'a otel_arrow_dfe_conformance_model::DeploymentGap>,
     error: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<&'a RegistrySummary>,
 }
 
 pub(super) fn print_component(report: &ComponentReport) {
@@ -116,7 +121,7 @@ impl Report<'_> {
         page: Option<&Path>,
         open: bool,
     ) -> Result<()> {
-        let checks: Vec<_> = catalog
+        let mut checks: Vec<_> = catalog
             .iter()
             .filter(|(_, c)| c.selected(None) || c.gap.is_some())
             .map(|(id, contract)| Check {
@@ -135,8 +140,23 @@ impl Report<'_> {
                 name: id,
                 passed: self.observed.checks.get(id).copied(),
                 error: self.observed.check_errors.get(id),
+                registry: None,
             })
             .collect();
+        if let Some(result) = &self.registry {
+            checks.push(Check {
+                name: "semconv",
+                passed: Some(result.is_ok()),
+                status: if result.is_ok() {
+                    "preflight passed"
+                } else {
+                    "failed"
+                },
+                gap: None,
+                error: result.as_ref().err(),
+                registry: result.as_ref().ok(),
+            });
+        }
         let groups = operation_groups(&self.observed.rollouts);
         let support = format!("{DOCS}/live-support.md");
         let passed = self.blocking_findings.is_empty();
@@ -147,6 +167,9 @@ impl Report<'_> {
         summary.push_str("\n## Conformance checks\n\n");
         for check in &checks {
             writeln!(summary, "- **{}** {}", check.status, check.name)?;
+            if let Some(registry) = check.registry {
+                writeln!(summary, "  - {registry}")?;
+            }
             if let Some(gap) = check.gap {
                 writeln!(summary, "  - {}: {}", gap.owner, gap.follow_up)?;
             }
@@ -274,5 +297,61 @@ impl Report<'_> {
             self.blocking_findings.len()
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Scenario: Rust declarations match the registry but the dashboard cannot observe a signal.
+    /// Guarantees: a successful preflight reports counts without replacing or satisfying deployment evidence.
+    #[test]
+    fn registry_success_cannot_mask_a_missing_ui_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = dir.path().join("result.json");
+        let page = dir.path().join("result.html");
+        let mut catalog = otel_arrow_dfe_conformance_model::catalog().unwrap();
+        catalog.retain(|id, _| id == "embedded-ui");
+        let report = Report {
+            commit: "candidate",
+            registry: Some(Ok(RegistrySummary {
+                metrics: 3,
+                attribute_sets: 2,
+                events: 4,
+            })),
+            observed: Observations {
+                checks: BTreeMap::from([("embedded-ui".into(), false)]),
+                ..Default::default()
+            },
+            coverage: None,
+            blocking_findings: vec!["embedded-ui: missing sample".into()],
+            elapsed_seconds: 1.0,
+        };
+        report
+            .output(
+                dir.path(),
+                &catalog,
+                None,
+                Some(&metrics),
+                Some(&page),
+                false,
+            )
+            .unwrap_err();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(metrics).unwrap()).unwrap();
+        assert_eq!(result["seed_results"], json!({"embedded-ui": false}));
+        let checks = result["checks"].as_array().unwrap();
+        let registry = checks.iter().find(|row| row["name"] == "semconv").unwrap();
+        assert_eq!(registry["status"], "preflight passed");
+        assert_eq!(
+            registry["registry"],
+            json!({"metrics": 3, "attribute_sets": 2, "events": 4})
+        );
+        let html = fs::read_to_string(page).unwrap();
+        assert!(html.contains("missing sample"));
+        assert!(html.contains("3 metrics, 2 attribute sets, 4 events"));
+        assert!(html.contains("0 tested in deployment"));
     }
 }
