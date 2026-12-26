@@ -30,6 +30,7 @@ fn conformance_is_the_advertised_entry_point() {
             assert!(help.contains("tag"));
             assert!(help.contains("commit SHA"));
         }
+        assert!(usage.contains("--check embedded-ui"));
     }
 }
 
