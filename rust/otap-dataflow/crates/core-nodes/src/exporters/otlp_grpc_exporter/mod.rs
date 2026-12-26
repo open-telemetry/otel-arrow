@@ -47,6 +47,9 @@ use otel_arrow_dfe_otap::otlp::exporter::{InFlightExports, default_max_in_flight
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 #[cfg(test)]
 use otel_arrow_dfe_pdata::OtlpProtoBytes;
+use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceResponse;
+use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceResponse;
+use otel_arrow_dfe_pdata::proto::opentelemetry::collector::trace::v1::ExportTraceServiceResponse;
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{EncodePolicy, PdataEncoding};
@@ -892,8 +895,10 @@ async fn route_export_result<T>(
                 .notify_ack(AckMsg::new(delivery.into_pdata()))
                 .await?;
         }
-        Err((_, status)) => {
-            let retryable = is_retryable_grpc_status(status) || auth_failure;
+        Err((error_type, status)) => {
+            // OTLP forbids retrying a partial-success response, whatever its status.
+            let retryable = *error_type != OtlpGrpcExporterErrorType::PartialRejection
+                && (is_retryable_grpc_status(status) || auth_failure);
             let error_msg = status.to_string();
 
             // TODO(https://github.com/open-telemetry/otel-arrow/issues/3404):
@@ -983,6 +988,62 @@ fn is_retryable_grpc_status(status: &tonic::Status) -> bool {
 }
 
 type GrpcAttemptError = (OtlpGrpcExporterErrorType, tonic::Status);
+
+/// The partial-success field of an OTLP export response, as a rejected item
+/// count and the server's message.
+trait PartialSuccessResponse {
+    fn into_partial_success(self) -> Option<(i64, String)>;
+}
+
+impl PartialSuccessResponse for ExportLogsServiceResponse {
+    fn into_partial_success(self) -> Option<(i64, String)> {
+        self.partial_success
+            .map(|partial| (partial.rejected_log_records, partial.error_message))
+    }
+}
+
+impl PartialSuccessResponse for ExportMetricsServiceResponse {
+    fn into_partial_success(self) -> Option<(i64, String)> {
+        self.partial_success
+            .map(|partial| (partial.rejected_data_points, partial.error_message))
+    }
+}
+
+impl PartialSuccessResponse for ExportTraceServiceResponse {
+    fn into_partial_success(self) -> Option<(i64, String)> {
+        self.partial_success
+            .map(|partial| (partial.rejected_spans, partial.error_message))
+    }
+}
+
+/// Classifies the result of an OTLP gRPC export call.
+///
+/// A successful response whose partial-success field reports rejected items is
+/// a [`OtlpGrpcExporterErrorType::PartialRejection`]: the destination dropped
+/// part of the request, so the request must not be acknowledged as delivered.
+/// The OTLP specification forbids retrying partial success, so the resulting
+/// NACK is permanent. A partial-success field with zero rejected items only
+/// carries a warning and is treated as success.
+fn export_outcome<R: PartialSuccessResponse>(
+    result: Result<tonic::Response<R>, tonic::Status>,
+) -> Result<(), GrpcAttemptError> {
+    let response =
+        result.map_err(|status| (OtlpGrpcExporterErrorType::from_status(&status), status))?;
+    match response.into_inner().into_partial_success() {
+        Some((0, error_message)) => {
+            otel_debug!(
+                "otlp.exporter.grpc.zero_partial_rejected",
+                details = error_message
+            );
+            Ok(())
+        }
+        Some((rejected, error_message)) => Err((
+            OtlpGrpcExporterErrorType::PartialRejection,
+            tonic::Status::new(Code::Ok, format!("{error_message} ({rejected} rejected)")),
+        )),
+        None => Ok(()),
+    }
+}
 
 /// Extracts the server-suggested retry delay from a `google.rpc.RetryInfo`
 /// detail carried in the status `grpc-status-details-bin` trailer, if present.
@@ -1283,46 +1344,24 @@ fn make_export_future(
         let completed = attempt
             .run(async |attempt| {
                 attempt.set_payload_size_with(|| payload_size);
-                let result = match client {
-                    SignalClient::Logs(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Logs(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Logs(client),
-                            },
-                        )),
-                    },
-                    SignalClient::Metrics(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Metrics(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Metrics(client),
-                            },
-                        )),
-                    },
-                    SignalClient::Traces(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Traces(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Traces(client),
-                            },
-                        )),
-                    },
+                let (outcome, client) = match client {
+                    SignalClient::Logs(mut client) => (
+                        export_outcome(client.export(request).await),
+                        SignalClient::Logs(client),
+                    ),
+                    SignalClient::Metrics(mut client) => (
+                        export_outcome(client.export(request).await),
+                        SignalClient::Metrics(client),
+                    ),
+                    SignalClient::Traces(mut client) => (
+                        export_outcome(client.export(request).await),
+                        SignalClient::Traces(client),
+                    ),
+                };
+                let client = PooledSignalClient { generation, client };
+                let result = match outcome {
+                    Ok(()) => Ok(client),
+                    Err(error) => Err((error, client)),
                 };
                 match result {
                     Ok(client) => Ok(client),
@@ -3290,12 +3329,7 @@ mod tests {
         async fn export(
             &self,
             _request: tonic::Request<ExportLogsServiceRequest>,
-        ) -> Result<
-            tonic::Response<
-                otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceResponse,
-            >,
-            tonic::Status,
-        > {
+        ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
             if let Some(details) = &self.detail_bytes {
                 Err(tonic::Status::with_details(
                     self.code,
@@ -3323,6 +3357,54 @@ mod tests {
         detail_bytes: Option<Bytes>,
         auth_provider: Option<MockHttpClientAuthProvider>,
     ) -> bool {
+        let mock_service = ErrorLogsServiceMock {
+            code,
+            message: format!("mock error: {code:?}"),
+            detail_bytes,
+        };
+        match run_logs_export_test(mock_service, auth_provider) {
+            ExportOutcome::Nack { permanent, .. } => permanent,
+            ExportOutcome::Ack => panic!("expected NACK but got ACK"),
+        }
+    }
+
+    /// The Ack or Nack the exporter delivered for one logs payload.
+    enum ExportOutcome {
+        Ack,
+        Nack { permanent: bool, reason: String },
+    }
+
+    /// A mock `LogsService` that accepts every request and answers with the
+    /// configured partial-success field.
+    struct PartialSuccessLogsServiceMock {
+        partial_success: Option<
+            otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess,
+        >,
+    }
+
+    #[tonic::async_trait]
+    impl otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::logs_service_server::LogsService
+        for PartialSuccessLogsServiceMock
+    {
+        async fn export(
+            &self,
+            _request: tonic::Request<ExportLogsServiceRequest>,
+        ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+            Ok(tonic::Response::new(ExportLogsServiceResponse {
+                partial_success: self.partial_success.clone(),
+            }))
+        }
+    }
+
+    /// Sends one logs payload through the gRPC exporter to a mock server running
+    /// `mock_service`, and returns the Ack or Nack the exporter delivered.
+    fn run_logs_export_test<S>(
+        mock_service: S,
+        auth_provider: Option<MockHttpClientAuthProvider>,
+    ) -> ExportOutcome
+    where
+        S: otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::logs_service_server::LogsService,
+    {
         use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::logs_service_server::LogsServiceServer;
 
         let grpc_addr = "127.0.0.1";
@@ -3377,17 +3459,15 @@ mod tests {
         let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
         let _ = metrics_rx; // not inspected in this test
 
-        // Start the mock server that always returns the given error code.
+        // Start the mock server. The listener is bound before the exporter
+        // sends anything, so the first export always finds the server.
         let listening_addr: SocketAddr = format!("{grpc_addr}:{grpc_port}").parse().unwrap();
-        let mock_service = ErrorLogsServiceMock {
-            code,
-            message: format!("mock error: {code:?}"),
-            detail_bytes,
-        };
+        let tcp_listener = tokio_rt
+            .block_on(TcpListener::bind(listening_addr))
+            .expect("failed to bind mock server");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let server_handle = tokio_rt.spawn(async move {
-            let tcp_listener = TcpListener::bind(listening_addr).await.unwrap();
             let tcp_stream = TcpListenerStream::new(tcp_listener);
             Server::builder()
                 .add_service(LogsServiceServer::new(mock_service))
@@ -3423,11 +3503,8 @@ mod tests {
                 OtapPdata,
             >,
             shutdown_tx: tokio::sync::oneshot::Sender<()>,
-        ) -> bool {
+        ) -> ExportOutcome {
             use prost::Message;
-
-            // Give the server a moment to bind.
-            tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Send a logs payload.
             let req = ExportLogsServiceRequest::default();
@@ -3443,18 +3520,19 @@ mod tests {
             );
             pdata_tx.send(pdata).await.unwrap();
 
-            // Wait for the NACK.
-            let permanent = timeout(Duration::from_secs(5), async {
+            // Wait for the Ack or Nack.
+            let outcome = timeout(Duration::from_secs(5), async {
                 match pipeline_completion_msg_rx.recv().await {
-                    Ok(PipelineCompletionMsg::DeliverNack { nack }) => nack.permanent,
-                    Ok(PipelineCompletionMsg::DeliverAck { .. }) => {
-                        panic!("expected NACK but got ACK");
-                    }
+                    Ok(PipelineCompletionMsg::DeliverNack { nack }) => ExportOutcome::Nack {
+                        permanent: nack.permanent,
+                        reason: nack.reason.clone(),
+                    },
+                    Ok(PipelineCompletionMsg::DeliverAck { .. }) => ExportOutcome::Ack,
                     Err(_) => panic!("pipeline completion channel closed"),
                 }
             })
             .await
-            .expect("timed out waiting for NACK");
+            .expect("timed out waiting for Ack or Nack");
 
             // Shut everything down.
             control_sender
@@ -3466,10 +3544,10 @@ mod tests {
                 .unwrap();
             shutdown_tx.send(()).unwrap();
 
-            permanent
+            outcome
         }
 
-        let (_, permanent) = tokio_rt.block_on(async move {
+        let (_, outcome) = tokio_rt.block_on(async move {
             tokio::join!(
                 start_exporter(
                     exporter,
@@ -3487,7 +3565,149 @@ mod tests {
         });
 
         tokio_rt.block_on(server_handle).expect("server join");
-        permanent
+        outcome
+    }
+
+    fn logs_response(
+        partial: Option<(i64, &str)>,
+    ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess;
+        Ok(tonic::Response::new(ExportLogsServiceResponse {
+            partial_success: partial.map(|(rejected, message)| ExportLogsPartialSuccess {
+                rejected_log_records: rejected,
+                error_message: message.into(),
+            }),
+        }))
+    }
+
+    fn metrics_response(
+        partial: Option<(i64, &str)>,
+    ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsPartialSuccess;
+        Ok(tonic::Response::new(ExportMetricsServiceResponse {
+            partial_success: partial.map(|(rejected, message)| ExportMetricsPartialSuccess {
+                rejected_data_points: rejected,
+                error_message: message.into(),
+            }),
+        }))
+    }
+
+    fn traces_response(
+        partial: Option<(i64, &str)>,
+    ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::trace::v1::ExportTracePartialSuccess;
+        Ok(tonic::Response::new(ExportTraceServiceResponse {
+            partial_success: partial.map(|(rejected, message)| ExportTracePartialSuccess {
+                rejected_spans: rejected,
+                error_message: message.into(),
+            }),
+        }))
+    }
+
+    /// Asserts that `outcome` is a partial rejection whose status carries the
+    /// server message and the rejected count.
+    fn assert_partial_rejection(outcome: Result<(), GrpcAttemptError>, expected_message: &str) {
+        match outcome {
+            Err((error_type, status)) => {
+                assert_eq!(error_type, OtlpGrpcExporterErrorType::PartialRejection);
+                assert!(error_type.is_refusal());
+                assert_eq!(status.message(), expected_message);
+            }
+            Ok(()) => panic!("a partial rejection must not be reported as success"),
+        }
+    }
+
+    /// Scenario: logs, metrics, and traces return successful responses with
+    /// nonzero rejected-item counts and server messages.
+    /// Guarantees: each signal produces a partial rejection using its own
+    /// rejected-count field and preserves the server message.
+    #[test]
+    fn export_outcome_reports_rejected_items_as_partial_rejection() {
+        assert_partial_rejection(
+            export_outcome(logs_response(Some((3, "bad logs")))),
+            "bad logs (3 rejected)",
+        );
+        assert_partial_rejection(
+            export_outcome(metrics_response(Some((5, "bad points")))),
+            "bad points (5 rejected)",
+        );
+        assert_partial_rejection(
+            export_outcome(traces_response(Some((7, "bad spans")))),
+            "bad spans (7 rejected)",
+        );
+    }
+
+    /// Scenario: logs, metrics, and traces return successful responses that
+    /// either omit the partial-success field or report zero rejected items.
+    /// Guarantees: each response is classified as a full success.
+    #[test]
+    fn export_outcome_treats_zero_or_absent_rejections_as_success() {
+        assert!(export_outcome(logs_response(None)).is_ok());
+        assert!(export_outcome(metrics_response(None)).is_ok());
+        assert!(export_outcome(traces_response(None)).is_ok());
+        assert!(export_outcome(logs_response(Some((0, "warning")))).is_ok());
+        assert!(export_outcome(metrics_response(Some((0, "warning")))).is_ok());
+        assert!(export_outcome(traces_response(Some((0, "warning")))).is_ok());
+    }
+
+    /// Scenario: the export call fails with an `UNAVAILABLE` status.
+    /// Guarantees: the failure keeps its status-based error type and status
+    /// code, rather than being treated as a partial rejection.
+    #[test]
+    fn export_outcome_classifies_failed_calls_by_status() {
+        let result: Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> =
+            Err(tonic::Status::unavailable("down"));
+        match export_outcome(result) {
+            Err((error_type, status)) => {
+                assert_eq!(error_type, OtlpGrpcExporterErrorType::Unavailable);
+                assert_eq!(status.code(), Code::Unavailable);
+            }
+            Ok(()) => panic!("a failed call must not be reported as success"),
+        }
+    }
+
+    /// Scenario: a mock logs backend accepts the export but reports two
+    /// rejected log records with a server message.
+    /// Guarantees: the exporter does not acknowledge the request. It sends a
+    /// permanent NACK, because OTLP forbids retrying partial success, and the
+    /// reason carries the server message and the rejected count.
+    #[test]
+    fn test_partial_rejection_produces_permanent_nack() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess;
+        let mock_service = PartialSuccessLogsServiceMock {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2,
+                error_message: "invalid attributes".into(),
+            }),
+        };
+        match run_logs_export_test(mock_service, None) {
+            ExportOutcome::Nack { permanent, reason } => {
+                assert!(permanent, "a partial rejection must not be retried");
+                assert!(
+                    reason.contains("invalid attributes (2 rejected)"),
+                    "unexpected NACK reason: {reason}"
+                );
+            }
+            ExportOutcome::Ack => panic!("a partial rejection must not be acknowledged"),
+        }
+    }
+
+    /// Scenario: a mock logs backend accepts the export and returns a
+    /// partial-success field with zero rejected items and a warning message.
+    /// Guarantees: the exporter acknowledges the request.
+    #[test]
+    fn test_zero_rejected_partial_success_is_acked() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsPartialSuccess;
+        let mock_service = PartialSuccessLogsServiceMock {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 0,
+                error_message: "deprecated field".into(),
+            }),
+        };
+        assert!(matches!(
+            run_logs_export_test(mock_service, None),
+            ExportOutcome::Ack
+        ));
     }
 
     #[test]

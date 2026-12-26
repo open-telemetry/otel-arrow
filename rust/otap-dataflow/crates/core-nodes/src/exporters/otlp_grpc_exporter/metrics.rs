@@ -38,6 +38,8 @@ pub(super) enum OtlpGrpcExporterErrorType {
     ServerError,
     /// The gRPC transport failed without a more specific status.
     Transport,
+    /// The destination accepted only part of the export request.
+    PartialRejection,
     /// The failure did not fit another bounded category.
     Other,
 }
@@ -68,7 +70,11 @@ impl OtlpGrpcExporterErrorType {
     pub(super) const fn is_refusal(self) -> bool {
         matches!(
             self,
-            Self::Authentication | Self::Authorization | Self::Throttled | Self::Rejected
+            Self::Authentication
+                | Self::Authorization
+                | Self::Throttled
+                | Self::Rejected
+                | Self::PartialRejection
         )
     }
 }
