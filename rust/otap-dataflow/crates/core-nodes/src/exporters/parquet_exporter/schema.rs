@@ -148,11 +148,16 @@ fn transform_to_known_schema_internal(
             }
 
             None => {
-                // column doesn't exist, add a new "empty" column..
+                // The templates describe OTAP input. Absent join keys must match
+                // the partition-wide IDs written by the exporter in other batches.
+                let data_type = match template_field.name().as_str() {
+                    consts::ID | consts::PARENT_ID => &DataType::UInt32,
+                    _ => template_field.data_type(),
+                };
                 let new_column = if template_field.is_nullable() {
-                    get_all_null_column(template_field.data_type(), num_rows)?
+                    get_all_null_column(data_type, num_rows)?
                 } else {
-                    get_all_default_value_column(template_field.data_type(), num_rows)?
+                    get_all_default_value_column(data_type, num_rows)?
                 };
 
                 // TODO if the datatypes are the same here, there's no need to create a new Arc
@@ -268,21 +273,10 @@ fn get_struct_full_of_nulls_or_defaults(
     length: usize,
     struct_nullable: bool,
 ) -> Result<ArrayRef, ParquetExporterError> {
-    let mut new_fields = Vec::with_capacity(fields.len());
-    let mut new_columns = Vec::with_capacity(fields.len());
-
-    for field in fields {
-        let new_column = if field.is_nullable() {
-            get_all_null_column(field.data_type(), length)?
-        } else {
-            get_all_default_value_column(field.data_type(), length)?
-        };
-        new_fields.push(field.clone());
-        new_columns.push(new_column);
-    }
-
+    let (new_columns, new_fields) =
+        transform_to_known_schema_internal(length, &[], &Fields::empty(), fields)?;
     let nulls = struct_nullable.then(|| NullBuffer::new_null(length));
-    let struct_array = StructArray::new(Fields::from(new_fields), new_columns, nulls);
+    let struct_array = StructArray::new(new_fields, new_columns, nulls);
 
     Ok(Arc::new(struct_array))
 }
@@ -718,6 +712,8 @@ mod test {
         ArrowPayloadType::ExpHistogramDpExemplarAttrs,
     ];
 
+    /// Scenario: A batch omits the resource and some fields of an existing scope.
+    /// Guarantees: Missing fields use Parquet-compatible widths and present values survive.
     #[test]
     fn test_coalesces_new_columns_with_empty_columns() {
         let log_attrs_record_batch = RecordBatch::try_new(
@@ -757,7 +753,7 @@ mod test {
                 .unwrap();
 
         let expected_resource_fields = Fields::from(vec![
-            Field::new(consts::ID, DataType::UInt16, true),
+            Field::new(consts::ID, DataType::UInt32, true),
             Field::new(consts::SCHEMA_URL, DataType::Utf8, true),
             Field::new(consts::DROPPED_ATTRIBUTES_COUNT, DataType::UInt32, true),
         ]);
@@ -822,7 +818,7 @@ mod test {
                 Arc::new(StructArray::new(
                     expected_resource_fields.clone(),
                     vec![
-                        Arc::new(UInt16Array::new_null(3)),
+                        Arc::new(UInt32Array::new_null(3)),
                         Arc::new(StringArray::new_null(3)),
                         Arc::new(UInt32Array::new_null(3)),
                     ],
@@ -903,7 +899,9 @@ mod test {
             .downcast_ref::<StructArray>()
             .unwrap();
         assert_eq!(resource.null_count(), 0);
-        assert_eq!(resource.fields(), &*RESOURCE_TEMPLATE_FIELDS);
+        let mut expected = RESOURCE_TEMPLATE_FIELDS.to_vec();
+        expected[0] = Arc::new(Field::new(consts::ID, DataType::UInt32, true));
+        assert_eq!(resource.fields(), &Fields::from(expected));
         for column in resource.columns() {
             assert_eq!(column.null_count(), 3);
         }
