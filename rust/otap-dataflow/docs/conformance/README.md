@@ -193,3 +193,15 @@ timing and operator migration instructions in the change.
 [release-inputs]: ../../crates/conformance/fixtures/releases/
 [release60]: https://github.com/open-telemetry/otel-arrow/tree/c9d3a4d507c7a2aced1148eb9a6eca9cf34b5981/rust/otap-dataflow/configs
 [release66]: https://github.com/open-telemetry/otel-arrow/tree/c65b8c8195258da5eb0742c939e641b07dc9dccf/rust/otap-dataflow/configs
+
+### Graceful drain
+
+The `finite-id-drain` check sends seven distinct OTLP log IDs through batch
+and durable buffer. It waits until batch has received all seven and checks
+that the sink is still empty. It then shuts down just that pipeline, verifies
+each ID arrived exactly once in any order, and checks that the observer
+still delivers. This covers graceful shutdown of a partial batch. Crash
+recovery needs a separate scenario.
+
+Run it with either `--component urn:otel:processor:batch` or
+`--component urn:otel:processor:durable_buffer`, or as part of the full suite.
