@@ -2331,16 +2331,27 @@ where
     }
 }
 
-/// Reads a file, rejecting anything larger than `MAX_TLS_FILE_SIZE` (4MB).
+/// Reads a regular file, rejecting anything larger than `MAX_TLS_FILE_SIZE` (4MB).
 ///
 /// Shared by every component that loads certificate, key, or credential
-/// material from disk, so a misconfigured or hostile path cannot OOM the
-/// collector.
+/// material from disk, so a misconfigured or hostile path cannot OOM or block
+/// the collector on a special file such as a Unix FIFO.
 pub async fn read_file_with_limit_async(path: &Path) -> Result<Vec<u8>, io::Error> {
     use tokio::io::AsyncReadExt;
 
-    let file = tokio::fs::File::open(path).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    let _ = options.read(true);
+    #[cfg(unix)]
+    {
+        // Follow symlinks (e.g. projected-volume `..data` swaps) without
+        // blocking in open(2) if `path` names a FIFO with no writer.
+        let _ = options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).await?;
     let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(not_regular_file_error(path));
+    }
     if metadata.len() > MAX_TLS_FILE_SIZE {
         return Err(file_too_large_error(path, Some(metadata.len())));
     }
@@ -2359,8 +2370,18 @@ pub async fn read_file_with_limit_async(path: &Path) -> Result<Vec<u8>, io::Erro
 /// Blocking counterpart to [`read_file_with_limit_async`], for callers that
 /// load PEM material outside an async context.
 pub fn read_file_with_limit_sync(path: &Path) -> Result<Vec<u8>, io::Error> {
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    let _ = options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(not_regular_file_error(path));
+    }
     if metadata.len() > MAX_TLS_FILE_SIZE {
         return Err(file_too_large_error(path, Some(metadata.len())));
     }
@@ -2373,6 +2394,13 @@ pub fn read_file_with_limit_sync(path: &Path) -> Result<Vec<u8>, io::Error> {
         return Err(file_too_large_error(path, None));
     }
     Ok(contents)
+}
+
+fn not_regular_file_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("File {:?} is not a regular file.", path),
+    )
 }
 
 fn file_too_large_error(path: &Path, size: Option<u64>) -> io::Error {
@@ -4444,6 +4472,97 @@ mod tests {
             .expect_err("oversized file must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("is too large"));
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    async fn run_isolated_test_child(test_name: &str, child_env: &str) {
+        let output_dir = TempDir::new().expect("child output temp dir");
+        let stdout_path = output_dir.path().join("stdout.log");
+        let stderr_path = output_dir.path().join("stderr.log");
+        let stdout_file = fs::File::create(&stdout_path).expect("create child stdout file");
+        let stderr_file = fs::File::create(&stderr_path).expect("create child stderr file");
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test_name])
+            .env(child_env, "1")
+            .stdout(std::process::Stdio::from(stdout_file))
+            .stderr(std::process::Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn isolated test child");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll isolated test child") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+                let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("isolated test child blocked past 5s deadline:\n{stdout}\n{stderr}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let stdout = fs::read_to_string(&stdout_path).expect("read child stdout");
+        let stderr = fs::read_to_string(&stderr_path).expect("read child stderr");
+        assert!(status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("running 1 test"), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    /// Scenario: read a Unix FIFO with no writer and a symlink pointing to a regular PEM file
+    /// in an isolated child process.
+    /// Guarantees: opening a FIFO fails closed without blocking on a writer (bounded by a
+    /// parent-enforced 5-second wall-clock deadline that kills and reaps the child), while
+    /// symlinks to regular TLS files remain readable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_read_rejects_fifo_and_allows_symlink_to_regular_file() {
+        const CHILD: &str = "OTAP_TLS_FIFO_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = TempDir::new().expect("temp dir");
+            let fifo_path = dir.path().join("ca.fifo");
+            nix::unistd::mkfifo(
+                &fifo_path,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .expect("create FIFO");
+
+            let async_fifo_err = read_file_with_limit_async(&fifo_path)
+                .await
+                .expect_err("FIFO must be rejected");
+            assert_eq!(async_fifo_err.kind(), io::ErrorKind::InvalidInput);
+
+            let sync_fifo_err =
+                read_file_with_limit_sync(&fifo_path).expect_err("sync FIFO must be rejected");
+            assert_eq!(sync_fifo_err.kind(), io::ErrorKind::InvalidInput);
+
+            let pem_bytes = tls_certs::generate_ca("Symlink CA").cert_pem.into_bytes();
+            let target_path = dir.path().join("ca-real.pem");
+            fs::write(&target_path, &pem_bytes).expect("write regular PEM");
+            let link_path = dir.path().join("ca-link.pem");
+            std::os::unix::fs::symlink(&target_path, &link_path).expect("create symlink");
+
+            let read_async = read_file_with_limit_async(&link_path)
+                .await
+                .expect("symlink to regular file must succeed");
+            assert_eq!(read_async, pem_bytes);
+            let read_sync = read_file_with_limit_sync(&link_path)
+                .expect("sync symlink to regular file must succeed");
+            assert_eq!(read_sync, pem_bytes);
+            return;
+        }
+
+        run_isolated_test_child(
+            "tls_utils::tests::file_read_rejects_fifo_and_allows_symlink_to_regular_file",
+            CHILD,
+        )
+        .await;
     }
 
     /// Scenario: format captured client identity material directly and through
