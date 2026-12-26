@@ -20,7 +20,8 @@ workspace = true
 rustls-symcrypt = { workspace = true, optional = true }
 
 [features]
-default = ["crypto-ring"]
+default = ["crypto-default"]
+crypto-default = ["crypto-ring"]
 crypto-ring = ["otel-arrow-dfe-admin-api/crypto-ring", "dep:rustls", "rustls/ring"]
 crypto-aws-lc = ["otel-arrow-dfe-admin-api/crypto-aws-lc", "dep:rustls", "rustls/aws_lc_rs"]
 crypto-openssl = ["otel-arrow-dfe-admin-api/crypto-openssl", "dep:rustls", "dep:rustls-openssl"]

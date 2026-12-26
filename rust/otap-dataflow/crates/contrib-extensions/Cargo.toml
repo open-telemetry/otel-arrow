@@ -47,6 +47,7 @@ k8s-openapi = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [features]
+default = ["crypto-default"]
 # Umbrella feature enabling all contrib extensions.
 contrib-extensions = [
     "azure-identity-auth",
@@ -82,6 +83,7 @@ oauth2-client-auth = ["dep:oauth2", "dep:reqwest", "dep:http", "dep:jsonwebtoken
 # JWT assertion-signing backend for the OAuth 2.0 client auth extension. These
 # mirror the workspace `crypto-*` features so a build signs assertions with the
 # same library it uses for TLS. See `oauth2_client_auth::jwt_crypto`.
+crypto-default = ["crypto-ring"]
 crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "dep:rustls"]
 crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "dep:rustls"]
 crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "dep:rustls"]

@@ -131,3 +131,11 @@ harness = false
 [[bench]]
 name = "request_context"
 harness = false
+
+[features]
+default = ["crypto-default"]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc", "otel-arrow-dfe-core-nodes/crypto-aws-lc", "otel-arrow-dfe-dev-nodes/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl", "otel-arrow-dfe-core-nodes/crypto-openssl", "otel-arrow-dfe-dev-nodes/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring", "otel-arrow-dfe-core-nodes/crypto-ring", "otel-arrow-dfe-dev-nodes/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt", "otel-arrow-dfe-core-nodes/crypto-symcrypt", "otel-arrow-dfe-dev-nodes/crypto-symcrypt"]

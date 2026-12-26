@@ -19,8 +19,9 @@ workspace = true
 rustls-symcrypt = { workspace = true, optional = true }
 
 [features]
-default = ["http-client", "crypto-ring"]
+default = ["http-client", "crypto-default"]
 http-client = ["dep:async-trait", "dep:reqwest"]
+crypto-default = ["crypto-ring"]
 crypto-ring = ["dep:rustls", "rustls/ring"]
 crypto-aws-lc = ["dep:rustls", "rustls/aws_lc_rs"]
 crypto-openssl = ["dep:rustls", "dep:rustls-openssl"]

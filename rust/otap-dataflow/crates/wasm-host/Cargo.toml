@@ -14,12 +14,17 @@ rust-version.workspace = true
 # pulls in wasmtime and registers the `wasm_processor` factory. The WIT
 # contract and host surface are unstable and subject to breaking changes while
 # the binary plugin system is in development.
-default = []
+default = ["crypto-default"]
 wasm = [
     "dep:otel-arrow-dfe-wasm-guest-sdk",
     "dep:wasmtime",
     "dep:wasmtime-wasi",
 ]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
 
 [dependencies]
 otel-arrow-dfe-config.workspace = true
