@@ -828,3 +828,58 @@ fn multi_in_flight_retained_files_rejects_epoch_and_resume_mismatches() {
         BatchError::Progress
     );
 }
+
+/// Scenario: A pluggable FormatReassembler emits a logical record longer than max_line_bytes without framing.multiline.
+/// Guarantees: BatchBuilder admits records up to the reassembler's validated max_body_bytes rather than capping them at max_line_bytes.
+#[test]
+fn reassembler_without_multiline_admits_bodies_up_to_max_body_bytes() {
+    use super::super::reassembly::StubFactory;
+    use std::sync::Arc;
+
+    let mut cfg = config(16, 4096);
+    cfg.framing.max_line_bytes = 64;
+    cfg.framing.max_record_bytes = 256;
+    let inputs = cfg
+        .compile_with_reassembler(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+            Some(Arc::new(StubFactory::new(160))),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let make_record = |start: u64, size: usize| {
+        let body = "x".repeat(size);
+        let len = body.len() as u64;
+        let mut rec = record(1, start, &body);
+        rec.frame = Frame::Multiline(RecordFrame {
+            body: LineBody::Text(body),
+            body_range: SourceRange {
+                start,
+                end: start + len,
+            },
+            frame_range: SourceRange {
+                start,
+                end: start + len + 1,
+            },
+            ending: RecordEnding::FormatComplete,
+            pattern_not_matched: false,
+            fragment: None,
+            continuation: None,
+            truncated: false,
+            discarded_source_bytes: 0,
+            malformed_units: 0,
+        });
+        rec
+    };
+    let now = Instant::now();
+    assert_eq!(
+        builder.offer(make_record(0, 160), now).unwrap(),
+        Flow::Continue
+    );
+    let rejected = builder.offer(make_record(161, 161), now).unwrap_err();
+    assert_eq!(rejected.error, BatchError::RecordSize);
+}

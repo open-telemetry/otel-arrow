@@ -5,11 +5,12 @@
 
 use otel_arrow_dfe_filelog_checkpoint::{
     AdvisoryPath, AdvisoryPathKind, CommittedFrontierGuard, CommittedFrontierWindow, DecodeError,
-    EncodeError, FRAMING_PROFILE_VERSION, FileId, FramingEncoding, FramingOnDecodeError,
+    EncodeError, FRAMING_PROFILE_VERSION, FRAMING_REASSEMBLER_CONFIG_MAX_BYTES,
+    FRAMING_REASSEMBLER_ID_MAX_BYTES, FileId, FramingEncoding, FramingOnDecodeError,
     FramingProfileParams, FramingResume, LifecycleState, Locator, MAX_PROGRESS_TX_BODY_BYTES,
     MAX_PROGRESS_TX_FRAME_BYTES, MaxLogSizeBehavior, MultilineMode, Operation, QuarantineEvidence,
-    QuarantineFile, RegisterFile, RemoveFile, ResetAfterTruncate, ResetQuarantineAction,
-    ResetQuarantinedFile, SNAPSHOT_FOOTER_BYTES, SNAPSHOT_HEADER_BYTES,
+    QuarantineFile, ReassemblerProfile, RegisterFile, RemoveFile, ResetAfterTruncate,
+    ResetQuarantineAction, ResetQuarantinedFile, SNAPSHOT_FOOTER_BYTES, SNAPSHOT_HEADER_BYTES,
     SNAPSHOT_MAX_RECORD_FRAME_BYTES, SnapshotRecord, TX_HEADER_BYTES, TX_MIN_BODY_BYTES,
     TX_MIN_FRAME_BYTES, Transaction, TransactionScan, UpdateFingerprint, UpdateMetadata,
     UpdateProgress, WAL_MAX_TX_BODY_BYTES, WAL_MAX_TX_FRAME_BYTES, crc32c, decode_operation,
@@ -101,6 +102,7 @@ fn idle_flush_500ms_profile(multiline: bool) -> FramingProfileParams {
         max_log_size_behavior: MaxLogSizeBehavior::Split,
         max_multiline_lines: 500,
         force_flush_period_millis: 500,
+        reassembler: None,
     }
 }
 
@@ -640,6 +642,25 @@ fn framing_profile_fixtures_match_codec() {
     }
 }
 
+/// Scenario: A newline profile includes the optional reassembler-v1 extension block.
+/// Guarantees: Canonical bytes and SHA-256 digest match the independently generated conformance fixture.
+#[test]
+fn reassembler_profile_matches_independent_fixture() {
+    let mut profile = idle_flush_500ms_profile(false);
+    profile.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"mode=join".to_vec(),
+    });
+    assert_eq!(
+        profile.canonical_bytes().unwrap(),
+        include_bytes!("fixtures/framing-profile-reassembler.bin").as_slice()
+    );
+    assert_eq!(
+        profile.digest().unwrap(),
+        expected("framing_profile_reassembler")[..]
+    );
+}
+
 /// Scenario: The same newline profile is encoded with idle flush disabled.
 /// Guarantees: Bytes and digest match the independent fixture. Only the timeout
 /// field changes from the 500 ms profile, producing a different digest.
@@ -971,4 +992,106 @@ fn regex_profile_version_matches_multiline_mode() {
             }
         }
     }
+}
+
+/// Scenario: Framing profiles are encoded without a reassembler, with distinct reassembler IDs or config payloads, and with boundary-violating inputs.
+/// Guarantees: Absent reassemblers keep v1 canonical bytes unchanged, length-prefixed extensions stay injective across id/config splits, and empty or oversized fields are rejected.
+#[test]
+fn reassembler_profile_extension_is_injective_and_bounded() {
+    let base = idle_flush_500ms_profile(false);
+    let base_bytes = base.canonical_bytes().unwrap();
+    let base_digest = base.digest().unwrap();
+
+    let mut split_a = base.clone();
+    split_a.reassembler = Some(ReassemblerProfile {
+        id: "ab".into(),
+        config_bytes: b"c".to_vec(),
+    });
+    let mut split_b = base.clone();
+    split_b.reassembler = Some(ReassemblerProfile {
+        id: "a".into(),
+        config_bytes: b"bc".to_vec(),
+    });
+    let mut empty_cfg = base.clone();
+    empty_cfg.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: Vec::new(),
+    });
+
+    let split_a_bytes = split_a.canonical_bytes().unwrap();
+    assert!(split_a_bytes.starts_with(&base_bytes));
+    assert_eq!(
+        &split_a_bytes[base_bytes.len()..],
+        b"reassembler-v1\0\x00\x02ab\x00\x01c"
+    );
+    assert_ne!(split_a.digest().unwrap(), base_digest);
+    assert_ne!(split_a.digest().unwrap(), split_b.digest().unwrap());
+    assert_ne!(split_a.digest().unwrap(), empty_cfg.digest().unwrap());
+    assert_ne!(empty_cfg.digest().unwrap(), base_digest);
+
+    // Same reassembler ID with distinct config payloads (same length and empty vs non-empty).
+    let mut cfg_v1 = base.clone();
+    cfg_v1.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"v1".to_vec(),
+    });
+    let mut cfg_v2 = base.clone();
+    cfg_v2.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"v2".to_vec(),
+    });
+    let mut cfg_short = base.clone();
+    cfg_short.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: b"a".to_vec(),
+    });
+    assert_ne!(cfg_v1.digest().unwrap(), cfg_v2.digest().unwrap());
+    assert_ne!(empty_cfg.digest().unwrap(), cfg_short.digest().unwrap());
+
+    let mut empty_id = base.clone();
+    empty_id.reassembler = Some(ReassemblerProfile {
+        id: String::new(),
+        config_bytes: Vec::new(),
+    });
+    assert_eq!(
+        empty_id.canonical_bytes().unwrap_err(),
+        EncodeError::RequiredFieldEmpty {
+            field: "framing_profile.reassembler.id",
+        }
+    );
+
+    let mut max_ok = base.clone();
+    max_ok.reassembler = Some(ReassemblerProfile {
+        id: "x".repeat(FRAMING_REASSEMBLER_ID_MAX_BYTES),
+        config_bytes: vec![0x5a; FRAMING_REASSEMBLER_CONFIG_MAX_BYTES],
+    });
+    assert!(max_ok.digest().is_ok());
+
+    let mut over_id = base.clone();
+    over_id.reassembler = Some(ReassemblerProfile {
+        id: "x".repeat(FRAMING_REASSEMBLER_ID_MAX_BYTES + 1),
+        config_bytes: Vec::new(),
+    });
+    assert_eq!(
+        over_id.canonical_bytes().unwrap_err(),
+        EncodeError::FieldTooLong {
+            field: "framing_profile.reassembler.id",
+            len: FRAMING_REASSEMBLER_ID_MAX_BYTES + 1,
+            max: FRAMING_REASSEMBLER_ID_MAX_BYTES,
+        }
+    );
+
+    let mut over_cfg = base;
+    over_cfg.reassembler = Some(ReassemblerProfile {
+        id: "cri-v1".into(),
+        config_bytes: vec![0x5a; FRAMING_REASSEMBLER_CONFIG_MAX_BYTES + 1],
+    });
+    assert_eq!(
+        over_cfg.canonical_bytes().unwrap_err(),
+        EncodeError::FieldTooLong {
+            field: "framing_profile.reassembler.config",
+            len: FRAMING_REASSEMBLER_CONFIG_MAX_BYTES + 1,
+            max: FRAMING_REASSEMBLER_CONFIG_MAX_BYTES,
+        }
+    );
 }

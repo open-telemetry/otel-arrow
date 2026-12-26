@@ -6,12 +6,14 @@ use super::super::{
     framer::LineConfig,
     multiline::{GroupingMode, MultilineConfig},
     multiline_pattern::{BoundaryPattern, PatternMode},
+    reassembly::{FormatReassemblerFactory, ReassemblerConfig},
 };
 use super::*;
 use otel_arrow_dfe_filelog_checkpoint as checkpoint;
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -86,6 +88,8 @@ pub struct ValidatedInputs {
     line: LineConfig,
     grouping: Option<GroupingMode>,
     boundary: Option<BoundaryPattern>,
+    reassembler: Option<ReassemblerConfig>,
+    max_body_bytes: usize,
     profile: checkpoint::FramingProfileParams,
     resources: ResourceEstimates,
 }
@@ -140,6 +144,17 @@ impl ValidatedInputs {
     pub fn boundary(&self) -> Option<&BoundaryPattern> {
         self.boundary.as_ref()
     }
+    /// Optional validated format-level reassembler configuration.
+    #[must_use]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn reassembler(&self) -> Option<&ReassemblerConfig> {
+        self.reassembler.as_ref()
+    }
+    /// Maximum emitted record body size in bytes admitted into batches.
+    #[must_use]
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
     /// Canonical checkpoint compatibility inputs.
     #[must_use]
     pub fn profile(&self) -> &checkpoint::FramingProfileParams {
@@ -173,6 +188,24 @@ impl Config {
         pipeline: &str,
         node: &str,
         base: &Path,
+    ) -> Result<CompiledConfig, ConfigError> {
+        self.compile_with_reassembler(group, pipeline, node, base, None)
+    }
+
+    /// Compile with an optional pluggable format-level reassembler factory.
+    ///
+    /// Binds the reassembler's profile metadata into `FramingProfileParams`,
+    /// charges its peak payload and lookahead into resource admission, and sets
+    /// the batch body bound from `max_body_bytes`. Rejects `framing.multiline`
+    /// while a reassembler is set because `Scheduler::from_inputs` does not yet
+    /// compose multiline grouping downstream of format reassembly.
+    pub(crate) fn compile_with_reassembler(
+        self,
+        group: &str,
+        pipeline: &str,
+        node: &str,
+        base: &Path,
+        reassembler: Option<Arc<dyn FormatReassemblerFactory>>,
     ) -> Result<CompiledConfig, ConfigError> {
         self.validate_scalars()?;
         let checkpoint_id = match &self.checkpoint.id {
@@ -215,6 +248,12 @@ impl Config {
             ),
             (None, None) => (None, None, "framing.multiline"),
         };
+        if reassembler.is_some() && grouping.is_some() {
+            return Err(ConfigError::new(
+                "framing.multiline",
+                "cannot combine framing.multiline with a format reassembler",
+            ));
+        }
         let boundary = pattern
             .map(|p| {
                 if p.is_empty() {
@@ -272,12 +311,41 @@ impl Config {
                 .map_err(|e| {
                 ConfigError::new("framing.force_flush_period", e.to_string())
             })?,
+            reassembler: reassembler.as_ref().map(|r| r.profile()),
         };
         let _ = profile
             .digest()
             .map_err(|e| ConfigError::new("framing", e.to_string()))?;
+        let max_body_bytes = if let Some(r) = reassembler.as_deref() {
+            let bound = r.max_body_bytes();
+            if bound == 0 || bound > line.max_record_bytes {
+                return Err(ConfigError::new(
+                    "framing",
+                    format!(
+                        "reassembler max_body_bytes={bound} must be within 1..={}",
+                        line.max_record_bytes
+                    ),
+                ));
+            }
+            bound
+        } else if grouping.is_some() {
+            line.max_record_bytes
+        } else {
+            line.max_line_bytes.min(line.max_record_bytes)
+        };
+        let reassembler = reassembler
+            .map(ReassemblerConfig::new)
+            .transpose()
+            .map_err(|e| ConfigError::new("framing", e.to_string()))?;
         let paths = PathPolicy::compile(&self.include, &self.exclude, base)?;
-        let resources = self.resources(line, grouping, &paths, boundary.as_ref())?;
+        let resources = self.resources(
+            line,
+            grouping,
+            &paths,
+            boundary.as_ref(),
+            reassembler.as_ref(),
+            max_body_bytes,
+        )?;
         #[cfg(target_os = "linux")]
         let _ = store_config(&self, &profile, resources.snapshot_bytes)?;
         Ok(CompiledConfig {
@@ -289,6 +357,8 @@ impl Config {
                 line,
                 grouping,
                 boundary,
+                reassembler,
+                max_body_bytes,
                 profile,
                 resources,
             },
@@ -514,6 +584,8 @@ impl Config {
         grouping: Option<GroupingMode>,
         paths: &PathPolicy,
         boundary: Option<&BoundaryPattern>,
+        reassembler: Option<&ReassemblerConfig>,
+        max_body_bytes: usize,
     ) -> Result<ResourceEstimates, ConfigError> {
         let f = self.identity.fingerprint_bytes;
         let l = &self.limits;
@@ -615,7 +687,9 @@ impl Config {
         )
         .map_err(|e| ConfigError::new("checkpoint", format!("{e}; {checkpoint_inputs}")))?;
         let snapshot = checkpoint.snapshot_bytes;
-        let payload = if let Some(mode) = grouping {
+        let payload = if let Some(r) = reassembler {
+            r.payload_peak_bytes
+        } else if let Some(mode) = grouping {
             MultilineConfig {
                 line,
                 max_lines: self.framing.max_multiline_lines,
@@ -627,15 +701,24 @@ impl Config {
             line.payload_peak_bytes()
                 .map_err(|e| ConfigError::new("framing", e.to_string()))?
         } as u64;
+        let lookahead = if let Some(r) = reassembler {
+            r.lookahead_bytes
+        } else if grouping.is_some() {
+            // UTF-16 source uses at most two raw bytes per decoded line byte.
+            line.max_line_bytes.checked_mul(2).ok_or_else(|| {
+                ConfigError::new(
+                    "limits.max_partial_state_bytes",
+                    "complete partial-state slot exceeds target allocation range",
+                )
+            })?
+        } else {
+            0
+        };
         let partial_floor = super::super::partial_state::slot_bytes(
             payload as usize,
             usize::try_from(l.max_read_bytes_per_turn)
                 .map_err(|e| ConfigError::new("limits.max_read_bytes_per_turn", e.to_string()))?,
-            if grouping.is_some() {
-                line.max_line_bytes
-            } else {
-                0
-            },
+            lookahead,
         )
         .ok_or_else(|| {
             ConfigError::new(
@@ -649,18 +732,19 @@ impl Config {
                 format!(
                     "{} is below partial_state_floor_bytes={partial_floor}; framer_payload_bytes={payload}, \
                  limits.max_read_bytes_per_turn={}, framing.max_line_bytes={}, framing.max_record_bytes={}, \
-                 encoding={:?}, on_decode_error={:?}, multiline={}; includes source history, continuity window and inline state",
+                 encoding={:?}, on_decode_error={:?}, multiline={}, reassembler={}; includes source history, continuity window and inline state",
                     l.max_partial_state_bytes,
                     l.max_read_bytes_per_turn,
                     self.framing.max_line_bytes,
                     self.framing.max_record_bytes,
                     self.encoding,
                     self.on_decode_error,
-                    grouping.is_some()
+                    grouping.is_some(),
+                    reassembler.is_some()
                 ),
             ));
         }
-        let record_bytes = record_bound(self, grouping.is_some())?;
+        let record_bytes = record_bound(self, max_body_bytes as u64)?;
         if record_bytes > self.batch.max_bytes {
             return Err(ConfigError::new(
                 "batch.max_bytes",
@@ -797,7 +881,7 @@ fn store_config(
     })
 }
 
-fn record_bound(c: &Config, multiline: bool) -> Result<u64, ConfigError> {
+fn record_bound(c: &Config, max_body_bytes: u64) -> Result<u64, ConfigError> {
     // Text conversion of Windows UTF-16 evidence can expand 4096 stored bytes
     // to 6144 UTF-8 bytes. Reserve that portable maximum for path AND basename.
     let text = 6144u64;
@@ -822,11 +906,6 @@ fn record_bound(c: &Config, multiline: bool) -> Result<u64, ConfigError> {
             }
         }
     }
-    let body = if multiline {
-        c.framing.max_record_bytes
-    } else {
-        c.framing.max_line_bytes.min(c.framing.max_record_bytes)
-    };
-    super::super::batch::logical_size(body, attrs)
+    super::super::batch::logical_size(max_body_bytes, attrs)
         .ok_or_else(|| ConfigError::new("batch/framing", "logical record size overflows"))
 }

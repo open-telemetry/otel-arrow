@@ -12,6 +12,7 @@ from struct import pack
 OUT = Path(__file__).with_name("fixtures")
 CHECKPOINT_ID = b"app-logs"
 PROFILE_DOMAIN = b"otel-arrow-filelog-framing-profile-v1\0"
+REASSEMBLER_EXTENSION_DOMAIN = b"reassembler-v1\0"
 NAMESPACE_DOMAIN = b"otel-arrow-filelog-checkpoint-namespace-v1\0"
 PATH_DOMAIN = b"otel-arrow-filelog-advisory-path-v1\0"
 FRONTIER_DOMAIN = b"otel-arrow-filelog-frontier-guard-v1\0"
@@ -97,11 +98,11 @@ def resume_continuation(start, end, index):
     return u8(1) + u64(start) + u64(end) + u32(index)
 
 
-def canonical_profile(multiline=False, force_flush_period_millis=500):
+def canonical_profile(multiline=False, force_flush_period_millis=500, reassembler=None):
     mode = 2 if multiline else 0
     regex_version = 1 if multiline else 0
     pattern = b"^END request$" if multiline else b""
-    return (
+    out = (
         PROFILE_DOMAIN
         + u16(1)
         + u16(1000)
@@ -117,6 +118,10 @@ def canonical_profile(multiline=False, force_flush_period_millis=500):
         + u32(500)
         + u64(force_flush_period_millis)
     )
+    if reassembler is not None:
+        reassembler_id, config_bytes = reassembler
+        out += REASSEMBLER_EXTENSION_DOMAIN + variable(reassembler_id) + variable(config_bytes)
+    return out
 
 
 PROFILE_DIGEST = sha256(canonical_profile()).digest()
@@ -442,6 +447,10 @@ def main():
         canonical_profile(force_flush_period_millis=0),
     )
     write("framing-profile-multiline.bin", canonical_profile(True))
+    write(
+        "framing-profile-reassembler.bin",
+        canonical_profile(reassembler=(b"cri-v1", b"mode=join")),
+    )
 
     operations = {
         "register-file": op_register(file_ids[10]),
@@ -505,6 +514,9 @@ def main():
             canonical_profile(force_flush_period_millis=0)
         ).hexdigest(),
         "framing_profile_multiline": sha256(canonical_profile(True)).hexdigest(),
+        "framing_profile_reassembler": sha256(
+            canonical_profile(reassembler=(b"cri-v1", b"mode=join"))
+        ).hexdigest(),
     }
     text = "".join(f"{key}={value}\n" for key, value in values.items())
     (OUT / "expected-values.txt").write_text(text, encoding="ascii")

@@ -30,7 +30,9 @@ pub use checkpoint::{
 };
 pub use error::{DecodeError, EncodeError};
 pub use framing_profile::{
-    FramingEncoding, FramingOnDecodeError, FramingProfileParams, MaxLogSizeBehavior, MultilineMode,
+    FRAMING_REASSEMBLER_CONFIG_MAX_BYTES, FRAMING_REASSEMBLER_ID_MAX_BYTES, FramingEncoding,
+    FramingOnDecodeError, FramingProfileParams, MaxLogSizeBehavior, MultilineMode,
+    ReassemblerProfile,
 };
 pub use namespace::namespace_component;
 pub use primitives::{

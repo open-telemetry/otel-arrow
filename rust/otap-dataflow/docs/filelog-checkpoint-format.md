@@ -1545,7 +1545,12 @@ max_line_bytes               : u64 BE  ||
 max_record_bytes             : u64 BE  ||
 max_log_size_behavior        : u8  ||
 max_multiline_lines          : u32 BE  ||
-force_flush_period_millis    : u64 BE
+force_flush_period_millis    : u64 BE  ||
+[ UTF-8("reassembler-v1\0")  ||
+  reassembler_id_len         : u16 BE  ||
+  reassembler_id_bytes       : reassembler_id_len bytes (nonempty UTF-8) ||
+  reassembler_config_len     : u16 BE  ||
+  reassembler_config_bytes   : reassembler_config_len bytes ]
 ```
 
 Field values:
@@ -1562,6 +1567,15 @@ Field values:
 | `pattern_len` / `pattern_bytes` | `0` / empty when `multiline_mode == 0x00`; otherwise the configured pattern source, at most `4096` bytes |
 | `max_log_size_behavior` | `0x01` split, `0x02` truncate |
 | `force_flush_period_millis` | configured idle-flush period in milliseconds; `0` means disabled |
+| `reassembler_id_len` / `reassembler_id_bytes` | optional trailing `reassembler-v1\0` block omitted when no format reassembler is configured (preserving existing v1 digests byte-for-byte); when present, nonempty stable identifier, at most `255` bytes |
+| `reassembler_config_len` / `reassembler_config_bytes` | when the `reassembler-v1\0` block is present, canonical format-specific configuration bytes, `0..=4096` bytes |
+
+Because the base v1 serialization ending at `force_flush_period_millis` is
+self-delimiting, omitting the `reassembler-v1\0` block when unused keeps
+`framing_profile_version = 1` digests unchanged in this pre-release revision.
+Any future optional trailing extensions added under the same profile version
+must append after `reassembler-v1\0` in a fixed, documented order with distinct
+domain tags and length-prefixed fields.
 
 This list includes the complete Phase 1 identity profile
 (`fingerprint_profile_version`, `fingerprint_bytes`,
