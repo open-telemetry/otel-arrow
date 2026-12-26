@@ -946,11 +946,11 @@ impl<PData> NodeWithPDataReceiver<PData> for ProcessorWrapper<PData> {
     ) -> Result<(), Error> {
         match (self, receiver) {
             (ProcessorWrapper::Local { pdata_receiver, .. }, receiver) => {
-                *pdata_receiver = Some(receiver);
+                LocalReceiver::add_input(pdata_receiver, receiver);
                 Ok(())
             }
             (ProcessorWrapper::Shared { pdata_receiver, .. }, Receiver::Shared(receiver)) => {
-                *pdata_receiver = Some(receiver);
+                SharedReceiver::add_input(pdata_receiver, receiver);
                 Ok(())
             }
             (ProcessorWrapper::Shared { .. }, _) => Err(Error::ProcessorError {
@@ -1156,6 +1156,44 @@ mod tests {
             .set_processor(processor)
             .run_test(scenario())
             .validate(validation_procedure());
+    }
+
+    /// Scenario: a shared processor waits on two idle inputs, then the second becomes ready.
+    /// Guarantees: either input can wake the processor and cancelling a wait loses no data.
+    #[tokio::test]
+    async fn overlapping_processor_inputs() {
+        let config = ProcessorConfig::new("test_processor");
+        let node = test_node(config.name.clone());
+        let mut processor = ProcessorWrapper::shared(
+            TestProcessor::new(CtrlMsgCounters::new()),
+            node.clone(),
+            Arc::new(NodeUserConfig::new_processor_config("test_processor")),
+            &config,
+        );
+        let (a, first) = tokio::sync::mpsc::channel(1);
+        let (b, second) = flume::bounded(1);
+        processor
+            .set_pdata_receiver(node.clone(), Receiver::Shared(SharedReceiver::mpsc(first)))
+            .unwrap();
+        processor
+            .set_pdata_receiver(node, Receiver::Shared(SharedReceiver::mpmc(second)))
+            .unwrap();
+        let mut input = processor.take_pdata_receiver();
+        {
+            let mut wait = std::pin::pin!(input.recv());
+            assert!(futures::poll!(&mut wait).is_pending());
+            b.try_send(TestMsg("second".into())).unwrap();
+            assert_eq!(wait.await.unwrap().0, "second");
+        }
+        assert!(futures::poll!(std::pin::pin!(input.recv())).is_pending());
+        a.try_send(TestMsg("first".into())).unwrap();
+        drop(b);
+        assert_eq!(input.recv().await.unwrap().0, "first");
+        drop(a);
+        assert!(matches!(
+            input.recv().await,
+            Err(otel_arrow_dfe_channel::error::RecvError::Closed)
+        ));
     }
 
     /// Scenario: a processor does not request any processor-local wakeup

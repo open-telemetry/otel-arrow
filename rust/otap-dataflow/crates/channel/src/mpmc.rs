@@ -149,7 +149,9 @@ struct ChannelState<T> {
     capacity: NonZeroUsize,
     is_closed: bool,
     senders: usize,
-    receiver_wakers: VecDeque<Waker>,
+    // Each pending receive owns its entry, even when futures share a task.
+    receiver_wakers: VecDeque<(u64, Waker)>,
+    next_receiver_id: u64,
     // Waiters are allocated only when the channel becomes full, so uncontended
     // send/recv paths keep the old small state footprint.
     sender_waiters: Option<SenderWaiters>,
@@ -203,6 +205,7 @@ impl<T> Channel<T> {
                 is_closed: false,
                 senders: 1,
                 receiver_wakers: VecDeque::new(),
+                next_receiver_id: 0,
                 sender_waiters: None,
             }),
         });
@@ -236,7 +239,7 @@ impl<T> Drop for Sender<T> {
         if state.senders == 0 {
             state.is_closed = true;
             // Drain all wakers in FIFO order
-            while let Some(waker) = state.receiver_wakers.pop_front() {
+            while let Some((_, waker)) = state.receiver_wakers.pop_front() {
                 waker.wake();
             }
         }
@@ -272,7 +275,7 @@ impl<T> Sender<T> {
         state.buffer.push_back(value);
 
         // Wake the receiver that has been waiting the longest
-        if let Some(waker) = state.receiver_wakers.pop_front() {
+        if let Some((_, waker)) = state.receiver_wakers.pop_front() {
             waker.wake();
         }
 
@@ -301,7 +304,7 @@ impl<T> Sender<T> {
         let mut state = self.channel.state.borrow_mut();
         state.is_closed = true;
         // Wake all receivers in FIFO order
-        while let Some(waker) = state.receiver_wakers.pop_front() {
+        while let Some((_, waker)) = state.receiver_wakers.pop_front() {
             waker.wake();
         }
     }
@@ -338,7 +341,11 @@ impl<T> Receiver<T> {
 
     /// Attempts to receive a value from the channel (async method).
     pub async fn recv(&self) -> Result<T, RecvError> {
-        RecvFuture { receiver: self }.await
+        RecvFuture {
+            receiver: self,
+            waiter_id: None,
+        }
+        .await
     }
 
     /// Checks if the channel is empty.
@@ -405,27 +412,60 @@ impl<T> Future for SendFuture<T> {
 
 struct RecvFuture<'a, T> {
     receiver: &'a Receiver<T>,
+    waiter_id: Option<u64>,
+}
+
+impl<T> RecvFuture<'_, T> {
+    fn unregister(&mut self, cancelled: bool) {
+        let Some(id) = self.waiter_id.take() else {
+            return;
+        };
+        let mut state = self.receiver.channel.state.borrow_mut();
+        if let Some(index) = state.receiver_wakers.iter().position(|(key, _)| *key == id) {
+            _ = state.receiver_wakers.remove(index);
+        } else if cancelled
+            && !state.buffer.is_empty()
+            && let Some((_, waker)) = state.receiver_wakers.pop_front()
+        {
+            // A send already woke this future, but it lost a select before
+            // consuming the value. Pass the wake to the next waiting receiver.
+            waker.wake();
+        }
+    }
+}
+
+impl<T> Drop for RecvFuture<'_, T> {
+    fn drop(&mut self) {
+        self.unregister(true);
+    }
 }
 
 impl<T> Future for RecvFuture<'_, T> {
     type Output = Result<T, RecvError>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
-        match self.receiver.try_recv() {
-            Ok(value) => Poll::Ready(Ok(value)),
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match this.receiver.try_recv() {
             Err(RecvError::Empty) => {
-                let mut state = self.receiver.channel.state.borrow_mut();
-                // Store both the order and the waker
-                if !state
-                    .receiver_wakers
-                    .iter()
-                    .any(|w| w.will_wake(cx.waker()))
+                let mut state = this.receiver.channel.state.borrow_mut();
+                let id = *this.waiter_id.get_or_insert_with(|| {
+                    let id = state.next_receiver_id;
+                    state.next_receiver_id = id.wrapping_add(1);
+                    id
+                });
+                if let Some((_, waker)) =
+                    state.receiver_wakers.iter_mut().find(|(key, _)| *key == id)
                 {
-                    state.receiver_wakers.push_back(cx.waker().clone());
+                    waker.clone_from(cx.waker());
+                } else {
+                    state.receiver_wakers.push_back((id, cx.waker().clone()));
                 }
                 Poll::Pending
             }
-            Err(e) => Poll::Ready(Err(e)),
+            result => {
+                this.unregister(false);
+                Poll::Ready(result)
+            }
         }
     }
 }
