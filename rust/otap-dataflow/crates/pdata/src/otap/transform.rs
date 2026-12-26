@@ -1188,17 +1188,7 @@ pub fn apply_attribute_transform(
             }
             None => {
                 // create new ID column
-                let new_ids: ArrayRef = match parent_payload_type {
-                    ArrowPayloadType::Logs
-                    | ArrowPayloadType::Spans
-                    | ArrowPayloadType::MultivariateMetrics
-                    | ArrowPayloadType::UnivariateMetrics => Arc::new(
-                        UInt16Array::from_iter_values(0..parent_batch.num_rows() as u16),
-                    ),
-                    _ => Arc::new(UInt32Array::from_iter_values(
-                        0..parent_batch.num_rows() as u32,
-                    )),
-                };
+                let new_ids = try_new_id_column(parent_payload_type, parent_batch.num_rows())?;
                 let new_parent_batch =
                     replace_id_column(parent_batch, new_ids.clone(), metadata::encodings::PLAIN);
                 otap_batch.set(parent_payload_type, new_parent_batch)?;
@@ -1254,6 +1244,49 @@ pub fn apply_attribute_transform(
     };
 
     Ok(stats)
+}
+
+/// Builds a plain ID column holding `0..num_rows` for a parent record batch that has no ID
+/// column.
+///
+/// The ID column type is fixed by the schema for each payload type: UInt16 for logs, spans, and
+/// metrics, and UInt32 for the remaining payload types. Returns [`Error::TooManyItems`] when
+/// `num_rows` exceeds the number of unique IDs the column type can hold, so the row count is
+/// never narrowed with a wrapping cast.
+fn try_new_id_column(payload_type: ArrowPayloadType, num_rows: usize) -> Result<ArrayRef> {
+    match payload_type {
+        ArrowPayloadType::Logs
+        | ArrowPayloadType::Spans
+        | ArrowPayloadType::MultivariateMetrics
+        | ArrowPayloadType::UnivariateMetrics => {
+            let max_rows = u16::MAX as u64 + 1;
+            if num_rows as u64 > max_rows {
+                return Err(Error::TooManyItems {
+                    payload_type,
+                    count: num_rows,
+                    max: max_rows,
+                    message: "Too many items to generate IDs".to_string(),
+                });
+            }
+            Ok(Arc::new(UInt16Array::from_iter_values(
+                (0..num_rows).map(|i| i as u16),
+            )))
+        }
+        _ => {
+            let max_rows = u32::MAX as u64 + 1;
+            if num_rows as u64 > max_rows {
+                return Err(Error::TooManyItems {
+                    payload_type,
+                    count: num_rows,
+                    max: max_rows,
+                    message: "Too many items to generate IDs".to_string(),
+                });
+            }
+            Ok(Arc::new(UInt32Array::from_iter_values(
+                (0..num_rows).map(|i| i as u32),
+            )))
+        }
+    }
 }
 
 fn try_fill_null_ids(id_column: &ArrayRef) -> Result<ArrayRef> {
@@ -4906,6 +4939,215 @@ mod test {
                 KeyValue::new("b", AnyValue::new_int(5))
             ]
         );
+    }
+
+    /// Builds a Logs OTAP batch of `num_rows` log records that carry no log attributes.
+    ///
+    /// The encoder omits the optional `id` column when every record lacks an ID, so the
+    /// returned batch has no `id` column.
+    fn logs_batch_without_id_column(num_rows: usize) -> OtapArrowRecords {
+        let log_records = (0..num_rows)
+            .map(|i| LogRecord::build().time_unix_nano(i as u64).finish())
+            .collect::<Vec<_>>();
+        let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(log_records)));
+        let logs = otap_batch
+            .get(ArrowPayloadType::Logs)
+            .expect("logs batch present");
+        assert_eq!(logs.num_rows(), num_rows);
+        assert!(
+            logs.column_by_name(consts::ID).is_none(),
+            "encoded batch should omit the all-null id column"
+        );
+        otap_batch
+    }
+
+    /// Builds a Logs OTAP batch of `num_rows` log records where only the first record has an
+    /// attribute. Its `id` column is present, holding ID 0 for the first record and a null for
+    /// every record without attributes.
+    fn logs_batch_with_null_ids(num_rows: usize) -> OtapArrowRecords {
+        let log_records = (0..num_rows)
+            .map(|i| {
+                if i == 0 {
+                    LogRecord::build()
+                        .time_unix_nano(0u64)
+                        .attributes(vec![KeyValue::new("k", AnyValue::new_string("v"))])
+                        .finish()
+                } else {
+                    LogRecord::build().time_unix_nano(i as u64).finish()
+                }
+            })
+            .collect::<Vec<_>>();
+        let otap_batch = otlp_to_otap(&OtlpProtoMessage::Logs(to_logs_data(log_records)));
+        let logs = otap_batch
+            .get(ArrowPayloadType::Logs)
+            .expect("logs batch present");
+        assert_eq!(logs.num_rows(), num_rows);
+        let id_column = get_u16_array(logs, consts::ID).expect("u16 id column");
+        assert_eq!(id_column.value(0), 0);
+        assert_eq!(id_column.null_count(), num_rows - 1);
+        otap_batch
+    }
+
+    /// The literal `insert` and `upsert` transforms used to exercise the ID column creation
+    /// paths of [`apply_attribute_transform`].
+    fn literal_insert_and_upsert_transforms() -> [AttributesTransform; 2] {
+        let entries = BTreeMap::from([("region".to_string(), LiteralValue::Str("west".into()))]);
+        [
+            AttributesTransform::default().with_insert(InsertTransform::new(entries.clone())),
+            AttributesTransform::default().with_upsert(UpsertTransform::new(entries)),
+        ]
+    }
+
+    /// Asserts that `otap_batch` carries the expected plain-encoded UInt16 `id` column and that
+    /// the literal `region=west` attribute is attached exactly once to every parent ID.
+    fn assert_region_attribute_on_every_row(
+        otap_batch: &OtapArrowRecords,
+        expected_ids: &UInt16Array,
+    ) {
+        let logs = otap_batch
+            .get(ArrowPayloadType::Logs)
+            .expect("logs batch present");
+        let id_column = get_u16_array(logs, consts::ID).expect("u16 id column");
+        assert_eq!(id_column.null_count(), 0);
+        assert_eq!(id_column, expected_ids);
+        assert_eq!(
+            get_field_metadata(logs.schema_ref(), consts::ID, metadata::COLUMN_ENCODING),
+            Some(metadata::encodings::PLAIN)
+        );
+
+        let log_attrs = otap_batch
+            .get(ArrowPayloadType::LogAttrs)
+            .expect("log attrs batch present");
+        assert_eq!(log_attrs.num_rows(), expected_ids.len());
+        let parent_ids = get_u16_array(log_attrs, consts::PARENT_ID).expect("u16 parent ids");
+        assert_eq!(parent_ids, expected_ids);
+        let keys = cast(
+            log_attrs
+                .column_by_name(consts::ATTRIBUTE_KEY)
+                .expect("key column present"),
+            &DataType::Utf8,
+        )
+        .expect("key column can be cast to utf8");
+        let keys = keys
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8 keys");
+        assert!(keys.iter().all(|key| key == Some("region")));
+    }
+
+    /// Scenario: A Logs batch without an `id` column has u16::MAX rows (65,535), one fewer than
+    /// the largest batch a UInt16 ID column can label, and then u16::MAX + 1 rows (65,536); a
+    /// literal `insert` and a literal `upsert` are applied to LogAttrs.
+    /// Guarantees: Both transforms succeed and generate one unique plain-encoded UInt16 ID per
+    /// log record (0..num_rows), attaching the inserted attribute to every record.
+    #[test]
+    fn test_literal_transforms_without_id_column_generate_ids_up_to_u16_limit() {
+        for num_rows in [u16::MAX as usize, u16::MAX as usize + 1] {
+            let expected_ids = UInt16Array::from_iter_values((0..num_rows).map(|i| i as u16));
+            for transform in literal_insert_and_upsert_transforms() {
+                let mut otap_batch = logs_batch_without_id_column(num_rows);
+                let stats = apply_attribute_transform(
+                    &mut otap_batch,
+                    ArrowPayloadType::LogAttrs,
+                    &transform,
+                    true,
+                )
+                .expect("transform should succeed")
+                .expect("stats were requested");
+                assert_eq!(
+                    stats.inserted_entries + stats.upserted_entries,
+                    num_rows as u64
+                );
+                assert_region_attribute_on_every_row(&otap_batch, &expected_ids);
+            }
+        }
+    }
+
+    /// Scenario: A Logs batch without an `id` column has u16::MAX + 2 rows (65,537), one more
+    /// than a UInt16 ID column can label with unique IDs; a literal `insert` and a literal
+    /// `upsert` are applied to LogAttrs.
+    /// Guarantees: Both transforms return a TooManyItems error naming the Logs payload and the
+    /// 65,536-row limit instead of panicking, so the processor can handle the failure.
+    #[test]
+    fn test_literal_transforms_without_id_column_reject_rows_above_u16_limit() {
+        let num_rows = u16::MAX as usize + 2;
+        for transform in literal_insert_and_upsert_transforms() {
+            let mut otap_batch = logs_batch_without_id_column(num_rows);
+            let result = apply_attribute_transform(
+                &mut otap_batch,
+                ArrowPayloadType::LogAttrs,
+                &transform,
+                true,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::TooManyItems {
+                        payload_type: ArrowPayloadType::Logs,
+                        count,
+                        max: 65536,
+                        ..
+                    }) if count == num_rows
+                ),
+                "expected TooManyItems for {num_rows} rows, got {result:?}"
+            );
+        }
+    }
+
+    /// Scenario: A Logs batch of u16::MAX + 1 rows (65,536) has an `id` column whose nulls
+    /// belong to the log records without attributes; a literal `insert` and a literal `upsert`
+    /// are applied to LogAttrs.
+    /// Guarantees: Every null ID is filled so each row holds a unique UInt16 ID (0..=u16::MAX)
+    /// and the inserted attribute is attached to every record.
+    #[test]
+    fn test_literal_transforms_fill_null_ids_up_to_u16_limit() {
+        let num_rows = u16::MAX as usize + 1;
+        let expected_ids = UInt16Array::from_iter_values(0..=u16::MAX);
+        for transform in literal_insert_and_upsert_transforms() {
+            let mut otap_batch = logs_batch_with_null_ids(num_rows);
+            let stats = apply_attribute_transform(
+                &mut otap_batch,
+                ArrowPayloadType::LogAttrs,
+                &transform,
+                true,
+            )
+            .expect("transform should succeed")
+            .expect("stats were requested");
+            assert_eq!(
+                stats.inserted_entries + stats.upserted_entries,
+                num_rows as u64
+            );
+
+            let logs = otap_batch
+                .get(ArrowPayloadType::Logs)
+                .expect("logs batch present");
+            let id_column = get_u16_array(logs, consts::ID).expect("u16 id column");
+            assert_eq!(id_column.null_count(), 0);
+            assert_eq!(id_column, &expected_ids);
+        }
+    }
+
+    /// Scenario: A Logs batch of u16::MAX + 2 rows (65,537) has an `id` column whose nulls
+    /// belong to the log records without attributes; a literal `insert` and a literal `upsert`
+    /// are applied to LogAttrs.
+    /// Guarantees: Filling the null IDs runs out of UInt16 IDs and returns a normal transform
+    /// error instead of panicking.
+    #[test]
+    fn test_literal_transforms_fill_null_ids_reject_rows_above_u16_limit() {
+        let num_rows = u16::MAX as usize + 2;
+        for transform in literal_insert_and_upsert_transforms() {
+            let mut otap_batch = logs_batch_with_null_ids(num_rows);
+            let result = apply_attribute_transform(
+                &mut otap_batch,
+                ArrowPayloadType::LogAttrs,
+                &transform,
+                true,
+            );
+            assert!(
+                matches!(result, Err(Error::Batching { .. })),
+                "expected Batching error for {num_rows} rows, got {result:?}"
+            );
+        }
     }
 
     #[test]
