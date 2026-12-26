@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 493" width="920" height="493" role="img" aria-labelledby="title desc">
+  <title id="title">One metric shard, two ownership periods</title>
+  <desc id="desc">For the requests shard, A owns the minute ending at 12:05; B owns the minute ending at 12:06. Writer west corrects its 12:05 cumulative reading from 107 to 109 at revision 2. The correction and its retry go to A even after the cutover. Against the corrected baseline, B's next reading of 112 represents a change of three.</desc>
+  <defs>
+    <style>
+      text {font-family:Arial,Helvetica,sans-serif;fill:#193542}
+      .k {font-size:12px;font-weight:bold;letter-spacing:1.3px}
+      .h {font-size:30px;font-weight:bold}
+      .b {font-size:19px;font-weight:bold}
+      .s {font-size:16px}
+      .mono {font:15px Consolas,monospace;fill:#193542}
+    </style>
+  </defs>
+  <rect width="920" height="493" rx="12" fill="#fafcfb"/>
+  <text class="k" x="28" y="31">02 / OWNERSHIP AND REVISIONS</text>
+  <text class="h" x="28" y="67">The name shard stays put; its owner changes</text>
+  <text class="s" x="28" y="98">One shard for tenant acme and metric requests. Ownership follows the event-time window.</text>
+
+  <text class="k" x="28" y="137">12:04</text>
+  <text class="k" x="460" y="137" text-anchor="middle">12:05 / CUTOVER</text>
+  <text class="k" x="892" y="137" text-anchor="end">12:06</text>
+  <rect x="28" y="151" width="432" height="65" fill="#e8f4f3" stroke="#639c9e"/>
+  <rect x="460" y="151" width="432" height="65" fill="#f1ebf6" stroke="#a48aad"/>
+  <path d="M460 143v82" stroke="#384954" stroke-width="2"/>
+  <text class="b" x="46" y="179">A owns (12:04, 12:05]</text>
+  <text class="s" x="46" y="201">12:05 itself belongs here.</text>
+  <text class="b" x="478" y="179">B owns (12:05, 12:06]</text>
+  <text class="s" x="478" y="201">The first new minute ends at 12:06.</text>
+
+  <text class="b" x="28" y="256">Three deliveries for the same 12:05 point</text>
+  <text class="k" x="44" y="287">ARRIVAL</text>
+  <text class="mono" x="219" y="287">__spatial</text>
+  <text class="mono" x="408" y="287">__temporal</text>
+  <text class="k" x="582" y="287">COUNTER</text>
+  <text class="k" x="746" y="287">OWNER</text>
+  <path d="M28 297h864M28 331h864M28 366h864M28 401h864" stroke="#c9d7d9"/>
+  <g class="s">
+    <text x="44" y="319">Original</text><text x="219" y="319">west</text><text x="408" y="319">1</text><text x="582" y="319">107</text><text x="746" y="319">A</text>
+    <text x="44" y="354">Late at 12:08</text><text x="219" y="354">west</text><text x="408" y="354">2</text><text x="582" y="354">109</text><text x="746" y="354">A</text>
+    <text x="44" y="389">Retry</text><text x="219" y="389">west</text><text x="408" y="389">2</text><text x="582" y="389">109</text><text x="746" y="389">A</text>
+  </g>
+  <rect x="28" y="424" width="864" height="45" rx="8" fill="#fff4dc" stroke="#b59047"/>
+  <text class="s" x="44" y="452">If B next reads 112, the revised change is 112 - 109 = 3. Retrying revision 2 leaves it at 3.</text>
+</svg>
