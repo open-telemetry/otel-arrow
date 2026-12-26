@@ -810,6 +810,63 @@ mod tests {
         assert_eq!(num_items(&result[0]), 1);
     }
 
+    /// Regression for #3074: `upsert_attributes` appends new keys column-major (every parent's
+    /// "a", then every parent's "b", ...). Splitting sorts attrs by `parent_id`; that sort must keep
+    /// each parent's rows in input order, or OTLP encoding emits a different key order per record.
+    #[test]
+    fn test_split_preserves_attr_order_within_parent() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::UInt16Type;
+        use std::collections::BTreeMap;
+
+        const LOGS: u16 = 100;
+        const KEYS: [&str; 3] = ["a", "b", "c"];
+        let ids: Vec<u16> = (0..LOGS).collect();
+        let zeros = vec![0u16; LOGS as usize];
+        let parent_ids: Vec<u16> = KEYS.iter().flat_map(|_| 0..LOGS).collect();
+        let keys: Vec<&str> = KEYS
+            .iter()
+            .flat_map(|k| std::iter::repeat_n(*k, LOGS as usize))
+            .collect();
+        let batch = logs!(
+            (
+                Logs,
+                ("id", UInt16, ids),
+                ("scope.id", UInt16, zeros.clone()),
+                ("resource.id", UInt16, zeros)
+            ),
+            (
+                LogAttrs,
+                ("parent_id", UInt16, parent_ids),
+                ("key", Utf8, keys)
+            )
+        )
+        .into_batches();
+
+        let result =
+            split::<{ Logs::COUNT }>(&mut [batch], NonZeroU32::new(1000).unwrap()).unwrap();
+        assert_eq!(result.len(), 1);
+        let attrs = result[0][payload_to_idx(ArrowPayloadType::LogAttrs)]
+            .as_ref()
+            .expect("log attrs");
+        let pids = attrs
+            .column_by_name("parent_id")
+            .unwrap()
+            .as_primitive::<UInt16Type>();
+        let keys = attrs.column_by_name("key").unwrap().as_string::<i32>();
+        let mut per_parent: BTreeMap<u16, Vec<&str>> = BTreeMap::new();
+        for i in 0..attrs.num_rows() {
+            per_parent
+                .entry(pids.value(i))
+                .or_default()
+                .push(keys.value(i));
+        }
+        assert_eq!(per_parent.len(), LOGS as usize);
+        for (pid, order) in per_parent {
+            assert_eq!(order, KEYS, "attr order scrambled for parent {pid}");
+        }
+    }
+
     #[test]
     fn test_split_empty_batches() {
         let mut logs: Vec<[Option<RecordBatch>; Logs::COUNT]> = vec![];
