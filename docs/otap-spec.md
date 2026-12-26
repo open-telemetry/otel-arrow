@@ -425,12 +425,12 @@ properties for the `resource` column's `id` field.
 | event_name                        | Utf8                  | Dict(u8), Dict(u16) | No       | -                            | -        | Event name                                        |
 | body                              | Struct                | -                   | No       | -                            | -        | Log body                                          |
 | body.type                         | UInt8                 | -                   | Yes      | -                            | -        | Body value type (same encoding as attribute type) |
-| body.str                          | Utf8                  | Dict(u16)           | No       | -                            | -        | String body (may be empty)                        |
-| body.int                          | Int64                 | Dict(u16)           | No       | -                            | -        | Integer body (when body.type=3)                   |
-| body.double                       | Float64               | -                   | No       | -                            | -        | Double body (when body.type=4)                    |
-| body.bool                         | Boolean               | -                   | No       | -                            | -        | Boolean body (when body.type=2)                   |
-| body.bytes                        | Binary                | Dict(u16)           | No       | -                            | -        | Bytes body (when body.type=5)                     |
-| body.ser                          | Binary                | Dict(u16)           | No       | -                            | -        | CBOR-encoded complex body (when body.type=6 or 7) |
+| body.str                          | Utf8                  | Dict(u16)           | No       | -                            | -        | String body (when body.type=1)                    |
+| body.int                          | Int64                 | Dict(u16)           | No       | -                            | -        | Integer body (when body.type=2)                   |
+| body.double                       | Float64               | -                   | No       | -                            | -        | Double body (when body.type=3)                    |
+| body.bool                         | Boolean               | -                   | No       | -                            | -        | Boolean body (when body.type=4)                   |
+| body.bytes                        | Binary                | Dict(u16)           | No       | -                            | -        | Bytes body (when body.type=7)                     |
+| body.ser                          | Binary                | Dict(u16)           | No       | -                            | -        | CBOR-encoded complex body (when body.type=5 or 6) |
 | dropped_attributes_count          | UInt32                | -                   | No       | -                            | -        | Number of dropped log attributes                  |
 | flags                             | UInt32                | -                   | No       | -                            | -        | Trace flags                                       |
 
@@ -602,33 +602,33 @@ SUMMARY_DP_ATTRS / HISTOGRAM_DP_ATTRS / EXP_HISTOGRAM_DP_ATTRS /
 NUMBER_DP_EXEMPLAR_ATTRS / HISTOGRAM_DP_EXEMPLAR_ATTRS /
 EXP_HISTOGRAM_DP_EXEMPLAR_ATTRS
 
-| Name      | Native Type | Optimized Encodings | Required | Id Encoding                              | Metadata | Description                                                                     |
-| --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------- |
-| parent_id | UInt32      | Dict(u8), Dict(u16) | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to the corresponding \*\_DP_EXEMPLARS `id` column                   |
-| key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                              |
-| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=String, 2=Bool, 3=Int, 4=Double, 5=Bytes, 6=Array, 7=Map |
-| str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                      |
-| int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=3)                                                     |
-| double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=4)                                                      |
-| bool      | Boolean     | -                   | No       | -                                        | -        | Boolean value (when type=2)                                                     |
-| bytes     | Binary      | Dict(u16)           | No       | -                                        | -        | Bytes value (when type=5)                                                       |
-| ser       | Binary      | Dict(u16)           | No       | -                                        | -        | CBOR-encoded Array or Map (when type=6 or 7)                                    |
+| Name      | Native Type | Optimized Encodings | Required | Id Encoding                              | Metadata | Description                                                                                      |
+| --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------------------------ |
+| parent_id | UInt32      | Dict(u8), Dict(u16) | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to the corresponding \*\_DP_EXEMPLARS `id` column                                    |
+| key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                                               |
+| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=Str, 2=Int, 3=Double, 4=Bool, 5=Map, 6=Slice, 7=Bytes (see section 5.5.1) |
+| str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                                       |
+| int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=2)                                                                      |
+| double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=3)                                                                       |
+| bool      | Boolean     | -                   | No       | -                                        | -        | Boolean value (when type=4)                                                                      |
+| bytes     | Binary      | Dict(u16)           | No       | -                                        | -        | Bytes value (when type=7)                                                                        |
+| ser       | Binary      | Dict(u16)           | No       | -                                        | -        | CBOR-encoded Map or Slice (when type=5 or 6)                                                     |
 
 #### 5.4.2 U16 Attributes
 
 Applies to: RESOURCE_ATTRS / SCOPE_ATTRS / LOG_ATTRS / METRIC_ATTRS / SPAN_ATTRS
 
-| Name      | Native Type | Optimized Encodings | Required | Id Encoding                              | Metadata | Description                                                                     |
-| --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------- |
-| parent_id | UInt16      | -                   | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to parent table's `resource.id`, `scope.id`, or `id` column         |
-| key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                              |
-| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=String, 2=Bool, 3=Int, 4=Double, 5=Bytes, 6=Array, 7=Map |
-| str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                      |
-| int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=3)                                                     |
-| double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=4)                                                      |
-| bool      | Boolean     | -                   | No       | -                                        | -        | Boolean value (when type=2)                                                     |
-| bytes     | Binary      | Dict(u16)           | No       | -                                        | -        | Bytes value (when type=5)                                                       |
-| ser       | Binary      | Dict(u16)           | No       | -                                        | -        | CBOR-encoded Array or Map (when type=6 or 7)                                    |
+| Name      | Native Type | Optimized Encodings | Required | Id Encoding                              | Metadata | Description                                                                                      |
+| --------- | ----------- | ------------------- | -------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------------------------ |
+| parent_id | UInt16      | -                   | Yes      | [QUASI-DELTA](#643-quasi-delta-encoding) | encoding | Foreign key to parent table's `resource.id`, `scope.id`, or `id` column                          |
+| key       | Utf8        | Dict(u8), Dict(u16) | Yes      | -                                        | -        | Attribute key name                                                                               |
+| type      | UInt8       | -                   | Yes      | -                                        | -        | Value type: 0=Empty, 1=Str, 2=Int, 3=Double, 4=Bool, 5=Map, 6=Slice, 7=Bytes (see section 5.5.1) |
+| str       | Utf8        | Dict(u16)           | No       | -                                        | -        | String value (when type=1)                                                                       |
+| int       | Int64       | Dict(u16)           | No       | -                                        | -        | Integer value (when type=2)                                                                      |
+| double    | Float64     | -                   | No       | -                                        | -        | Double value (when type=3)                                                                       |
+| bool      | Boolean     | -                   | No       | -                                        | -        | Boolean value (when type=4)                                                                      |
+| bytes     | Binary      | Dict(u16)           | No       | -                                        | -        | Bytes value (when type=7)                                                                        |
+| ser       | Binary      | Dict(u16)           | No       | -                                        | -        | CBOR-encoded Map or Slice (when type=5 or 6)                                                     |
 
 ### 5.5 Special Field Rules
 
@@ -641,7 +641,7 @@ This is a value representing a union of one or more types:
 
 In OTAP this is implemented via multiple "value" columns either `str`, `int`,
 `double`, `bool`, `bytes`, or `ser`. `type` field that serves as the
-discriminant and note that multiple AnyValue types can map to the `bytes`
+discriminant and note that multiple AnyValue types can map to the `ser`
 column. See the below table for the exact mappings.
 
 This technique is used in all Payload Types that utilize Attribute16 and
