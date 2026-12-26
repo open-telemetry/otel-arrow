@@ -1927,7 +1927,7 @@ impl<'a> ExemplarView for OtapExemplarView<'a> {
         {
             return Some(Value::Double(val));
         }
-        if let Some(col) = self.exemplar_arrays.int_value
+        if let Some(col) = &self.exemplar_arrays.int_value
             && let Some(val) = col.value_at(self.row_idx)
         {
             return Some(Value::Integer(val));
@@ -1991,5 +1991,113 @@ mod tests {
         assert_eq!(resource_count, 0, "Expected 0 resources");
         assert_eq!(scope_count, 0, "Expected 0 scopes");
         assert_eq!(metric_count, 0, "Expected 0 metrics");
+    }
+    /// Scenario: A metrics batch carries exemplar `int_value` as `Dict(u8)` or `Dict(u16)`.
+    /// Guarantees: The view accepts the dictionary and resolves each value, including negative
+    /// values, with a null row yielding no value.
+    #[test]
+    fn test_dictionary_encoded_exemplar_int_value() {
+        use crate::encode::encode_metrics_otap_batch;
+        use crate::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
+        use crate::proto::opentelemetry::metrics::v1::{
+            Exemplar, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, exemplar,
+            metric,
+        };
+        use crate::views::otlp::bytes::metrics::RawMetricsData;
+        use arrow::array::{ArrayRef, Int64Array};
+        use arrow::compute::cast;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use otel_arrow_dfe_pdata_views::views::metrics::{
+            DataView, ExemplarView, GaugeView, MetricView, MetricsView, NumberDataPointView,
+            ResourceMetricsView, ScopeMetricsView, Value,
+        };
+        use prost::Message;
+        use std::sync::Arc;
+
+        let exemplar_with = |value: Option<exemplar::Value>| Exemplar {
+            value,
+            ..Default::default()
+        };
+        let request = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "m".to_owned(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                exemplars: vec![
+                                    exemplar_with(Some(exemplar::Value::AsInt(5))),
+                                    exemplar_with(Some(exemplar::Value::AsInt(-7))),
+                                    exemplar_with(None),
+                                ],
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let bytes = request.encode_to_vec();
+        let raw = RawMetricsData::try_new(&bytes).unwrap();
+
+        for key_type in [DataType::UInt8, DataType::UInt16] {
+            let mut records = encode_metrics_otap_batch(&raw).unwrap();
+            let batch = records
+                .get(ArrowPayloadType::NumberDpExemplars)
+                .expect("exemplar batch")
+                .clone();
+            let dict_type =
+                DataType::Dictionary(Box::new(key_type.clone()), Box::new(DataType::Int64));
+            let mut fields = Vec::new();
+            let mut columns: Vec<ArrayRef> = Vec::new();
+            for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+                if field.name() == "int_value" {
+                    let plain: ArrayRef = Arc::new(
+                        column
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("plain int_value")
+                            .clone(),
+                    );
+                    columns.push(cast(&plain, &dict_type).unwrap());
+                    fields.push(Field::new("int_value", dict_type.clone(), true));
+                } else {
+                    columns.push(column.clone());
+                    fields.push(field.as_ref().clone());
+                }
+            }
+            let dict_batch =
+                arrow::array::RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+            records
+                .set(ArrowPayloadType::NumberDpExemplars, dict_batch)
+                .unwrap();
+
+            let view = OtapMetricsView::try_from(&records)
+                .unwrap_or_else(|e| panic!("{key_type:?} int_value rejected: {e}"));
+            let mut values = Vec::new();
+            for resource in view.resources() {
+                for scope in resource.scopes() {
+                    for metric in scope.metrics() {
+                        if let Some(data) = metric.data()
+                            && let Some(gauge) = data.as_gauge()
+                        {
+                            for dp in gauge.data_points() {
+                                for ex in dp.exemplars() {
+                                    values.push(ex.value());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                values,
+                vec![Some(Value::Integer(5)), Some(Value::Integer(-7)), None],
+                "{key_type:?}"
+            );
+        }
     }
 }

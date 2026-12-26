@@ -1483,7 +1483,7 @@ fn collect_partitions_for_range(
 /// (dozens of elements) this does cause extra overhead and using arrow's `partition` kernel
 ///  may be faster.
 fn collect_partition_from_array(source: &ArrayRef, result: &mut Vec<Range<usize>>) -> Result<()> {
-    let next_eq_arr_key = create_next_element_equality_array(source)?;
+    let next_eq_arr_key = create_next_element_equality_array(source, false)?;
     // safety: `not` is actually infallible, so we can expect here.
     let next_eq_inverted = not(&next_eq_arr_key).expect("can invert boolean array");
     let mut set_indices = next_eq_inverted.values().set_indices();
