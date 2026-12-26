@@ -633,21 +633,13 @@ where
             // When pdata is guarded (!accept_pdata) in normal mode and no
             // pending Shutdown was read from control_rx, detect a closed pdata
             // channel eagerly so we don't block forever on control-only select.
-            // We only probe when the buffer is empty -- try_recv on an empty
-            // channel distinguishes Closed from Empty without consuming data.
-            if !accept_pdata
-                && self
-                    .pdata_rx
-                    .as_ref()
-                    .expect("pdata_rx must exist")
-                    .is_empty()
-                && let Err(RecvError::Closed) = self
-                    .pdata_rx
-                    .as_mut()
-                    .expect("pdata_rx must exist")
-                    .try_recv()
-            {
-                return Ok(self.closed_pdata_shutdown());
+            // Check `is_closed()` before `is_empty()` without calling `try_recv()`,
+            // so a concurrent producer on a shared channel cannot lose a message.
+            if !accept_pdata {
+                let pdata_rx = self.pdata_rx.as_ref().expect("pdata_rx must exist");
+                if pdata_rx.is_closed() && pdata_rx.is_empty() {
+                    return Ok(self.closed_pdata_shutdown());
+                }
             }
 
             if let Some(msg) = self.pop_local_due(now) {
@@ -661,10 +653,23 @@ where
                     pdata = self.pdata_rx.as_mut().expect("pdata_rx must exist").recv() => {
                         match pdata {
                             Ok(pdata) => return Ok(self.pdata_message(pdata)),
-                            Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
+                            Err(RecvError::Closed) => {
+                                // Controls may have arrived before `pdata_rx` closed while this
+                                // branch was pending; loop so they drain (and any explicit
+                                // `Shutdown` is latched with its real deadline) first.
+                                if !self
+                                    .control_rx
+                                    .as_ref()
+                                    .expect("control_rx must exist")
+                                    .is_empty()
+                                {
+                                    continue;
+                                }
+                                return Ok(self.closed_pdata_shutdown());
+                            }
                             Err(e) => return Err(e),
                         }
-                        }
+                    }
 
                     ctrl = self.control_rx.as_mut().expect("control_rx must exist").recv() => match ctrl {
                         Ok(NodeControlMsg::Shutdown { deadline, reason }) => {
@@ -1512,6 +1517,211 @@ mod tests {
             .await
             .expect("queued shutdown should arrive")
             .expect("queued shutdown should succeed");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })
+                if deadline == requested_deadline && reason == requested_reason
+        ));
+    }
+
+    /// Scenario: in normal mode with `!accept_pdata` and an empty control queue,
+    /// a `pdata` message is sent (and the sender drops) at the closure-probe
+    /// boundary.
+    /// Guarantees: the probe checks `is_closed()` before `is_empty()` without
+    /// calling `try_recv()`, so the call stays pending instead of consuming the
+    /// message or synthesizing shutdown, the message is delivered once
+    /// `accept_pdata` reopens, and closure is reported once the channel is
+    /// empty.
+    #[tokio::test]
+    async fn exporter_inbox_guarded_closure_check_preserves_late_pdata() {
+        use std::cell::{Cell, RefCell};
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        struct ProbeBoundaryPDataRx {
+            inner: SharedReceiver<TestMsg>,
+            late_tx: RefCell<Option<tokio::sync::mpsc::Sender<TestMsg>>>,
+            try_recv_calls: Cell<usize>,
+            is_closed_calls: Cell<usize>,
+        }
+
+        impl ProbeBoundaryPDataRx {
+            fn inject_late_send_and_close(&self) {
+                if let Some(tx) = self.late_tx.borrow_mut().take() {
+                    tx.try_send(TestMsg::new("late-before-close"))
+                        .expect("late pdata send should succeed");
+                    drop(tx);
+                }
+            }
+        }
+
+        impl ChannelReceiver<TestMsg> for ProbeBoundaryPDataRx {
+            fn recv(&mut self) -> impl Future<Output = Result<TestMsg, RecvError>> + '_ {
+                self.inner.recv()
+            }
+
+            fn try_recv(&mut self) -> Result<TestMsg, RecvError> {
+                self.try_recv_calls.set(self.try_recv_calls.get() + 1);
+                self.inner.try_recv()
+            }
+
+            fn is_empty(&self) -> bool {
+                let empty = self.inner.is_empty();
+                // Also fails if the probe order is flipped to `is_empty() && is_closed()`
+                // or reverted to `is_empty() && try_recv()`.
+                if empty {
+                    self.inject_late_send_and_close();
+                }
+                empty
+            }
+
+            fn is_closed(&self) -> bool {
+                self.is_closed_calls.set(self.is_closed_calls.get() + 1);
+                self.inject_late_send_and_close();
+                self.inner.is_closed()
+            }
+        }
+
+        let (_control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(16);
+        let (pdata_tx, pdata_rx) = tokio::sync::mpsc::channel::<TestMsg>(1);
+        let mut inbox = InboxCore::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            ProbeBoundaryPDataRx {
+                inner: SharedReceiver::mpsc(pdata_rx),
+                late_tx: RefCell::new(Some(pdata_tx)),
+                try_recv_calls: Cell::new(0),
+                is_closed_calls: Cell::new(0),
+            },
+            None,
+            13,
+            Interests::empty(),
+        );
+
+        {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = std::pin::pin!(
+                inbox.recv_with_policy(false, DrainPolicy::ForceDrainDuringShutdown)
+            );
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "guarded recv must stay pending when late pdata arrives before close"
+            );
+        }
+
+        let pdata_rx = inbox.pdata_rx.as_ref().expect("pdata_rx must exist");
+        assert_eq!(
+            pdata_rx.is_closed_calls.get(),
+            1,
+            "guarded recv with empty control queue must hit is_closed()"
+        );
+        assert_eq!(
+            pdata_rx.try_recv_calls.get(),
+            0,
+            "guarded closure check must not call try_recv()"
+        );
+
+        let msg = tokio::time::timeout(
+            Duration::from_millis(50),
+            inbox.recv_with_policy(true, DrainPolicy::ForceDrainDuringShutdown),
+        )
+        .await
+        .expect("late pdata should arrive")
+        .expect("late pdata receive should succeed");
+        assert!(
+            matches!(msg, Message::PData(ref p) if p.0 == "late-before-close"),
+            "expected preserved late pdata, got {msg:?}"
+        );
+
+        let shutdown = tokio::time::timeout(
+            Duration::from_millis(50),
+            inbox.recv_with_policy(false, DrainPolicy::ForceDrainDuringShutdown),
+        )
+        .await
+        .expect("closed empty pdata should shut down")
+        .expect("shutdown control should succeed");
+        assert!(matches!(
+            shutdown,
+            Message::Control(NodeControlMsg::Shutdown { ref reason, .. })
+                if reason == "pdata channel closed"
+        ));
+    }
+
+    /// Scenario: `consecutive_control` reaches `CONTROL_BURST_LIMIT`, `recv_when(true)`
+    /// is polled once and returns `Pending`, then `Ack`s and an explicit `Shutdown`
+    /// are enqueued before `pdata` closes.
+    /// Guarantees: the pending burst-limit `select!` branch delivers the queued
+    /// `Ack`s in order and latches the explicit `Shutdown` deadline instead of
+    /// returning `closed_pdata_shutdown()`.
+    #[tokio::test]
+    async fn exporter_inbox_pending_burst_limit_drains_controls_and_shutdown_on_pdata_close() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (control_tx, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(64);
+        let (pdata_tx, pdata_rx) = mpsc::Channel::<TestMsg>::new(16);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(pdata_rx)),
+            14,
+            Interests::empty(),
+        );
+
+        let sim_clock = clock::SimClock::new();
+        let _clock_guard = sim_clock.install();
+
+        for i in 0..CONTROL_BURST_LIMIT {
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new(format!(
+                    "pre-{i}"
+                )))))
+                .await
+                .expect("pre-burst ack should enqueue");
+            let msg = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(false))
+                .await
+                .expect("pre-burst ack should arrive")
+                .expect("pre-burst ack should succeed");
+            assert!(matches!(msg, Message::Control(NodeControlMsg::Ack(_))));
+        }
+
+        let requested_deadline = sim_clock.now() + Duration::from_millis(150);
+        let requested_reason = "pending-burst-shutdown";
+        let first = {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = std::pin::pin!(inbox.recv_when(true));
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "recv_when(true) should suspend when both channels are empty"
+            );
+
+            control_tx
+                .send_async(NodeControlMsg::Ack(AckMsg::new(TestMsg::new("post-0"))))
+                .await
+                .expect("post-burst ack should enqueue");
+            control_tx
+                .send_async(NodeControlMsg::Shutdown {
+                    deadline: requested_deadline,
+                    reason: requested_reason.to_owned(),
+                })
+                .await
+                .expect("shutdown should enqueue");
+            drop(pdata_tx);
+
+            tokio::time::timeout(Duration::from_millis(50), fut)
+                .await
+                .expect("queued ack should wake pending recv")
+                .expect("queued ack should succeed")
+        };
+        assert!(
+            matches!(first, Message::Control(NodeControlMsg::Ack(ref ack)) if ack.accepted.0 == "post-0"),
+            "expected post-0 ack before synthetic shutdown, got {first:?}"
+        );
+
+        let shutdown = tokio::time::timeout(Duration::from_millis(50), inbox.recv_when(true))
+            .await
+            .expect("explicit shutdown should arrive")
+            .expect("explicit shutdown should succeed");
         assert!(matches!(
             shutdown,
             Message::Control(NodeControlMsg::Shutdown { deadline, ref reason })

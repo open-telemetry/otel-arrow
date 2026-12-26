@@ -1,0 +1,5 @@
+change_type: bug_fix
+component: engine
+note: Fix `InboxCore::recv_with_policy` pdata closure checks to avoid losing shared pdata messages or bypassing queued controls and `Shutdown`.
+issues: [5260]
+subtext:
