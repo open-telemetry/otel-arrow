@@ -13717,6 +13717,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.1",
  "syn 2.0.119",
+ "tempfile",
  "toml",
  "tonic-prost-build",
 ]
