@@ -19,7 +19,7 @@ require (
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.uber.org/mock v0.6.0
-	golang.org/x/exp v0.0.0-20261217223541-e6460879a3b2
+	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
