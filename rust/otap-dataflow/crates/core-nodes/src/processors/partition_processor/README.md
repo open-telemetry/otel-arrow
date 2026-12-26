@@ -30,6 +30,28 @@ config:
 The `opl_expression` can be any expression supported by the
 [OPL](../../../../query-engine-languages/docs/opl-user-guide/).
 
+### Partition header
+
+Each output carries the partition value as the `partition_header_name`
+transport header. The value replaces any existing values of a header with
+that name, compared ASCII case-insensitively, so a value sent by the client
+under the same name is dropped rather than forwarded next to it. To keep
+forwarding the client's value, choose a name clients do not send.
+
+Context composites that read the partition header are re-formed for each
+output:
+
+- An absent composite becomes present when the partition header now
+  satisfies it. Its random values are generated once per input, so all
+  outputs of one input share them.
+- A present composite is updated to the partition value and keeps its
+  random values.
+- A present composite becomes absent when the partition header no longer
+  satisfies it, for example when a `transport_header_match` on that header
+  fails.
+
+Other composites keep the values formed at arrival.
+
 ## Telemetry
 
 These tables list the telemetry directly emitted by this component. Common

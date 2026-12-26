@@ -4,12 +4,15 @@
 //! Edit bindings for processors that form output context from input context,
 //! and production bindings for receivers that form context from produced values.
 
+use super::materialization::SharedRandomness;
 use super::{
     ContextAction, ContextDomain, ContextError, ContextLayoutIdentity, ContextMaterializationPlan,
     Metadata,
 };
 use otel_arrow_dfe_config::context::ContextEntryName;
-use otel_arrow_dfe_config::context::transport_headers::{TransportHeader, ValueKind};
+use otel_arrow_dfe_config::context::transport_headers::{
+    TransportHeader, TransportHeaders, ValueKind,
+};
 use otel_arrow_dfe_config::error::Error;
 
 /// Handle for one entry an edit binding adds, valid only with the issuing binding.
@@ -34,31 +37,44 @@ pub struct EditValue<'a> {
 
 /// Compiled 1:1 edit for a processor that declares `Edits`.
 ///
-/// Edits do not materialize composites: for now only receiver bindings
-/// materialize context.
-/// TODO(4541): settle which composites edits complete, with topic routing.
+/// Each added header replaces the input's headers of the same name, compared
+/// ASCII case-insensitively. Composites in the pipeline's materialization plan
+/// that read an added header are re-formed from the output's headers; other
+/// composites keep their snapshots.
 #[derive(Debug, Clone)]
 pub struct EditBinding {
     /// Identity shared by the handles this binding issues.
     identity: ContextLayoutIdentity,
     /// Added transport-header entries, sorted and unique.
     added: Box<[ContextEntryName]>,
+    /// Composites that read an added header, re-formed by each edit; empty
+    /// when no composite depends on the edit.
+    dependents: ContextMaterializationPlan,
 }
 
 impl EditBinding {
     /// Compiles an edit from declared actions, rejecting duplicate entries.
-    pub(super) fn compile(actions: &[ContextAction]) -> Result<Self, Error> {
+    ///
+    /// `materialization` is the pipeline's plan; the composites in it that
+    /// read an added header are re-formed by each edit.
+    pub(super) fn compile(
+        actions: &[ContextAction],
+        materialization: &ContextMaterializationPlan,
+    ) -> Result<Self, Error> {
         let added = actions
             .iter()
             .map(|action| match action {
                 ContextAction::Add { entry } => entry.clone(),
             })
             .collect();
-        Self::from_entries(added, "added")
+        let mut binding = Self::from_entries(added, "added")?;
+        binding.dependents = materialization.reading_transport_headers(&binding.added)?;
+        Ok(binding)
     }
 
     /// Builds a binding over `entries`, rejecting duplicates; `verb` names
-    /// how the declaring node supplies them, for the error message.
+    /// how the declaring node supplies them, for the error message. The
+    /// binding re-forms no composites.
     fn from_entries(mut added: Vec<ContextEntryName>, verb: &str) -> Result<Self, Error> {
         added.sort();
         if let Some(pair) = added.windows(2).find(|pair| pair[0] == pair[1]) {
@@ -69,6 +85,7 @@ impl EditBinding {
         Ok(Self {
             identity: ContextLayoutIdentity::default(),
             added: added.into_boxed_slice(),
+            dependents: ContextMaterializationPlan::default(),
         })
     }
 
@@ -85,24 +102,61 @@ impl EditBinding {
         })
     }
 
-    /// Returns a new output context: the input with each value appended as a
-    /// transport header, in order. Materialized composites in the input are
-    /// kept as they are.
-    pub fn form<'a>(
+    /// Starts forming the outputs of one input context.
+    ///
+    /// Every output the session forms starts from `input`, and composites
+    /// the edit makes present share their random values across those outputs.
+    /// Begin one session per input.
+    #[must_use]
+    pub fn begin(&self, input: Metadata) -> EditSession<'_> {
+        EditSession {
+            binding: self,
+            input,
+            randomness: SharedRandomness::default(),
+        }
+    }
+
+    /// Forms one output from `input`, drawing random values for composites
+    /// it makes present from `randomness`.
+    fn form<'a>(
         &self,
         mut input: Metadata,
         values: impl IntoIterator<Item = EditValue<'a>>,
+        randomness: &mut SharedRandomness,
     ) -> Result<Metadata, ContextError> {
         let mut values = values.into_iter().peekable();
         if values.peek().is_none() {
             return Ok(input);
         }
+        let added = values
+            .map(|value| {
+                let name = self.name_of(value.entry)?;
+                Ok(TransportHeader::new(name.clone(), value.kind, value.bytes))
+            })
+            .collect::<Result<Vec<_>, ContextError>>()?;
         let mut headers = input.take_transport_headers().unwrap_or_default();
-        for value in values {
-            let name = self.name_of(value.entry)?;
-            headers.push(TransportHeader::new(name.clone(), value.kind, value.bytes));
+        let replaced = |name: &str| {
+            added
+                .iter()
+                .any(|header| header.name.as_str().eq_ignore_ascii_case(name))
+        };
+        if headers.iter().any(|header| replaced(header.name.as_str())) {
+            let mut kept = TransportHeaders::with_capacity(headers.len() + added.len());
+            for header in headers
+                .iter()
+                .filter(|header| !replaced(header.name.as_str()))
+            {
+                kept.push(TransportHeader::from(header));
+            }
+            headers = kept;
+        }
+        for header in added {
+            headers.push(header);
         }
         input.set_transport_headers(headers);
+        if !self.dependents.is_empty() {
+            input.reform_context(&self.dependents, randomness);
+        }
         Ok(input)
     }
 
@@ -114,6 +168,31 @@ impl EditBinding {
         self.added
             .get(entry.index)
             .ok_or(ContextError::ContextMismatch)
+    }
+}
+
+/// Forms the outputs of one input context with an [`EditBinding`].
+#[derive(Debug)]
+pub struct EditSession<'a> {
+    /// Binding that issued the handles this session accepts.
+    binding: &'a EditBinding,
+    /// Input context each output starts from.
+    input: Metadata,
+    /// Random values shared by the outputs of this input.
+    randomness: SharedRandomness,
+}
+
+impl EditSession<'_> {
+    /// Returns a new output context: the input with `values` as transport
+    /// headers, in order, replacing any input headers with the same names
+    /// (compared ASCII case-insensitively), and with dependent composites
+    /// re-formed. Without values, the output equals the input.
+    pub fn form<'a>(
+        &mut self,
+        values: impl IntoIterator<Item = EditValue<'a>>,
+    ) -> Result<Metadata, ContextError> {
+        self.binding
+            .form(self.input.clone(), values, &mut self.randomness)
     }
 }
 
@@ -151,7 +230,11 @@ impl ProductionBinding {
         &self,
         values: impl IntoIterator<Item = EditValue<'a>>,
     ) -> Result<Metadata, ContextError> {
-        let mut metadata = self.produced.form(Metadata::default(), values)?;
+        let mut metadata = self.produced.form(
+            Metadata::default(),
+            values,
+            &mut SharedRandomness::default(),
+        )?;
         metadata.materialize_context(&self.materialization);
         Ok(metadata)
     }
@@ -161,12 +244,13 @@ impl ProductionBinding {
 mod tests {
     use super::*;
     use crate::capability::auth::AuthorizedIdentity;
-    use crate::pdata_context::ContextMaterializationPlan;
+    use crate::pdata_context::{
+        ContextMaterializationPlan, MaterializedContext, MaterializedContextEntry,
+    };
     use otel_arrow_dfe_config::context::authorized_identity::AuthorizedIdentityPolicy;
     use otel_arrow_dfe_config::context::policy::{
-        ContextEntryDeclaration, ContextEntryDefinition, ContextEntryPart,
+        ContextEntryDeclaration, ContextEntryDefinition, ContextEntryPart, ContextRandomnessKind,
     };
-    use otel_arrow_dfe_config::context::transport_headers::TransportHeaders;
     use std::net::SocketAddr;
 
     fn name(value: &str) -> ContextEntryName {
@@ -222,17 +306,155 @@ mod tests {
         metadata
     }
 
-    /// Compiles an edit that only adds `adds`, in order.
+    /// Compiles an edit that only adds `adds`, in order, with no composites to re-form.
     fn edit(adds: &[ContextEntryName]) -> EditBinding {
+        edit_with_plan(adds, &ContextMaterializationPlan::default())
+    }
+
+    /// Compiles an edit that only adds `adds`, in order, in a pipeline materializing `plan`.
+    fn edit_with_plan(adds: &[ContextEntryName], plan: &ContextMaterializationPlan) -> EditBinding {
         let actions = adds.iter().cloned().map(add).collect::<Vec<_>>();
-        EditBinding::compile(&actions).expect("edit compiles")
+        EditBinding::compile(&actions, plan).expect("edit compiles")
     }
 
     fn add(entry: ContextEntryName) -> ContextAction {
         ContextAction::Add { entry }
     }
 
-    /// Applies the partition processor's in-place header update: clone, take, push, and set.
+    /// Forms one output from `input` in a fresh session.
+    fn form<'a>(
+        binding: &EditBinding,
+        input: Metadata,
+        values: impl IntoIterator<Item = EditValue<'a>>,
+    ) -> Result<Metadata, ContextError> {
+        binding.begin(input).form(values)
+    }
+
+    /// Returns a text value for `entry`.
+    fn text<'a>(entry: &'a EditEntry, value: &str) -> EditValue<'a> {
+        EditValue {
+            entry,
+            kind: ValueKind::Text,
+            bytes: value.as_bytes().into(),
+        }
+    }
+
+    /// Returns each transport header as its stored name and text value, in order.
+    fn header_texts(metadata: &Metadata) -> Vec<(String, String)> {
+        metadata
+            .transport_headers()
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|header| {
+                        (
+                            header.name.as_str().to_owned(),
+                            header.value_as_str().expect("text header").to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns the composite `entry` when present.
+    fn composite<'a>(metadata: &'a Metadata, entry: &str) -> Option<&'a MaterializedContextEntry> {
+        metadata.materialized_context()?.entry(&name(entry))
+    }
+
+    /// Returns the comma-joined text values of `member` in the present composite `entry`.
+    fn member_text(metadata: &Metadata, entry: &str, member: &str) -> String {
+        composite(metadata, entry)
+            .expect("composite is present")
+            .member(&name(member))
+            .expect("member is present")
+            .values()
+            .values()
+            .iter()
+            .map(|value| value.as_str().expect("text value"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Compiles a pipeline plan with composites that read the `partition` header and one that
+    /// does not:
+    /// - `gated`: present only while some `partition` value is `0`.
+    /// - `request`: reads only the `tenant` header.
+    /// - `shard`: reads `tenant`, `Partition` (differently cased), the `subject` identity claim,
+    ///   and a generated `id`.
+    fn shard_plan() -> ContextMaterializationPlan {
+        ContextMaterializationPlan::compile(&[
+            ContextEntryDeclaration {
+                name: name("gated"),
+                definition: ContextEntryDefinition(vec![
+                    ContextEntryPart::TransportHeaderMatch {
+                        name: name("partition"),
+                        value: "0".to_owned(),
+                    },
+                    ContextEntryPart::Constant {
+                        name: name("route"),
+                        value: "zero".to_owned(),
+                    },
+                ]),
+            },
+            ContextEntryDeclaration {
+                name: name("request"),
+                definition: ContextEntryDefinition(vec![
+                    ContextEntryPart::TransportHeader {
+                        name: name("tenant"),
+                        store_as: None,
+                    },
+                    ContextEntryPart::Constant {
+                        name: name("route"),
+                        value: "fixed".to_owned(),
+                    },
+                ]),
+            },
+            ContextEntryDeclaration {
+                name: name("shard"),
+                definition: ContextEntryDefinition(vec![
+                    ContextEntryPart::TransportHeader {
+                        name: name("tenant"),
+                        store_as: None,
+                    },
+                    ContextEntryPart::TransportHeader {
+                        name: name("Partition"),
+                        store_as: Some(name("partition")),
+                    },
+                    ContextEntryPart::AuthorizedIdentity {
+                        name: name("subject"),
+                        store_as: None,
+                    },
+                    ContextEntryPart::Randomness {
+                        name: name("id"),
+                        value: ContextRandomnessKind::Uuid7,
+                    },
+                ]),
+            },
+        ])
+        .expect("materialization plan")
+    }
+
+    /// Builds a received context materialized against [`shard_plan`]: identity `subject`,
+    /// headers `tenant: acme` and, when given, a captured `Partition` header.
+    fn shard_input(partition: Option<&str>) -> Metadata {
+        let mut metadata = populated_metadata(None);
+        if let Some(partition) = partition {
+            let mut headers = metadata.take_transport_headers().expect("tenant header");
+            headers.push(TransportHeader::captured(
+                name("Partition"),
+                "Partition",
+                true,
+                ValueKind::Text,
+                partition.as_bytes(),
+            ));
+            metadata.set_transport_headers(headers);
+        }
+        metadata.materialize_context(&shard_plan());
+        metadata
+    }
+
+    /// Appends `values` as transport headers to a clone of `input`.
     fn partition_header_update(
         input: &Metadata,
         values: &[(&ContextEntryName, ValueKind, &[u8])],
@@ -246,13 +468,16 @@ mod tests {
         output
     }
 
-    /// Scenario: partition-style edit appends text and binary values to empty and populated inputs.
-    /// Guarantees: output equals the partition processor's header update, retaining identity, peer, and composites.
+    /// Scenario: an edit adds text and binary values for headers the input lacks, to empty and
+    /// populated inputs, in a pipeline whose only composite reads another header.
+    /// Guarantees: output equals the input with the headers appended, retaining identity, peer,
+    /// and composite snapshots, because an edit with no dependent composites re-forms nothing.
     #[test]
     fn edit_matches_partition_header_update() {
         let partition = name("partition");
         let shard = name("shard");
-        let binding = edit(&[partition.clone(), shard.clone()]);
+        let binding = edit_with_plan(&[partition.clone(), shard.clone()], &request_plan());
+        assert!(binding.dependents.is_empty());
         let partition_entry = binding.entry(&partition).expect("partition handle");
         let shard_entry = binding.entry(&shard).expect("shard handle");
 
@@ -261,16 +486,16 @@ mod tests {
             populated_metadata(None),
             populated_metadata(Some(peer("10.0.0.1:1"))),
         ] {
-            let actual = binding
-                .form(
-                    input.clone(),
-                    [EditValue {
-                        entry: &partition_entry,
-                        kind: ValueKind::Text,
-                        bytes: b"0".as_slice().into(),
-                    }],
-                )
-                .expect("edit forms");
+            let actual = form(
+                &binding,
+                input.clone(),
+                [EditValue {
+                    entry: &partition_entry,
+                    kind: ValueKind::Text,
+                    bytes: b"0".as_slice().into(),
+                }],
+            )
+            .expect("edit forms");
             let expected =
                 partition_header_update(&input, &[(&partition, ValueKind::Text, b"0".as_slice())]);
             assert_eq!(actual, expected);
@@ -283,23 +508,23 @@ mod tests {
             assert_eq!(header.value.bytes, b"0");
             assert_eq!(header.wire_name(), "partition");
 
-            let actual = binding
-                .form(
-                    input.clone(),
-                    [
-                        EditValue {
-                            entry: &partition_entry,
-                            kind: ValueKind::Binary,
-                            bytes: 514i64.to_le_bytes().into(),
-                        },
-                        EditValue {
-                            entry: &shard_entry,
-                            kind: ValueKind::Text,
-                            bytes: b"east".as_slice().into(),
-                        },
-                    ],
-                )
-                .expect("edit forms");
+            let actual = form(
+                &binding,
+                input.clone(),
+                [
+                    EditValue {
+                        entry: &partition_entry,
+                        kind: ValueKind::Binary,
+                        bytes: 514i64.to_le_bytes().into(),
+                    },
+                    EditValue {
+                        entry: &shard_entry,
+                        kind: ValueKind::Text,
+                        bytes: b"east".as_slice().into(),
+                    },
+                ],
+            )
+            .expect("edit forms");
             let expected = partition_header_update(
                 &input,
                 &[
@@ -324,7 +549,7 @@ mod tests {
             Metadata::default(),
             populated_metadata(Some(peer("10.0.0.1:1"))),
         ] {
-            assert_eq!(binding.form(input.clone(), []), Ok(input));
+            assert_eq!(form(&binding, input.clone(), []), Ok(input));
         }
     }
 
@@ -362,7 +587,7 @@ mod tests {
         ] {
             let mismatched = other.entry(&other.added[0]).expect("other handle");
             assert_eq!(
-                binding.form(Metadata::default(), [value(&mismatched)]),
+                form(&binding, Metadata::default(), [value(&mismatched)]),
                 Err(ContextError::ContextMismatch)
             );
         }
@@ -370,10 +595,10 @@ mod tests {
         let own = binding.entry(&partition).expect("own handle");
         let clone = binding.clone();
         assert_eq!(
-            clone.form(Metadata::default(), [value(&own)]),
-            binding.form(Metadata::default(), [value(&own)])
+            form(&clone, Metadata::default(), [value(&own)]),
+            form(&binding, Metadata::default(), [value(&own)])
         );
-        assert!(binding.form(Metadata::default(), [value(&own)]).is_ok());
+        assert!(form(&binding, Metadata::default(), [value(&own)]).is_ok());
     }
 
     /// Scenario: an edit declares the same Add entry twice.
@@ -381,12 +606,154 @@ mod tests {
     #[test]
     fn duplicate_adds_are_rejected_at_compilation() {
         let actions = [add(name("partition")), add(name("partition"))];
-        let message = EditBinding::compile(&actions)
+        let message = EditBinding::compile(&actions, &ContextMaterializationPlan::default())
             .expect_err("duplicate add is rejected")
             .to_string();
         assert!(
             message.contains("`partition` is added more than once"),
             "{message}"
+        );
+    }
+
+    /// Scenario: the input carries a captured `Partition` header and `tenant`; an edit adds
+    /// lowercase `partition` once with one value and once with two values.
+    /// Guarantees: every input `Partition` value is dropped (names compare ASCII
+    /// case-insensitively), each value the edit supplies is kept in order, and `tenant` is
+    /// untouched.
+    #[test]
+    fn edit_replaces_same_named_headers() {
+        let partition = name("partition");
+        let binding = edit(std::slice::from_ref(&partition));
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(Some("7"));
+        assert_eq!(
+            header_texts(&input),
+            [("tenant", "acme"), ("Partition", "7")].map(|(n, v)| (n.into(), v.into()))
+        );
+
+        let output = form(&binding, input.clone(), [text(&entry, "0")]).expect("edit forms");
+        assert_eq!(
+            header_texts(&output),
+            [("tenant", "acme"), ("partition", "0")].map(|(n, v)| (n.into(), v.into()))
+        );
+
+        let output =
+            form(&binding, input, [text(&entry, "0"), text(&entry, "1")]).expect("edit forms");
+        assert_eq!(
+            header_texts(&output),
+            [("tenant", "acme"), ("partition", "0"), ("partition", "1")]
+                .map(|(n, v)| (n.into(), v.into()))
+        );
+    }
+
+    /// Scenario: an edit with no dependent composites replaces the `Partition` header of an input
+    /// whose `shard`, `gated`, and `request` composites read the old value.
+    /// Guarantees: the output's composites equal the input's snapshots, so replacing a header
+    /// alone never re-forms composites.
+    #[test]
+    fn edit_without_dependents_keeps_composite_snapshots() {
+        let partition = name("partition");
+        let binding = edit(std::slice::from_ref(&partition));
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(Some("0"));
+        assert!(composite(&input, "gated").is_some());
+
+        let output = form(&binding, input.clone(), [text(&entry, "1")]).expect("edit forms");
+        assert_eq!(
+            output
+                .materialized_context()
+                .map(MaterializedContext::entries),
+            input
+                .materialized_context()
+                .map(MaterializedContext::entries)
+        );
+    }
+
+    /// Scenario: in a pipeline materializing `shard`, `gated`, and `request`, an edit adds
+    /// `partition: 0` to an input without that header, where `shard` and `gated` are absent.
+    /// Guarantees: `shard` becomes present with the added value, the stored `tenant` header,
+    /// the stored identity claim, and a generated `id`; `gated` becomes present; `request`,
+    /// which does not read `partition`, keeps its snapshot.
+    #[test]
+    fn edit_makes_dependent_composites_present() {
+        let partition = name("partition");
+        let binding = edit_with_plan(std::slice::from_ref(&partition), &shard_plan());
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(None);
+        assert!(composite(&input, "shard").is_none());
+        assert!(composite(&input, "gated").is_none());
+
+        let output = form(&binding, input.clone(), [text(&entry, "0")]).expect("edit forms");
+        assert_eq!(member_text(&output, "shard", "partition"), "0");
+        assert_eq!(member_text(&output, "shard", "tenant"), "acme");
+        assert_eq!(member_text(&output, "shard", "subject"), "reader");
+        assert!(!member_text(&output, "shard", "id").is_empty());
+        assert_eq!(member_text(&output, "gated", "route"), "zero");
+        assert_eq!(composite(&output, "request"), composite(&input, "request"));
+    }
+
+    /// Scenario: an edit replaces `Partition: 0` with `partition: 1` on an input where `shard`
+    /// is present with a generated `id`.
+    /// Guarantees: `shard` reads only the edit's value and keeps the input's `id`, so a present
+    /// composite is updated rather than regenerated.
+    #[test]
+    fn edit_updates_present_composites_keeping_random_values() {
+        let partition = name("partition");
+        let binding = edit_with_plan(std::slice::from_ref(&partition), &shard_plan());
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(Some("0"));
+        assert_eq!(member_text(&input, "shard", "partition"), "0");
+
+        let output = form(&binding, input.clone(), [text(&entry, "1")]).expect("edit forms");
+        assert_eq!(member_text(&output, "shard", "partition"), "1");
+        assert_eq!(member_text(&output, "shard", "tenant"), "acme");
+        assert_eq!(
+            member_text(&output, "shard", "id"),
+            member_text(&input, "shard", "id")
+        );
+    }
+
+    /// Scenario: an edit replaces `Partition: 0` with `partition: 1` on an input where `gated`,
+    /// which requires a `partition` value of `0`, is present.
+    /// Guarantees: `gated` is absent from the output, as a receiver would decide from the
+    /// output's headers.
+    #[test]
+    fn edit_removes_composites_whose_gate_fails() {
+        let partition = name("partition");
+        let binding = edit_with_plan(std::slice::from_ref(&partition), &shard_plan());
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(Some("0"));
+        assert!(composite(&input, "gated").is_some());
+
+        let output = form(&binding, input, [text(&entry, "1")]).expect("edit forms");
+        assert!(composite(&output, "gated").is_none());
+        assert!(composite(&output, "shard").is_some());
+    }
+
+    /// Scenario: one session forms two outputs that make `shard` present, and a second session
+    /// over the same input forms another.
+    /// Guarantees: outputs of one session share `shard`'s generated `id` while outputs of
+    /// different sessions (different inputs) do not.
+    #[test]
+    fn session_shares_random_values_across_outputs() {
+        let partition = name("partition");
+        let binding = edit_with_plan(std::slice::from_ref(&partition), &shard_plan());
+        let entry = binding.entry(&partition).expect("partition handle");
+        let input = shard_input(None);
+
+        let mut session = binding.begin(input.clone());
+        let first = session.form([text(&entry, "0")]).expect("edit forms");
+        let second = session.form([text(&entry, "1")]).expect("edit forms");
+        assert_eq!(member_text(&second, "shard", "partition"), "1");
+        assert_eq!(
+            member_text(&first, "shard", "id"),
+            member_text(&second, "shard", "id")
+        );
+
+        let other = form(&binding, input, [text(&entry, "0")]).expect("edit forms");
+        assert_ne!(
+            member_text(&first, "shard", "id"),
+            member_text(&other, "shard", "id")
         );
     }
 
