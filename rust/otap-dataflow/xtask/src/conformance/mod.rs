@@ -102,21 +102,26 @@ pub fn run(args: &[String]) -> Result<()> {
         .transpose()?;
     // Only deployment checks belong to the driver catalog. In particular, a
     // registry-only run does not require any engine binaries or fixtures.
-    let mut catalog = match opt.check {
+    let catalog = match &opt.check {
         Some(Check::Semconv) => Default::default(),
-        _ => catalog()?,
+        Some(Check::Deployment(id)) => {
+            let check = catalog()?
+                .remove(id)
+                .with_context(|| format!("{id} missing from catalog"))?;
+            ensure!(
+                check.scenario.is_some(),
+                "{id} requires a deployment scenario"
+            );
+            [(id.clone(), check)].into()
+        }
+        None => catalog()?,
     };
-    if opt.check == Some(Check::EmbeddedUi) {
-        catalog.retain(|_, contract| {
-            contract.scenario == Some(otel_arrow_dfe_conformance_model::Scenario::EmbeddedUi)
-        });
-    }
     let tools = (!opt.write && opt.check != Some(Check::Semconv)).then(runner::native_tools);
     // Coverage paths are repository-relative. Set the working directory once before
     // starting the independent registry scan, which overlaps deployment and coverage.
     std::env::set_current_dir(root)?;
     let now = Instant::now();
-    let registry = (!opt.write && opt.check != Some(Check::EmbeddedUi)).then(|| {
+    let registry = (!opt.write && !matches!(opt.check, Some(Check::Deployment(_)))).then(|| {
         let workspace = root.join(DFE);
         std::thread::spawn(move || crate::semconv::check_registry(&workspace))
     });

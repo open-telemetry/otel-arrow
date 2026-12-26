@@ -5,6 +5,7 @@ From `rust/otap-dataflow`, run the candidate on your working tree:
 ```sh
 cargo xtask conformance --open
 cargo xtask conformance --check semconv
+cargo xtask conformance --check retry-recovery
 cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
@@ -218,6 +219,38 @@ timing and operator migration instructions in the change.
 [release-inputs]: ../../crates/conformance/fixtures/releases/
 [release60]: https://github.com/open-telemetry/otel-arrow/tree/c9d3a4d507c7a2aced1148eb9a6eca9cf34b5981/rust/otap-dataflow/configs
 [release66]: https://github.com/open-telemetry/otel-arrow/tree/c65b8c8195258da5eb0742c939e641b07dc9dccf/rust/otap-dataflow/configs
+
+### Retry recovery
+
+The [retry recipe](../../crates/conformance/scenarios/retry-recovery.yaml)
+drives a separate deployment. The live rollout fixture checks whether a retry
+processor can be added, reconfigured and removed. This experiment checks
+whether that processor actually recovers a refused log.
+
+```sh
+cargo xtask conformance --check retry-recovery --html target/retry.html
+cargo xtask conformance --component urn:otel:processor:retry
+```
+
+The first command runs recovery alone. The second includes the existing
+component checks. The full suite runs the same recovery experiment.
+
+| YAML section | What the runner does |
+| --- | --- |
+| `services` | Start a private loopback backend. Its response sequence for each log is HTTP 503 followed by 200. |
+| `pipeline` | Render `{{ input_address }}` and `{{ backend.url }}` in a DFE pipeline connecting an OTLP receiver, the retry processor and an OTLP HTTP exporter. |
+| `traffic` | Send each uniquely marked log once, with client retries disabled. Wait for downstream acknowledgement before sending the next log. |
+| `expect` | Compare the decoded logs across attempts, verify the response sequence and check that the processor scheduled retries and recovered messages for the logs signal. |
+
+The runner takes a counter baseline before sending traffic. After recovery it
+shuts down the pipeline and counts all attempts, including late duplicates.
+Exactly one acceptance refers to this controlled experiment. It makes no
+general delivery guarantee when a backend accepts data and loses its response.
+
+To exercise two refusals, use `[429, 503, 200]` for both the backend responses
+and the expected statuses. To see a failure, set `max_elapsed_time` below
+`initial_interval`. The retry budget expires before the second attempt.
+The report includes the backend responses and the failed observation.
 
 ### Graceful drain
 

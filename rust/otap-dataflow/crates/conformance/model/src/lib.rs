@@ -96,6 +96,8 @@ pub enum Scenario {
     ObserverContinuity,
     /// Observe admitted IDs across graceful shutdown.
     FiniteIdDrain,
+    /// Observe a transient export refusal and recovery of the same record.
+    RetryRecovery,
     /// Exercise pipeline node fixtures.
     LiveRollout,
     /// Exercise pipeline extension fixtures.
@@ -116,6 +118,16 @@ pub const REQUIRED_ROLLOUTS: [(&str, Scenario); 2] = [
 ];
 
 impl Scenario {
+    /// Deployment checks that can run independently of the rollout inventory.
+    #[must_use]
+    pub fn standalone(id: &str) -> Option<Self> {
+        match id {
+            "embedded-ui" => Some(Self::EmbeddedUi),
+            "retry-recovery" => Some(Self::RetryRecovery),
+            _ => None,
+        }
+    }
+
     /// Preflight checks run before assessing deployed behavior.
     #[must_use]
     pub fn preflight(self) -> bool {
@@ -151,6 +163,9 @@ pub struct Observations {
     pub commit: String,
     /// Outcomes keyed by catalog ID.
     pub checks: Checks,
+    /// Measured outcomes for successful deployments, keyed by check ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_details: BTreeMap<String, String>,
     /// Diagnostics keyed by failed check ID.
     #[serde(default)]
     pub check_errors: BTreeMap<String, String>,
@@ -188,6 +203,9 @@ pub struct ComponentReport {
     pub released_inputs: releases::Results,
     /// Applicable catalog checks exercised for this component.
     pub behavior_checks: Checks,
+    /// Measured outcomes for the selected behavior checks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_details: BTreeMap<String, String>,
     /// Diagnostics keyed by failed check ID.
     pub check_errors: BTreeMap<String, String>,
     /// Inherited gaps applicable to this component.

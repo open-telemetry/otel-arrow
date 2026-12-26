@@ -61,6 +61,13 @@ rejected-update:
   method: The probe submits a broken graph and tries to reconcile startup-owned telemetry settings. It checks the rejection responses, reads back the committed config and sends marked records through both pipelines.
   source: crates/conformance/src/reconfiguration.rs
   functions: [rejected_update]
+retry-recovery:
+  scenario: retry-recovery
+  components: [urn:otel:processor:retry]
+  contract: After a transient export refusal the retry processor recovers the original log without a client resend.
+  method: Send a marked OTLP log once. The local backend refuses the first attempt with HTTP 503 and then accepts the same log. Check the processor's scheduled and recovered counters and count accepted records after pipeline shutdown.
+  source: crates/conformance/src/retry_recovery.rs
+  functions: [run]
 reconfiguration-planning:
   gap:
     owner: OTAP Dataflow maintainers and component owners

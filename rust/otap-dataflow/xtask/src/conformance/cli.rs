@@ -6,9 +6,10 @@ use super::html;
 use anyhow::{Context, Result, bail, ensure};
 use std::{collections::BTreeSet, path::PathBuf};
 
-pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | --check semconv | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
+pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | --check retry-recovery | --check semconv | --component FULL_URN | --base REF] [--metrics PATH] [--html PATH] [--open]
   Run the registry preflight and native pipeline suite on the current working tree.
   --check embedded-ui observes the dashboard's YAML signal catalog against a deployed engine.
+  --check retry-recovery verifies that a deployed retry processor recovers a refused OTLP log.
   --check semconv compares the registry with production Rust declarations without building or running the engine.
   --component FULL_URN checks one factory, its released configurations, deployed scenarios and coverage gaps.
   --base REF compares live rollout coverage, including uncommitted changes, with a local Git revision.
@@ -19,9 +20,9 @@ pub(super) const HELP: &str = r"cargo xtask conformance [--check embedded-ui | -
   --open opens the HTML report in the default browser (default path: target/conformance.html).
   --write-support regenerates the inventory table only.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum Check {
-    EmbeddedUi,
+    Deployment(String),
     Semconv,
 }
 
@@ -52,9 +53,13 @@ pub(super) fn parse(args: &[String]) -> Result<Options> {
             "--check" => {
                 ensure!(opt.check.is_none(), "select one --check");
                 opt.check = Some(match value()?.as_str() {
-                    "embedded-ui" => Check::EmbeddedUi,
                     "semconv" => Check::Semconv,
-                    _ => bail!("expected --check embedded-ui or --check semconv"),
+                    id if otel_arrow_dfe_conformance_model::Scenario::standalone(id).is_some() => {
+                        Check::Deployment(id.to_owned())
+                    }
+                    _ => bail!(
+                        "expected --check embedded-ui, --check retry-recovery or --check semconv"
+                    ),
                 });
             }
             "--component" => ensure!(
