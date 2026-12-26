@@ -10,7 +10,7 @@ pub use known_keys::{KnownKey, KnownKeyArrayBuilder};
 use std::sync::Arc;
 
 use arrow::{
-    array::{ArrayRef, ArrowPrimitiveType, RecordBatch},
+    array::{ArrayRef, ArrowPrimitiveType, AsArray, RecordBatch},
     datatypes::{Field, Schema},
     error::ArrowError,
 };
@@ -283,6 +283,7 @@ pub struct AnyValuesRecordsBuilder {
     pending_bool_nulls: usize,
     pending_bytes_nulls: usize,
     pending_ser_nulls: usize,
+    finished_string_entries: u16,
 }
 
 impl AnyValuesRecordsBuilder {
@@ -330,7 +331,24 @@ impl AnyValuesRecordsBuilder {
             pending_bool_nulls: 0,
             pending_bytes_nulls: 0,
             pending_ser_nulls: 0,
+            finished_string_entries: 0,
         }
+    }
+
+    /// Distinct strings in the last finished dictionary, or zero if there was none.
+    pub(crate) fn finished_string_entries(&self) -> u16 {
+        self.finished_string_entries
+    }
+
+    /// Forget the last finished dictionary, for callers that discard a batch without
+    /// calling [`Self::finish`].
+    pub(crate) fn clear_finished_string_entries(&mut self) {
+        self.finished_string_entries = 0;
+    }
+
+    /// Size the string dictionary for about `entries` distinct values when it is first needed.
+    pub(crate) fn set_string_entries_hint(&mut self, entries: u16) {
+        self.string_value.set_entries_hint(entries);
     }
 
     /// Append a string value to the body.
@@ -536,6 +554,10 @@ impl AnyValuesRecordsBuilder {
 
         if let Some(array) = self.string_value.finish() {
             let array = binary_to_utf8_array(&array)?;
+            self.finished_string_entries = array
+                .as_any_dictionary_opt()
+                .and_then(|dict| u16::try_from(dict.values().len()).ok())
+                .unwrap_or(0);
             fields.push(Field::new(
                 consts::ATTRIBUTE_STR,
                 array.data_type().clone(),

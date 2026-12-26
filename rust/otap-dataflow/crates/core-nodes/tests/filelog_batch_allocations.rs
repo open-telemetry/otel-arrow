@@ -24,6 +24,7 @@ use otel_arrow_dfe_core_nodes::receivers::filelog_receiver::{
     metadata::FileMetadataAttributes,
 };
 use otel_arrow_dfe_filelog_checkpoint::{AdvisoryPath, CommittedFrontierWindow, FileId};
+use otel_arrow_dfe_pdata::encode::record::logs::LogsRecordBatchBuilder;
 
 #[global_allocator]
 static ALLOC: ScopedAlloc = ScopedAlloc;
@@ -336,4 +337,113 @@ fn multi_in_flight_release_records_frees_memory_and_pipelining_stays_bounded() {
     }
     drop(builder);
     assert_eq!(LIVE_BYTES.load(Ordering::Relaxed), 0);
+}
+
+/// Scenario: Equal batches of distinct messages follow a repetitive batch and then a batch of the same cardinality.
+/// Guarantees: Sizing the dictionary from the previous batch removes growth allocations and adds no per-record allocations.
+#[test]
+fn repeated_cardinality_avoids_dictionary_growth_allocations() {
+    const ROWS: u64 = 4096;
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = Config {
+        include: vec![
+            if cfg!(windows) {
+                "C:\\logs\\*.log"
+            } else {
+                "/logs/*.log"
+            }
+            .into(),
+        ],
+        ..Config::default()
+    };
+    config.batch.max_records = ROWS;
+    let inputs = config
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let now = Instant::now();
+    let metadata = Rc::new(FileMetadataAttributes::default());
+    let mut builder = BatchBuilder::new(&inputs);
+    let mut run = |distinct: u64| {
+        let records: Vec<_> = (0..ROWS)
+            .map(|row| {
+                let (start, end) = (row * 65, row * 65 + 65);
+                Record {
+                    file_id: FileId::from_bytes([3; 16]),
+                    epoch: 1,
+                    frame: Frame::Line(LineFrame {
+                        body: LineBody::Text(format!("{:064}", row % distinct)),
+                        source_body: None,
+                        body_range: SourceRange {
+                            start,
+                            end: end - 1,
+                        },
+                        frame_range: SourceRange { start, end },
+                        ending: LineEnding::Lf,
+                        fragment: None,
+                        continuation: None,
+                        truncated: false,
+                        discarded_source_bytes: 0,
+                        malformed_units: 0,
+                    }),
+                    frontier: CommittedFrontierWindow::new(end, &[0; 64]).unwrap(),
+                    observed_time_unix_nano: 123,
+                    metadata: Rc::clone(&metadata),
+                }
+            })
+            .collect();
+        let ((), events) = measure(|| {
+            for record in records {
+                let _ = black_box(builder.offer(record, now).unwrap());
+            }
+        });
+        let batch = builder.retained().expect("full batch seals");
+        assert_eq!(batch.record_count as u64, ROWS);
+        let applied = batch.progress.clone();
+        builder.release_applied(&applied, now).unwrap();
+        events
+    };
+    // The first batches also grow provenance buffers that later batches recycle.
+    let _ = run(ROWS);
+    let _ = run(1);
+    let unsized_events = run(ROWS);
+    let sized_events = run(ROWS);
+    assert!(
+        sized_events < unsized_events,
+        "{sized_events} allocations with a matching previous batch, {unsized_events} without"
+    );
+    assert!(sized_events < 512, "{sized_events} allocations");
+}
+
+/// Scenario: A builder that finished a default-sized batch of 1,024 distinct bodies is reset, then builds the same batch again.
+/// Guarantees: Resetting and refilling allocate exactly as often as replacing the builder with a new one.
+#[test]
+fn default_sized_reset_allocates_like_a_new_builder() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bodies: Vec<_> = (0..1024).map(|row| format!("{row:064}")).collect();
+    let fill = |logs: &mut LogsRecordBatchBuilder| {
+        for body in &bodies {
+            logs.append_time_unix_nano(0);
+            logs.append_observed_time_unix_nano(0);
+            logs.body.append_str(body.as_bytes());
+        }
+        logs.resource.append_id_n(0, bodies.len());
+        logs.scope.append_id_n(0, bodies.len());
+        black_box(logs.finish().unwrap())
+    };
+    let mut logs = LogsRecordBatchBuilder::new();
+    let _ = fill(&mut logs);
+    let ((), replaced) = measure(|| logs = LogsRecordBatchBuilder::new());
+    let (_, refilled) = measure(|| fill(&mut logs));
+
+    let ((), reset) = measure(|| logs.reset_for_next_batch());
+    assert_eq!(reset, replaced);
+    let (_, refilled_after_reset) = measure(|| fill(&mut logs));
+    assert_eq!(refilled_after_reset, refilled);
 }

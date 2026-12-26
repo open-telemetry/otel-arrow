@@ -121,6 +121,19 @@ impl LogsRecordBatchBuilder {
         }
     }
 
+    /// Discard all state and start a new batch, sizing the text body dictionary for as many
+    /// distinct values as the batch just finished.
+    ///
+    /// Call this after [`Self::finish`]. Only the distinct count carries over, and only to the
+    /// next batch; finished arrays keep sole ownership of their buffers.
+    pub fn reset_for_next_batch(&mut self) {
+        let entries = self.body.any_values_builder.finished_string_entries();
+        *self = Self::new();
+        self.body
+            .any_values_builder
+            .set_string_entries_hint(entries);
+    }
+
     /// append a value to the `id` array
     pub fn append_id(&mut self, val: Option<u16>) {
         if let Some(val) = val {
@@ -456,6 +469,7 @@ impl LogsBodyBuilder {
         if let Some(nulls) = &nulls
             && nulls.null_count() == len
         {
+            self.any_values_builder.clear_finished_string_entries();
             return None;
         }
 
@@ -708,5 +722,183 @@ impl ScopeBuilder {
 
         let len = columns.first().map(Array::len).unwrap_or_default();
         StructArray::try_new_with_length(Fields::from(fields), columns, None, len)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    use arrow::array::{AsArray, StringArray};
+    use arrow::datatypes::UInt16Type;
+
+    enum Body {
+        Null,
+        Bytes,
+        Text(String),
+    }
+
+    fn unique(count: usize) -> Vec<Body> {
+        (0..count).map(|i| Body::Text(format!("{i:05}"))).collect()
+    }
+
+    fn repeated(count: usize) -> Vec<Body> {
+        (0..count).map(|_| Body::Text("same".into())).collect()
+    }
+
+    fn append(builder: &mut LogsRecordBatchBuilder, bodies: &[Body]) {
+        for body in bodies {
+            builder.append_time_unix_nano(0);
+            builder.append_observed_time_unix_nano(0);
+            match body {
+                Body::Null => builder.body.append_null(),
+                Body::Bytes => builder.body.append_bytes(&[0xff, 0]),
+                Body::Text(text) => builder.body.append_str(text.as_bytes()),
+            }
+        }
+        let rows = bodies.len();
+        builder.resource.append_id_n(0, rows);
+        builder.scope.append_id_n(0, rows);
+    }
+
+    fn finish_and_reset(builder: &mut LogsRecordBatchBuilder, bodies: &[Body]) -> RecordBatch {
+        append(builder, bodies);
+        let batch = builder.finish().unwrap();
+        builder.reset_for_next_batch();
+        batch
+    }
+
+    fn text_column(batch: &RecordBatch) -> Option<&Arc<dyn Array>> {
+        batch
+            .column_by_name(consts::BODY)?
+            .as_struct()
+            .column_by_name(consts::ATTRIBUTE_STR)
+    }
+
+    /// Allocated capacity of the text dictionary as (keys, value offsets, value bytes).
+    fn capacities(batch: &RecordBatch) -> (usize, usize, usize) {
+        let dict = text_column(batch).unwrap().as_dictionary::<UInt16Type>();
+        let values = dict.values().as_string::<i32>();
+        (
+            dict.keys().values().inner().capacity() / size_of::<u16>(),
+            values.offsets().inner().inner().capacity() / size_of::<i32>(),
+            values.values().capacity(),
+        )
+    }
+
+    /// Scenario: One reused builder encodes batches that change cardinality and start with, mix, or omit null, empty, binary and text bodies.
+    /// Guarantees: Every batch has the schema, validity, dictionary keys and values that a fresh builder produces, and stays unchanged while later batches are built.
+    #[test]
+    fn reset_batches_match_fresh_builders() {
+        let empty = || Body::Text(String::new());
+        let text = || Body::Text("text".into());
+        let batches = [
+            unique(3000),
+            vec![text()],
+            unique(3000),
+            repeated(3000),
+            unique(3000),
+            vec![Body::Null, Body::Null],
+            unique(3000),
+            vec![Body::Bytes],
+            unique(3000),
+            vec![Body::Null, Body::Bytes, empty(), text(), Body::Null, text()],
+            unique(3000),
+            vec![empty(), empty()],
+            unique(3000),
+            vec![empty(), text(), Body::Bytes],
+        ];
+
+        let mut reused = LogsRecordBatchBuilder::new();
+        let finished: Vec<_> = batches
+            .iter()
+            .map(|bodies| finish_and_reset(&mut reused, bodies))
+            .collect();
+
+        for (index, (actual, bodies)) in finished.iter().zip(&batches).enumerate() {
+            let mut fresh = LogsRecordBatchBuilder::new();
+            append(&mut fresh, bodies);
+            let expected = fresh.finish().unwrap();
+            assert_eq!(actual, &expected, "batch {index}");
+            if let (Some(actual), Some(expected)) = (text_column(actual), text_column(&expected)) {
+                let actual = actual.as_dictionary::<UInt16Type>();
+                let expected = expected.as_dictionary::<UInt16Type>();
+                assert_eq!(actual.keys(), expected.keys(), "batch {index}");
+                assert_eq!(actual.values(), expected.values(), "batch {index}");
+            }
+        }
+    }
+
+    /// Scenario: A high-cardinality batch is followed by small, repetitive, text-free and null-prefixed batches.
+    /// Guarantees: Only dictionary entry storage is reserved, only for the immediately following batch, and never for payload bytes or without a reset.
+    #[test]
+    fn entry_reservation_lasts_one_batch() {
+        const LARGE: usize = 5000;
+        let small = [Body::Text("small".into())];
+        let assert_reserved = |batch: &RecordBatch, reserved: bool| {
+            let (keys, offsets, bytes) = capacities(batch);
+            assert_eq!(keys >= LARGE, reserved, "{keys} keys");
+            assert_eq!(offsets > LARGE, reserved, "{offsets} offsets");
+            assert!(bytes < LARGE, "{bytes} value bytes");
+        };
+
+        let mut builder = LogsRecordBatchBuilder::new();
+        let _ = finish_and_reset(&mut builder, &unique(LARGE));
+        assert_reserved(&finish_and_reset(&mut builder, &small), true);
+        assert_reserved(&finish_and_reset(&mut builder, &small), false);
+
+        // Many rows but one distinct value: no entries are reserved for the next batch.
+        let _ = finish_and_reset(&mut builder, &repeated(LARGE));
+        assert_reserved(&finish_and_reset(&mut builder, &small), false);
+
+        for without_text in [Body::Null, Body::Bytes] {
+            let _ = finish_and_reset(&mut builder, &unique(LARGE));
+            let batch = finish_and_reset(&mut builder, &[without_text]);
+            assert!(text_column(&batch).is_none());
+            assert_reserved(&finish_and_reset(&mut builder, &small), false);
+        }
+
+        let _ = finish_and_reset(&mut builder, &unique(LARGE));
+        let prefixed = [Body::Null, Body::Bytes, Body::Text("small".into())];
+        assert_reserved(&finish_and_reset(&mut builder, &prefixed), true);
+
+        let mut fresh = LogsRecordBatchBuilder::new();
+        let _ = finish_and_reset(&mut fresh, &unique(LARGE));
+        fresh = LogsRecordBatchBuilder::new();
+        assert_reserved(&finish_and_reset(&mut fresh, &small), false);
+    }
+
+    /// Scenario: One builder finishes a high-cardinality batch and then an all-null batch before it is reset.
+    /// Guarantees: The next batch is sized from the all-null batch, not from the older distinct count.
+    #[test]
+    fn all_null_batch_clears_earlier_reservation() {
+        const LARGE: usize = 5000;
+        let mut builder = LogsRecordBatchBuilder::new();
+        append(&mut builder, &unique(LARGE));
+        let _ = builder.finish().unwrap();
+        let batch = finish_and_reset(&mut builder, &[Body::Null, Body::Null]);
+        assert!(batch.column_by_name(consts::BODY).is_none());
+
+        let (keys, offsets, _) = capacities(&finish_and_reset(&mut builder, &unique(1)));
+        assert!(keys < LARGE, "{keys} keys");
+        assert!(offsets < LARGE, "{offsets} offsets");
+    }
+
+    /// Scenario: A batch fills the u16 key space, and the next one exceeds it by one distinct value.
+    /// Guarantees: The largest possible reservation still falls back to a native column with every value intact, and the fallback reserves nothing for the next batch.
+    #[test]
+    fn largest_reservation_survives_dictionary_overflow() {
+        let full = usize::from(u16::MAX);
+        let mut builder = LogsRecordBatchBuilder::new();
+        let batch = finish_and_reset(&mut builder, &unique(full));
+        let dict = text_column(&batch).unwrap().as_dictionary::<UInt16Type>();
+        assert_eq!(dict.values().len(), full);
+
+        let batch = finish_and_reset(&mut builder, &unique(full + 1));
+        let expected = StringArray::from_iter_values((0..=full).map(|i| format!("{i:05}")));
+        assert_eq!(text_column(&batch).unwrap().as_string::<i32>(), &expected);
+
+        let batch = finish_and_reset(&mut builder, &unique(1));
+        assert!(capacities(&batch).0 < full);
     }
 }

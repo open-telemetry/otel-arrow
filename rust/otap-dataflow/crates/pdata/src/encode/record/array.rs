@@ -68,9 +68,16 @@ pub trait ArrayBuilderConstructor {
 
     fn new(args: Self::Args) -> Self;
 
-    // TODO, at some point we may consider optionally adding a
-    // with_capacity function here that could be used to create
-    // a builder with pre-allocated buffers
+    /// Create a builder expecting about `entries` distinct dictionary values.
+    ///
+    /// This only affects initial allocation. Builders that do not support it
+    /// ignore the hint.
+    fn with_entries_hint(args: Self::Args, _entries: usize) -> Self
+    where
+        Self: Sized,
+    {
+        Self::new(args)
+    }
 }
 
 /// this trait implementation called by adaptive array builders on the base array builders to
@@ -201,6 +208,9 @@ impl Default for ArrayOptions {
 
 pub struct AdaptiveArrayBuilder<T: Clone + PartialEq, TArgs, TN, TD8, TD16> {
     dictionary_options: Option<DictionaryOptions>,
+    // expected distinct values, consumed when the u16 dictionary builder is created. The u16
+    // type bounds the reservation to the key space; zero means no expectation.
+    entries_hint: u16,
     inner: InnerBuilder<TN, TD8, TD16>,
 
     // these are the args that will be used to create the underlying builder. In most cases this
@@ -240,7 +250,7 @@ where
         let inner = if options.optional {
             InnerBuilder::Uninitialized(ArrayPrefixBuilder::new())
         } else {
-            Self::initialized_inner(args.clone(), &options.dictionary_options)
+            Self::initialized_inner(args.clone(), &options.dictionary_options, 0)
         };
 
         let default_value = options
@@ -249,6 +259,7 @@ where
 
         Self {
             dictionary_options: options.dictionary_options,
+            entries_hint: 0,
             inner,
             inner_args: args,
             default_value,
@@ -264,6 +275,12 @@ where
     TD8: ArrayBuilderConstructor<Args = TArgs> + ArrayAppendNulls,
     TD16: ArrayBuilderConstructor<Args = TArgs> + ArrayAppendNulls,
 {
+    /// Set the expected number of distinct values for a dictionary that has not been created yet.
+    /// Nothing is allocated until the first value that needs a dictionary is appended.
+    pub(crate) fn set_entries_hint(&mut self, entries: u16) {
+        self.entries_hint = entries;
+    }
+
     /// check if the value is equal to the default value. returns false if default_value is `None``
     fn is_default_value<T2>(default_value: &Option<T>, value: &T2) -> bool
     where
@@ -283,10 +300,15 @@ where
     fn initialized_inner(
         args: TArgs,
         dictionary_options: &Option<DictionaryOptions>,
+        entries_hint: u16,
     ) -> InnerBuilder<TN, TD8, TD16> {
         match dictionary_options.as_ref() {
             Some(dictionary_options) => {
-                InnerBuilder::Dictionary(AdaptiveDictionaryBuilder::new(dictionary_options, args))
+                InnerBuilder::Dictionary(AdaptiveDictionaryBuilder::with_entries_hint(
+                    dictionary_options,
+                    args,
+                    entries_hint.into(),
+                ))
             }
             None => InnerBuilder::Native(TN::new(args)),
         }
@@ -298,7 +320,11 @@ where
         if matches!(self.inner, InnerBuilder::Uninitialized(_)) {
             let prefix = match std::mem::replace(
                 &mut self.inner,
-                Self::initialized_inner(self.inner_args.clone(), &self.dictionary_options),
+                Self::initialized_inner(
+                    self.inner_args.clone(),
+                    &self.dictionary_options,
+                    self.entries_hint,
+                ),
             ) {
                 InnerBuilder::Uninitialized(prefix) => prefix,
                 _ => {
