@@ -1,0 +1,42 @@
+version: otel_dataflow/v1
+engine:
+  http_admin:
+    bind_address: "127.0.0.1:0"
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        nodes:
+          generator:
+            type: receiver:traffic_generator
+            config:
+              data_source: synthetic
+              enable_ack_nack: true
+              traffic_config:
+                production_mode: open
+                signals_per_second: null
+                # About 100k stock logs fill one file; leave a smaller tail for the deadline.
+                max_signal_count: 125000
+                max_batch_size: 1000
+                log_weight: 1
+                metric_weight: 0
+                trace_weight: 0
+          columnar:
+            type: processor:log_analytics_columnar
+            config:
+              capture_dir: target/columnar-demo
+              max_batch_age: 30s
+              # Target 75% of the 1 MiB cap, including indexes and footer.
+              target_file_bytes: 786432
+          ack:
+            type: exporter:noop
+        connections:
+          - from: generator
+            to: columnar
+          - from: columnar
+            to: ack
