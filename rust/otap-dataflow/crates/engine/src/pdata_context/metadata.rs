@@ -54,7 +54,7 @@ pub struct Metadata {
 impl Metadata {
     /// Returns a reference to the captured transport headers, if any.
     #[must_use]
-    pub(crate) fn transport_headers(&self) -> Option<&TransportHeadersData> {
+    pub fn transport_headers(&self) -> Option<&TransportHeadersData> {
         self.materialized.transport_headers()
     }
 
@@ -71,7 +71,7 @@ impl Metadata {
 
     /// Returns the authorization-derived context entries, if any.
     #[must_use]
-    pub(crate) fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
+    pub fn authorized_identity_entries(&self) -> Option<&AuthorizedIdentityEntries> {
         (!self.authorized_identity.is_empty()).then_some(&self.authorized_identity)
     }
 
@@ -100,7 +100,7 @@ impl Metadata {
 
     /// Returns the materialized composite snapshots, if any.
     #[must_use]
-    pub(crate) fn materialized_context(&self) -> Option<&MaterializedContext> {
+    pub fn materialized_context(&self) -> Option<&MaterializedContext> {
         (!self.materialized.is_empty()).then_some(&self.materialized)
     }
 
@@ -134,7 +134,7 @@ const AUTHORIZED_VALUE_LEN: usize = 8;
 
 /// A verified authorization claim stored under a configured context entry name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AuthorizedIdentityEntry<'a> {
+pub struct AuthorizedIdentityEntry<'a> {
     name: &'a str,
     value: AuthorizedClaimValue<'a>,
 }
@@ -164,7 +164,7 @@ impl<'a> AuthorizedIdentityEntry<'a> {
 
 /// Borrowed single- or multi-valued authorized claim.
 #[derive(Clone, Copy)]
-pub(crate) struct AuthorizedClaimValue<'a> {
+pub struct AuthorizedClaimValue<'a> {
     storage: &'a PackedAuthorizedIdentity,
     first_value: usize,
     value_count: usize,
@@ -237,7 +237,7 @@ struct PackedAuthorizedIdentity {
 
 /// Immutable authorization-derived context entries.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct AuthorizedIdentityEntries {
+pub struct AuthorizedIdentityEntries {
     packed: Option<Arc<PackedAuthorizedIdentity>>,
 }
 
@@ -296,7 +296,7 @@ impl AuthorizedIdentityEntries {
 }
 
 /// Iterates borrowed authorized identity entries in capture-policy order.
-pub(crate) struct AuthorizedIdentityEntriesIter<'a> {
+pub struct AuthorizedIdentityEntriesIter<'a> {
     packed: Option<&'a PackedAuthorizedIdentity>,
     next: usize,
 }
