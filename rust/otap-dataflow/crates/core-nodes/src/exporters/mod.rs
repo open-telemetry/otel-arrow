@@ -34,3 +34,6 @@ pub mod otlp_grpc_exporter;
 /// OTLP HTTP exporter.
 #[cfg(feature = "otlp")]
 pub mod otlp_http_exporter;
+
+#[cfg(all(test, feature = "otlp"))]
+mod otlp_shutdown_tests;

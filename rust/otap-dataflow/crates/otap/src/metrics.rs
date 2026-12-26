@@ -891,6 +891,10 @@ impl ExporterMetrics {
 }
 
 impl ExporterAttempt {
+    pub(crate) const fn signal(&self) -> SignalType {
+        self.signal
+    }
+
     /// Classifies and returns an error from the attempt closure as failed.
     pub fn failed<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {

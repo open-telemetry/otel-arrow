@@ -273,6 +273,9 @@ enum DrainPolicy {
     /// is latched, allow buffered `pdata` to drain even if admission is
     /// currently closed.
     ForceDrainDuringShutdown,
+    /// The exporter has already admitted work it cannot dispatch yet.
+    /// Hold shutdown until capacity returns or the deadline expires.
+    WaitForCapacity,
 }
 
 struct InboxCore<PData, ControlRx, PDataRx> {
@@ -339,12 +342,19 @@ where
         Message::PData(pdata)
     }
 
-    fn closed_pdata_shutdown(&mut self) -> Message<PData> {
-        self.shutdown();
-        Message::Control(NodeControlMsg::Shutdown {
-            deadline: clock::now().add(Duration::from_secs(1)),
+    fn latch_closed_pdata(&mut self) {
+        let deadline = clock::now().add(Duration::from_secs(1));
+        self.shutting_down_deadline = Some(deadline);
+        self.pending_shutdown = Some(NodeControlMsg::Shutdown {
+            deadline,
             reason: "pdata channel closed".to_owned(),
-        })
+        });
+    }
+
+    fn closed_pdata_shutdown(&mut self) -> Message<PData> {
+        self.latch_closed_pdata();
+        self.shutdown();
+        Message::Control(self.pending_shutdown.take().expect("latched shutdown"))
     }
 
     /// Returns whether shutdown draining is allowed to pull `pdata` from the
@@ -415,7 +425,9 @@ where
                 // only after the bounded pdata backlog is empty. This keeps the
                 // channel-level drain contract explicit: upstream work that was
                 // already accepted into the channel gets a chance to run first.
-                if self.shutdown_drain_complete() {
+                if !matches!(drain_policy, DrainPolicy::WaitForCapacity)
+                    && self.shutdown_drain_complete()
+                {
                     let shutdown = self
                         .pending_shutdown
                         .take()
@@ -647,6 +659,10 @@ where
                     .expect("pdata_rx must exist")
                     .try_recv()
             {
+                if matches!(drain_policy, DrainPolicy::WaitForCapacity) {
+                    self.latch_closed_pdata();
+                    continue;
+                }
                 return Ok(self.closed_pdata_shutdown());
             }
 
@@ -883,6 +899,15 @@ impl<PData: ReceivedAtNode> ExporterInbox<PData> {
     /// drained even if normal exporter admission is currently closed.
     pub async fn recv_when(&mut self, accept_pdata: bool) -> Result<Message<PData>, RecvError> {
         self.recv_when_internal(accept_pdata).await
+    }
+
+    /// Receives control while a hard capacity limit prevents accepting even
+    /// force-drained pdata. Race this against the work that frees capacity.
+    /// Once capacity returns, resume `recv_when` to drain the remaining input.
+    pub async fn recv_while_full(&mut self) -> Result<Message<PData>, RecvError> {
+        self.core
+            .recv_with_policy(false, DrainPolicy::WaitForCapacity)
+            .await
     }
 }
 
@@ -1287,6 +1312,47 @@ mod tests {
         assert!(matches!(
             shutdown,
             Message::Control(NodeControlMsg::Shutdown { .. })
+        ));
+    }
+
+    /// Scenario: Shutdown is queued behind a full exporter with one batch in its inbox.
+    /// Guarantees: The batch stays buffered until capacity returns and the original
+    /// deadline survives cancelling the control-only receive.
+    #[tokio::test]
+    async fn exporter_inbox_resumes_drain_after_capacity_returns() {
+        use futures::FutureExt;
+        let clock = clock::SimClock::new();
+        let _guard = clock.install();
+        let (control, control_rx) = mpsc::Channel::<NodeControlMsg<TestMsg>>::new(1);
+        let (data, data_rx) = mpsc::Channel::<TestMsg>::new(1);
+        let mut inbox = ExporterInbox::new(
+            Receiver::Local(LocalReceiver::mpsc(control_rx)),
+            Receiver::Local(LocalReceiver::mpsc(data_rx)),
+            0,
+            Interests::empty(),
+        );
+        data.send_async(TestMsg::new("buffered")).await.unwrap();
+        drop(data);
+        let deadline = clock.now() + Duration::from_secs(3);
+        control
+            .send_async(NodeControlMsg::Shutdown {
+                deadline,
+                reason: "drain".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        assert!(inbox.recv_while_full().now_or_never().is_none());
+        clock.advance(Duration::from_secs(1));
+        assert!(matches!(
+            inbox.recv_when(false).now_or_never(),
+            Some(Ok(Message::PData(TestMsg(ref batch)))) if batch == "buffered"
+        ));
+        assert!(inbox.recv_while_full().now_or_never().is_none());
+        clock.advance_to(deadline);
+        assert!(matches!(
+            inbox.recv_while_full().now_or_never(),
+            Some(Ok(Message::Control(NodeControlMsg::Shutdown {deadline: requested, ..}))) if requested == deadline
         ));
     }
 
