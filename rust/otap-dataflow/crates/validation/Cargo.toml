@@ -13,6 +13,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
 async-trait = { workspace = true }
 linkme = { workspace = true }
 serde = { workspace = true }
@@ -40,6 +41,7 @@ prost = { workspace = true }
 
 [features]
 integration-tests = []
+experimental-filelog = ["otel-arrow-dfe-core-nodes/experimental-filelog"]
 # Offline real-factory coverage; keep Azure and database features opt-in.
 akv-database-bindings = [
     "otel-arrow-dfe-contrib-extensions/azure-key-vault-user-pass-auth",
@@ -54,7 +56,7 @@ crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
 
 [dev-dependencies]
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
-otel-arrow-dfe-contrib-extensions = { workspace = true }
+otel-arrow-dfe-contrib-extensions = { workspace = true, features = ["flat-file-api-key-auth"] }
 bytes = { workspace = true }
 otel-arrow-dfe-otap = { workspace = true, features = ["test-utils"] }
 otel-arrow-dfe-contrib-nodes = { workspace = true }

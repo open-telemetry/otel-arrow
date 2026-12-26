@@ -1,0 +1,1074 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Each entry identifies a component by URN and gives the conformance runner
+# its configuration and probe. The runner uses them to add, reconfigure, and
+# remove the component in a running pipeline and check the observed behavior.
+# Each rollout also checks delivery on the original observer generation.
+# Reapplying the changed configuration must be a no-op. After removal,
+# the main pipeline must still deliver a fresh marker without the subject.
+
+# baseline-pipeline.yaml declares input (syslog) and out (file).
+# Each entry's URN supplies subject. See README.md here for fixture and asset examples.
+
+# Receivers
+
+# Scenario: Switch to a new log file and checkpoint ID.
+# Guarantees: The exported log body matches the line in the selected file.
+- urn: urn:otel:receiver:filelog
+  requires: [linux]
+  services: [state-directory]
+  probe:
+    kind: pipeline-node
+    role: receiver
+    input: autonomous
+    connections:
+      - { from: subject, to: out }
+    expect:
+      kind: log-body
+      value: 'fixture-{{ phase }}-record'
+  prepare:
+    files:
+      app.log: { text: "fixture-{{ phase }}-record\n" }
+  config:
+    include: ['{{ dir }}/{{ phase }}/app.log']
+    start_at: beginning
+    batch: { max_records: 1 }
+    checkpoint: { id: 'fixture-{{ phase }}' }
+
+# Scenario: Switch between Linux /proc snapshots with one and two CPUs.
+# Guarantees: CPU time is present and the logical CPU count changes from 1 to 2.
+- urn: urn:otel:receiver:host_metrics
+  probe:
+    kind: pipeline-node
+    role: receiver
+    connections:
+      - from: subject
+        to: out
+    input: autonomous
+    expect:
+      kind: metrics
+      present: [system.cpu.time]
+      sum: { name: system.cpu.logical.count, add: 1, change: 2 }
+  prepare:
+    files:
+      proc/cpuinfo: { asset: 'host-proc/{{ phase }}/cpuinfo' }
+      proc/stat: { asset: 'host-proc/{{ phase }}/stat' }
+  config:
+    collection_interval: 200ms
+    host_view:
+      root_path: '{{ dir }}/{{ phase }}'
+      validation: fail_selected
+    families:
+      cpu:
+        enabled: true
+      memory:
+        enabled: false
+      paging:
+        enabled: false
+      system:
+        enabled: false
+      disk:
+        enabled: false
+      filesystem:
+        enabled: false
+      network:
+        enabled: false
+      processes:
+        enabled: false
+      load:
+        enabled: false
+  requires:
+    - linux
+
+# Scenario: Switch the journal identifier from 'add' to 'change'.
+# Guarantees: The output contains the record for the selected identifier.
+- urn: urn:otel:receiver:journald
+  probe:
+    kind: pipeline-node
+    role: receiver
+    connections:
+      - from: subject
+        to: out
+    input: autonomous
+    expect:
+      kind: signal
+      signal: logs
+      contains: 'fixture-{{ phase }}-record'
+  prepare: journal
+  config:
+    journal:
+      root_path: '{{ dir }}/{{ phase }}'
+    identifiers:
+      - '{{ phase }}'
+    source_id: '{{ phase }}'
+    checkpoint:
+      directory: '{{ dir }}/{{ phase }}/checkpoints'
+    start_at: beginning
+    wait_timeout: 100ms
+  requires:
+    - linux
+
+# Scenario: Switch the Kafka subscription and consumer group.
+# Guarantees: The receiver delivers the marker from each selected topic.
+- urn: urn:otel:receiver:kafka
+  services: [kafka]
+  probe:
+    kind: pipeline-node
+    role: receiver
+    peers:
+      writer:
+        type: exporter:kafka
+        config:
+          brokers: '{{ brokers }}'
+          client_id: write-{{ phase }}
+          logs:
+            topic: '{{ phase }}'
+    connections:
+      - from: input
+        to: writer
+      - from: subject
+        to: out
+  config:
+    brokers: '{{ brokers }}'
+    client_id: read-{{ phase }}
+    group_id: ag-{{ phase }}
+    auto_offset_reset: earliest
+    logs:
+      topics:
+        - '{{ phase }}'
+
+# Scenario: Move the OTAP listener to a new port.
+# Guarantees: The log arrives on each port. Retired ports refuse connections.
+- urn: urn:otel:receiver:otap
+  probe:
+    kind: pipeline-node
+    role: receiver
+    check_tcp_listener: true
+    peers:
+      writer:
+        type: exporter:otap
+        config:
+          grpc_endpoint: http://{{ address }}
+    connections:
+      - from: input
+        to: writer
+      - from: subject
+        to: out
+  config:
+    listening_addr: '{{ address }}'
+    response_stream_channel_size: 128
+
+# Scenario: Move the OTLP/gRPC listener to a new port.
+# Guarantees: The log arrives on each port. Retired ports refuse connections.
+- urn: urn:otel:receiver:otlp
+  probe:
+    kind: pipeline-node
+    role: receiver
+    check_tcp_listener: true
+    peers:
+      writer:
+        type: exporter:otlp_grpc
+        config:
+          grpc_endpoint: http://{{ address }}
+    connections:
+      - from: input
+        to: writer
+      - from: subject
+        to: out
+  config:
+    protocols:
+      grpc:
+        listening_addr: '{{ address }}'
+
+# Scenario: Switch between two local scrape targets.
+# Guarantees: The OTLP sink receives the gauge sample for the active target.
+- urn: urn:otel:receiver:prometheus
+  probe:
+    kind: pipeline-node
+    role: receiver
+    connections:
+      - from: subject
+        to: capture
+    input: autonomous
+    expect:
+      kind: scraped-metric
+    peers:
+      capture:
+        type: exporter:otlp_http
+        config:
+          endpoint: '{{ http_url }}'
+          client_pool_size: 1
+          http: {}
+  config:
+    targets:
+      - '{{ http_url }}/metrics/{{ phase }}'
+    scrape_interval: 200ms
+    scrape_timeout: 100ms
+
+# Scenario: Move the Syslog/CEF TCP listener to a new port.
+# Guarantees: The log arrives on each port. Retired ports refuse connections.
+- urn: urn:otel:receiver:syslog_cef
+  probe:
+    kind: pipeline-node
+    role: receiver
+    check_tcp_listener: true
+    peers:
+      writer:
+        type: exporter:syslog_cef
+        config:
+          protocol:
+            tcp: { endpoint: '{{ address }}' }
+    connections:
+      - { from: input, to: writer }
+      - { from: subject, to: out }
+  config:
+    batch:
+      max_size: 1
+    protocol:
+      tcp:
+        listening_addr: '{{ address }}'
+
+# Scenario: Switch the receiver's subscription between in-process topics.
+# Guarantees: The file contains the marker from the selected topic.
+- urn: urn:otel:receiver:topic
+  services: [topics]
+  probe:
+    kind: pipeline-node
+    role: receiver
+    peers:
+      writer:
+        type: exporter:topic
+        config:
+          topic: '{{ phase }}'
+    connections:
+      - from: input
+        to: writer
+      - from: subject
+        to: out
+  config:
+    topic: '{{ phase }}'
+
+# Scenario: Change the configured log body size from 64 to 128 bytes.
+# Guarantees: The generator emits logs with both configurations.
+- urn: urn:otel:receiver:traffic_generator
+  probe:
+    kind: pipeline-node
+    role: receiver
+    connections:
+      - from: subject
+        to: out
+    input: autonomous
+    expect:
+      kind: signal
+      signal: logs
+  config:
+    data_source: synthetic
+    traffic_config:
+      signals_per_second: 8
+      max_batch_size: 1
+      metric_weight: 0
+      trace_weight: 0
+      log_weight: 1
+      log_body_size_bytes: 64
+      production_mode: open
+    generation_strategy: pre_generated
+  change_config:
+    data_source: synthetic
+    traffic_config:
+      signals_per_second: 8
+      max_batch_size: 1
+      metric_weight: 0
+      trace_weight: 0
+      log_weight: 1
+      log_body_size_bytes: 128
+      production_mode: open
+    generation_strategy: pre_generated
+
+# Processors
+
+# Scenario: Change the value the KQL query adds to each log.
+# Guarantees: The output contains transformed_add, then transformed_change.
+- urn: urn:microsoft:processor:recordset_kql
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+    expect:
+      kind: signal
+      signal: logs
+      contains: transformed_{{ phase }}
+  config:
+    query: source | extend fixture_phase = 'transformed_{{ phase }}'
+
+# Scenario: Update guarantee.phase with an upsert action.
+# Guarantees: The value is 'add', then 'change'. Removal leaves the key absent.
+- urn: urn:otel:processor:attribute
+  probe:
+    kind: pipeline-node
+    role: processor
+    connections:
+      - { from: input, to: subject }
+      - { from: subject, to: out }
+    expect:
+      kind: log-attribute
+      key: guarantee.phase
+      values:
+        add: { equals: add }
+        change: { equals: change }
+        remove: absent
+  config:
+    actions:
+      - action: upsert
+        key: guarantee.phase
+        value: '{{ phase }}'
+
+# Scenario: Increase the minimum batch size and flush timeout.
+# Guarantees: A single marked log reaches the sink under both settings.
+- urn: urn:otel:processor:batch
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    max_batch_duration: 20ms
+    otap:
+      min_size: 1
+      sizer: items
+  change_config:
+    max_batch_duration: 30ms
+    otap:
+      min_size: 2
+      sizer: items
+
+# Scenario: Change the destination key for condensed attributes.
+# Guarantees: The exported log contains condensed_add, then condensed_change.
+- urn: urn:otel:processor:condense_attributes
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+    expect:
+      kind: signal
+      signal: logs
+      contains: condensed_{{ phase }}
+  config:
+    destination_key: condensed_{{ phase }}
+    delimiter: ;
+
+# Scenario: Change which service.name selects the 'hit' output.
+# Guarantees: The log matching the current rule reaches the file via 'hit'.
+- urn: urn:otel:processor:content_router
+  probe:
+    kind: pipeline-node
+    role: processor
+    peers:
+      discard:
+        type: exporter:noop
+        config: {}
+    connections:
+      - from: input
+        to: subject
+      - from: subject["hit"]
+        to: out
+      - from: subject["miss"]
+        to: discard
+    outputs:
+      - hit
+      - miss
+    input: otlp-logs
+  config:
+    routing_key:
+      resource_attribute: service.name
+    routes:
+      add: hit
+    default_output: miss
+  change_config:
+    routing_key:
+      resource_attribute: service.name
+    routes:
+      change: hit
+    default_output: miss
+
+# Scenario: Switch debug verbosity from basic to detailed.
+# Guarantees: The processor forwards the marked log at both verbosity levels.
+- urn: urn:otel:processor:debug
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    verbosity: basic
+  change_config:
+    verbosity: detailed
+
+# Scenario: Change the configured delay from 1 ms to 5 ms.
+# Guarantees: The marked log reaches the sink with either delay setting.
+- urn: urn:otel:processor:delay
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    delay: 1ms
+  change_config:
+    delay: 5ms
+
+# Scenario: Move the durable buffer to a different directory.
+# Guarantees: The marked log reaches the sink with either buffer directory.
+- urn: urn:otel:processor:durable_buffer
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    path: '{{ dir }}/{{ phase }}/buffer'
+    retention_size_cap: 256 MiB
+
+# Scenario: Rename the destination port from 'add' to 'change'.
+# Guarantees: The marked log reaches the sink through the configured port.
+- urn: urn:otel:processor:fanout
+  probe:
+    kind: pipeline-node
+    role: processor
+    connections:
+      - from: input
+        to: subject
+      - from: subject["{{phase}}"]
+        to: out
+    outputs:
+      - '{{ phase }}'
+  config:
+    mode: parallel
+    destinations:
+      - port: '{{ phase }}'
+
+# Scenario: Change the required value of the guarantee.input attribute.
+# Guarantees: A log matching the current include rule passes through the filter.
+- urn: urn:otel:processor:filter
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+  config:
+    logs:
+      include:
+        match_type: strict
+        record_attributes:
+          - key: guarantee.input
+            value: '{{ phase }}'
+
+# Scenario: Change the regex that extracts the phase from a marked log.
+# Guarantees: The exported body is exactly 'add', then 'change'.
+- urn: urn:otel:processor:log_parser
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+    expect:
+      kind: log-body
+      value: '{{ phase }}'
+  config:
+    format: regex
+    pattern: fixture-(?P<message>{{ phase }})-record-.+
+    body:
+      source: message
+    on_error: preserve
+    limits:
+      max_input_bytes: 4096
+      max_scratch_bytes: 65536
+      max_pattern_bytes: 512
+      max_compiled_regex_bytes: 1048576
+      max_json_depth: 16
+      max_entries: 64
+
+# Scenario: Switch between two sampling ratios that retain every log.
+# Guarantees: The marked log passes through under both policies.
+- urn: urn:otel:processor:log_sampling
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    policy:
+      ratio:
+        emit: 1
+        out_of: 1
+  change_config:
+    policy:
+      ratio:
+        emit: 2
+        out_of: 2
+
+# Scenario: Rename the partition header while grouping by service.name.
+# Guarantees: The marked log reaches the sink with either header name.
+- urn: urn:otel:processor:partition
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+  config:
+    partition_by:
+      opl_expression: resource.attributes["service.name"]
+    partition_header_name: partition-{{ phase }}
+
+# Scenario: Change the allowed service.name value.
+# Guarantees: A log with the allowed resource value reaches the sink.
+- urn: urn:otel:processor:resource_validator
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+  config:
+    required_attribute_key: service.name
+    allowed_values:
+      - '{{ phase }}'
+
+# Scenario: Change the initial retry interval with a healthy sink.
+# Guarantees: The marked log reaches the sink under both retry settings.
+- urn: urn:otel:processor:retry
+  probe:
+    kind: pipeline-node
+    role: processor
+  config:
+    initial_interval: 5ms
+    max_interval: 20ms
+  change_config:
+    initial_interval: 10ms
+    max_interval: 20ms
+
+# Scenario: Double the aggregation period from 100 ms to 200 ms.
+# Guarantees: The exported metrics contain the fresh marker for each period.
+- urn: urn:otel:processor:temporal_reaggregation
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-metrics
+    expect:
+      kind: signal
+      signal: metrics
+      contains: '{{ marker }}'
+  config:
+    period: 100ms
+  change_config:
+    period: 200ms
+
+# Scenario: Change the OPL query that sets guarantee.phase.
+# Guarantees: The value is 'add', then 'change'. Removal leaves the key absent.
+- urn: urn:otel:processor:transform
+  probe:
+    kind: pipeline-node
+    role: processor
+    connections:
+      - { from: input, to: subject }
+      - { from: subject, to: out }
+    expect:
+      kind: log-attribute
+      key: guarantee.phase
+      values:
+        add: { equals: add }
+        change: { equals: change }
+        remove: absent
+  config:
+    opl_query: logs | set attributes["guarantee.phase"] = "{{ phase }}"
+
+# Scenario: Switch the full-queue policy from rejection to backpressure.
+# Guarantees: A single marked log reaches the logs output under both policies.
+- urn: urn:otel:processor:type_router
+  probe:
+    kind: pipeline-node
+    role: processor
+    connections:
+      - from: input
+        to: subject
+      - from: subject["logs"]
+        to: out
+    outputs:
+      - logs
+  config:
+    admission_policy:
+      on_full: reject_immediately
+  change_config:
+    admission_policy:
+      on_full: backpressure
+
+# Scenario: Load the pass-through Wasm module from a different path.
+# Guarantees: The marked OTLP log reaches the sink with each module path.
+- urn: urn:otel:processor:wasm_processor
+  probe:
+    kind: pipeline-node
+    role: processor
+    input: otlp-logs
+  prepare: wasm
+  config:
+    wasm_path: '{{ dir }}/{{ phase }}/pass.wasm'
+
+# Exporters
+
+# Scenario: Change the Azure Monitor stream name.
+# Guarantees: A POST to the active stream contains the marker.
+- urn: urn:microsoft:exporter:azure_monitor
+  probe:
+    kind: pipeline-node
+    role: exporter
+    extensions:
+      auth:
+        type: extension:oauth2_client_auth
+        config:
+          token_url: '{{ http_url }}/token/{{ phase }}'
+          client_id: fixture
+          client_secret: fixture-secret
+    bindings:
+      bearer_token_provider: auth
+    connections:
+      - from: input
+        to: subject
+    expect:
+      kind: http
+      path: Custom-{{ phase }}
+  config:
+    api:
+      dcr_endpoint: '{{ http_url }}'
+      stream_name: Custom-{{ phase }}
+      dcr: dcr-fixture
+      schema:
+        log_record_mapping:
+          attributes:
+            syslog.message: Marker
+    heartbeat:
+      enabled: false
+
+# Scenario: Switch Geneva accounts using local discovery and ingestion.
+# Guarantees: A nonempty upload carries the active account's ingestion token.
+- urn: urn:microsoft:exporter:geneva
+  services: [geneva]
+  probe:
+    kind: pipeline-node
+    role: exporter
+    extensions:
+      auth:
+        type: extension:oauth2_client_auth
+        config:
+          token_url: '{{ http_url }}/token/{{ phase }}'
+          client_id: fixture
+          client_secret: fixture-secret
+    bindings:
+      bearer_token_provider: auth
+    connections:
+      - from: input
+        to: subject
+    input: otlp-logs
+    expect:
+      kind: geneva-upload
+  config:
+    endpoint: '{{ https_url }}'
+    environment: fixture
+    account: '{{ phase }}'
+    namespace: fixture
+    account_routing:
+      default_group: fixture
+    region: fixture
+    config_major_version: 1
+    tenant: fixture
+    role_name: engine
+    role_instance: one
+    auth:
+      type: externaltoken
+      resource: https://monitor.azure.com
+  requires:
+    - linux
+
+# Scenario: Change the destination table for logs.
+# Guarantees: The captured ArrowStream INSERT targets the selected table.
+- urn: urn:otel:exporter:clickhouse
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    expect:
+      kind: clickhouse
+  config:
+    endpoint: '{{ http_url }}'
+    database: fixture
+    username: fixture
+    password: fixture
+    async_insert: false
+    tables:
+      logs:
+        name: logs_{{ phase }}
+
+# Scenario: Toggle color in the pretty console format.
+# Guarantees: The captured console output contains the marker in both modes.
+- urn: urn:otel:exporter:console
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    expect:
+      kind: console
+  config:
+    format: pretty
+    color: false
+  change_config:
+    format: pretty
+    color: true
+
+# Scenario: Change the reason the exporter gives for refusing a log.
+# Guarantees: OTLP returns HTTP 503 and RPC code 14 with the configured reason.
+- urn: urn:otel:exporter:error
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    input: otlp-logs
+    expect:
+      kind: nack
+      reason: fixture-refused-{{ phase }}
+  config:
+    message: fixture-refused-{{ phase }}
+
+# Scenario: Redirect JSONL output twice, then restore the baseline file.
+# Guarantees: Only the selected file contains the new marker at each step.
+- urn: urn:otel:exporter:file
+  probe:
+    kind: jsonl-file
+    connections:
+      - { from: input, to: subject }
+    expect:
+      add: { delivers_to: add, absent_from: [main, change] }
+      change: { delivers_to: change, absent_from: [main, add] }
+      remove: { delivers_to: main, absent_from: [add, change] }
+  config:
+    path: '{{ output_file }}'
+
+# Scenario: Change the Geneva metrics endpoint and bearer token.
+# Guarantees: Each path receives a nonempty metric packet with its token.
+- urn: urn:otel:exporter:geneva_metrics
+  services: [geneva]
+  probe:
+    kind: pipeline-node
+    role: exporter
+    extensions:
+      auth:
+        type: extension:oauth2_client_auth
+        config:
+          token_url: '{{ http_url }}/token/{{ phase }}'
+          client_id: fixture
+          client_secret: fixture-secret
+    bindings:
+      bearer_token_provider: auth
+    connections:
+      - from: input
+        to: subject
+    input: otlp-metrics
+    expect:
+      kind: geneva-packet
+  config:
+    endpoint: '{{ https_url }}/packets/{{ phase }}'
+    monitoring_account: fixture
+    metric_namespace: fixture
+    timeout: 2s
+    auth:
+      type: bearer
+  requires:
+    - linux
+
+# Scenario: Switch the Kafka export topic.
+# Guarantees: A peer subscribed to the selected topic delivers the marked log.
+- urn: urn:otel:exporter:kafka
+  services: [kafka]
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:kafka
+        config:
+          brokers: '{{ brokers }}'
+          client_id: read-{{ phase }}
+          group_id: ag-{{ phase }}
+          auto_offset_reset: earliest
+          logs:
+            topics:
+              - '{{ phase }}'
+    connections:
+      - from: input
+        to: subject
+      - from: reader
+        to: out
+  config:
+    brokers: '{{ brokers }}'
+    client_id: write-{{ phase }}
+    logs:
+      topic: '{{ phase }}'
+
+# Scenario: Enable message telemetry on the noop exporter.
+# Guarantees: OTLP acknowledges the log with zero rejections before and after.
+- urn: urn:otel:exporter:noop
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    input: otlp-logs
+    expect:
+      kind: ack
+    change_policies:
+      telemetry:
+        messages: true
+  config: {}
+
+# Scenario: Point the exporter at a new OTAP receiver address.
+# Guarantees: The peer at each address forwards the marked log to the file.
+- urn: urn:otel:exporter:otap
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:otap
+        config:
+          listening_addr: '{{ address }}'
+          response_stream_channel_size: 128
+    connections:
+      - from: input
+        to: subject
+      - from: reader
+        to: out
+  config:
+    grpc_endpoint: http://{{ address }}
+
+# Scenario: Switch the OTLP/gRPC export endpoint.
+# Guarantees: The peer at each endpoint forwards the marked log to the file.
+- urn: urn:otel:exporter:otlp_grpc
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:otlp
+        config:
+          protocols:
+            grpc:
+              listening_addr: '{{ address }}'
+    connections:
+      - from: input
+        to: subject
+      - from: reader
+        to: out
+  config:
+    grpc_endpoint: http://{{ address }}
+
+# Scenario: Switch the OTLP/HTTP export endpoint.
+# Guarantees: The peer at each endpoint forwards the marked log to the file.
+- urn: urn:otel:exporter:otlp_http
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:otlp
+        config:
+          protocols:
+            http:
+              listening_addr: '{{ address }}'
+    connections:
+      - from: input
+        to: subject
+      - from: reader
+        to: out
+  config:
+    endpoint: http://{{ address }}
+    client_pool_size: 1
+    http: {}
+
+# Scenario: Send one log to each configured output directory.
+# Guarantees: A decoded Parquet row in the active directory contains the marker.
+- urn: urn:otel:exporter:parquet
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    expect:
+      kind: parquet
+  config:
+    storage:
+      file:
+        base_uri: '{{ dir }}/{{ phase }}'
+    writer_options:
+      target_rows_per_file: 1
+      flush_when_older_than: 100ms
+
+# Scenario: Change how often the exporter reports performance.
+# Guarantees: OTLP acknowledges the log with zero rejections at both settings.
+- urn: urn:otel:exporter:perf
+  probe:
+    kind: pipeline-node
+    role: exporter
+    connections:
+      - from: input
+        to: subject
+    input: otlp-logs
+    expect:
+      kind: ack
+  config:
+    frequency: 1
+  change_config:
+    frequency: 2
+
+# Scenario: Redirect Syslog/CEF over TCP to a new receiver.
+# Guarantees: The peer at each address forwards the marked log to the file.
+- urn: urn:otel:exporter:syslog_cef
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:syslog_cef
+        config:
+          batch: { max_size: 1 }
+          protocol:
+            tcp: { listening_addr: '{{ address }}' }
+    connections:
+      - { from: input, to: subject }
+      - { from: reader, to: out }
+  config:
+    protocol:
+      tcp: { endpoint: '{{ address }}' }
+
+# Scenario: Switch the exporter between in-process topics.
+# Guarantees: A peer reading the selected topic delivers the marked log.
+- urn: urn:otel:exporter:topic
+  services: [topics]
+  probe:
+    kind: pipeline-node
+    role: exporter
+    peers:
+      reader:
+        type: receiver:topic
+        config:
+          topic: '{{ phase }}'
+    connections:
+      - from: input
+        to: subject
+      - from: reader
+        to: out
+  config:
+    topic: '{{ phase }}'
+
+# Extensions
+
+# Scenario: Change the managed identity scope, then unbind the provider.
+# Guarantees: The bearer token matches each scope. Removal clears the header.
+- urn: urn:microsoft:extension:azure_identity_auth
+  services: [azure-identity]
+  probe:
+    kind: otlp-http-header
+    consumer:
+      type: exporter:otlp_http
+      config: { endpoint: '{{ http_url }}', client_pool_size: 1, http: {} }
+      capabilities: { bearer_token_provider: subject }
+    header: authorization
+    expect:
+      add: { equals: 'Bearer add' }
+      change: { equals: 'Bearer change' }
+      remove: absent
+  config:
+    method: managed_identity
+    scope: https://{{ phase }}.example/.default
+    startup_timeout: 4s
+
+# Scenario: Switch API key files, then unbind the provider.
+# Guarantees: x-test-key carries the current key, then disappears.
+- urn: urn:otel:extension:flat_file_api_key_auth
+  probe:
+    kind: otlp-http-header
+    consumer:
+      type: exporter:otlp_http
+      config: { endpoint: '{{ http_url }}', client_pool_size: 1, http: {} }
+      capabilities: { api_key_provider: subject }
+    header: x-test-key
+    expect:
+      add: { equals: 'add' }
+      change: { equals: 'change' }
+      remove: absent
+  prepare:
+    files:
+      test.key: { text: '{{ phase }}' }
+  config:
+    key_secret_file: '{{ dir }}/{{ phase }}/test.key'
+    attributes:
+      http.header_name: x-test-key
+
+# Scenario: Switch password files for user ops, then unbind the provider.
+# Guarantees: Authorization carries the new Basic credentials, then disappears.
+- urn: urn:otel:extension:flat_file_user_pass_auth
+  probe:
+    kind: otlp-http-header
+    consumer:
+      type: exporter:otlp_http
+      config: { endpoint: '{{ http_url }}', client_pool_size: 1, http: {} }
+      capabilities: { basic_auth_provider: subject }
+    header: authorization
+    expect:
+      add: { equals: 'Basic {{ basic }}' }
+      change: { equals: 'Basic {{ basic }}' }
+      remove: absent
+  prepare:
+    files:
+      test.key: { text: '{{ phase }}' }
+  config:
+    username: ops
+    password_secret_file: '{{ dir }}/{{ phase }}/test.key'
+
+# Scenario: Change the GCP service account, then unbind the provider.
+# Guarantees: The bearer token follows the account. Removal clears the header.
+- urn: urn:otel:extension:gcp_auth
+  probe:
+    kind: otlp-http-header
+    consumer:
+      type: exporter:otlp_http
+      config: { endpoint: '{{ http_url }}', client_pool_size: 1, http: {} }
+      capabilities: { bearer_token_provider: subject }
+    header: authorization
+    expect:
+      add: { equals: 'Bearer add' }
+      change: { equals: 'Bearer change' }
+      remove: absent
+  config:
+    endpoint: '{{ http_url }}'
+    service_account: '{{ phase }}'
+
+# Scenario: Change the token audience, then remove the authorizer.
+# Guarantees: A bad token fails, a valid one passes, then no token is needed.
+- urn: urn:otel:extension:k8s_service_account_token_auth
+  probe:
+    kind: otlp-authorization
+  config:
+    audiences:
+      - audience: '{{ phase }}'
+        allowed_service_accounts:
+          - fixture/test
+
+# Scenario: Switch OAuth2 token endpoints, then unbind the provider.
+# Guarantees: The bearer token follows the endpoint. Removal clears the header.
+- urn: urn:otel:extension:oauth2_client_auth
+  probe:
+    kind: otlp-http-header
+    consumer:
+      type: exporter:otlp_http
+      config: { endpoint: '{{ http_url }}', client_pool_size: 1, http: {} }
+      capabilities: { bearer_token_provider: subject }
+    header: authorization
+    expect:
+      add: { equals: 'Bearer add' }
+      change: { equals: 'Bearer change' }
+      remove: absent
+  config:
+    token_url: '{{ http_url }}/token/{{ phase }}'
+    client_id: fixture
+    client_secret: fixture-secret
