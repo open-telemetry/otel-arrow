@@ -10296,7 +10296,7 @@ fn controller_telemetry_timeout_leaves_observability_for_a_later_request() {
         observability_sender,
         RuntimeInstanceLifecycle::Active,
     );
-    assert!(!runtime.only_observability_active());
+    assert!(!runtime.can_retry_observability_shutdown());
     let guard = runtime.hold_controller_telemetry();
     runtime.request_shutdown_all(1).expect("shutdown accepted");
     runtime.note_instance_exit(regular_key, RuntimeInstanceExit::Success);
@@ -10308,7 +10308,7 @@ fn controller_telemetry_timeout_leaves_observability_for_a_later_request() {
             .recv_timeout(Duration::from_millis(25))
             .is_err()
     );
-    assert!(runtime.only_observability_active());
+    assert!(runtime.can_retry_observability_shutdown());
     assert!(
         runtime.take_runtime_error().is_none(),
         "a late telemetry handoff is retried, not a run error"
@@ -10329,10 +10329,10 @@ fn controller_telemetry_timeout_leaves_observability_for_a_later_request() {
     assert!(runtime.all_instances_exited());
 }
 
-/// Scenario: a producer misses its shutdown deadline while observability is still running.
-/// Guarantees: observability remains available for bounded terminal reporting before it stops.
+/// Scenario: global shutdown waits for a producer to finish after its drain deadline.
+/// Guarantees: the producer gets its full completion grace before observability can stop.
 #[test]
-fn request_shutdown_all_keeps_observability_active_when_producer_times_out() {
+fn global_shutdown_keeps_observability_active_through_producer_completion_grace() {
     let runtime = test_runtime(&engine_config_with_pipeline(simple_pipeline_yaml()));
     let regular_key = deployed_key("g1", "p1", 0, 0);
     let observability_key = deployed_key(
@@ -10341,7 +10341,7 @@ fn request_shutdown_all_keeps_observability_active_when_producer_times_out() {
         1,
         0,
     );
-    let (regular_sender, regular_notifications) = notifying_admin_sender();
+    let (regular_sender, regular_notifications) = deadline_notifying_admin_sender();
     let (observability_sender, observability_notifications) = notifying_admin_sender();
     register_runtime_instance_with_sender(
         &runtime,
@@ -10356,28 +10356,29 @@ fn request_shutdown_all_keeps_observability_active_when_producer_times_out() {
         RuntimeInstanceLifecycle::Active,
     );
 
+    let (tx, rx) = std_mpsc::channel();
     runtime
-        .request_shutdown_all(1)
-        .expect("initial shutdown dispatch should succeed");
-    let _ = regular_notifications
-        .recv_timeout(Duration::from_secs(1))
-        .expect("regular producer should receive shutdown");
-    assert!(
-        observability_notifications
-            .recv_timeout(Duration::from_millis(1_200))
-            .is_err(),
-        "observability must remain active when a producer misses its deadline"
-    );
-
-    runtime.note_instance_exit(regular_key, RuntimeInstanceExit::Success);
-    runtime
-        .request_shutdown_all(1)
-        .expect("a later request should retry the restored observability sender");
-    let _ = observability_notifications
-        .recv_timeout(Duration::from_secs(1))
-        .expect("observability should stop once the producer has exited");
+        .state
+        .lock()
+        .expect("state")
+        .shutdown_exit_wait_started = Some(tx);
+    runtime.request_shutdown_all(60).expect("dispatch shutdown");
+    let drain = regular_notifications
+        .try_recv()
+        .expect("producer shutdown")
+        .1;
+    let waiting = rx.recv_timeout(Duration::from_secs(30));
+    let early = observability_notifications.try_recv();
+    runtime.note_instance_exit(regular_key.clone(), RuntimeInstanceExit::Success);
+    let shutdown = observability_notifications.recv_timeout(Duration::from_secs(30));
     runtime.note_instance_exit(observability_key, RuntimeInstanceExit::Success);
     assert!(runtime.wait_for_global_shutdown_completion());
+    assert_eq!(
+        waiting,
+        Ok((regular_key, pipeline_shutdown_completion_deadline(drain)))
+    );
+    assert_eq!(early, Err(std_mpsc::TryRecvError::Empty));
+    assert_eq!(shutdown.as_deref(), Ok("global shutdown"));
     assert!(runtime.all_instances_exited());
 }
 
@@ -11253,7 +11254,7 @@ fn launch_reservation_after_global_shutdown_is_rejected_without_changing_livenes
 }
 
 /// Scenario: a reserved producer exists alongside the system observability pipeline before registration.
-/// Guarantees: the controller does not classify observability as the only live instance until that producer exits.
+/// Guarantees: the controller cannot retry observability shutdown until that producer exits.
 #[test]
 fn launch_reservation_participates_in_producer_liveness() {
     let runtime = test_runtime(&empty_engine_config());
@@ -11266,7 +11267,7 @@ fn launch_reservation_participates_in_producer_liveness() {
     );
     let observability_key = observability.pipeline_key.clone();
     runtime.register_launched_instance(observability);
-    assert!(runtime.only_observability_active());
+    assert!(runtime.can_retry_observability_shutdown());
     let launched = launched_runtime_instance(&runtime, "g1", "p1", 0, 7);
     runtime
         .reserve_instance_launch(
@@ -11275,9 +11276,9 @@ fn launch_reservation_participates_in_producer_liveness() {
             Arc::clone(&launched.startup_ready),
         )
         .expect("producer launch should reserve");
-    assert!(!runtime.only_observability_active());
+    assert!(!runtime.can_retry_observability_shutdown());
     runtime.note_instance_exit(launched.pipeline_key.clone(), RuntimeInstanceExit::Success);
-    assert!(runtime.only_observability_active());
+    assert!(runtime.can_retry_observability_shutdown());
     runtime.register_launched_instance(launched);
     runtime.note_instance_exit(observability_key, RuntimeInstanceExit::Success);
     assert!(runtime.all_instances_exited());
@@ -13370,7 +13371,7 @@ fn global_shutdown_keeps_observability_alive_across_unregistered_launch() {
             // If already parked, have the coordinator recheck the same state and acknowledge its wait.
             runtime.state_changed.notify_all();
         }
-        rx.recv_timeout(timeout)
+        rx.recv_timeout(timeout).map(|(key, _)| key)
     };
 
     runtime.request_shutdown_all(60).expect("start shutdown");
@@ -13841,4 +13842,121 @@ fn global_shutdown_preserves_exit_outcome_during_send() {
             }
         }
     }
+}
+
+/// Scenario: system observability registers during shutdown while a producer is still running.
+/// Guarantees: it receives one fresh drain budget only after producer exit and final controller reporting.
+#[test]
+fn global_shutdown_defers_late_observability_until_telemetry_handoff() {
+    let runtime = test_runtime(&empty_engine_config());
+    let guard = runtime.hold_controller_telemetry();
+    let regular_key = deployed_key("g1", "p1", 0, 0);
+    let (regular_sender, regular_rx) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        regular_key.clone(),
+        regular_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let mut obs = launched_runtime_instance(
+        &runtime,
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        2,
+        0,
+    );
+    let obs_key = obs.pipeline_key.clone();
+    let (obs_sender, obs_rx) = deadline_notifying_admin_sender();
+    obs.control_sender = obs_sender;
+    runtime
+        .reserve_instance_launch(
+            &obs_key,
+            Arc::clone(&obs.context_bindings),
+            Arc::clone(&obs.startup_ready),
+        )
+        .expect("reserve before shutdown");
+    runtime.request_shutdown_all(60).expect("start shutdown");
+    let (_, producer_deadline) = regular_rx.try_recv().expect("producer shutdown");
+    runtime.register_launched_instance(obs);
+    runtime.request_shutdown_all(1).expect("repeat shutdown");
+    let early = obs_rx.try_recv();
+    runtime.note_instance_exit(regular_key, RuntimeInstanceExit::Success);
+    runtime.wait_until_global_shutdown_drains_or_released();
+    let before_handoff = obs_rx.try_recv();
+    let handoff = Instant::now();
+    drop(guard);
+    let shutdown = obs_rx.recv_timeout(Duration::from_secs(30));
+    runtime.note_instance_exit(obs_key, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+
+    assert_eq!(early, Err(std_mpsc::TryRecvError::Empty));
+    assert_eq!(before_handoff, Err(std_mpsc::TryRecvError::Empty));
+    let (_, deadline) = shutdown.expect("observability shutdown after handoff");
+    assert!(deadline >= handoff + Duration::from_secs(60));
+    assert!(deadline >= producer_deadline);
+    assert!(obs_rx.try_recv().is_err());
+    assert!(runtime.take_runtime_error().is_none());
+}
+
+/// Scenario: observability is still launching when its drain begins and registers with a full queue.
+/// Guarantees: the coordinator waits for registration and retries with the original observability deadline.
+#[tokio::test]
+async fn global_shutdown_retries_late_observability_with_its_phase_deadline() {
+    let runtime = test_runtime(&empty_engine_config());
+    let mut obs = launched_runtime_instance(
+        &runtime,
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        0,
+        0,
+    );
+    let key = obs.pipeline_key.clone();
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill queue");
+    obs.control_sender = Arc::new(sender);
+    runtime
+        .reserve_instance_launch(
+            &key,
+            Arc::clone(&obs.context_bindings),
+            Arc::clone(&obs.startup_ready),
+        )
+        .expect("reserve observability");
+    let (tx, rx) = std_mpsc::channel();
+    runtime
+        .state
+        .lock()
+        .expect("state")
+        .shutdown_exit_wait_started = Some(tx);
+    runtime.request_shutdown_all(60).expect("start shutdown");
+    let waiting = rx.recv_timeout(Duration::from_secs(30));
+    let deadline = runtime
+        .state
+        .lock()
+        .expect("state")
+        .observability_shutdown_deadline;
+    runtime.register_launched_instance(obs);
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+    let received = tokio::time::timeout(Duration::from_secs(30), queue.recv()).await;
+    runtime.note_instance_exit(key.clone(), RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert_eq!(
+        waiting,
+        Ok((
+            key,
+            pipeline_shutdown_completion_deadline(deadline.expect("observability phase"))
+        ))
+    );
+    let RuntimeControlMsg::Shutdown {
+        deadline: actual, ..
+    } = received.expect("shutdown retry").expect("control message")
+    else {
+        panic!("expected shutdown");
+    };
+    assert_eq!(Some(actual), deadline);
+    assert!(runtime.take_runtime_error().is_none());
 }

@@ -78,6 +78,11 @@ fn pipeline_shutdown_completion_deadline(drain_deadline: Instant) -> Instant {
     drain_deadline + PIPELINE_SHUTDOWN_COMPLETION_GRACE
 }
 
+fn is_observability_instance(key: &DeployedPipelineKey) -> bool {
+    key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
+        && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID
+}
+
 /// Startup-only work to perform once the controller has admitted the launch.
 pub(super) enum PipelineLaunch {
     FirstBootstrapCore,
@@ -286,7 +291,8 @@ impl<
                 global_shutdown_requested: false,
                 global_shutdown_exits: HashMap::new(),
                 global_shutdown_deadline: None,
-                producer_shutdown_retries: HashMap::new(),
+                observability_shutdown_deadline: None,
+                shutdown_retries: HashMap::new(),
                 global_shutdown_coordinators: 0,
                 controller_telemetry_pending: false,
             }),
@@ -388,7 +394,7 @@ impl<
             return false;
         }
         instance.lifecycle = RuntimeInstanceLifecycle::Exited(exit.clone());
-        _ = state.producer_shutdown_retries.remove(pipeline_key);
+        _ = state.shutdown_retries.remove(pipeline_key);
         state.active_instances = state.active_instances.saturating_sub(1);
         let logical_pipeline_key = PipelineKey::new(
             pipeline_key.pipeline_group_id.clone(),
