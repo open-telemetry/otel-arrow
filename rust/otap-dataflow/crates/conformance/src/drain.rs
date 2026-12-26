@@ -3,114 +3,105 @@
 
 //! Account for a finite, admitted partial batch after graceful pipeline shutdown.
 
-use super::{fixture_session::FixtureSession, pipeline_node};
-use anyhow::{Context, Result, ensure};
-use otel_arrow_dfe_admin_api::{
-    operations::OperationOptions,
-    pipelines::{ProbeStatus, ShutdownOutcome},
-    telemetry::{AttributeValue, MetricValue, MetricsOptions},
+use crate::scenario::{
+    Delivery, Diagnostic, Experiment,
+    Phase::{AfterShutdown, BeforeShutdown},
+    Pipeline, Rule, Service, Services, Trace, Traffic, verify_delivery,
 };
-use otel_arrow_dfe_pdata::proto::opentelemetry::{
-    collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
-    common::v1::any_value,
-};
+use anyhow::{Result, ensure};
+use otel_arrow_dfe_admin_api::telemetry::{AttributeValue, MetricValue, MetricsOptions};
 use otel_arrow_dfe_validation::deployment::{Engine, wait_for as until};
-use prost::Message;
 use serde_json::json;
-use std::{net::TcpListener, time::Duration};
-use wiremock::MockServer;
+use std::time::Instant;
 
-/// Decode every OTLP log in arrival order, preserving duplicates across requests.
-async fn captured_ids(server: &MockServer) -> Result<Vec<String>> {
-    let mut ids = Vec::new();
-    for request in server
-        .received_requests()
-        .await
-        .context("capture disabled")?
-    {
-        if request.url.path() != "/v1/logs" {
-            continue;
-        }
-        ensure!(request.method == "POST", "expected an OTLP log export");
-        let batch = ExportLogsServiceRequest::decode(&request.body[..])?;
-        for record in batch
-            .resource_logs
-            .into_iter()
-            .flat_map(|r| r.scope_logs)
-            .flat_map(|s| s.log_records)
-        {
-            let Some(any_value::Value::StringValue(id)) = record.body.and_then(|b| b.value) else {
-                anyhow::bail!("drained log has no string ID");
-            };
-            ids.push(id);
-        }
+#[cfg(test)]
+const YAML: &str = include_str!("../scenarios/finite-id-drain.yaml");
+type Recipe = Experiment<Services, Traffic<u8>>;
+
+fn admission() -> Rule {
+    Rule::AdmittedRecords {
+        node: "batch".into(),
+        count: "all".into(),
     }
-    Ok(ids)
 }
 
-/// Check graceful shutdown with a batch too small to flush on its own. Require
-/// every admitted ID to reach the OTLP sink exactly once and the observer to keep serving.
-pub async fn finite_id_drain(engine: &Engine) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(45), run(engine))
-        .await
-        .context("finite-ID drain timed out")?
+fn parse(yaml: &str, trace: &mut Trace) -> Result<Recipe> {
+    let recipe: Recipe = Experiment::parse(yaml)?;
+    recipe.traffic.validate()?;
+    ensure!(
+        recipe.services.backend == Service::Accept,
+        "expected an accepting OTLP backend"
+    );
+    let count = u64::from(recipe.traffic.records);
+    let nodes = &recipe.pipeline["nodes"];
+    let batch = &nodes["batch"]["config"];
+    ensure!(
+        count > 0
+            && batch["otap"]["min_size"]
+                .as_u64()
+                .is_some_and(|n| n > count)
+            && batch["otap"]["sizer"] == "items"
+            && nodes["batch"]["type"] == "processor:batch"
+            && nodes["buffer"]["type"] == "processor:durable_buffer"
+            && nodes["buffer"]["config"]["path"] == "{{ dir }}/durable"
+            && nodes["input"]["config"]["protocols"]["http"]["wait_for_result"] == false
+            && nodes["out"]["type"] == "exporter:otlp_http"
+            && nodes["out"]["config"]["endpoint"] == "{{ backend.url }}"
+            && recipe.pipeline["connections"]
+                == json!([{"from":"input","to":"batch"},{"from":"batch","to":"buffer"},{"from":"buffer","to":"out"}]),
+        "expected a nonempty partial batch through the durable buffer with ingress acknowledgements"
+    );
+    *trace = recipe.validate(
+        [(BeforeShutdown, admission())],
+        [
+            (BeforeShutdown, Rule::delivery("backend", Delivery::None)),
+            (AfterShutdown, Rule::ShutdownCompleted {}),
+            (
+                AfterShutdown,
+                Rule::delivery("backend", Delivery::ExactlyOnce),
+            ),
+            (AfterShutdown, Rule::ObserverContinuity {}),
+        ],
+        &[
+            (
+                BeforeShutdown,
+                Diagnostic::AdmittedRecords {
+                    node: "batch".into(),
+                },
+            ),
+            (AfterShutdown, Diagnostic::ShutdownDuration {}),
+            (
+                AfterShutdown,
+                Diagnostic::ExportRequests {
+                    service: "backend".into(),
+                },
+            ),
+        ],
+    )?;
+    Ok(recipe)
 }
 
-async fn run(engine: &Engine) -> Result<()> {
-    let sink = pipeline_node::services().await;
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let address = listener.local_addr()?;
-    let session = FixtureSession::start(engine, None, &sink, |config, dir| {
-        drop(listener);
-        config["engine"]["telemetry"] = json!({"reporting_interval":"100ms"});
-        config["policies"]["telemetry"] = json!({"runtime_metrics":"detailed"});
-        config["groups"]["default"]["pipelines"]["drain"] = json!({
-            "nodes":{
-                "input":{"type":"receiver:otlp","config":{"protocols":{"http":{
-                    "listening_addr":address.to_string(),"wait_for_result":false}}}},
-                "batch":{"type":"processor:batch","config":{"format":"otap","max_batch_duration":"1h",
-                    "otap":{"sizer":"items","min_size":64,"max_size":64}}},
-                "buffer":{"type":"processor:durable_buffer","config":{
-                    "path":dir.join("durable"),"retention_size_cap":"256 MiB"}},
-                "out":{"type":"exporter:otlp_http","config":{"endpoint":sink.uri(),"client_pool_size":1,"http":{}}}
-            },
-            "connections":[{"from":"input","to":"batch"},{"from":"batch","to":"buffer"},{"from":"buffer","to":"out"}]
-        });
-    }).await?;
-    until("drain pipeline ready", async || {
-        Ok(session
-            .engine
-            .client()
-            .pipelines()
-            .readyz("default", "drain")
-            .await?
-            .status
-            == ProbeStatus::Ok)
-    })
+/// Count every admitted ID after shutdown. A partial batch must remain buffered until then.
+pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+    let recipe = parse(yaml, trace)?;
+    let count = recipe.traffic.records;
+    let sink = recipe.services.backend.start(usize::from(count)).await?;
+    let pipeline = Pipeline::start_observed(
+        engine,
+        "drain",
+        &recipe.pipeline,
+        json!({"backend":{"url":sink.url}}),
+    )
     .await?;
-    let mut admitted = Vec::new();
-    for i in 0..7 {
-        let id = session.marker(&format!("drain-{i}"));
-        let response = pipeline_node::post_otlp(address.port(), &id, "drain", false, None)
-            .await?
-            .error_for_status()?;
-        let reply = ExportLogsServiceResponse::decode(response.bytes().await?)?;
-        ensure!(
-            reply
-                .partial_success
-                .is_none_or(|p| p.rejected_log_records == 0),
-            "receiver rejected {id}"
-        );
-        admitted.push(id);
-    }
-
+    let admitted = pipeline.send_ids(count).await?;
     // A successful HTTP response acknowledges ingress. Also wait for the batch
     // processor to consume every request so the test actually drains buffered work.
-    until(
-        "batch processor to receive all seven admitted requests",
+    let mut consumed = None;
+    let ready = until(
+        "batch processor to consume every admitted log",
         async || {
-            let metrics = session
-                .engine
+            let metrics = pipeline
+                .session
                 .client()
                 .telemetry()
                 .metrics(&MetricsOptions::default())
@@ -126,51 +117,89 @@ async fn run(engine: &Engine) -> Result<()> {
                     && attr("channel.kind") == Some("pdata")
                     && set.metrics.iter().any(|m| {
                         m.metadata.name == "messages"
-                            && m.value == MetricValue::U64(admitted.len() as u64)
+                            && matches!(m.attributes.get("signal"), Some(AttributeValue::String(s)) if s == "logs")
+                            && matches!(m.value, MetricValue::U64(n) if {
+                                consumed = Some(n);
+                                n == admitted.len() as u64
+                            })
                     })
             }))
         },
     )
-    .await?;
-    ensure!(
-        captured_ids(&sink).await?.is_empty(),
-        "partial batch escaped before shutdown"
+    .await;
+    trace.sample(
+        BeforeShutdown,
+        Diagnostic::AdmittedRecords {
+            node: "batch".into(),
+        },
+        consumed,
     );
-    let shutdown = session
-        .engine
-        .client()
-        .pipelines()
-        .shutdown(
-            "default",
-            "drain",
-            &OperationOptions {
-                wait: true,
-                timeout_secs: 15,
-            },
-        )
-        .await?;
-    ensure!(
-        matches!(shutdown, ShutdownOutcome::Completed(_)),
-        "drain did not complete: {shutdown:?}"
+    trace.condition(BeforeShutdown, admission(), ready.is_ok())?;
+    ready?;
+    trace.assertion(
+        BeforeShutdown,
+        Rule::delivery("backend", Delivery::None),
+        if sink.requests() == 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("partial batch escaped before shutdown"))
+        },
+    )?;
+    let start = Instant::now();
+    let shutdown = pipeline.shutdown().await;
+    trace.sample(
+        AfterShutdown,
+        Diagnostic::ShutdownDuration {},
+        Some(start.elapsed().as_millis() as u64),
     );
-    verify_delivery(admitted, captured_ids(&sink).await?)?;
-    session.observer("after-finite-id-drain").await
-}
-
-/// Compare IDs with multiplicity. Reordering is allowed, while a duplicate cannot stand in for a lost record.
-fn verify_delivery(mut admitted: Vec<String>, mut delivered: Vec<String>) -> Result<()> {
-    delivered.sort_unstable();
-    admitted.sort_unstable();
-    ensure!(
-        delivered == admitted,
-        "admitted {admitted:?}, delivered {delivered:?}"
+    trace.assertion(AfterShutdown, Rule::ShutdownCompleted {}, shutdown)?;
+    let observer = trace.assertion(
+        AfterShutdown,
+        Rule::ObserverContinuity {},
+        pipeline.verify_observer().await,
     );
-    Ok(())
+    trace.sample(
+        AfterShutdown,
+        Diagnostic::ExportRequests {
+            service: "backend".into(),
+        },
+        Some(sink.requests() as u64),
+    );
+    let ids = sink.ids().await;
+    trace.assertion(
+        AfterShutdown,
+        Rule::delivery("backend", Delivery::ExactlyOnce),
+        ids.and_then(|ids| verify_delivery(admitted, ids)),
+    )?;
+    observer?;
+    Ok(format!(
+        "{count} admitted logs stayed buffered until shutdown. Each arrived once and the observer kept its generation."
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Scenario: an edit bypasses the durable buffer or lets the batch flush at the workload size.
+    /// Guarantees: the drain check cannot run on a full batch or skip a required observation.
+    #[test]
+    fn drain_requires_a_partial_batch_and_both_phases() -> Result<()> {
+        let _ = parse(YAML, &mut Trace::default())?;
+        for (from, to) in [
+            ("records: 7", "records: 64"),
+            ("to: buffer", "to: out"),
+            ("wait_for_result: false", "wait_for_result: true"),
+            ("delivery: none", "delivery: exactly-once"),
+            ("kind: observer-continuity", "kind: ignored"),
+        ] {
+            assert!(
+                parse(&YAML.replace(from, to), &mut Trace::default()).is_err(),
+                "{from}"
+            );
+        }
+        Ok(())
+    }
 
     /// Scenario: a sink loses, duplicates, reorders or substitutes a record during shutdown.
     /// Guarantees: only an exact match of the admitted IDs passes, regardless of delivery order.

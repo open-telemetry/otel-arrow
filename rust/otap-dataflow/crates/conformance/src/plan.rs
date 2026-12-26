@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Select fixtures and contracts once, then collect the same observations in either scope.
-use super::{dashboard, drain, fixtures::Fixture, live, reconfiguration, released, retry_recovery};
+use super::{dashboard, fixtures::Fixture, live, reconfiguration, released};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use otel_arrow_dfe_conformance_model::{
     Catalog, ComponentReport, Contract, Observations, REQUIRED_ROLLOUTS, Rollout, Scenario,
+    experiment::Status,
 };
 use otel_arrow_dfe_validation::{
     deployment::Engine,
@@ -36,13 +37,11 @@ impl<'a> ExecutionPlan<'a> {
         catalog: &'a Catalog,
         prerequisites: &'a BTreeSet<String>,
     ) -> Result<Self> {
-        let scenario =
-            Scenario::standalone(id).with_context(|| format!("unknown standalone check {id}"))?;
         let (id, check) = catalog
             .get_key_value(id)
             .with_context(|| format!("{id} missing from catalog"))?;
         ensure!(
-            check.scenario == Some(scenario),
+            check.scenario.is_some_and(Scenario::standalone),
             "{id} requires its deployment scenario"
         );
         Ok(Self {
@@ -181,10 +180,21 @@ impl<'a> ExecutionPlan<'a> {
                         result => result.map(|_| ()),
                     }
                 }
-                Scenario::FiniteIdDrain => drain::finite_id_drain(engine).await,
-                Scenario::RetryRecovery => retry_recovery::run(engine).await.map(|summary| {
-                    let _ = observed.check_details.insert(id.to_owned(), summary);
-                }),
+                Scenario::FiniteIdDrain
+                | Scenario::RetryRecovery
+                | Scenario::WireFidelity
+                | Scenario::BackpressureFanout
+                | Scenario::BackpressureContentRouter
+                | Scenario::BackpressureTypeRouter => {
+                    let mut trace = super::scenario::Trace::default();
+                    let result = super::scenario::run(engine, id, scenario, &mut trace).await;
+                    if !trace.0.establish.is_empty() {
+                        let _ = observed.experiments.insert(id.to_owned(), trace.0);
+                    }
+                    result.map(|summary| {
+                        let _ = observed.check_details.insert(id.to_owned(), summary);
+                    })
+                }
                 Scenario::EmbeddedUi => timeout(
                     Duration::from_secs(35),
                     dashboard::run(engine, &mut observed.ui_signals),
@@ -218,7 +228,11 @@ impl<'a> ExecutionPlan<'a> {
             match result {
                 Ok(()) => eprintln!("PASS {id}"),
                 Err(error) => {
-                    eprintln!("FAIL {id}: {error:#}");
+                    let status = match observed.experiments.get(id) {
+                        Some(e) if e.verdict == Status::Inconclusive => "INCONCLUSIVE",
+                        _ => "FAIL",
+                    };
+                    eprintln!("{status} {id}: {error:#}");
                     let _ = observed
                         .check_errors
                         .insert(id.to_owned(), format!("{error:#}"));
@@ -313,6 +327,7 @@ impl<'a> ExecutionPlan<'a> {
             finding,
             behavior_checks: Default::default(),
             check_details: observed.check_details,
+            experiments: observed.experiments,
             check_errors: Default::default(),
             deployment_gaps: Default::default(),
             unexercised_checks: Vec::new(),
@@ -355,36 +370,43 @@ mod tests {
         fanout_processor::FANOUT_PROCESSOR_URN, validation_exporter::VALIDATION_EXPORTER_URN,
     };
 
-    /// Scenario: select recovery alone, with the retry processor or in the full suite.
-    /// Guarantees: all three scopes use the same deployment, independent of live fixtures and other components.
+    /// Scenario: choose a YAML check by name, by subject URN or in the full suite.
+    /// Guarantees: all scopes use the same recipe and only the credited components select it.
     #[test]
-    fn retry_recovery_is_selected_independently_of_rollout() -> Result<()> {
+    fn yaml_scenarios_are_independent_of_rollouts() -> Result<()> {
         let contracts = otel_arrow_dfe_conformance_model::catalog()?;
         let fixtures = super::super::fixtures::catalog()?;
         let enabled = BTreeSet::new();
-        let only = ExecutionPlan::standalone("retry-recovery", &contracts, &enabled)?;
         let full = ExecutionPlan::new(None, &contracts, &fixtures, &enabled)?;
-        let retry = ExecutionPlan::new(
-            Some("urn:otel:processor:retry"),
-            &contracts,
-            &fixtures,
-            &enabled,
-        )?;
         let other = ExecutionPlan::new(
-            Some("urn:otel:processor:batch"),
+            Some("urn:otel:processor:attribute"),
             &contracts,
             &fixtures,
             &enabled,
         )?;
-        let has_recovery = |plan: &ExecutionPlan<'_>| {
-            plan.contracts.iter().any(|(id, contract)| {
-                *id == "retry-recovery" && contract.scenario == Some(Scenario::RetryRecovery)
-            })
-        };
-        assert!(has_recovery(&only) && has_recovery(&retry) && has_recovery(&full));
-        assert!(!has_recovery(&other));
-        assert!(only.fixtures.is_empty() && only.contracts.len() == 1);
-        assert_eq!(retry.fixtures.len(), 1);
+        for (id, contract) in &contracts {
+            let Some(subjects) = contract.scenario.and_then(Scenario::recipe_subjects) else {
+                continue;
+            };
+            let has_case = |plan: &ExecutionPlan<'_>| {
+                plan.contracts
+                    .iter()
+                    .any(|(key, c)| *key == id && c.scenario == contract.scenario)
+            };
+            let only = ExecutionPlan::standalone(id, &contracts, &enabled)?;
+            assert!(
+                has_case(&only) && has_case(&full) && !has_case(&other),
+                "{id}"
+            );
+            assert!(only.fixtures.is_empty() && only.contracts.len() == 1);
+            assert!(!crate::scenario::recipe(id)?.is_empty());
+            for subject in subjects {
+                let focused = ExecutionPlan::new(Some(subject), &contracts, &fixtures, &enabled)?;
+                assert!(has_case(&focused), "{id} {subject}");
+                assert_eq!(focused.fixtures.len(), 1);
+            }
+        }
+        assert!(crate::scenario::recipe("missing-case").is_err());
         Ok(())
     }
 

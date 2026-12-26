@@ -4,6 +4,7 @@
 //! Development-only protocol shared by the conformance driver and cargo xtask.
 //! [`Catalog`] describes the promises to check. The driver records what happened
 //! in [`Observations`] or a focused [`ComponentReport`], which xtask reads for reporting.
+pub mod experiment;
 mod fixture;
 pub mod releases;
 mod rollout;
@@ -98,6 +99,14 @@ pub enum Scenario {
     FiniteIdDrain,
     /// Observe a transient export refusal and recovery of the same record.
     RetryRecovery,
+    /// Compare structured records across a real OTAP stream.
+    WireFidelity,
+    /// Hold one destination at the fan-out in-flight limit.
+    BackpressureFanout,
+    /// Stall only the selected content route.
+    BackpressureContentRouter,
+    /// Stall the logs route while the metrics output remains writable.
+    BackpressureTypeRouter,
     /// Exercise pipeline node fixtures.
     LiveRollout,
     /// Exercise pipeline extension fixtures.
@@ -118,14 +127,28 @@ pub const REQUIRED_ROLLOUTS: [(&str, Scenario); 2] = [
 ];
 
 impl Scenario {
+    /// Reusable experiments get one YAML recipe per catalog ID. Restrict the
+    /// credited roles to the subjects actually exercised by each runner.
+    #[must_use]
+    pub fn recipe_subjects(self) -> Option<&'static [&'static str]> {
+        Some(match self {
+            Self::RetryRecovery => &["urn:otel:processor:retry"],
+            Self::WireFidelity => &["urn:otel:receiver:otap", "urn:otel:exporter:otap"],
+            Self::BackpressureFanout => &["urn:otel:processor:fanout"],
+            Self::BackpressureContentRouter => &["urn:otel:processor:content_router"],
+            Self::BackpressureTypeRouter => &["urn:otel:processor:type_router"],
+            Self::FiniteIdDrain => &[
+                "urn:otel:processor:batch",
+                "urn:otel:processor:durable_buffer",
+            ],
+            _ => return None,
+        })
+    }
+
     /// Deployment checks that can run independently of the rollout inventory.
     #[must_use]
-    pub fn standalone(id: &str) -> Option<Self> {
-        match id {
-            "embedded-ui" => Some(Self::EmbeddedUi),
-            "retry-recovery" => Some(Self::RetryRecovery),
-            _ => None,
-        }
+    pub fn standalone(self) -> bool {
+        self.recipe_subjects().is_some() || self == Self::EmbeddedUi
     }
 
     /// Preflight checks run before assessing deployed behavior.
@@ -137,8 +160,12 @@ impl Scenario {
 
 /// Load the compiled-in catalog and reject ambiguous execution sources.
 pub fn catalog() -> Result<Catalog> {
-    let entries: Catalog =
-        serde_yaml::from_str(include_str!("../../../../docs/conformance/checks.yaml"))?;
+    parse_catalog(include_str!("../../../../docs/conformance/checks.yaml"))
+}
+
+fn parse_catalog(yaml: &str) -> Result<Catalog> {
+    // Parsing a YAML mapping first rejects duplicate IDs before conversion to BTreeMap.
+    let entries: Catalog = serde_yaml::from_value(serde_yaml::from_str(yaml)?)?;
     let mut scenarios = BTreeSet::new();
     for (id, check) in &entries {
         match (&check.gap, check.scenario) {
@@ -146,10 +173,33 @@ pub fn catalog() -> Result<Catalog> {
                 !gap.owner.trim().is_empty() && !gap.follow_up.trim().is_empty(),
                 "{id}: missing gap owner or follow-up"
             ),
-            (None, Some(scenario)) => ensure!(
-                scenarios.insert(scenario),
-                "{id}: duplicate deployment scenario"
-            ),
+            (None, Some(scenario)) => {
+                if let Some(subjects) = scenario.recipe_subjects() {
+                    ensure!(
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                            && id != "semconv"
+                            && id != "embedded-ui",
+                        "{id}: invalid recipe ID"
+                    );
+                    ensure!(
+                        !check.focused_only
+                            && check.roles.is_empty()
+                            && check.components.len() == subjects.len()
+                            && subjects
+                                .iter()
+                                .all(|urn| check.components.iter().any(|c| c == urn)),
+                        "{id}: expected components {subjects:?} for {scenario:?}"
+                    );
+                } else {
+                    ensure!(
+                        scenarios.insert(scenario),
+                        "{id}: duplicate deployment scenario"
+                    );
+                }
+            }
             _ => anyhow::bail!("{id}: specify a scenario or an inherited deployment gap"),
         }
     }
@@ -166,6 +216,9 @@ pub struct Observations {
     /// Measured outcomes for successful deployments, keyed by check ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_details: BTreeMap<String, String>,
+    /// Phase results and optional diagnostics keyed by YAML check ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experiments: BTreeMap<String, experiment::Evidence>,
     /// Diagnostics keyed by failed check ID.
     #[serde(default)]
     pub check_errors: BTreeMap<String, String>,
@@ -206,6 +259,9 @@ pub struct ComponentReport {
     /// Measured outcomes for the selected behavior checks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub check_details: BTreeMap<String, String>,
+    /// Phase results and optional diagnostics keyed by YAML check ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub experiments: BTreeMap<String, experiment::Evidence>,
     /// Diagnostics keyed by failed check ID.
     pub check_errors: BTreeMap<String, String>,
     /// Inherited gaps applicable to this component.
@@ -229,5 +285,23 @@ impl ComponentReport {
             findings.push(format!("released-inputs: {error}"));
         }
         findings
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    /// Scenario: an author registers a second workload for an existing scenario.
+    /// Guarantees: a new ID is allowed only for the same subjects and cannot overwrite another case.
+    #[test]
+    fn recipe_variants_keep_their_own_evidence() -> Result<()> {
+        let first = "retry-recovery: {scenario: retry-recovery, components: ['urn:otel:processor:retry'], contract: recover, method: observe, source: retry.rs}\n";
+        let second = first.replacen("retry-recovery", "retry-repeated", 1);
+        assert_eq!(parse_catalog(&format!("{first}{second}"))?.len(), 2);
+        assert!(parse_catalog(&first.repeat(2)).is_err());
+        assert!(parse_catalog(&second.replace("processor:retry", "processor:batch")).is_err());
+        assert!(parse_catalog(&second.replace("retry-repeated", "../retry")).is_err());
+        Ok(())
     }
 }

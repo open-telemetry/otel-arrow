@@ -6,6 +6,8 @@ From `rust/otap-dataflow`, run the candidate on your working tree:
 cargo xtask conformance --open
 cargo xtask conformance --check semconv
 cargo xtask conformance --check retry-recovery
+cargo xtask conformance --check wire-fidelity
+cargo xtask conformance --check backpressure-fanout
 cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
@@ -220,6 +222,39 @@ timing and operator migration instructions in the change.
 [release60]: https://github.com/open-telemetry/otel-arrow/tree/c9d3a4d507c7a2aced1148eb9a6eca9cf34b5981/rust/otap-dataflow/configs
 [release66]: https://github.com/open-telemetry/otel-arrow/tree/c65b8c8195258da5eb0742c939e641b07dc9dccf/rust/otap-dataflow/configs
 
+### YAML behavior checks
+
+Use `--check ID` to isolate any of the following deployments. Each also
+runs in the full suite and under `--component` for the listed subjects.
+The [scenario guide](../../crates/conformance/scenarios/README.md) explains
+the observations and how to add a new workload using only YAML.
+
+Read the report in three parts. `establish` shows whether the deployment
+reached the required conditions, `expect` shows which promises held, and
+`observe` gives optional diagnostic readings. An unmet condition is
+**inconclusive**. A witnessed violation is **failed**, even if it happened
+before the intended condition was reached. Both produce a nonzero exit.
+Unreached rules stay **unexercised**. A diagnostic value never decides
+the result.
+
+The HTML report opens the evidence for blocking findings. To inspect the
+same data programmatically, use `--metrics target/report.json` and look
+under `experiments[check_id]`. Each entry contains `verdict`, `establish`,
+`expect` and `observe`. Rules carry a phase, target where applicable and
+status. Diagnostic values are counts or milliseconds, with `null` for an
+unavailable sample. The [type router example](../../crates/conformance/scenarios/README.md#example-with-the-type-router)
+shows how the same queue can provide evidence of a backlog and a diagnostic
+depth reading.
+
+| Check ID | Subjects | Required observation |
+| --- | --- | --- |
+| `wire-fidelity` | OTAP exporter and receiver | Structured logs survive the gRPC hop with their IDs, typed values, ordered arrays, attributes, resource and scope. |
+| `backpressure-fanout` | Fan-out | One destination stalls. Admission pauses at the configured limit, control traffic progresses and both destinations recover every ID. |
+| `backpressure-content-router` | Content router | The matching route fills while the default stays idle. Pending logs resume without an upstream refusal. |
+| `backpressure-type-router` | Type router | The logs route fills while the metrics route stays idle. Pending logs resume without an upstream refusal. |
+| `retry-recovery` | Retry | A transient refusal is recovered with no client resend. |
+| `finite-id-drain` | Batch and durable buffer | Every ID from a buffered partial batch reaches the sink once during graceful shutdown. |
+
 ### Retry recovery
 
 The [retry recipe](../../crates/conformance/scenarios/retry-recovery.yaml)
@@ -240,7 +275,9 @@ component checks. The full suite runs the same recovery experiment.
 | `services` | Start a private loopback backend. Its response sequence for each log is HTTP 503 followed by 200. |
 | `pipeline` | Render `{{ input_address }}` and `{{ backend.url }}` in a DFE pipeline connecting an OTLP receiver, the retry processor and an OTLP HTTP exporter. |
 | `traffic` | Send each uniquely marked log once, with client retries disabled. Wait for downstream acknowledgement before sending the next log. |
+| `establish` | Confirm the backend recorded the initial transient refusal. |
 | `expect` | Compare the decoded logs across attempts, verify the response sequence and check that the processor scheduled retries and recovered messages for the logs signal. |
+| `observe` | Record the total number of export requests for diagnosis. |
 
 The runner takes a counter baseline before sending traffic. After recovery it
 shuts down the pipeline and counts all attempts, including late duplicates.
@@ -261,5 +298,5 @@ each ID arrived exactly once in any order, and checks that the observer
 still delivers. This covers graceful shutdown of a partial batch. Crash
 recovery needs a separate scenario.
 
-Run it with either `--component urn:otel:processor:batch` or
+Run it with `--check finite-id-drain`, `--component urn:otel:processor:batch`,
 `--component urn:otel:processor:durable_buffer`, or as part of the full suite.

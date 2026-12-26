@@ -111,6 +111,12 @@ pub(super) fn component(
     let mut report: ComponentReport = serde_json::from_slice(
         &fs::read(&path).context("component scenario did not produce a report")?,
     )?;
+    evidence::verify_experiments(
+        root,
+        &otel_arrow_dfe_conformance_model::catalog()?,
+        &report.behavior_checks,
+        &report.experiments,
+    )?;
     if let Some(finding) = &mut report.finding
         && let Some(prerequisite) = coverage::fixture_prerequisite(root, urn)?
     {

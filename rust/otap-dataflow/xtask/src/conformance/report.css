@@ -228,6 +228,11 @@ tbody th {
   color: #165438;
 }
 
+.uncertain {
+  background: #fff1cf;
+  color: #784508;
+}
+
 .bad {
   background: #fbe8e5;
   color: #8a302a;
@@ -348,3 +353,15 @@ summary {
     color: inherit;
   }
 }
+
+.experiment {
+  margin: .35rem 0 .55rem;
+  padding: .55rem .8rem;
+  background: #f5f8fa;
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+}
+.experiment summary { font-size: .94rem; font-weight: 600; cursor: pointer; }
+.experiment table { margin-top: .5rem; background: white; }
+.experiment td:first-child { width: 21%; color: var(--muted); }
+.experiment td:last-child { width: 22%; font-variant-numeric: tabular-nums; }

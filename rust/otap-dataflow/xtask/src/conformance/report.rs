@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Presentation of evaluated evidence. Renderers only borrow the result.
-use super::{DOCS, coverage, html};
+use super::{DOCS, coverage, experiment, html};
 use crate::semconv::RegistrySummary;
 use anyhow::{Result, ensure};
 use otel_arrow_dfe_conformance_model::{
     Catalog, ComponentReport, Observations, Operation, OperationOutcome, Rollout,
+    experiment::{Evidence, Status},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -64,9 +65,21 @@ struct Check<'a> {
     registry: Option<&'a RegistrySummary>,
 }
 
+/// Give an unmet operating condition its own label in the findings list.
+fn finding(problem: &str, experiments: &BTreeMap<String, Evidence>) -> String {
+    let verdict = problem
+        .split_once(": ")
+        .and_then(|(id, _)| experiments.get(id));
+    if verdict.is_some_and(|e| e.verdict == Status::Inconclusive) {
+        format!("INCONCLUSIVE {problem}")
+    } else {
+        format!("FAIL {problem}")
+    }
+}
+
 pub(super) fn print_component(report: &ComponentReport) {
     for problem in report.blocking_findings() {
-        println!("FAIL {problem}");
+        println!("{}", finding(&problem, &report.experiments));
     }
     println!(
         "Component {}\nFactory configuration preflight: {}",
@@ -97,7 +110,14 @@ pub(super) fn print_component(report: &ComponentReport) {
         println!("Controller extension: startup validation only");
     }
     for (id, passed) in &report.behavior_checks {
-        println!("{id}: {}", if *passed { "passed" } else { "failed" });
+        let proof = report.experiments.get(id);
+        let verdict = proof.map_or(if *passed { "passed" } else { "failed" }, |e| {
+            e.verdict.label()
+        });
+        println!("{id}: {verdict}");
+        if let Some(proof) = proof {
+            print!("{}", experiment::terminal(proof));
+        }
         if let Some(detail) = report.check_details.get(id) {
             println!("  {detail}");
         }
@@ -133,6 +153,13 @@ impl Report<'_> {
                 gap: contract.gap.as_ref(),
                 status: if contract.gap.is_some() {
                     "not yet validated in deployment"
+                } else if self
+                    .observed
+                    .experiments
+                    .get(id)
+                    .is_some_and(|e| e.verdict == Status::Inconclusive)
+                {
+                    "inconclusive"
                 } else if self.observed.checks.get(id) == Some(&false) {
                     "failed"
                 } else if !self.observed.checks.contains_key(id) {
@@ -169,13 +196,16 @@ impl Report<'_> {
         let passed = self.blocking_findings.is_empty();
         let mut summary = String::new();
         for problem in &self.blocking_findings {
-            writeln!(summary, "FAIL {problem}")?;
+            writeln!(summary, "{}", finding(problem, &self.observed.experiments))?;
         }
         summary.push_str("\n## Conformance checks\n\n");
         for check in &checks {
             writeln!(summary, "- **{}** {}", check.status, check.name)?;
             if let Some(detail) = check.detail {
                 writeln!(summary, "  - {detail}")?;
+            }
+            if let Some(proof) = self.observed.experiments.get(check.name) {
+                summary.push_str(&experiment::terminal(proof));
             }
             if let Some(registry) = check.registry {
                 writeln!(summary, "  - {registry}")?;
@@ -277,7 +307,7 @@ impl Report<'_> {
                 path,
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "commit": self.commit, "seed_results": self.observed.checks, "checks": checks, "ui_signals": self.observed.ui_signals, "coverage": self.coverage,
-                    "rollouts": self.observed.rollouts,
+                    "rollouts": self.observed.rollouts, "experiments": self.observed.experiments,
                     "blocking_findings": self.blocking_findings, "elapsed_seconds": self.elapsed_seconds,
                 }))?,
             )?;
@@ -298,7 +328,7 @@ impl Report<'_> {
                 path,
                 open,
                 root,
-                minijinja::context!(commit => self.commit, passed, issues, finding_count => self.blocking_findings.len(), dashboard => html::DashboardRows::from(self.observed.ui_signals.as_slice()), checks, coverage => self.coverage, groups, elapsed, base, follow_up, support),
+                minijinja::context!(commit => self.commit, passed, issues, finding_count => self.blocking_findings.len(), dashboard => html::DashboardRows::from(self.observed.ui_signals.as_slice()), experiments => experiment::rows(&self.observed.experiments), checks, coverage => self.coverage, groups, elapsed, base, follow_up, support),
             )?;
         }
         ensure!(
