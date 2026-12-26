@@ -1216,6 +1216,7 @@ fn register_runtime_instance(
         RuntimeInstanceRecord {
             coordinator_owner: None,
             control_sender: Some(control_sender),
+            drain_deadline: None,
             context_bindings,
             startup_ready: Arc::new(AtomicBool::new(false)),
             lifecycle,
@@ -1244,6 +1245,7 @@ fn register_runtime_instance_with_sender(
         RuntimeInstanceRecord {
             coordinator_owner: None,
             control_sender: Some(control_sender),
+            drain_deadline: None,
             context_bindings,
             startup_ready: Arc::new(AtomicBool::new(false)),
             lifecycle,
@@ -13959,4 +13961,339 @@ async fn global_shutdown_retries_late_observability_with_its_phase_deadline() {
     };
     assert_eq!(Some(actual), deadline);
     assert!(runtime.take_runtime_error().is_none());
+}
+
+/// Scenario: a producer is still active when its global shutdown completion grace expires.
+/// Guarantees: both run modes wake with an error and flush observability despite the stalled producer.
+#[test]
+fn global_shutdown_releases_stalled_producer_waits() {
+    for parked in [true, false] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        let (sender, _rx) = notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            key.clone(),
+            sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let guard = runtime.hold_controller_telemetry();
+        let obs_key = deployed_key(
+            SYSTEM_PIPELINE_GROUP_ID,
+            SYSTEM_OBSERVABILITY_PIPELINE_ID,
+            1,
+            0,
+        );
+        let (obs_sender, obs_rx) = deadline_notifying_admin_sender();
+        register_runtime_instance_with_sender(
+            &runtime,
+            obs_key.clone(),
+            obs_sender,
+            RuntimeInstanceLifecycle::Active,
+        );
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        {
+            let mut state = runtime.state.lock().expect("state");
+            state.producer_drain_wait_started = Some(started_tx);
+            state.global_shutdown_deadline =
+                Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+        }
+        let (started, released, retry, handoff, flush, still_active) = thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                if parked {
+                    runtime.wait_until_global_shutdown_drains_or_released();
+                } else {
+                    runtime.wait_until_all_producer_instances_exit();
+                }
+                let _ = done_tx.send(());
+            });
+            let started = started_rx.recv_timeout(Duration::from_secs(30));
+            runtime.request_shutdown_all(60).expect("dispatch shutdown");
+            let released = done_rx.recv_timeout(Duration::from_secs(30));
+            let retry = runtime.can_retry_observability_shutdown();
+            let handoff = Instant::now();
+            drop(guard);
+            let flush = obs_rx.recv_timeout(Duration::from_secs(30));
+            runtime.note_instance_exit(obs_key, RuntimeInstanceExit::Success);
+            let still_active = !runtime.all_instances_exited();
+            runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+            waiter.join().expect("controller waiter");
+            (started, released, retry, handoff, flush, still_active)
+        });
+        assert!(runtime.wait_for_global_shutdown_completion());
+        started.expect("controller entered the producer wait");
+        released.expect("completion timeout must wake the controller");
+        assert!(retry, "a stalled producer must not prevent a handoff retry");
+        assert!(flush.expect("observability must flush").1 >= handoff + Duration::from_secs(60));
+        assert!(still_active);
+        assert!(
+            runtime
+                .take_runtime_error()
+                .expect("timeout error")
+                .to_string()
+                .contains("timed out")
+        );
+    }
+}
+
+/// Scenario: observability's full queue rejects shutdown until after its completion grace.
+/// Guarantees: the final wait is released and a retry reuses the expired deadline without replacing the first error.
+#[test]
+fn global_shutdown_bounds_stalled_observability_and_preserves_first_error() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key(
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        0,
+        0,
+    );
+    let (sender, mut queue) = runtime_ctrl_msg_channel::<()>(1);
+    sender
+        .try_send(RuntimeControlMsg::CancelTimer { node_id: 0 })
+        .expect("fill queue");
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        Arc::new(sender),
+        RuntimeInstanceLifecycle::Active,
+    );
+    let deadline = Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE;
+    {
+        let mut state = runtime.state.lock().expect("state");
+        state.observability_shutdown_deadline = Some(deadline);
+        state.first_error = Some("initiating failure".into());
+    }
+    runtime.request_shutdown_all(60).expect("shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::CancelTimer { .. })
+    ));
+    assert!(runtime.state.lock().expect("state").instance_wait_released);
+    runtime.request_shutdown_all(120).expect("repeat shutdown");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(RuntimeControlMsg::Shutdown { deadline: actual, .. }) if actual == deadline
+    ));
+    let state = runtime.state.lock().expect("state");
+    assert_eq!(state.observability_shutdown_deadline, Some(deadline));
+    assert_eq!(state.first_error.as_deref(), Some("initiating failure"));
+    drop(state);
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+}
+
+/// Scenario: global shutdown snapshots an instance while a rollout is sending its stop.
+/// Guarantees: only a rejected rollout hands dispatch to global shutdown, using the global deadline.
+#[test]
+fn global_shutdown_racing_rollout_dispatch_claims_sender_once() {
+    struct OverlappingSender {
+        runtime: std::sync::Weak<ControllerRuntime<()>>,
+        reject: bool,
+        calls: std_mpsc::Sender<(String, Instant)>,
+    }
+    impl PipelineAdminSender for OverlappingSender {
+        fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), EngineError> {
+            self.calls.send((reason.clone(), deadline)).unwrap();
+            if reason == "rollout" {
+                self.runtime
+                    .upgrade()
+                    .unwrap()
+                    .request_shutdown_all(60)
+                    .unwrap();
+                if self.reject {
+                    return Err(EngineError::RuntimeMsgError {
+                        error: "rollout rejected".into(),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+    for reject in [false, true] {
+        let runtime = test_runtime(&empty_engine_config());
+        let key = deployed_key("g1", "p1", 0, 0);
+        let (calls, received) = std_mpsc::channel();
+        register_runtime_instance_with_sender(
+            &runtime,
+            key.clone(),
+            Arc::new(OverlappingSender {
+                runtime: Arc::downgrade(&runtime),
+                reject,
+                calls,
+            }),
+            RuntimeInstanceLifecycle::Active,
+        );
+        let result = runtime.request_instance_shutdown(&key, 300, "rollout");
+        runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+        assert!(runtime.wait_for_global_shutdown_completion());
+        assert_eq!(result.is_err(), reject);
+        assert_eq!(received.try_recv().unwrap().0, "rollout");
+        if reject {
+            let global = runtime
+                .state
+                .lock()
+                .unwrap()
+                .global_shutdown_deadline
+                .unwrap();
+            assert_eq!(
+                received.try_recv().unwrap(),
+                ("global shutdown".into(), global)
+            );
+        }
+        assert!(received.try_recv().is_err(), "duplicate stop");
+    }
+}
+
+/// Scenario: a rollout has already sent a longer drain when global shutdown begins.
+/// Guarantees: the controller honors the accepted drain without extending the budget of unrelated producers.
+#[test]
+fn global_shutdown_honors_an_existing_rollout_drain() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    let (sender, received) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let other = deployed_key("g1", "p2", 0, 0);
+    let (peer_sender, peer_received) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        other.clone(),
+        peer_sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime
+        .request_instance_shutdown(&key, 300, "rollout")
+        .unwrap();
+    let (_, accepted) = received.try_recv().expect("rollout drain sent");
+    let (started, waiting) = std_mpsc::channel();
+    runtime.state.lock().unwrap().shutdown_exit_wait_started = Some(started);
+    runtime.request_shutdown_all(60).expect("global dispatch");
+    let observed = waiting.recv_timeout(Duration::from_secs(30));
+    let (_, peer_deadline) = peer_received.try_recv().expect("other producer signaled");
+    runtime.note_instance_exit(key.clone(), RuntimeInstanceExit::Success);
+    runtime.note_instance_exit(other, RuntimeInstanceExit::Success);
+    assert!(runtime.wait_for_global_shutdown_completion());
+    assert_eq!(
+        observed.expect("coordinator started waiting"),
+        (key, pipeline_shutdown_completion_deadline(accepted))
+    );
+    assert!(received.try_recv().is_err(), "no second drain");
+    assert_eq!(
+        runtime.state.lock().unwrap().global_shutdown_deadline,
+        Some(peer_deadline)
+    );
+    assert!(peer_deadline < accepted);
+    assert!(runtime.take_runtime_error().is_none());
+}
+
+/// Scenario: a shutdown coordinator fails before it can retry a backpressured producer.
+/// Guarantees: the controller itself retries with the original deadline and waits for the producer's exit.
+#[test]
+fn global_shutdown_waiter_recovers_an_undelivered_shutdown() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    let (sender, received) = deadline_notifying_admin_sender();
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    {
+        let mut state = runtime.state.lock().unwrap();
+        state.global_shutdown_requested = true;
+        state.global_shutdown_deadline = Some(deadline);
+        let sender = state.take_shutdown_sender(&key).unwrap();
+        _ = state.shutdown_retries.insert(key.clone(), sender);
+    }
+    let observed = thread::scope(|scope| {
+        let waiter = scope.spawn(|| runtime.wait_until_global_shutdown_drains_or_released());
+        let observed = received.recv_timeout(Duration::from_secs(30));
+        runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+        waiter.join().unwrap();
+        observed
+    });
+    assert_eq!(observed.expect("fallback dispatch").1, deadline);
+    assert!(runtime.all_instances_exited());
+    assert!(!runtime.state.lock().unwrap().instance_wait_released);
+}
+
+/// Scenario: an earlier rollout failed to deliver its long drain before global shutdown.
+/// Guarantees: the failed send does not extend shutdown, even if no coordinator is available.
+#[test]
+fn global_shutdown_does_not_wait_for_a_rejected_rollout_drain() {
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key("g1", "p1", 0, 0);
+    let (sender, _calls) = retrying_admin_sender(1);
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        sender,
+        RuntimeInstanceLifecycle::Active,
+    );
+    let error = runtime
+        .request_instance_shutdown(&key, 300, "rollout")
+        .expect_err("rollout send rejected");
+    assert!(error.contains("simulated send failure"), "{error}");
+    {
+        let mut state = runtime.state.lock().unwrap();
+        state.global_shutdown_requested = true;
+        state.global_shutdown_deadline = Some(Instant::now() - PIPELINE_SHUTDOWN_COMPLETION_GRACE);
+        state.first_error = Some("coordinator unavailable".into());
+        assert!(state.producer_completion_deadline().unwrap() <= Instant::now());
+    }
+    runtime.wait_until_global_shutdown_drains_or_released();
+    assert!(runtime.state.lock().unwrap().instance_wait_released);
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(
+        runtime
+            .take_runtime_error()
+            .unwrap()
+            .to_string()
+            .contains("coordinator unavailable")
+    );
+}
+
+/// Scenario: the asynchronous coordinator panics during observability dispatch.
+/// Guarantees: shutdown reports the panic and releases both completion and instance waiters.
+#[test]
+fn global_shutdown_coordinator_panic_releases_waiters() {
+    struct PanickingSender;
+    impl PipelineAdminSender for PanickingSender {
+        fn try_send_shutdown(&self, _: Instant, _: String) -> Result<(), EngineError> {
+            panic!("injected dispatch failure")
+        }
+    }
+    let runtime = test_runtime(&empty_engine_config());
+    let key = deployed_key(
+        SYSTEM_PIPELINE_GROUP_ID,
+        SYSTEM_OBSERVABILITY_PIPELINE_ID,
+        0,
+        0,
+    );
+    register_runtime_instance_with_sender(
+        &runtime,
+        key.clone(),
+        Arc::new(PanickingSender),
+        RuntimeInstanceLifecycle::Active,
+    );
+    runtime.request_shutdown_all(60).expect("dispatch");
+    assert!(runtime.wait_for_global_shutdown_completion());
+    let released = runtime.state.lock().unwrap().instance_wait_released;
+    runtime.note_instance_exit(key, RuntimeInstanceExit::Success);
+    assert!(released);
+    assert!(
+        runtime
+            .take_runtime_error()
+            .unwrap()
+            .to_string()
+            .contains("coordinator panicked")
+    );
 }

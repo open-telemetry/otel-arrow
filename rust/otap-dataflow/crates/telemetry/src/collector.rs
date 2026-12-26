@@ -251,32 +251,13 @@ impl InternalCollector {
                 biased;
 
                 _ = cancel.cancelled() => {
-                    // Queue the exclusive shutdown gate while continuing to
-                    // consume. A reliable sender may already hold a read guard
-                    // while blocked on a full channel; consuming lets that send
-                    // complete and release its guard instead of deadlocking the
-                    // final drain.
-                    let shutdown_guard = self.shutdown_gate.clone().write_owned();
-                    tokio::pin!(shutdown_guard);
-                    let _shutdown_guard = loop {
-                        tokio::select! {
-                            biased;
-
-                            guard = &mut shutdown_guard => break guard,
-                            message = self.metrics_receiver.recv_async() => {
-                                match message {
-                                    Ok(message) => self.collect_message(message),
-                                    Err(_) => break shutdown_guard.await,
-                                }
-                            }
-                        }
-                    };
+                    // Close admission, then drain queued and pending flume sends
+                    // before publishing Stopped so accepted barriers get their ack.
+                    let _shutdown_guard = self.shutdown_gate.write().await;
+                    self.drain_pending();
                     let _ = self
                         .collector_status
                         .send_replace(MetricsCollectorStatus::Stopped);
-                    // Preserve snapshots already queued before shutdown so a final
-                    // registry drain can export them.
-                    self.drain_pending();
                     Ok(())
                 }
                 res = self.collection_loop() => {
@@ -308,6 +289,7 @@ mod tests {
     use crate::registry::MetricSetKey;
     use std::collections::HashMap;
     use std::fmt::Debug;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     // --- Test-only mock metric/attributes definitions (no pipeline required) ---
@@ -893,7 +875,34 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// Scenario: a flush is suspended after queuing its barrier, before the collector runs.
+    /// Guarantees: cancellation drains and acknowledges the barrier without another flush poll.
+    #[tokio::test(start_paused = true)]
+    async fn test_cancellation_drains_suspended_flush() {
+        let (collector, reporter) =
+            InternalCollector::new(&create_test_config(10), create_test_registry());
+        let collector = Arc::new(collector);
+        let cancel = CancellationToken::new();
+        let run = collector.clone().run(cancel.clone());
+        let mut flush = std::pin::pin!(reporter.flush());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(collector.metrics_receiver.len(), 1);
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("shutdown must not wait for the flush caller")
+            .expect("collector should stop cleanly");
+        flush
+            .await
+            .expect("the final drain must acknowledge the barrier");
+    }
+
+    /// Scenario: a reliable snapshot and flush are suspended behind a full channel.
+    /// Guarantees: shutdown drains both snapshots and acknowledges the flush without
+    /// polling either producer, then rejects new reports.
+    #[tokio::test(start_paused = true)]
     async fn test_cancellation_unblocks_reliable_sender_waiting_on_full_channel() {
         let mut config = create_test_config(10);
         config.reporting_channel_size = 1;
@@ -905,89 +914,43 @@ mod tests {
         let collector = Arc::new(collector);
 
         let cancel = CancellationToken::new();
-        let collector_task = tokio::spawn(collector.clone().run(cancel.clone()));
-        // The collector reads the registry when its loop starts. Wait until it is
-        // idle on the channel before blocking the registry.
-        reporter
-            .flush()
-            .await
-            .expect("collector should acknowledge the startup flush");
-
-        // Hold the registry lock after the collector dequeues the first
-        // snapshot. The second snapshot then fills the channel and the third,
-        // reliable send holds the shutdown read gate while waiting for room.
-        let locked_registry = telemetry_registry.clone();
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let lock_thread = std::thread::spawn(move || {
-            let _registry_guard = locked_registry.registry.lock();
-            locked_tx.send(()).expect("lock notification receiver");
-            release_rx.recv().expect("lock release sender");
-        });
-        locked_rx.recv().expect("registry lock thread should start");
-
-        reporter
-            .try_report_snapshot(create_test_snapshot(
-                key,
-                vec![MetricValue::from(1u64), MetricValue::from(1u64)],
-            ))
-            .expect("first snapshot should fit");
-        while !collector.metrics_receiver.is_empty() {
-            tokio::task::yield_now().await;
-        }
-        reporter
-            .try_report_snapshot(create_test_snapshot(
-                key,
-                vec![MetricValue::from(2u64), MetricValue::from(2u64)],
-            ))
-            .expect("second snapshot should fill the channel");
-
-        let reliable_reporter = reporter.clone();
-        let reliable_task = tokio::spawn(async move {
-            reliable_reporter
-                .report_snapshot_reliably(create_test_snapshot(
-                    key,
-                    vec![MetricValue::from(3u64), MetricValue::from(3u64)],
-                ))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !reliable_task.is_finished(),
-            "reliable send should be waiting on the full channel"
+        let run = collector.clone().run(cancel.clone());
+        // Constructing `run` opens admission; leave it unpolled until cancellation.
+        let snapshot = |value: u64| create_test_snapshot(key, vec![MetricValue::from(value); 2]);
+        assert_eq!(
+            reporter
+                .try_report_snapshot_with_outcome(snapshot(2))
+                .unwrap(),
+            crate::reporter::ReportOutcome::Sent
         );
+        let mut reliable = std::pin::pin!(reporter.report_snapshot_reliably(snapshot(3)));
+        let mut flush = std::pin::pin!(reporter.flush());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(reliable.as_mut().poll(&mut cx).is_pending());
+        assert!(flush.as_mut().poll(&mut cx).is_pending());
 
         cancel.cancel();
-        release_tx
-            .send(())
-            .expect("registry lock thread should wait");
-        let outcome = tokio::time::timeout(Duration::from_secs(1), reliable_task)
+        tokio::time::timeout(Duration::from_secs(10), run)
             .await
-            .expect("reliable send must not deadlock collector cancellation")
-            .expect("reliable task should join")
-            .expect("in-flight reliable snapshot should be accepted");
-        assert_eq!(outcome, crate::reporter::ReportOutcome::Sent);
-        tokio::time::timeout(Duration::from_secs(1), collector_task)
-            .await
-            .expect("collector cancellation must not deadlock")
-            .expect("collector task should join")
+            .expect("shutdown must not wait for suspended senders")
             .expect("collector should stop cleanly");
+        assert_eq!(
+            reliable
+                .await
+                .expect("in-flight snapshot should be accepted"),
+            crate::reporter::ReportOutcome::Sent
+        );
+        flush.await.expect("queued barrier should be acknowledged");
 
         let batch = telemetry_registry.drain_metric_export_batch();
+        assert_eq!(batch.metric_sets.len(), 1);
         assert_eq!(
             batch.metric_sets[0].values,
-            vec![MetricValue::from(6u64), MetricValue::from(6u64)]
+            vec![MetricValue::from(5u64); 2]
         );
         let error = reporter
-            .try_report_snapshot(create_test_snapshot(
-                key,
-                vec![MetricValue::from(4u64), MetricValue::from(4u64)],
-            ))
+            .try_report_snapshot(snapshot(4))
             .expect_err("non-blocking sends must be rejected after the final drain");
         assert!(matches!(error, Error::MetricsCollectorNotRunning));
-
-        lock_thread
-            .join()
-            .expect("registry lock thread should join");
     }
 }
