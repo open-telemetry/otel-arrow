@@ -115,6 +115,20 @@ Every implementation must fit the OTAP Dataflow Engine:
 Matching or learning from an existing implementation is not enough. The result
 must also behave correctly inside OTAP.
 
+### Plan conformance coverage
+
+For a new receiver, processor, exporter or pipeline extension, choose a
+configuration change whose effect an operator can observe. Write a
+[live fixture](../../crates/conformance/fixtures/README.md#add-or-update-coverage)
+that distinguishes the original behavior from the changed behavior and
+shows what happens after removal. Controller extensions have startup checks.
+
+Use a [behavior scenario](../../crates/conformance/scenarios/README.md) when
+the promise depends on a workload or failure. For example, adding a retry
+processor exercises its lifecycle. To demonstrate recovery, have the backend
+refuse the first attempt and verify that the same log arrives without a
+client resend.
+
 ## Development Note and PR Strategy
 
 Each component using either approach must keep a short development note, for
@@ -152,6 +166,9 @@ A component is ready for its declared scope when:
 - compatibility expectations or user-facing behavior are explicit
 - unsupported behavior and intentional divergences are documented and tested
 - the relevant compatibility or scenario tests pass
+- for pipeline components, the development note records the
+  [focused run](../conformance/README.md#checking-one-component) and any
+  missing prerequisites or behavior the scenarios leave untested
 - the OTAP integration contract is defined, including runtime behavior, live
   reconfiguration, component composition, and telemetry
 - robustness and performance are acceptable for the intended use

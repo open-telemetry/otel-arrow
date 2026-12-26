@@ -1,6 +1,14 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# The router used to pause admission only when every output was full.
+# With the metrics queue still writable, it could refuse logs bound for
+# a full logs queue. Sending only logs reproduces that imbalance.
+# https://github.com/open-telemetry/otel-arrow/pull/4536
+#
+# Scenario: The logs destination holds its reply while metrics stays available.
+# Guarantees: The router pauses admission, keeps handling control messages
+# and delivers every log once on the logs route after release.
 services:
   healthy: {kind: otlp-http}
   slow: {kind: otlp-http, behavior: hold-response}
@@ -38,6 +46,9 @@ pipeline:
     - {from: 'subject["metrics"]', to: healthy}
     - {from: 'subject["logs"]', to: slow}
 
+# Send only logs so the metrics queue stays empty. The runner alternates
+# receivers within one wave. Keep concurrency equal to records and choose
+# a count above one queue's capacity but within the combined input capacity.
 traffic:
   protocol: otlp-http
   signal: logs
@@ -45,6 +56,8 @@ traffic:
   concurrency: 8
   client_retries: false
 
+# The logs queue must fill behind a held export with more input waiting.
+# Without the backlog, a quiet router could look like a throttled one.
 establish:
   saturated:
     - {kind: response-held, service: slow}
@@ -52,18 +65,23 @@ establish:
     - {kind: route-full, node: slow}
 
 expect:
+  # An idle, writable metrics route must not cause the router to accept more
+  # logs. Input requests stay pending while control messages advance.
   saturated:
     - {kind: route-idle, node: healthy}
     - {kind: admission-paused, node: subject}
     - {kind: control-responsive, node: subject}
     - {kind: no-upstream-nack}
     - {kind: no-premature-ack}
+  # Release the held reply and account for every ID on the logs route alone.
   recovered:
     - {kind: all-inputs-acknowledged}
     - {kind: admission-resumed, node: subject}
     - {kind: accepted-records, service: slow, delivery: exactly-once}
     - {kind: accepted-records, service: healthy, delivery: none}
 
+# Once a backlog exists, its exact size can vary. Record it and the time
+# from release to acknowledgement for diagnosis only.
 observe:
   saturated:
     - {kind: queue-depth, node: subject}

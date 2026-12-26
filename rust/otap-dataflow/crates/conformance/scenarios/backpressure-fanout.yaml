@@ -1,6 +1,13 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# Fan-out used to reject new data at its in-flight limit. Ingress could
+# silently lose a log if it never retried. Keep client retries disabled.
+# https://github.com/open-telemetry/otel-arrow/pull/2225
+#
+# Scenario: One destination holds its reply while the other accepts logs.
+# Guarantees: Fan-out pauses admission while control messages advance.
+# By the end of the run each destination has received every ID exactly once.
 services:
   healthy: {kind: otlp-http}
   slow: {kind: otlp-http, behavior: hold-response}
@@ -20,6 +27,7 @@ pipeline:
       outputs: [healthy, slow]
       config:
         mode: parallel
+        # Each log occupies a slot until both destinations acknowledge it.
         await_ack: all
         max_inflight: 2
         destinations:
@@ -36,6 +44,8 @@ pipeline:
     - {from: 'subject["healthy"]', to: healthy}
     - {from: 'subject["slow"]', to: slow}
 
+# Send one concurrent wave of distinct logs without client retries. Keep
+# concurrency equal to records and max_inflight < records <= pdata capacity.
 traffic:
   protocol: otlp-http
   signal: logs
@@ -43,6 +53,8 @@ traffic:
   concurrency: 8
   client_retries: false
 
+# Fill every in-flight slot with input still waiting. If you change
+# max_inflight, update the expected active count below to match.
 establish:
   saturated:
     - {kind: response-held, service: slow}
@@ -50,6 +62,8 @@ establish:
     - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 2}
 
 expect:
+  # The healthy destination must see traffic. While control messages advance,
+  # admission must stay paused and input requests must remain pending.
   saturated:
     - {kind: metric-value, node: subject, name: processor.fanout.throttled, equals: 1}
     - {kind: route-progress, service: healthy}
@@ -57,6 +71,8 @@ expect:
     - {kind: control-responsive, node: subject}
     - {kind: no-upstream-nack}
     - {kind: no-premature-ack}
+  # The runner releases the held reply. Check both copies of every ID and
+  # verify that fan-out clears its in-flight and throttled state.
   recovered:
     - {kind: all-inputs-acknowledged}
     - {kind: admission-resumed, node: subject}
@@ -65,12 +81,15 @@ expect:
     - {kind: metric-value, node: subject, name: processor.fanout.active, equals: 0}
     - {kind: metric-value, node: subject, name: processor.fanout.throttled, equals: 0}
 
+# These readings help diagnose a stall without affecting the verdict.
 observe:
   saturated:
+    # A node reports its input queue. A service sees the HTTP requests.
     - {kind: queue-depth, node: subject}
     - {kind: queue-depth, node: slow}
     - {kind: admitted-records, node: subject}
     - {kind: pending-requests, service: slow}
   recovered:
+    # Time from releasing the slow reply until all inputs acknowledge.
     - {kind: recovery-duration}
     - {kind: queue-depth, node: subject}

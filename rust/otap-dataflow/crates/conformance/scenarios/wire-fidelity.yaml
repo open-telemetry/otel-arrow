@@ -1,9 +1,15 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# The only path between writer and reader is OTAP over loopback gRPC.
+# Map and array bodies could disappear during OTAP serialization. In-memory
+# tests skipped that step. Keep both body types and the gRPC hop.
+# https://github.com/open-telemetry/otel-arrow/pull/4218
+#
+# Scenario: Send structured OTLP logs through an OTAP exporter and receiver.
+# Guarantees: Each ID arrives once with its typed body and metadata intact.
 services:
   backend: {kind: otlp-http}
+
 pipeline:
   nodes:
     input:
@@ -25,10 +31,14 @@ pipeline:
     out:
       type: exporter:otlp_http
       config: {endpoint: '{{ backend.url }}', client_pool_size: 1, http: {}}
+  # The gap between writer and reader forces the logs across loopback gRPC.
   connections:
     - {from: input, to: writer}
     - {from: reader, to: out}
 
+# The runner sends one batch and adds each ID as a conformance.id attribute.
+# Give new cases unique IDs. YAML quoting matters because "19" must remain
+# a string while the number and boolean in the array retain their own types.
 traffic:
   protocol: otlp-http
   signal: logs
@@ -48,11 +58,15 @@ traffic:
           duration_ms: 42
           success: true
           tags: [production, frontend]
+
+# Wait for pipeline readiness before sending the batch.
 establish:
   ready:
     - {kind: pipeline-ready}
 
 expect:
+  # After shutdown, match logs by ID across all requests. Record and map key
+  # order may change, but array elements must stay in order.
   delivered:
     - {kind: all-inputs-acknowledged}
     - kind: record-fidelity
@@ -65,6 +79,7 @@ expect:
       service: backend
       delivery: exactly-once
 
+# Exporters may split the batch. Request count is diagnostic only.
 observe:
   delivered:
     - {kind: export-requests, service: backend}

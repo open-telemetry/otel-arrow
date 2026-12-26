@@ -206,8 +206,15 @@
     scrape_interval: 200ms
     scrape_timeout: 100ms
 
-# Scenario: Move the Syslog/CEF TCP listener to a new port.
-# Guarantees: The log arrives on each port. Retired ports refuse connections.
+# Adding or removing a receiver that declares context keys used to require
+# an engine restart. Changing a Kafka client ID left the declarations unchanged
+# and missed the regression. Keep the add and remove steps around the port change.
+# Reported in https://github.com/open-telemetry/otel-arrow/pull/4814#issuecomment-7050737097
+# Fixed in https://github.com/open-telemetry/otel-arrow/pull/4860
+#
+# Scenario: Add a Syslog/CEF TCP receiver, move its listener, then remove it.
+# Guarantees: Logs reach each active port, retired ports refuse connections
+# and the observer keeps serving on its original generation.
 - urn: urn:otel:receiver:syslog_cef
   probe:
     kind: pipeline-node

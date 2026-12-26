@@ -59,6 +59,17 @@ intent and the behavior that must not regress without reading its implementation
 Follow [Reliable tests](CONTRIBUTING.md#reliable-tests) when writing or changing
 tests, including its retry-free validation requirements.
 
+## Engine conformance
+
+For operator-visible changes, use the [contributor guide](CONTRIBUTING.md#engine-conformance)
+to select a check. From `rust/otap-dataflow`, run `cargo xtask conformance`
+with `--component FULL_URN` for one component, `--check ID` for one scenario,
+or `--base REF` for the full suite and a coverage comparison.
+
+Report which checks ran and which behaviors remain unverified. If a check
+fails, compare the expectation with the documented contract before editing
+the fixture. Explain any intentional change to that contract.
+
 ## Component naming conventions
 
 When adding a new component, keep public names consistent across the module,

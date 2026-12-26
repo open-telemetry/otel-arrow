@@ -1,6 +1,14 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
+# The router used to pause admission only when every output was full.
+# A full hit queue could therefore cause a matching log to be refused while
+# miss was idle. Filling both queues would hide the regression.
+# https://github.com/open-telemetry/otel-arrow/pull/4536
+#
+# Scenario: The hit destination holds its reply while miss stays available.
+# Guarantees: The router waits for space and delivers each matching log once
+# to hit without diverting it to the default output.
 services:
   healthy: {kind: otlp-http}
   slow: {kind: otlp-http, behavior: hold-response}
@@ -41,6 +49,9 @@ pipeline:
     - {from: 'subject["miss"]', to: healthy}
     - {from: 'subject["hit"]', to: slow}
 
+# The runner sets service.name to "pressure" on every log, selecting hit.
+# Send one wave with concurrency equal to records. It must exceed one
+# queue's capacity and fit within the two receivers' combined capacity.
 traffic:
   protocol: otlp-http
   signal: logs
@@ -48,6 +59,8 @@ traffic:
   concurrency: 8
   client_retries: false
 
+# Wait for a held export, a full hit queue and a backlog at the router.
+# Without the backlog, a quiet router could look like a throttled one.
 establish:
   saturated:
     - {kind: response-held, service: slow}
@@ -55,18 +68,23 @@ establish:
     - {kind: route-full, node: slow}
 
 expect:
+  # Even with space on miss, keep matching requests pending. Control messages
+  # must still advance while the router stops taking new logs.
   saturated:
     - {kind: route-idle, node: healthy}
     - {kind: admission-paused, node: subject}
     - {kind: control-responsive, node: subject}
     - {kind: no-upstream-nack}
     - {kind: no-premature-ack}
+  # After release, every request must succeed and only hit may receive logs.
   recovered:
     - {kind: all-inputs-acknowledged}
     - {kind: admission-resumed, node: subject}
     - {kind: accepted-records, service: slow, delivery: exactly-once}
     - {kind: accepted-records, service: healthy, delivery: none}
 
+# Queue depths and request counts help locate the backlog. Recovery duration
+# measures time from release to acknowledgement and has no pass threshold.
 observe:
   saturated:
     - {kind: queue-depth, node: subject}

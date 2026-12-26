@@ -1,9 +1,12 @@
 # Copyright The OpenTelemetry Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Ingress acknowledges admission. The sink must stay empty until shutdown.
+# Scenario: Shut down one pipeline with a partial batch still buffered.
+# Guarantees: Every admitted ID reaches the sink once through the durable
+# buffer and the independent observer keeps serving on its original generation.
 services:
   backend: {kind: otlp-http}
+
 pipeline:
   policies:
     telemetry: {runtime_metrics: detailed}
@@ -31,23 +34,34 @@ pipeline:
     - {from: input, to: batch}
     - {from: batch, to: buffer}
     - {from: buffer, to: out}
+
+# Keep the number of distinct logs below min_size and the batch timer long
+# enough that only shutdown should flush them.
 traffic:
   protocol: otlp-http
   signal: logs
   records: 7
   client_retries: false
+
+# Ingress acknowledges admission before delivery. Wait for the batch input
+# counter to confirm it consumed every log before requesting shutdown.
 establish:
   before_shutdown:
     - {kind: admitted-records, node: batch, count: all}
 
 expect:
+  # An early export would bypass the partial-batch drain we want to test.
   before_shutdown:
     - {kind: accepted-records, service: backend, delivery: none}
+  # Stop only this pipeline. Compare IDs, including duplicates, and send
+  # a fresh marker through the observer.
   after_shutdown:
     - {kind: shutdown-completed}
     - {kind: accepted-records, service: backend, delivery: exactly-once}
     - {kind: observer-continuity}
 
+# Use the measured admission count, shutdown time and request count to
+# diagnose failures. The delivery assertion counts IDs across all requests.
 observe:
   before_shutdown:
     - {kind: admitted-records, node: batch}
