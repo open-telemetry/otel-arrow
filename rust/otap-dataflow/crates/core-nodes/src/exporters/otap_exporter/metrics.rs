@@ -5,15 +5,13 @@
 
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
-use otel_arrow_dfe_otap::metrics::ExporterExportMetrics;
+use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::StatusCode;
-use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
-use std::time::Duration;
 use tonic::{Code, Status};
 
 /// Actionable category for a failed OTAP export.
@@ -95,6 +93,15 @@ impl OtapExporterErrorType {
                 | Self::Authorization
         )
     }
+
+    /// Whether the destination refused the attempt without an exporter failure.
+    #[must_use]
+    pub(super) const fn is_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::Authentication | Self::Authorization | Self::Throttled | Self::Rejected
+        )
+    }
 }
 
 /// Signal and error dimensions for failed OTAP exports.
@@ -122,7 +129,7 @@ struct OtapExporterFailureMetrics {
 
 /// Terminal outcome and failure metrics emitted by an OTAP exporter.
 pub(super) struct OtapExporterMetrics {
-    pub(super) exports: MeasurementMetricSet<ExporterExportMetrics>,
+    pub(super) boundary: ExporterMetrics,
     failures: MeasurementMetricSet<OtapExporterFailureMetrics>,
 }
 
@@ -131,34 +138,48 @@ impl OtapExporterMetrics {
     #[must_use]
     pub(super) fn register(pipeline_ctx: &PipelineContext) -> Self {
         Self {
-            exports: ExporterExportMetrics::register(pipeline_ctx),
+            boundary: ExporterMetrics::register(pipeline_ctx),
             failures: OtapExporterFailureMetrics::register(pipeline_ctx),
         }
     }
 
-    /// Records one successful terminal export.
-    pub(super) fn record_success(&mut self, signal: SignalType, duration: Duration) {
-        self.exports
-            .with(SignalOutcomeAttributes {
-                signal,
-                outcome: Outcome::Success,
-            })
-            .record(duration);
+    /// Completes an attempt as refused or failed according to the error category.
+    pub(super) fn complete_error_attempt(
+        attempt: ExporterAttempt,
+        error_type: OtapExporterErrorType,
+    ) -> CompletedExporterAttempt<(), OtapExporterErrorType> {
+        let err = if error_type.is_refusal() {
+            attempt.refused(error_type)
+        } else {
+            attempt.failed(error_type)
+        };
+        attempt.complete(Err(err))
     }
 
-    /// Records one failed terminal export and exactly one diagnostic category.
-    pub(super) fn record_failure(
+    /// Records a pre-completed failed/refused attempt and its diagnostic category.
+    pub(super) fn record_completed_failure(
         &mut self,
         signal: SignalType,
+        completed: CompletedExporterAttempt<(), OtapExporterErrorType>,
         error_type: OtapExporterErrorType,
-        duration: Duration,
     ) {
-        self.exports
-            .with(SignalOutcomeAttributes {
-                signal,
-                outcome: Outcome::Failure,
-            })
-            .record(duration);
+        _ = self.boundary.record(completed);
+        self.record_failure(signal, error_type);
+    }
+
+    /// Completes and records a failed/refused attempt and its diagnostic category.
+    pub(super) fn record_failed_attempt(
+        &mut self,
+        signal: SignalType,
+        attempt: ExporterAttempt,
+        error_type: OtapExporterErrorType,
+    ) {
+        let completed = Self::complete_error_attempt(attempt, error_type);
+        self.record_completed_failure(signal, completed, error_type);
+    }
+
+    /// Records one failed terminal export diagnostic category.
+    pub(super) fn record_failure(&mut self, signal: SignalType, error_type: OtapExporterErrorType) {
         self.failures
             .with(OtapFailureAttributes { signal, error_type })
             .messages
@@ -167,15 +188,15 @@ impl OtapExporterMetrics {
 
     /// Reports all touched OTAP exporter terminal metric buckets.
     pub(super) fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
-        reporter
-            .report_measurement(&mut self.exports)
+        self.boundary
+            .report(reporter)
             .and_then(|()| reporter.report_measurement(&mut self.failures))
     }
 
     /// Takes terminal snapshots of all touched terminal metric buckets.
     #[must_use]
     pub(super) fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
-        let mut snapshots = self.exports.terminal_snapshots();
+        let mut snapshots = self.boundary.terminal_snapshots();
         snapshots.extend(self.failures.terminal_snapshots());
         snapshots
     }
@@ -184,15 +205,49 @@ impl OtapExporterMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use otel_arrow_dfe_engine::context::ControllerContext;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+    use otel_arrow_dfe_config::policy::DistributionTier;
+    use otel_arrow_dfe_engine::Interests;
+    use otel_arrow_dfe_engine::testing::{
+        test_pipeline_ctx_with_interests,
+        test_pipeline_ctx_with_interests_and_duration_distribution,
+    };
+    use otel_arrow_dfe_telemetry::descriptor::Instrument;
+    use otel_arrow_dfe_telemetry::metrics::MetricValue;
 
-    fn new_metrics() -> OtapExporterMetrics {
-        let registry = TelemetryRegistryHandle::new();
-        let controller = ControllerContext::new(registry);
-        let pipeline_ctx =
-            controller.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
-        OtapExporterMetrics::register(&pipeline_ctx)
+    fn metric_snapshot<'a>(
+        snapshots: &'a [MetricSetSnapshot],
+        set_name: &str,
+        metric_name: &str,
+        attributes: &[(&str, &str)],
+    ) -> Option<&'a MetricSetSnapshot> {
+        snapshots.iter().find(|snapshot| {
+            snapshot.descriptor().name == set_name
+                && attributes
+                    .iter()
+                    .all(|(key, value)| snapshot.measurement_attribute_value(key) == Some(*value))
+                && snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .any(|metric| metric.name == metric_name)
+        })
+    }
+
+    fn metric_u64(
+        snapshots: &[MetricSetSnapshot],
+        set_name: &str,
+        metric_name: &str,
+        attributes: &[(&str, &str)],
+    ) -> u64 {
+        let snapshot = metric_snapshot(snapshots, set_name, metric_name, attributes)
+            .expect("matching metric snapshot");
+        let metric = snapshot
+            .descriptor()
+            .metrics
+            .iter()
+            .position(|metric| metric.name == metric_name)
+            .expect("metric exists");
+        snapshot.get_metrics()[metric].to_u64_lossy()
     }
 
     /// Scenario: OTAP gRPC and batch statuses represent equivalent backend failures.
@@ -274,50 +329,196 @@ mod tests {
         }
     }
 
-    /// Scenario: One successful and one failed OTAP export are recorded.
-    /// Guarantees: The failure has one matching error bucket while success has none.
+    /// Scenario: a classified export failure is classified for shared outcome reporting.
+    /// Guarantees: only access-control, throttling, and rejection errors count as refusals.
     #[test]
-    fn failure_classification_is_paired_with_the_terminal_outcome() {
-        let mut metrics = new_metrics();
-        metrics.record_success(SignalType::Traces, Duration::from_millis(10));
-        metrics.record_failure(
-            SignalType::Traces,
+    fn refusal_categories_match_rejected_and_access_control_errors() {
+        for error_type in [
+            OtapExporterErrorType::Authentication,
+            OtapExporterErrorType::Authorization,
+            OtapExporterErrorType::Throttled,
+            OtapExporterErrorType::Rejected,
+        ] {
+            assert!(
+                error_type.is_refusal(),
+                "{error_type:?} must classify as Outcome::Refused"
+            );
+        }
+        for error_type in [
+            OtapExporterErrorType::PayloadConversion,
             OtapExporterErrorType::Encoding,
-            Duration::from_millis(20),
+            OtapExporterErrorType::Timeout,
+            OtapExporterErrorType::Unavailable,
+            OtapExporterErrorType::ServerError,
+            OtapExporterErrorType::Transport,
+            OtapExporterErrorType::Internal,
+            OtapExporterErrorType::Shutdown,
+            OtapExporterErrorType::Other,
+        ] {
+            assert!(
+                !error_type.is_refusal(),
+                "{error_type:?} must classify as Outcome::Failure"
+            );
+        }
+    }
+
+    /// Scenario: Successful, failed, and refused OTAP exports are recorded.
+    /// Guarantees: Shared outcomes align with success/failure/refused while failures track error.type.
+    #[test]
+    fn failure_and_refusal_classifications_pair_with_shared_outcomes() {
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
+        let mut metrics = OtapExporterMetrics::register(&pipeline_ctx);
+
+        let success = metrics
+            .boundary
+            .attempt(SignalType::Traces)
+            .complete::<(), OtapExporterErrorType>(Ok(()));
+        metrics
+            .boundary
+            .record(success)
+            .expect("success attempt records");
+
+        let failure_attempt = metrics.boundary.attempt(SignalType::Traces);
+        metrics.record_failed_attempt(
+            SignalType::Traces,
+            failure_attempt,
+            OtapExporterErrorType::Encoding,
         );
 
+        let refused_attempt = metrics.boundary.attempt(SignalType::Traces);
+        metrics.record_failed_attempt(
+            SignalType::Traces,
+            refused_attempt,
+            OtapExporterErrorType::Rejected,
+        );
+
+        let snapshots = metrics.terminal_snapshots();
         assert_eq!(
-            metrics
-                .exports
-                .get(SignalOutcomeAttributes {
-                    signal: SignalType::Traces,
-                    outcome: Outcome::Success,
-                })
-                .messages
-                .get(),
+            metric_u64(
+                &snapshots,
+                "exporter.attempted",
+                "messages",
+                &[("signal", "traces"), ("outcome", "success")],
+            ),
             1
         );
         assert_eq!(
-            metrics
-                .exports
-                .get(SignalOutcomeAttributes {
-                    signal: SignalType::Traces,
-                    outcome: Outcome::Failure,
-                })
-                .messages
-                .get(),
+            metric_u64(
+                &snapshots,
+                "exporter.attempted",
+                "messages",
+                &[("signal", "traces"), ("outcome", "failure")],
+            ),
             1
         );
         assert_eq!(
-            metrics
-                .failures
-                .get(OtapFailureAttributes {
-                    signal: SignalType::Traces,
-                    error_type: OtapExporterErrorType::Encoding,
-                })
-                .messages
-                .get(),
+            metric_u64(
+                &snapshots,
+                "exporter.attempted",
+                "messages",
+                &[("signal", "traces"), ("outcome", "refused")],
+            ),
             1
         );
+        assert_eq!(
+            metric_u64(
+                &snapshots,
+                "exporter.otap.failures",
+                "messages",
+                &[("signal", "traces"), ("error.type", "encoding")],
+            ),
+            1
+        );
+        assert_eq!(
+            metric_u64(
+                &snapshots,
+                "exporter.otap.failures",
+                "messages",
+                &[("signal", "traces"), ("error.type", "rejected")],
+            ),
+            1
+        );
+    }
+
+    /// Scenario: OTAP exporter boundary metrics run under empty, input-only, and full-detail policies.
+    /// Guarantees: Optional duration, items, and payload.size respect Interests and DistributionTier.
+    #[test]
+    fn boundary_policy_controls_duration_items_and_payload_size() {
+        let (empty_ctx, _) = test_pipeline_ctx_with_interests(Interests::empty());
+        let mut empty_metrics = OtapExporterMetrics::register(&empty_ctx);
+        let mut attempt = empty_metrics.boundary.attempt(SignalType::Logs);
+        attempt.set_item_count_with(|| 5);
+        attempt.set_payload_size_with(|| 128);
+        empty_metrics
+            .boundary
+            .record(attempt.complete::<(), OtapExporterErrorType>(Ok(())))
+            .expect("empty-interest attempt succeeds");
+        assert!(empty_metrics.terminal_snapshots().is_empty());
+
+        for (tier, expected_instrument) in [
+            (DistributionTier::Basic, Instrument::Mmsc),
+            (DistributionTier::Normal, Instrument::ExponentialHistogram),
+            (DistributionTier::Detailed, Instrument::ExponentialHistogram),
+        ] {
+            let interests = Interests::NODE_INPUT_METRICS
+                | Interests::NODE_LOCAL_DURATION
+                | Interests::NODE_ITEM_COUNTS
+                | Interests::NODE_SIZE;
+            let (ctx, _) =
+                test_pipeline_ctx_with_interests_and_duration_distribution(interests, tier);
+            let mut metrics = OtapExporterMetrics::register(&ctx);
+            let mut attempt = metrics.boundary.attempt(SignalType::Logs);
+            attempt.set_item_count_with(|| 7);
+            attempt.set_payload_size_with(|| 256);
+            metrics
+                .boundary
+                .record(attempt.complete::<(), OtapExporterErrorType>(Ok(())))
+                .expect("full-interest attempt succeeds");
+
+            let snapshots = metrics.terminal_snapshots();
+            assert_eq!(
+                metric_u64(
+                    &snapshots,
+                    "exporter.attempted",
+                    "messages",
+                    &[("signal", "logs"), ("outcome", "success")],
+                ),
+                1
+            );
+            assert_eq!(
+                metric_u64(
+                    &snapshots,
+                    "exporter.attempted",
+                    "items",
+                    &[("signal", "logs"), ("outcome", "success")],
+                ),
+                7
+            );
+            assert_eq!(
+                metric_u64(
+                    &snapshots,
+                    "exporter.attempted",
+                    "payload.size",
+                    &[("signal", "logs"), ("outcome", "success")],
+                ),
+                256
+            );
+
+            let duration_snapshot = metric_snapshot(
+                &snapshots,
+                "exporter.attempted",
+                "duration",
+                &[("signal", "logs"), ("outcome", "success")],
+            )
+            .expect("duration snapshot must be emitted");
+            assert_eq!(
+                duration_snapshot.descriptor().metrics[0].instrument,
+                expected_instrument
+            );
+            let MetricValue::Distribution(dist) = &duration_snapshot.get_metrics()[0] else {
+                panic!("duration metric must be a distribution");
+            };
+            assert_eq!(dist.count(), 1);
+        }
     }
 }

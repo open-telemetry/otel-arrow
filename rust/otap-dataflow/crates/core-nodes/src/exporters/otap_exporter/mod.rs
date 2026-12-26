@@ -44,6 +44,7 @@ use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
+use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt};
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::Producer;
 use otel_arrow_dfe_pdata::encode::producer::ProducerOptions;
@@ -63,6 +64,7 @@ use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot}
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use parking_lot::Mutex;
+use prost::Message as _;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -94,7 +96,7 @@ pub struct OTAPExporter {
 struct StreamBatch {
     pdata: OtapPdata,
     records: OtapArrowRecords,
-    export_started_at: Instant,
+    attempt: ExporterAttempt,
 }
 
 /// OTAP stream work partitioned by signal.
@@ -351,6 +353,8 @@ enum EnqueueResult {
     /// The stream queue was full. The caller should wait for capacity while
     /// continuing to poll the control channel, then retry.
     QueueFull(Box<StreamBatch>, Instant, usize),
+    /// The stream worker receiver closed before accepting the batch.
+    Closed(Box<StreamBatch>),
 }
 
 impl OTAPExporter {
@@ -398,15 +402,9 @@ impl OTAPExporter {
         effect_handler: &local::EffectHandler<OtapPdata>,
     ) -> Result<(), Error> {
         match update {
-            PDataMetricsUpdate::IncFailed(
-                signal_type,
-                pdata,
-                export_duration,
-                error_type,
-                permanent,
-            ) => {
+            PDataMetricsUpdate::Failed(pdata, completed, error_type, permanent) => {
                 self.metrics
-                    .record_failure(signal_type, error_type, export_duration);
+                    .record_completed_failure(pdata.signal_type(), completed, error_type);
                 let nack = if permanent {
                     NackMsg::new_permanent("export failed", pdata)
                 } else {
@@ -414,8 +412,8 @@ impl OTAPExporter {
                 };
                 effect_handler.notify_nack(nack).await?;
             }
-            PDataMetricsUpdate::IncExported(signal_type, pdata, export_duration) => {
-                self.metrics.record_success(signal_type, export_duration);
+            PDataMetricsUpdate::Exported(pdata, completed) => {
+                _ = self.metrics.boundary.record(completed);
                 effect_handler.notify_ack(AckMsg::new(pdata)).await?;
             }
         }
@@ -428,7 +426,7 @@ impl OTAPExporter {
         signal: SignalType,
         pdata: OtapPdata,
         records: OtapArrowRecords,
-        export_started_at: Instant,
+        attempt: ExporterAttempt,
     ) -> Result<EnqueueResult, Error> {
         let queue_depth = sender.max_capacity() - sender.capacity();
         let enqueue_start = Instant::now();
@@ -436,7 +434,7 @@ impl OTAPExporter {
         match sender.try_send(StreamBatch {
             pdata,
             records,
-            export_started_at,
+            attempt,
         }) {
             Ok(()) => {
                 self.stream_metrics.record_stream_enqueue(
@@ -455,13 +453,13 @@ impl OTAPExporter {
                     queue_depth,
                 ))
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(item)) => {
                 self.stream_metrics.record_stream_enqueue(
                     signal,
                     elapsed_seconds(enqueue_start),
                     queue_depth,
                 );
-                Ok(EnqueueResult::Done)
+                Ok(EnqueueResult::Closed(Box::new(item)))
             }
         }
     }
@@ -681,13 +679,21 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                             permit.send(item);
                         }
                         Err(_) => {
-                            let (_, _, enqueue_start, signal, queue_depth) =
+                            let (_, item, enqueue_start, signal, queue_depth) =
                                 pending.take().expect("pending batch retained");
                             self.stream_metrics.record_stream_enqueue(
                                 signal,
                                 elapsed_seconds(enqueue_start),
                                 queue_depth,
                             );
+                            self.metrics.record_failed_attempt(
+                                signal,
+                                item.attempt,
+                                OtapExporterErrorType::Shutdown,
+                            );
+                            effect_handler
+                                .notify_nack(NackMsg::new("export failed", item.pdata))
+                                .await?;
                         }
                     }
                 }
@@ -715,6 +721,16 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                             "otap_exporter.shutdown",
                             message = "OTAP Exporter shutting down"
                         );
+                        if let Some((_, item, _, signal, _)) = pending.take() {
+                            self.metrics.record_failed_attempt(
+                                signal,
+                                item.attempt,
+                                OtapExporterErrorType::Shutdown,
+                            );
+                            effect_handler
+                                .notify_nack(NackMsg::new("shutting down", item.pdata))
+                                .await?;
+                        }
                         _ = shutdown_tx.send_replace(true);
                         drop(pdata_metrics_tx);
                         self.await_stream_handles_and_drain_metrics(
@@ -740,21 +756,27 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                     }
                     //send data
                     Message::PData(pdata) => {
-                        let export_started_at = Instant::now();
                         let signal_type = pdata.signal_type();
+                        let mut attempt = self.metrics.boundary.attempt(signal_type);
 
                         let (delivery, records) = match effect_handler
                             .prepare_otap_work(pdata)
                             .await
                         {
-                            Ok(prepared) => prepared,
+                            Ok((delivery, records)) => {
+                                // Refresh from materialized OTAP records so encoded codec inputs
+                                // without a pre-decode count report accurate item counts.
+                                attempt.set_item_count_with(|| records.num_items() as u64);
+                                (delivery, records)
+                            }
                             Err(error) => {
-                                self.metrics.record_failure(
+                                let (error, mut pdata) = error.into_parts();
+                                attempt.set_item_count_with(|| pdata.num_items() as u64);
+                                self.metrics.record_failed_attempt(
                                     signal_type,
+                                    attempt,
                                     OtapExporterErrorType::PayloadConversion,
-                                    export_started_at.elapsed(),
                                 );
-                                let (error, pdata) = error.into_parts();
                                 effect_handler
                                     .notify_nack(NackMsg::new_permanent(error.to_string(), pdata))
                                     .await?;
@@ -776,23 +798,36 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
                         // Try to enqueue. If the stream queue is full, store the item
                         // as pending. In the next iteration, we will wait for capacity
                         // while continuing to poll the control channel.
-                        if let EnqueueResult::QueueFull(item, enqueue_start, queue_depth) = self
+                        match self
                             .enqueue_stream_batch(
                                 sender,
                                 signal_type,
                                 pdata,
                                 records,
-                                export_started_at,
+                                attempt,
                             )
                             .await?
                         {
-                            pending = Some((
-                                sender.clone(),
-                                *item,
-                                enqueue_start,
-                                signal_type,
-                                queue_depth,
-                            ));
+                            EnqueueResult::Done => {}
+                            EnqueueResult::QueueFull(item, enqueue_start, queue_depth) => {
+                                pending = Some((
+                                    sender.clone(),
+                                    *item,
+                                    enqueue_start,
+                                    signal_type,
+                                    queue_depth,
+                                ));
+                            }
+                            EnqueueResult::Closed(item) => {
+                                self.metrics.record_failed_attempt(
+                                    signal_type,
+                                    item.attempt,
+                                    OtapExporterErrorType::Shutdown,
+                                );
+                                effect_handler
+                                    .notify_nack(NackMsg::new("export failed", item.pdata))
+                                    .await?;
+                            }
                         }
                     }
                     _ => {
@@ -851,7 +886,6 @@ where
         worker_metrics.push(metrics.clone());
         handles.push(tokio::task::spawn_local(stream_arrow_batches(
             client.clone(),
-            signal_type,
             ipc_compression,
             receiver,
             pdata_metrics_tx.clone(),
@@ -915,14 +949,63 @@ impl StreamingArrowService for ArrowTracesServiceClient<Channel> {
 }
 
 enum PDataMetricsUpdate {
-    IncExported(SignalType, OtapPdata, Duration),
-    IncFailed(SignalType, OtapPdata, Duration, OtapExporterErrorType, bool),
+    Exported(
+        OtapPdata,
+        CompletedExporterAttempt<(), OtapExporterErrorType>,
+    ),
+    Failed(
+        OtapPdata,
+        CompletedExporterAttempt<(), OtapExporterErrorType>,
+        OtapExporterErrorType,
+        bool,
+    ),
 }
 
 struct CorrelatedPdata {
     batch_id: i64,
     pdata: OtapPdata,
-    export_started_at: Instant,
+    attempt: ExporterAttempt,
+}
+
+fn into_failed_update(
+    pdata: OtapPdata,
+    attempt: ExporterAttempt,
+    error_type: OtapExporterErrorType,
+    permanent: bool,
+) -> PDataMetricsUpdate {
+    let completed = OtapExporterTerminalMetrics::complete_error_attempt(attempt, error_type);
+    PDataMetricsUpdate::Failed(pdata, completed, error_type, permanent)
+}
+
+async fn send_failed_attempt(
+    pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
+    pdata: OtapPdata,
+    attempt: ExporterAttempt,
+    error_type: OtapExporterErrorType,
+    permanent: bool,
+) {
+    let update = into_failed_update(pdata, attempt, error_type, permanent);
+    _ = pdata_metrics_tx.send(update).await;
+}
+
+async fn send_failed_updates(
+    pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
+    updates: Vec<PDataMetricsUpdate>,
+) {
+    for update in updates {
+        _ = pdata_metrics_tx.send(update).await;
+    }
+}
+
+fn encode_batch_for_stream(
+    producer: &mut Producer,
+    otap_batch: &mut OtapArrowRecords,
+    request_metrics: &OtapRequestStreamMetricsHandle,
+) -> Result<BatchArrowRecords, ()> {
+    let encode_start = Instant::now();
+    let bar_result = producer.produce_bar(otap_batch);
+    request_metrics.record_encode(elapsed_seconds(encode_start));
+    bar_result.map_err(|_| ())
 }
 
 /// How `create_req_stream` settled the first pdata's terminal outcome.
@@ -949,9 +1032,51 @@ enum FirstPdataOutcome {
     ReportedDirectly,
 }
 
+enum FirstPdataAttempt {
+    Pending(ExporterAttempt),
+    Completed(
+        OtapExporterErrorType,
+        bool,
+        CompletedExporterAttempt<(), OtapExporterErrorType>,
+    ),
+}
+
+fn complete_first_pdata_error(
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
+    error_type: OtapExporterErrorType,
+    permanent: bool,
+) {
+    let mut slot = first_attempt_slot.lock();
+    if let Some(FirstPdataAttempt::Pending(attempt)) = slot.take() {
+        let completed = OtapExporterTerminalMetrics::complete_error_attempt(attempt, error_type);
+        *slot = Some(FirstPdataAttempt::Completed(
+            error_type, permanent, completed,
+        ));
+    }
+}
+
+async fn report_first_pdata_failure(
+    pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
+    first_pdata: OtapPdata,
+    first_pdata_outcome_tx: oneshot::Sender<FirstPdataOutcome>,
+) {
+    if let Ok(permit) = pdata_metrics_tx.reserve().await
+        && let Some(FirstPdataAttempt::Completed(error_type, permanent, completed)) =
+            first_attempt_slot.lock().take()
+    {
+        permit.send(PDataMetricsUpdate::Failed(
+            first_pdata,
+            completed,
+            error_type,
+            permanent,
+        ));
+        _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
+    }
+}
+
 async fn stream_arrow_batches<T: StreamingArrowService>(
     mut client: T,
-    signal_type: SignalType,
     ipc_compression: Option<arrow_ipc::CompressionType>,
     otap_batches_rx: Receiver<StreamBatch>,
     pdata_metrics_tx: Sender<PDataMetricsUpdate>,
@@ -978,7 +1103,7 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                 let StreamBatch {
                     pdata: first_pdata,
                     records: first_batch,
-                    export_started_at: first_export_started_at,
+                    attempt: first_attempt,
                 } = match first_batch {
                     Some(f) => f,
 
@@ -992,9 +1117,12 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                 // res_stream receives them to pair with server responses.
                 let (correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel::<CorrelatedPdata>(64);
 
-                // Clone first_pdata before moving it into the stream, so we can
-                // NACK it if the connection fails before the stream is polled.
+                // Clone first_pdata and retain first_attempt in a shared slot before moving
+                // into the stream, so we can record and NACK exactly once if connection fails
+                // before the stream settles it.
                 let first_pdata_fallback = first_pdata.clone();
+                let first_attempt_slot =
+                    Arc::new(Mutex::new(Some(FirstPdataAttempt::Pending(first_attempt))));
                 // The request stream settles the first pdata's terminal
                 // outcome exactly once (see `FirstPdataOutcome`) and reports
                 // it here; the shutdown/connect-error fallback below awaits
@@ -1005,9 +1133,8 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                 let req_stream = create_req_stream(
                     first_pdata,
                     first_batch,
-                    first_export_started_at,
+                    Arc::clone(&first_attempt_slot),
                     otap_batches_rx.clone(),
-                    signal_type,
                     ipc_compression,
                     pdata_metrics_tx.clone(),
                     worker_metrics.request_metrics(),
@@ -1066,10 +1193,9 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                         // with #3870.
                         fail_stream_open_pdata(
                             &pdata_metrics_tx,
-                            signal_type,
                             &mut correlation_rx,
                             first_pdata_fallback,
-                            first_export_started_at,
+                            &first_attempt_slot,
                             first_pdata_outcome_rx,
                             OtapExporterErrorType::Shutdown,
                         )
@@ -1088,7 +1214,6 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                             res.into_inner(),
                             pdata_metrics_tx.clone(),
                             worker_metrics.clone(),
-                            signal_type,
                             shutdown_rx.clone(),
                             correlation_rx,
                         ).await;
@@ -1100,10 +1225,9 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
                         drop(correlation_tx);
                         fail_stream_open_pdata(
                             &pdata_metrics_tx,
-                            signal_type,
                             &mut correlation_rx,
                             first_pdata_fallback,
-                            first_export_started_at,
+                            &first_attempt_slot,
                             first_pdata_outcome_rx,
                             error_type,
                         )
@@ -1137,10 +1261,9 @@ async fn stream_arrow_batches<T: StreamingArrowService>(
 
 async fn fail_stream_open_pdata(
     pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
-    signal_type: SignalType,
     correlation_rx: &mut Receiver<CorrelatedPdata>,
     first_pdata_fallback: OtapPdata,
-    first_export_started_at: Instant,
+    first_attempt_slot: &Mutex<Option<FirstPdataAttempt>>,
     first_pdata_outcome_rx: oneshot::Receiver<FirstPdataOutcome>,
     error_type: OtapExporterErrorType,
 ) {
@@ -1158,46 +1281,55 @@ async fn fail_stream_open_pdata(
     //
     // `Err` means the sender was dropped without ever settling an outcome
     // (e.g. `create_req_stream` never got far enough to reach either
-    // terminal branch), so the fallback clone is still the only record of
-    // this pdata and must be reported.
+    // terminal branch), so the fallback clone and slot hold the only record
+    // of this pdata and must be reported.
     let already_reported = match first_pdata_outcome_rx.await {
         Ok(FirstPdataOutcome::Correlated) | Err(_) => false,
         Ok(FirstPdataOutcome::ReportedDirectly) => true,
     };
 
-    let mut drained = false;
+    // Complete all drained attempts before awaiting any channel send so
+    // backpressure on `pdata_metrics_tx` cannot inflate `exporter.attempted.duration`.
+    let mut updates = Vec::new();
     while let Ok(correlated) = correlation_rx.try_recv() {
-        drained = true;
-        _ = pdata_metrics_tx
-            .send(PDataMetricsUpdate::IncFailed(
-                signal_type,
-                correlated.pdata,
-                correlated.export_started_at.elapsed(),
-                error_type,
-                false,
-            ))
-            .await;
+        updates.push(into_failed_update(
+            correlated.pdata,
+            correlated.attempt,
+            error_type,
+            false,
+        ));
     }
-    if !drained && !already_reported {
-        _ = pdata_metrics_tx
-            .send(PDataMetricsUpdate::IncFailed(
-                signal_type,
+    let fallback_attempt = (updates.is_empty() && !already_reported)
+        .then(|| first_attempt_slot.lock().take())
+        .flatten();
+    match fallback_attempt {
+        Some(FirstPdataAttempt::Pending(first_attempt)) => {
+            updates.push(into_failed_update(
                 first_pdata_fallback,
-                first_export_started_at.elapsed(),
+                first_attempt,
                 error_type,
                 false,
-            ))
-            .await;
+            ));
+        }
+        Some(FirstPdataAttempt::Completed(orig_error_type, orig_permanent, completed)) => {
+            updates.push(PDataMetricsUpdate::Failed(
+                first_pdata_fallback,
+                completed,
+                orig_error_type,
+                orig_permanent,
+            ));
+        }
+        None => {}
     }
+    send_failed_updates(pdata_metrics_tx, updates).await;
 }
 
 #[allow(tail_expr_drop_order)]
 fn create_req_stream(
     first_pdata: OtapPdata,
     mut first_batch: OtapArrowRecords,
-    first_export_started_at: Instant,
+    first_attempt_slot: Arc<Mutex<Option<FirstPdataAttempt>>>,
     remaining_batches_rx: Arc<tokio::sync::Mutex<Receiver<StreamBatch>>>,
-    signal_type: SignalType,
     ipc_compression: Option<arrow_ipc::CompressionType>,
     pdata_metrics_tx: Sender<PDataMetricsUpdate>,
     request_metrics: OtapRequestStreamMetricsHandle,
@@ -1210,11 +1342,14 @@ fn create_req_stream(
         });
 
         // send the first batch
-        let encode_start = Instant::now();
-        let bar_result = producer.produce_bar(&mut first_batch);
-        request_metrics.record_encode(elapsed_seconds(encode_start));
+        let bar_result = encode_batch_for_stream(&mut producer, &mut first_batch, &request_metrics);
         match bar_result {
             Ok(bar) => {
+                if let Some(FirstPdataAttempt::Pending(attempt)) =
+                    first_attempt_slot.lock().as_mut()
+                {
+                    attempt.set_payload_size_with(|| bar.encoded_len());
+                }
                 let correlation_depth =
                     correlation_tx.max_capacity() - correlation_tx.capacity();
                 let correlation_start = Instant::now();
@@ -1224,37 +1359,48 @@ fn create_req_stream(
                             elapsed_seconds(correlation_start),
                             correlation_depth,
                         );
+                        let Some(FirstPdataAttempt::Pending(attempt)) =
+                            first_attempt_slot.lock().take()
+                        else {
+                            unreachable!("first attempt must remain pending until correlated");
+                        };
                         permit.send(CorrelatedPdata {
                             batch_id: bar.batch_id,
                             pdata: first_pdata,
-                            export_started_at: first_export_started_at,
+                            attempt,
                         });
                         _ = first_pdata_outcome_tx.send(FirstPdataOutcome::Correlated);
                         yield bar;
                     }
                     Err(_) => {
-                        _ = pdata_metrics_tx
-                            .send(PDataMetricsUpdate::IncFailed(
-                                signal_type,
-                                first_pdata,
-                                first_export_started_at.elapsed(),
-                                OtapExporterErrorType::Internal,
-                                false,
-                            ))
-                            .await;
-                        _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
+                        complete_first_pdata_error(
+                            &first_attempt_slot,
+                            OtapExporterErrorType::Internal,
+                            false,
+                        );
+                        report_first_pdata_failure(
+                            &pdata_metrics_tx,
+                            &first_attempt_slot,
+                            first_pdata,
+                            first_pdata_outcome_tx,
+                        )
+                        .await;
                     }
                 }
             }
-            Err(_) => {
-                _ = pdata_metrics_tx.send(PDataMetricsUpdate::IncFailed(
-                    signal_type,
-                    first_pdata,
-                    first_export_started_at.elapsed(),
+            Err(()) => {
+                complete_first_pdata_error(
+                    &first_attempt_slot,
                     OtapExporterErrorType::Encoding,
                     true,
-                )).await;
-                _ = first_pdata_outcome_tx.send(FirstPdataOutcome::ReportedDirectly);
+                );
+                report_first_pdata_failure(
+                    &pdata_metrics_tx,
+                    &first_attempt_slot,
+                    first_pdata,
+                    first_pdata_outcome_tx,
+                )
+                .await;
             }
         };
 
@@ -1263,13 +1409,12 @@ fn create_req_stream(
         while let Some(StreamBatch {
             pdata,
             records: mut otap_batch,
-            export_started_at,
+            mut attempt,
         }) = rx.recv().await {
-            let encode_start = Instant::now();
-            let bar_result = producer.produce_bar(&mut otap_batch);
-            request_metrics.record_encode(elapsed_seconds(encode_start));
+            let bar_result = encode_batch_for_stream(&mut producer, &mut otap_batch, &request_metrics);
             match bar_result {
                 Ok(bar) => {
+                    attempt.set_payload_size_with(|| bar.encoded_len());
                     let correlation_depth =
                         correlation_tx.max_capacity() - correlation_tx.capacity();
                     let correlation_start = Instant::now();
@@ -1282,31 +1427,31 @@ fn create_req_stream(
                             permit.send(CorrelatedPdata {
                                 batch_id: bar.batch_id,
                                 pdata,
-                                export_started_at,
+                                attempt,
                             });
                             yield bar;
                         }
                         Err(_) => {
-                            _ = pdata_metrics_tx
-                                .send(PDataMetricsUpdate::IncFailed(
-                                    signal_type,
-                                    pdata,
-                                    export_started_at.elapsed(),
-                                    OtapExporterErrorType::Internal,
-                                    false,
-                                ))
-                                .await;
+                            send_failed_attempt(
+                                &pdata_metrics_tx,
+                                pdata,
+                                attempt,
+                                OtapExporterErrorType::Internal,
+                                false,
+                            )
+                            .await;
                         }
                     }
                 }
-                Err(_) => {
-                    _ = pdata_metrics_tx.send(PDataMetricsUpdate::IncFailed(
-                        signal_type,
+                Err(()) => {
+                    send_failed_attempt(
+                        &pdata_metrics_tx,
                         pdata,
-                        export_started_at.elapsed(),
+                        attempt,
                         OtapExporterErrorType::Encoding,
                         true,
-                    )).await;
+                    )
+                    .await;
                 }
             }
         }
@@ -1317,7 +1462,6 @@ async fn handle_res_stream(
     mut res_stream: Streaming<BatchStatus>,
     pdata_metrics_tx: Sender<PDataMetricsUpdate>,
     worker_metrics: OtapStreamWorkerMetricsHandle,
-    signal_type: SignalType,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     mut correlation_rx: Receiver<CorrelatedPdata>,
 ) -> bool {
@@ -1342,11 +1486,11 @@ async fn handle_res_stream(
                         drain_correlation_rx(&mut correlation_rx, &mut correlated_by_batch_id);
                         if let Some(correlated) = correlated_by_batch_id.remove(&status.batch_id) {
                             if batch_status_is_ok(&status) {
+                                let completed = correlated.attempt.complete(Ok(()));
                                 _ = pdata_metrics_tx
-                                    .send(PDataMetricsUpdate::IncExported(
-                                        signal_type,
+                                    .send(PDataMetricsUpdate::Exported(
                                         correlated.pdata,
-                                        correlated.export_started_at.elapsed(),
+                                        completed,
                                     ))
                                     .await;
                             } else {
@@ -1360,15 +1504,14 @@ async fn handle_res_stream(
                                 let error_type = OtapExporterErrorType::from_batch_status(
                                     status.status_code,
                                 );
-                                _ = pdata_metrics_tx
-                                    .send(PDataMetricsUpdate::IncFailed(
-                                        signal_type,
-                                        correlated.pdata,
-                                        correlated.export_started_at.elapsed(),
-                                        error_type,
-                                        error_type.is_permanent(),
-                                    ))
-                                    .await;
+                                send_failed_attempt(
+                                    &pdata_metrics_tx,
+                                    correlated.pdata,
+                                    correlated.attempt,
+                                    error_type,
+                                    error_type.is_permanent(),
+                                )
+                                .await;
                             }
                         } else {
                             otel_warn!(
@@ -1384,7 +1527,6 @@ async fn handle_res_stream(
                         // sender disconnected
                         fail_correlated_pdata(
                             &pdata_metrics_tx,
-                            signal_type,
                             &mut correlation_rx,
                             &mut correlated_by_batch_id,
                             OtapExporterErrorType::Transport,
@@ -1400,7 +1542,6 @@ async fn handle_res_stream(
                         );
                         fail_correlated_pdata(
                             &pdata_metrics_tx,
-                            signal_type,
                             &mut correlation_rx,
                             &mut correlated_by_batch_id,
                             OtapExporterErrorType::from_grpc_status(&grpc_status),
@@ -1415,7 +1556,6 @@ async fn handle_res_stream(
                 if shutdown {
                     fail_correlated_pdata(
                         &pdata_metrics_tx,
-                        signal_type,
                         &mut correlation_rx,
                         &mut correlated_by_batch_id,
                         OtapExporterErrorType::Shutdown,
@@ -1444,7 +1584,6 @@ fn drain_correlation_rx(
 
 async fn fail_correlated_pdata(
     pdata_metrics_tx: &Sender<PDataMetricsUpdate>,
-    signal_type: SignalType,
     correlation_rx: &mut Receiver<CorrelatedPdata>,
     correlated_by_batch_id: &mut HashMap<i64, CorrelatedPdata>,
     error_type: OtapExporterErrorType,
@@ -1454,17 +1593,15 @@ async fn fail_correlated_pdata(
         _ = correlated_by_batch_id.insert(correlated.batch_id, correlated);
     }
 
-    for (_, correlated) in correlated_by_batch_id.drain() {
-        _ = pdata_metrics_tx
-            .send(PDataMetricsUpdate::IncFailed(
-                signal_type,
-                correlated.pdata,
-                correlated.export_started_at.elapsed(),
-                error_type,
-                false,
-            ))
-            .await;
-    }
+    // Complete all drained attempts before awaiting any channel send so
+    // backpressure on `pdata_metrics_tx` cannot inflate `exporter.attempted.duration`.
+    let updates: Vec<PDataMetricsUpdate> = correlated_by_batch_id
+        .drain()
+        .map(|(_, correlated)| {
+            into_failed_update(correlated.pdata, correlated.attempt, error_type, false)
+        })
+        .collect();
+    send_failed_updates(pdata_metrics_tx, updates).await;
 }
 
 #[cfg(test)]
@@ -1505,9 +1642,10 @@ mod tests {
     use otel_arrow_dfe_engine::testing::create_not_send_channel;
     use otel_arrow_dfe_engine::testing::{
         exporter::{TestContext, TestRuntime},
-        test_node,
+        test_node, test_pipeline_ctx_with_interests,
     };
     use otel_arrow_dfe_otap::compression::CompressionMethod;
+    use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
     use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
     use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::{
         ArrowPayloadType, BatchArrowRecords, BatchStatus, StatusCode,
@@ -1550,6 +1688,84 @@ mod tests {
         payload
             .try_into_otap(&CodecService::new().expect("valid codec registry"))
             .expect("expected native OTAP payload")
+    }
+
+    async fn collect_telemetry_snapshots(
+        control_sender: &Sender<NodeControlMsg<OtapPdata>>,
+        metrics_reporter: &MetricsReporter,
+        metrics_rx: &flume::Receiver<MetricSetSnapshot>,
+    ) -> Vec<MetricSetSnapshot> {
+        control_sender
+            .send(NodeControlMsg::CollectTelemetry {
+                metrics_reporter: metrics_reporter.clone(),
+            })
+            .await
+            .expect("collect exporter telemetry");
+        let first = timeout(Duration::from_secs(3), metrics_rx.recv_async())
+            .await
+            .expect("timed out collecting exporter telemetry")
+            .expect("exporter telemetry channel closed");
+        let mut snapshots = vec![first];
+        while let Ok(Ok(snapshot)) =
+            timeout(Duration::from_millis(100), metrics_rx.recv_async()).await
+        {
+            snapshots.push(snapshot);
+        }
+        snapshots
+    }
+
+    fn metric_snapshot_u64(
+        snapshots: &[MetricSetSnapshot],
+        set_name: &str,
+        metric_name: &str,
+        attributes: &[(&str, &str)],
+    ) -> Option<u64> {
+        snapshots.iter().find_map(|snapshot| {
+            if snapshot.descriptor().name != set_name
+                || !attributes
+                    .iter()
+                    .all(|(key, value)| snapshot.measurement_attribute_value(key) == Some(*value))
+            {
+                return None;
+            }
+            snapshot
+                .descriptor()
+                .metrics
+                .iter()
+                .position(|metric| metric.name == metric_name)
+                .map(|index| snapshot.get_metrics()[index].to_u64_lossy())
+        })
+    }
+
+    fn metric_snapshot_distribution_count(
+        snapshots: &[MetricSetSnapshot],
+        set_name: &str,
+        metric_name: &str,
+        attributes: &[(&str, &str)],
+    ) -> Option<u64> {
+        snapshots.iter().find_map(|snapshot| {
+            if snapshot.descriptor().name != set_name
+                || !attributes
+                    .iter()
+                    .all(|(key, value)| snapshot.measurement_attribute_value(key) == Some(*value))
+            {
+                return None;
+            }
+            let index = snapshot
+                .descriptor()
+                .metrics
+                .iter()
+                .position(|metric| metric.name == metric_name)?;
+            match &snapshot.get_metrics()[index] {
+                MetricValue::Distribution(dist) => Some(dist.count()),
+                _ => panic!("{set_name}.{metric_name} must be a distribution"),
+            }
+        })
+    }
+
+    fn test_attempt(signal: SignalType) -> ExporterAttempt {
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
+        ExporterMetrics::register(&pipeline_ctx).attempt(signal)
     }
 
     fn calldata_with_id(id: u64) -> CallData {
@@ -2151,11 +2367,9 @@ mod tests {
 
         let test_runtime = TestRuntime::<OtapPdata>::new();
         let node_config = Arc::new(NodeUserConfig::new_exporter_config(OTAP_EXPORTER_URN));
-        let telemetry_registry_handle = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
         let node_id = test_node(test_runtime.config().name.clone());
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let (pipeline_ctx, _telemetry_registry_handle) =
+            test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
 
         let mut exporter = ExporterWrapper::local(
             OTAPExporter::from_config(
@@ -2272,32 +2486,27 @@ mod tests {
             .expect("Timed out waiting for ACK");
 
             // check the metrics:
-            control_sender
-                .send(NodeControlMsg::CollectTelemetry {
-                    metrics_reporter: metrics_reporter.clone(),
-                })
-                .await
-                .unwrap();
-            let mut logs_exported_count = 0;
-            let mut logs_failed_count = 0;
-            for _ in 0..3 {
-                let metrics = metrics_receiver.recv_async().await.unwrap();
-                if metrics.descriptor().name == "exporter.exports"
-                    && metrics.measurement_attribute_value("signal") == Some("logs")
-                {
-                    match metrics.measurement_attribute_value("outcome") {
-                        Some("success") => {
-                            logs_exported_count = metrics.get_metrics()[0].to_u64_lossy();
-                        }
-                        Some("failure") => {
-                            logs_failed_count = metrics.get_metrics()[0].to_u64_lossy();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            assert_eq!(logs_exported_count, 1);
-            assert_eq!(logs_failed_count, 1);
+            let snapshots =
+                collect_telemetry_snapshots(&control_sender, &metrics_reporter, &metrics_receiver)
+                    .await;
+            assert_eq!(
+                metric_snapshot_u64(
+                    &snapshots,
+                    "exporter.attempted",
+                    "messages",
+                    &[("signal", "logs"), ("outcome", "success")],
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                metric_snapshot_u64(
+                    &snapshots,
+                    "exporter.attempted",
+                    "messages",
+                    &[("signal", "logs"), ("outcome", "failure")],
+                ),
+                Some(1)
+            );
 
             control_sender
                 .send(NodeControlMsg::Shutdown {
@@ -2437,7 +2646,7 @@ mod tests {
             .send(StreamBatch {
                 pdata,
                 records: payload.payload().try_into_with_default().unwrap(),
-                export_started_at: Instant::now(),
+                attempt: test_attempt(SignalType::Logs),
             })
             .await
             .unwrap();
@@ -2445,7 +2654,6 @@ mod tests {
 
         stream_arrow_batches(
             MockConsumeAndReject,
-            SignalType::Logs,
             None,
             batches_rx,
             metrics_tx,
@@ -2457,13 +2665,8 @@ mod tests {
 
         timeout(Duration::from_secs(1), async {
             loop {
-                if let PDataMetricsUpdate::IncFailed(
-                    SignalType::Logs,
-                    _,
-                    _,
-                    error_type,
-                    permanent,
-                ) = metrics_rx.recv().await.expect("channel closed")
+                if let PDataMetricsUpdate::Failed(_, _, error_type, permanent) =
+                    metrics_rx.recv().await.expect("channel closed")
                 {
                     assert_eq!(error_type, OtapExporterErrorType::Rejected);
                     assert!(
@@ -2475,7 +2678,7 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for IncFailed");
+        .expect("timed out waiting for Failed");
     }
 
     /// Scenario: Stream creation fails after the request stream correlates its first PData batch.
@@ -2495,7 +2698,7 @@ mod tests {
             .send(StreamBatch {
                 pdata,
                 records: into_otap(payload.payload()),
-                export_started_at: Instant::now(),
+                attempt: test_attempt(SignalType::Logs),
             })
             .await
             .unwrap();
@@ -2504,7 +2707,6 @@ mod tests {
 
         stream_arrow_batches(
             MockConsumeAndFail,
-            SignalType::Logs,
             None,
             batches_rx,
             metrics_tx,
@@ -2518,7 +2720,7 @@ mod tests {
         // can be emitted before the failure update.
         timeout(Duration::from_secs(1), async {
             loop {
-                if let PDataMetricsUpdate::IncFailed(SignalType::Logs, _, _, error_type, _) =
+                if let PDataMetricsUpdate::Failed(_, _, error_type, _) =
                     metrics_rx.recv().await.expect("channel closed")
                 {
                     assert_eq!(error_type, OtapExporterErrorType::Unavailable);
@@ -2527,7 +2729,7 @@ mod tests {
             }
         })
         .await
-        .expect("timed out waiting for IncFailed");
+        .expect("timed out waiting for Failed");
     }
 
     /// Scenario: `create_req_stream` does not publish the first pdata's
@@ -2544,9 +2746,10 @@ mod tests {
     #[tokio::test]
     async fn test_fail_stream_open_pdata_awaits_late_published_correlation() {
         use super::{
-            CorrelatedPdata, FirstPdataOutcome, OtapExporterErrorType, PDataMetricsUpdate,
-            fail_stream_open_pdata,
+            CorrelatedPdata, FirstPdataAttempt, FirstPdataOutcome, OtapExporterErrorType,
+            PDataMetricsUpdate, fail_stream_open_pdata,
         };
+        use parking_lot::Mutex;
 
         let (correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel(1);
         let (metrics_tx, mut metrics_rx) = tokio::sync::mpsc::channel(4);
@@ -2555,15 +2758,16 @@ mod tests {
         let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
         let correlated_pdata = OtapPdata::new_default(log_message.into());
         let fallback_pdata = correlated_pdata.clone();
-        let export_started_at = Instant::now();
+        let attempt_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
 
         tokio::join!(
             fail_stream_open_pdata(
                 &metrics_tx,
-                SignalType::Logs,
                 &mut correlation_rx,
                 fallback_pdata,
-                export_started_at,
+                &attempt_slot,
                 outcome_rx,
                 OtapExporterErrorType::Shutdown,
             ),
@@ -2574,11 +2778,14 @@ mod tests {
                 // outer drain that would otherwise fire before the
                 // correlation actually lands in the channel.
                 tokio::task::yield_now().await;
+                let Some(FirstPdataAttempt::Pending(attempt)) = attempt_slot.lock().take() else {
+                    panic!("test attempt should be pending");
+                };
                 correlation_tx
                     .send(CorrelatedPdata {
                         batch_id: 1,
                         pdata: correlated_pdata,
-                        export_started_at,
+                        attempt,
                     })
                     .await
                     .unwrap();
@@ -2588,17 +2795,11 @@ mod tests {
 
         let update = timeout(Duration::from_secs(1), metrics_rx.recv())
             .await
-            .expect("timed out waiting for IncFailed")
+            .expect("timed out waiting for Failed")
             .expect("metrics channel closed");
         match update {
-            PDataMetricsUpdate::IncFailed(
-                SignalType::Logs,
-                _,
-                _,
-                OtapExporterErrorType::Shutdown,
-                _,
-            ) => {}
-            _ => panic!("expected a single IncFailed update for the correlated pdata"),
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Shutdown, _) => {}
+            _ => panic!("expected a single Failed update for the correlated pdata"),
         }
 
         // No second report (e.g. of the fallback clone) should follow.
@@ -2619,6 +2820,7 @@ mod tests {
     #[tokio::test]
     async fn test_fail_stream_open_pdata_skips_fallback_when_first_pdata_reported_directly() {
         use super::{FirstPdataOutcome, OtapExporterErrorType, fail_stream_open_pdata};
+        use parking_lot::Mutex;
 
         let (_correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel(1);
         let (metrics_tx, mut metrics_rx) = tokio::sync::mpsc::channel(4);
@@ -2626,14 +2828,14 @@ mod tests {
 
         let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
         let fallback_pdata = OtapPdata::new_default(log_message.into());
+        let attempt_slot = Mutex::new(None);
 
         tokio::join!(
             fail_stream_open_pdata(
                 &metrics_tx,
-                SignalType::Logs,
                 &mut correlation_rx,
                 fallback_pdata,
-                Instant::now(),
+                &attempt_slot,
                 outcome_rx,
                 OtapExporterErrorType::Shutdown,
             ),
@@ -2658,7 +2860,11 @@ mod tests {
     /// cloned first pdata as failed, so shutdown never silently drops it.
     #[tokio::test]
     async fn test_fail_stream_open_pdata_reports_fallback_when_outcome_sender_dropped() {
-        use super::{OtapExporterErrorType, PDataMetricsUpdate, fail_stream_open_pdata};
+        use super::{
+            FirstPdataAttempt, OtapExporterErrorType, PDataMetricsUpdate,
+            complete_first_pdata_error, fail_stream_open_pdata,
+        };
+        use parking_lot::Mutex;
 
         let (_correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel(1);
         let (metrics_tx, mut metrics_rx) = tokio::sync::mpsc::channel(4);
@@ -2667,13 +2873,15 @@ mod tests {
 
         let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
         let fallback_pdata = OtapPdata::new_default(log_message.into());
+        let attempt_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
 
         fail_stream_open_pdata(
             &metrics_tx,
-            SignalType::Logs,
             &mut correlation_rx,
-            fallback_pdata,
-            Instant::now(),
+            fallback_pdata.clone(),
+            &attempt_slot,
             outcome_rx,
             OtapExporterErrorType::Shutdown,
         )
@@ -2681,17 +2889,38 @@ mod tests {
 
         let update = timeout(Duration::from_secs(1), metrics_rx.recv())
             .await
-            .expect("timed out waiting for IncFailed")
+            .expect("timed out waiting for Failed")
             .expect("metrics channel closed");
         match update {
-            PDataMetricsUpdate::IncFailed(
-                SignalType::Logs,
-                _,
-                _,
-                OtapExporterErrorType::Shutdown,
-                _,
-            ) => {}
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Shutdown, false) => {}
             _ => panic!("expected the fallback pdata to be reported as failed"),
+        }
+
+        let (_correlation_tx2, mut correlation_rx2) = tokio::sync::mpsc::channel(1);
+        let (outcome_tx2, outcome_rx2) = tokio::sync::oneshot::channel();
+        drop(outcome_tx2);
+        let completed_slot = Mutex::new(Some(FirstPdataAttempt::Pending(test_attempt(
+            SignalType::Logs,
+        ))));
+        complete_first_pdata_error(&completed_slot, OtapExporterErrorType::Encoding, true);
+
+        fail_stream_open_pdata(
+            &metrics_tx,
+            &mut correlation_rx2,
+            fallback_pdata,
+            &completed_slot,
+            outcome_rx2,
+            OtapExporterErrorType::Shutdown,
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(1), metrics_rx.recv())
+            .await
+            .expect("timed out waiting for pre-completed Failed")
+            .expect("metrics channel closed");
+        match update {
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Encoding, true) => {}
+            _ => panic!("expected pre-completed encoding failure to be preserved"),
         }
     }
 
@@ -2728,7 +2957,7 @@ mod tests {
                 .send(StreamBatch {
                     pdata,
                     records: into_otap(payload.payload()),
-                    export_started_at: Instant::now(),
+                    attempt: test_attempt(SignalType::Logs),
                 })
                 .await
                 .unwrap();
@@ -2738,7 +2967,6 @@ mod tests {
         // future is `!Send`. The local test flavor mirrors that execution model.
         let handle = tokio::task::spawn_local(stream_arrow_batches(
             MockAlwaysFail,
-            SignalType::Logs,
             None,
             batches_rx,
             metrics_tx,
@@ -2750,10 +2978,10 @@ mod tests {
         for attempt in 0..4 {
             let update = metrics_rx.recv().await.expect("metrics channel closed");
             match update {
-                PDataMetricsUpdate::IncFailed(SignalType::Logs, _, _, error_type, _) => {
+                PDataMetricsUpdate::Failed(_, _, error_type, _) => {
                     assert_eq!(error_type, OtapExporterErrorType::Unavailable);
                 }
-                _ => panic!("expected IncFailed update for failed stream attempt #{attempt}"),
+                _ => panic!("expected Failed update for failed stream attempt #{attempt}"),
             }
         }
 
@@ -2829,11 +3057,13 @@ mod tests {
 
         let test_runtime = TestRuntime::<OtapPdata>::new();
         let node_config = Arc::new(NodeUserConfig::new_exporter_config(OTAP_EXPORTER_URN));
-        let telemetry_registry_handle = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
         let node_id = test_node(test_runtime.config().name.clone());
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let (pipeline_ctx, _telemetry_registry_handle) = test_pipeline_ctx_with_interests(
+            Interests::NODE_INPUT_METRICS
+                | Interests::NODE_LOCAL_DURATION
+                | Interests::NODE_ITEM_COUNTS
+                | Interests::NODE_SIZE,
+        );
 
         let mut exporter = ExporterWrapper::local(
             OTAPExporter::from_config(
@@ -2945,38 +3175,60 @@ mod tests {
                 assert_eq!(ack_id, Some(first_id));
                 assert_eq!(nack_id, Some(second_id));
 
-                control_sender
-                    .send(NodeControlMsg::CollectTelemetry {
-                        metrics_reporter: metrics_reporter.clone(),
-                    })
-                    .await
-                    .expect("collect exporter telemetry");
-                let mut export_outcomes = HashMap::new();
-                let mut duration_outcomes = HashMap::new();
-                for _ in 0..4 {
-                    let snapshot = timeout(Duration::from_secs(3), metrics_rx.recv_async())
-                        .await
-                        .expect("timed out collecting exporter telemetry")
-                        .expect("exporter telemetry channel closed");
-                    if snapshot.measurement_attribute_value("signal") != Some("logs") {
-                        continue;
-                    }
-                    let Some(outcome) = snapshot.measurement_attribute_value("outcome") else {
-                        continue;
-                    };
-                    if snapshot.descriptor().name == "exporter.exports" {
-                        let _ = export_outcomes
-                            .insert(outcome, snapshot.get_metrics()[0].to_u64_lossy());
-                        let MetricValue::Distribution(duration) = &snapshot.get_metrics()[1] else {
-                            panic!("export duration should be a histogram")
-                        };
-                        let _ = duration_outcomes.insert(outcome, duration.count());
-                    }
+                let snapshots =
+                    collect_telemetry_snapshots(&control_sender, &metrics_reporter, &metrics_rx)
+                        .await;
+                for outcome in ["success", "failure"] {
+                    assert_eq!(
+                        metric_snapshot_u64(
+                            &snapshots,
+                            "exporter.attempted",
+                            "messages",
+                            &[("signal", "logs"), ("outcome", outcome)],
+                        ),
+                        Some(1),
+                        "expected exporter.attempted.messages=1 for {outcome}"
+                    );
+                    assert_eq!(
+                        metric_snapshot_distribution_count(
+                            &snapshots,
+                            "exporter.attempted",
+                            "duration",
+                            &[("signal", "logs"), ("outcome", outcome)],
+                        ),
+                        Some(1),
+                        "expected exporter.attempted.duration count=1 for {outcome}"
+                    );
+                    assert!(
+                        metric_snapshot_u64(
+                            &snapshots,
+                            "exporter.attempted",
+                            "items",
+                            &[("signal", "logs"), ("outcome", outcome)],
+                        )
+                        .is_some_and(|items| items > 0),
+                        "expected exporter.attempted.items > 0 for {outcome}"
+                    );
+                    assert!(
+                        metric_snapshot_u64(
+                            &snapshots,
+                            "exporter.attempted",
+                            "payload.size",
+                            &[("signal", "logs"), ("outcome", outcome)],
+                        )
+                        .is_some_and(|bytes| bytes > 0),
+                        "expected exporter.attempted.payload.size > 0 for {outcome}"
+                    );
                 }
-                assert_eq!(export_outcomes.get("success"), Some(&1));
-                assert_eq!(export_outcomes.get("failure"), Some(&1));
-                assert_eq!(duration_outcomes.get("success"), Some(&1));
-                assert_eq!(duration_outcomes.get("failure"), Some(&1));
+                assert_eq!(
+                    metric_snapshot_u64(
+                        &snapshots,
+                        "exporter.otap.failures",
+                        "messages",
+                        &[("signal", "logs"), ("error.type", "unavailable")],
+                    ),
+                    Some(1)
+                );
 
                 control_sender
                     .send(NodeControlMsg::Shutdown {
@@ -3063,11 +3315,9 @@ mod tests {
 
         let test_runtime = TestRuntime::<OtapPdata>::new();
         let node_config = Arc::new(NodeUserConfig::new_exporter_config(OTAP_EXPORTER_URN));
-        let telemetry_registry_handle = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(telemetry_registry_handle);
         let node_id = test_node(test_runtime.config().name.clone());
-        let pipeline_ctx =
-            controller_ctx.pipeline_context_with("grp".into(), "pipeline".into(), 0, 1, 0);
+        let (pipeline_ctx, _telemetry_registry_handle) =
+            test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
 
         let mut exporter = ExporterWrapper::local(
             OTAPExporter::from_config(
@@ -3115,7 +3365,7 @@ mod tests {
                 .expect("server failed");
         });
 
-        let (_metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(16);
+        let (metrics_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(16);
 
         tokio_rt.block_on(async move {
             let mr = metrics_reporter.clone();
@@ -3184,6 +3434,37 @@ mod tests {
                     nack_permanent,
                     Some(true),
                     "a per-batch InvalidArgument must be Nacked permanently"
+                );
+
+                let snapshots =
+                    collect_telemetry_snapshots(&control_sender, &metrics_reporter, &metrics_rx)
+                        .await;
+                assert_eq!(
+                    metric_snapshot_u64(
+                        &snapshots,
+                        "exporter.attempted",
+                        "messages",
+                        &[("signal", "logs"), ("outcome", "success")],
+                    ),
+                    Some(1)
+                );
+                assert_eq!(
+                    metric_snapshot_u64(
+                        &snapshots,
+                        "exporter.attempted",
+                        "messages",
+                        &[("signal", "logs"), ("outcome", "refused")],
+                    ),
+                    Some(1)
+                );
+                assert_eq!(
+                    metric_snapshot_u64(
+                        &snapshots,
+                        "exporter.otap.failures",
+                        "messages",
+                        &[("signal", "logs"), ("error.type", "rejected")],
+                    ),
+                    Some(1)
                 );
 
                 control_sender
@@ -3921,7 +4202,7 @@ mod tests {
                 .send(StreamBatch {
                     pdata,
                     records: into_otap(payload.payload()),
-                    export_started_at: Instant::now(),
+                    attempt: test_attempt(SignalType::Logs),
                 })
                 .await
                 .unwrap();
@@ -3946,7 +4227,6 @@ mod tests {
                 recorded: recorded.clone(),
                 header_name: HDR_AUTH.to_string(),
             },
-            SignalType::Logs,
             None,
             batches_rx,
             metrics_tx,

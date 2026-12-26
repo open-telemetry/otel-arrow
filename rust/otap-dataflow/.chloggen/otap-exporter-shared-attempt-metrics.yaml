@@ -1,0 +1,6 @@
+change_type: breaking
+component: pipeline
+note: "OTAP exporter boundary metrics now follow the shared exporter.attempted.* contract."
+issues: [5124, 3822]
+subtext: |
+  Migration: Replace exporter.exports.{messages,duration} with exporter.attempted.{messages,duration}. Optional items and payload.size metrics are now available. Authentication, authorization, throttling, and rejection errors now use outcome="refused".
