@@ -404,23 +404,33 @@ fn encode_payload(
                 encode_traces(&view, frame, max_frame_bytes)?;
             }
         },
-        PdataView::Native(records) => match records.signal_type() {
+        PdataView::Native(records) => {
+            // Views read id / parent_id columns as plain values, but OTAP batches arrive with
+            // delta / quasi-delta transport encodings. Decode them first (on a copy: the
+            // arrays are reference counted) so parents join to the right children.
+            let mut records = records.into_owned();
+            records
+                .decode_transport_optimized_ids()
+                .map_err(|error| EncodeFailure::View(error.to_string()))?;
+            let records = &records;
+            match records.signal_type() {
             SignalType::Logs => {
-                let view = OtapLogsView::try_from(records.as_ref())
+                let view = OtapLogsView::try_from(records)
                     .map_err(|error| EncodeFailure::View(error.to_string()))?;
                 encode_logs(&view, frame, max_frame_bytes)?;
             }
             SignalType::Metrics => {
-                let view = OtapMetricsView::try_from(records.as_ref())
+                let view = OtapMetricsView::try_from(records)
                     .map_err(|error| EncodeFailure::View(error.to_string()))?;
                 encode_metrics(&view, frame, max_frame_bytes)?;
             }
             SignalType::Traces => {
-                let view = OtapTracesView::try_from(records.as_ref())
+                let view = OtapTracesView::try_from(records)
                     .map_err(|error| EncodeFailure::View(error.to_string()))?;
                 encode_traces(&view, frame, max_frame_bytes)?;
             }
-        },
+            }
+        }
     }
     Ok(())
 }

@@ -1927,7 +1927,7 @@ impl<'a> ExemplarView for OtapExemplarView<'a> {
         {
             return Some(Value::Double(val));
         }
-        if let Some(col) = self.exemplar_arrays.int_value
+        if let Some(col) = &self.exemplar_arrays.int_value
             && let Some(val) = col.value_at(self.row_idx)
         {
             return Some(Value::Integer(val));
