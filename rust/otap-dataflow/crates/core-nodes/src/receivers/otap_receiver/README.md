@@ -75,7 +75,9 @@ config:
 
 Other shared gRPC server fields (for example `max_decoding_message_size` and the
 TCP/HTTP2 tuning fields) are also accepted; see the
-[OTLP receiver](../otlp_receiver/README.md) for the full list.
+[OTLP receiver](../otlp_receiver/README.md) for the full list. For all `tls`
+fields and certificate reload, see
+[TLS configuration and behavior](../../../../../docs/tls.md).
 
 ## Telemetry
 

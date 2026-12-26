@@ -64,7 +64,8 @@ config:
 ```
 
 Shared gRPC client fields include connection timeout, TCP keepalive, HTTP/2
-window settings, TLS, proxy, and transport buffer settings.
+window settings, TLS, proxy, and transport buffer settings. For the `tls`
+fields, see [TLS configuration and behavior](../../../../../docs/tls.md).
 
 ## Examples
 

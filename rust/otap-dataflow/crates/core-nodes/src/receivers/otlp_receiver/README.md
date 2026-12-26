@@ -236,5 +236,6 @@ Attribute values are bounded: `signal` is `traces`, `metrics`, or `logs`;
 
 - [OTLP receiver design](../../../../../docs/otlp-receiver.md)
 - [Configuration model](../../../../../docs/configuration-model.md)
+- [TLS configuration and behavior](../../../../../docs/tls.md)
 - [Transport headers](../../../../../docs/transport-headers.md)
 - [Core node catalog](../../../README.md)

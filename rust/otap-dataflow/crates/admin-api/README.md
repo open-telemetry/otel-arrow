@@ -190,6 +190,8 @@ println!("pipelines={}", status.pipelines.len());
 
 ## Transport notes
 
+- `TlsClientConfig` is shared with other components. See
+  [TLS configuration and behavior](../../docs/tls.md#client-settings).
 - Protocol selection is explicit: use `AdminEndpoint::http(...)` or
   `AdminEndpoint::https(...)`.
 - `AdminEndpoint::from_socket_addr(...)` is available for direct address-based

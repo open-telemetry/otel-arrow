@@ -149,6 +149,7 @@ Explicit proxy configuration in YAML overrides environment variables:
 
 `proxy.tls` is only used with `https://` proxy URLs.
 With `http://` proxy URLs, `proxy.tls` is ignored.
+See [TLS configuration and behavior](tls.md#client-settings) for the fields.
 
 ```yaml
 grpc_client:

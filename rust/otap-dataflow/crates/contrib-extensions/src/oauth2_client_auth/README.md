@@ -194,16 +194,11 @@ bearer tokens, so it must be reached over TLS in production. Transport is decide
 by the `token_url` scheme: `https://` uses TLS configured by the `tls` block,
 while `http://` is plaintext and intended only for local development.
 
-`tls` is the engine's shared `TlsClientConfig` -- the same type the OTLP/HTTP
-exporter uses -- so the settings and their validation match the rest of the
-collector. The most relevant fields:
+See [shared TLS client settings](../../../../docs/tls.md#client-settings)
+for the field reference. Do not set `insecure_skip_verify` in production:
+it disables verification of the server receiving the OAuth2 credentials.
 
-| Field | Description |
-| --- | --- |
-| `ca_file` / `ca_pem` | Trust a private or enterprise CA. |
-| `include_system_ca_certs_pool` | Also trust the system store (default `true`). |
-| `cert_file` / `key_file` | Present a client certificate for mutual TLS (RFC 8705), in addition to or instead of a client secret. |
-| `insecure_skip_verify` | Skip certificate verification. Development and testing only -- it disables verification on the connection that carries the client secret. |
+To present a client certificate for mutual TLS (RFC 8705):
 
 ```yaml
 tls:

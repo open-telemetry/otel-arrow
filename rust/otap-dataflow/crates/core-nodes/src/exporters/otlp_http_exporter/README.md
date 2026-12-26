@@ -67,7 +67,8 @@ config:
 
 Shared HTTP client fields include concurrency limit, connect timeout, request
 timeout, TCP keepalive, TLS, request-body compression, and static request
-`headers`.
+`headers`. For the `http.tls` fields, see
+[TLS configuration and behavior](../../../../../docs/tls.md).
 
 ### Static request headers
 

@@ -417,7 +417,6 @@ nodes:
           #   key_file: "/path/to/server.key"
           #   client_ca_file: "/path/to/client-ca.crt"  # For mTLS
           #   include_system_ca_certs_pool: false
-          #   handshake_timeout: "10s"
           #   reload_interval: "5m"
 ```
 
@@ -545,12 +544,17 @@ config:
         key_file: "/path/to/server.key"
         client_ca_file: "/path/to/client-ca.crt"  # For mTLS
         include_system_ca_certs_pool: false
-        handshake_timeout: "10s"
         reload_interval: "5m"
 ```
 
 You can use TLS on one protocol while keeping the other plaintext, or use
 different certificates for each protocol.
+
+`handshake_timeout` applies only to gRPC. The HTTP protocol accepts the field
+but does not use it.
+
+See [TLS configuration and behavior](tls.md) for all settings, certificate
+reload, and Kubernetes volumes.
 
 ## Wait-for-Result Mode
 
