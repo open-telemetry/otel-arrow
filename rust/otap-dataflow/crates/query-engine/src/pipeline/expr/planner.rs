@@ -393,6 +393,10 @@ impl<'a> ExprPlanner<'a> {
             LogicalExpression::And(and_expr) => {
                 let left = self.plan_logical(and_expr.get_left(), functions)?;
                 let right = self.plan_logical(and_expr.get_right(), functions)?;
+                // Keep each operand's null policy, especially for negated comparisons.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapAnd(Box::new(left), Box::new(right)));
+                }
                 let left_planned = PlannedOp {
                     expr: left,
                     expr_type: ExprLogicalType::Boolean,
@@ -471,6 +475,11 @@ impl<'a> ExprPlanner<'a> {
             LogicalExpression::Or(or_expr) => {
                 let left = self.plan_logical(or_expr.get_left(), functions)?;
                 let right = self.plan_logical(or_expr.get_right(), functions)?;
+                // Each attribute predicate must resolve its own missing columns before
+                // combining rows. A fused projection can lose the other operand.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapOr(Box::new(left), Box::new(right)));
+                }
                 let left_planned = PlannedOp {
                     expr: left,
                     expr_type: ExprLogicalType::Boolean,
@@ -571,6 +580,11 @@ impl<'a> ExprPlanner<'a> {
                 }
 
                 let inner = self.plan_logical(inner_expr, functions)?;
+                // Invert the completed predicate before a surrounding cast or function
+                // can consume a nullable or absent comparison as a value.
+                if self.record_type.is_attribute() {
+                    return Ok(ScopedExpr::BitmapNot(Box::new(inner)));
+                }
                 let is_attrs_all_scope = matches!(
                     inner.effective_value_scope(&self.record_type)?.as_ref(),
                     DataScope::AttributesAll(_)
@@ -1764,9 +1778,11 @@ impl<'a> ExprPlanner<'a> {
                 Operator::Eq,
                 ScalarExpression::Static(StaticScalarExpression::String(typename_expr)),
             ) => {
-                if let RecordType::DataPoint(_) = &self.record_type {
+                if !matches!(self.record_type, RecordType::Signal(_)) {
                     return Err(Error::NotYetSupportedError {
-                        message: "Checking record type for data points not yet supported".into(),
+                        message:
+                            "Record type checks are not supported on attributes or data points"
+                                .into(),
                     });
                 }
 
@@ -2016,7 +2032,15 @@ impl<'a> ExprPlanner<'a> {
         source.expr_type = expr_logical_type.clone();
 
         match &mut source.expr {
-            ScopedExpr::BitmapAnd(_, _) | ScopedExpr::BitmapOr(_, _) | ScopedExpr::BitmapNot(_) => {
+            ScopedExpr::BitmapAnd(_, _)
+            | ScopedExpr::BitmapOr(_, _)
+            | ScopedExpr::BitmapNot(_)
+            | ScopedExpr::JoinAndEval {
+                short_circuit: Some(_),
+                ..
+            } => {
+                // Cast the completed predicate. A short-circuit can return its boolean
+                // result without running the join's DataFusion expression.
                 let mut eval = LeafEval::new_df_expr(col(arg_column_name(0)), false)?;
                 cast_leaf_eval(&mut eval, arrow_type)?;
                 source.expr = ScopedExpr::JoinAndEval {

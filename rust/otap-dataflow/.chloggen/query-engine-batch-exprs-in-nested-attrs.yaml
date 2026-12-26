@@ -1,0 +1,9 @@
+change_type: bug_fix
+component: query-engine
+note: Support has_transport_header() in nested attribute filters, conditions, and assignments.
+issues: [4719]
+subtext: |
+  In nested attribute pipelines, a missing comparison no longer hides a matching
+  OR operand. Negated comparisons now keep non-matching attributes, including
+  nulls, and preserve explicit casts. Filters see the new value after an
+  assignment changes an attribute's type.

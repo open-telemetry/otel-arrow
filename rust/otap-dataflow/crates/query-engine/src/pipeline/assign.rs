@@ -1241,7 +1241,8 @@ impl PipelineStage for AssignPipelineStage {
     /// ```
     ///
     /// Effectively what this means is the only types of expressions that will be evaluated are
-    /// those which reference the virtual "value" column and/or static literals.
+    /// those which reference the virtual "value" column, static literals and/or properties of
+    /// the whole batch (e.g. `has_transport_header("foo")`).
     async fn execute_on_attributes(
         &mut self,
         attrs_record_batch: RecordBatch,
@@ -1352,62 +1353,50 @@ impl PipelineStage for AssignPipelineStage {
             }
         }
 
-        // create a new record batch including the result column ...
-
-        let field_index = field_name.and_then(|field_name| {
-            attrs_record_batch
-                .schema()
-                .fields()
-                .find(field_name)
-                .map(|(i, _)| i)
-        });
-
-        let mut fields = attrs_record_batch.schema_ref().fields.to_vec();
-        let mut columns = attrs_record_batch.columns().to_vec();
-
-        // In OTAP if a column is all null, we don't include it in the batch, so this flag will
-        // be used to determine whether the result column is included in the result batch
-        let all_nulls = result.null_count() == attrs_record_batch.num_rows();
-
-        if let Some(field_index) = field_index {
-            if all_nulls {
-                // remove the existing column
-                _ = fields.remove(field_index);
-                _ = columns.remove(field_index);
-            } else {
-                // replace the existing column
-                fields[field_index] = Arc::new(
-                    fields[field_index]
-                        .as_ref()
-                        .clone()
-                        .with_data_type(result.data_type().clone()),
-                );
-                columns[field_index] = result;
-            }
-        } else {
-            // insert new column
-            if !all_nulls && let Some(field_name) = field_name {
-                fields.push(Arc::new(Field::new(
-                    field_name,
-                    result.data_type().clone(),
-                    true,
-                )));
-                columns.push(result);
-            }
-        }
-
-        // replace the type column if the result may have changed the type for some row
-        let type_mismatch = type_column
+        // A nested assignment replaces every value in this batch. Drop all old
+        // typed columns, otherwise a later comparison can read a stale value.
+        let num_rows = attrs_record_batch.num_rows();
+        let type_changed = type_column
             .values()
             .iter()
             .any(|val| *val != result_attr_type as u8);
+        let mut fields = Vec::with_capacity(input_schema.fields().len() + 1);
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(input_schema.fields().len() + 1);
+        for (field, column) in input_schema
+            .fields()
+            .iter()
+            .zip(attrs_record_batch.columns())
+        {
+            match field.name().as_str() {
+                consts::ATTRIBUTE_STR
+                | consts::ATTRIBUTE_INT
+                | consts::ATTRIBUTE_DOUBLE
+                | consts::ATTRIBUTE_BOOL
+                | consts::ATTRIBUTE_BYTES
+                | consts::ATTRIBUTE_SER => continue,
+                consts::ATTRIBUTE_TYPE if type_changed => {
+                    columns.push(Arc::new(UInt8Array::from(vec![
+                        result_attr_type as u8;
+                        num_rows
+                    ])));
+                }
+                _ => columns.push(Arc::clone(column)),
+            }
+            fields.push(Arc::clone(field));
+        }
 
-        if type_mismatch {
-            let new_type_column = UInt8Array::from_iter_values(std::iter::repeat_n(
-                result_attr_type as u8,
-                attrs_record_batch.num_rows(),
-            ));
-            columns[type_column_index] = Arc::new(new_type_column)
+        if let Some(name) = field_name
+            && result.null_count() != num_rows
+        {
+            let field = match input_schema.fields().find(name) {
+                Some((_, field)) => field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(result.data_type().clone()),
+                None => Field::new(name, result.data_type().clone(), true),
+            };
+            fields.push(Arc::new(field));
+            columns.push(result);
         }
 
         Ok(RecordBatch::try_new(

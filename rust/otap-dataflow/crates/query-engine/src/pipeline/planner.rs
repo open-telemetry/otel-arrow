@@ -453,12 +453,13 @@ impl<'a> PipelinePlanner<'a> {
                     let mut default_branch = None;
                     let mut pipeline_branches = vec![];
                     for (i, branch) in branch_expr.get_branches().iter().enumerate() {
-                        // Try to narrow the signal context based on the branch
-                        // condition (smart-cast). For example, if the condition is
-                        // `is Log`, the inner pipeline uses SignalContext::Single(Logs).
-                        let narrowed_record_type = match branch.get_condition() {
-                            Some(condition) => self.try_narrow_record_type(condition),
-                            None => self.record_type.clone(),
+                        // Validate the condition before narrowing the branch (e.g. `is Log`).
+                        let (predicate, narrowed_record_type) = match branch.get_condition() {
+                            Some(condition) => (
+                                Some(expr_planner.plan_logical(condition, functions)?),
+                                self.try_narrow_record_type(condition),
+                            ),
+                            None => (None, self.record_type.clone()),
                         };
                         let branch_planner = Self::new(narrowed_record_type, self.node_bindings)
                             .with_filter_attribute_keys_case_sensitive(
@@ -471,14 +472,10 @@ impl<'a> PipelinePlanner<'a> {
                             otap_batch,
                         )?;
 
-                        match branch.get_condition() {
-                            Some(condition) => {
-                                let predicate = expr_planner.plan_logical(condition, functions)?;
-                                pipeline_branches.push(ConditionalPipelineStageBranch::new(
-                                    predicate,
-                                    pipeline_stages,
-                                ))
-                            }
+                        match predicate {
+                            Some(predicate) => pipeline_branches.push(
+                                ConditionalPipelineStageBranch::new(predicate, pipeline_stages),
+                            ),
                             None => {
                                 let is_final_branch = i == branch_expr.get_branches().len() - 1;
                                 if !is_final_branch {
