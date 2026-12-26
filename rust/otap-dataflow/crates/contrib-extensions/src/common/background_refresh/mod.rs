@@ -17,6 +17,8 @@ pub use metrics::{
 pub use metrics::{
     assert_factory_registers_extension_auth_metrics, new_test_auth_extension_metrics,
 };
+#[allow(unused_imports)]
 pub use provider::{
-    BackgroundProviderExtension, BackgroundProviderRefreshPolicy, BackgroundProviderSource,
+    BackgroundFetchOutcome, BackgroundProviderExtension, BackgroundProviderRefreshPolicy,
+    BackgroundProviderSource,
 };
