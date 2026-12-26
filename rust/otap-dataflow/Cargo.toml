@@ -270,11 +270,11 @@ url = "2.5.7"
 uuid = { version = "1.17.0", features = ["fast-rng", "v4", "v7"] }
 x509-parser = { version = "0.18.1", default-features = false }
 # Post-v0.30.0 revision with the gix 0.90.0 security update.
-weaver_common = { git = "https://github.com/open-telemetry/weaver.git", rev = "60806a54d217815a692616703117ac491dda83c0" }
-weaver_forge = { git = "https://github.com/open-telemetry/weaver.git", rev = "60806a54d217815a692616703117ac491dda83c0" }
-weaver_resolved_schema = { git = "https://github.com/open-telemetry/weaver.git", rev = "60806a54d217815a692616703117ac491dda83c0" }
-weaver_resolver = { git = "https://github.com/open-telemetry/weaver.git", rev = "60806a54d217815a692616703117ac491dda83c0" }
-weaver_semconv = { git = "https://github.com/open-telemetry/weaver.git", rev = "60806a54d217815a692616703117ac491dda83c0" }
+weaver_common = { git = "https://github.com/open-telemetry/weaver.git", rev = "525b019115b132e98b513b0b37ecb7296bbd645e" }
+weaver_forge = { git = "https://github.com/open-telemetry/weaver.git", rev = "525b019115b132e98b513b0b37ecb7296bbd645e" }
+weaver_resolved_schema = { git = "https://github.com/open-telemetry/weaver.git", rev = "525b019115b132e98b513b0b37ecb7296bbd645e" }
+weaver_resolver = { git = "https://github.com/open-telemetry/weaver.git", rev = "525b019115b132e98b513b0b37ecb7296bbd645e" }
+weaver_semconv = { git = "https://github.com/open-telemetry/weaver.git", rev = "525b019115b132e98b513b0b37ecb7296bbd645e" }
 sha1 = { version = "0.11" }
 sha2 = "0.11.0"
 glob = "0.3.3"

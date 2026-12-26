@@ -12931,7 +12931,7 @@ dependencies = [
 [[package]]
 name = "weaver_common"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "flate2",
  "gix",
@@ -12952,19 +12952,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "weaver_diff"
-version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
-dependencies = [
- "serde_json",
- "similar",
- "walkdir",
-]
-
-[[package]]
 name = "weaver_forge"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "convert_case 0.12.0",
  "globset",
@@ -12989,7 +12979,6 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
  "weaver_common",
- "weaver_diff",
  "weaver_resolved_schema",
  "weaver_resolver",
  "weaver_semconv",
@@ -12998,7 +12987,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolved_schema"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "log",
  "schemars 1.2.3",
@@ -13012,7 +13001,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolver"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "globset",
  "itertools 0.15.0",
@@ -13020,14 +13009,12 @@ dependencies = [
  "lru",
  "miette",
  "rayon",
- "semver",
  "serde",
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
  "walkdir",
  "weaver_common",
- "weaver_diff",
  "weaver_resolved_schema",
  "weaver_semconv",
 ]
@@ -13035,7 +13022,7 @@ dependencies = [
 [[package]]
 name = "weaver_semconv"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "glob",
  "globset",
@@ -13051,7 +13038,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
- "ureq",
  "url",
  "weaver_common",
 ]
@@ -13059,7 +13045,7 @@ dependencies = [
 [[package]]
 name = "weaver_version"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "schemars 1.2.3",
  "semver",
