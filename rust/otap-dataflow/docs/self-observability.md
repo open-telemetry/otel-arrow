@@ -236,12 +236,10 @@ attributes that earlier versions used.
 | --- | --- | --- |
 | Process / engine | `engine` | none; process identity is on `target_info` |
 | Controller extension | `controller_extension` | `controller_extension.id` |
-| Worker core | `controller.attrs` | `core.id`, `numa.node.id` |
 | Pipeline instance and its Tokio runtime | `pipeline_instance`, `runtime` | `pipeline_group.id`, `pipeline.id`, `pipeline.uid`, `pipeline_instance.deployment_generation`, `core.id`, `numa_node.id` |
-| Pipeline scope of extensions | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
 | Node instance | `node` | `node.id`, `node.urn`, `node.kind`, plus `pipeline_instance` and an optional `custom` map |
 | Channel | `channel` | `channel.id`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, plus `pipeline_instance` |
-| Extension instance | `extension.attrs` | `extension.id`, `extension.variant`, `scope.kind`, plus `pipeline.attrs` |
+| Pipeline extension | `pipeline_extension` | `pipeline_extension.id`, `pipeline_extension.variant`, plus `pipeline_instance` |
 | Processor flow range | `flow` | `flow.id`, `flow.start_node`, `flow.end_node`, `flow.purpose`, plus `pipeline_instance` |
 
 ## Metrics reference

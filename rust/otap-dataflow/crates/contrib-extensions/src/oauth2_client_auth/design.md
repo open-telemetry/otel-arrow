@@ -138,8 +138,9 @@ flowchart LR
 1. **Construction.** At factory time, `create()` deserializes and validates the
    config, builds an `Auth` (an OAuth 2.0 client bound to the grant type,
    `token_url`, scopes, `endpoint_params`, and a TLS-configured HTTP client),
-   registers the metric set, and constructs the extension with an empty `watch`
-   channel (`Option<BearerToken> = None`).
+   and constructs the extension with an empty `watch` channel
+   (`Option<BearerToken> = None`). The engine registers the metric set once it
+   knows that a node uses the extension.
 2. **Background refresh.** When the engine spawns the extension, `start()` runs a
    loop that requests a token, publishes it onto the `watch` channel, and
    schedules the next refresh `expiry_buffer` ahead of expiry. After the first
@@ -207,7 +208,7 @@ Only two things are OAuth-specific:
   `log_refresh_failure()` emits the `oauth2_client_auth.token_refresh_failed`
   event.
 - `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
-  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  `BackgroundProviderMetricsTracker::register`) implements `BackgroundProviderMetrics`,
   exposing its dimensioned acquisition counter (`outcome`) and duration
   histogram to the generic tracker.
 

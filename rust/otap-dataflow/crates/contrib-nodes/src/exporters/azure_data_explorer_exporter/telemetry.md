@@ -63,7 +63,7 @@ provider. With `azure_identity_auth`, these instruments use the shared
 `extension.auth` metric set with
 `extension.type="urn:microsoft:extension:azure_identity_auth"`. Failure counts
 for a specific exporter come from `extension.auth.acquisitions` filtered to
-`outcome="failure"`, that `extension.type`, and the scope's `extension.id`
+`outcome="failure"`, that `extension.type`, and the scope's `pipeline_extension.id`
 matching the exporter's `bearer_token_provider` binding (scoped to the
 relevant pipeline if extension IDs are reused across pipelines), since renaming
 the unfiltered counter would count successes and other instances as well.

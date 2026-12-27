@@ -7,6 +7,7 @@ use std::io::Write;
 
 use futures::{FutureExt, StreamExt};
 use otel_arrow_dfe_config::error::Error as ConfigError;
+use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::shared::capability::auth::api_key_provider::ApiKeyProvider;
 use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension as SharedExtension};
 use otel_arrow_dfe_engine::shared::message::SharedReceiver;

@@ -13,83 +13,28 @@ entities:
         package: otel-arrow-dfe-engine
         type: Engine
         source: crates/engine/src/entities.rs
-- type: otap.controller
-  brief: An OTAP Dataflow controller telemetry entity.
+- type: otap.pipeline_extension
+  brief: An extension in a pipeline instance.
   stability: development
   requirement_level: recommended
   identity:
   - ref: core.id
-  - ref: numa.node.id
-  annotations:
-    otap_dataflow:
-      scope_descriptor: controller.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: EngineAttributeSet
-        source: crates/engine/src/attributes.rs
-      parent_entities:
-      - otap.engine
-- type: otap.pipeline
-  brief: An OTAP Dataflow pipeline telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: numa.node.id
-  - ref: pipeline.group.id
+  - ref: numa_node.id
   - ref: pipeline.id
+  - ref: pipeline.uid
+  - ref: pipeline_extension.id
+  - ref: pipeline_extension.variant
+  - ref: pipeline_group.id
+  - ref: pipeline_instance.deployment_generation
   annotations:
     otap_dataflow:
-      scope_descriptor: pipeline.attrs
+      scope_descriptor: pipeline_extension
       rust:
         package: otel-arrow-dfe-engine
-        type: PipelineAttributeSet
-        source: crates/engine/src/attributes.rs
+        type: PipelineExtension
+        source: crates/engine/src/entities.rs
       parent_entities:
-      - otap.controller
-- type: otap.extension.scope
-  brief: An OTAP Dataflow extension scope telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: scope.kind
-  annotations:
-    otap_dataflow:
-      scope_descriptor: extension.scope.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: ExtensionScopeAttributeSet
-        source: crates/engine/src/attributes.rs
-      parent_entities:
-      - otap.pipeline
-- type: otap.extension
-  brief: An OTAP Dataflow extension telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: extension.id
-  - ref: extension.variant
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: scope.kind
-  annotations:
-    otap_dataflow:
-      scope_descriptor: extension.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: ExtensionAttributeSet
-        source: crates/engine/src/attributes.rs
-      parent_entities:
-      - otap.extension.scope
+      - otap.pipeline_instance
 - type: otap.node
   brief: A node of a pipeline instance.
   stability: development

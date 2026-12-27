@@ -86,7 +86,7 @@ The OTAP pipeline execution engine running in the process.
 
 Attributes:
 
-- `numa.node.id`: NUMA node identifier.
+- `numa_node.id`: NUMA node identifier.
 - `core.id`: Core CPU identifier.
 - `thread.id`: Thread identifier.
 
@@ -96,7 +96,7 @@ A data processing pipeline running within the OTAP Execution Engine.
 
 Attributes:
 
-- `pipeline.group.id`: Pipeline group unique identifier.
+- `pipeline_group.id`: Pipeline group unique identifier.
 - `pipeline.id`: Pipeline unique identifier.
 - `pipeline.uid`: Generated when the pipeline is created.
 - `pipeline_instance.deployment_generation`: Deployment generation of the running
@@ -114,8 +114,7 @@ Attributes:
 
 - `node.id`: Node unique identifier (in scope of the pipeline).
 - `node.urn`: Node plugin URN.
-- `node.kind`: Node kind ("receiver", "processor", or "exporter"). Channel
-  signals still report it as `node.type`.
+- `node.kind`: Node kind ("receiver", "processor", or "exporter").
 - `custom`: Map of the attributes that the user configured for the node. Left out
   if there are none.
 
@@ -130,6 +129,16 @@ convention defined in the
 [telemetry crate README](../../crates/telemetry/README.md#logging-macros), while
 `node.id` identifies the runtime instance and `node.urn` carries the complete
 canonical component identity.
+
+### Pipeline extension
+
+An extension in a pipeline. The local and the shared variant of an extension are
+separate entities. A variant that no node uses is not registered.
+
+Attributes:
+
+- `pipeline_extension.id`: Extension unique identifier (in scope of the pipeline).
+- `pipeline_extension.variant`: Variant of the extension ("local" or "shared").
 
 ### Channels
 
@@ -162,7 +171,7 @@ Attributes:
 The `channel.id` format depends on the channel kind:
 
 - Control Channel: `node:{node.id}:control` for a node, and
-  `extension:{extension.id}:control` for an extension.
+  `extension:{pipeline_extension.id}:control` for an extension.
 - PData Channel: `hyperedge:<hash>`, where the stable hash covers the complete
   source, destination, and dispatch-policy signature.
 
@@ -177,10 +186,10 @@ and may change on restart or reconfiguration.
   change if the host is renamed.
 - `container.id`: Stable for the container lifetime.
 - `process.pid`, `process.creation.time`: Stable for the process lifetime.
-- `numa.node.id`, `core.id`: Stable for a host boot; may change with CPU or NUMA
+- `numa_node.id`, `core.id`: Stable for a host boot; may change with CPU or NUMA
   reconfiguration.
 - `thread.id`: Stable for the thread lifetime; may be reused after thread exit.
-- `pipeline.group.id`, `pipeline.id`, `node.id`: Stable across configuration
+- `pipeline_group.id`, `pipeline.id`, `node.id`: Stable across configuration
   reloads; intended to remain consistent for the same logical pipeline graph.
 - `channel.id`: Stable across configuration reloads while its owner or complete
   PData hyperedge signature remains unchanged.

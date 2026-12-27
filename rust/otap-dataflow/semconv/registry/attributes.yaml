@@ -511,10 +511,6 @@ attributes:
   type: int
   stability: development
   brief: The denominator value recorded by OTAP Dataflow internal telemetry.
-- key: deployment.generation
-  type: int
-  stability: development
-  brief: Deployment generation for this runtime instance.
 - key: deployment_generation
   type: int
   stability: development
@@ -963,18 +959,10 @@ attributes:
   type: string
   stability: development
   brief: The extension value recorded by OTAP Dataflow internal telemetry.
-- key: extension.id
-  type: string
-  stability: development
-  brief: Extension unique identifier within its host scope.
 - key: extension.type
   type: string
   stability: development
   brief: Registered extension type URN (for example, `urn:otel:extension:gcp_auth`).
-- key: extension.variant
-  type: string
-  stability: development
-  brief: Physical variant of the extension (`"local"` or `"shared"`).
 - key: extension_id
   type: string
   stability: development
@@ -1473,10 +1461,6 @@ attributes:
   type: int
   stability: development
   brief: The num_rows value recorded by OTAP Dataflow internal telemetry.
-- key: numa.node.id
-  type: int
-  stability: development
-  brief: NUMA node identifier.
 - key: numa_node.id
   type: int
   stability: development
@@ -1710,10 +1694,6 @@ attributes:
   type: string
   stability: development
   brief: The phase value recorded by OTAP Dataflow internal telemetry.
-- key: pipeline.group.id
-  type: string
-  stability: development
-  brief: Pipeline group identifier.
 - key: pipeline.id
   type: string
   stability: development
@@ -2342,10 +2322,6 @@ attributes:
   type: string
   stability: development
   brief: The scope value recorded by OTAP Dataflow internal telemetry.
-- key: scope.kind
-  type: string
-  stability: development
-  brief: Scope kind discriminator. Always paired with the populated payload field that matches it.
 - key: segment
   type: int
   stability: development

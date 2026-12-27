@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use azure_core::http::RetryOptions;
 use futures::{FutureExt, StreamExt};
+use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::shared::capability::auth::sasl_credential_provider::SaslCredentialProvider as SharedSaslCredentialProvider;
 use otel_arrow_dfe_engine::shared::extension::{ControlChannel, Extension};
 use otel_arrow_dfe_engine::shared::message::SharedReceiver;

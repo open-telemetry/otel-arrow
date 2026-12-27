@@ -12,7 +12,7 @@ checks do **not** enforce their project-specific meaning.
 | Annotation under `otap_dataflow` | Meaning |
 | --- | --- |
 | `scope_entities` (event or metric) | Possible **producing instrumentation scopes**; defaults to the engine. Native `entity_associations: [otap.engine]` identifies the **resource**. Engine-wide signals have no extra scope keys; `service.instance.id` stays on the resource. |
-| `scope_descriptor` (entity) | Name of the corresponding Rust attribute-set descriptor, e.g. `node.attrs`. |
+| `scope_descriptor` (entity) | Name of the corresponding Rust attribute-set descriptor, e.g. `node`. |
 | `parent_entities` (entity) | Enclosing scope types. They do not represent a live topology edge. Omit when not applicable. |
 | `dynamic_identity` (entity) | The static named keys are supplemented by user-provided keys. Defaults to false. |
 | `rust.{package,type,source}` (entity) | Workspace package, type name and source file for the corresponding engine declaration. |

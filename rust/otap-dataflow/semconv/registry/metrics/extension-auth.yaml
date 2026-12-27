@@ -18,7 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.auth
 - name: extension.auth.duration
   brief: Acquisition duration in seconds.
@@ -38,5 +38,5 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.auth

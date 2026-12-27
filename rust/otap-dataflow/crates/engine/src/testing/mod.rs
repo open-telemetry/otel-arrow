@@ -15,9 +15,9 @@
 //! submodules.
 
 use crate::Interests;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::context::ExtensionContext;
 use crate::context::{ControllerContext, PipelineContext};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::context::{ExtensionContext, ExtensionHostContext};
 use crate::control::NodeControlMsg;
 #[cfg(test)]
 use crate::entities::Flow;
@@ -318,9 +318,22 @@ pub fn single_node_test_context<PData: 'static + Clone + std::fmt::Debug>(
 
 /// Create a minimal [`ExtensionContext`] suitable for unit tests of the
 /// extension subsystem. Returns the context and the underlying registry.
+///
+/// The entities of the extension have the id `test_extension`.
 #[cfg(any(test, feature = "test-utils"))]
 #[must_use]
 pub fn test_extension_ctx() -> (ExtensionContext, TelemetryRegistryHandle) {
+    let (host, registry) = test_extension_host_ctx();
+    (
+        ExtensionContext::new(host, "test_extension".into()),
+        registry,
+    )
+}
+
+/// Creates the context that the extensions of a test pipeline have in common.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub(crate) fn test_extension_host_ctx() -> (ExtensionHostContext, TelemetryRegistryHandle) {
     let registry = TelemetryRegistryHandle::new();
     let mut context = ControllerContext::new(registry.clone()).pipeline_context_with(
         "test_group".into(),
@@ -332,7 +345,7 @@ pub fn test_extension_ctx() -> (ExtensionContext, TelemetryRegistryHandle) {
     // Keeps the instance registered. This also keeps the registry in memory until the test
     // process exits, so tests must not rely on it being freed earlier.
     std::mem::forget(register_test_instance(&mut context));
-    (context.extension_context(), registry)
+    (context.extension_host_context(), registry)
 }
 
 /// Create a minimal extension effect handler for tests that run an extension directly.
@@ -377,6 +390,22 @@ pub fn take_test_extension_readiness_probe(
     wrapper.take_readiness_probe()
 }
 
+/// Wires the telemetry of an extension variant as the engine does when it keeps the variant.
+///
+/// `ext_ctx` is the context that the variant was created with. The entities and metric sets are
+/// released with the returned wrapper.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn wire_test_extension(
+    wrapper: crate::extension::ExtensionWrapper,
+    ext_ctx: &mut ExtensionContext,
+) -> (
+    crate::extension::ExtensionWrapper,
+    otel_arrow_dfe_telemetry::registry::EntityKey,
+) {
+    wrapper.wire_telemetry(ext_ctx, &mut Default::default(), false)
+}
+
 /// Run an extension through the engine's spawn and readiness gates, then shut it down.
 ///
 /// The caller must drive `runtime` with [`tokio::runtime::LocalRuntime::block_on`].
@@ -390,29 +419,19 @@ pub fn take_test_extension_readiness_probe(
 /// Panics if an extension still running after the gate fails to shut down cleanly.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn test_extension_readiness(
-    mut wrapper: crate::extension::ExtensionWrapper,
+    wrapper: crate::extension::ExtensionWrapper,
     runtime: &LocalRuntime,
-    ext_ctx: &ExtensionContext,
+    ext_ctx: &mut ExtensionContext,
 ) -> Result<(), crate::error::Error> {
-    let entity_key = match wrapper.entity_key() {
-        Some(key) => key,
-        None => {
-            let (_, guard) = ext_ctx
-                .extension_telemetry_handle(wrapper.name(), wrapper.variant())
-                .into_guard();
-            let key = guard.handle().entity_key();
-            wrapper = wrapper.with_entity_telemetry_guard(guard);
-            key
-        }
-    };
+    let wired = wire_test_extension(wrapper, ext_ctx);
     let (tx, _rx) = flume::bounded(8);
     let mut lifecycle = crate::extension_lifecycle::ExtensionLifecycle::spawn(
-        vec![(wrapper, entity_key)],
+        vec![wired],
         runtime,
         otel_arrow_dfe_telemetry::reporter::MetricsReporter::new(tx),
         Default::default(),
-        ext_ctx,
-        crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.clone()),
+        ext_ctx.host(),
+        crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.host().clone()),
     );
     let outcome = async {
         lifecycle.wait_all_spawned().await?;

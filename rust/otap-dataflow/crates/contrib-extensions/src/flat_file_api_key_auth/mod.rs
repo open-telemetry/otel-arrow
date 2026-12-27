@@ -26,7 +26,6 @@ use otel_arrow_dfe_engine::capability::auth::api_key_provider::ApiKeyProvider;
 use otel_arrow_dfe_engine::capability::auth::{ApiKey, ApiKeyAttributes};
 use otel_arrow_dfe_engine::config::ExtensionConfig;
 use otel_arrow_dfe_engine::context::ExtensionContext;
-use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
@@ -34,7 +33,7 @@ use tokio::sync::watch;
 
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 use self::auth::FlatFileApiKeyAuth;
@@ -81,10 +80,6 @@ fn create(
 ) -> Result<ExtensionBundle, ConfigError> {
     let (config, attributes) = parse_config(&ext_config.config)?;
 
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_API_KEY_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
-
     let (tx, _rx) = watch::channel(None);
     let refresh_policy = if config.key_secret_file.is_some() {
         BackgroundProviderRefreshPolicy::periodic(config.key_secret_file_refresh).map_err(|e| {
@@ -101,14 +96,13 @@ fn create(
         FlatFileApiKeyAuth::new(config, attributes),
         refresh_policy,
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::register(ext_ctx, FLAT_FILE_API_KEY_AUTH_URN),
     );
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe()
         .shared::<FlatFileApiKeyAuthExtension>(extension)
-        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

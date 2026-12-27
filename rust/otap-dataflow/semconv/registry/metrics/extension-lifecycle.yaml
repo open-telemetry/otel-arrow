@@ -13,7 +13,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.error
   brief: ''
@@ -28,7 +28,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.ok
   brief: ''
@@ -43,7 +43,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.completed.panic
   brief: ''
@@ -58,7 +58,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.shutdown.sent
   brief: ''
@@ -73,7 +73,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.shutdown.timeout
   brief: ''
@@ -88,7 +88,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.spawned
   brief: ''
@@ -103,7 +103,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle
 - name: extension.lifecycle.state
   brief: ''
@@ -118,5 +118,5 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.pipeline_extension
       metric_set: extension.lifecycle

@@ -2,25 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tests of the ports and channels that the engine registers when it connects the nodes, and of
-//! the flows that it registers when it runs them.
+//! the flows and extensions that it registers.
 
 use super::*;
 use crate::config::ReceiverConfig;
-use crate::context::PipelineContext;
-use crate::control::{pipeline_completion_msg_channel, runtime_ctrl_msg_channel};
+use crate::context::{ExtensionContext, PipelineContext};
+use crate::control::{
+    ExtensionControlMsg, pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
+};
 use crate::entities::InstanceOwner;
 use crate::error::ProcessorErrorKind;
+use crate::extension::wrapper::ExtensionVariant;
+use crate::extension::{EffectHandler, ExtensionWrapper};
 use crate::local::{
-    exporter as local_exporter, processor as local_processor, receiver as local_receiver,
+    exporter as local_exporter, extension as local_extension, processor as local_processor,
+    receiver as local_receiver,
 };
 use crate::message::{ExporterInbox, Message, Sender};
 use crate::processor::ProcessorRuntimeRequirements;
-use crate::shared::exporter as shared_exporter;
+use crate::shared::{exporter as shared_exporter, extension as shared_extension};
 use crate::terminal_state::TerminalState;
+use crate::testing::capability::no_op_stateless::{
+    LocalNoOpStateless, NoOpStateless, SharedNoOpStateless,
+};
 use crate::wiring_contract::WiringContract;
 use crate::{
-    BuildState, ExporterFactory, HyperEdgeRuntime, NodeIdPortName, PipelineFactory,
-    ProcessorFactory, ReceiverFactory, testing, wire_hyper_edges,
+    BuildState, ExporterFactory, ExtensionFactory, HyperEdgeRuntime, NodeIdPortName,
+    PipelineFactory, ProcessorFactory, ReceiverFactory, extension_capabilities, testing,
+    wire_hyper_edges,
 };
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::DispatchPolicy;
@@ -30,21 +39,27 @@ use otel_arrow_dfe_config::policy::{
 };
 use otel_arrow_dfe_config::{MetricLevel, SignalType};
 use otel_arrow_dfe_state::store::ObservedStateStore;
-use otel_arrow_dfe_telemetry::attributes::AttributeValue;
+use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
 use otel_arrow_dfe_telemetry::entity::EntityRecord;
-use otel_arrow_dfe_telemetry::metrics::MetricValue;
+use otel_arrow_dfe_telemetry::instrument::Counter;
+use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetExport, MetricValue};
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
+use otel_arrow_dfe_telemetry_macros::metric_set;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, mpsc};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const RECEIVER: &str = "urn:test:receiver:wiring";
 const PROCESSOR: &str = "urn:test:processor:flow";
 const LOCAL_EXPORTER: &str = "urn:test:exporter:wiring_local";
 const SHARED_EXPORTER: &str = "urn:test:exporter:wiring_shared";
+const EXTENSION: &str = "urn:test:extension:wiring";
+const SHARED_EXTENSION: &str = "urn:test:extension:wiring_shared";
 
 /// A message with a signal, without which the channel endpoints do not count it.
 #[derive(Clone, Debug)]
@@ -138,15 +153,168 @@ impl local_processor::Processor<TestData> for FlowNode {
     }
 }
 
+#[metric_set(name = "test.extension")]
+#[derive(Debug, Default, Clone)]
+struct TestExtensionMetrics {
+    /// Number of runs.
+    #[metric(unit = "{run}")]
+    runs: Counter<u64>,
+}
+
+/// Reports its only count in its terminal state.
+#[derive(Clone)]
+struct SharedExtension {
+    metrics: Arc<Mutex<MetricSet<TestExtensionMetrics>>>,
+}
+
+/// The local variant, which has to be another type.
+#[derive(Clone)]
+struct LocalExtension(SharedExtension);
+
+impl SharedExtension {
+    fn new(ext_ctx: &ExtensionContext, variant: ExtensionVariant) -> Self {
+        let metrics = ext_ctx.telemetry(variant).register_metric_set();
+        Self {
+            metrics: Arc::new(Mutex::new(metrics)),
+        }
+    }
+
+    fn finish(&self) -> TerminalState {
+        let mut metrics = self.metrics.lock().expect("not poisoned");
+        metrics.runs.add(1);
+        TerminalState::new(
+            Instant::now() + Duration::from_secs(5),
+            [metrics.snapshot()],
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl shared_extension::Extension for SharedExtension {
+    async fn start(
+        self: Box<Self>,
+        mut ctrl: shared_extension::ControlChannel,
+        _effect_handler: EffectHandler,
+    ) -> Result<TerminalState, Error> {
+        while !matches!(
+            ctrl.recv().await,
+            Ok(ExtensionControlMsg::Shutdown { .. }) | Err(_)
+        ) {}
+        Ok(self.finish())
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl local_extension::Extension for LocalExtension {
+    async fn start(
+        self: Rc<Self>,
+        mut ctrl: local_extension::ControlChannel,
+        _effect_handler: EffectHandler,
+    ) -> Result<TerminalState, Error> {
+        while !matches!(
+            ctrl.recv().await,
+            Ok(ExtensionControlMsg::Shutdown { .. }) | Err(_)
+        ) {}
+        Ok(self.0.finish())
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedNoOpStateless for SharedExtension {
+    fn name(&self) -> &str {
+        "shared"
+    }
+    fn echo(&self, value: u64) -> u64 {
+        value
+    }
+    async fn ping(&self) -> u64 {
+        0
+    }
+    async fn echo_async(&self, value: String) -> String {
+        value
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl LocalNoOpStateless for LocalExtension {
+    fn name(&self) -> &str {
+        "local"
+    }
+    fn echo(&self, value: u64) -> u64 {
+        value
+    }
+    async fn ping(&self) -> u64 {
+        0
+    }
+    async fn echo_async(&self, value: String) -> String {
+        value
+    }
+}
+
+const EXTENSIONS: &[ExtensionFactory] = &[
+    ExtensionFactory {
+        name: EXTENSION,
+        description: "has a local and a shared variant, and fails if told to",
+        documentation_url: "",
+        capabilities: Some(extension_capabilities!(
+            (shared: SharedExtension, local: LocalExtension) => [NoOpStateless]
+        )),
+        create: |ext_ctx, name, user_config, config| {
+            let shared = SharedExtension::new(ext_ctx, ExtensionVariant::Shared);
+            let local = LocalExtension(SharedExtension::new(ext_ctx, ExtensionVariant::Local));
+            if user_config.config["fails"] == true {
+                return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: "test failure".to_owned(),
+                });
+            }
+            Ok(ExtensionWrapper::builder(name, user_config, config)
+                .active()
+                .shared(shared)
+                .local(Rc::new(local))
+                .build()
+                .expect("the bundle is valid"))
+        },
+        validate_config: |_| Ok(()),
+    },
+    ExtensionFactory {
+        name: SHARED_EXTENSION,
+        description: "registers metrics for a local variant that it does not have",
+        documentation_url: "",
+        capabilities: Some(extension_capabilities!(
+            shared: SharedExtension => [NoOpStateless]
+        )),
+        create: |ext_ctx, name, user_config, config| {
+            let _unbuilt = SharedExtension::new(ext_ctx, ExtensionVariant::Local);
+            let shared = SharedExtension::new(ext_ctx, ExtensionVariant::Shared);
+            Ok(ExtensionWrapper::builder(name, user_config, config)
+                .active()
+                .shared(shared)
+                .build()
+                .expect("the bundle is valid"))
+        },
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    },
+];
+
 const RECEIVERS: &[ReceiverFactory<TestData>] = &[ReceiverFactory {
     name: RECEIVER,
-    create: |_, node, node_config, config: &ReceiverConfig, _| {
+    create: |_, node, node_config, config: &ReceiverConfig, capabilities| {
+        match node_config.config["claims"].as_str() {
+            Some("local") => drop(capabilities.require_local::<NoOpStateless>()),
+            Some("shared") => drop(capabilities.require_shared::<NoOpStateless>()),
+            Some("fail") => {
+                return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: "receiver failure".to_owned(),
+                });
+            }
+            _ => {}
+        }
         Ok(ReceiverWrapper::local(Idle, node, node_config, config))
     },
     work_coordinators: None,
     context_declarations: None,
     wiring_contract: WiringContract::UNRESTRICTED,
-    validate_config: otel_arrow_dfe_config::validation::no_config,
+    validate_config: |_| Ok(()),
 }];
 
 const EXPORTERS: &[ExporterFactory<TestData>] = &[
@@ -190,7 +358,7 @@ const PROCESSORS: &[ProcessorFactory<TestData>] = &[ProcessorFactory {
 }];
 
 static FACTORY: PipelineFactory<TestData> =
-    PipelineFactory::new(RECEIVERS, PROCESSORS, EXPORTERS, &[]);
+    PipelineFactory::new(RECEIVERS, PROCESSORS, EXPORTERS, EXTENSIONS);
 
 struct Fixture {
     context: PipelineContext,
@@ -228,18 +396,24 @@ impl Fixture {
         config: PipelineConfig,
         telemetry: TelemetryPolicy,
     ) -> RuntimePipeline<TestData> {
-        FACTORY
-            .build(
-                self.context.clone(),
-                config,
-                ChannelCapacityPolicy::default(),
-                telemetry,
-                Default::default(),
-                BTreeMap::new(),
-                None,
-                None,
-            )
-            .expect("pipeline builds")
+        self.try_build(config, telemetry).expect("pipeline builds")
+    }
+
+    fn try_build(
+        &self,
+        config: PipelineConfig,
+        telemetry: TelemetryPolicy,
+    ) -> Result<RuntimePipeline<TestData>, Error> {
+        FACTORY.build(
+            self.context.clone(),
+            config,
+            ChannelCapacityPolicy::default(),
+            telemetry,
+            Default::default(),
+            BTreeMap::new(),
+            None,
+            None,
+        )
     }
 
     /// Returns the registered ports and pdata channels of a type.
@@ -633,9 +807,9 @@ fn a_failure_halfway_through_wiring_leaves_nothing_registered() {
     }
 }
 
-/// Runs a pipeline with one flow until its only message is processed. Returns whether the run
-/// succeeded, and the flow counts that are exported after it.
-fn run_flow(fails: bool) -> (bool, BTreeMap<String, u64>) {
+/// Builds a pipeline and runs it until its input ends or a node fails. Returns whether the run
+/// succeeded, and the metric sets that are exported after it.
+fn run(build: impl FnOnce(&Fixture) -> RuntimePipeline<TestData>) -> (bool, Vec<MetricSetExport>) {
     let fixture = Fixture::new();
     let registry = &fixture.registry;
     let settings = TelemetryConfig::default();
@@ -664,40 +838,7 @@ fn run_flow(fails: bool) -> (bool, BTreeMap<String, u64>) {
     let entities = registry.entity_count();
     let metric_sets = registry.metric_set_count();
 
-    let yaml = format!(
-        "nodes:
-  r1: {{ type: '{RECEIVER}', config: null }}
-  p1: {{ type: '{PROCESSOR}', config: {{ fails: {fails} }} }}
-  e1: {{ type: '{LOCAL_EXPORTER}', config: null }}
-connections:
-  - {{ from: r1, to: p1 }}
-  - {{ from: p1, to: e1 }}"
-    );
-    let config =
-        PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
-    let flow = FlowMetricConfig {
-        id: "flow".into(),
-        bounds: FlowBounds {
-            start_node: "p1".into(),
-            end_node: "p1".into(),
-        },
-        metrics: Some(vec![
-            FlowMetric::InputItems,
-            FlowMetric::DroppedItems,
-            FlowMetric::OutputItems,
-        ]),
-        duration_distribution: Default::default(),
-        purpose: None,
-    };
-    let policy = TelemetryPolicy {
-        flow_metrics: vec![flow],
-        ..Default::default()
-    };
-    let pipeline = fixture.build_config(config, policy);
-    sender(&pipeline, "r1")
-        .try_send(TestData)
-        .expect("the queue has space");
-
+    let pipeline = build(&fixture);
     let (runtime_tx, runtime_rx) = runtime_ctrl_msg_channel(8);
     let (completion_tx, completion_rx) = pipeline_completion_msg_channel(8);
     let (_pressure_tx, pressure_rx) = watch::channel(MemoryPressureChanged::initial());
@@ -725,16 +866,73 @@ connections:
         .expect("the collector stops");
 
     // Unregistered metric sets stay until their last values are exported.
+    let exported = registry.drain_metric_export_batch().metric_sets;
+    assert_eq!(registry.entity_count(), entities);
+    assert_eq!(registry.metric_set_count(), metric_sets);
+    (result.is_ok(), exported)
+}
+
+/// Calls a function on its own thread, and panics if it does not return in time.
+fn with_timeout<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, outcome) = mpsc::channel();
+    let call = thread::spawn(move || done.send(call()));
+    let outcome = outcome.recv_timeout(Duration::from_secs(10));
+    assert!(
+        !matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)),
+        "the pipeline stops"
+    );
+    let sent = call.join().expect("the run does not panic");
+    assert!(sent.is_ok(), "the outcome is awaited");
+    outcome.expect("the outcome was sent")
+}
+
+/// Runs a pipeline with one flow until its only message is processed. Returns whether the run
+/// succeeded, and the flow counts that are exported after it.
+fn run_flow(fails: bool) -> (bool, BTreeMap<String, u64>) {
+    let (succeeded, exported) = run(|fixture| {
+        let yaml = format!(
+            "nodes:
+  r1: {{ type: '{RECEIVER}', config: null }}
+  p1: {{ type: '{PROCESSOR}', config: {{ fails: {fails} }} }}
+  e1: {{ type: '{LOCAL_EXPORTER}', config: null }}
+connections:
+  - {{ from: r1, to: p1 }}
+  - {{ from: p1, to: e1 }}"
+        );
+        let config = PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml)
+            .expect("valid config");
+        let flow = FlowMetricConfig {
+            id: "flow".into(),
+            bounds: FlowBounds {
+                start_node: "p1".into(),
+                end_node: "p1".into(),
+            },
+            metrics: Some(vec![
+                FlowMetric::InputItems,
+                FlowMetric::DroppedItems,
+                FlowMetric::OutputItems,
+            ]),
+            duration_distribution: Default::default(),
+            purpose: None,
+        };
+        let policy = TelemetryPolicy {
+            flow_metrics: vec![flow],
+            ..Default::default()
+        };
+        let pipeline = fixture.build_config(config, policy);
+        sender(&pipeline, "r1")
+            .try_send(TestData)
+            .expect("the queue has space");
+        pipeline
+    });
     let mut counts = BTreeMap::new();
-    for set in registry.drain_metric_export_batch().metric_sets {
+    for set in exported {
         if set.descriptor.name.starts_with("flow.") {
             let count = set.values[0].to_u64_lossy();
             *counts.entry(set.descriptor.name.to_owned()).or_default() += count;
         }
     }
-    assert_eq!(registry.entity_count(), entities);
-    assert_eq!(registry.metric_set_count(), metric_sets);
-    (result.is_ok(), counts)
+    (succeeded, counts)
 }
 
 /// Scenario: a pipeline with one flow runs until its input ends, or until its processor fails.
@@ -744,19 +942,232 @@ connections:
 #[test]
 fn a_flow_is_released_after_its_final_counts_are_reported() {
     for fails in [false, true] {
-        let (done, outcome) = mpsc::channel();
-        let run = thread::spawn(move || done.send(run_flow(fails)));
-        let outcome = outcome.recv_timeout(Duration::from_secs(10));
-        assert_ne!(
-            outcome,
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the pipeline stops"
-        );
-        run.join()
-            .expect("the run does not panic")
-            .expect("the outcome is awaited");
+        let outcome = with_timeout(move || run_flow(fails));
         let counts = [("flow.dropped", 2), ("flow.input", 5), ("flow.output", 3)]
             .map(|(set, count)| (set.to_owned(), count));
-        assert_eq!(outcome, Ok((!fails, counts.into())));
+        assert_eq!(outcome, (!fails, counts.into()));
     }
+}
+
+/// Returns a pipeline whose extension has the name of its receiver `r1`. Each receiver claims
+/// the given variant of it, if any.
+fn extension_yaml(claims: [&str; 2]) -> String {
+    let [r1, r2] = claims;
+    format!(
+        "extensions:
+  r1: {{ type: '{EXTENSION}', config: null }}
+nodes:
+  r1:
+    type: '{RECEIVER}'
+    capabilities: {{ no_op_stateless: r1 }}
+    config: {{ claims: '{r1}' }}
+  r2:
+    type: '{RECEIVER}'
+    capabilities: {{ no_op_stateless: r1 }}
+    config: {{ claims: '{r2}' }}
+  e1: {{ type: '{LOCAL_EXPORTER}', config: null }}
+connections:
+  - {{ from: [r1, r2], to: e1 }}
+"
+    )
+}
+
+fn extension_config(claims: [&str; 2]) -> PipelineConfig {
+    let yaml = extension_yaml(claims);
+    PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config")
+}
+
+/// Returns the variants that own a `test.extension` metric set.
+fn extension_metric_owners(registry: &TelemetryRegistryHandle) -> Vec<String> {
+    let mut owners = Vec::new();
+    registry.visit_current_metrics_with_zeroes(
+        |descriptor, attributes, _| {
+            if descriptor.name == "test.extension" {
+                let scope: BTreeMap<_, _> = attributes
+                    .iter_attributes()
+                    .map(|(key, value)| (key.to_owned(), value.to_string_value()))
+                    .collect();
+                assert_eq!(scope["pipeline_extension.id"], "r1");
+                assert!(!scope.contains_key("node.id"));
+                owners.push(scope["pipeline_extension.variant"].clone());
+            }
+        },
+        true,
+    );
+    owners.sort();
+    owners
+}
+
+/// Scenario: an extension with two variants has the name of a node. The nodes use none, one or
+/// both of its variants.
+/// Guarantees: each used variant is one extension entity, distinct from the node, with a control
+/// channel and its own metric set. Nothing that the factory registered for a pruned variant is
+/// left.
+#[test]
+fn only_used_extension_variants_are_registered() {
+    let mut without_extensions = None;
+    for (claims, used) in [
+        (["", ""], &[][..]),
+        (["local", ""], &["local"][..]),
+        (["", "shared"], &["shared"][..]),
+        (["local", "shared"], &["local", "shared"][..]),
+    ] {
+        let fixture = Fixture::new();
+        let before = (
+            fixture.registry.entity_count(),
+            fixture.registry.metric_set_count(),
+        );
+        let pipeline = fixture.build_config(extension_config(claims), TelemetryPolicy::default());
+
+        let mut variants = Vec::new();
+        for (_, key) in &pipeline.extensions {
+            let extension = fixture.registry.typed_entity(*key).expect("registered");
+            assert_eq!(extension.entity_type(), "pipeline_extension");
+            assert_eq!(text(&extension, "id"), "r1");
+            variants.push(text(&extension, "variant"));
+        }
+        assert_eq!(variants, used);
+
+        assert_eq!(extension_metric_owners(&fixture.registry), used);
+
+        // Each variant adds itself and its control channel.
+        let entities = fixture.registry.entity_count();
+        let base = *without_extensions.get_or_insert(entities);
+        assert_eq!(entities, base + 2 * used.len());
+
+        drop(pipeline);
+        let after = (
+            fixture.registry.entity_count(),
+            fixture.registry.metric_set_count(),
+        );
+        assert_eq!(after, before);
+    }
+}
+
+/// Scenario: a factory registers metrics for two variants, but builds only the shared one.
+/// Guarantees: the build fails with an error that names the extension and the local variant, and
+/// no entity or metric set of the extension is left.
+#[test]
+fn telemetry_of_a_variant_that_is_not_built_is_rejected() {
+    let fixture = Fixture::new();
+    let entities = fixture.registry.entity_count();
+    let metric_sets = fixture.registry.metric_set_count();
+
+    let yaml = extension_yaml(["shared", ""]).replace(EXTENSION, SHARED_EXTENSION);
+    let config =
+        PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
+    let Err(Error::InternalError { message }) =
+        fixture.try_build(config, TelemetryPolicy::default())
+    else {
+        panic!("the unbuilt variant is rejected");
+    };
+
+    assert!(
+        message.contains("extension 'r1': local telemetry"),
+        "{message}"
+    );
+    assert_eq!(fixture.registry.entity_count(), entities);
+    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+}
+
+/// Scenario: the factory of an extension fails after it registered metrics for both variants.
+/// Guarantees: the build fails, and no entity or metric set of the extension is left.
+#[test]
+fn a_failed_create_releases_the_extension() {
+    let fixture = Fixture::new();
+    let entities = fixture.registry.entity_count();
+    let metric_sets = fixture.registry.metric_set_count();
+
+    let yaml =
+        extension_yaml(["local", "shared"]).replacen("config: null", "config: { fails: true }", 1);
+    let config =
+        PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
+    let Err(error) = fixture.try_build(config, TelemetryPolicy::default()) else {
+        panic!("the factory fails");
+    };
+
+    assert!(error.to_string().contains("test failure"), "{error}");
+    assert_eq!(fixture.registry.entity_count(), entities);
+    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+}
+
+/// Scenario: the factory of a node fails after the extensions were created.
+/// Guarantees: the entities and metric sets that the factory registered are released.
+#[test]
+fn a_failed_node_releases_the_extensions() {
+    let fixture = Fixture::new();
+    let entities = fixture.registry.entity_count();
+    let metric_sets = fixture.registry.metric_set_count();
+
+    let config = extension_config(["local", "fail"]);
+    let Err(error) = fixture.try_build(config, TelemetryPolicy::default()) else {
+        panic!("the receiver fails");
+    };
+
+    assert!(error.to_string().contains("receiver failure"), "{error}");
+    assert_eq!(fixture.registry.entity_count(), entities);
+    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+}
+
+/// Scenario: a build fails after the extensions were registered.
+/// Guarantees: their entities, control channels and metric sets are released.
+#[test]
+fn a_failed_build_releases_its_extensions() {
+    let fixture = Fixture::new();
+    let entities = fixture.registry.entity_count();
+    let metric_sets = fixture.registry.metric_set_count();
+
+    // An exporter cannot send. Without validation, this is noticed when the nodes are connected.
+    let yaml = extension_yaml(["local", "shared"]) + "  - { from: e1, to: e1 }\n";
+    let config = serde_yaml::from_str(&yaml).expect("valid YAML");
+    let result = fixture.try_build(config, TelemetryPolicy::default());
+
+    assert!(matches!(result, Err(Error::UnknownNode { .. })));
+    assert_eq!(fixture.registry.entity_count(), entities);
+    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+}
+
+/// Scenario: a pipeline runs both variants of an extension until its input ends. Their last
+/// values are reported when they stop.
+/// Guarantees: the final `extension.lifecycle` and own values of each variant are exported,
+/// and then every entity and metric set of the run is released.
+#[test]
+fn an_extension_is_released_after_its_final_values_are_reported() {
+    let (succeeded, exported) = with_timeout(|| {
+        run(|fixture| {
+            fixture.build_config(
+                extension_config(["local", "shared"]),
+                TelemetryPolicy::default(),
+            )
+        })
+    });
+    assert!(succeeded);
+
+    let mut finals = BTreeMap::new();
+    for set in exported {
+        let metric = match set.descriptor.name {
+            "extension.lifecycle" => "completed.ok",
+            "test.extension" => "runs",
+            _ => continue,
+        };
+        let index = set
+            .descriptor
+            .metrics
+            .iter()
+            .position(|field| field.name == metric)
+            .expect("the metric is declared");
+        let variant = set
+            .attributes
+            .iter_attributes()
+            .find(|(key, _)| *key == "pipeline_extension.variant")
+            .map(|(_, value)| value.to_string_value())
+            .expect("the set belongs to an extension");
+        *finals.entry((set.descriptor.name, variant)).or_default() +=
+            set.values[index].to_u64_lossy();
+    }
+    let expected = ["extension.lifecycle", "test.extension"]
+        .into_iter()
+        .flat_map(|set| ["local", "shared"].map(|variant| ((set, variant.to_owned()), 1)))
+        .collect();
+    assert_eq!(finals, expected);
 }

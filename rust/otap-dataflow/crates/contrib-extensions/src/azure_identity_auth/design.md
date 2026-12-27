@@ -189,8 +189,9 @@ flowchart LR
    and workload-identity credentials are constructed immediately. Managed
    identity construction is deferred to the first bounded blocking acquisition so
    synchronous environment detection cannot block the pipeline executor. The
-   factory then registers the metric set and constructs the extension with an
-   empty `watch` channel (`Option<BearerToken> = None`).
+   factory then constructs the extension with an empty `watch` channel
+   (`Option<BearerToken> = None`). The engine registers the metric set once it
+   knows that a node uses the extension.
 2. **Background refresh.** When the engine spawns the extension, `start()` runs a
    loop that acquires a token, publishes it onto the `watch` channel, and
    schedules the next refresh ahead of expiry. After the first successful publish
@@ -278,7 +279,7 @@ Only two things are Azure-specific:
   `log_refresh_failure()` emits the `azure_identity_auth.token_refresh_failed`
   event.
 - `AuthExtensionAcquisitionMetrics` (shared `extension.auth` metric set via
-  `register_auth_extension_metrics`) implements `BackgroundProviderMetrics`,
+  `BackgroundProviderMetricsTracker::register`) implements `BackgroundProviderMetrics`,
   exposing its dimensioned acquisition counter (`outcome`) and duration
   histogram to the generic tracker.
 
@@ -464,8 +465,9 @@ Metrics are recorded in both the background refresh loop and the slow-path
 1. The engine starts the extension before any consumer that binds it (extensions
    start first; see
    [Extension System Architecture](../../../../docs/extension-system-architecture.md#key-design-decisions)).
-   At factory time `create()` has already built `Auth`, registered the metric
-   set, and constructed the extension with an empty token cache.
+   At factory time `create()` has already built `Auth` and constructed the
+   extension with an empty token cache. The engine has then registered the metric
+   set.
 2. `SharedExtension::start()` runs the refresh loop. The first acquisition
    publishes a token onto the `watch` channel, then calls
    `EffectHandler::signal_ready()`.

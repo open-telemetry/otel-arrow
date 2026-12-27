@@ -2417,27 +2417,9 @@ const ENTITY_SPECS: &[EntitySpec] = &[
         dynamic_identity: false,
     },
     EntitySpec {
-        r#type: "otap.controller",
-        descriptor: "controller.attrs",
-        relation: ScopeRelation::Parent("otap.engine"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.pipeline",
-        descriptor: "pipeline.attrs",
-        relation: ScopeRelation::Parent("otap.controller"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.extension.scope",
-        descriptor: "extension.scope.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.extension",
-        descriptor: "extension.attrs",
-        relation: ScopeRelation::Parent("otap.extension.scope"),
+        r#type: "otap.pipeline_extension",
+        descriptor: "pipeline_extension",
+        relation: ScopeRelation::Parent("otap.pipeline_instance"),
         dynamic_identity: false,
     },
     EntitySpec {
@@ -3314,7 +3296,7 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
             &["otap.pipeline_instance"]
         }
         "tokio.runtime" => &["otap.runtime"],
-        metric_set if metric_set.starts_with("extension.") => &["otap.extension"],
+        metric_set if metric_set.starts_with("extension.") => &["otap.pipeline_extension"],
         name if name == "flow" || name.starts_with("flow.") => &["otap.flow"],
         name if name == "channel" || name.starts_with("channel.") => &["otap.channel"],
         _ => &["otap.node"],
@@ -3333,15 +3315,16 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
             &["otap.flow"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
             &["otap.node"]
+        } else if name.starts_with("opamp.controller_extension.") {
+            &["otap.controller_extension"]
         } else if name.starts_with("extension.")
-            || name.starts_with("opamp.controller_extension.")
             || event
                 .sources
                 .iter()
                 .any(|source| source.contains("contrib-extensions"))
         {
             // Match extension emitters, not controller events about an extension.
-            &["otap.extension"]
+            &["otap.pipeline_extension"]
         } else if name.starts_with("pipeline.") || name.starts_with("tokio.metrics") {
             &["otap.pipeline_instance"]
         } else if name.starts_with("engine.")
@@ -3726,8 +3709,9 @@ mod tests {
         );
     }
 
-    /// Scenario: Both the controller and an extension report failures about extensions.
-    /// Guarantees: Only extension emitters use extension scope; the registry agrees.
+    /// Scenario: The controller, a controller extension and a pipeline extension report events.
+    /// Guarantees: Each event has the scope of its emitter, not of the extension it is about, and
+    /// the registry agrees.
     #[test]
     fn event_scope_distinguishes_extension_emitter_from_subject() {
         let registry = registry_fixture();
@@ -3739,9 +3723,9 @@ mod tests {
             ),
             (
                 "opamp.controller_extension.ws_connect.error",
-                "otap.extension",
+                "otap.controller_extension",
             ),
-            ("extension.start.local", "otap.extension"),
+            ("extension.start.local", "otap.pipeline_extension"),
         ] {
             let event = EventDefinition {
                 name: name.into(),

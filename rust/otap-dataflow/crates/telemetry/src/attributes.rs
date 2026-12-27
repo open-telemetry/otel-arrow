@@ -101,7 +101,7 @@ pub trait AttributeSetHandler {
         AttributeIterator::from_values(self.descriptor().fields, self.attribute_values())
     }
 
-    /// Returns the schema name for this attribute set (e.g., "pipeline.attrs").
+    /// Returns the schema name for this attribute set (e.g., "pipeline_instance").
     fn schema_name(&self) -> &'static str {
         self.descriptor().name
     }

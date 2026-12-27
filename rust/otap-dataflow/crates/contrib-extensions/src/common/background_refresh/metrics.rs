@@ -5,7 +5,8 @@
 
 use std::borrow::Cow;
 
-use otel_arrow_dfe_engine::context::ExtensionTelemetryHandle;
+use otel_arrow_dfe_engine::context::ExtensionContext;
+use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
@@ -44,21 +45,6 @@ pub struct AuthExtensionAcquisitionMetrics {
 
 /// Shared metric set registered by every background auth extension.
 pub type AuthExtensionMetrics = MeasurementMetricSet<AuthExtensionAcquisitionMetrics>;
-
-/// Registers [`AuthExtensionAcquisitionMetrics`] on the owning extension
-/// telemetry handle with its `extension.type`, tracking the metric set for
-/// cleanup when the extension exits, is pruned, or fails construction.
-#[must_use]
-pub fn register_auth_extension_metrics(
-    telemetry: &ExtensionTelemetryHandle,
-    extension_type: &'static str,
-) -> AuthExtensionMetrics {
-    telemetry.register_registration_and_measurement_metric_set::<AuthExtensionAcquisitionMetrics>(
-        &AuthExtensionRegistrationAttributes {
-            extension_type: Cow::Borrowed(extension_type),
-        },
-    )
-}
 
 /// Registers [`AuthExtensionAcquisitionMetrics`] with a test registry handle and `extension.type`.
 #[cfg(test)]
@@ -99,15 +85,16 @@ fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
     assert_reported_auth_metrics(registry, reported, expected_type);
 }
 
-/// Invokes a factory's production `create` hook and verifies it registers
-/// `extension.auth` under `expected_extension_type` with automatic cleanup.
+/// Invokes a factory's production `create` hook and wires the result as the engine does.
+/// Verifies that the factory registers `extension.auth` under `expected_extension_type` on the
+/// entity that the engine wires, and that it is released with the extension.
 #[cfg(test)]
 pub fn assert_factory_registers_extension_auth_metrics(
     factory: &otel_arrow_dfe_engine::ExtensionFactory,
     config: serde_json::Value,
     expected_extension_type: &str,
 ) {
-    let (ext_ctx, registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+    let (mut ext_ctx, registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
     let entities_before = registry.entity_count();
     let metrics_before = registry.metric_set_count();
 
@@ -116,19 +103,27 @@ pub fn assert_factory_registers_extension_auth_metrics(
         otel_arrow_dfe_config::extension::ExtensionUserConfig::new(factory.name.into(), config),
     );
     let extension_config = otel_arrow_dfe_engine::config::ExtensionConfig::new(name.clone());
-    let bundle = (factory.create)(&ext_ctx, name, user_config, &extension_config)
+    let mut bundle = (factory.create)(&ext_ctx, name, user_config, &extension_config)
         .expect("factory.create succeeds");
+    assert_eq!(
+        (registry.entity_count(), registry.metric_set_count()),
+        (entities_before + 1, metrics_before + 1),
+        "the factory registers the extension and its metric set"
+    );
 
+    let wrapper = bundle.take_shared().expect("the extension is shared");
+    let registered = ext_ctx.telemetry(ExtensionVariant::Shared).entity_key();
+    let (wrapper, entity) =
+        otel_arrow_dfe_engine::testing::wire_test_extension(wrapper, &mut ext_ctx);
+    assert_eq!(entity, registered);
     assert_eq!(
-        registry.entity_count(),
-        entities_before + 1,
-        "factory must register exactly one owning extension entity"
+        registry
+            .typed_entity(entity)
+            .expect("the extension is registered")
+            .entity_type(),
+        "pipeline_extension"
     );
-    assert_eq!(
-        registry.metric_set_count(),
-        metrics_before + 1,
-        "factory must register extension.auth metric set"
-    );
+    assert_eq!(registry.metric_set_count(), metrics_before + 1);
 
     let mut observed_types = Vec::new();
     registry.visit_current_metrics_with_item_attrs(
@@ -146,16 +141,11 @@ pub fn assert_factory_registers_extension_auth_metrics(
         "expected extension.type={expected_extension_type}, got {observed_types:?}"
     );
 
-    drop(bundle);
+    drop(wrapper);
     assert_eq!(
-        registry.metric_set_count(),
-        metrics_before,
-        "dropping unconsumed factory bundle must unregister extension.auth metric set"
-    );
-    assert_eq!(
-        registry.entity_count(),
-        entities_before,
-        "dropping unconsumed factory bundle must unregister extension entity"
+        (registry.entity_count(), registry.metric_set_count()),
+        (entities_before, metrics_before),
+        "the extension must release its entities and metric set"
     );
 }
 
@@ -241,6 +231,23 @@ impl BackgroundProviderMetrics for AuthExtensionMetrics {
 
     fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
         MeasurementMetricSet::terminal_snapshots(self)
+    }
+}
+
+impl BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
+    /// Registers `extension.auth` on the shared variant of the extension that is being created.
+    /// The set is released with the variant.
+    #[must_use]
+    pub fn register(ext_ctx: &ExtensionContext, extension_type: &'static str) -> Self {
+        Self::new(
+            ext_ctx
+                .telemetry(ExtensionVariant::Shared)
+                .register_registration_and_measurement_metric_set(
+                    &AuthExtensionRegistrationAttributes {
+                        extension_type: Cow::Borrowed(extension_type),
+                    },
+                ),
+        )
     }
 }
 

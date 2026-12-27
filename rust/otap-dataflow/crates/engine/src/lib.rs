@@ -326,6 +326,8 @@ pub struct ExtensionFactory {
     /// exposed to nodes; `register_into` skips capability registration.
     pub capabilities: Option<capability::ExtensionCapabilities>,
     /// A function that creates a new extension instance.
+    ///
+    /// It registers the metric sets of the extension with [`ExtensionContext::telemetry`].
     pub create: fn(
         ext_ctx: &ExtensionContext,
         name: otel_arrow_dfe_config::ExtensionId,
@@ -1016,7 +1018,9 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let known_extensions: HashSet<otel_arrow_dfe_config::ExtensionId> =
             config.extensions().keys().cloned().collect();
         let mut capability_registry = capability::registry::CapabilityRegistry::new();
-        // Each entry tracks (extension id, bundle, is_background). The
+        // Each entry tracks (extension id, context, bundle, is_background).
+        // The context owns the telemetry that the factory registered, until
+        // the variant that it belongs to is kept. The
         // `is_background` flag is captured here while we still have the
         // factory in hand -- Background extensions register zero
         // capabilities (`factory.capabilities == None`), and the
@@ -1025,9 +1029,9 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         // node binding to be useful).
         let mut extension_bundles: Vec<(
             otel_arrow_dfe_config::ExtensionId,
+            ExtensionContext,
             ExtensionBundle,
             bool,
-            extension::wrapper::ExtensionEntityKeys,
         )> = Vec::new();
         for (ext_id, ext_user_config) in config.extension_iter() {
             let raw_urn = ext_user_config.r#type.as_str();
@@ -1041,7 +1045,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 ext_id.clone(),
                 channel_capacity_policy.control.node,
             );
-            let ext_ctx = pipeline_ctx.extension_context();
+            let ext_ctx = pipeline_ctx.extension_context(ext_id.clone());
             let bundle = (factory.create)(
                 &ext_ctx,
                 ext_id.clone(),
@@ -1049,13 +1053,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 &runtime_config,
             )
             .map_err(|e| Error::ConfigError(Box::new(e)))?;
-            let mut bundle = bundle;
-            let entity_keys = bundle.wire_telemetry(
-                ext_id.clone(),
-                &ext_ctx,
-                &mut build_state.channel_metrics,
-                basic_runtime_metrics_enabled,
-            );
+            ext_ctx.check_built(bundle.local().is_some(), bundle.shared().is_some())?;
             bundle
                 .register_into(factory.capabilities.as_ref(), &mut capability_registry)
                 .map_err(|e| Error::CapabilityRegistrationFailed {
@@ -1063,7 +1061,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     message: format!("{e}"),
                 })?;
             let is_background = factory.capabilities.is_none();
-            extension_bundles.push((ext_id.clone(), bundle, is_background, entity_keys));
+            extension_bundles.push((ext_id.clone(), ext_ctx, bundle, is_background));
         }
 
         // Resolve each node's bindings against the populated registry. A
@@ -1284,34 +1282,27 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             consumed_tracker.consumed_local();
         let consumed_shared: HashSet<otel_arrow_dfe_config::ExtensionId> =
             consumed_tracker.consumed_shared();
-        let extension_wrappers: Vec<(
-            extension::ExtensionWrapper,
-            EntityKey,
-        )> = extension_bundles
+        // `ext_ctx` is dropped with each entry, which releases the telemetry
+        // of the variants that are not kept.
+        let extension_wrappers = extension_bundles
             .into_iter()
-            .flat_map(|(ext_id, mut bundle, is_background, entity_keys)| {
-                let mut kept: Vec<(
-                    extension::ExtensionWrapper,
-                    EntityKey,
-                )> = Vec::new();
+            .flat_map(|(ext_id, mut ext_ctx, mut bundle, is_background)| {
+                let mut kept = Vec::new();
+                let mut wire = |wrapper: extension::ExtensionWrapper| {
+                    wrapper.wire_telemetry(
+                        &mut ext_ctx,
+                        &mut build_state.channel_metrics,
+                        basic_runtime_metrics_enabled,
+                    )
+                };
 
                 // Category 1: Background -- always kept, no warning.
                 if is_background {
                     if let Some(local) = bundle.take_local() {
-                        kept.push((
-                            local,
-                            entity_keys
-                                .local
-                                .expect("wire_telemetry mints a key for every present variant"),
-                        ));
+                        kept.push(wire(local));
                     }
                     if let Some(shared) = bundle.take_shared() {
-                        kept.push((
-                            shared,
-                            entity_keys
-                                .shared
-                                .expect("wire_telemetry mints a key for every present variant"),
-                        ));
+                        kept.push(wire(shared));
                     }
                     return kept;
                 }
@@ -1359,22 +1350,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 if let Some(local) = bundle.take_local()
                     && local_consumed
                 {
-                    kept.push((
-                        local,
-                        entity_keys
-                            .local
-                            .expect("wire_telemetry mints a key for every present variant"),
-                    ));
+                    kept.push(wire(local));
                 }
                 if let Some(shared) = bundle.take_shared()
                     && shared_consumed
                 {
-                    kept.push((
-                        shared,
-                        entity_keys
-                            .shared
-                            .expect("wire_telemetry mints a key for every present variant"),
-                    ));
+                    kept.push(wire(shared));
                 }
                 kept
             })
@@ -2965,26 +2946,23 @@ mod test {
         ticks: otel_arrow_dfe_telemetry::instrument::Counter<u64>,
     }
 
+    /// Scenario: a factory registers a metric set through its context and then fails.
+    /// Guarantees: the entity and the metric set exist until the context is dropped.
     #[test]
     fn test_extension_factory_create_receives_extension_context() {
         use crate::extension::wrapper::ExtensionVariant;
         use crate::testing::test_extension_ctx;
         use otel_arrow_dfe_config::extension::{ExtensionUrn, ExtensionUserConfig};
-        use otel_arrow_dfe_telemetry::registry::EntityKey;
-        use std::cell::Cell;
-
-        thread_local! {
-            static REGISTERED_ENTITY: Cell<Option<EntityKey>> = const { Cell::new(None) };
-        }
 
         fn entity_registering_create(
             ext_ctx: &ExtensionContext,
-            name: otel_arrow_dfe_config::ExtensionId,
+            _: otel_arrow_dfe_config::ExtensionId,
             _: Arc<ExtensionUserConfig>,
             _: &ExtensionConfig,
         ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
-            let entity = ext_ctx.register_extension_entity(name, ExtensionVariant::Local);
-            REGISTERED_ENTITY.with(|cell| cell.set(Some(entity)));
+            let _metrics = ext_ctx
+                .telemetry(ExtensionVariant::Local)
+                .register_metric_set::<FactoryTestMetrics>();
             Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
                 error: "no-op factory".into(),
             })
@@ -3015,11 +2993,10 @@ mod test {
         let result = (factory.create)(&ctx, "test_ext".into(), user_config, &ext_config);
         assert!(result.is_err());
         assert_eq!(registry.entity_count(), entities_before + 1);
-
-        let entity_key = REGISTERED_ENTITY
-            .with(|cell| cell.take())
-            .expect("factory should have registered an entity via ext_ctx");
-        let _metrics = ctx.register_metric_set_for_entity::<FactoryTestMetrics>(entity_key);
         assert_eq!(registry.metric_set_count(), metrics_before + 1);
+
+        drop(ctx);
+        assert_eq!(registry.entity_count(), entities_before);
+        assert_eq!(registry.metric_set_count(), metrics_before);
     }
 }

@@ -361,7 +361,7 @@ mod tests {
                     "contexts": [
                         {
                             "entity_key": "EntityKey(1)",
-                            "schema_name": "pipeline.attrs",
+                            "schema_name": "node",
                             "attributes": {
                                 "node.id": { "String": "receiver" }
                             }

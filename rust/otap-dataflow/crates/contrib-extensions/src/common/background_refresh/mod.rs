@@ -11,7 +11,6 @@ mod tests;
 
 pub use metrics::{
     AuthExtensionMetrics, BackgroundProviderMetrics, BackgroundProviderMetricsTracker,
-    register_auth_extension_metrics,
 };
 #[cfg(test)]
 pub use metrics::{

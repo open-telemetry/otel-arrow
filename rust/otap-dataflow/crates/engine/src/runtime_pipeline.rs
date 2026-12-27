@@ -464,7 +464,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         // the lifecycle. The lifecycle records spawn/shutdown/
         // completion events and drives the monitor's `CollectTelemetry`
         // fan-out from its own tick cadence.
-        let ext_ctx = pipeline_context.extension_context();
+        let ext_ctx = pipeline_context.extension_host_context();
         let ext_monitor = if telemetry_policy.pipeline_metrics {
             crate::extension_monitor::ExtensionMetricsMonitor::new(
                 ext_ctx.clone(),
