@@ -1166,7 +1166,7 @@ accept query page -> operation setup/query -> validate/encode -> local outcome
                                                         checkpoint write
 ```
 
-| OTLP scope | Instrument | Attributes | Meaning |
+| Metric set | Instrument | Attributes | Meaning |
 | --- | --- | --- | --- |
 | `receiver.pulled` | `attempts` | `outcome=success/failure` | Completed accepted query-page attempts, including empty results. |
 | `receiver.processing` | `duration` | None | Collection processing time in seconds, for the same terminal attempts. |
@@ -1192,10 +1192,10 @@ configured duration distribution tier. Collection metrics have no `signal`
 attribute, and duration has no `outcome` attribute. See the
 [shared boundary contract](../../docs/telemetry/metrics-guide.md#receiver-initiated-collection).
 
-OTLP exports the metric-set name as the instrumentation scope, separately from
-the instrument name. Instrument names use dots in place of Rust field
+OTLP exports the full metric name, such as `receiver.pulled.attempts`, in the
+`node` scope of the receiver. Instrument names use dots in place of Rust field
 underscores. On the admin Prometheus endpoint, completed attempts are queried
-as `attempts_total{otel_scope_name="receiver.pulled"}`; add `outcome="success"`
+as `receiver_pulled_attempts_total`; add `outcome="success"`
 or `outcome="failure"` to select an outcome.
 
 The default pipeline `policies.telemetry.runtime_metrics: basic` disables
@@ -1205,7 +1205,7 @@ Duration separately requires pipeline `detailed` or receiver
 `policies.telemetry.duration: true`.
 
 The following operational instruments retain their names in the
-`receiver.database` scope:
+`receiver.database` metric set:
 
 | Instrument | Purpose |
 | --- | --- |
@@ -1218,7 +1218,7 @@ The following operational instruments retain their names in the
 | `checkpoint.cleanup.failures` | Stale-revision cleanup failures, independent of successful durable writes. |
 | `cancellations` | Cancellation requests for active operations; not counts of successful cleanup. |
 
-The `rejection.paused` gauge in scope `receiver.database` is `1` while permanent rejection
+The `rejection.paused` gauge in metric set `receiver.database` is `1` while permanent rejection
 has paused the source and `0` otherwise. Adapter-classified source pauses do not
 set this downstream-rejection-specific gauge. It remains observable even after
 counters have been scraped.

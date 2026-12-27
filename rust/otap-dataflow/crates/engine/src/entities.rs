@@ -161,6 +161,23 @@ pub struct ControllerExtension {
     pub engine: EntityKey,
 }
 
+/// Every entity type of the engine. These are the scope names of its metrics.
+pub const ENTITY_TYPES: &[&str] = &[
+    Engine::TYPE,
+    NumaNode::TYPE,
+    Core::TYPE,
+    PipelineGroup::TYPE,
+    Pipeline::TYPE,
+    PipelineInstance::TYPE,
+    Node::TYPE,
+    Port::TYPE,
+    Channel::TYPE,
+    Flow::TYPE,
+    Runtime::TYPE,
+    PipelineExtension::TYPE,
+    ControllerExtension::TYPE,
+];
+
 /// Owns a registered entity and releases it on drop.
 ///
 /// The entity stays registered while metric sets or other entities still refer to it.

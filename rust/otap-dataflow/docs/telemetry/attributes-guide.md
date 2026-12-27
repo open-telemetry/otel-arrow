@@ -128,8 +128,9 @@ Notes:
   the OpenTelemetry-to-Prometheus specification; the reserved keys
   `otel_scope_name`, `otel_scope_version`, and `otel_scope_schema_url` are not
   overridden.
-- Engine-global signals (e.g. the `memory_rss` metric) carry no scope
-  attributes; their identity comes entirely from the Resource layer.
+- Engine-global signals (e.g. the `engine.memory.rss` metric) carry no scope
+  attributes; their identity comes entirely from the Resource layer, which
+  always contains the generated `engine.uid`.
 - Metric sets support bounded enum attributes on the signal-specific data-point
   layer. See
   [Item Attributes for Metrics](item-attributes.md).

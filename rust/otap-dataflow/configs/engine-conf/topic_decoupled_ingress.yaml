@@ -51,70 +51,70 @@ engine:
               interval: 1s
               views:
                 - selector:
-                    scope_name: receiver.received
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: receiver.received.messages
                   stream:
                     name: receiver_received_messages
                 - selector:
-                    scope_name: receiver.processing
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: receiver.processing.duration
                   stream:
                     name: receiver_processing_duration
                 - selector:
-                    scope_name: receiver.topic.lag
-                    instrument_name: events
+                    scope_name: node
+                    instrument_name: receiver.topic.lag.events
                   stream:
                     name: receiver_topic_lag_events
                 - selector:
-                    scope_name: receiver.topic.bridge
-                    instrument_name: controls
+                    scope_name: node
+                    instrument_name: receiver.topic.bridge.controls
                   stream:
                     name: receiver_topic_bridge_controls
                 - selector:
-                    scope_name: receiver.topic
-                    instrument_name: lagged.messages
+                    scope_name: node
+                    instrument_name: receiver.topic.lagged.messages
                   stream:
                     name: receiver_topic_lagged_messages
                 - selector:
-                    scope_name: receiver.topic
-                    instrument_name: downstream.backpressure.events
+                    scope_name: node
+                    instrument_name: receiver.topic.downstream.backpressure.events
                   stream:
                     name: receiver_topic_downstream_backpressure_events
                 - selector:
-                    scope_name: receiver.topic.downstream.blocked
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: receiver.topic.downstream.blocked.duration
                   stream:
                     name: receiver_topic_downstream_blocked_duration
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.attempted.messages
                   stream:
                     name: exporter_attempted_messages
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: exporter.attempted.duration
                   stream:
                     name: exporter_attempted_duration
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: items
+                    scope_name: node
+                    instrument_name: exporter.attempted.items
                   stream:
                     name: exporter_attempted_items
                 - selector:
-                    scope_name: exporter.topic.rejections
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.topic.rejections.messages
                   stream:
                     name: exporter_topic_rejections_messages
                 - selector:
-                    scope_name: exporter.topic.tracked
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.topic.tracked.messages
                   stream:
                     name: exporter_topic_tracked_messages
                 - selector:
-                    scope_name: exporter.topic
-                    instrument_name: tracked_in_flight
+                    scope_name: node
+                    instrument_name: exporter.topic.tracked.in.flight
                   stream:
-                    name: exporter_topic_tracked_in_flight
+                    name: exporter.topic.tracked.in.flight
         topic_metrics:
           type: processor:filter
           config:
@@ -134,7 +134,7 @@ engine:
                   - exporter_attempted_items
                   - exporter_topic_rejections_messages
                   - exporter_topic_tracked_messages
-                  - exporter_topic_tracked_in_flight
+                  - exporter.topic.tracked.in.flight
         metrics_debug:
           type: processor:debug
           config:

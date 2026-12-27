@@ -7,6 +7,7 @@ use bytes::Bytes;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ConfigAttributeValue;
+use otel_arrow_dfe_engine::entities::ENTITY_TYPES;
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata};
@@ -53,14 +54,15 @@ pub struct ViewConfig {
 #[derive(Clone, Debug, Deserialize, Serialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ViewSelector {
-    /// Metric-set (instrumentation scope) name to match.
+    /// Entity type to match, which is the instrumentation scope name. Not needed
+    /// together with `instrument_name`.
     pub scope_name: Option<String>,
 
-    /// Scalar metric-set entity attributes that must all match exactly.
+    /// Scalar entity attributes that must all match exactly.
     #[serde(default)]
     pub scope_attributes: HashMap<String, ConfigAttributeValue>,
 
-    /// Declared metric field name or default exported OTLP metric name to match.
+    /// Full metric name to match, e.g. `receiver.received.messages`.
     pub instrument_name: Option<String>,
 }
 
@@ -97,6 +99,15 @@ impl MetricsConfig {
             });
         }
         Ok(())
+    }
+
+    /// Returns the `scope_name` selectors that are not an entity type, so that no
+    /// metric can match them.
+    pub(super) fn unknown_scope_names(&self) -> impl Iterator<Item = &str> {
+        self.views
+            .iter()
+            .filter_map(|view| view.selector.scope_name.as_deref())
+            .filter(|name| !ENTITY_TYPES.contains(name))
     }
 }
 

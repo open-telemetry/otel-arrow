@@ -240,10 +240,10 @@ Flow metrics use the `flow.input`, `flow.output`, `flow.compute`, and
 | `flow.purpose` | The configured `purpose`, or an empty value when omitted. |
 
 `flow.purpose` lets OpenTelemetry Views select a specific kind of flow when
-multiple flows use the shared directional scopes. For example, a view can
-select `scope_name: flow.compute` with
-`scope_attributes: { flow.purpose: transform }` to
-rename or route only transformation-flow metrics.
+a pipeline has several flows. For example, a view can select
+`instrument_name: flow.compute.duration` with
+`scope_attributes: { flow.purpose: transform }` to rename the metric only for
+transformation flows.
 
 The metrics have a bounded `signal` data-point attribute with values `logs`,
 `metrics`, and `traces`. They intentionally do not have an `outcome` attribute.

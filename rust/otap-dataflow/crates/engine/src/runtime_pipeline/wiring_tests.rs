@@ -46,7 +46,7 @@ use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetExport, MetricValue}
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
 use otel_arrow_dfe_telemetry_macros::metric_set;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -1130,8 +1130,8 @@ fn a_failed_build_releases_its_extensions() {
 
 /// Scenario: a pipeline runs both variants of an extension until its input ends. Their last
 /// values are reported when they stop.
-/// Guarantees: the final `extension.lifecycle` and own values of each variant are exported,
-/// and then every entity and metric set of the run is released.
+/// Guarantees: the final `extension.lifecycle` and own values of each variant are exported on
+/// the same entity, and then every entity and metric set of the run is released.
 #[test]
 fn an_extension_is_released_after_its_final_values_are_reported() {
     let (succeeded, exported) = with_timeout(|| {
@@ -1145,6 +1145,7 @@ fn an_extension_is_released_after_its_final_values_are_reported() {
     assert!(succeeded);
 
     let mut finals = BTreeMap::new();
+    let mut entities = HashMap::new();
     for set in exported {
         let metric = match set.descriptor.name {
             "extension.lifecycle" => "completed.ok",
@@ -1163,6 +1164,11 @@ fn an_extension_is_released_after_its_final_values_are_reported() {
             .find(|(key, _)| *key == "pipeline_extension.variant")
             .map(|(_, value)| value.to_string_value())
             .expect("the set belongs to an extension");
+        let entity = *entities.entry(variant.clone()).or_insert(set.entity_key);
+        assert_eq!(
+            set.entity_key, entity,
+            "the sets of a variant share its entity"
+        );
         *finals.entry((set.descriptor.name, variant)).or_default() +=
             set.values[index].to_u64_lossy();
     }

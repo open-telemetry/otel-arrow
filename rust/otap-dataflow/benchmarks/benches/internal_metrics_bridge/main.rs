@@ -43,7 +43,7 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 const ENTITY_COUNTS: [usize; 2] = [100, 1_000];
 const METRICS_PER_SET: u64 = 8;
-const SCOPE_NAME: &str = "benchmark.internal_metrics_bridge";
+const SCOPE_NAME: &str = "benchmark.internal_metrics_bridge.attrs";
 const WORKLOAD_KIND: &str = "representative";
 
 #[attribute_set(scope, name = "benchmark.internal_metrics_bridge.attrs")]
@@ -177,12 +177,36 @@ impl BridgeBenchmark {
 
 fn views() -> Vec<MetricView> {
     [
-        ("requests", "bridge_requests", false),
-        ("errors", "bridge_errors", false),
-        ("bytes", "bridge_bytes", false),
-        ("queue.depth", "bridge_queue_depth", true),
-        ("cpu.utilization", "bridge_cpu_utilization", true),
-        ("compute.duration", "bridge_compute_duration", true),
+        (
+            "benchmark.internal_metrics_bridge.requests",
+            "bridge_requests",
+            false,
+        ),
+        (
+            "benchmark.internal_metrics_bridge.errors",
+            "bridge_errors",
+            false,
+        ),
+        (
+            "benchmark.internal_metrics_bridge.bytes",
+            "bridge_bytes",
+            false,
+        ),
+        (
+            "benchmark.internal_metrics_bridge.queue.depth",
+            "bridge_queue_depth",
+            true,
+        ),
+        (
+            "benchmark.internal_metrics_bridge.cpu.utilization",
+            "bridge_cpu_utilization",
+            true,
+        ),
+        (
+            "benchmark.internal_metrics_bridge.compute.duration",
+            "bridge_compute_duration",
+            true,
+        ),
     ]
     .into_iter()
     .map(

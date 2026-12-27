@@ -36,9 +36,9 @@ queries:
       WITH filtered AS (
         SELECT
           timestamp,
-          -- The traffic generator reports produced logs as node.output items.
+          -- The traffic generator reports produced logs as node_output_items.
           CASE
-            WHEN metric_name = 'items' THEN 'logs_produced'
+            WHEN metric_name = 'node_output_items' THEN 'logs_produced'
             ELSE metric_name
           END AS metric_name,
           "metric_attributes.component_name" AS component_name,
@@ -49,8 +49,7 @@ queries:
         WHERE (
             metric_name IN ('log_rows_written', 'failed')
             OR (
-              metric_name = 'items'
-              AND "metric_attributes.otel_scope_name" = 'node.output'
+              metric_name = 'node_output_items'
               AND "metric_attributes.signal" = 'logs'
               AND "metric_attributes.component_name" = 'load-generator'
               AND "metric_attributes.outcome" = 'success'
@@ -137,8 +136,7 @@ queries:
             MAX(value) AS final_value
           FROM metrics
           CROSS JOIN metadata_row
-          WHERE metric_name = 'items'
-            AND "metric_attributes.otel_scope_name" = 'node.output'
+          WHERE metric_name = 'node_output_items'
             AND "metric_attributes.signal" = 'logs'
             AND "metric_attributes.component_name" = 'load-generator'
             AND "metric_attributes.outcome" = 'success'

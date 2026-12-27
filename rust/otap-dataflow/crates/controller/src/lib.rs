@@ -44,7 +44,7 @@
 use crate::error::Error;
 use crate::thread_task::{ThreadLocalTaskHandle, spawn_thread_local_task};
 use core_affinity::CoreId;
-use otel_arrow_dfe_admin::ControlPlane;
+use otel_arrow_dfe_admin::{ControlPlane, sanitize_prom_label_key};
 use otel_arrow_dfe_config::codecs::ResolvedCodecsConfig;
 use otel_arrow_dfe_config::engine::{
     OtelDataflowSpec, ResolvedOtelDataflowSpec, ResolvedPipelineConfig, ResolvedPipelineRole,
@@ -77,7 +77,9 @@ use otel_arrow_dfe_engine::control::{
     runtime_ctrl_msg_channel,
 };
 use otel_arrow_dfe_engine::entities::{ControllerExtension, EntityOwner, InstanceOwner};
-use otel_arrow_dfe_engine::entity_context::{instance_entity_key, node_entity_key};
+use otel_arrow_dfe_engine::entity_context::{
+    instance_entity_key, instrument_with_extension_entity, task_entity_key,
+};
 use otel_arrow_dfe_engine::error::Error as EngineError;
 use otel_arrow_dfe_engine::listener_group::ListenerGroupSnapshot;
 use otel_arrow_dfe_engine::memory_limiter::{
@@ -92,6 +94,7 @@ use otel_arrow_dfe_engine::topic::{
 };
 use otel_arrow_dfe_engine::topology::NumaTopology;
 use otel_arrow_dfe_state::store::{ObservedStateHandle, ObservedStateStore};
+use otel_arrow_dfe_telemetry::entity::Uid;
 use otel_arrow_dfe_telemetry::event::{EngineEvent, ErrorSummary, ObservedEventReporter};
 use otel_arrow_dfe_telemetry::output_service::{
     OutputService, OutputServiceConfig, ServiceStats, ShutdownOutcome,
@@ -385,6 +388,21 @@ fn merge_resource_defaults(
     }
 }
 
+/// Sets `engine.uid` in the self-telemetry resource.
+///
+/// It identifies the engine entity, so nothing else can set it. Other keys that have
+/// the same Prometheus label name, such as `engine_uid`, are removed as well, because
+/// `target_info` would join their values. Returns whether any value was removed.
+fn insert_engine_uid(resource: &mut HashMap<String, AttributeValue>, uid: Uid) -> bool {
+    const KEY: &str = "engine.uid";
+    let label = sanitize_prom_label_key(KEY);
+    let count = resource.len();
+    resource.retain(|key, _| sanitize_prom_label_key(key) != label);
+    let removed = resource.len() != count;
+    let _ = resource.insert(KEY.to_owned(), AttributeValue::String(uid.to_string()));
+    removed
+}
+
 struct PreparedControllerExtension {
     extension_id: ExtensionId,
     entity: EntityOwner,
@@ -523,8 +541,8 @@ impl TopicWiringVertex {
 
 /// Returns the set of entity keys relevant to this context.
 fn engine_context() -> LogContext {
-    if let Some(node) = node_entity_key() {
-        smallvec![node]
+    if let Some(task) = task_entity_key() {
+        smallvec![task]
     } else if let Some(instance) = instance_entity_key() {
         smallvec![instance]
     } else {
@@ -1573,6 +1591,12 @@ impl<
             detected,
             &options.build_info,
         );
+        // The resource is encoded once by the telemetry system and once by the admin
+        // server, so the engine entity must exist before both.
+        let engine_uid_ignored = insert_engine_uid(
+            &mut engine.telemetry.resource,
+            controller_ctx.engine_entity().uid(),
+        );
 
         // Initialize metrics system and observed event store.
         // ToDo A hierarchical metrics system will be implemented to better support hardware with multiple NUMA nodes.
@@ -1842,6 +1866,12 @@ impl<
             num_pipelines = num_pipelines,
             http_admin_enabled = admin_settings.enabled
         );
+        if engine_uid_ignored {
+            otel_warn!(
+                "controller.configured_engine_uid_ignored",
+                message = "The engine uid from the configured or detected resource attributes is ignored because the engine generates it"
+            );
+        }
         Self::emit_topic_mode_reports(&runtime.declared_topics().inferred_mode_reports);
 
         // Start the observed state store background task
@@ -2286,7 +2316,11 @@ impl<
                 thread_name,
                 tracing_setup.clone(),
                 move |cancellation_token| {
-                    let task = task_factory(cancellation_token);
+                    // Only the extension's own logs belong to its entity, not the
+                    // controller's logs about it.
+                    let task = instrument_with_extension_entity(entity.key(), async move {
+                        task_factory(cancellation_token).await
+                    });
                     async move {
                         let _entity = entity;
                         match task.await {
@@ -4171,6 +4205,30 @@ groups: {}
             resource.get("service.instance.id"),
             Some(&AttributeValue::String("detected-id".to_string()))
         );
+    }
+
+    /// Scenario: the resource already has a value for `engine.uid`, or for another key with the
+    /// same Prometheus label name, or for neither.
+    /// Guarantees: only the generated `engine.uid` remains, unrelated keys are kept, and the
+    /// result says whether a value was removed.
+    #[test]
+    fn insert_engine_uid_replaces_every_key_with_its_label_name() {
+        let uid = EntityKey::default().uid();
+        for (key, removed) in [
+            ("engine.uid", true),
+            ("engine_uid", true),
+            ("engine-uid", true),
+            ("engine.uid.source", false),
+        ] {
+            let mut resource =
+                HashMap::from([(key.to_owned(), AttributeValue::String("other".to_owned()))]);
+            assert_eq!(insert_engine_uid(&mut resource, uid), removed, "{key}");
+            assert_eq!(
+                resource.get("engine.uid"),
+                Some(&AttributeValue::String(uid.to_string()))
+            );
+            assert_eq!(resource.len(), if removed { 1 } else { 2 }, "{key}");
+        }
     }
 
     /// Scenario: `merge_resource_defaults` runs with neither config nor detectors setting the

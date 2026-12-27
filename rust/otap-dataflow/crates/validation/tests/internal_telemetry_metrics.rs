@@ -135,7 +135,7 @@ fn decode_test_metrics(bytes: &[u8]) -> ((String, String, i64), i64) {
             let Some(scope) = scope_metrics.scope else {
                 continue;
             };
-            if scope.name != "test.its.pipeline" {
+            if scope.name != "test.its.pipeline.attrs" {
                 continue;
             }
             for metric in scope_metrics.metrics {
@@ -203,10 +203,9 @@ engine:
               interval: 25ms
               views:
                 - selector:
-                    scope_name: test.its.pipeline
                     scope_attributes:
                       test.route: selected
-                    instrument_name: emitted
+                    instrument_name: test.its.pipeline.emitted
                   stream:
                     name: {VIEWED_METRIC_NAME}
                     description: {VIEWED_METRIC_DESCRIPTION}

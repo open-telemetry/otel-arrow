@@ -14,10 +14,11 @@ version: otel_dataflow/v1
 # Exact Ack/Nack totals depend on scheduling and the point where lag is
 # detected. The stable invariants are:
 #
-# - `published.messages` = `end.to.end.acks` + `end.to.end.nacks`
-# - `end.to.end.nacks` > 0
-# - `outcome.timeouts` = 0
-# - `tracked.in.flight` returns to 0
+# - the `ack` and `nack` results of `exporter.topic.tracked` add up to the number
+#   of published messages
+# - there are `nack` results
+# - there are no `timeout` results
+# - `tracked.in.flight` of `exporter.topic` returns to 0
 # - the fast exporter consumes more messages than the slow exporter
 #
 # Run on one core:
@@ -33,15 +34,14 @@ version: otel_dataflow/v1
 # Inspect topic outcomes:
 #   curl -s 'http://127.0.0.1:8085/api/v1/telemetry/metrics?format=json' \
 #     | jq '[.metric_sets[]
-#       | select(.name == "exporter.topic")
+#       | select(.name == "exporter.topic" or .name == "exporter.topic.tracked")
+#       | .attributes["pipeline.id"].String as $pipeline
+#       | .metrics[]
 #       | {
-#           pipeline: .attributes["pipeline.id"].String,
-#           metrics: [.metrics[]
-#             | select(.name == "published.messages"
-#                 or .name == "end.to.end.acks"
-#                 or .name == "end.to.end.nacks"
-#                 or .name == "tracked.in.flight")
-#             | {name, value}]
+#           pipeline: $pipeline,
+#           name,
+#           result: .attributes["result"].String,
+#           value
 #         }]'
 #
 # Compare fast and slow exporter consumption:

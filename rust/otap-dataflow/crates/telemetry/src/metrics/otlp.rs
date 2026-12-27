@@ -40,20 +40,22 @@
 //! ```text
 //! ExportMetricsServiceRequest
 //! `-- ResourceMetrics                         process resource
-//!     `-- ScopeMetrics                        one per metric-set schema + entity
+//!     `-- ScopeMetrics                        one per entity
 //!         |-- InstrumentationScope
-//!         |   |-- name                        metric-set descriptor name
+//!         |   |-- name                        entity type
 //!         |   `-- attributes                  entity attributes
-//!         `-- Metric                          one per metric-set field (<metric_set>.<field>)
+//!         `-- Metric                          one per metric of the entity (<metric_set>.<field>)
 //!             `-- NumberDataPoint or HistogramDataPoint
 //! ```
 //!
+//! Metric sets are grouped by [`EntityKey`], so all metric sets of an entity
+//! share one scope and two entities never do, even with equal attributes.
+//!
 //! A [`MetricSetExport`] keeps values in the same order as
 //! [`MetricsDescriptor::metrics`](crate::descriptor::MetricsDescriptor::metrics).
-//! `encode_metric_set` zips those two slices, so the descriptor supplies each
-//! OTLP metric's default `<metric_set>.<field>` name, description, unit,
-//! instrument kind, and temporality while the corresponding [`MetricValue`]
-//! supplies its data-point value.
+//! The descriptor supplies each OTLP metric's default `<metric_set>.<field>`
+//! name, description, unit, instrument kind, and temporality, while the
+//! corresponding [`MetricValue`] supplies its data-point value.
 //!
 //! Entity attributes are placed on `InstrumentationScope` rather than repeated
 //! on every data point. Measurement and registration attributes identify a
@@ -80,11 +82,8 @@
 //! Aggregation and reset policy intentionally remain in the registry rather
 //! than in this encoder. During an atomic drain, delta sums and histograms are
 //! reset, cumulative sums and gauges retain their latest values, and the next
-//! delta window begins. Multiple registered metric-set keys can still resolve
-//! to the same descriptor and entity attributes. Before projection, the
-//! encoder coalesces those keys into one OTLP stream identity, adding sums and
-//! histograms and retaining the last gauge value. The work remains owned and
-//! lock-free.
+//! delta window begins. Values are never merged here: a metric set that was
+//! registered twice for one entity is exported as separate data points.
 //!
 //! OTLP integer data points are signed `i64`, whereas internal counters can be
 //! `u64`. Values above `i64::MAX` are saturated instead of wrapping. Attribute
@@ -93,10 +92,10 @@
 //!
 //! # Encoding strategy
 //!
-//! Semantic preparation resolves views, collisions, coalescing, and effective
-//! OTLP streams into a lightweight borrowed representation. The encoder then
-//! writes the complete request directly into a `ProtoBuffer`. Nested messages
-//! use `BoundedBuf::encode_len_delimited`, and the trusted pre-encoded resource
+//! Semantic preparation resolves views, collisions, and effective OTLP streams
+//! into a lightweight borrowed representation. The encoder then writes the
+//! complete request directly into a `ProtoBuffer`. Nested messages use
+//! `BoundedBuf::encode_len_delimited`, and the trusted pre-encoded resource
 //! field shared with internal logs is copied directly into `ResourceMetrics`.
 //!
 //! Protobuf field order is semantically insignificant. The encoder nevertheless
@@ -121,10 +120,11 @@
 //! [`Metric`]: otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Metric
 
 use crate::attributes::{AttributeSetHandler, AttributeValue};
-use crate::descriptor::{Instrument, MetricsField, Temporality};
+use crate::descriptor::{Instrument, MetricsDescriptor, MetricsField, Temporality};
 use crate::entity::EntityAttributeSet;
 use crate::instrument::DistributionValue;
 use crate::metrics::{MetricExportBatch, MetricSetExport, MetricValue};
+use crate::registry::EntityKey;
 use bytes::Bytes;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ConfigAttributeValue;
 use otel_arrow_dfe_expohisto::HistogramView;
@@ -153,8 +153,7 @@ use otel_arrow_dfe_pdata::proto::consts::field_num::metrics::{
 use otel_arrow_dfe_pdata::proto::consts::wire_types;
 use smallvec::SmallVec;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::ops::Range;
 
 /// Errors produced while encoding registry metrics as OTLP.
 #[derive(Debug, thiserror::Error)]
@@ -190,20 +189,20 @@ pub enum Error {
         actual: &'static str,
     },
 
-    /// Views mapped two source fields to the same OTLP metric stream name.
+    /// Views gave two metrics of one entity the same OTLP metric name.
     #[error(
-        "instrumentation scope '{scope_name}' maps fields '{first_metric}' ('{first_name}') and '{second_metric}' ('{second_name}') to case-insensitively conflicting OTLP metric names"
+        "views give the metrics '{first_metric}' ('{first_name}') and '{second_metric}' ('{second_name}') of one '{scope_name}' entity case-insensitively conflicting OTLP metric names"
     )]
     MetricNameCollision {
-        /// Instrumentation scope containing both projected streams.
+        /// Type of the entity that has both metrics.
         scope_name: String,
-        /// First source metric field that claimed the output name.
-        first_metric: &'static str,
-        /// Output name produced for the first field.
+        /// Full name of the metric that first claimed the output name.
+        first_metric: String,
+        /// Output name produced for the first metric.
         first_name: String,
-        /// Second source metric field that produced the collision.
-        second_metric: &'static str,
-        /// Output name produced for the second field.
+        /// Full name of the metric that produced the collision.
+        second_metric: String,
+        /// Output name produced for the second metric.
         second_name: String,
     },
 
@@ -230,9 +229,9 @@ impl From<EncodeFailure> for Error {
 /// descriptor-defined stream. Identical results for one source field are
 /// deduplicated using a case-insensitive name, retaining the longest
 /// description because descriptions are not identifying OTLP properties.
-/// Mapping different source fields in the same effective scope to the same
-/// case-insensitive name is rejected when at least one stream was produced by
-/// a view, because their already-aggregated data cannot be merged safely.
+/// Mapping two metrics of one entity to the same case-insensitive name is
+/// rejected when at least one stream was produced by a view, because their
+/// already-aggregated data cannot be merged safely.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetricView {
     /// Selects the metric fields to which the stream overrides apply.
@@ -244,17 +243,17 @@ pub struct MetricView {
 /// Exact-match selectors supported by [`MetricView`].
 ///
 /// An omitted selector matches every value for that dimension. `scope_name`
-/// matches the metric-set descriptor name, `scope_attributes` requires the
-/// metric-set entity to contain every configured scalar key-value pair, and
-/// `instrument_name` matches either a declared field name within that metric
-/// set or its default exported OTLP name.
+/// matches the entity type, `scope_attributes` requires the entity to have
+/// every configured scalar key-value pair, and `instrument_name` matches the
+/// full metric name. A full name identifies one metric, so `scope_name` is not
+/// needed together with it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetricViewSelector {
-    /// Exact metric-set/instrumentation-scope name to match.
+    /// Exact entity type to match, which is the instrumentation scope name.
     pub scope_name: Option<String>,
     /// Exact scalar entity attributes that must all be present.
     pub scope_attributes: HashMap<String, ConfigAttributeValue>,
-    /// Exact declared field name or default exported OTLP metric name to match.
+    /// Exact full metric name to match, e.g. `receiver.received.messages`.
     pub instrument_name: Option<String>,
 }
 
@@ -353,6 +352,14 @@ impl PartialEq for StreamName<'_> {
             ) if left_set.len() == right_set.len() => {
                 left_set == right_set && left_field == right_field
             }
+            (Self::Single(name), Self::Qualified { metric_set, field })
+            | (Self::Qualified { metric_set, field }, Self::Single(name)) => {
+                name.len() == metric_set.len() + 1 + field.len()
+                    && name
+                        .strip_prefix(metric_set)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        == Some(field)
+            }
             _ => self.len() == other.len() && self.bytes().eq(other.bytes()),
         }
     }
@@ -369,42 +376,6 @@ impl std::fmt::Display for StreamName<'_> {
     }
 }
 
-/// Provenance retained while checking projected stream-name collisions.
-#[derive(Clone, Copy)]
-struct ProjectedStream<'a> {
-    source_field: &'static MetricsField,
-    output_name: StreamName<'a>,
-    view_applied: bool,
-}
-
-/// Registry identity corresponding to one effective OTLP instrumentation scope.
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct ScopeIdentity {
-    name: &'static str,
-    attributes: Arc<EntityAttributeSet>,
-}
-
-/// Borrowed, allocation-free case-insensitive metric-name key.
-#[derive(Clone, Copy)]
-struct CaseInsensitiveName<'a>(StreamName<'a>);
-
-impl PartialEq for CaseInsensitiveName<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
-    }
-}
-
-impl Eq for CaseInsensitiveName<'_> {}
-
-impl Hash for CaseInsensitiveName<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.len().hash(state);
-        for byte in self.0.bytes() {
-            byte.to_ascii_lowercase().hash(state);
-        }
-    }
-}
-
 /// Lightweight output metadata resolved before protobuf construction.
 #[derive(Clone, Copy)]
 struct ResolvedStream<'a> {
@@ -413,16 +384,33 @@ struct ResolvedStream<'a> {
     view_applied: bool,
 }
 
-type ProjectedSources<'a> = SmallVec<[ProjectedStream<'a>; 1]>;
-type ScopeStreams<'a> = HashMap<CaseInsensitiveName<'a>, ProjectedSources<'a>>;
-type CollisionIndex<'a> = HashMap<ScopeIdentity, ScopeStreams<'a>>;
+impl ResolvedStream<'_> {
+    fn from_descriptor(name: StreamName<'static>, field: &'static MetricsField) -> Self {
+        Self {
+            name,
+            description: field.brief,
+            view_applied: false,
+        }
+    }
+}
 
-/// One resolved OTLP metric stream with one or more data points.
+/// One resolved OTLP metric stream and its data points.
 struct PreparedMetric<'a> {
     field: &'static MetricsField,
+    metric_set_name: &'static str,
     name: StreamName<'a>,
     description: &'a str,
+    view_applied: bool,
+    /// Empty when the entity only has empty distributions for this metric. Such
+    /// a metric is not encoded.
     points: SmallVec<[PreparedPoint<'a>; 1]>,
+}
+
+impl PreparedMetric<'_> {
+    /// Returns the full name of the metric before views.
+    fn source_name(&self) -> StreamName<'static> {
+        StreamName::from_descriptor(self.metric_set_name, self.field.name)
+    }
 }
 
 /// One data point and the source timing/attribute context needed to encode it.
@@ -432,34 +420,244 @@ struct PreparedPoint<'a> {
     metric_set: &'a MetricSetExport,
 }
 
-/// One effective OTLP instrumentation scope.
+/// The OTLP instrumentation scope of one entity.
 struct PreparedScope<'a> {
-    name: &'static str,
     attributes: &'a EntityAttributeSet,
+    /// The views whose scope selectors match this entity.
+    views: SmallVec<[&'a MetricView; 4]>,
     metrics: Vec<PreparedMetric<'a>>,
+    has_points: bool,
+    /// The layout added last, which starts the list of layouts of this entity.
+    last_layout: Option<usize>,
 }
 
-/// Exact source identity that must become one OTLP instrumentation scope.
-#[derive(Hash, PartialEq, Eq)]
-struct MetricSetIdentity<'a> {
-    descriptor: usize,
-    attributes: usize,
-    datapoint_attributes: &'a [(String, String)],
+/// Where the values of one metric set schema go in the scope of one entity.
+struct MetricSetLayout {
+    descriptor: &'static MetricsDescriptor,
+    /// Range of this schema in [`ScopeBuilder::streams`].
+    streams: Range<usize>,
+    /// The layout that was added before this one for the same entity.
+    next: Option<usize>,
 }
 
-/// Avoids cloning the common case where a source identity occurs only once.
-enum CoalescedMetricSet<'a> {
-    Borrowed(&'a MetricSetExport),
-    Owned(MetricSetExport),
+/// Assigns the value of one field to one metric of its scope.
+#[derive(Clone, Copy)]
+struct StreamSlot {
+    field: usize,
+    metric: usize,
 }
 
-impl CoalescedMetricSet<'_> {
-    fn as_metric_set(&self) -> &MetricSetExport {
-        match self {
-            Self::Borrowed(metric_set) => metric_set,
-            Self::Owned(metric_set) => metric_set,
+/// Groups the metric sets of a batch into one scope per entity.
+///
+/// Names, views and collisions are resolved once per entity and metric set
+/// schema. Each further item bucket of that metric set only appends its points.
+struct ScopeBuilder<'a> {
+    views: &'a [MetricView],
+    scopes: Vec<PreparedScope<'a>>,
+    scope_index: HashMap<EntityKey, usize>,
+    layouts: Vec<MetricSetLayout>,
+    streams: Vec<StreamSlot>,
+}
+
+impl<'a> ScopeBuilder<'a> {
+    fn new(views: &'a [MetricView], metric_sets: &[MetricSetExport]) -> Self {
+        let metric_set_count = metric_sets.len();
+        Self {
+            views,
+            scopes: Vec::with_capacity(metric_set_count),
+            scope_index: HashMap::with_capacity(metric_set_count),
+            layouts: Vec::with_capacity(metric_set_count),
+            streams: Vec::with_capacity(metric_sets.iter().map(|set| set.values.len()).sum()),
         }
     }
+
+    fn add(&mut self, metric_set: &'a MetricSetExport) -> Result<(), Error> {
+        validate_metric_set(metric_set)?;
+        let scope = self.scope(metric_set);
+        let layout = self.layout(scope, metric_set.descriptor)?;
+        let layout = &self.layouts[layout];
+        let scope = &mut self.scopes[scope];
+        for slot in &self.streams[layout.streams.clone()] {
+            let value = &metric_set.values[slot.field];
+            if !is_empty_distribution(value) {
+                scope.metrics[slot.metric]
+                    .points
+                    .push(PreparedPoint { value, metric_set });
+                scope.has_points = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the layout of a metric set schema in a scope, resolving it on first use.
+    fn layout(
+        &mut self,
+        scope: usize,
+        descriptor: &'static MetricsDescriptor,
+    ) -> Result<usize, Error> {
+        let last = self.scopes[scope].last_layout;
+        let mut candidate = last;
+        while let Some(index) = candidate {
+            let layout = &self.layouts[index];
+            if std::ptr::eq(layout.descriptor, descriptor) {
+                return Ok(index);
+            }
+            candidate = layout.next;
+        }
+
+        let start = self.streams.len();
+        for (index, field) in descriptor.metrics.iter().enumerate() {
+            validate_temporality(field)?;
+            if !self.reuse_streams(last, descriptor.name, index, field) {
+                self.resolve_streams(scope, descriptor.name, index, field)?;
+            }
+        }
+        let index = self.layouts.len();
+        self.layouts.push(MetricSetLayout {
+            descriptor,
+            streams: start..self.streams.len(),
+            next: last,
+        });
+        self.scopes[scope].last_layout = Some(index);
+        Ok(index)
+    }
+
+    fn scope(&mut self, metric_set: &'a MetricSetExport) -> usize {
+        *self
+            .scope_index
+            .entry(metric_set.entity_key)
+            .or_insert_with(|| {
+                self.scopes.push(PreparedScope {
+                    attributes: &metric_set.attributes,
+                    views: self
+                        .views
+                        .iter()
+                        .filter(|view| view_matches_scope(view, &metric_set.attributes))
+                        .collect(),
+                    metrics: Vec::with_capacity(metric_set.values.len()),
+                    has_points: false,
+                    last_layout: None,
+                });
+                self.scopes.len() - 1
+            })
+    }
+
+    /// Uses the metrics of another schema that declares the same metric, starting at
+    /// `candidate`. Returns false when there is none. Several Rust types can declare
+    /// the same metric set.
+    fn reuse_streams(
+        &mut self,
+        mut candidate: Option<usize>,
+        metric_set_name: &'static str,
+        index: usize,
+        field: &'static MetricsField,
+    ) -> bool {
+        while let Some(layout) = candidate {
+            let layout = &self.layouts[layout];
+            if layout.descriptor.name == metric_set_name
+                && let Some(other) = layout
+                    .descriptor
+                    .metrics
+                    .iter()
+                    .position(|other| is_same_metric(other, field))
+            {
+                for slot in layout.streams.clone() {
+                    let StreamSlot { field, metric } = self.streams[slot];
+                    if field == other {
+                        self.streams.push(StreamSlot {
+                            field: index,
+                            metric,
+                        });
+                    }
+                }
+                return true;
+            }
+            candidate = layout.next;
+        }
+        false
+    }
+
+    /// Adds the metrics that one field is exported as.
+    fn resolve_streams(
+        &mut self,
+        scope: usize,
+        metric_set_name: &'static str,
+        index: usize,
+        field: &'static MetricsField,
+    ) -> Result<(), Error> {
+        let source_name = StreamName::from_descriptor(metric_set_name, field.name);
+        if self.views.is_empty() {
+            let stream = ResolvedStream::from_descriptor(source_name, field);
+            self.push_stream(scope, metric_set_name, index, field, stream);
+            return Ok(());
+        }
+        for stream in resolve_views(source_name, field, &self.scopes[scope].views) {
+            self.check_output_name(scope, source_name, stream)?;
+            self.push_stream(scope, metric_set_name, index, field, stream);
+        }
+        Ok(())
+    }
+
+    fn push_stream(
+        &mut self,
+        scope: usize,
+        metric_set_name: &'static str,
+        index: usize,
+        field: &'static MetricsField,
+        stream: ResolvedStream<'a>,
+    ) {
+        let metrics = &mut self.scopes[scope].metrics;
+        self.streams.push(StreamSlot {
+            field: index,
+            metric: metrics.len(),
+        });
+        metrics.push(PreparedMetric {
+            field,
+            metric_set_name,
+            name: stream.name,
+            description: stream.description,
+            view_applied: stream.view_applied,
+            points: SmallVec::new(),
+        });
+    }
+
+    /// Checks that a view does not give two metrics of one entity the same name. Full
+    /// metric names cannot collide on their own.
+    fn check_output_name(
+        &self,
+        scope: usize,
+        source_name: StreamName<'static>,
+        stream: ResolvedStream<'a>,
+    ) -> Result<(), Error> {
+        let scope = &self.scopes[scope];
+        match scope.metrics.iter().find(|previous| {
+            (previous.view_applied || stream.view_applied)
+                && previous.name.eq_ignore_ascii_case(stream.name)
+                && previous.source_name() != source_name
+        }) {
+            Some(previous) => Err(Error::MetricNameCollision {
+                scope_name: scope.attributes.schema_name().to_owned(),
+                first_metric: previous.source_name().to_string(),
+                first_name: previous.name.to_string(),
+                second_metric: source_name.to_string(),
+                second_name: stream.name.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Returns whether two fields with the same metric set name declare the same metric.
+fn is_same_metric(left: &MetricsField, right: &MetricsField) -> bool {
+    left.name == right.name
+        && left.brief == right.brief
+        && left.unit == right.unit
+        && left.instrument == right.instrument
+        && left.temporality == right.temporality
+}
+
+fn is_empty_distribution(value: &MetricValue) -> bool {
+    matches!(value, MetricValue::Distribution(distribution) if distribution.is_empty())
 }
 
 impl MetricsOtlpEncoder {
@@ -478,11 +676,9 @@ impl MetricsOtlpEncoder {
     /// Matching follows view semantics for the supported subset: optional
     /// selectors are exact matches, all matching views produce streams, and
     /// the descriptor-defined stream is emitted only when no view matches.
-    /// Views must not map different source fields in one effective
-    /// instrumentation scope to the same case-insensitive output name;
-    /// [`Self::encode`] reports an [`Error::MetricNameCollision`] when that
-    /// occurs. This includes fields supplied by separate metric-set exports
-    /// whose scope names and entity attributes are equal.
+    /// Views must not map two metrics of one entity to the same
+    /// case-insensitive output name; [`Self::encode`] reports an
+    /// [`Error::MetricNameCollision`] when that occurs.
     #[must_use]
     pub fn new_with_views(resource_fragment: &[u8], views: Vec<MetricView>) -> Self {
         Self {
@@ -493,34 +689,11 @@ impl MetricsOtlpEncoder {
 
     /// Encodes a registry export batch. Empty batches produce no pdata.
     pub fn encode(&self, batch: &MetricExportBatch) -> Result<Option<OtlpProtoBytes>, Error> {
-        let scopes = if batch
-            .metric_sets
-            .iter()
-            .any(|metric_set| metric_set.identity_may_repeat)
-        {
-            let metric_sets = coalesce_metric_sets(&batch.metric_sets)?;
-            let scopes = self.prepare_metric_sets(
-                metric_sets.iter().map(CoalescedMetricSet::as_metric_set),
-                metric_sets.len(),
-            )?;
-            if scopes.is_empty() {
-                return Ok(None);
-            }
-            let mut buffer = ProtoBuffer::with_capacity(1024);
-            encode_request(
-                &mut buffer,
-                &self.resource_fragment,
-                &scopes,
-                batch.time_unix_nano,
-            )?;
-            return Ok(Some(OtlpProtoBytes::ExportMetricsRequest(
-                buffer.into_bytes(),
-            )));
-        } else {
-            self.prepare_metric_sets(batch.metric_sets.iter(), batch.metric_sets.len())?
-        };
-
-        if scopes.is_empty() {
+        let mut builder = ScopeBuilder::new(&self.views, &batch.metric_sets);
+        for metric_set in &batch.metric_sets {
+            builder.add(metric_set)?;
+        }
+        if !builder.scopes.iter().any(|scope| scope.has_points) {
             return Ok(None);
         }
 
@@ -528,136 +701,13 @@ impl MetricsOtlpEncoder {
         encode_request(
             &mut buffer,
             &self.resource_fragment,
-            &scopes,
+            &builder.scopes,
             batch.time_unix_nano,
         )?;
         Ok(Some(OtlpProtoBytes::ExportMetricsRequest(
             buffer.into_bytes(),
         )))
     }
-
-    fn prepare_metric_sets<'batch, 'view>(
-        &'view self,
-        metric_sets: impl Iterator<Item = &'batch MetricSetExport>,
-        metric_set_count: usize,
-    ) -> Result<Vec<PreparedScope<'batch>>, Error>
-    where
-        'view: 'batch,
-    {
-        let mut scopes = Vec::with_capacity(metric_set_count);
-        let mut scope_identities = HashMap::with_capacity(metric_set_count);
-        if self.views.is_empty() {
-            for metric_set in metric_sets {
-                if let Some(scope) = prepare_metric_set_without_views(metric_set)? {
-                    append_prepared_scope(&mut scopes, &mut scope_identities, metric_set, scope);
-                }
-            }
-        } else {
-            let mut collisions = CollisionIndex::with_capacity(metric_set_count);
-            for metric_set in metric_sets {
-                if let Some(scope) =
-                    prepare_metric_set_with_views(metric_set, &self.views, &mut collisions)?
-                {
-                    append_prepared_scope(&mut scopes, &mut scope_identities, metric_set, scope);
-                }
-            }
-        }
-        Ok(scopes)
-    }
-}
-
-/// Combines bucket-local points into the same metric streams without merging
-/// their values. Distinct data-point attributes therefore remain distinct OTLP
-/// points, while independently registered producers with the same attributes
-/// have already been numerically coalesced above this layer.
-fn append_prepared_scope<'a>(
-    scopes: &mut Vec<PreparedScope<'a>>,
-    identities: &mut HashMap<(usize, usize), usize>,
-    metric_set: &'a MetricSetExport,
-    incoming: PreparedScope<'a>,
-) {
-    let identity = (
-        std::ptr::from_ref(metric_set.descriptor) as usize,
-        Arc::as_ptr(&metric_set.attributes) as usize,
-    );
-    if let Some(index) = identities.get(&identity).copied() {
-        merge_prepared_scope(&mut scopes[index], incoming);
-    } else {
-        let index = scopes.len();
-        let _ = identities.insert(identity, index);
-        scopes.push(incoming);
-    }
-}
-
-fn merge_prepared_scope<'a>(target: &mut PreparedScope<'a>, incoming: PreparedScope<'a>) {
-    for incoming_metric in incoming.metrics {
-        let target_metric = target.metrics.iter_mut().find(|target_metric| {
-            // TODO: Is this compatibility checking needed? can't imagine how
-            // a single SDK would reach a point of having a disagreement.
-            target_metric.name == incoming_metric.name
-                && target_metric.description == incoming_metric.description
-                && target_metric.field.unit == incoming_metric.field.unit
-                && metric_data_compatible(target_metric.field, incoming_metric.field)
-        });
-        if let Some(target_metric) = target_metric {
-            target_metric.points.extend(incoming_metric.points);
-        } else {
-            target.metrics.push(incoming_metric);
-        }
-    }
-}
-
-fn metric_data_compatible(left: &MetricsField, right: &MetricsField) -> bool {
-    left.instrument == right.instrument && left.temporality == right.temporality
-}
-
-/// Coalesces independently registered keys that map to the same OTLP scope.
-///
-/// Separate keys represent separate producers. Their sum-like values and
-/// histograms therefore contribute to the same aggregate regardless of
-/// temporality, while gauges use deterministic last-value semantics matching
-/// registry iteration order.
-fn coalesce_metric_sets(
-    metric_sets: &[MetricSetExport],
-) -> Result<Vec<CoalescedMetricSet<'_>>, Error> {
-    if metric_sets.len() <= 1 {
-        if let Some(metric_set) = metric_sets.first() {
-            validate_metric_set(metric_set)?;
-        }
-        return Ok(metric_sets
-            .first()
-            .map(CoalescedMetricSet::Borrowed)
-            .into_iter()
-            .collect());
-    }
-
-    let mut identities = HashMap::with_capacity(metric_sets.len());
-    let mut coalesced = Vec::with_capacity(metric_sets.len());
-    for metric_set in metric_sets {
-        validate_metric_set(metric_set)?;
-        let identity = MetricSetIdentity {
-            descriptor: std::ptr::from_ref(metric_set.descriptor) as usize,
-            // Registry entity attributes are interned, so equal attribute
-            // sets in a registry batch share this allocation.
-            attributes: Arc::as_ptr(&metric_set.attributes) as usize,
-            datapoint_attributes: &metric_set.item_attributes,
-        };
-        if let Some(&index) = identities.get(&identity) {
-            let target = &mut coalesced[index];
-            if let CoalescedMetricSet::Borrowed(original) = target {
-                *target = CoalescedMetricSet::Owned((*original).clone());
-            }
-            let CoalescedMetricSet::Owned(target) = target else {
-                unreachable!("duplicate metric-set identity must be owned before merging")
-            };
-            merge_metric_set(target, metric_set);
-        } else {
-            let index = coalesced.len();
-            let _ = identities.insert(identity, index);
-            coalesced.push(CoalescedMetricSet::Borrowed(metric_set));
-        }
-    }
-    Ok(coalesced)
 }
 
 fn validate_metric_set(metric_set: &MetricSetExport) -> Result<(), Error> {
@@ -668,112 +718,27 @@ fn validate_metric_set(metric_set: &MetricSetExport) -> Result<(), Error> {
     Ok(())
 }
 
-fn merge_metric_set(target: &mut MetricSetExport, incoming: &MetricSetExport) {
-    target.delta_start_time_unix_nano = target
-        .delta_start_time_unix_nano
-        .min(incoming.delta_start_time_unix_nano);
-    target.cumulative_start_time_unix_nano = target
-        .cumulative_start_time_unix_nano
-        .min(incoming.cumulative_start_time_unix_nano);
-
-    for ((field, current), incoming) in target
-        .descriptor
-        .metrics
-        .iter()
-        .zip(&mut target.values)
-        .zip(&incoming.values)
-    {
-        match field.instrument {
-            Instrument::Gauge => *current = incoming.clone(),
-            Instrument::Counter
-            | Instrument::UpDownCounter
-            | Instrument::Mmsc
-            | Instrument::ExponentialHistogram => current.add_in_place(incoming),
+fn validate_temporality(field: &MetricsField) -> Result<(), Error> {
+    match field.instrument {
+        Instrument::Counter | Instrument::UpDownCounter if field.temporality.is_none() => {
+            Err(Error::MissingTemporality { metric: field.name })
         }
+        _ => Ok(()),
     }
 }
 
-/// Prepares one metric set without paying any view-resolution bookkeeping.
-fn prepare_metric_set_without_views(
-    metric_set: &MetricSetExport,
-) -> Result<Option<PreparedScope<'_>>, Error> {
-    validate_value_count(metric_set)?;
-
-    let mut metrics = Vec::with_capacity(metric_set.values.len());
-    for (field, value) in metric_set.descriptor.metrics.iter().zip(&metric_set.values) {
-        validate_value_kind(field, value)?;
-        let name = StreamName::from_descriptor(metric_set.descriptor.name, field.name);
-        if let Some(metric) = prepare_metric(field, value, metric_set, name, field.brief)? {
-            metrics.push(metric);
-        }
-    }
-
-    if metrics.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(build_prepared_scope(metric_set, metrics)))
-}
-
-/// Prepares one metric set after resolving views and checking stream collisions.
-fn prepare_metric_set_with_views<'batch, 'view>(
-    metric_set: &'batch MetricSetExport,
-    views: &'view [MetricView],
-    collisions: &mut CollisionIndex<'view>,
-) -> Result<Option<PreparedScope<'batch>>, Error>
-where
-    'view: 'batch,
-{
-    validate_value_count(metric_set)?;
-
-    let mut metrics = Vec::with_capacity(metric_set.values.len());
-    // Scope selectors are invariant across all fields in this metric set, so
-    // evaluate them once before resolving the per-instrument selectors.
-    let scope_views = views
-        .iter()
-        .filter(|view| view_matches_scope(view, metric_set))
-        .collect::<SmallVec<[&MetricView; 4]>>();
-    let scope_streams = collisions
-        .entry(ScopeIdentity {
-            name: metric_set.descriptor.name,
-            attributes: metric_set.attributes.clone(),
-        })
-        .or_insert_with(|| HashMap::with_capacity(metric_set.values.len()));
-    for (field, value) in metric_set.descriptor.metrics.iter().zip(&metric_set.values) {
-        validate_value_kind(field, value)?;
-        for stream in resolve_views(metric_set.descriptor.name, field, &scope_views) {
-            if let Some(metric) =
-                prepare_metric(field, value, metric_set, stream.name, stream.description)?
-            {
-                register_projected_stream(
-                    scope_streams,
-                    metric_set.descriptor.name,
-                    field,
-                    stream,
-                )?;
-                metrics.push(metric);
-            }
-        }
-    }
-
-    if metrics.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(build_prepared_scope(metric_set, metrics)))
-}
-
-/// Matches the dimensions that are common to every field in a metric set.
-fn view_matches_scope(view: &MetricView, metric_set: &MetricSetExport) -> bool {
+/// Matches the selectors that are common to every metric of an entity.
+fn view_matches_scope(view: &MetricView, attributes: &EntityAttributeSet) -> bool {
     view.selector
         .scope_name
         .as_deref()
-        .is_none_or(|selector| selector == metric_set.descriptor.name)
+        .is_none_or(|selector| selector == attributes.schema_name())
         && view
             .selector
             .scope_attributes
             .iter()
             .all(|(expected_key, expected_value)| {
-                metric_set
-                    .attributes
+                attributes
                     .iter_attributes()
                     .any(|(actual_key, actual_value)| {
                         actual_key == expected_key
@@ -816,56 +781,12 @@ fn validate_value_count(metric_set: &MetricSetExport) -> Result<(), Error> {
     }
 }
 
-fn build_prepared_scope<'a>(
-    metric_set: &'a MetricSetExport,
-    metrics: Vec<PreparedMetric<'a>>,
-) -> PreparedScope<'a> {
-    PreparedScope {
-        name: metric_set.descriptor.name,
-        attributes: &metric_set.attributes,
-        metrics,
-    }
-}
-
-/// Adds one stream to the collision index for its effective scope.
-fn register_projected_stream<'a>(
-    scope_streams: &mut ScopeStreams<'a>,
-    scope_name: &'static str,
-    source_field: &'static MetricsField,
-    stream: ResolvedStream<'a>,
-) -> Result<(), Error> {
-    let sources = scope_streams
-        .entry(CaseInsensitiveName(stream.name))
-        .or_default();
-
-    if let Some(previous) = sources.iter().find(|previous| {
-        !std::ptr::eq(previous.source_field, source_field)
-            && (previous.view_applied || stream.view_applied)
-    }) {
-        return Err(Error::MetricNameCollision {
-            scope_name: scope_name.to_owned(),
-            first_metric: previous.source_field.name,
-            first_name: previous.output_name.to_string(),
-            second_metric: source_field.name,
-            second_name: stream.name.to_string(),
-        });
-    }
-
-    sources.push(ProjectedStream {
-        source_field,
-        output_name: stream.name,
-        view_applied: stream.view_applied,
-    });
-    Ok(())
-}
-
 /// Resolves and deduplicates lightweight metadata before protobuf construction.
 fn resolve_views<'a>(
-    metric_set_name: &'static str,
+    default_name: StreamName<'static>,
     field: &'static MetricsField,
     scope_views: &[&'a MetricView],
 ) -> SmallVec<[ResolvedStream<'a>; 1]> {
-    let default_name = StreamName::from_descriptor(metric_set_name, field.name);
     let mut matched = false;
     let mut streams: SmallVec<[ResolvedStream<'a>; 1]> = SmallVec::new();
 
@@ -873,9 +794,7 @@ fn resolve_views<'a>(
         view.selector
             .instrument_name
             .as_deref()
-            .is_none_or(|selector| {
-                selector == field.name || default_name == StreamName::Single(selector)
-            })
+            .is_none_or(|selector| default_name == StreamName::Single(selector))
     }) {
         matched = true;
         let stream = ResolvedStream {
@@ -900,57 +819,9 @@ fn resolve_views<'a>(
     }
 
     if !matched {
-        streams.push(ResolvedStream {
-            name: default_name,
-            description: field.brief,
-            view_applied: false,
-        });
+        streams.push(ResolvedStream::from_descriptor(default_name, field));
     }
     streams
-}
-
-/// Prepares one multivariate metric field as a univariate OTLP stream.
-fn prepare_metric<'a>(
-    field: &'static MetricsField,
-    value: &'a MetricValue,
-    metric_set: &'a MetricSetExport,
-    name: StreamName<'a>,
-    description: &'a str,
-) -> Result<Option<PreparedMetric<'a>>, Error> {
-    match field.instrument {
-        Instrument::Counter | Instrument::UpDownCounter => {
-            let _ = field
-                .temporality
-                .ok_or(Error::MissingTemporality { metric: field.name })?;
-        }
-        Instrument::Mmsc => {
-            let MetricValue::Distribution(distribution) = value else {
-                unreachable!("metric value kind was validated before encoding")
-            };
-            let DistributionValue::Basic(mmsc) = distribution else {
-                unreachable!("metric value kind was validated before encoding")
-            };
-            if mmsc.count == 0 {
-                return Ok(None);
-            }
-        }
-        Instrument::ExponentialHistogram => {
-            let MetricValue::Distribution(distribution) = value else {
-                unreachable!("metric value kind was validated before encoding")
-            };
-            if distribution.is_empty() {
-                return Ok(None);
-            }
-        }
-        Instrument::Gauge => {}
-    };
-
-    Ok(Some(PreparedMetric {
-        field,
-        name,
-        description,
-        points: SmallVec::from_buf([PreparedPoint { value, metric_set }]),
-    }))
 }
 
 fn encode_request(
@@ -961,7 +832,7 @@ fn encode_request(
 ) -> Result<(), Error> {
     buffer.encode_len_delimited(METRICS_DATA_RESOURCE_METRICS, |buffer| {
         buffer.extend_from_slice(resource_fragment)?;
-        for scope in scopes {
+        for scope in scopes.iter().filter(|scope| scope.has_points) {
             buffer.encode_len_delimited(RESOURCE_METRICS_SCOPE_METRICS, |buffer| {
                 encode_scope(buffer, scope, time_unix_nano)
             })?;
@@ -976,14 +847,22 @@ fn encode_scope(
     time_unix_nano: u64,
 ) -> Result<(), Error> {
     buffer.encode_len_delimited(SCOPE_METRICS_SCOPE, |buffer| {
-        encode_string(buffer, INSTRUMENTATION_SCOPE_NAME, scope.name)?;
+        encode_string(
+            buffer,
+            INSTRUMENTATION_SCOPE_NAME,
+            scope.attributes.schema_name(),
+        )?;
         for (key, value) in scope.attributes.iter_attributes() {
             encode_key_value(buffer, INSTRUMENTATION_SCOPE_ATTRIBUTES, key, &value)?;
         }
         Ok::<(), Error>(())
     })?;
 
-    for metric in &scope.metrics {
+    for metric in scope
+        .metrics
+        .iter()
+        .filter(|metric| !metric.points.is_empty())
+    {
         buffer.encode_len_delimited(SCOPE_METRICS_METRICS, |buffer| {
             encode_metric(buffer, metric, time_unix_nano)
         })?;
@@ -1361,7 +1240,9 @@ mod tests {
         AttributeField, AttributeValueType, AttributesDescriptor, MetricValueType,
         MetricsDescriptor,
     };
+    use crate::entity::Uid;
     use crate::entity::{EntityAttributeSet, EntityRegistry};
+    use crate::registry::EntitySlot;
     use otel_arrow_dfe_pdata::OtapArrowRecords;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{
@@ -1384,6 +1265,8 @@ mod tests {
     };
     use otel_arrow_dfe_pdata_views::views::resource::ResourceView;
     use prost::Message;
+    use slotmap::SlotMap;
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -1565,7 +1448,7 @@ mod tests {
     };
 
     static SHARED_SCOPE_SECOND_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
-        name: "test.shared_view_collision",
+        name: "test.other_view_collision",
         metrics: &[MetricsField {
             name: "gauge.shared_second",
             unit: "1",
@@ -1633,34 +1516,53 @@ mod tests {
         }
     }
 
-    fn shared_attributes(
+    /// An entity of a test batch.
+    #[derive(Clone)]
+    struct TestEntity {
+        key: EntityKey,
+        attributes: Arc<EntityAttributeSet>,
+    }
+
+    thread_local! {
+        static ENTITY_SLOTS: RefCell<SlotMap<EntitySlot, ()>> = RefCell::default();
+    }
+
+    /// Creates a new entity on every call, even for equal attributes. Its type is the
+    /// name of the descriptor.
+    fn entity(
         descriptor: &'static AttributesDescriptor,
         values: Vec<AttributeValue>,
-    ) -> Arc<EntityAttributeSet> {
+    ) -> TestEntity {
         let mut entities = EntityRegistry::default();
         let key = entities
             .register(TestAttributeSet { descriptor, values })
             .key();
-        entities.get_shared(key).expect("registered entity")
+        TestEntity {
+            key: EntityKey::new(
+                ENTITY_SLOTS.with_borrow_mut(|slots| slots.insert(())),
+                Uid::NIL,
+            ),
+            attributes: entities.get_shared(key).expect("registered entity"),
+        }
     }
 
-    fn empty_attributes() -> Arc<EntityAttributeSet> {
-        shared_attributes(&EMPTY_ATTRIBUTES_DESCRIPTOR, Vec::new())
+    fn empty_entity() -> TestEntity {
+        entity(&EMPTY_ATTRIBUTES_DESCRIPTOR, Vec::new())
     }
 
     fn metric_set(
         descriptor: &'static MetricsDescriptor,
-        attributes: Arc<EntityAttributeSet>,
+        entity: TestEntity,
         values: Vec<MetricValue>,
     ) -> MetricSetExport {
         MetricSetExport {
             descriptor,
-            attributes,
+            entity_key: entity.key,
+            attributes: entity.attributes,
             item_attributes: Vec::new(),
             values,
             delta_start_time_unix_nano: DELTA_START,
             cumulative_start_time_unix_nano: CUMULATIVE_START,
-            identity_may_repeat: true,
         }
     }
 
@@ -1760,6 +1662,20 @@ mod tests {
             .unwrap_or_else(|| panic!("missing metric {name}"))
     }
 
+    fn gauge_values(metric: &Metric) -> Vec<f64> {
+        let Some(metric::Data::Gauge(gauge)) = metric.data.as_ref() else {
+            panic!("expected gauge metric")
+        };
+        gauge
+            .data_points
+            .iter()
+            .map(|point| match point.value {
+                Some(number_data_point::Value::AsDouble(value)) => value,
+                _ => panic!("expected a floating-point value"),
+            })
+            .collect()
+    }
+
     fn number_point(metric: &Metric) -> (&NumberDataPoint, &Sum) {
         let Some(metric::Data::Sum(sum)) = metric.data.as_ref() else {
             panic!("expected sum metric")
@@ -1777,9 +1693,9 @@ mod tests {
     fn unmatched_views_preserve_the_descriptor_defined_stream() {
         let views = vec![MetricView {
             selector: MetricViewSelector {
-                scope_name: Some("another.scope".to_owned()),
+                scope_name: Some("another_type".to_owned()),
                 scope_attributes: HashMap::new(),
-                instrument_name: Some("gauge.f64".to_owned()),
+                instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
             },
             stream: MetricViewStream {
                 name: Some("renamed.gauge".to_owned()),
@@ -1792,7 +1708,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &F64_GAUGE_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![MetricValue::F64(3.5)],
             )],
         };
@@ -1813,15 +1729,14 @@ mod tests {
     }
 
     /// Scenario: A metric set declares both a short field (`bytes`) and a field
-    /// starting with the metric-set name (`queue.bytes`), and views match by
-    /// declared or default exported name and optionally override `stream.name`.
+    /// starting with the metric-set name (`queue.bytes`). One view selects a full
+    /// metric name that is also the name of a field, and one selects a short name.
     /// Guarantees: Default streams always qualify unconditionally as
     /// `<metric_set>.<field>` (keeping `bytes` and `queue.bytes` distinct as
-    /// `queue.bytes` and `queue.queue.bytes`), view selectors match the
-    /// declared field name or default exported name, and explicit `stream.name`
-    /// overrides replace the full exported name.
+    /// `queue.bytes` and `queue.queue.bytes`), view selectors match full metric
+    /// names only, and explicit `stream.name` overrides replace the full name.
     #[test]
-    fn qualifies_default_stream_names_unconditionally_and_matches_declared_or_default_selectors() {
+    fn qualifies_default_stream_names_unconditionally_and_matches_full_names_only() {
         static QUEUE_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
             name: "queue",
             metrics: &[
@@ -1849,12 +1764,12 @@ mod tests {
             metric_sets: vec![
                 metric_set(
                     &F64_GAUGE_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![MetricValue::F64(3.5)],
                 ),
                 metric_set(
                     &QUEUE_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![MetricValue::F64(10.0), MetricValue::F64(20.0)],
                 ),
             ],
@@ -1876,29 +1791,29 @@ mod tests {
         assert_eq!(queue_metrics[0].name, "queue.bytes");
         assert_eq!(queue_metrics[1].name, "queue.queue.bytes");
 
-        // Views match either declared field names or default `<metric_set>.<field>` names,
-        // and explicit `stream.name` overrides replace the full exported name.
+        // The selector `queue.bytes` is the full name of the first field and the short
+        // name of the second one. The selector `gauge.f64` is only a short name.
         let views = vec![
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.f64_gauge".to_owned()),
+                    scope_name: None,
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
+                    instrument_name: Some("gauge.f64".to_owned()),
                 },
                 stream: MetricViewStream {
-                    name: None,
-                    description: Some("Overridden description only".to_owned()),
+                    name: Some("never.applied".to_owned()),
+                    description: None,
                 },
             },
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("queue".to_owned()),
+                    scope_name: None,
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("queue.queue.bytes".to_owned()),
+                    instrument_name: Some("queue.bytes".to_owned()),
                 },
                 stream: MetricViewStream {
-                    name: Some("exact.queue.bytes".to_owned()),
-                    description: Some("Exact exported name via view".to_owned()),
+                    name: Some("exact.bytes".to_owned()),
+                    description: Some("Selected by full name".to_owned()),
                 },
             },
         ];
@@ -1920,14 +1835,17 @@ mod tests {
         );
         assert_eq!(
             resource_metrics.scope_metrics[0].metrics[0].description,
-            "Overridden description only"
+            "Floating-point gauge"
         );
         let viewed_queue = &resource_metrics.scope_metrics[1].metrics;
         assert_eq!(viewed_queue.len(), 2);
-        assert_eq!(viewed_queue[0].name, "queue.bytes");
-        assert_eq!(viewed_queue[0].description, "Short field name");
-        assert_eq!(viewed_queue[1].name, "exact.queue.bytes");
-        assert_eq!(viewed_queue[1].description, "Exact exported name via view");
+        assert_eq!(viewed_queue[0].name, "exact.bytes");
+        assert_eq!(viewed_queue[0].description, "Selected by full name");
+        assert_eq!(viewed_queue[1].name, "queue.queue.bytes");
+        assert_eq!(
+            viewed_queue[1].description,
+            "Field starting with metric-set name"
+        );
     }
 
     /// Scenario: A view selects a scope by several exact scalar attributes.
@@ -1935,7 +1853,7 @@ mod tests {
     /// value matches the metric-set entity.
     #[test]
     fn scope_attribute_selectors_require_all_exact_scalar_matches() {
-        let attributes = shared_attributes(
+        let entity = entity(
             &FULL_ATTRIBUTES_DESCRIPTOR,
             vec![
                 AttributeValue::String("worker-a".to_owned()),
@@ -1961,9 +1879,9 @@ mod tests {
         ]);
         let view_for = |scope_attributes| MetricView {
             selector: MetricViewSelector {
-                scope_name: Some("test.f64_gauge".to_owned()),
+                scope_name: Some("test.full_attributes".to_owned()),
                 scope_attributes,
-                instrument_name: Some("gauge.f64".to_owned()),
+                instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
             },
             stream: MetricViewStream {
                 name: Some("viewed.gauge".to_owned()),
@@ -1979,7 +1897,7 @@ mod tests {
                 time_unix_nano: COLLECTION_TIME,
                 metric_sets: vec![metric_set(
                     &F64_GAUGE_DESCRIPTOR,
-                    attributes.clone(),
+                    entity.clone(),
                     vec![MetricValue::F64(3.5)],
                 )],
             };
@@ -2039,7 +1957,7 @@ mod tests {
             // A partial selector matches every instrument in this scope.
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.f64_gauge".to_owned()),
+                    scope_name: Some("test.empty_attributes".to_owned()),
                     scope_attributes: HashMap::new(),
                     instrument_name: None,
                 },
@@ -2050,7 +1968,7 @@ mod tests {
                 selector: MetricViewSelector {
                     scope_name: None,
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.f64".to_owned()),
+                    instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
                 },
                 stream: MetricViewStream {
                     name: Some("VIEWED.GAUGE".to_owned()),
@@ -2067,9 +1985,9 @@ mod tests {
             // description is retained when otherwise identical streams differ.
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.f64_gauge".to_owned()),
+                    scope_name: Some("test.empty_attributes".to_owned()),
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.f64".to_owned()),
+                    instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
                 },
                 stream: MetricViewStream {
                     name: Some("Viewed.Gauge".to_owned()),
@@ -2079,9 +1997,9 @@ mod tests {
             // A shorter description after the longest one must not replace it.
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.f64_gauge".to_owned()),
+                    scope_name: Some("test.empty_attributes".to_owned()),
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.f64".to_owned()),
+                    instrument_name: Some("test.f64_gauge.gauge.f64".to_owned()),
                 },
                 stream: MetricViewStream {
                     name: Some("VIEWED.GAUGE".to_owned()),
@@ -2095,7 +2013,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &F64_GAUGE_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![MetricValue::F64(3.5)],
             )],
         };
@@ -2107,7 +2025,10 @@ mod tests {
                 .expect("non-empty request"),
         );
         let scope = only_scope(&request);
-        assert_eq!(scope.scope.as_ref().expect("scope").name, "test.f64_gauge");
+        assert_eq!(
+            scope.scope.as_ref().expect("scope").name,
+            "test.empty_attributes"
+        );
         assert_eq!(scope.metrics.len(), 1);
 
         let renamed = metric_named(scope, "viewed.gauge");
@@ -2132,9 +2053,9 @@ mod tests {
         let views = vec![
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.view_collision".to_owned()),
+                    scope_name: Some("test.empty_attributes".to_owned()),
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.first".to_owned()),
+                    instrument_name: Some("test.view_collision.gauge.first".to_owned()),
                 },
                 stream: MetricViewStream {
                     name: Some("Process.Value".to_owned()),
@@ -2143,9 +2064,9 @@ mod tests {
             },
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.view_collision".to_owned()),
+                    scope_name: Some("test.empty_attributes".to_owned()),
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.second".to_owned()),
+                    instrument_name: Some("test.view_collision.gauge.second".to_owned()),
                 },
                 stream: MetricViewStream {
                     name: Some("process.value".to_owned()),
@@ -2159,7 +2080,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &TWO_FIELD_VIEW_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![MetricValue::F64(1.0), MetricValue::F64(2.0)],
             )],
         };
@@ -2171,26 +2092,31 @@ mod tests {
             error,
             Error::MetricNameCollision {
                 scope_name,
-                first_metric: "gauge.first",
+                first_metric,
                 first_name,
-                second_metric: "gauge.second",
+                second_metric,
                 second_name,
-            } if scope_name == "test.view_collision"
+            } if scope_name == "test.empty_attributes"
+                && first_metric == "test.view_collision.gauge.first"
+                && second_metric == "test.view_collision.gauge.second"
                 && first_name == "Process.Value"
                 && second_name == "process.value"
         ));
     }
 
-    /// Scenario: Views map fields from equal effective scopes to one name.
-    /// Guarantees: Collision detection spans separate metric-set exports.
+    /// Scenario: Views give metrics of two different metric sets the same name. Both
+    /// sets belong to one entity, or each to its own entity with equal attributes.
+    /// Guarantees: Encoding is rejected for one entity and accepted for two.
     #[test]
-    fn rejects_view_name_collisions_across_metric_sets_with_the_same_scope_identity() {
+    fn rejects_view_name_collisions_across_metric_sets_of_one_entity() {
         let views = vec![
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.shared_view_collision".to_owned()),
+                    scope_name: None,
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.shared_first".to_owned()),
+                    instrument_name: Some(
+                        "test.shared_view_collision.gauge.shared_first".to_owned(),
+                    ),
                 },
                 stream: MetricViewStream {
                     name: Some("shared.output".to_owned()),
@@ -2199,9 +2125,11 @@ mod tests {
             },
             MetricView {
                 selector: MetricViewSelector {
-                    scope_name: Some("test.shared_view_collision".to_owned()),
+                    scope_name: None,
                     scope_attributes: HashMap::new(),
-                    instrument_name: Some("gauge.shared_second".to_owned()),
+                    instrument_name: Some(
+                        "test.other_view_collision.gauge.shared_second".to_owned(),
+                    ),
                 },
                 stream: MetricViewStream {
                     name: Some("SHARED.OUTPUT".to_owned()),
@@ -2211,35 +2139,45 @@ mod tests {
         ];
         let encoder =
             MetricsOtlpEncoder::new_with_views(&ResourceLogs::default().encode_to_vec(), views);
-        let attributes = empty_attributes();
-        let batch = MetricExportBatch {
+        let batch = |first: TestEntity, second: TestEntity| MetricExportBatch {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![
                 metric_set(
                     &SHARED_SCOPE_FIRST_DESCRIPTOR,
-                    attributes.clone(),
+                    first,
                     vec![MetricValue::F64(1.0)],
                 ),
                 metric_set(
                     &SHARED_SCOPE_SECOND_DESCRIPTOR,
-                    attributes,
+                    second,
                     vec![MetricValue::F64(2.0)],
                 ),
             ],
         };
 
+        let entity = empty_entity();
         let error = encoder
-            .encode(&batch)
-            .expect_err("equal scopes must be collision-checked across metric sets");
+            .encode(&batch(entity.clone(), entity))
+            .expect_err("metric names must be unique within one entity");
         assert!(matches!(
             error,
             Error::MetricNameCollision {
                 scope_name,
-                first_metric: "gauge.shared_first",
-                second_metric: "gauge.shared_second",
+                first_metric,
+                second_metric,
                 ..
-            } if scope_name == "test.shared_view_collision"
+            } if scope_name == "test.empty_attributes"
+                && first_metric == "test.shared_view_collision.gauge.shared_first"
+                && second_metric == "test.other_view_collision.gauge.shared_second"
         ));
+
+        let request = decode_request(
+            encoder
+                .encode(&batch(empty_entity(), empty_entity()))
+                .expect("two entities can use the same name")
+                .expect("non-empty request"),
+        );
+        assert_eq!(request.resource_metrics[0].scope_metrics.len(), 2);
     }
 
     /// Scenario: Descriptor-defined fields already differ only by name case.
@@ -2250,7 +2188,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &NO_VIEW_COLLISION_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![MetricValue::F64(1.0), MetricValue::F64(2.0)],
             )],
         };
@@ -2263,105 +2201,161 @@ mod tests {
         assert_eq!(only_scope(&request).metrics.len(), 2);
     }
 
-    /// Scenario: Two MMSC snapshots with the same stream identity are coalesced
-    /// before OTLP encoding.
-    /// Guarantees: The merged summary is emitted as one explicit-boundary
-    /// histogram point with exact statistics and no invented buckets.
+    /// Scenario: One entity has two metric sets, one of them registered twice.
+    /// Guarantees: There is one scope, named after the entity type. The duplicate set
+    /// is exported as separate data points of the same metrics, without merging values.
     #[test]
-    fn coalesces_duplicate_metric_set_identities_into_one_otlp_scope() {
-        let attributes = empty_attributes();
-        let first = metric_set(
-            &ALL_METRICS_DESCRIPTOR,
-            attributes.clone(),
-            vec![
-                MetricValue::U64(2),
-                MetricValue::U64(10),
-                MetricValue::F64(-1.0),
-                MetricValue::F64(3.0),
-                mmsc_value(1.0, 3.0, 4.0, 2),
-            ],
-        );
-        let mut second = metric_set(
-            &ALL_METRICS_DESCRIPTOR,
-            attributes,
-            vec![
-                MetricValue::U64(5),
-                MetricValue::U64(20),
-                MetricValue::F64(2.0),
-                MetricValue::F64(8.0),
-                mmsc_value(0.0, 5.0, 8.0, 2),
-            ],
-        );
-        second.delta_start_time_unix_nano = 8;
-        second.cumulative_start_time_unix_nano = 3;
+    fn exports_one_scope_per_entity_without_merging_duplicate_metric_sets() {
+        let entity = empty_entity();
+        let gauge = |value| {
+            metric_set(
+                &F64_GAUGE_DESCRIPTOR,
+                entity.clone(),
+                vec![MetricValue::F64(value)],
+            )
+        };
         let batch = MetricExportBatch {
             time_unix_nano: COLLECTION_TIME,
-            metric_sets: vec![first, second],
+            metric_sets: vec![
+                gauge(1.0),
+                metric_set(
+                    &TWO_FIELD_VIEW_DESCRIPTOR,
+                    entity.clone(),
+                    vec![MetricValue::F64(2.0), MetricValue::F64(3.0)],
+                ),
+                gauge(4.0),
+            ],
         };
 
         let request = decode_request(
             empty_resource_encoder()
                 .encode(&batch)
-                .expect("duplicate identities should be coalesced")
-                .expect("coalesced metrics should produce a request"),
+                .expect("encode succeeds")
+                .expect("non-empty request"),
         );
         let scope = only_scope(&request);
-
-        let (delta, _) = number_point(metric_named(scope, "test.scope.counter.delta"));
-        assert_eq!(delta.value, Some(number_data_point::Value::AsInt(7)));
-        assert_eq!(delta.start_time_unix_nano, 8);
-
-        let (cumulative, _) = number_point(metric_named(scope, "test.scope.counter.cumulative"));
-        assert_eq!(cumulative.value, Some(number_data_point::Value::AsInt(30)));
-        assert_eq!(cumulative.start_time_unix_nano, 3);
-
-        let gauge = metric_named(scope, "test.scope.gauge");
-        let Some(metric::Data::Gauge(gauge)) = gauge.data.as_ref() else {
-            panic!("expected gauge metric")
-        };
         assert_eq!(
-            gauge.data_points[0].value,
-            Some(number_data_point::Value::AsDouble(8.0))
+            scope.scope.as_ref().expect("scope").name,
+            "test.empty_attributes"
         );
-
-        let mmsc = metric_named(scope, "test.scope.histogram.mmsc");
-        let Some(metric::Data::Histogram(histogram)) = mmsc.data.as_ref() else {
-            panic!("expected explicit-boundary histogram metric")
-        };
-        let point = &histogram.data_points[0];
-        assert_eq!(point.min, Some(0.0));
-        assert_eq!(point.max, Some(5.0));
-        assert_eq!(point.sum, Some(12.0));
-        assert_eq!(point.count, 4);
-        assert!(point.explicit_bounds.is_empty());
-        assert!(point.bucket_counts.is_empty());
+        assert_eq!(scope.metrics.len(), 3);
+        assert_eq!(
+            gauge_values(metric_named(scope, "test.f64_gauge.gauge.f64")),
+            [1.0, 4.0]
+        );
+        assert_eq!(
+            gauge_values(metric_named(scope, "test.view_collision.gauge.second")),
+            [3.0]
+        );
     }
 
-    /// Scenario: A delta exponential-histogram distribution field is recorded,
-    /// aggregated across two snapshots, then encoded to OTLP.
-    /// Guarantees: The merged distribution exports as a single delta
-    /// ExponentialHistogram data point whose count/sum/min/max reflect every
-    /// recorded observation and whose delta start time is preserved.
+    /// Scenario: Two entities of one type have equal attributes and the same metric set.
+    /// Guarantees: Each entity has its own scope with its own values.
     #[test]
-    fn encodes_distribution_as_delta_exponential_histogram_point() {
-        let attributes = empty_attributes();
-        let first_dist = normal_distribution(&[1.0, 2.0, 4.0]);
-        let first = metric_set(
-            &DISTRIBUTION_ONLY_DESCRIPTOR,
-            attributes.clone(),
-            vec![MetricValue::from(first_dist)],
-        );
-
-        let second_dist = normal_distribution(&[8.0]);
-        let second = metric_set(
-            &DISTRIBUTION_ONLY_DESCRIPTOR,
-            attributes,
-            vec![MetricValue::from(second_dist)],
-        );
-
+    fn exports_two_scopes_for_two_equal_entities() {
         let batch = MetricExportBatch {
             time_unix_nano: COLLECTION_TIME,
-            metric_sets: vec![first, second],
+            metric_sets: [1.0, 2.0]
+                .map(|value| {
+                    metric_set(
+                        &F64_GAUGE_DESCRIPTOR,
+                        empty_entity(),
+                        vec![MetricValue::F64(value)],
+                    )
+                })
+                .into(),
+        };
+
+        let request = decode_request(
+            empty_resource_encoder()
+                .encode(&batch)
+                .expect("encode succeeds")
+                .expect("non-empty request"),
+        );
+        let values: Vec<_> = request.resource_metrics[0]
+            .scope_metrics
+            .iter()
+            .map(|scope| gauge_values(metric_named(scope, "test.f64_gauge.gauge.f64")))
+            .collect();
+        assert_eq!(values, [[1.0], [2.0]]);
+    }
+
+    /// Scenario: Two Rust types declare the same metric set for one entity. The second
+    /// type has its fields in another order and one field of its own.
+    /// Guarantees: Fields that declare the same metric become data points of one metric,
+    /// with and without a view.
+    #[test]
+    fn shares_metrics_between_types_that_declare_one_metric_set() {
+        static OTHER_DESCRIPTOR: MetricsDescriptor = MetricsDescriptor {
+            name: "test.view_collision",
+            metrics: &[
+                MetricsField {
+                    name: "gauge.third",
+                    unit: "1",
+                    brief: "Third gauge",
+                    instrument: Instrument::Gauge,
+                    temporality: None,
+                    value_type: MetricValueType::F64,
+                },
+                TWO_FIELD_VIEW_DESCRIPTOR.metrics[1],
+            ],
+        };
+        let views = vec![MetricView {
+            selector: MetricViewSelector {
+                scope_name: None,
+                scope_attributes: HashMap::new(),
+                instrument_name: Some("test.view_collision.gauge.second".to_owned()),
+            },
+            stream: MetricViewStream {
+                name: Some("renamed".to_owned()),
+                description: None,
+            },
+        }];
+        for (views, second) in [
+            (Vec::new(), "test.view_collision.gauge.second"),
+            (views, "renamed"),
+        ] {
+            let entity = empty_entity();
+            let batch = MetricExportBatch {
+                time_unix_nano: COLLECTION_TIME,
+                metric_sets: [&TWO_FIELD_VIEW_DESCRIPTOR, &OTHER_DESCRIPTOR]
+                    .map(|descriptor| {
+                        metric_set(
+                            descriptor,
+                            entity.clone(),
+                            vec![MetricValue::F64(1.0), MetricValue::F64(2.0)],
+                        )
+                    })
+                    .into(),
+            };
+            let request = decode_request(
+                MetricsOtlpEncoder::new_with_views(&ResourceLogs::default().encode_to_vec(), views)
+                    .encode(&batch)
+                    .expect("encode succeeds")
+                    .expect("non-empty request"),
+            );
+            let scope = only_scope(&request);
+            assert_eq!(scope.metrics.len(), 3);
+            assert_eq!(gauge_values(metric_named(scope, second)), [2.0, 2.0]);
+        }
+    }
+
+    /// Scenario: A delta exponential-histogram distribution field is recorded, then
+    /// encoded to OTLP.
+    /// Guarantees: The distribution exports as a single delta ExponentialHistogram data
+    /// point whose count/sum/min/max reflect every recorded observation and whose
+    /// delta start time is preserved.
+    #[test]
+    fn encodes_distribution_as_delta_exponential_histogram_point() {
+        let batch = MetricExportBatch {
+            time_unix_nano: COLLECTION_TIME,
+            metric_sets: vec![metric_set(
+                &DISTRIBUTION_ONLY_DESCRIPTOR,
+                empty_entity(),
+                vec![MetricValue::from(normal_distribution(&[
+                    1.0, 2.0, 4.0, 8.0,
+                ]))],
+            )],
         };
 
         let request = decode_request(
@@ -2402,7 +2396,7 @@ mod tests {
                 AttributeValue::Int(-9),
             )])),
         )]);
-        let attributes = shared_attributes(
+        let entity = entity(
             &FULL_ATTRIBUTES_DESCRIPTOR,
             vec![
                 AttributeValue::String("worker-a".to_owned()),
@@ -2415,7 +2409,7 @@ mod tests {
         );
         let mut metric_set = metric_set(
             &DISTRIBUTION_ONLY_DESCRIPTOR,
-            attributes,
+            entity,
             vec![MetricValue::from(normal_distribution(&[0.0, 1.0, 4.0]))],
         );
         metric_set.delta_start_time_unix_nano = 0;
@@ -2509,18 +2503,14 @@ mod tests {
     /// points instead of merging values or duplicating the metric stream.
     #[test]
     fn merges_distinct_item_attribute_buckets_into_multiple_stream_points() {
-        let attributes = empty_attributes();
+        let entity = empty_entity();
         let mut first = metric_set(
             &F64_GAUGE_DESCRIPTOR,
-            attributes.clone(),
+            entity.clone(),
             vec![MetricValue::F64(1.5)],
         );
         first.item_attributes = vec![("bucket".to_owned(), "first".to_owned())];
-        let mut second = metric_set(
-            &F64_GAUGE_DESCRIPTOR,
-            attributes,
-            vec![MetricValue::F64(2.5)],
-        );
+        let mut second = metric_set(&F64_GAUGE_DESCRIPTOR, entity, vec![MetricValue::F64(2.5)]);
         second.item_attributes = vec![("bucket".to_owned(), "second".to_owned())];
         let batch = MetricExportBatch {
             time_unix_nano: COLLECTION_TIME,
@@ -2555,7 +2545,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &ALL_METRICS_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![
                     MetricValue::U64(7),
                     MetricValue::U64(u64::MAX),
@@ -2573,7 +2563,10 @@ mod tests {
                 .expect("non-empty request"),
         );
         let scope = only_scope(&request);
-        assert_eq!(scope.scope.as_ref().expect("scope").name, "test.scope");
+        assert_eq!(
+            scope.scope.as_ref().expect("scope").name,
+            "test.empty_attributes"
+        );
         assert_eq!(scope.metrics.len(), 5);
 
         let delta_counter = metric_named(scope, "test.scope.counter.delta");
@@ -2649,10 +2642,10 @@ mod tests {
     /// omitted, and repeated data-point order is preserved.
     #[test]
     fn encodes_sum_and_histogram_metadata_before_ordered_data_points() {
-        let attributes = empty_attributes();
+        let entity = empty_entity();
         let mut first = metric_set(
             &ALL_METRICS_DESCRIPTOR,
-            attributes.clone(),
+            entity.clone(),
             vec![
                 MetricValue::U64(1),
                 MetricValue::U64(2),
@@ -2664,7 +2657,7 @@ mod tests {
         first.item_attributes = vec![("bucket".to_owned(), "first".to_owned())];
         let mut second = metric_set(
             &ALL_METRICS_DESCRIPTOR,
-            attributes.clone(),
+            entity.clone(),
             vec![
                 MetricValue::U64(4),
                 MetricValue::U64(5),
@@ -2735,16 +2728,16 @@ mod tests {
     /// point.
     #[test]
     fn encodes_exponential_histogram_metadata_before_data_points() {
-        let attributes = empty_attributes();
+        let entity = empty_entity();
         let mut first = metric_set(
             &DISTRIBUTION_ONLY_DESCRIPTOR,
-            attributes.clone(),
+            entity.clone(),
             vec![MetricValue::from(normal_distribution(&[1.0, 2.0]))],
         );
         first.item_attributes = vec![("bucket".to_owned(), "first".to_owned())];
         let mut second = metric_set(
             &DISTRIBUTION_ONLY_DESCRIPTOR,
-            attributes,
+            entity,
             vec![MetricValue::from(normal_distribution(&[4.0, 8.0]))],
         );
         second.item_attributes = vec![("bucket".to_owned(), "second".to_owned())];
@@ -2782,7 +2775,7 @@ mod tests {
             metric_sets: vec![
                 metric_set(
                     &ALL_METRICS_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![
                         MetricValue::U64(1),
                         MetricValue::U64(2),
@@ -2793,12 +2786,12 @@ mod tests {
                 ),
                 metric_set(
                     &MMSC_ONLY_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![empty_mmsc.clone()],
                 ),
                 metric_set(
                     &MMSC_ONLY_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![mmsc_value(2.0, 8.0, 10.0, 2)],
                 ),
             ],
@@ -2816,7 +2809,10 @@ mod tests {
         assert_eq!(resource_metrics.scope_metrics.len(), 2);
 
         let first = &resource_metrics.scope_metrics[0];
-        assert_eq!(first.scope.as_ref().expect("scope").name, "test.scope");
+        assert_eq!(
+            first.scope.as_ref().expect("scope").name,
+            "test.empty_attributes"
+        );
         assert_eq!(first.metrics.len(), 4);
         assert!(
             first
@@ -2828,7 +2824,7 @@ mod tests {
         let second = &resource_metrics.scope_metrics[1];
         assert_eq!(
             second.scope.as_ref().expect("scope").name,
-            "test.empty_mmsc"
+            "test.empty_attributes"
         );
         assert_eq!(second.metrics.len(), 1);
         assert_eq!(second.metrics[0].name, "test.empty_mmsc.histogram.empty");
@@ -2843,7 +2839,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &ALL_METRICS_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![
                     MetricValue::U64(0),
                     MetricValue::U64(0),
@@ -2895,7 +2891,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &MMSC_ONLY_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![mmsc_value(-2.0, 8.0, 6.0, 2)],
             )],
         };
@@ -2929,7 +2925,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &MMSC_ONLY_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![mmsc_value(0.0, 0.0, 0.0, 0)],
             )],
         };
@@ -2980,7 +2976,7 @@ mod tests {
             "region".to_owned(),
             AttributeValue::String("west".to_owned()),
         );
-        let attributes = shared_attributes(
+        let entity = entity(
             &FULL_ATTRIBUTES_DESCRIPTOR,
             vec![
                 AttributeValue::String("worker-a".to_owned()),
@@ -2995,7 +2991,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &MMSC_ONLY_DESCRIPTOR,
-                attributes,
+                entity,
                 vec![mmsc_value(1.0, 1.0, 1.0, 1)],
             )],
         };
@@ -3019,7 +3015,7 @@ mod tests {
             .scope
             .as_ref()
             .expect("instrumentation scope");
-        assert_eq!(scope.name, "test.empty_mmsc");
+        assert_eq!(scope.name, "test.full_attributes");
         assert_eq!(scope.attributes.len(), 6);
         assert_eq!(
             scope.attributes[0]
@@ -3081,7 +3077,7 @@ mod tests {
                 time_unix_nano: COLLECTION_TIME,
                 metric_sets: vec![metric_set(
                     &MMSC_ONLY_DESCRIPTOR,
-                    empty_attributes(),
+                    empty_entity(),
                     vec![mmsc_value(1.0, 1.0, 1.0, 1); actual],
                 )],
             };
@@ -3148,7 +3144,7 @@ mod tests {
         for (descriptor, value, metric, expected, actual) in cases {
             let batch = MetricExportBatch {
                 time_unix_nano: COLLECTION_TIME,
-                metric_sets: vec![metric_set(descriptor, empty_attributes(), vec![value])],
+                metric_sets: vec![metric_set(descriptor, empty_entity(), vec![value])],
             };
             let error = empty_resource_encoder()
                 .encode(&batch)
@@ -3174,7 +3170,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &INVALID_SUM_DESCRIPTOR,
-                empty_attributes(),
+                empty_entity(),
                 vec![MetricValue::U64(1)],
             )],
         };
@@ -3215,7 +3211,7 @@ mod tests {
             "region".to_owned(),
             AttributeValue::String("west".to_owned()),
         );
-        let attributes = shared_attributes(
+        let entity = entity(
             &FULL_ATTRIBUTES_DESCRIPTOR,
             vec![
                 AttributeValue::String("worker-a".to_owned()),
@@ -3230,7 +3226,7 @@ mod tests {
             time_unix_nano: COLLECTION_TIME,
             metric_sets: vec![metric_set(
                 &ALL_METRICS_DESCRIPTOR,
-                attributes,
+                entity,
                 vec![
                     MetricValue::U64(7),
                     MetricValue::U64(11),
@@ -3274,7 +3270,7 @@ mod tests {
         assert!(scopes.next().is_none());
         {
             let scope = scope_metrics.scope().expect("instrumentation scope");
-            assert_eq!(scope.name(), Some(b"test.scope".as_slice()));
+            assert_eq!(scope.name(), Some(b"test.full_attributes".as_slice()));
             let scope_attributes = scope.attributes().collect::<Vec<_>>();
             assert_eq!(scope_attributes.len(), 6);
             let worker_name = scope_attributes

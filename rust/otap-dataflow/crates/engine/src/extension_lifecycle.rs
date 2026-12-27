@@ -16,6 +16,7 @@
 use crate::clock;
 use crate::context::ExtensionHostContext;
 use crate::control::{ExtensionShutdownChannel, ShutdownPayload};
+use crate::entity_context::instrument_with_extension_entity;
 use crate::error::Error;
 use crate::extension::ExtensionWrapper;
 use crate::extension_monitor::{
@@ -145,7 +146,8 @@ impl ExtensionLifecycle {
                 drop(control_sender);
                 (task_key, res)
             };
-            let handle = local_runtime.spawn_local(fut);
+            let handle =
+                local_runtime.spawn_local(instrument_with_extension_entity(entity_key, fut));
             let _ = task_id_to_key.insert(handle.id(), key.clone());
             futures.push(handle);
             let _ = pending_starts.insert(key);
@@ -1468,6 +1470,74 @@ mod tests {
                 !observed_close.get(),
                 "extension must not have seen RecvError::Closed before Shutdown"
             );
+        });
+    }
+
+    #[derive(Clone)]
+    struct EntityProbeExt {
+        observed: std::rc::Rc<std::cell::Cell<Option<EntityKey>>>,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl crate::local::extension::Extension for EntityProbeExt {
+        async fn start(
+            self: std::rc::Rc<Self>,
+            mut ctrl: crate::local::extension::ControlChannel,
+            _eh: crate::extension::EffectHandler,
+        ) -> Result<crate::terminal_state::TerminalState, Error> {
+            self.observed.set(crate::entity_context::task_entity_key());
+            while !matches!(ctrl.recv().await?, ExtensionControlMsg::Shutdown { .. }) {}
+            Ok(crate::terminal_state::TerminalState::default())
+        }
+    }
+
+    /// Scenario: the lifecycle spawns a pipeline extension as a task of its own.
+    /// Guarantees: the entity of the extension is the log context inside the task, and does not
+    /// leak out of it.
+    #[test]
+    fn extension_task_runs_with_its_entity_as_context() {
+        let rt = crate::testing::setup_test_runtime();
+        rt.block_on(async {
+            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
+            let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+            let user =
+                std::sync::Arc::new(otel_arrow_dfe_config::extension::ExtensionUserConfig::new(
+                    "urn:otap:extension:test".into(),
+                    serde_json::Value::Null,
+                ));
+            let wrapper = ExtensionWrapper::builder(
+                "probe".into(),
+                user,
+                &crate::config::ExtensionConfig::new("probe"),
+            )
+            .active()
+            .local(std::rc::Rc::new(EntityProbeExt {
+                observed: observed.clone(),
+            }))
+            .build()
+            .unwrap()
+            .take_local()
+            .unwrap();
+            let entity_key =
+                ext_ctx.register_extension_entity("probe".into(), ExtensionVariant::Local);
+            let (tx, _rx) = flume::bounded(1);
+            let mut lifecycle = ExtensionLifecycle::spawn(
+                vec![(wrapper, entity_key)],
+                &rt,
+                MetricsReporter::new(tx),
+                TerminalMetricsDeadline::default(),
+                &ext_ctx,
+                ExtensionMetricsMonitor::disabled(ext_ctx.clone()),
+            );
+            tokio::time::timeout(Duration::from_secs(5), lifecycle.wait_all_spawned())
+                .await
+                .expect("spawn barrier must not hang")
+                .expect("spawn barrier must succeed");
+            lifecycle.initiate_shutdown(Some("test"));
+            lifecycle.drain_until_deadline().await;
+
+            assert_eq!(observed.get(), Some(entity_key));
+            assert_eq!(crate::entity_context::task_entity_key(), None);
         });
     }
 

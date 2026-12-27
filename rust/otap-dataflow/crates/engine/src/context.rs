@@ -15,7 +15,7 @@ use crate::entities::{
 };
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
-    EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, node_entity_key,
+    EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, task_entity_key,
 };
 use crate::error::Error;
 use crate::extension::wrapper::ExtensionVariant;
@@ -836,7 +836,7 @@ impl PipelineContext {
     /// Shared entity-resolution skeleton for the `register_*_metrics` family.
     ///
     /// Resolves the current node's telemetry scope in priority order -- active node
-    /// telemetry handle, then ambient node entity key -- and registers the metric set
+    /// telemetry handle, then entity of the current task -- and registers the metric set
     /// via `for_entity`. When registering against an active node handle, the resulting
     /// metric-set key (obtained through `metric_set_key`) is tracked so the set is
     /// unregistered as part of node cleanup.
@@ -854,7 +854,7 @@ impl PipelineContext {
             let metrics = for_entity(handle, telemetry.entity_key());
             telemetry.track_metric_set(metric_set_key(&metrics));
             metrics
-        } else if let Some(entity_key) = node_entity_key() {
+        } else if let Some(entity_key) = task_entity_key() {
             for_entity(handle, entity_key)
         } else {
             #[cfg(any(test, feature = "test-utils"))]

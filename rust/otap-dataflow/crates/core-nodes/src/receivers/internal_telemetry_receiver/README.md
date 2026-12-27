@@ -98,20 +98,25 @@ config:
     interval: 2s
     views:
       - selector:
-          scope_name: pipeline
+          scope_name: pipeline_instance
           scope_attributes:
             pipeline_group.id: production
-          instrument_name: uptime
+          instrument_name: pipeline.uptime
         stream:
           name: process_uptime
           description: Uptime of a production pipeline process.
 ```
 
-View selectors use exact matches. `scope_name` selects the metric-set
-descriptor, `scope_attributes` requires the metric-set entity to contain every
-configured key-value pair, and `instrument_name` matches either the declared
-field name in that set or its default exported OTLP name
-(`<metric_set>.<field>`).
+View selectors use exact matches. `scope_name` matches the entity type, such as
+`node` or `pipeline_instance`, `scope_attributes` requires the entity to have
+every configured key-value pair, and `instrument_name` matches the full metric
+name (`<metric_set>.<field>`). A full metric name identifies one metric, so
+`scope_name` is optional when `instrument_name` is given. The receiver logs a
+warning at startup when a `scope_name` is not an entity type.
+
+Views must not give two metrics of one entity the same name. That is an error
+that stops the receiver.
+
 Scope attribute selectors support string, integer, floating-point, and boolean
 values; values must have the same type and value as the entity attribute.
 Non-negative integer selectors also match internal unsigned integer attributes.
@@ -135,7 +140,7 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 | Event | Severity | Description |
 | --- | --- | --- |
-| *None* | N/A | This receiver consumes internal telemetry and does not emit additional node-specific events during normal operation. |
+| `internal_telemetry_receiver.view.unknown_scope_name` | `warn` | The `scope_name` of a metric view is not an entity type, so the view has no effect. |
 
 ## Limits
 
@@ -151,8 +156,9 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
   export is pending.
 - Internal metric batches use the receiver's `metrics.interval`, or
   `engine.telemetry.reporting_interval` when no receiver interval is set.
-- Receiver-local views support exact scope name, scalar scope attribute, and
-  instrument selectors with metric name and description overrides.
+- Receiver-local views select metrics by full instrument name, scope name (the
+  entity type), and scalar scope attributes, and can override the metric name and
+  description. `scope_name` is optional when `instrument_name` is given.
 - The receiver drains an export-specific registry view; admin endpoint reads
   and resets do not consume its pending metrics.
 

@@ -1522,6 +1522,27 @@ events:
         - crates/core-nodes/src/receivers/host_metrics_receiver/mod.rs
         availability:
         - feature = "host-metrics" && target_os = "linux"
+- name: internal_telemetry_receiver.view.unknown_scope_name
+  brief: A metric view has no effect because its scope_name is not an entity type.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: scope_name
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      wire:
+        scope_names:
+        - otel.receiver.internal_telemetry
+        severity_levels:
+        - warn
+        sources:
+        - crates/core-nodes/src/receivers/internal_telemetry_receiver/mod.rs
+        availability: []
 - name: journald_receiver.batch_sent
   brief: The journald_receiver.batch_sent internal telemetry event occurred.
   stability: development

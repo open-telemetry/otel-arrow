@@ -100,8 +100,7 @@ that point. Leave it out of `by` clauses to aggregate across restarts.
 
 ## Views
 
-The `scope_attributes` of a view selector have to use the new scope attributes,
-and its `scope_name` the new names in [Renamed metrics](#renamed-metrics).
+The `scope_attributes` of a view selector have to use the new scope attributes.
 Views cannot select on attributes that [moved to the data
 points](#attributes-that-moved-to-the-data-points). For `topic` and `protocol`,
 select the node by `node.id` instead.

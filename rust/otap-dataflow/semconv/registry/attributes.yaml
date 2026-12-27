@@ -2322,6 +2322,10 @@ attributes:
   type: string
   stability: development
   brief: The scope value recorded by OTAP Dataflow internal telemetry.
+- key: scope_name
+  type: string
+  stability: development
+  brief: The scope_name value recorded by OTAP Dataflow internal telemetry.
 - key: segment
   type: int
   stability: development

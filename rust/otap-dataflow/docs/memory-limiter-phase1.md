@@ -316,8 +316,8 @@ receivers continue accepting requests regardless of pressure level.
 <!-- markdownlint-enable MD013 -->
 
 **Soft pressure:** the memory limiter does not reject requests solely because
-the process is above the soft limit. The engine-level `memory_pressure_state`
-metric reflects `1` (Soft) and `process_memory_usage_bytes` reflects the
+the process is above the soft limit. The engine-level `engine_memory_pressure_state`
+metric reflects `1` (Soft) and `engine_process_memory_usage_bytes` reflects the
 elevated usage. A `process_memory_limiter.transition` log event is emitted at
 `info` level on entry to `Soft`. Optional receiver admission policies, such as
 pressure-aware rate throttling, may use `Soft` as their activation signal. The
@@ -434,17 +434,18 @@ if pressure reaches `Hard`. The `/livez` endpoint is unaffected.
 
 ### Engine-level (emitted by the engine metrics monitor)
 
-All engine metrics are registered under the `engine` metric-set.
+All engine metrics are registered under the `engine` metric-set. The table lists
+their Prometheus names.
 
 <!-- markdownlint-disable MD013 -->
 | Metric | Description |
 | --- | --- |
-| `memory_rss` | Current process RSS in bytes |
-| `process_memory_usage_bytes` | Most recent memory limiter sample in bytes |
-| `process_memory_soft_limit_bytes` | Effective soft limit in bytes |
-| `process_memory_hard_limit_bytes` | Effective hard limit in bytes |
-| `memory_pressure_state` | Current pressure level (0=Normal, 1=Soft, 2=Hard) |
-| `cpu_utilization` | Process CPU utilization as a ratio in [0, 1], normalized across all system cores |
+| `engine_memory_rss` | Current process RSS in bytes |
+| `engine_process_memory_usage_bytes` | Most recent memory limiter sample in bytes |
+| `engine_process_memory_soft_limit_bytes` | Effective soft limit in bytes |
+| `engine_process_memory_hard_limit_bytes` | Effective hard limit in bytes |
+| `engine_memory_pressure_state` | Current pressure level (0=Normal, 1=Soft, 2=Hard) |
+| `engine_cpu_utilization` | Process CPU utilization as a ratio in [0, 1], normalized across all system cores |
 <!-- markdownlint-enable MD013 -->
 
 ### Admission and receiver-level

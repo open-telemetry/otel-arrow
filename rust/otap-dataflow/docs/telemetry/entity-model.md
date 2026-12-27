@@ -98,9 +98,6 @@ Attributes:
 
 - `pipeline_group.id`: Pipeline group unique identifier.
 - `pipeline.id`: Pipeline unique identifier.
-- `pipeline.uid`: Generated when the pipeline is created.
-- `pipeline_instance.deployment_generation`: Deployment generation of the running
-  instance.
 
 ### Node
 

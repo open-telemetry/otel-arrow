@@ -35,68 +35,68 @@ engine:
               interval: 1s
               views:
                 - selector:
-                    scope_name: receiver.received
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: receiver.received.messages
                   stream:
                     name: receiver_received_messages
                 - selector:
-                    scope_name: receiver.received
-                    instrument_name: payload.size
+                    scope_name: node
+                    instrument_name: receiver.received.payload.size
                   stream:
                     name: receiver_received_payload_size
                 - selector:
-                    scope_name: receiver.processing
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: receiver.processing.duration
                   stream:
                     name: receiver_processing_duration
                 - selector:
-                    scope_name: receiver.otlp.requests
-                    instrument_name: accepted
+                    scope_name: node
+                    instrument_name: receiver.otlp.requests.accepted
                   stream:
                     name: receiver_otlp_requests_accepted
                 - selector:
-                    scope_name: receiver.otlp.requests
-                    instrument_name: rejected
+                    scope_name: node
+                    instrument_name: receiver.otlp.requests.rejected
                   stream:
                     name: receiver_otlp_requests_rejected
                 - selector:
-                    scope_name: node.output
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: node.output.messages
                   stream:
                     name: node_output_messages
                 - selector:
-                    scope_name: node.output
-                    instrument_name: items
+                    scope_name: node
+                    instrument_name: node.output.items
                   stream:
                     name: node_output_items
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.attempted.messages
                   stream:
                     name: exporter_attempted_messages
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: exporter.attempted.duration
                   stream:
                     name: exporter_attempted_duration
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: payload.size
+                    scope_name: node
+                    instrument_name: exporter.attempted.payload.size
                   stream:
                     name: exporter_attempted_payload_size
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: items
+                    scope_name: node
+                    instrument_name: exporter.attempted.items
                   stream:
                     name: exporter_attempted_items
                 - selector:
-                    scope_name: exporter.otlp_http.failures
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.otlp_http.failures.messages
                   stream:
                     name: exporter_otlp_http_failures
                 - selector:
-                    scope_name: exporter.otlp_grpc.failures
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.otlp_grpc.failures.messages
                   stream:
                     name: exporter_otlp_grpc_failures
         boundary_metrics:
