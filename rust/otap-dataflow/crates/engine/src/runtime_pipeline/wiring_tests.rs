@@ -1,33 +1,48 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests of the ports and channels that the engine registers when it connects the nodes.
+//! Tests of the ports and channels that the engine registers when it connects the nodes, and of
+//! the flows that it registers when it runs them.
 
 use super::*;
 use crate::config::ReceiverConfig;
 use crate::context::PipelineContext;
+use crate::control::{pipeline_completion_msg_channel, runtime_ctrl_msg_channel};
 use crate::entities::InstanceOwner;
-use crate::local::{exporter as local_exporter, receiver as local_receiver};
-use crate::message::{ExporterInbox, Sender};
+use crate::error::ProcessorErrorKind;
+use crate::local::{
+    exporter as local_exporter, processor as local_processor, receiver as local_receiver,
+};
+use crate::message::{ExporterInbox, Message, Sender};
+use crate::processor::ProcessorRuntimeRequirements;
 use crate::shared::exporter as shared_exporter;
 use crate::terminal_state::TerminalState;
 use crate::wiring_contract::WiringContract;
 use crate::{
     BuildState, ExporterFactory, HyperEdgeRuntime, NodeIdPortName, PipelineFactory,
-    ReceiverFactory, testing, wire_hyper_edges,
+    ProcessorFactory, ReceiverFactory, testing, wire_hyper_edges,
 };
+use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::DispatchPolicy;
-use otel_arrow_dfe_config::policy::{ChannelCapacityPolicy, TelemetryPolicy};
+use otel_arrow_dfe_config::pipeline::telemetry::TelemetryConfig;
+use otel_arrow_dfe_config::policy::{
+    ChannelCapacityPolicy, FlowBounds, FlowMetric, FlowMetricConfig, TelemetryPolicy,
+};
 use otel_arrow_dfe_config::{MetricLevel, SignalType};
+use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::attributes::AttributeValue;
 use otel_arrow_dfe_telemetry::entity::EntityRecord;
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use tokio_util::sync::CancellationToken;
 
 const RECEIVER: &str = "urn:test:receiver:wiring";
+const PROCESSOR: &str = "urn:test:processor:flow";
 const LOCAL_EXPORTER: &str = "urn:test:exporter:wiring_local";
 const SHARED_EXPORTER: &str = "urn:test:exporter:wiring_shared";
 
@@ -47,6 +62,12 @@ impl Unwindable for TestData {
     }
     fn drop_payload(&mut self) {}
 }
+
+impl ReceivedAtNode for TestData {
+    fn received_at_node(&mut self, _node_id: usize, _node_interests: Interests) {}
+}
+
+impl FlowMetricHook for TestData {}
 
 struct Idle;
 
@@ -80,6 +101,40 @@ impl shared_exporter::Exporter<TestData> for Idle {
         _effect_handler: shared_exporter::EffectHandler<TestData>,
     ) -> Result<TerminalState, Error> {
         Ok(TerminalState::default())
+    }
+}
+
+/// Takes 5 items per message into the flow, drops 2 and lets 3 out. Fails afterwards if told to.
+struct FlowNode {
+    fails: bool,
+}
+
+#[async_trait::async_trait(?Send)]
+impl local_processor::Processor<TestData> for FlowNode {
+    async fn process(
+        &mut self,
+        msg: Message<TestData>,
+        effect_handler: &mut local_processor::EffectHandler<TestData>,
+    ) -> Result<(), Error> {
+        if !matches!(msg, Message::PData(_)) {
+            return Ok(());
+        }
+        effect_handler.record_flow_input_items(SignalType::Logs, 5);
+        effect_handler.record_flow_dropped_items(SignalType::Logs, 2);
+        effect_handler.record_flow_output_items(SignalType::Logs, 3);
+        if self.fails {
+            return Err(Error::ProcessorError {
+                processor: effect_handler.processor_id(),
+                kind: ProcessorErrorKind::Other,
+                error: "test failure".to_owned(),
+                source_detail: String::new(),
+            });
+        }
+        Ok(())
+    }
+
+    fn runtime_requirements(&self) -> ProcessorRuntimeRequirements {
+        ProcessorRuntimeRequirements::none().with_drop_decisions()
     }
 }
 
@@ -117,7 +172,25 @@ const EXPORTERS: &[ExporterFactory<TestData>] = &[
     },
 ];
 
-static FACTORY: PipelineFactory<TestData> = PipelineFactory::new(RECEIVERS, &[], EXPORTERS, &[]);
+const PROCESSORS: &[ProcessorFactory<TestData>] = &[ProcessorFactory {
+    name: PROCESSOR,
+    create: |_, node, node_config, config, _| {
+        let fails = node_config.config["fails"] == true;
+        Ok(ProcessorWrapper::local(
+            FlowNode { fails },
+            node,
+            node_config,
+            config,
+        ))
+    },
+    work_coordinators: None,
+    context_declarations: None,
+    wiring_contract: WiringContract::UNRESTRICTED,
+    validate_config: |_| Ok(()),
+}];
+
+static FACTORY: PipelineFactory<TestData> =
+    PipelineFactory::new(RECEIVERS, PROCESSORS, EXPORTERS, &[]);
 
 struct Fixture {
     context: PipelineContext,
@@ -143,15 +216,24 @@ impl Fixture {
         connections: &str,
         runtime_metrics: MetricLevel,
     ) -> RuntimePipeline<TestData> {
+        let telemetry = TelemetryPolicy {
+            runtime_metrics,
+            ..Default::default()
+        };
+        self.build_config(config(exporter, connections), telemetry)
+    }
+
+    fn build_config(
+        &self,
+        config: PipelineConfig,
+        telemetry: TelemetryPolicy,
+    ) -> RuntimePipeline<TestData> {
         FACTORY
             .build(
                 self.context.clone(),
-                config(exporter, connections),
+                config,
                 ChannelCapacityPolicy::default(),
-                TelemetryPolicy {
-                    runtime_metrics,
-                    ..Default::default()
-                },
+                telemetry,
                 Default::default(),
                 BTreeMap::new(),
                 None,
@@ -548,5 +630,133 @@ fn a_failure_halfway_through_wiring_leaves_nothing_registered() {
         assert!(!build_state.channel_metrics.into_handles().is_empty());
         assert_eq!(fixture.registry.entity_count(), entities);
         assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+    }
+}
+
+/// Runs a pipeline with one flow until its only message is processed. Returns whether the run
+/// succeeded, and the flow counts that are exported after it.
+fn run_flow(fails: bool) -> (bool, BTreeMap<String, u64>) {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let settings = TelemetryConfig::default();
+    let telemetry = InternalTelemetrySystem::new(
+        &settings,
+        settings.reporting_interval,
+        registry.clone(),
+        None,
+        SendPolicy::default(),
+        LogContext::new,
+        None,
+    )
+    .expect("telemetry initializes");
+    let reporter = telemetry.reporter();
+    let stop = CancellationToken::new();
+    // The collector counts as running from here on, before its thread polls it.
+    let collection = telemetry.collector().run(stop.clone());
+    let collector = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime builds")
+            .block_on(collection)
+    });
+    let events = ObservedStateStore::new(&ObservedStateSettings::default(), registry.clone());
+    let entities = registry.entity_count();
+    let metric_sets = registry.metric_set_count();
+
+    let yaml = format!(
+        "nodes:
+  r1: {{ type: '{RECEIVER}', config: null }}
+  p1: {{ type: '{PROCESSOR}', config: {{ fails: {fails} }} }}
+  e1: {{ type: '{LOCAL_EXPORTER}', config: null }}
+connections:
+  - {{ from: r1, to: p1 }}
+  - {{ from: p1, to: e1 }}"
+    );
+    let config =
+        PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
+    let flow = FlowMetricConfig {
+        id: "flow".into(),
+        bounds: FlowBounds {
+            start_node: "p1".into(),
+            end_node: "p1".into(),
+        },
+        metrics: Some(vec![
+            FlowMetric::InputItems,
+            FlowMetric::DroppedItems,
+            FlowMetric::OutputItems,
+        ]),
+        duration_distribution: Default::default(),
+        purpose: None,
+    };
+    let policy = TelemetryPolicy {
+        flow_metrics: vec![flow],
+        ..Default::default()
+    };
+    let pipeline = fixture.build_config(config, policy);
+    sender(&pipeline, "r1")
+        .try_send(TestData)
+        .expect("the queue has space");
+
+    let (runtime_tx, runtime_rx) = runtime_ctrl_msg_channel(8);
+    let (completion_tx, completion_rx) = pipeline_completion_msg_channel(8);
+    let (_pressure_tx, pressure_rx) = watch::channel(MemoryPressureChanged::initial());
+    let result = pipeline.run_forever(
+        DeployedPipelineKey {
+            pipeline_group_id: "group".into(),
+            pipeline_id: "pipeline".into(),
+            core_id: 0,
+            deployment_generation: 0,
+        },
+        fixture.context.clone(),
+        events.reporter(SendPolicy::default()),
+        reporter,
+        Duration::from_secs(1),
+        pressure_rx,
+        runtime_tx,
+        runtime_rx,
+        completion_tx,
+        completion_rx,
+    );
+    stop.cancel();
+    collector
+        .join()
+        .expect("the collector does not panic")
+        .expect("the collector stops");
+
+    // Unregistered metric sets stay until their last values are exported.
+    let mut counts = BTreeMap::new();
+    for set in registry.drain_metric_export_batch().metric_sets {
+        if set.descriptor.name.starts_with("flow.") {
+            let count = set.values[0].to_u64_lossy();
+            *counts.entry(set.descriptor.name.to_owned()).or_default() += count;
+        }
+    }
+    assert_eq!(registry.entity_count(), entities);
+    assert_eq!(registry.metric_set_count(), metric_sets);
+    (result.is_ok(), counts)
+}
+
+/// Scenario: a pipeline with one flow runs until its input ends, or until its processor fails.
+/// The counts of the flow are first reported when the processor stops.
+/// Guarantees: the flow outlives these final reports, so its counts are still exported, and
+/// then every entity and metric set of the run is released.
+#[test]
+fn a_flow_is_released_after_its_final_counts_are_reported() {
+    for fails in [false, true] {
+        let (done, outcome) = mpsc::channel();
+        let run = thread::spawn(move || done.send(run_flow(fails)));
+        let outcome = outcome.recv_timeout(Duration::from_secs(10));
+        assert_ne!(
+            outcome,
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the pipeline stops"
+        );
+        run.join()
+            .expect("the run does not panic")
+            .expect("the outcome is awaited");
+        let counts = [("flow.dropped", 2), ("flow.input", 5), ("flow.output", 3)]
+            .map(|(set, count)| (set.to_owned(), count));
+        assert_eq!(outcome, Ok((!fails, counts.into())));
     }
 }

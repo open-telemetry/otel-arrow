@@ -144,29 +144,29 @@ entities:
       parent_entities:
       - otap.pipeline_instance
 - type: otap.flow
-  brief: An OTAP Dataflow flow telemetry entity.
+  brief: A range of processors in a pipeline instance that is measured as a whole.
   stability: development
   requirement_level: recommended
   identity:
   - ref: core.id
-  - ref: deployment.generation
+  - ref: flow.end_node
   - ref: flow.id
-  - ref: flow.node.decision
-  - ref: flow.node.end
-  - ref: flow.node.start
   - ref: flow.purpose
-  - ref: numa.node.id
-  - ref: pipeline.group.id
+  - ref: flow.start_node
+  - ref: numa_node.id
   - ref: pipeline.id
+  - ref: pipeline.uid
+  - ref: pipeline_group.id
+  - ref: pipeline_instance.deployment_generation
   annotations:
     otap_dataflow:
-      scope_descriptor: flow.attrs
+      scope_descriptor: flow
       rust:
         package: otel-arrow-dfe-engine
-        type: FlowAttributeSet
-        source: crates/engine/src/flow_metrics.rs
+        type: Flow
+        source: crates/engine/src/entities.rs
       parent_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
 - type: otap.pipeline_instance
   brief: One run of a pipeline on one core.
   stability: development

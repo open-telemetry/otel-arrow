@@ -25,8 +25,8 @@ use crate::entity_context::{
 };
 use crate::error::{Error, TypedError};
 use crate::flow_metrics::{
-    FlowDroppedItemsMetrics, FlowDurationMetricSet, FlowInputItemsMetrics, FlowInputMessageMetrics,
-    FlowInputSizeMetrics, FlowOutputItemsMetrics, FlowOutputMessageMetrics, FlowOutputSizeMetrics,
+    FlowDurationMetricSet, FlowInputItemsMetrics, FlowInputMessageMetrics, FlowInputSizeMetrics,
+    FlowOutputItemsMetrics, FlowOutputMessageMetrics, FlowOutputSizeMetrics,
     build_flow_metric_state,
 };
 use crate::memory_limiter::MemoryPressureChanged;
@@ -709,23 +709,14 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                     .end_nodes
                     .get(&node_id.index)
                     .and_then(|&id| flow_metric_state.output_size_metrics[id].take());
-            // Register per-node drop decision metric set when this
-            // processor declares the drop capability and lies within a
-            // flow that enables dropped. Each decision node gets its own
-            // entity tagged with `flow.node.decision` = this node's name.
-            let mut flow_dropped_items_metric: Option<
-                MeasurementMetricSet<FlowDroppedItemsMetrics>,
-            > = None;
-            if processor.runtime_requirements().makes_drop_decisions
-                && let Some(candidate) = flow_metric_state.decision_candidates.get(&node_id.index)
-            {
-                let mut attrs = candidate.attrs.clone();
-                attrs.decision = std::borrow::Cow::Owned(node_id.name.to_string());
-                let entity_key = pipeline_context.metrics_registry().register_entity(attrs);
-                flow_dropped_items_metric = Some(FlowDroppedItemsMetrics::register(
-                    &pipeline_context.metric_set_registrar_for_entity(entity_key),
-                ));
-            }
+            // A processor that declares the drop capability reports its drops to the
+            // flow it lies in, if that flow enables them.
+            let flow_dropped_items_metric = processor
+                .runtime_requirements()
+                .makes_drop_decisions
+                .then(|| flow_metric_state.decision_candidates.get(&node_id.index))
+                .flatten()
+                .map(|candidate| candidate.register(&node_id.name));
             let fut = async move {
                 let result = processor
                     .start_with_completion_metrics(
@@ -1086,6 +1077,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 .await
         });
         drop(wiring);
+        drop(flow_metric_state);
         drop(node_telemetry_guards);
         result
     }

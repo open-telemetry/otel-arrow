@@ -1062,35 +1062,22 @@ attributes:
   type: int
   stability: development
   brief: The line number of the first line that was skipped in a file.
+- key: flow.end_node
+  type: string
+  stability: development
+  brief: Id of the node where the flow ends.
 - key: flow.id
   type: string
   stability: development
-  brief: User-given flow identifier.
-- key: flow.node.decision
-  type: string
-  stability: development
-  brief: 'Name of the decision node that recorded `signals.dropped`. Always emitted as the `flow.node.decision`
-    scope attribute; carries an empty value for the flow''s incoming/outgoing/duration entity (which is
-    not attributed to a specific decision node). Lets a single flow contain multiple decision nodes without
-    conflation. `signals.dropped` aggregates correctly across this attribute: drops at different decision
-    nodes are disjoint (a dropped item never reaches a later node), so the sum equals the flow''s total
-    removed = `signals.incoming - signals.outgoing`. There is deliberately no per-node "kept" metric:
-    a survivor count is non-additive across series nodes (nested subsets double-count) and undefined under
-    fan-out, and the flow-wide kept count is simply `signals.outgoing`.'
-- key: flow.node.end
-  type: string
-  stability: development
-  brief: Name of the processor node where the measurement ends.
-- key: flow.node.start
-  type: string
-  stability: development
-  brief: Name of the processor node where the measurement begins.
+  brief: Flow id.
 - key: flow.purpose
   type: string
   stability: development
-  brief: Per-flow purpose differentiator (e.g. `filter`, `transform`). Always emitted as the `flow.purpose`
-    scope attribute; carries an empty value when the flow declares no purpose. Lets OTel View selectors
-    target distinct flavors of processor work while all flows share the single `flow` scope.
+  brief: Configured purpose of the flow. It is empty when the flow does not configure one.
+- key: flow.start_node
+  type: string
+  stability: development
+  brief: Id of the node where the flow starts.
 - key: flushed
   type: int
   stability: development

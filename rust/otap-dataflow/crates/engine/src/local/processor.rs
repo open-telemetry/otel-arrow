@@ -904,7 +904,6 @@ mod tests {
         pipeline_completion_msg_channel,
     };
     use crate::entity_context::NodeTelemetryHandle;
-    use crate::flow_metrics::FlowAttributeSet;
     use crate::local::message::LocalSender;
     use crate::testing::{test_node, test_pipeline_ctx};
     use crate::{Interests, Unwindable, WakeupError};
@@ -1397,8 +1396,7 @@ mod tests {
     fn flow_accumulate_then_report() {
         use crate::context::ControllerContext;
         use crate::flow_metrics::{
-            FlowAttributeSet, FlowDurationNormalMetrics, FlowInputItemsMetrics,
-            FlowOutputItemsMetrics,
+            FlowDurationNormalMetrics, FlowInputItemsMetrics, FlowOutputItemsMetrics,
         };
         use otel_arrow_dfe_config::node::NodeKind;
         use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
@@ -1406,7 +1404,7 @@ mod tests {
         // Set up a pipeline context and register a flow_metric entity.
         let registry = TelemetryRegistryHandle::new();
         let controller = ControllerContext::new(registry.clone());
-        let pipeline_ctx = controller
+        let mut pipeline_ctx = controller
             .pipeline_context_with("g".into(), "p".into(), 0, 1, 0)
             .with_node_context(
                 "end_node".into(),
@@ -1414,9 +1412,7 @@ mod tests {
                 NodeKind::Processor,
                 HashMap::new(),
             );
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let start_metric_set = FlowInputItemsMetrics::register(&registrar);
         let duration_metric_set = FlowDurationNormalMetrics::register(&registrar);
@@ -1555,10 +1551,8 @@ mod tests {
 
     #[test]
     fn flow_message_and_size_accumulators_drain_to_metric_sets() {
-        let (ctx, _) = test_pipeline_ctx();
-        let entity_key = ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut ctx, _) = test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut ctx);
         let registrar = ctx.metric_set_registrar_for_entity(entity_key);
         let input_messages = FlowInputMessageMetrics::register(&registrar);
         let input_size = FlowInputSizeMetrics::register(&registrar);

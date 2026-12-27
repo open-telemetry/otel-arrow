@@ -959,9 +959,7 @@ impl<PData: crate::Unwindable> crate::_private::AckNackRouting<PData> for Effect
 mod tests {
     #![allow(missing_docs)]
     use super::*;
-    use crate::flow_metrics::{
-        FlowAttributeSet, FlowDurationNormalMetrics, FlowOutputItemsMetrics,
-    };
+    use crate::flow_metrics::{FlowDurationNormalMetrics, FlowOutputItemsMetrics};
     use crate::shared::message::SharedSender;
     use crate::testing::{test_node, test_pipeline_ctx};
     use otel_arrow_dfe_channel::error::SendError;
@@ -1181,10 +1179,8 @@ mod tests {
 
     #[test]
     fn shared_handler_record_flow_duration_drains_to_metric_set() {
-        let (ctx, _) = test_pipeline_ctx();
-        let entity_key = ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut ctx, _) = test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut ctx);
         let registrar = ctx.metric_set_registrar_for_entity(entity_key);
         let start_metric_set = FlowInputItemsMetrics::register(&registrar);
         let duration_metric_set = FlowDurationNormalMetrics::register(&registrar);
@@ -1328,10 +1324,8 @@ mod tests {
 
     #[test]
     fn shared_flow_message_and_size_accumulators_drain_to_metric_sets() {
-        let (ctx, _) = test_pipeline_ctx();
-        let entity_key = ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut ctx, _) = test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut ctx);
         let registrar = ctx.metric_set_registrar_for_entity(entity_key);
         let input_messages = FlowInputMessageMetrics::register(&registrar);
         let input_size = FlowInputSizeMetrics::register(&registrar);

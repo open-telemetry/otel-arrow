@@ -2454,8 +2454,8 @@ const ENTITY_SPECS: &[EntitySpec] = &[
     },
     EntitySpec {
         r#type: "otap.flow",
-        descriptor: "flow.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
+        descriptor: "flow",
+        relation: ScopeRelation::Parent("otap.pipeline_instance"),
         dynamic_identity: false,
     },
     EntitySpec {
@@ -4021,9 +4021,9 @@ mod tests {
     }
 
     /// Scenario: an instance runs on a core and is part of a pipeline that declares
-    /// `scope_uid` and is part of the engine resource. A flow is declared as well.
+    /// `scope_uid` and is part of the engine resource. A port is declared as well.
     /// Guarantees: the scope has the prefixed attributes and uid of the whole chain and none
-    /// of the resource or of `connected_to` targets, and the unregistered flow is dropped.
+    /// of the resource or of `connected_to` targets, and the unregistered port is dropped.
     #[test]
     fn entity_scope_follows_projected_relationships() {
         let mut inventory = Inventory::default();
@@ -4039,10 +4039,10 @@ mod tests {
                 struct PipelineInstance {
                     #[part_of(Pipeline)] pipeline: EntityKey,
                     #[runs_on(Core)] core: EntityKey,
-                    #[connected_to(Flow, Core)] flow: Option<EntityKey>,
+                    #[connected_to(Port, Core)] port: Option<EntityKey>,
                 }
             },
-            syn::parse_quote! { #[entity(type = "flow")] struct Flow { id: String } },
+            syn::parse_quote! { #[entity(type = "port")] struct Port { id: String } },
         ];
         for item in &items {
             inventory
@@ -4059,7 +4059,7 @@ mod tests {
                 .into()
         );
         assert!(errors.is_empty());
-        assert!(!inventory.attribute_sets.contains_key("Flow"));
+        assert!(!inventory.attribute_sets.contains_key("Port"));
     }
 
     /// Scenario: `with_registration_attributes` is called with listed, unlisted and unnamed

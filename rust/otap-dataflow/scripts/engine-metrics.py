@@ -367,9 +367,7 @@ def _print_section(grp, prev, key, show_pc):
     # -- header -- show the entity's id (or metric-set name) plus core count
     entity_id = next((attrs[k] for k in _ID_ATTRS if attrs.get(k)), "")
     hdr = f"{name}  [{entity_id}]" if entity_id else name
-    generation = attrs.get("pipeline_instance.deployment_generation") or attrs.get(
-        "deployment.generation"
-    )
+    generation = attrs.get("pipeline_instance.deployment_generation")
     if generation:
         hdr += f"  (generation {generation})"
     if nc > 1:

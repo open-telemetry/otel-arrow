@@ -973,8 +973,8 @@ mod tests {
     };
     use crate::error::ProcessorErrorKind;
     use crate::flow_metrics::{
-        FlowAttributeSet, FlowDroppedItemsMetrics, FlowDurationNormalMetrics,
-        FlowInputItemsMetrics, FlowOutputItemsMetrics,
+        FlowDroppedItemsMetrics, FlowDurationNormalMetrics, FlowInputItemsMetrics,
+        FlowOutputItemsMetrics,
     };
     use crate::local::message::{LocalReceiver, LocalSender};
     use crate::local::processor as local;
@@ -1283,10 +1283,8 @@ mod tests {
     /// Guarantees: telemetry reports the input-items counter and no end-node metrics.
     #[test]
     fn flow_opt_in_input_items_reports_only_start_metric() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let incoming_metric = FlowInputItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
         );
@@ -1333,10 +1331,8 @@ mod tests {
     /// Guarantees: telemetry reports the duration and output-items metrics without a start-node metric.
     #[test]
     fn flow_opt_in_duration_and_output_items_reports_only_end_metrics() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let duration_metric = FlowDurationNormalMetrics::register(&registrar);
         let output_items_metric = FlowOutputItemsMetrics::register(&registrar);
@@ -1388,12 +1384,13 @@ mod tests {
 
     #[test]
     fn flow_decision_node_reports_dropped() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let dropped_metric = FlowDroppedItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
+            &crate::flow_metrics::FlowDecisionAttributes {
+                node_id: "proc".into(),
+            },
         );
         let (metrics_rx, metrics_reporter) =
             otel_arrow_dfe_telemetry::reporter::MetricsReporter::create_new_and_receiver(4);
@@ -1440,16 +1437,8 @@ mod tests {
     /// Guarantees: flow metrics still measure the processing operation automatically.
     #[tokio::test(flavor = "local")]
     async fn flow_metric_auto_measures_process_without_timed() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let attrs = FlowAttributeSet {
-            flow_id: "auto_measure".into(),
-            start_node: "auto_measure_processor".into(),
-            end_node: "auto_measure_processor".into(),
-            purpose: "".into(),
-            decision: "".into(),
-            pipeline_attrs: pipeline_ctx.pipeline_attribute_set(),
-        };
-        let entity_key = pipeline_ctx.metrics_registry().register_entity(attrs);
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let start_metric_set = FlowInputItemsMetrics::register(&registrar);
         let duration_metric_set = FlowDurationNormalMetrics::register(&registrar);
@@ -1788,7 +1777,7 @@ mod tests {
         node_id: String,
         // The snapshot_metric is registered externally and shared with the test
         // so the test can verify a snapshot was delivered to metrics_rx.
-        snapshot_metric: MeasurementMetricSet<FlowInputItemsMetrics>,
+        snapshot_metric: MeasurementMetricSet<FlowOutputItemsMetrics>,
     }
 
     #[async_trait(?Send)]
@@ -1954,15 +1943,13 @@ mod tests {
     /// snapshot from final CollectTelemetry also arrives on metrics_rx.
     #[tokio::test(flavor = "local")]
     async fn local_processor_error_flushes_flow_and_local_metrics() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let input_metric = FlowInputItemsMetrics::register(&registrar);
-        // A second registration for the processor-local snapshot emitted on
+        // Another metric set for the processor-local snapshot emitted on
         // CollectTelemetry.
-        let local_metric = FlowInputItemsMetrics::register(&registrar);
+        let local_metric = FlowOutputItemsMetrics::register(&registrar);
 
         let config = ProcessorConfig::new("test_processor");
         let user_config = Arc::new(NodeUserConfig::new_processor_config("test_processor"));
@@ -2024,13 +2011,11 @@ mod tests {
     /// snapshot from final CollectTelemetry also arrives on metrics_rx.
     #[tokio::test(flavor = "local")]
     async fn shared_processor_error_flushes_flow_and_local_metrics() {
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity_key);
         let input_metric = FlowInputItemsMetrics::register(&registrar);
-        let local_metric = FlowInputItemsMetrics::register(&registrar);
+        let local_metric = FlowOutputItemsMetrics::register(&registrar);
 
         let config = ProcessorConfig::new("test_processor");
         let user_config = Arc::new(NodeUserConfig::new_processor_config("test_processor"));
@@ -2117,10 +2102,8 @@ mod tests {
             }
         }
 
-        let (pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
-        let entity_key = pipeline_ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut pipeline_ctx, _) = crate::testing::test_pipeline_ctx();
+        let entity_key = crate::testing::register_test_flow(&mut pipeline_ctx);
         let input_metric = FlowInputItemsMetrics::register(
             &pipeline_ctx.metric_set_registrar_for_entity(entity_key),
         );

@@ -19,6 +19,8 @@ use crate::Interests;
 use crate::context::ExtensionContext;
 use crate::context::{ControllerContext, PipelineContext};
 use crate::control::NodeControlMsg;
+#[cfg(test)]
+use crate::entities::Flow;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::entities::{EntityOwner, InstanceOwner, Pipeline, PipelineGroup};
 use crate::runtime::build_local_runtime;
@@ -49,6 +51,24 @@ pub mod processor;
 pub mod receiver;
 
 pub use node::{test_node, test_nodes};
+
+/// Registers a flow, and the pipeline instance that contains it.
+#[cfg(test)]
+pub(crate) fn register_test_flow(
+    context: &mut PipelineContext,
+) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+    let instance = register_test_instance(context);
+    context.metrics_registry().register_typed_entity(
+        Flow {
+            id: "test_flow".into(),
+            start_node: "start".into(),
+            end_node: "end".into(),
+            purpose: String::new(),
+            pipeline_instance: instance.entities().instance,
+        },
+        &[],
+    )
+}
 
 /// Registers the entities of a pipeline instance for a context that no controller launched.
 ///
