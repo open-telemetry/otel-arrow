@@ -118,8 +118,8 @@ entities:
       parent_entities:
       - otap.pipeline_instance
       dynamic_identity: true
-- type: otap.node.channel
-  brief: An OTAP Dataflow node channel telemetry entity.
+- type: otap.channel
+  brief: A queue between nodes, or the control queue of a node or extension.
   stability: development
   requirement_level: recommended
   identity:
@@ -129,51 +129,20 @@ entities:
   - ref: channel.mode
   - ref: channel.type
   - ref: core.id
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: node.port
-  - ref: numa.node.id
-  - ref: pipeline.group.id
+  - ref: numa_node.id
   - ref: pipeline.id
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
+  - ref: pipeline.uid
+  - ref: pipeline_group.id
+  - ref: pipeline_instance.deployment_generation
   annotations:
     otap_dataflow:
-      scope_descriptor: node.channel.attrs
+      scope_descriptor: channel
       rust:
         package: otel-arrow-dfe-engine
-        type: NodeChannelAttributeSet
-        source: crates/engine/src/attributes.rs
+        type: Channel
+        source: crates/engine/src/entities.rs
       parent_entities:
-      - otap.node
-- type: otap.extension.channel
-  brief: An OTAP Dataflow extension channel telemetry entity.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: channel.id
-  - ref: channel.impl
-  - ref: channel.mode
-  - ref: core.id
-  - ref: deployment.generation
-  - ref: extension.id
-  - ref: extension.variant
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  - ref: scope.kind
-  annotations:
-    otap_dataflow:
-      scope_descriptor: extension.channel.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: ExtensionChannelAttributeSet
-        source: crates/engine/src/attributes.rs
-      parent_entities:
-      - otap.extension
+      - otap.pipeline_instance
 - type: otap.flow
   brief: An OTAP Dataflow flow telemetry entity.
   stability: development
@@ -253,35 +222,3 @@ entities:
         source: crates/engine/src/entities.rs
       parent_entities:
       - otap.engine
-- type: otap.node.channel.custom
-  brief: A node channel endpoint with user-defined telemetry attributes.
-  stability: development
-  requirement_level: recommended
-  identity:
-  - ref: channel.id
-  - ref: channel.impl
-  - ref: channel.kind
-  - ref: channel.mode
-  - ref: channel.type
-  - ref: core.id
-  - ref: custom
-  - ref: deployment.generation
-  - ref: node.id
-  - ref: node.port
-  - ref: numa.node.id
-  - ref: pipeline.group.id
-  - ref: pipeline.id
-  description:
-  - ref: node.type
-    requirement_level: required
-  - ref: node.urn
-    requirement_level: required
-  annotations:
-    otap_dataflow:
-      scope_descriptor: node.channel.custom.attrs
-      rust:
-        package: otel-arrow-dfe-engine
-        type: NodeWithCustomChannelAttributeSet
-        source: crates/engine/src/attributes.rs
-      scope_variant_of: otap.node.channel
-      dynamic_identity: true

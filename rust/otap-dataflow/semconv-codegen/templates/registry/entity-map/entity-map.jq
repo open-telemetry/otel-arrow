@@ -46,8 +46,7 @@ def panel($r):
   | {
       type: $entity, id: ($entity | gsub("[^A-Za-z0-9]"; "-")),
       label: ($entity | ltrimstr("otap.")),
-      context: (if scope.scope_variant_of then "Variant of " + scope.scope_variant_of
-                elif ($parents | length) > 0 then "Parent scope: " + ($parents | join(", "))
+      context: (if ($parents | length) > 0 then "Parent scope: " + ($parents | join(", "))
                 else "Engine resource scope" end),
       events: ([$r.events[] | select(producers | index($entity) != null) | .name] | sort),
       sets: ([$r.metrics[] | select(producers | index($entity) != null)]
@@ -58,8 +57,7 @@ def panel($r):
 
 def edges($positions):
   [.[] | .type as $child
-   | ((scope.parent_entities[]? | {from: ., relation: "parent-scope"}),
-      (scope.scope_variant_of // empty | {from: ., relation: "scope-variant"}))
+   | (scope.parent_entities[]? | {from: ., relation: "parent-scope"})
    | . + {to: $child}
    | .parent = ($positions[.from] // error("unknown parent scope \(.from)"))
    | .child = $positions[$child]

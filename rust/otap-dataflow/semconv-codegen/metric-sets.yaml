@@ -5,6 +5,10 @@ params:
     rust:
       package: otel-arrow-dfe-engine
       type: RateAdmissionMetrics
+  - id: channel
+    rust:
+      package: otel-arrow-dfe-engine
+      type: ChannelQueueMetrics
   - id: channel.receiver
     rust:
       package: otel-arrow-dfe-engine
@@ -12,22 +16,12 @@ params:
       - type: ChannelReceiverMetrics
         metrics:
         - channel.receiver.messages
-      - type: ChannelReceiverStateMetrics
-        metrics:
-        - channel.receiver.capacity
-        - channel.receiver.queue.depth
       - type: ControlChannelReceiverMetrics
         overrides:
-          channel.receiver.capacity:
-            brief: Configured maximum number of buffered control messages.
           channel.receiver.messages:
             brief: Control messages successfully dequeued from the channel.
-          channel.receiver.queue.depth:
-            brief: Current number of control messages buffered in the channel.
         metrics:
-        - channel.receiver.capacity
         - channel.receiver.messages
-        - channel.receiver.queue.depth
   - id: channel.sender
     rust:
       package: otel-arrow-dfe-engine

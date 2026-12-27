@@ -4,7 +4,6 @@
 //! Unit tests for the extension module (wrapper + builder + control channel).
 
 use super::wrapper::{EffectHandler, ExtensionWrapper};
-use crate::attributes::{ChannelImplementation, ChannelMode};
 use crate::channel_metrics::ChannelMetricsRegistry;
 use crate::config::ExtensionConfig;
 use crate::control::ExtensionControlMsg;
@@ -703,59 +702,6 @@ fn test_extension_attribute_set_carries_pipeline_scope() {
     );
 }
 
-/// Scenario: An extension control channel is represented by its scoped entity attributes.
-/// Guarantees: Typed mode and implementation values serialize while invariant fields stay absent.
-#[test]
-fn test_extension_channel_attribute_set_shape() {
-    use crate::attributes::{
-        ExtensionAttributeSet, ExtensionChannelAttributeSet, ExtensionScopeAttributeSet,
-        PipelineAttributeSet,
-    };
-    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
-
-    let attrs = ExtensionChannelAttributeSet {
-        channel_id: "ext1:control".into(),
-        extension_attrs: ExtensionAttributeSet {
-            extension_id: "ext1".into(),
-            extension_variant: "shared".into(),
-            extension_scope: ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
-                pipeline_group_id: "grp".into(),
-                pipeline_id: "pipeline_a".into(),
-                ..PipelineAttributeSet::default()
-            }),
-        },
-        channel_mode: ChannelMode::Local,
-        channel_impl: ChannelImplementation::Internal,
-    };
-    assert_eq!(attrs.schema_name(), "extension.channel.attrs");
-    let attr_map: std::collections::HashMap<&'static str, String> = attrs
-        .iter_attributes()
-        .map(|(key, value)| (key, value.to_string_value()))
-        .collect();
-    // Invariants (channel.kind, channel.type) and node-only fields (node.port)
-    // must not be present.
-    assert!(attr_map.contains_key("channel.id"));
-    assert!(attr_map.contains_key("extension.id"));
-    assert_eq!(
-        attr_map.get("channel.mode").map(String::as_str),
-        Some("local")
-    );
-    assert_eq!(
-        attr_map.get("channel.impl").map(String::as_str),
-        Some("internal")
-    );
-    assert!(!attr_map.contains_key("channel.kind"));
-    assert!(!attr_map.contains_key("channel.type"));
-    assert!(!attr_map.contains_key("node.port"));
-    assert!(attr_map.contains_key("scope.kind"));
-    assert!(attr_map.contains_key("pipeline.id"));
-    assert!(attr_map.contains_key("pipeline.group.id"));
-    assert!(
-        !attr_map.contains_key("scope.id"),
-        "scope.id was replaced by typed composed pipeline attributes; got: {attr_map:?}"
-    );
-}
-
 #[test]
 fn test_register_extension_entity_unregister_roundtrip() {
     let (ctx, registry) = crate::testing::test_extension_ctx();
@@ -771,25 +717,6 @@ fn test_register_extension_entity_unregister_roundtrip() {
     assert_eq!(schema, "extension.attrs");
     assert!(registry.unregister_entity(key));
     assert_eq!(registry.entity_count(), before);
-}
-
-/// Scenario: An extension control channel entity is registered in a pipeline scope.
-/// Guarantees: Typed channel attributes preserve the extension channel schema and lifecycle.
-#[test]
-fn test_register_extension_channel_entity_carries_extension_scope() {
-    let (ctx, registry) = crate::testing::test_extension_ctx();
-    let key = ctx.register_extension_channel_entity(
-        "ext1".into(),
-        crate::extension::wrapper::ExtensionVariant::Shared,
-        "ext1:control".into(),
-        ChannelMode::Shared,
-        ChannelImplementation::Tokio,
-    );
-    let schema = registry
-        .visit_entity(key, |attrs| attrs.schema_name())
-        .expect("entity should exist");
-    assert_eq!(schema, "extension.channel.attrs");
-    assert!(registry.unregister_entity(key));
 }
 
 #[test]
@@ -859,6 +786,64 @@ fn test_wire_telemetry_dual_active_registers_both_control_channels() {
 
     drop(bundle);
     assert_eq!(registry.entity_count(), before);
+}
+
+/// Scenario: an extension with a local and a shared variant is wired with channel metrics.
+/// Guarantees: both control channels are channel entities of the pipeline instance with the
+/// id `extension:<id>:control`, and their metrics name the extension and its variant.
+#[test]
+fn extension_control_channels_are_identified_by_the_extension() {
+    let (n, u, c) = ext_config("cc");
+    let mut bundle = ExtensionWrapper::builder(n, u, &c)
+        .active()
+        .local(std::rc::Rc::new(TestLocalExt::new(CtrlMsgCounters::new())))
+        .shared(TestSharedExt::new(CtrlMsgCounters::new()))
+        .build()
+        .unwrap();
+    let (ctx, registry) = crate::testing::test_extension_ctx();
+    let mut cm = ChannelMetricsRegistry::default();
+    let _ = bundle.wire_telemetry("cc".into(), &ctx, &mut cm, true);
+
+    let mut seen = std::collections::BTreeSet::new();
+    registry.visit_current_metrics_with_item_attrs(
+        |descriptor, attributes, item_attributes, _| {
+            let attributes: std::collections::BTreeMap<_, _> = attributes
+                .iter_attributes()
+                .map(|(key, value)| (key, value.to_string_value()))
+                .chain(item_attributes.iter().map(|(k, v)| (*k, (*v).to_owned())))
+                .collect();
+            let of = |key: &str| attributes.get(key).cloned().unwrap_or_default();
+            let _ = seen.insert([
+                descriptor.name.to_owned(),
+                of("channel.id"),
+                of("channel.kind"),
+                of("channel.mode"),
+                of("pipeline_extension.id"),
+                of("pipeline_extension.variant"),
+            ]);
+        },
+        true,
+    );
+    let expected = ["channel", "channel.receiver", "channel.sender"]
+        .into_iter()
+        .flat_map(|scope| {
+            ["local", "shared"].map(|variant| {
+                [
+                    scope,
+                    "extension:cc:control",
+                    "control",
+                    variant,
+                    "cc",
+                    variant,
+                ]
+                .map(str::to_owned)
+            })
+        })
+        .collect();
+    assert_eq!(seen, expected);
+
+    drop(bundle);
+    assert_eq!(registry.metric_set_count(), 0);
 }
 
 #[test]
@@ -1259,44 +1244,6 @@ fn extension_entity_isolated_across_pipeline_groups() {
     assert_ne!(
         ext_grp_a, ext_grp_b,
         "two pipeline groups must isolate their extensions even when the inner pipeline id matches",
-    );
-}
-
-/// Scenario: Matching extension control channels are registered in two different pipelines.
-/// Guarantees: Typed channel attributes do not collapse entities across pipeline scopes.
-#[test]
-fn extension_channel_entity_isolated_across_pipelines() {
-    use crate::extension::wrapper::ExtensionVariant;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-
-    let registry = TelemetryRegistryHandle::new();
-    let controller = crate::context::ControllerContext::new(registry.clone());
-
-    let pipe_a = pipeline_ctx_in_controller(&controller, "grp", "pipeline_a", 0, 0);
-    let pipe_b = pipeline_ctx_in_controller(&controller, "grp", "pipeline_b", 0, 1);
-
-    let chan_a = pipe_a
-        .extension_context()
-        .register_extension_channel_entity(
-            "same_ext".into(),
-            ExtensionVariant::Shared,
-            "same_ext:control".into(),
-            ChannelMode::Shared,
-            ChannelImplementation::Tokio,
-        );
-    let chan_b = pipe_b
-        .extension_context()
-        .register_extension_channel_entity(
-            "same_ext".into(),
-            ExtensionVariant::Shared,
-            "same_ext:control".into(),
-            ChannelMode::Shared,
-            ChannelImplementation::Tokio,
-        );
-
-    assert_ne!(
-        chan_a, chan_b,
-        "extension control-channel entities must be pipeline-scoped",
     );
 }
 

@@ -208,15 +208,10 @@ impl<T> LocalReceiver<T> {
         receiver: mpsc::Receiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: LocalChannelQueueDepth,
         signal: Option<fn(&T) -> Option<SignalType>>,
     ) -> Self {
-        let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(
-            metrics,
-            capacity,
-            queue_depth.clone(),
-        )));
+        let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::LocalReceiver(handle.clone()));
         let mut receiver = Self::mpsc(receiver);
         receiver.metrics = Some(handle);
@@ -241,15 +236,10 @@ impl<T> LocalReceiver<T> {
         receiver: mpmc::Receiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: LocalChannelQueueDepth,
         signal: Option<fn(&T) -> Option<SignalType>>,
     ) -> Self {
-        let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(
-            metrics,
-            capacity,
-            queue_depth.clone(),
-        )));
+        let handle = Rc::new(RefCell::new(ChannelReceiverMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::LocalReceiver(handle.clone()));
         let mut receiver = Self::mpmc(receiver);
         receiver.metrics = Some(handle);

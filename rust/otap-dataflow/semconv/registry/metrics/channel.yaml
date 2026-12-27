@@ -1,0 +1,42 @@
+file_format: definition/2
+metrics:
+- name: channel.capacity
+  brief: Configured maximum number of buffered messages.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pipeline_extension.id
+    requirement_level: recommended
+  - ref: pipeline_extension.variant
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.channel
+      metric_set: channel
+- name: channel.queue.depth
+  brief: Current number of messages buffered in the channel.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: pipeline_extension.id
+    requirement_level: recommended
+  - ref: pipeline_extension.variant
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.channel
+      metric_set: channel

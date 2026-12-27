@@ -1,22 +1,5 @@
 file_format: definition/2
 metrics:
-- name: channel.receiver.capacity
-  brief: Configured maximum number of buffered messages.
-  instrument: gauge
-  unit: '{message}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - otap.engine
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
-      metric_set: channel.receiver
 - name: channel.receiver.messages
   brief: Messages successfully dequeued from the channel.
   instrument: counter
@@ -24,6 +7,14 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: node.id
+    requirement_level: recommended
+  - ref: pipeline_extension.id
+    requirement_level: recommended
+  - ref: pipeline_extension.variant
+    requirement_level: recommended
+  - ref: port.id
+    requirement_level: recommended
   - ref: signal
     requirement_level: recommended
   entity_associations:
@@ -33,24 +24,5 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
-      metric_set: channel.receiver
-- name: channel.receiver.queue.depth
-  brief: Current number of messages buffered in the channel.
-  instrument: gauge
-  unit: '{message}'
-  stability: development
-  requirement_level: recommended
-  entity_associations:
-  - otap.engine
-  annotations:
-    code_generation:
-      metric_value_type: int
-    otap_dataflow:
-      scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
+      - otap.channel
       metric_set: channel.receiver

@@ -3,11 +3,12 @@
 
 //! Channel-oriented metrics for the OTAP engine.
 //!
-//! Metrics are split by endpoint role (sender vs receiver). All metrics are scoped
-//! using channel endpoint attributes and can be correlated using `channel.id`
-//! and `channel.kind`.
+//! Every metric set is registered on the `channel` entity. Metrics are split into the
+//! endpoint roles (sender vs receiver) and the state of the queue, which has no endpoint.
+//! The endpoints of a pdata channel are told apart by [`ChannelPortAttributes`].
 
 use crate::attributes::{ChannelKind, PortAttributes};
+use crate::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_telemetry::attributes::AttributeEnum as _;
 use otel_arrow_dfe_telemetry::common_attributes::{
@@ -15,11 +16,12 @@ use otel_arrow_dfe_telemetry::common_attributes::{
 };
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge, HistogramNormal};
-use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::metrics::{
+    MeasurementMetricSet, MetricSet, MetricSetRegistrar, MetricSetSnapshot,
+};
 use otel_arrow_dfe_telemetry::registry::MetricSetKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -48,6 +50,33 @@ pub(crate) enum ChannelSendErrorType {
     Closed,
 }
 
+/// Id of the only input port of a node.
+pub(crate) const INPUT_PORT_ID: &str = "input";
+
+/// The connected port that an endpoint of a pdata channel reports for.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct ChannelPortAttributes {
+    /// Id of the node at this end of the channel.
+    #[attribute_key = "node.id"]
+    pub node_id: String,
+    /// Port id.
+    #[attribute_key = "port.id"]
+    pub port_id: String,
+}
+
+/// The extension that a control channel belongs to.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct ExtensionChannelAttributes {
+    /// Extension id.
+    #[attribute_key = "pipeline_extension.id"]
+    pub extension_id: String,
+    /// `local` or `shared`.
+    #[attribute_key = "pipeline_extension.variant"]
+    pub variant: ExtensionVariant,
+}
+
 /// Error classification for a control-channel send failure.
 #[attribute_set(item, measurement)]
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +100,7 @@ pub(crate) struct SignalChannelSendFailureAttributes {
 /// PData channel send attempts grouped by signal and terminal local outcome.
 #[metric_set(
     name = "channel.sender",
+    registration_attributes = ChannelPortAttributes,
     measurement_attributes = SignalOutcomeAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -83,6 +113,7 @@ pub struct ChannelSenderMetrics {
 /// PData channel send failures grouped by signal and actionable error category.
 #[metric_set(
     name = "channel.sender",
+    registration_attributes = ChannelPortAttributes,
     measurement_attributes = SignalChannelSendFailureAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -119,6 +150,7 @@ pub(crate) struct ControlChannelSenderFailureMetrics {
 /// Successfully dequeued PData messages grouped by signal.
 #[metric_set(
     name = "channel.receiver",
+    registration_attributes = ChannelPortAttributes,
     measurement_attributes = SignalAttributes
 )]
 #[derive(Debug, Default, Clone)]
@@ -128,31 +160,25 @@ pub struct ChannelReceiverMetrics {
     pub messages: Counter<u64>,
 }
 
-/// Current state of a PData channel queue from the receiver endpoint perspective.
-#[metric_set(name = "channel.receiver")]
+/// Current state of a channel queue, reported once per channel.
+#[metric_set(name = "channel")]
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ChannelReceiverStateMetrics {
+pub struct ChannelQueueMetrics {
     /// Current number of messages buffered in the channel.
     #[metric(unit = "{message}")]
-    pub(crate) queue_depth: Gauge<u64>,
+    pub queue_depth: Gauge<u64>,
     /// Configured maximum number of buffered messages.
     #[metric(unit = "{message}")]
-    pub(crate) capacity: Gauge<u64>,
+    pub capacity: Gauge<u64>,
 }
 
-/// Successfully dequeued control messages and current queue state.
+/// Successfully dequeued control messages.
 #[metric_set(name = "channel.receiver")]
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ControlChannelReceiverMetrics {
     /// Control messages successfully dequeued from the channel.
     #[metric(unit = "{message}")]
     pub(crate) messages: Counter<u64>,
-    /// Current number of control messages buffered in the channel.
-    #[metric(unit = "{message}")]
-    pub(crate) queue_depth: Gauge<u64>,
-    /// Configured maximum number of buffered control messages.
-    #[metric(unit = "{message}")]
-    pub(crate) capacity: Gauge<u64>,
 }
 
 /// Ack/nack metrics for input messages, owned exclusively by the runtime control manager.
@@ -248,8 +274,15 @@ pub struct NodeOutputSizeMetrics {
     pub size: Counter<u64>,
 }
 
-pub(crate) fn control_channel_id(name: &str) -> Cow<'static, str> {
-    format!("{}:{}", name, ChannelKind::Control.as_str()).into()
+/// Returns the id of the control channel of a node.
+pub(crate) fn node_control_channel_id(node_id: &str) -> String {
+    format!("node:{node_id}:{}", ChannelKind::Control.as_str())
+}
+
+/// Returns the id of the control channel of an extension, which may have the same name as
+/// a node.
+pub(crate) fn extension_control_channel_id(extension_id: &str) -> String {
+    format!("extension:{extension_id}:{}", ChannelKind::Control.as_str())
 }
 
 pub(crate) struct PdataChannelSenderMetricSets {
@@ -258,6 +291,16 @@ pub(crate) struct PdataChannelSenderMetricSets {
 }
 
 impl PdataChannelSenderMetricSets {
+    pub(crate) fn register(
+        registrar: &impl MetricSetRegistrar,
+        port: &ChannelPortAttributes,
+    ) -> Self {
+        Self {
+            messages: ChannelSenderMetrics::register(registrar, port),
+            failures: ChannelSenderFailureMetrics::register(registrar, port),
+        }
+    }
+
     pub(crate) fn metric_set_keys(&self) -> [MetricSetKey; 2] {
         [
             self.messages.metric_set_key(),
@@ -271,19 +314,24 @@ pub(crate) struct ControlChannelSenderMetricSets {
     pub(crate) failures: MeasurementMetricSet<ControlChannelSenderFailureMetrics>,
 }
 
-pub(crate) struct PdataChannelReceiverMetricSets {
-    pub(crate) messages: MeasurementMetricSet<ChannelReceiverMetrics>,
-    pub(crate) state: MetricSet<ChannelReceiverStateMetrics>,
+/// Every metric set of a control channel.
+pub(crate) struct ControlChannelMetricSets {
+    pub(crate) sender: ControlChannelSenderMetricSets,
+    pub(crate) receiver: MetricSet<ControlChannelReceiverMetrics>,
+    pub(crate) queue: MetricSet<ChannelQueueMetrics>,
 }
 
-impl PdataChannelReceiverMetricSets {
-    pub(crate) fn metric_set_keys(&self) -> [MetricSetKey; 2] {
-        [self.messages.metric_set_key(), self.state.metric_set_key()]
+impl ControlChannelMetricSets {
+    pub(crate) fn register(registrar: &impl MetricSetRegistrar) -> Self {
+        Self {
+            sender: ControlChannelSenderMetricSets {
+                messages: ControlChannelSenderMetrics::register(registrar),
+                failures: ControlChannelSenderFailureMetrics::register(registrar),
+            },
+            receiver: ControlChannelReceiverMetrics::register(registrar),
+            queue: ChannelQueueMetrics::register(registrar),
+        }
     }
-}
-
-pub(crate) struct ControlChannelReceiverMetricSets {
-    pub(crate) metrics: MetricSet<ControlChannelReceiverMetrics>,
 }
 
 pub(crate) enum ChannelSenderMetricSets {
@@ -292,8 +340,8 @@ pub(crate) enum ChannelSenderMetricSets {
 }
 
 pub(crate) enum ChannelReceiverMetricSets {
-    Pdata(PdataChannelReceiverMetricSets),
-    Control(ControlChannelReceiverMetricSets),
+    Pdata(MeasurementMetricSet<ChannelReceiverMetrics>),
+    Control(MetricSet<ControlChannelReceiverMetrics>),
 }
 
 pub(crate) struct ChannelSenderMetricsState {
@@ -407,6 +455,9 @@ pub(crate) trait ChannelQueueDepth: Clone {
     fn record_send(&self);
     fn record_receive(&self);
     fn current(&self) -> u64;
+    fn metrics_handle(state: ChannelQueueMetricsState<Self>) -> ChannelMetricsHandle
+    where
+        Self: Sized;
 }
 
 #[derive(Clone, Default)]
@@ -423,6 +474,10 @@ impl ChannelQueueDepth for LocalChannelQueueDepth {
 
     fn current(&self) -> u64 {
         self.0.get().max(0) as u64
+    }
+
+    fn metrics_handle(state: ChannelQueueMetricsState<Self>) -> ChannelMetricsHandle {
+        ChannelMetricsHandle::LocalQueue(Rc::new(RefCell::new(state)))
     }
 }
 
@@ -441,17 +496,64 @@ impl ChannelQueueDepth for SharedChannelQueueDepth {
     fn current(&self) -> u64 {
         self.0.load(Ordering::Relaxed).max(0) as u64
     }
+
+    fn metrics_handle(state: ChannelQueueMetricsState<Self>) -> ChannelMetricsHandle {
+        ChannelMetricsHandle::SharedQueue(Rc::new(RefCell::new(state)))
+    }
 }
 
-pub(crate) struct ChannelReceiverMetricsState<Q> {
+pub(crate) struct ChannelReceiverMetricsState {
     metrics: ChannelReceiverMetricSets,
+}
+
+impl ChannelReceiverMetricsState {
+    pub(crate) const fn new(metrics: ChannelReceiverMetricSets) -> Self {
+        Self { metrics }
+    }
+
+    #[inline]
+    pub(crate) fn record_recv_ok(&mut self, signal: Option<SignalType>) {
+        match &mut self.metrics {
+            ChannelReceiverMetricSets::Pdata(metrics) => {
+                if let Some(signal) = signal {
+                    metrics.with(SignalAttributes { signal }).messages.inc();
+                }
+            }
+            ChannelReceiverMetricSets::Control(metrics) => metrics.messages.inc(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn report(
+        &mut self,
+        metrics_reporter: &mut MetricsReporter,
+    ) -> Result<(), TelemetryError> {
+        match &mut self.metrics {
+            ChannelReceiverMetricSets::Pdata(metrics) => {
+                metrics_reporter.report_measurement(metrics)
+            }
+            ChannelReceiverMetricSets::Control(metrics) => metrics_reporter.report(metrics),
+        }
+    }
+
+    fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
+        match &mut self.metrics {
+            ChannelReceiverMetricSets::Pdata(metrics) => metrics.terminal_snapshots(),
+            ChannelReceiverMetricSets::Control(metrics) => metrics.terminal_snapshots(),
+        }
+    }
+}
+
+/// Reports the state of one queue, independently of the endpoints that use it.
+pub(crate) struct ChannelQueueMetricsState<Q> {
+    metrics: MetricSet<ChannelQueueMetrics>,
     capacity: u64,
     queue_depth: Q,
 }
 
-impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
+impl<Q: ChannelQueueDepth> ChannelQueueMetricsState<Q> {
     pub(crate) const fn new(
-        metrics: ChannelReceiverMetricSets,
+        metrics: MetricSet<ChannelQueueMetrics>,
         capacity: u64,
         queue_depth: Q,
     ) -> Self {
@@ -462,72 +564,28 @@ impl<Q: ChannelQueueDepth> ChannelReceiverMetricsState<Q> {
         }
     }
 
-    #[inline]
-    pub(crate) fn record_recv_ok(&mut self, signal: Option<SignalType>) {
-        match &mut self.metrics {
-            ChannelReceiverMetricSets::Pdata(metrics) => {
-                if let Some(signal) = signal {
-                    metrics
-                        .messages
-                        .with(SignalAttributes { signal })
-                        .messages
-                        .inc();
-                }
-            }
-            ChannelReceiverMetricSets::Control(metrics) => metrics.metrics.messages.inc(),
-        }
+    fn update(&mut self) {
+        self.metrics
+            .queue_depth
+            .set(self.queue_depth.current().min(self.capacity));
+        self.metrics.capacity.set(self.capacity);
     }
 
-    fn update_state_metrics(&mut self) {
-        let queue_depth = self.queue_depth.current().min(self.capacity);
-        match &mut self.metrics {
-            ChannelReceiverMetricSets::Pdata(metrics) => {
-                metrics.state.queue_depth.set(queue_depth);
-                metrics.state.capacity.set(self.capacity);
-            }
-            ChannelReceiverMetricSets::Control(metrics) => {
-                metrics.metrics.queue_depth.set(queue_depth);
-                metrics.metrics.capacity.set(self.capacity);
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn report(
-        &mut self,
-        metrics_reporter: &mut MetricsReporter,
-    ) -> Result<(), TelemetryError> {
-        self.update_state_metrics();
-        match &mut self.metrics {
-            ChannelReceiverMetricSets::Pdata(metrics) => {
-                metrics_reporter.report_measurement(&mut metrics.messages)?;
-                metrics_reporter.report(&mut metrics.state)
-            }
-            ChannelReceiverMetricSets::Control(metrics) => {
-                metrics_reporter.report(&mut metrics.metrics)
-            }
-        }
+    fn report(&mut self, metrics_reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
+        self.update();
+        metrics_reporter.report(&mut self.metrics)
     }
 
     fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
-        self.update_state_metrics();
-        match &mut self.metrics {
-            ChannelReceiverMetricSets::Pdata(metrics) => {
-                let mut snapshots = metrics.messages.terminal_snapshots();
-                snapshots.extend(metrics.state.terminal_snapshots());
-                snapshots
-            }
-            ChannelReceiverMetricSets::Control(metrics) => metrics.metrics.terminal_snapshots(),
-        }
+        self.update();
+        self.metrics.terminal_snapshots()
     }
 }
 
 pub(crate) type LocalChannelSenderMetricsHandle = Rc<RefCell<ChannelSenderMetricsState>>;
-pub(crate) type LocalChannelReceiverMetricsHandle =
-    Rc<RefCell<ChannelReceiverMetricsState<LocalChannelQueueDepth>>>;
+pub(crate) type LocalChannelReceiverMetricsHandle = Rc<RefCell<ChannelReceiverMetricsState>>;
 pub(crate) type SharedChannelSenderMetricsHandle = Arc<Mutex<ChannelSenderMetricsState>>;
-pub(crate) type SharedChannelReceiverMetricsHandle =
-    Arc<Mutex<ChannelReceiverMetricsState<SharedChannelQueueDepth>>>;
+pub(crate) type SharedChannelReceiverMetricsHandle = Arc<Mutex<ChannelReceiverMetricsState>>;
 
 #[derive(Clone)]
 pub(crate) enum ChannelMetricsHandle {
@@ -535,6 +593,8 @@ pub(crate) enum ChannelMetricsHandle {
     SharedSender(SharedChannelSenderMetricsHandle),
     LocalReceiver(LocalChannelReceiverMetricsHandle),
     SharedReceiver(SharedChannelReceiverMetricsHandle),
+    LocalQueue(Rc<RefCell<ChannelQueueMetricsState<LocalChannelQueueDepth>>>),
+    SharedQueue(Rc<RefCell<ChannelQueueMetricsState<SharedChannelQueueDepth>>>),
 }
 
 impl ChannelMetricsHandle {
@@ -560,6 +620,8 @@ impl ChannelMetricsHandle {
                 Ok(mut metrics) => metrics.report(metrics_reporter),
                 Err(_) => Ok(()),
             },
+            ChannelMetricsHandle::LocalQueue(queue) => queue.borrow_mut().report(metrics_reporter),
+            ChannelMetricsHandle::SharedQueue(queue) => queue.borrow_mut().report(metrics_reporter),
         }
     }
 
@@ -577,6 +639,8 @@ impl ChannelMetricsHandle {
             ChannelMetricsHandle::SharedReceiver(metrics) => metrics
                 .try_lock()
                 .map_or_else(|_| Vec::new(), |mut metrics| metrics.terminal_snapshots()),
+            ChannelMetricsHandle::LocalQueue(queue) => queue.borrow_mut().terminal_snapshots(),
+            ChannelMetricsHandle::SharedQueue(queue) => queue.borrow_mut().terminal_snapshots(),
         }
     }
 }
@@ -591,6 +655,20 @@ impl ChannelMetricsRegistry {
         self.handles.push(handle);
     }
 
+    /// Reports the state of a queue for as long as the registered handles are reported.
+    pub(crate) fn register_queue<Q: ChannelQueueDepth>(
+        &mut self,
+        metrics: MetricSet<ChannelQueueMetrics>,
+        capacity: u64,
+        queue_depth: Q,
+    ) {
+        self.register(Q::metrics_handle(ChannelQueueMetricsState::new(
+            metrics,
+            capacity,
+            queue_depth,
+        )));
+    }
+
     pub(crate) fn into_handles(self) -> Vec<ChannelMetricsHandle> {
         self.handles
     }
@@ -600,13 +678,11 @@ impl ChannelMetricsRegistry {
 mod tests {
     use super::*;
     use crate::attributes::{ChannelImplementation, ChannelMode, ChannelType};
-    use crate::context::{ControllerContext, PipelineContext};
+    use crate::context::PipelineContext;
     use crate::local::message::{LocalReceiver, LocalSender};
     use otel_arrow_dfe_channel::error::{RecvError, SendError};
     use otel_arrow_dfe_channel::mpsc;
-    use otel_arrow_dfe_config::node::NodeKind;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-    use std::collections::HashMap;
+    use otel_arrow_dfe_telemetry::registry::EntityKey;
 
     #[derive(Debug)]
     struct TestMessage {
@@ -617,37 +693,38 @@ mod tests {
         Some(message.signal)
     }
 
-    fn test_context() -> PipelineContext {
-        let telemetry_registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(telemetry_registry);
-        controller_ctx
-            .pipeline_context_with("grp".into(), "pipe".into(), 0, 1, 0)
-            .with_node_context(
-                "node".into(),
-                "urn:test:receiver:example".into(),
-                NodeKind::Receiver,
-                HashMap::new(),
-            )
+    /// Scenario: a node and an extension have the same name, or a node is named after the
+    /// prefix of an extension's control channel.
+    /// Guarantees: the control channel of a node never has the id of an extension's one.
+    #[test]
+    fn control_channel_ids_of_nodes_and_extensions_differ() {
+        assert_eq!(node_control_channel_id("auth"), "node:auth:control");
+        assert_eq!(
+            node_control_channel_id("extension:auth"),
+            "node:extension:auth:control"
+        );
+        assert_eq!(
+            extension_control_channel_id("auth"),
+            "extension:auth:control"
+        );
     }
 
-    fn pdata_sender_metrics(
-        pipeline_ctx: &PipelineContext,
-        entity_key: otel_arrow_dfe_telemetry::registry::EntityKey,
-    ) -> ChannelSenderMetricSets {
-        ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets {
-            messages: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
-            failures: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
-        })
+    fn test_channel() -> (PipelineContext, EntityKey) {
+        let (context, _registry) = crate::testing::test_pipeline_ctx();
+        let channel = crate::testing::register_test_channel(
+            &context,
+            ChannelMode::Local,
+            ChannelType::Mpsc,
+            ChannelImplementation::Internal,
+        );
+        (context, channel)
     }
 
-    fn pdata_receiver_metrics(
-        pipeline_ctx: &PipelineContext,
-        entity_key: otel_arrow_dfe_telemetry::registry::EntityKey,
-    ) -> ChannelReceiverMetricSets {
-        ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
-            messages: pipeline_ctx.register_measurement_metric_set_for_entity(entity_key),
-            state: pipeline_ctx.register_metric_set_for_entity(entity_key),
-        })
+    fn test_port(node_id: &str, port_id: &str) -> ChannelPortAttributes {
+        ChannelPortAttributes {
+            node_id: node_id.into(),
+            port_id: port_id.into(),
+        }
     }
 
     fn take_local_sender_handle(
@@ -678,22 +755,18 @@ mod tests {
     /// Guarantees: Send outcomes and failure categories remain isolated by bounded signal buckets.
     #[test]
     fn channel_sender_metrics_record_send_outcomes() {
-        let pipeline_ctx = test_context();
+        let (context, channel) = test_channel();
+        let registrar = context.metric_set_registrar_for_entity(channel);
         let mut registry = ChannelMetricsRegistry::default();
         let (sender, receiver) = mpsc::Channel::new(1);
-        let channel_entity_key = pipeline_ctx.register_node_channel_entity(
-            "test:sender".into(),
-            "out".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
         let queue_depth = LocalChannelQueueDepth::default();
         let sender = LocalSender::mpsc_with_metrics(
             sender,
             &mut registry,
-            pdata_sender_metrics(&pipeline_ctx, channel_entity_key),
+            ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets::register(
+                &registrar,
+                &test_port("source", "out"),
+            )),
             queue_depth,
             Some(test_signal),
         );
@@ -783,40 +856,36 @@ mod tests {
     /// Guarantees: Only dequeued messages are counted and queue state reports depth and capacity.
     #[test]
     fn channel_receiver_metrics_record_messages_and_queue_state() {
-        let pipeline_ctx = test_context();
+        let (context, channel) = test_channel();
+        let registrar = context.metric_set_registrar_for_entity(channel);
         let mut registry = ChannelMetricsRegistry::default();
         let (sender, receiver) = mpsc::Channel::new(1);
-        let sender_entity_key = pipeline_ctx.register_node_channel_entity(
-            "receiver:test".into(),
-            "out".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        let receiver_entity_key = pipeline_ctx.register_node_channel_entity(
-            "receiver:test".into(),
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
         let queue_depth = LocalChannelQueueDepth::default();
         let sender = LocalSender::mpsc_with_metrics(
             sender,
             &mut registry,
-            pdata_sender_metrics(&pipeline_ctx, sender_entity_key),
+            ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets::register(
+                &registrar,
+                &test_port("source", "out"),
+            )),
             queue_depth.clone(),
             Some(test_signal),
         );
         let mut receiver = LocalReceiver::mpsc_with_metrics(
             receiver,
             &mut registry,
-            pdata_receiver_metrics(&pipeline_ctx, receiver_entity_key),
+            ChannelReceiverMetricSets::Pdata(ChannelReceiverMetrics::register(
+                &registrar,
+                &test_port("destination", "input"),
+            )),
+            queue_depth.clone(),
+            Some(test_signal),
+        );
+
+        let mut queue = ChannelQueueMetricsState::new(
+            ChannelQueueMetrics::register(&registrar),
             1,
             queue_depth,
-            Some(test_signal),
         );
 
         assert!(matches!(receiver.try_recv(), Err(RecvError::Empty)));
@@ -828,15 +897,9 @@ mod tests {
 
         let handles = registry.into_handles();
         let receiver_handle = take_local_receiver_handle(&handles);
-        {
-            let mut metrics = receiver_handle.borrow_mut();
-            metrics.update_state_metrics();
-            let ChannelReceiverMetricSets::Pdata(metrics) = &metrics.metrics else {
-                panic!("expected pdata receiver metrics");
-            };
-            assert_eq!(metrics.state.queue_depth.get(), 1);
-            assert_eq!(metrics.state.capacity.get(), 1);
-        }
+        queue.update();
+        assert_eq!(queue.metrics.queue_depth.get(), 1);
+        assert_eq!(queue.metrics.capacity.get(), 1);
 
         let received = receiver.try_recv().unwrap();
         assert_eq!(received.signal, SignalType::Logs);
@@ -849,7 +912,6 @@ mod tests {
         };
         assert_eq!(
             metrics
-                .messages
                 .get(SignalAttributes {
                     signal: SignalType::Logs,
                 })

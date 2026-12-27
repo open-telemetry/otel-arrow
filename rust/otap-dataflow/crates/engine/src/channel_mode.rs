@@ -19,10 +19,8 @@ use crate::attributes::{
 };
 use crate::channel_metrics::{
     ChannelMetricsRegistry, ChannelQueueDepth, ChannelReceiverMetricSets, ChannelSenderMetricSets,
-    ControlChannelReceiverMetricSets, ControlChannelReceiverMetrics,
-    ControlChannelSenderFailureMetrics, ControlChannelSenderMetricSets,
-    ControlChannelSenderMetrics, LocalChannelQueueDepth, SharedChannelQueueDepth,
-    control_channel_id,
+    ControlChannelMetricSets, ExtensionChannelAttributes, LocalChannelQueueDepth,
+    SharedChannelQueueDepth, node_control_channel_id,
 };
 use crate::context::{ExtensionContext, PipelineContext};
 use crate::entity_context::{EntityTelemetryHandle, current_node_telemetry_handle};
@@ -75,12 +73,11 @@ pub(crate) trait ChannelMode {
     ) -> Self::ControlSender<T>;
 
     /// Attach metrics to a receiver and register it with the channel metrics registry.
-    /// Returns the wrapped receiver that records receive outcomes and capacity.
+    /// Returns the wrapped receiver that records receive outcomes.
     fn attach_receiver_metrics<T>(
         receiver: Self::InnerReceiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: Self::QueueDepth,
     ) -> Self::ControlReceiver<T>;
 }
@@ -131,17 +128,9 @@ impl ChannelMode for LocalMode {
         receiver: Self::InnerReceiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: Self::QueueDepth,
     ) -> Self::ControlReceiver<T> {
-        LocalReceiver::mpsc_with_metrics(
-            receiver,
-            channel_metrics,
-            metrics,
-            capacity,
-            queue_depth,
-            None,
-        )
+        LocalReceiver::mpsc_with_metrics(receiver, channel_metrics, metrics, queue_depth, None)
     }
 }
 
@@ -188,23 +177,15 @@ impl ChannelMode for SharedMode {
         receiver: Self::InnerReceiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: Self::QueueDepth,
     ) -> Self::ControlReceiver<T> {
-        SharedReceiver::mpsc_with_metrics(
-            receiver,
-            channel_metrics,
-            metrics,
-            capacity,
-            queue_depth,
-            None,
-        )
+        SharedReceiver::mpsc_with_metrics(receiver, channel_metrics, metrics, queue_depth, None)
     }
 }
 
 /// Wraps a node-hosted control channel with metrics if enabled.
 ///
-/// Registers the channel as a node-scoped entity and tracks it on the
+/// Registers the channel entity, whose destination is the node, and tracks it on the
 /// ambient node telemetry handle so it is cleaned up with the node.
 pub(crate) fn wrap_node_control_channel_metrics<M, Msg>(
     name: &str,
@@ -225,38 +206,27 @@ where
         control_sender,
         control_receiver,
         || {
-            let key = pipeline_ctx.register_node_channel_entity(
-                control_channel_id(name),
-                "input".into(),
+            let telemetry = current_node_telemetry_handle();
+            let key = pipeline_ctx.register_channel_entity(
+                node_control_channel_id(name),
                 ChannelKind::Control,
                 M::CHANNEL_MODE,
                 ChannelType::Mpsc,
                 M::CHANNEL_IMPL,
+                telemetry
+                    .iter()
+                    .map(|telemetry| telemetry.entity_key())
+                    .collect(),
             );
-            if let Some(telemetry) = current_node_telemetry_handle() {
-                telemetry.set_control_channel_key(key);
+            if let Some(telemetry) = telemetry {
+                telemetry.track_entity(key);
             }
             key
         },
-        // Node version: tracking is handled inside
-        // `PipelineContext::register_metric_set_for_entity` via ambient
-        // `current_node_telemetry_handle()`.
-        |channel_entity_key| {
-            (
-                ControlChannelSenderMetricSets {
-                    messages: pipeline_ctx
-                        .register_measurement_metric_set_for_entity::<ControlChannelSenderMetrics>(
-                            channel_entity_key,
-                        ),
-                    failures: pipeline_ctx.register_measurement_metric_set_for_entity::<
-                        ControlChannelSenderFailureMetrics,
-                    >(channel_entity_key),
-                },
-                ControlChannelReceiverMetricSets {
-                    metrics: pipeline_ctx.register_metric_set_for_entity::<
-                        ControlChannelReceiverMetrics,
-                    >(channel_entity_key),
-                },
+        // The registrar tracks the metric sets on the ambient node telemetry handle.
+        |channel| {
+            ControlChannelMetricSets::register(
+                &pipeline_ctx.metric_set_registrar_for_entity(channel),
             )
         },
     )
@@ -264,7 +234,7 @@ where
 
 /// Wraps an extension-hosted control channel with metrics if enabled.
 ///
-/// Registers the channel as an extension-scoped entity and tracks both the
+/// Registers the channel entity and tracks both the
 /// entity and the attached metric sets on the provided extension entity handle
 /// so everything is cleaned up with the extension.
 pub(crate) fn wrap_extension_control_channel_metrics<M, Msg>(
@@ -288,31 +258,22 @@ where
         control_sender,
         control_receiver,
         || {
-            let key = ext_ctx.register_extension_channel_entity(
-                extension_id.clone(),
-                variant,
-                control_channel_id(extension_id.as_ref()),
+            let key = ext_ctx.register_control_channel_entity(
+                extension_id.as_ref(),
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
             );
             entity_handle.track_entity(key);
             key
         },
-        |channel_entity_key| {
-            (
-                ControlChannelSenderMetricSets {
-                    messages: entity_handle.register_measurement_metric_set_for_entity::<
-                        ControlChannelSenderMetrics,
-                    >(channel_entity_key),
-                    failures: entity_handle.register_measurement_metric_set_for_entity::<
-                        ControlChannelSenderFailureMetrics,
-                    >(channel_entity_key),
-                },
-                ControlChannelReceiverMetricSets {
-                    metrics: entity_handle.register_metric_set_for_entity::<
-                        ControlChannelReceiverMetrics,
-                    >(channel_entity_key),
-                },
+        |channel| {
+            ControlChannelMetricSets::register(
+                &entity_handle
+                    .metric_set_registrar_for_entity(channel)
+                    .with_registration_attributes(&ExtensionChannelAttributes {
+                        extension_id: extension_id.to_string(),
+                        variant,
+                    }),
             )
         },
     )
@@ -329,12 +290,7 @@ fn wrap_control_channel_metrics_inner<M, Msg>(
     control_sender: M::ControlSender<Msg>,
     control_receiver: M::ControlReceiver<Msg>,
     register_channel: impl FnOnce() -> EntityKey,
-    register_metrics: impl FnOnce(
-        EntityKey,
-    ) -> (
-        ControlChannelSenderMetricSets,
-        ControlChannelReceiverMetricSets,
-    ),
+    register_metrics: impl FnOnce(EntityKey) -> ControlChannelMetricSets,
 ) -> (M::ControlSender<Msg>, M::ControlReceiver<Msg>)
 where
     M: ChannelMode,
@@ -345,20 +301,20 @@ where
         (Ok(sender), Ok(receiver)) => {
             let channel_entity_key = register_channel();
             if channel_metrics_enabled {
-                let (sender_metrics, receiver_metrics) = register_metrics(channel_entity_key);
+                let metrics = register_metrics(channel_entity_key);
                 let queue_depth = M::QueueDepth::default();
+                channel_metrics.register_queue(metrics.queue, capacity, queue_depth.clone());
                 (
                     M::attach_sender_metrics(
                         sender,
                         channel_metrics,
-                        ChannelSenderMetricSets::Control(sender_metrics),
+                        ChannelSenderMetricSets::Control(metrics.sender),
                         queue_depth.clone(),
                     ),
                     M::attach_receiver_metrics(
                         receiver,
                         channel_metrics,
-                        ChannelReceiverMetricSets::Control(receiver_metrics),
-                        capacity,
+                        ChannelReceiverMetricSets::Control(metrics.receiver),
                         queue_depth,
                     ),
                 )

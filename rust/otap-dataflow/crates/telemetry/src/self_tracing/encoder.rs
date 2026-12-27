@@ -1250,7 +1250,7 @@ mod tests {
         }],
     };
 
-    /// Mirrors engine::CustomAttributeSet: a single "custom" field of type Map.
+    /// A single "custom" field of type Map, like the user-defined attributes of a node scope.
     #[derive(Debug)]
     struct TestMapAttributes {
         values: Vec<AttributeValue>,

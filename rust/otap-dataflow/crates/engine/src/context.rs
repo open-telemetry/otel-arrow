@@ -5,14 +5,14 @@
 
 use crate::Interests;
 use crate::attributes::{
-    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, CustomAttributeSet,
-    EngineAttributeSet, ExtensionAttributeSet, ExtensionChannelAttributeSet,
-    ExtensionScopeAttributeSet, NodeAttributeSet, NodeChannelAttributeSet,
-    NodeWithCustomChannelAttributeSet, PipelineAttributeSet, config_map_to_telemetry,
+    ChannelImplementation, ChannelKind, ChannelMode, ChannelType, EngineAttributeSet,
+    ExtensionAttributeSet, ExtensionScopeAttributeSet, PipelineAttributeSet,
+    config_map_to_telemetry,
 };
 pub use crate::attributes::{PortAttributes, TopicAttributes};
+use crate::channel_metrics::extension_control_channel_id;
 use crate::entities::{
-    Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineInstance,
+    Channel, Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineInstance,
 };
 pub use crate::entity_context::ExtensionTelemetryHandle;
 use crate::entity_context::{
@@ -34,7 +34,7 @@ use otel_arrow_dfe_telemetry::InternalTelemetrySettings;
 use otel_arrow_dfe_telemetry::attributes::{
     AttributeSetHandler, AttributeValue, CapturedAttributes,
 };
-use otel_arrow_dfe_telemetry::entity::ScopeAttribute;
+use otel_arrow_dfe_telemetry::entity::{Entity, ScopeAttribute};
 use otel_arrow_dfe_telemetry::metrics::MetricSetRegistrar;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
@@ -249,17 +249,43 @@ pub struct PipelineContext {
 
 /// Registrar that binds generated metric-set registration to an entity.
 ///
-/// Channel-owned metric sets use this when their scope is an input or output
-/// channel rather than the node entity selected by [`PipelineContext`] itself.
+/// Channel-owned metric sets use this when their scope is a channel rather than the node
+/// entity selected by [`PipelineContext`] itself.
 #[derive(Clone)]
 pub struct EntityMetricSetRegistrar<'a> {
-    pipeline_context: &'a PipelineContext,
-    /// The node entity selected by the context if `None`.
-    entity_key: Option<EntityKey>,
+    target: RegistrarTarget<'a>,
     attributes: CapturedAttributes,
 }
 
-impl EntityMetricSetRegistrar<'_> {
+#[derive(Clone, Copy)]
+enum RegistrarTarget<'a> {
+    /// The node entity selected by the context.
+    CurrentNode(&'a PipelineContext),
+    Entity {
+        registry: &'a TelemetryRegistryHandle,
+        key: EntityKey,
+        /// Releases the metric sets. The current node does it if `None`.
+        telemetry: Option<&'a EntityTelemetryHandle>,
+    },
+}
+
+impl<'a> EntityMetricSetRegistrar<'a> {
+    /// Creates a registrar for an entity whose metric sets are released with `telemetry`.
+    pub(crate) const fn tracked(
+        registry: &'a TelemetryRegistryHandle,
+        key: EntityKey,
+        telemetry: &'a EntityTelemetryHandle,
+    ) -> Self {
+        Self {
+            target: RegistrarTarget::Entity {
+                registry,
+                key,
+                telemetry: Some(telemetry),
+            },
+            attributes: CapturedAttributes::new(),
+        }
+    }
+
     /// Adds registration attributes to every metric set registered through the
     /// returned registrar, in addition to the metric set's own ones.
     ///
@@ -267,8 +293,12 @@ impl EntityMetricSetRegistrar<'_> {
     /// Declare attributes that always apply on the metric set instead. On a typed
     /// entity, a key must not repeat a scope attribute or another attribute of the
     /// metric set.
+    ///
+    /// Pass a struct literal, or name the type as in `with_registration_attributes::<Topic>(topic)`.
+    /// The semantic convention check reads the type from the source, and finds the calls by
+    /// the name of this method, which no other type may use.
     #[must_use]
-    pub fn with_attributes(mut self, attrs: &impl AttributeSetHandler) -> Self {
+    pub fn with_registration_attributes<A: AttributeSetHandler>(mut self, attrs: &A) -> Self {
         self.attributes = self.attributes.with(attrs);
         self
     }
@@ -278,17 +308,20 @@ impl EntityMetricSetRegistrar<'_> {
         for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
         metric_set_key: impl FnOnce(&R) -> MetricSetKey,
     ) -> R {
-        let Some(entity_key) = self.entity_key else {
-            return self
-                .pipeline_context
-                .register_scoped_metrics(for_entity, metric_set_key);
+        let (registry, key, telemetry) = match self.target {
+            RegistrarTarget::CurrentNode(context) => {
+                return context.register_scoped_metrics(for_entity, metric_set_key);
+            }
+            RegistrarTarget::Entity {
+                registry,
+                key,
+                telemetry,
+            } => (registry, key, telemetry),
         };
-        let handle = &self
-            .pipeline_context
-            .controller_context
-            .telemetry_registry_handle;
-        let metrics = for_entity(handle, entity_key);
-        if let Some(telemetry) = current_node_telemetry_handle() {
+        let metrics = for_entity(registry, key);
+        if let Some(telemetry) = telemetry {
+            telemetry.track_metric_set(metric_set_key(&metrics));
+        } else if let Some(telemetry) = current_node_telemetry_handle() {
             telemetry.track_metric_set(metric_set_key(&metrics));
         }
         metrics
@@ -777,8 +810,7 @@ impl PipelineContext {
     #[must_use]
     pub const fn metric_set_registrar(&self) -> EntityMetricSetRegistrar<'_> {
         EntityMetricSetRegistrar {
-            pipeline_context: self,
-            entity_key: None,
+            target: RegistrarTarget::CurrentNode(self),
             attributes: CapturedAttributes::new(),
         }
     }
@@ -790,8 +822,11 @@ impl PipelineContext {
         entity_key: EntityKey,
     ) -> EntityMetricSetRegistrar<'_> {
         EntityMetricSetRegistrar {
-            pipeline_context: self,
-            entity_key: Some(entity_key),
+            target: RegistrarTarget::Entity {
+                registry: &self.controller_context.telemetry_registry_handle,
+                key: entity_key,
+                telemetry: None,
+            },
             attributes: CapturedAttributes::new(),
         }
     }
@@ -876,6 +911,7 @@ impl PipelineContext {
         ExtensionContext::new(
             self.controller_context.clone(),
             ExtensionScopeAttributeSet::pipeline(self.pipeline_attribute_set()),
+            self.instance_entities.map(|entities| entities.instance),
         )
     }
 
@@ -885,14 +921,66 @@ impl PipelineContext {
     /// that the user configured for the node are in the `custom` map of its scope. The
     /// map is left out if there are none.
     ///
-    /// Tests often create nodes without launching an instance, so test builds register
-    /// an instance for the node if there is none. It is released with the node.
-    ///
     /// # Panics
     ///
     /// Panics in production builds if the instance is not registered.
     #[must_use]
     pub fn register_node_entity(&self) -> EntityKey {
+        let custom = (!self.node_telemetry_attrs.is_empty()).then(|| ScopeAttribute {
+            key: "custom",
+            brief: "Custom user-defined attributes",
+            value: AttributeValue::Map(config_map_to_telemetry(&self.node_telemetry_attrs)),
+        });
+        self.register_in_instance(
+            |pipeline_instance| Node {
+                id: self.node_id.to_string(),
+                urn: self.node_urn.to_string(),
+                kind: self.node_kind,
+                pipeline_instance,
+            },
+            custom.as_slice(),
+        )
+    }
+
+    /// Registers a `channel` entity as a part of this pipeline instance.
+    ///
+    /// Every call creates a new entity, which the caller has to release.
+    ///
+    /// # Panics
+    ///
+    /// Panics in production builds if the instance is not registered.
+    pub(crate) fn register_channel_entity(
+        &self,
+        id: String,
+        kind: ChannelKind,
+        mode: ChannelMode,
+        r#type: ChannelType,
+        r#impl: ChannelImplementation,
+        destinations: Vec<EntityKey>,
+    ) -> EntityKey {
+        self.register_in_instance(
+            |pipeline_instance| Channel {
+                id,
+                kind,
+                mode,
+                r#type,
+                r#impl,
+                pipeline_instance,
+                destinations,
+            },
+            &[],
+        )
+    }
+
+    /// Registers an entity that is a part of this pipeline instance.
+    ///
+    /// Tests often create nodes and channels without launching an instance, so test builds
+    /// register an instance for the entity if there is none. It is released with the entity.
+    fn register_in_instance<E: Entity>(
+        &self,
+        entity: impl FnOnce(EntityKey) -> E,
+        extra_scope: &[ScopeAttribute],
+    ) -> EntityKey {
         #[cfg(any(test, feature = "test-utils"))]
         let (instance, _test_instance) = match self.instance_entities {
             Some(entities) => (entities, None),
@@ -904,22 +992,9 @@ impl PipelineContext {
         #[cfg(not(any(test, feature = "test-utils")))]
         let instance = self.instance_entities();
 
-        let custom = (!self.node_telemetry_attrs.is_empty()).then(|| ScopeAttribute {
-            key: "custom",
-            brief: "Custom user-defined attributes",
-            value: AttributeValue::Map(config_map_to_telemetry(&self.node_telemetry_attrs)),
-        });
         self.controller_context
             .telemetry_registry_handle
-            .register_typed_entity(
-                Node {
-                    id: self.node_id.to_string(),
-                    urn: self.node_urn.to_string(),
-                    kind: self.node_kind,
-                    pipeline_instance: instance.instance,
-                },
-                custom.as_slice(),
-            )
+            .register_typed_entity(entity(instance.instance), extra_scope)
     }
 
     fn engine_attribute_set(&self) -> EngineAttributeSet {
@@ -937,72 +1012,6 @@ impl PipelineContext {
             pipeline_id: self.pipeline_context_params.pipeline_id.clone(),
             pipeline_group_id: self.pipeline_context_params.pipeline_group_id.clone(),
             deployment_generation: self.deployment_generation,
-        }
-    }
-
-    /// Returns the node attribute set for the current node context.
-    #[must_use]
-    fn node_attribute_set(&self) -> NodeAttributeSet {
-        NodeAttributeSet {
-            pipeline_attrs: self.pipeline_attribute_set(),
-            node_id: self.node_id.clone(),
-            node_urn: self.node_urn.clone().into(),
-            node_type: self.node_kind.into(),
-        }
-    }
-
-    /// Returns a channel attribute set tied to this node context.
-    #[must_use]
-    pub fn node_channel_attribute_set(
-        &self,
-        channel_id: Cow<'static, str>,
-        node_port: Cow<'static, str>,
-        channel_kind: ChannelKind,
-        channel_mode: ChannelMode,
-        channel_type: ChannelType,
-        channel_impl: ChannelImplementation,
-    ) -> NodeChannelAttributeSet {
-        NodeChannelAttributeSet {
-            node_attrs: self.node_attribute_set(),
-            node_port,
-            channel_id,
-            channel_kind,
-            channel_mode,
-            channel_type,
-            channel_impl,
-        }
-    }
-
-    /// Registers a node-scoped channel entity for the given channel attributes.
-    #[must_use]
-    pub fn register_node_channel_entity(
-        &self,
-        channel_id: Cow<'static, str>,
-        node_port: Cow<'static, str>,
-        channel_kind: ChannelKind,
-        channel_mode: ChannelMode,
-        channel_type: ChannelType,
-        channel_impl: ChannelImplementation,
-    ) -> EntityKey {
-        let attrs = self.node_channel_attribute_set(
-            channel_id,
-            node_port,
-            channel_kind,
-            channel_mode,
-            channel_type,
-            channel_impl,
-        );
-        let registry = &self.controller_context.telemetry_registry_handle;
-
-        if self.node_telemetry_attrs.is_empty() {
-            registry.register_entity(attrs)
-        } else {
-            registry.register_entity(NodeWithCustomChannelAttributeSet {
-                channel_attrs: attrs,
-                custom_attrs: CustomAttributeSet::new(config_map_to_telemetry(
-                    &self.node_telemetry_attrs,
-                )),
-            })
         }
     }
 
@@ -1164,10 +1173,14 @@ impl MetricSetRegistrar for PipelineContext {
 pub struct ExtensionContext {
     controller_context: ControllerContext,
     extension_scope: ExtensionScopeAttributeSet,
+    pipeline_instance: Option<EntityKey>,
 }
 
 impl ExtensionContext {
     /// Creates an `ExtensionContext` for the supplied host scope.
+    ///
+    /// `pipeline_instance` is the entity of the instance that hosts the extension. The
+    /// control channels of the extension are a part of it.
     ///
     /// # Panics (debug builds)
     ///
@@ -1176,6 +1189,7 @@ impl ExtensionContext {
     pub fn new(
         controller_context: ControllerContext,
         extension_scope: ExtensionScopeAttributeSet,
+        pipeline_instance: Option<EntityKey>,
     ) -> Self {
         debug_assert!(
             !extension_scope.kind.is_empty(),
@@ -1184,6 +1198,7 @@ impl ExtensionContext {
         Self {
             controller_context,
             extension_scope,
+            pipeline_instance,
         }
     }
 
@@ -1235,44 +1250,37 @@ impl ExtensionContext {
         ExtensionTelemetryHandle::new(variant, EntityTelemetryGuard::new(handle))
     }
 
-    /// Returns a channel attribute set tied to the given extension.
-    #[must_use]
-    pub fn extension_channel_attribute_set(
+    /// Registers the `channel` entity of an extension's control channel.
+    ///
+    /// Extensions are not typed entities yet, so the channel has no destination.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pipeline instance is not registered.
+    pub(crate) fn register_control_channel_entity(
         &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
-        channel_id: Cow<'static, str>,
-        channel_mode: ChannelMode,
-        channel_impl: ChannelImplementation,
-    ) -> ExtensionChannelAttributeSet {
-        ExtensionChannelAttributeSet {
-            extension_attrs: self.extension_attribute_set(extension_id, variant),
-            channel_id,
-            channel_mode,
-            channel_impl,
-        }
-    }
-
-    /// Registers an extension-scoped channel entity for the given attributes.
-    #[must_use]
-    pub fn register_extension_channel_entity(
-        &self,
-        extension_id: Cow<'static, str>,
-        variant: crate::extension::wrapper::ExtensionVariant,
-        channel_id: Cow<'static, str>,
-        channel_mode: ChannelMode,
-        channel_impl: ChannelImplementation,
+        extension_id: &str,
+        mode: ChannelMode,
+        r#impl: ChannelImplementation,
     ) -> EntityKey {
-        let attrs = self.extension_channel_attribute_set(
-            extension_id,
-            variant,
-            channel_id,
-            channel_mode,
-            channel_impl,
-        );
+        let pipeline_instance = self
+            .pipeline_instance
+            .expect("the pipeline instance has to be registered before its extensions");
+
         self.controller_context
             .telemetry_registry_handle
-            .register_entity(attrs)
+            .register_typed_entity(
+                Channel {
+                    id: extension_control_channel_id(extension_id),
+                    kind: ChannelKind::Control,
+                    mode,
+                    r#type: ChannelType::Mpsc,
+                    r#impl,
+                    pipeline_instance,
+                    destinations: Vec::new(),
+                },
+                &[],
+            )
     }
 
     /// Registers a metric set for the given entity key.
@@ -1482,68 +1490,6 @@ mod tests {
         )
     }
 
-    fn register_channel(ctx: &PipelineContext) -> EntityKey {
-        ctx.register_node_channel_entity(
-            Cow::Borrowed("channel-1"),
-            Cow::Borrowed("out"),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        )
-    }
-
-    /// Scenario: a node configured with `entity.extend.identity_attributes` registers a
-    /// channel endpoint entity.
-    /// Guarantees: the channel entity carries the configured custom attributes in addition to
-    /// the base channel attributes, so channel metrics keep the node's configured identity.
-    #[test]
-    fn register_node_channel_entity_includes_custom_attributes() {
-        let registry = TelemetryRegistryHandle::new();
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
-            "custom.identity.foo".to_string(),
-            TelemetryAttribute::new(AttributeValue::String("bar".to_string())),
-        );
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), custom);
-        let key = register_channel(&ctx);
-
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("channel entity registered");
-
-        assert_eq!(schema, "node.channel.custom.attrs");
-        assert!(
-            rendered.contains("custom={custom.identity.foo=bar}"),
-            "custom identity attributes missing from channel entity: {rendered}"
-        );
-        assert!(
-            rendered.contains("channel.id=channel-1") && rendered.contains("node.id=test-node"),
-            "base channel attributes must be preserved: {rendered}"
-        );
-    }
-
-    /// Scenario: a node with no `entity.extend.identity_attributes` registers a channel
-    /// endpoint entity.
-    /// Guarantees: the entity stays on the plain channel schema and emits no empty
-    /// `custom={}` attribute, keeping telemetry output clean for unconfigured nodes.
-    #[test]
-    fn register_node_channel_entity_omits_empty_custom_attributes() {
-        let registry = TelemetryRegistryHandle::new();
-        let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let key = register_channel(&ctx);
-
-        let (schema, rendered) = registry
-            .visit_entity(key, |a| (a.schema_name(), a.attributes_to_string()))
-            .expect("channel entity registered");
-
-        assert_eq!(schema, "node.channel.attrs");
-        assert!(
-            !rendered.contains("custom="),
-            "nodes without custom attributes must not emit a custom attribute: {rendered}"
-        );
-    }
-
     /// Scenario: two nodes of an instance are registered, one with custom attributes, and
     /// their guards are dropped one after the other.
     /// Guarantees: each is its own entity in the scope of the instance, the custom attributes
@@ -1592,13 +1538,13 @@ mod tests {
     }
 
     /// Scenario: metric sets with and without their own registration attributes are
-    /// registered on the current node through `with_attributes`, called twice, and one is
+    /// registered on the current node through `with_registration_attributes`, called twice, and one is
     /// registered without it.
     /// Guarantees: the added attributes and the set's own ones are all on the data points,
     /// only on the sets registered through that registrar, and node cleanup unregisters
     /// every set.
     #[test]
-    fn with_attributes_adds_to_the_registration_attributes_of_a_node() {
+    fn added_attributes_extend_the_registration_attributes_of_a_node() {
         use crate::entity_context::{
             NodeTelemetryGuard, NodeTelemetryHandle, with_node_telemetry_handle,
         };
@@ -1649,8 +1595,8 @@ mod tests {
         with_node_telemetry_handle(handle, || {
             let registrar = ctx
                 .metric_set_registrar()
-                .with_attributes(&Topic { topic: "t".into() })
-                .with_attributes(&Protocol {
+                .with_registration_attributes(&Topic { topic: "t".into() })
+                .with_registration_attributes(&Protocol {
                     protocol: "tcp".into(),
                 });
             assert_eq!(Plain::register(&registrar).entity_key(), node_entity);

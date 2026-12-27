@@ -15,8 +15,9 @@
 //! submodules.
 
 use crate::Interests;
-use crate::attributes::{ExtensionScopeAttributeSet, PipelineAttributeSet};
-use crate::context::{ControllerContext, ExtensionContext, PipelineContext};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::context::ExtensionContext;
+use crate::context::{ControllerContext, PipelineContext};
 use crate::control::NodeControlMsg;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::entities::{EntityOwner, InstanceOwner, Pipeline, PipelineGroup};
@@ -72,6 +73,24 @@ pub fn register_test_instance(context: &mut PipelineContext) -> InstanceOwner {
     context.register_instance(pipeline.key())
 }
 
+/// Registers a pdata channel that is connected to nothing.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn register_test_channel(
+    context: &PipelineContext,
+    mode: crate::attributes::ChannelMode,
+    r#type: crate::attributes::ChannelType,
+    r#impl: crate::attributes::ChannelImplementation,
+) -> otel_arrow_dfe_telemetry::registry::EntityKey {
+    context.register_channel_entity(
+        "test_channel".into(),
+        crate::attributes::ChannelKind::Pdata,
+        mode,
+        r#type,
+        r#impl,
+        Vec::new(),
+    )
+}
+
 /// Creates instrumented shared MPMC endpoints and a terminal metrics snapshot reader.
 ///
 /// Uses the production endpoint instrumentation with a test-local telemetry registry.
@@ -83,32 +102,41 @@ pub fn instrumented_shared_mpmc<T: crate::Unwindable>(
     crate::shared::message::SharedReceiver<T>,
     impl Fn() -> Vec<otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot>,
 ) {
-    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
+    use crate::attributes::{ChannelImplementation, ChannelMode, ChannelType};
     use crate::channel_metrics::{
-        ChannelMetricsRegistry, ChannelReceiverMetricSets, ChannelSenderMetricSets,
-        PdataChannelReceiverMetricSets, PdataChannelSenderMetricSets, SharedChannelQueueDepth,
+        ChannelMetricsRegistry, ChannelPortAttributes, ChannelQueueMetrics,
+        ChannelReceiverMetricSets, ChannelReceiverMetrics, ChannelSenderMetricSets,
+        PdataChannelSenderMetricSets, SharedChannelQueueDepth,
     };
     use crate::shared::message::{SharedReceiver, SharedSender};
 
     let (ctx, _registry) = test_pipeline_ctx();
-    let entity = ctx.register_node_channel_entity(
-        "test_shared".into(),
-        "output".into(),
-        ChannelKind::Pdata,
+    let channel = register_test_channel(
+        &ctx,
         ChannelMode::Shared,
         ChannelType::Mpmc,
         ChannelImplementation::Flume,
     );
-    let sender_metrics = ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets {
-        messages: ctx.register_measurement_metric_set_for_entity(entity),
-        failures: ctx.register_measurement_metric_set_for_entity(entity),
-    });
-    let receiver_metrics = ChannelReceiverMetricSets::Pdata(PdataChannelReceiverMetricSets {
-        messages: ctx.register_measurement_metric_set_for_entity(entity),
-        state: ctx.register_metric_set_for_entity(entity),
-    });
+    let registrar = ctx.metric_set_registrar_for_entity(channel);
+    let port = |node_id: &str, port_id: &str| ChannelPortAttributes {
+        node_id: node_id.into(),
+        port_id: port_id.into(),
+    };
+    let sender_metrics = ChannelSenderMetricSets::Pdata(PdataChannelSenderMetricSets::register(
+        &registrar,
+        &port("source", "output"),
+    ));
+    let receiver_metrics = ChannelReceiverMetricSets::Pdata(ChannelReceiverMetrics::register(
+        &registrar,
+        &port("destination", "input"),
+    ));
     let mut metrics = ChannelMetricsRegistry::default();
     let depth = SharedChannelQueueDepth::default();
+    metrics.register_queue(
+        ChannelQueueMetrics::register(&registrar),
+        capacity as u64,
+        depth.clone(),
+    );
     let (sender, receiver) = flume::bounded(capacity);
     let sender = SharedSender::mpmc_with_metrics(
         sender,
@@ -121,7 +149,6 @@ pub fn instrumented_shared_mpmc<T: crate::Unwindable>(
         receiver,
         &mut metrics,
         receiver_metrics,
-        capacity as u64,
         depth,
         Some(T::signal),
     );
@@ -271,16 +298,20 @@ pub fn single_node_test_context<PData: 'static + Clone + std::fmt::Debug>(
 
 /// Create a minimal [`ExtensionContext`] suitable for unit tests of the
 /// extension subsystem. Returns the context and the underlying registry.
+#[cfg(any(test, feature = "test-utils"))]
 #[must_use]
 pub fn test_extension_ctx() -> (ExtensionContext, TelemetryRegistryHandle) {
     let registry = TelemetryRegistryHandle::new();
-    let controller = ControllerContext::new(registry.clone());
-    let scope = ExtensionScopeAttributeSet::pipeline(PipelineAttributeSet {
-        pipeline_group_id: "test_group".into(),
-        pipeline_id: "test_pipeline".into(),
-        ..PipelineAttributeSet::default()
-    });
-    (ExtensionContext::new(controller, scope), registry)
+    let mut context = ControllerContext::new(registry.clone()).pipeline_context_with(
+        "test_group".into(),
+        "test_pipeline".into(),
+        0,
+        1,
+        0,
+    );
+    // The instance stays registered for as long as the registry exists.
+    std::mem::forget(register_test_instance(&mut context));
+    (context.extension_context(), registry)
 }
 
 /// Create a minimal extension effect handler for tests that run an extension directly.

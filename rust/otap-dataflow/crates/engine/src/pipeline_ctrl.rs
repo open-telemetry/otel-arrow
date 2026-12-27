@@ -1385,7 +1385,6 @@ impl<PData> RuntimeCtrlMsgManager<PData> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
     use crate::channel_metrics::{
         NodeCompletionMetrics, NodeInputItemMetrics, NodeInputMetrics, NodeOutputItemMetrics,
         NodeOutputMetrics,
@@ -2972,69 +2971,40 @@ mod tests {
 
         let registry = pipeline_context.metrics_registry();
 
-        let recv_out_key = pipeline_context.register_node_channel_entity(
-            "recv:out".into(),
-            "output".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        let proc_in_key = pipeline_context.register_node_channel_entity(
-            "proc:in".into(),
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        let proc_out_key = pipeline_context.register_node_channel_entity(
-            "proc:out".into(),
-            "output".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        let exp_in_key = pipeline_context.register_node_channel_entity(
-            "exp:in".into(),
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
+        let recv_key = pipeline_context.register_node_entity();
+        let proc_key = pipeline_context.register_node_entity();
+        let exp_key = pipeline_context.register_node_entity();
 
         let recv_output: MeasurementMetricSet<NodeOutputMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(recv_key);
         let recv_completion: MeasurementMetricSet<NodeCompletionMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(recv_key);
         let recv_output_items: MeasurementMetricSet<NodeOutputItemMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(recv_key);
         let recv_output_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(recv_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(recv_key);
         let proc_input: MeasurementMetricSet<NodeInputMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_completion: MeasurementMetricSet<NodeCompletionMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_input_items: MeasurementMetricSet<NodeInputItemMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_input_size: MeasurementMetricSet<NodeInputSizeMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_output: MeasurementMetricSet<NodeOutputMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_output_items: MeasurementMetricSet<NodeOutputItemMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let proc_output_size: MeasurementMetricSet<NodeOutputSizeMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(proc_out_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(proc_key);
         let exp_input: MeasurementMetricSet<NodeInputMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(exp_key);
         let exp_completion: MeasurementMetricSet<NodeCompletionMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(exp_key);
         let exp_input_items: MeasurementMetricSet<NodeInputItemMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(exp_key);
         let exp_input_size: MeasurementMetricSet<NodeInputSizeMetrics> =
-            registry.register_metric_set_with_measurement_attributes_for_entity(exp_in_key);
+            registry.register_metric_set_with_measurement_attributes_for_entity(exp_key);
 
         // Save metric set keys for snapshot identification.
         let mut key_labels = HashMap::new();
