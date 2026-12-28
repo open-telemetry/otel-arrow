@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798393123715,
+  "lastUpdate": 1798422456196,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Drew Relmas",
-            "username": "drewrelmas",
-            "email": "drewrelmas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "32abb25dd613ea36a97504ba79da5e427a3bef72",
-          "message": "Add AaronRM as Triager (#3063)\n\n# Change Summary\n\nUpdate docs\n\n## What issue does this PR close?\n\n* Closes #3062",
-          "timestamp": "2026-05-22T15:56:41Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/32abb25dd613ea36a97504ba79da5e427a3bef72"
-        },
-        "date": 1779474346640,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.61,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.74,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.9894,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 16.35,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=16.4 MiB, error=0.0%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 16.41,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=17.1 MiB, error=4.1%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 18.41,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.6 MiB, error=0.9%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.43,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.6 MiB, error=0.5%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 29.24,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=27.5 MiB, error=6.0%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 38.6,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=39.4 MiB, error=2.0%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 40.8,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.9 MiB, error=0.3%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ayoubkdib",
+            "username": "ayoubkdib",
+            "email": "103065484+ayoubkdib@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3f75d6bb6cf85a1079de17c21fdfd3f42303a91e",
+          "message": "fix(otap): keep the active TLS server identity on a mismatched reload (#5198)\n\n# Change summary\n\n**Depends on #5197.** Only the last commit is new in this PR.\n\nFile-backed TLS servers now check that the certificate and private key\nmatch when they load.\n\n- **Reloads:** if a replacement pair is proven not to match, it is\nrejected, the current identity stays active, and the reload is retried.\nPreviously the mismatched pair was activated and every handshake on that\nlistener failed.\n- **Startup is unchanged:** a mismatched pair is still accepted, as\nbefore, and the warning `tls.server_keys_match.failed` is logged.\n- **Legacy X.509 v1/v2 certificates keep working.** WebPKI cannot parse\nthem, so the check compares the key with the certificate's independently\nparsed public key.\n- If the check is inconclusive (for example, a provider that cannot\nexpose the public key and has no usable signature scheme), the pair is\naccepted as before.\n\nThe client-side match check now shares this code and logs its skip\nevents as `tls.keys_match.skipped` with a `context` attribute.\n\n## Related issue\n\n* Related to #4165.\n\n## Validation\n\n- `cargo fmt --check`; clippy `-D warnings` (default and\n`crypto-openssl`); `cargo xtask semconv-check`;\n`entity-signal-graph.svg` matches `cargo xtask semconv-graph`.\n`otel-arrow-dfe-otap` tests pass with each crypto provider (ring,\nOpenSSL, AWS-LC, SymCrypt): 457 each.\nadmin-api/contrib-extensions/controller (OpenSSL): 532. config: 447.\n- New tests: a mismatched reload keeps the accepted pair and later\nrecovers; mismatched startup is accepted; a legacy X.509 v1 identity\nloads, rotates, rejects a mismatched reload, and completes a TLS\nhandshake; the signature probe handles legacy and WebPKI-unparseable\nleaves.\n\n## User-facing changes\n\n- A server reload with a certificate/key pair proven not to match is\nrejected, and the current identity stays active.\n- New warning event `tls.server_keys_match.failed` at startup for a pair\nthat fails the match check.\n- Changelog: `.chloggen/tls-server-key-match.yaml`.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 2630596a-c125-4697-ba20-b7e5805f590b",
+          "timestamp": "2026-12-26T00:48:02Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/3f75d6bb6cf85a1079de17c21fdfd3f42303a91e"
+        },
+        "date": 1798422455462,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.5,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.86,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9967,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 13.88,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.4 MiB, error=3.4%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 14.67,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.2 MiB, error=3.7%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.45,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=16.9 MiB, error=3.0%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.5,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.4 MiB, error=0.7%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 28.06,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.2 MiB, error=3.0%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.49,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.0 MiB, error=1.2%"
           }
         ]
       }
