@@ -347,6 +347,22 @@ where
         })
     }
 
+    /// Synthesize shutdown on pdata closure only when no control message is
+    /// queued, so concurrent controls (including explicit `Shutdown`) are
+    /// handled first on shared channels.
+    fn maybe_closed_pdata_shutdown(&mut self) -> Option<Message<PData>> {
+        if self
+            .control_rx
+            .as_ref()
+            .expect("control_rx must exist")
+            .is_empty()
+        {
+            Some(self.closed_pdata_shutdown())
+        } else {
+            None
+        }
+    }
+
     /// Returns whether shutdown draining is allowed to pull `pdata` from the
     /// bounded input channel.
     ///
@@ -584,13 +600,8 @@ where
                 {
                     Ok(pdata) => return Ok(self.pdata_message(pdata)),
                     Err(RecvError::Closed) => {
-                        if self
-                            .control_rx
-                            .as_ref()
-                            .expect("control_rx must exist")
-                            .is_empty()
-                        {
-                            return Ok(self.closed_pdata_shutdown());
+                        if let Some(msg) = self.maybe_closed_pdata_shutdown() {
+                            return Ok(msg);
                         }
                     }
                     Err(RecvError::Empty) => {}
@@ -638,7 +649,9 @@ where
             if !accept_pdata {
                 let pdata_rx = self.pdata_rx.as_ref().expect("pdata_rx must exist");
                 if pdata_rx.is_closed() && pdata_rx.is_empty() {
-                    return Ok(self.closed_pdata_shutdown());
+                    if let Some(msg) = self.maybe_closed_pdata_shutdown() {
+                        return Ok(msg);
+                    }
                 }
             }
 
@@ -657,15 +670,10 @@ where
                                 // Controls may have arrived before `pdata_rx` closed while this
                                 // branch was pending; loop so they drain (and any explicit
                                 // `Shutdown` is latched with its real deadline) first.
-                                if !self
-                                    .control_rx
-                                    .as_ref()
-                                    .expect("control_rx must exist")
-                                    .is_empty()
-                                {
-                                    continue;
+                                if let Some(msg) = self.maybe_closed_pdata_shutdown() {
+                                    return Ok(msg);
                                 }
-                                return Ok(self.closed_pdata_shutdown());
+                                continue;
                             }
                             Err(e) => return Err(e),
                         }
@@ -737,7 +745,12 @@ where
                     pdata = self.pdata_rx.as_mut().expect("pdata_rx must exist").recv(), if accept_pdata => {
                         match pdata {
                             Ok(pdata) => return Ok(self.pdata_message(pdata)),
-                            Err(RecvError::Closed) => return Ok(self.closed_pdata_shutdown()),
+                            Err(RecvError::Closed) => {
+                                if let Some(msg) = self.maybe_closed_pdata_shutdown() {
+                                    return Ok(msg);
+                                }
+                                continue;
+                            }
                             Err(e) => return Err(e),
                         }
                     },
