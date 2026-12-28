@@ -3436,3 +3436,589 @@ async fn consensus_disconnect_does_not_nack_completed_ack() {
     );
     assert_eq!(receipt.wait_for_outcome().await, TrackedPublishOutcome::Ack);
 }
+
+/// Scenario: A `BalancedOnly` topic is inspected before any group subscribes, after subscribing
+/// and publishing two messages, and after receiving one message.
+/// Guarantees: Unsubscribed topics report no groups, balanced subscriptions return `None` for
+/// broadcast unread, and `queue_depth` tracks buffered vs consumed messages accurately.
+#[tokio::test]
+async fn topic_metrics_snapshot_reports_balanced_queue_depth_and_capacity() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "balanced-metrics",
+            TopicOptions::BalancedOnly { capacity: 3 },
+        )
+        .unwrap();
+
+    // No consumer group subscribed yet.
+    let initial = topic.metrics_snapshot().unwrap();
+    assert!(initial.balanced_groups.is_empty());
+    assert!(initial.broadcast.is_none());
+
+    let mut sub = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("workers"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(sub.broadcast_unread_messages(), None);
+
+    topic.publish(Arc::new(1)).await.unwrap();
+    topic.publish(Arc::new(2)).await.unwrap();
+
+    let after_publish = topic.metrics_snapshot().unwrap();
+    assert_eq!(after_publish.balanced_groups.len(), 1);
+    assert_eq!(after_publish.balanced_groups[0].group, "workers".into());
+    assert_eq!(after_publish.balanced_groups[0].queue_depth, 2);
+    assert_eq!(after_publish.balanced_groups[0].capacity, 3);
+
+    let _ = sub.recv().await.unwrap();
+    let after_recv = topic.metrics_snapshot().unwrap();
+    assert_eq!(after_recv.balanced_groups[0].queue_depth, 1);
+    assert_eq!(after_recv.balanced_groups[0].capacity, 3);
+}
+
+/// Scenario: Fast and slow subscribers read from a 3-capacity (4-slot aligned) `BroadcastOnly`
+/// ring while 6 messages are published, causing the slow subscriber to lag.
+/// Guarantees: `retained_messages` stays occupied after fast consumption, and each subscriber's
+/// `broadcast_unread_messages` tracks its own cursor and remaining retained messages after lag.
+#[tokio::test]
+async fn topic_metrics_snapshot_and_unread_track_broadcast_retention_and_lag() {
+    let broker = TopicBroker::<u64>::new();
+    // Requested capacity 3 rounds up to power-of-two ring capacity 4.
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-metrics",
+            TopicOptions::BroadcastOnly {
+                capacity: 3,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut fast_sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+    let mut slow_sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    let empty = topic.metrics_snapshot().unwrap();
+    assert!(empty.balanced_groups.is_empty());
+    let ring = empty.broadcast.unwrap();
+    assert_eq!(ring.retained_messages, 0);
+    assert_eq!(ring.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(0));
+
+    for i in 1..=2 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    let _ = fast_sub.recv().await.unwrap();
+    let _ = fast_sub.recv().await.unwrap();
+
+    // Retained slots stay occupied even after fast_sub consumed them.
+    let mid = topic.metrics_snapshot().unwrap().broadcast.unwrap();
+    assert_eq!(mid.retained_messages, 2);
+    assert_eq!(mid.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(2));
+
+    // Overwrite ring past capacity (total 6 publishes into 4-slot ring).
+    for i in 3..=6 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    let full = topic.metrics_snapshot().unwrap().broadcast.unwrap();
+    assert_eq!(full.retained_messages, 4);
+    assert_eq!(full.capacity, 4);
+    assert_eq!(fast_sub.broadcast_unread_messages(), Some(4));
+    // slow_sub missed 2 messages outside the 4-slot retained window; 4 remain available.
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(4));
+
+    assert!(matches!(
+        slow_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(4));
+    assert!(matches!(
+        slow_sub.recv().await.unwrap(),
+        RecvItem::Message(_)
+    ));
+    assert_eq!(slow_sub.broadcast_unread_messages(), Some(3));
+}
+
+/// Scenario: A subscriber on a 2-slot `BroadcastOnly` topic with `on_lag: Disconnect` falls
+/// behind 4 published messages and observes `RecvItem::Lagged`.
+/// Guarantees: After lag disconnection, `broadcast_unread_messages` reports `Some(0)`.
+#[tokio::test]
+async fn broadcast_disconnect_on_lag_reports_zero_unread_after_lag() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-disconnect-metrics",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::Disconnect,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    for i in 1..=4 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert!(matches!(
+        sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+}
+
+/// Scenario: A `Mixed` topic has two independent balanced consumer groups (`g1` consuming, `g2`
+/// idle) alongside a broadcast ring.
+/// Guarantees: `metrics_snapshot` reports each balanced group's `queue_depth` and `capacity`
+/// independently while sharing the broadcast ring retention snapshot.
+#[tokio::test]
+async fn mixed_topic_metrics_snapshot_reports_all_balanced_groups_and_broadcast_ring() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "mixed-metrics",
+            TopicOptions::Mixed {
+                balanced_capacity: 5,
+                broadcast_capacity: 4,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut g1 = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g1"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    let _g2 = topic
+        .subscribe(
+            SubscriptionMode::Balanced {
+                group: SubscriptionGroupName::from("g2"),
+            },
+            SubscriberOptions::default(),
+        )
+        .unwrap();
+    let _b = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    topic.publish(Arc::new(1)).await.unwrap();
+    topic.publish(Arc::new(2)).await.unwrap();
+    let _ = g1.recv().await.unwrap();
+
+    let snap = topic.metrics_snapshot().unwrap();
+    assert_eq!(snap.balanced_groups.len(), 2);
+    let g1_snap = snap
+        .balanced_groups
+        .iter()
+        .find(|g| g.group == "g1".into())
+        .unwrap();
+    let g2_snap = snap
+        .balanced_groups
+        .iter()
+        .find(|g| g.group == "g2".into())
+        .unwrap();
+    assert_eq!(g1_snap.queue_depth, 1);
+    assert_eq!(g1_snap.capacity, 5);
+    assert_eq!(g2_snap.queue_depth, 2);
+    assert_eq!(g2_snap.capacity, 5);
+
+    let ring = snap.broadcast.unwrap();
+    assert_eq!(ring.retained_messages, 2);
+    assert_eq!(ring.capacity, 4);
+}
+
+/// Scenario: `FastBroadcastRing` sequences are reserved out of order, committed out of order,
+/// and reserved past ring capacity (wrapping) without immediate commits.
+/// Guarantees: Uncommitted reservations are excluded from `retained_messages` and
+/// `unread_messages_from`, wrapping reservations advance the lower bound without underflow.
+#[test]
+fn broadcast_ring_metrics_and_unread_ignore_uncommitted_reservations() {
+    let ring = FastBroadcastRing::<u64>::new(4);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Reserved seq 1 is not committed yet.
+    let seq1 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    assert_eq!(ring.metrics_snapshot().retained_messages, 0);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
+
+    // Out-of-order commit: seq 2 commits while seq 1 is still uncommitted.
+    let seq2 = ring.reserve_seq();
+    assert_eq!(seq2, 2);
+    assert!(ring.commit_slot(seq2, env(2)));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 1);
+    assert_eq!(ring.unread_messages_from(1, false), 1);
+
+    // Completing seq 1 fills the gap.
+    assert!(ring.commit_slot(seq1, env(1)));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 2);
+    assert_eq!(ring.unread_messages_from(1, false), 2);
+
+    // Fill remaining ring capacity (3, 4), then reserve wrapping seq 5 without committing.
+    ring.publish(env(3));
+    ring.publish(env(4));
+    assert_eq!(ring.metrics_snapshot().retained_messages, 4);
+    assert_eq!(ring.unread_messages_from(1, false), 4);
+
+    let seq5 = ring.reserve_seq();
+    assert_eq!(seq5, 5);
+    // `try_read(1)` already lags past seq 1; only 2..=4 remain readable.
+    assert_eq!(ring.unread_messages_from(1, false), 3);
+
+    // Reserving an entire window ahead of committed_seq must return 0 without underflow.
+    let seq6 = ring.reserve_seq();
+    let seq7 = ring.reserve_seq();
+    let seq8 = ring.reserve_seq();
+    assert_eq!(ring.unread_messages_from(1, false), 0);
+
+    assert!(ring.commit_slot(seq5, env(5)));
+    assert_eq!(ring.unread_messages_from(1, false), 1);
+    assert!(ring.commit_slot(seq6, env(6)));
+    assert!(ring.commit_slot(seq7, env(7)));
+    assert!(ring.commit_slot(seq8, env(8)));
+    assert_eq!(ring.unread_messages_from(1, false), 4);
+}
+
+/// Scenario: Sequence 1 is reserved and left uncommitted while sequences 2..=12 are reserved
+/// and committed in a 4-slot ring, followed by a late `commit_slot(1)` call.
+/// Guarantees: Evicted pending reservations are pruned from `pending`, `commit_slot(1)` returns
+/// `false`, and `unread_messages_from` remains bounded and accurate without slot scans.
+#[test]
+fn broadcast_ring_evicted_reservation_pruned_and_late_commit_safe() {
+    let ring = FastBroadcastRing::<u64>::new(4);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Reserve seq 1 and leave it uncommitted while advancing well past capacity.
+    let seq1 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    for expected in 2..=12 {
+        let seq = ring.reserve_seq();
+        assert_eq!(seq, expected);
+        assert!(ring.commit_slot(seq, env(seq)));
+    }
+
+    assert_eq!(ring.unread_messages_from(1, false), 4);
+    assert_eq!(ring.unread_messages_from(9, false), 4);
+    assert_eq!(ring.unread_messages_from(10, false), 3);
+
+    // Late commit for evicted seq 1 is rejected and must not affect unread counts.
+    assert!(!ring.commit_slot(seq1, env(1)));
+    assert_eq!(ring.unread_messages_from(1, false), 4);
+}
+
+/// Scenario: A 2-slot ring interleaves pending reservations and commits across ring wraps
+/// (seq 1 pending, 2 committed, 3/4 reserved, 3 committed, 5 reserved, 4 committed).
+/// Guarantees: Each `unread_messages_from` snapshot sees one atomic window and never
+/// double-counts slots from different ring generations.
+#[test]
+fn broadcast_ring_concurrent_wrap_never_double_counts_generations() {
+    let ring = FastBroadcastRing::<u64>::new(2);
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    // Capacity 2: seq 1 pending, seq 2 committed => at most 1 readable throughout.
+    let seq1 = ring.reserve_seq();
+    let seq2 = ring.reserve_seq();
+    assert_eq!(seq1, 1);
+    assert_eq!(seq2, 2);
+    assert!(ring.commit_slot(seq2, env(2)));
+    assert_eq!(ring.unread_messages_from(1, false), 1);
+
+    // Reserving 3 and 4 shifts retained window to [3, 4], excluding committed seq 2.
+    let seq3 = ring.reserve_seq();
+    let seq4 = ring.reserve_seq();
+    assert_eq!(seq3, 3);
+    assert_eq!(seq4, 4);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
+
+    // Committing 3 makes only seq 3 readable in [3, 4] (seq 4 still pending).
+    assert!(ring.commit_slot(seq3, env(3)));
+    assert_eq!(ring.unread_messages_from(1, false), 1);
+
+    // Reserving 5 shifts retained window to [4, 5], excluding committed seq 3.
+    let seq5 = ring.reserve_seq();
+    assert_eq!(seq5, 5);
+    assert_eq!(ring.unread_messages_from(1, false), 0);
+
+    // Committing 4 makes only seq 4 readable in [4, 5] (seq 5 still pending).
+    assert!(ring.commit_slot(seq4, env(4)));
+    assert_eq!(ring.unread_messages_from(1, false), 1);
+}
+
+/// Scenario: A publisher pauses inside `commit_slot` at `seq_state` after writing the slot, while a
+/// concurrent reader calls `try_read` and then `unread_messages_from`.
+/// Guarantees: The slot lock stays held until sequence bookkeeping updates, preventing any reader
+/// from observing `Ready` while `unread_messages_from` still reports zero unread.
+#[test]
+fn broadcast_ring_commit_updates_bookkeeping_before_releasing_slot_lock() {
+    const WAIT_DEADLINE: Duration = Duration::from_secs(5);
+
+    let ring = Arc::new(FastBroadcastRing::<u64>::new(4));
+    let env = |id| Envelope {
+        id,
+        tracked: false,
+        payload: Arc::new(id),
+    };
+
+    let seq = ring.reserve_seq();
+    assert_eq!(seq, 1);
+
+    // Hold `seq_state` so the publisher stalls at sequence bookkeeping inside `commit_slot`.
+    let mut seq_guard = Some(ring.lock_seq_state_for_test());
+    let mut pub_handle = None;
+    let mut sub_handle = None;
+
+    let outcome: Result<(), String> = (|| {
+        let guard = seq_guard.as_ref().expect("seq_guard is held");
+        if guard.committed_seq() != 0 || !guard.is_seq_pending(seq) {
+            return Err(format!(
+                "expected seq {seq} pending with committed_seq == 0, got committed_seq={}, pending={}",
+                guard.committed_seq(),
+                guard.is_seq_pending(seq),
+            ));
+        }
+
+        let (pub_started_tx, pub_started_rx) = std::sync::mpsc::sync_channel(1);
+        let pub_ring = Arc::clone(&ring);
+        pub_handle = Some(std::thread::spawn(move || {
+            let _ = pub_started_tx.send(());
+            pub_ring.commit_slot(seq, env(1))
+        }));
+
+        pub_started_rx.recv_timeout(WAIT_DEADLINE).map_err(|err| {
+            format!("publisher failed to signal start within {WAIT_DEADLINE:?}: {err}")
+        })?;
+
+        // Wait with a bounded deadline for the publisher to acquire the slot lock inside `commit_slot`.
+        let deadline = std::time::Instant::now() + WAIT_DEADLINE;
+        let mut polls = 0u32;
+        loop {
+            let slot_state = ring.is_slot_populated_if_unlocked_for_test(seq);
+            match slot_state {
+                None => break,
+                Some(true) => {
+                    return Err(
+                        "slot lock was released while sequence bookkeeping was still pending"
+                            .to_string(),
+                    );
+                }
+                Some(false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out after {WAIT_DEADLINE:?} waiting for publisher to hold slot \
+                             lock while seq_state was locked (last unlocked slot populated state: \
+                             {slot_state:?})"
+                        ));
+                    }
+                    if polls < 64 {
+                        polls += 1;
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
+        // Spawn a reader while `seq_state` (and the slot lock) are still held.
+        let (reader_started_tx, reader_started_rx) = std::sync::mpsc::sync_channel(1);
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_ring = Arc::clone(&ring);
+        let reader_finished_flag = Arc::clone(&reader_finished);
+        sub_handle = Some(std::thread::spawn(move || {
+            let _ = reader_started_tx.send(());
+            let read = reader_ring.try_read(seq);
+            reader_finished_flag.store(true, Ordering::Release);
+            let unread = reader_ring.unread_messages_from(seq, false);
+            (read, unread)
+        }));
+
+        reader_started_rx
+            .recv_timeout(WAIT_DEADLINE)
+            .map_err(|err| {
+                format!("reader failed to signal start within {WAIT_DEADLINE:?}: {err}")
+            })?;
+
+        for _ in 0..64 {
+            let slot_state = ring.is_slot_populated_if_unlocked_for_test(seq);
+            if slot_state.is_some() {
+                return Err(format!(
+                    "slot lock was released before sequence bookkeeping completed \
+                     (observed unlocked slot populated state: {slot_state:?})"
+                ));
+            }
+            if reader_finished.load(Ordering::Acquire) {
+                return Err(
+                    "subscriber read succeeded before sequence bookkeeping was updated".to_string(),
+                );
+            }
+            std::thread::yield_now();
+        }
+
+        Ok(())
+    })();
+
+    // Release `seq_guard` and join all spawned workers before reporting any assertion failure.
+    drop(seq_guard.take());
+    let pub_result = pub_handle.map(|h| h.join());
+    let sub_result = sub_handle.map(|h| h.join());
+
+    if let Err(err) = outcome {
+        panic!(
+            "{err} (pub_join_ok={}, sub_join_ok={})",
+            pub_result.as_ref().is_none_or(|r| r.is_ok()),
+            sub_result.as_ref().is_none_or(|r| r.is_ok()),
+        );
+    }
+
+    assert!(pub_result.expect("publisher thread was spawned").unwrap());
+    let (read, unread) = sub_result.expect("subscriber thread was spawned").unwrap();
+    assert!(matches!(read, BroadcastReadResult::Ready(e) if *e.payload == 1));
+    assert_eq!(unread, 1);
+}
+
+/// Scenario: A 2-slot broadcast topic uses `on_lag: Disconnect` vs `DropOldest`, and 4 messages
+/// are published before a subscriber at sequence 1 polls `recv()`.
+/// Guarantees: `Disconnect` reports `0` unread messages once lagged past `oldest_retained` even
+/// before `recv()` triggers disconnection, while `DropOldest` reports the `2` retained messages.
+#[tokio::test]
+async fn broadcast_unread_returns_zero_when_lagged_under_disconnect_policy() {
+    let broker = TopicBroker::<u64>::new();
+    let disconnect_topic = broker
+        .create_in_memory_topic(
+            "broadcast-unread-disconnect-lag",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::Disconnect,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+    let drop_oldest_topic = broker
+        .create_in_memory_topic(
+            "broadcast-unread-drop-oldest-lag",
+            TopicOptions::BroadcastOnly {
+                capacity: 2,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut disconnect_sub = disconnect_topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+    let mut drop_oldest_sub = drop_oldest_topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    // First 2 messages fit inside capacity without lagging either subscriber.
+    for i in 1..=2 {
+        disconnect_topic.publish(Arc::new(i)).await.unwrap();
+        drop_oldest_topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(2));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
+
+    // Publishing 3-4 overwrites 1-2, putting both subscribers at seq 1 behind oldest_retained (3).
+    for i in 3..=4 {
+        disconnect_topic.publish(Arc::new(i)).await.unwrap();
+        drop_oldest_topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(0));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
+
+    // Subsequent recv() disconnects the Disconnect subscriber and advances DropOldest.
+    assert!(matches!(
+        disconnect_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(disconnect_sub.broadcast_unread_messages(), Some(0));
+    assert!(matches!(
+        drop_oldest_sub.recv().await.unwrap(),
+        RecvItem::Lagged { missed: 2 }
+    ));
+    assert_eq!(drop_oldest_sub.broadcast_unread_messages(), Some(2));
+}
+
+/// Scenario: Three messages are published to a broadcast subscriber that receives each via
+/// `recv_delivery()` and holds the `Delivery` permit before calling `commit()`.
+/// Guarantees: Unread exclusion starts as soon as a delivery is permitted, not when committed.
+#[tokio::test]
+async fn broadcast_unread_excludes_in_flight_permitted_delivery() {
+    let broker = TopicBroker::<u64>::new();
+    let topic = broker
+        .create_in_memory_topic(
+            "broadcast-in-flight-unread",
+            TopicOptions::BroadcastOnly {
+                capacity: 4,
+                on_lag: TopicBroadcastOnLagPolicy::DropOldest,
+                ack_mode: TopicBroadcastAckMode::First,
+            },
+        )
+        .unwrap();
+
+    let mut sub = topic
+        .subscribe(SubscriptionMode::Broadcast, SubscriberOptions::default())
+        .unwrap();
+
+    for i in 1..=3 {
+        topic.publish(Arc::new(i)).await.unwrap();
+    }
+    assert_eq!(sub.broadcast_unread_messages(), Some(3));
+
+    // Holding a permitted delivery must exclude it from unread even before commit.
+    let d1 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(2));
+    d1.commit();
+    assert_eq!(sub.broadcast_unread_messages(), Some(2));
+
+    let d2 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(1));
+    d2.commit();
+
+    let d3 = match sub.recv_delivery().await.unwrap() {
+        RecvDelivery::Message(d) => d,
+        RecvDelivery::Lagged { .. } => panic!("unexpected lag"),
+    };
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+    d3.commit();
+    assert_eq!(sub.broadcast_unread_messages(), Some(0));
+}

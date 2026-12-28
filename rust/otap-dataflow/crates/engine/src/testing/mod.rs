@@ -21,6 +21,7 @@ use crate::control::NodeControlMsg;
 use crate::runtime::build_local_runtime;
 use crate::runtime_services::PipelineRuntimeServices;
 use otel_arrow_dfe_channel::mpsc;
+use otel_arrow_dfe_config::MetricLevel;
 use otel_arrow_dfe_config::engine::TokioRuntimeSettings;
 use otel_arrow_dfe_config::engine::{
     ResolvedOtelDataflowSpec, ResolvedPipelineConfig, ResolvedPipelineRole,
@@ -166,6 +167,21 @@ pub fn test_pipeline_ctx_with_interests_and_duration_distribution(
     ctx.set_node_interests(interests);
     ctx.set_node_duration_distribution(duration_distribution);
     (ctx, registry)
+}
+
+/// Create a minimal [`PipelineContext`] with an explicit runtime metric level for tests.
+#[must_use]
+pub fn test_pipeline_ctx_with_runtime_metrics(
+    level: MetricLevel,
+) -> (PipelineContext, TelemetryRegistryHandle) {
+    let (mut ctx, registry) = test_pipeline_ctx();
+    ctx.set_runtime_metrics(level);
+    (ctx, registry)
+}
+
+/// Overrides the runtime metric level on an existing test [`PipelineContext`].
+pub fn set_test_runtime_metrics(ctx: &mut PipelineContext, level: MetricLevel) {
+    ctx.set_runtime_metrics(level);
 }
 
 /// Compiles and installs bindings for one test pipeline.

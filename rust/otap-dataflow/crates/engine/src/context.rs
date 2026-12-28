@@ -26,7 +26,7 @@ use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_config::pipeline::telemetry::TelemetryAttribute;
 use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_config::{
-    NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey,
+    MetricLevel, NodeId as ConfigNodeId, NodeUrn, PipelineGroupId, PipelineId, PipelineKey,
 };
 use otel_arrow_dfe_telemetry::InternalTelemetrySettings;
 use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
@@ -132,6 +132,7 @@ pub struct PipelineContext {
     node_urn: NodeUrn,
     node_kind: NodeKind,
     node_interests: Interests,
+    runtime_metrics: MetricLevel,
     input_topic_requirements: TopicRequirements,
     node_duration_distribution: DistributionTier,
     node_telemetry_attrs: HashMap<String, TelemetryAttribute>,
@@ -395,6 +396,7 @@ impl PipelineContext {
             node_urn: Default::default(),
             node_kind: Default::default(),
             node_interests: Interests::empty(),
+            runtime_metrics: MetricLevel::Basic,
             input_topic_requirements: TopicRequirements::empty(),
             node_duration_distribution: DistributionTier::Normal,
             node_telemetry_attrs: HashMap::new(),
@@ -891,6 +893,17 @@ impl PipelineContext {
         self.node_interests = interests;
     }
 
+    /// Returns the effective pipeline runtime metric level.
+    #[must_use]
+    pub const fn runtime_metrics(&self) -> MetricLevel {
+        self.runtime_metrics
+    }
+
+    /// Sets the effective pipeline runtime metric level.
+    pub(crate) fn set_runtime_metrics(&mut self, level: MetricLevel) {
+        self.runtime_metrics = level;
+    }
+
     /// Returns the aggregation fidelity for node-local duration measurements.
     #[must_use]
     pub const fn node_duration_distribution(&self) -> DistributionTier {
@@ -920,6 +933,7 @@ impl PipelineContext {
             node_urn,
             node_kind,
             node_interests: Interests::empty(),
+            runtime_metrics: self.runtime_metrics,
             input_topic_requirements: TopicRequirements::empty(),
             node_duration_distribution: DistributionTier::Normal,
             node_telemetry_attrs,
