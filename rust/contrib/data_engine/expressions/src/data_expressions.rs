@@ -23,11 +23,17 @@ pub enum DataExpression {
 
 impl DataExpression {
     pub(crate) fn validate(&self) -> Result<(), ExpressionError> {
+        self.validate_at_depth(0)
+    }
+
+    /// Validates the expression. `branch_depth` is the number of branch expressions which
+    /// enclose it.
+    fn validate_at_depth(&self, branch_depth: usize) -> Result<(), ExpressionError> {
         match self {
             DataExpression::Discard(_) => Ok(()),
             DataExpression::Summary(_) => Ok(()),
             DataExpression::Transform(_) => Ok(()),
-            DataExpression::Branch(b) => b.validate(),
+            DataExpression::Branch(b) => b.validate_at_depth(branch_depth + 1),
             DataExpression::Output(_) => Ok(()),
         }
     }
@@ -168,6 +174,9 @@ impl Expression for DiscardDataExpression {
     }
 }
 
+/// Maximum nesting depth of [`BranchDataExpression`]s accepted by pipeline validation.
+pub const MAX_BRANCH_DEPTH: usize = 16;
+
 /// Branch data expression.
 ///
 /// This is used to define a data operation where some nested [`DataExpression`]s are applied to
@@ -213,6 +222,8 @@ impl BranchDataExpression {
 
     /// Rejects branch layouts which cannot execute:
     ///
+    /// * Branch expressions may not nest more than [`MAX_BRANCH_DEPTH`] levels deep. Branch
+    ///   execution recurses per level and nested forks multiply the record copies.
     /// * Branches receiving a copy of the records may not have conditions. Every copy branch
     ///   is unconditional and receives its own copy, so multiple copy branches are valid.
     /// * When branches consume the records, only the final branch may be a default branch
@@ -221,6 +232,21 @@ impl BranchDataExpression {
     ///
     /// Expressions nested inside each branch are validated recursively.
     pub(crate) fn validate(&self) -> Result<(), ExpressionError> {
+        self.validate_at_depth(1)
+    }
+
+    /// Validates the expression. `depth` is its nesting level; top-level branch expressions
+    /// are at depth 1.
+    fn validate_at_depth(&self, depth: usize) -> Result<(), ExpressionError> {
+        if depth > MAX_BRANCH_DEPTH {
+            return Err(ExpressionError::ValidationFailure(
+                self.query_location.clone(),
+                format!(
+                    "Branch expressions cannot be nested more than {MAX_BRANCH_DEPTH} levels deep"
+                ),
+            ));
+        }
+
         let last_index = self.branches.len().saturating_sub(1);
         for (i, branch) in self.branches.iter().enumerate() {
             if branch.condition.is_some() {
@@ -239,7 +265,7 @@ impl BranchDataExpression {
             }
 
             for expression in &branch.expressions {
-                expression.validate()?;
+                expression.validate_at_depth(depth)?;
             }
         }
 
@@ -1059,6 +1085,28 @@ mod test {
         assert_eq!(
             validation_message(&expression),
             Some("A default branch must be the final branch".to_string())
+        );
+    }
+
+    fn nested_branches(depth: usize) -> BranchDataExpression {
+        (1..depth).fold(branches(true, &[false]), |inner, _| {
+            BranchDataExpression::new(QueryLocation::new_fake(), true)
+                .with_branch(branch(false, vec![DataExpression::Branch(inner)]))
+        })
+    }
+
+    // Scenario: Branch expressions nested exactly MAX_BRANCH_DEPTH levels deep, and one level
+    // deeper.
+    // Guarantees: Validation accepts nesting up to the limit and rejects anything deeper, so
+    // execution never recurses past the limit.
+    #[test]
+    fn test_branch_validate_enforces_max_depth() {
+        assert_eq!(validation_message(&nested_branches(MAX_BRANCH_DEPTH)), None);
+        assert_eq!(
+            validation_message(&nested_branches(MAX_BRANCH_DEPTH + 1)),
+            Some(format!(
+                "Branch expressions cannot be nested more than {MAX_BRANCH_DEPTH} levels deep"
+            ))
         );
     }
 }
