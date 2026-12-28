@@ -29,3 +29,6 @@ otel-arrow-dfe-pdata-otlp-model = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
