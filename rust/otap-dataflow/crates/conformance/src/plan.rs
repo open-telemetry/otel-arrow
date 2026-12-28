@@ -306,7 +306,7 @@ impl<'a> ExecutionPlan<'a> {
             operations: (!startup_only).then_some(rollout.operations),
             finding,
             behavior_checks: Default::default(),
-            check_details: observed.check_details,
+            check_details: Default::default(),
             check_errors: Default::default(),
             deployment_gaps: Default::default(),
             unexercised_checks: Vec::new(),
@@ -333,6 +333,9 @@ impl<'a> ExecutionPlan<'a> {
                 continue; // Per-file acceptance is a preflight, including on focused runs.
             }
             if let Some(passed) = observed.checks.remove(id) {
+                if passed && let Some(detail) = observed.check_details.remove(id) {
+                    let _ = report.check_details.insert(id.to_owned(), detail);
+                }
                 let _ = report.behavior_checks.insert(id.to_owned(), passed);
             } else {
                 report.unexercised_checks.push(id.to_owned());

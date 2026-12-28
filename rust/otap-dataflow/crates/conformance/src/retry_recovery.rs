@@ -15,10 +15,8 @@ use otel_arrow_dfe_admin_api::{
     pipelines::{ProbeStatus, ShutdownOutcome},
     telemetry::{AttributeValue, MetricValue, MetricsOptions, MetricsResponse},
 };
-use otel_arrow_dfe_pdata::proto::opentelemetry::{
-    collector::logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
-    common::v1::any_value,
-    logs::v1::LogRecord,
+use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
 use otel_arrow_dfe_validation::deployment::{Engine, EngineSession, wait_for};
 use prost::Message;
@@ -38,18 +36,23 @@ use wiremock::{
 /// Record both the backend decision and the single log that caused it.
 struct Attempt {
     status: u16,
-    record: Result<LogRecord>,
+    record: Result<ExportLogsServiceRequest>,
 }
 
-fn decode_log(bytes: &[u8]) -> Result<LogRecord> {
-    let mut logs = ExportLogsServiceRequest::decode(bytes)?
-        .resource_logs
-        .into_iter()
-        .flat_map(|resource| resource.scope_logs)
-        .flat_map(|scope| scope.log_records);
-    let log = logs.next().context("empty log export")?;
-    ensure!(logs.next().is_none(), "expected one log per attempt");
-    Ok(log)
+fn decode_log(bytes: &[u8]) -> Result<ExportLogsServiceRequest> {
+    let mut export = ExportLogsServiceRequest::decode(bytes)?;
+    let [resource] = export.resource_logs.as_mut_slice() else {
+        anyhow::bail!("expected one resource per attempt");
+    };
+    let [scope] = resource.scope_logs.as_mut_slice() else {
+        anyhow::bail!("expected one scope per attempt");
+    };
+    let [log] = scope.log_records.as_mut_slice() else {
+        anyhow::bail!("expected one log per attempt");
+    };
+    // OTLP attributes are unordered. Resource and scope identity still matter.
+    log.attributes.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(export)
 }
 
 /// Serve a finite response sequence. Retain at most one extra attempt as
@@ -89,27 +92,18 @@ fn verify_attempts(attempts: &[Attempt], ids: &[String], statuses: &[u16]) -> Re
         "expected HTTP {expected:?}, observed {actual:?}"
     );
     for (id, group) in ids.iter().zip(attempts.chunks_exact(statuses.len())) {
-        let mut first = None;
+        let original = decode_log(&otlp_payload(id, "retry", false).1)?;
         for attempt in group {
             let log = attempt
                 .record
                 .as_ref()
                 .map_err(|e| anyhow::anyhow!("invalid OTLP export: {e:#}"))?;
             ensure!(
-                matches!(log.body.as_ref().and_then(|v| v.value.as_ref()),
-                Some(any_value::Value::StringValue(body)) if body == id),
-                "HTTP {} did not carry the submitted log {id}",
+                log == &original,
+                "HTTP {} changed the submitted record, resource or scope for {id}",
                 attempt.status
             );
-            ensure!(
-                *first.get_or_insert(log) == log,
-                "log {id} changed across retry"
-            );
         }
-        ensure!(
-            group.iter().filter(|a| a.status == 200).count() == 1,
-            "expected exactly one acceptance of {id}"
-        );
     }
     Ok(())
 }
@@ -147,26 +141,38 @@ fn counter(snapshot: &MetricsResponse, name: &str) -> Result<Option<u64>> {
 async fn increases(
     session: &EngineSession,
     before: &MetricsResponse,
-    names: &[String],
+    recipe: &Recipe,
 ) -> Result<Vec<String>> {
     let mut evidence = Vec::new();
     let mut pending = Vec::new();
     wait_for("retry processor counters to increase", async || {
+        pending.clear();
         let after = session
             .client()
             .telemetry()
             .metrics(&MetricsOptions::default())
             .await?;
         evidence.clear();
-        pending.clear();
-        for name in names {
+        for name in &recipe.counters {
+            let records = u64::from(recipe.records);
+            let expected = if name.ends_with("scheduled") {
+                records * (recipe.responses.len() - 1) as u64
+            } else {
+                records
+            };
             let initial = counter(before, name)?.unwrap_or(0);
             match counter(&after, name)? {
-                Some(value) if value > initial => {
+                Some(value) if value.checked_sub(initial) == Some(expected) => {
                     evidence.push(format!("{name} +{}", value - initial))
                 }
                 Some(value) => {
-                    pending.push(format!("{name} did not increase ({initial} -> {value})"))
+                    ensure!(
+                        value >= initial && value - initial < expected,
+                        "{name}: expected +{expected}, observed {initial} -> {value}"
+                    );
+                    pending.push(format!(
+                        "{name}: expected +{expected}, observed {initial} -> {value}"
+                    ))
                 }
                 None => pending.push(format!("{name} has no logs sample on subject")),
             }
@@ -174,7 +180,13 @@ async fn increases(
         Ok(pending.is_empty())
     })
     .await
-    .with_context(|| format!("retry evidence missing: {}", pending.join(", ")))?;
+    .map_err(|e| {
+        if pending.is_empty() {
+            e
+        } else {
+            e.context(format!("retry evidence missing: {}", pending.join(", ")))
+        }
+    })?;
     Ok(evidence)
 }
 
@@ -182,26 +194,29 @@ async fn increases(
 pub(super) async fn run(engine: &Engine) -> Result<String> {
     let recipe = Recipe::parse(recipe::YAML).context("retry-recovery.yaml")?;
     let (server, attempts) = backend(&recipe).await;
-    let result = tokio::time::timeout(Duration::from_secs(45), deploy(engine, &recipe, &server))
-        .await
-        .context("retry recovery timed out")
-        .and_then(|result| result);
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        deploy(engine, &recipe, &server, &attempts),
+    )
+    .await
+    .context("retry recovery timed out")
+    .and_then(|result| result);
     let attempts = attempts.lock().expect("capture lock");
     let (ids, evidence) = result.with_context(|| {
         let actual: Vec<_> = attempts.iter().map(|a| a.status).collect();
-        if actual == recipe.statuses.repeat(usize::from(recipe.records)) {
+        if actual == recipe.responses.repeat(usize::from(recipe.records)) {
             format!("backend returned HTTP {actual:?}")
         } else {
             format!(
                 "backend returned HTTP {actual:?}, expected {:?} per log",
-                recipe.statuses
+                recipe.responses
             )
         }
     })?;
-    verify_attempts(&attempts, &ids, &recipe.statuses)?;
+    verify_attempts(&attempts, &ids, &recipe.responses)?;
     Ok(format!(
         "Backend HTTP {:?} per log, {} accepted exactly once. {}.",
-        recipe.statuses,
+        recipe.responses,
         ids.len(),
         evidence.join(", ")
     ))
@@ -212,12 +227,13 @@ async fn deploy(
     engine: &Engine,
     recipe: &Recipe,
     server: &MockServer,
+    attempts: &Mutex<Vec<Attempt>>,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let dir = tempfile::tempdir()?;
     let admin = TcpListener::bind(("127.0.0.1", 0))?;
-    let input = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut input = crate::fixture_session::ReservedPort::receiver()?;
     let admin_address = admin.local_addr()?;
-    let input_address = input.local_addr()?;
+    let input_address = std::net::SocketAddr::from(([127, 0, 0, 1], input.port));
     let pipeline = rendered(
         &recipe.pipeline,
         minijinja::context!(
@@ -235,7 +251,8 @@ async fn deploy(
     });
     let path = dir.path().join("engine.json");
     fs::write(&path, serde_json::to_vec(&config)?)?;
-    drop((admin, input));
+    drop(admin);
+    input.release();
     let session = EngineSession::start(
         engine,
         &path,
@@ -258,8 +275,8 @@ async fn deploy(
         .file_name()
         .context("missing run ID")?
         .to_string_lossy();
-    let ids = send_logs(input_address, recipe.records, &run_id).await?;
-    let evidence = increases(&session, &before, &recipe.counters).await?;
+    let ids = send_logs(input_address, recipe, attempts, &run_id).await?;
+    let evidence = increases(&session, &before, recipe).await?;
     let shutdown = client
         .pipelines()
         .shutdown(
@@ -281,7 +298,8 @@ async fn deploy(
 /// Send each ID exactly once. The next log waits for this log's downstream acknowledgement.
 async fn send_logs(
     input_address: std::net::SocketAddr,
-    records: u8,
+    recipe: &Recipe,
+    attempts: &Mutex<Vec<Attempt>>,
     run_id: &str,
 ) -> Result<Vec<String>> {
     let sender = reqwest::Client::builder()
@@ -290,7 +308,7 @@ async fn send_logs(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut ids = Vec::new();
-    for n in 0..records {
+    for n in 0..recipe.records {
         let id = format!("retry-{run_id}-{n}");
         let (_, bytes) = otlp_payload(&id, "retry", false);
         let response = sender
@@ -309,6 +327,11 @@ async fn send_logs(
             ack.partial_success
                 .is_none_or(|p| p.rejected_log_records == 0),
             "input rejected {id}"
+        );
+        ensure!(
+            attempts.lock().expect("capture lock").len()
+                == (usize::from(n) + 1) * recipe.responses.len(),
+            "input acknowledged {id} before the final backend attempt"
         );
         ids.push(id);
     }

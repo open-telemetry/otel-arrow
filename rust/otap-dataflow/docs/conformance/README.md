@@ -260,8 +260,9 @@ shuts down the pipeline and counts all attempts, including late duplicates.
 Exactly one acceptance refers to this controlled experiment. It makes no
 general delivery guarantee when a backend accepts data and loses its response.
 
-To exercise two refusals, use `[429, 503, 200]` for both the backend responses
-and the expected statuses. To see a failure, set `max_elapsed_time` below
+To exercise two refusals, use `[429, 503, 200]` for the backend responses.
+The checker derives the expected attempts from that sequence.
+To see a failure, set `max_elapsed_time` below
 `initial_interval`. The retry budget expires before the second attempt.
 The report includes the backend responses and the failed observation.
 

@@ -7,30 +7,36 @@ use super::*;
 /// Guarantees: the recipe controls the workload, while missing evidence, retries at ingress and unknown fields fail closed.
 #[test]
 fn recipe_preserves_the_recovery_contract() -> Result<()> {
-    let yaml = recipe::YAML;
-    let extended = yaml
-        .replace("[503, 200]", "[429, 503, 200]")
-        .replace("records: 1", "records: 2");
-    let parsed = Recipe::parse(&extended)?;
+    let yaml: serde_json::Value = serde_yaml::from_str(recipe::YAML)?;
+    let mut extended = yaml.clone();
+    extended["services"]["backend"]["responses"] = json!([429, 503, 200]);
+    extended["traffic"]["records"] = json!(2);
+    let parsed = Recipe::parse(&extended.to_string())?;
     assert_eq!(parsed.responses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
-    for (from, to) in [
-        ("client_retries: false", "client_retries: true"),
-        ("same_record: true", "same_record: false"),
-        ("records: 1", "records: 0"),
-        ("records: 1", "records: 1\n  typo: 1"),
-        ("[503, 200]", "[200]"),
-        ("[503, 200]", "[400, 200]"),
-        ("statuses: [503, 200]", "statuses: [502, 200]"),
-        ("delivery: exactly-once", "delivery: any"),
+    for (path, value) in [
+        ("/traffic/client_retries", json!(true)),
+        ("/traffic/records", json!(0)),
+        ("/expect/0/same_record", json!(false)),
+        ("/services/backend/responses", json!([200])),
+        ("/services/backend/responses", json!([400, 200])),
+        ("/expect/1/delivery", json!("any")),
         (
-            "processor.retry.retries.scheduled",
-            "processor.retry.messages.recovered",
+            "/expect/2/name",
+            json!("processor.retry.messages.recovered"),
         ),
-        ("wait_for_result: true", "wait_for_result: false"),
+        (
+            "/pipeline/nodes/input/config/protocols/http/wait_for_result",
+            json!(false),
+        ),
     ] {
-        assert!(Recipe::parse(&yaml.replace(from, to)).is_err(), "{from}");
+        let mut changed = yaml.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(Recipe::parse(&changed.to_string()).is_err(), "{path}");
     }
+    let mut changed = yaml;
+    changed["traffic"]["typo"] = json!(true);
+    assert!(Recipe::parse(&changed.to_string()).is_err());
     Ok(())
 }
 
@@ -52,7 +58,10 @@ fn every_attempt_must_carry_the_original_log() -> Result<()> {
     assert!(check(&[attempt(503, "A"), attempt(200, "A"), attempt(200, "A")]).is_err());
     assert!(check(&[attempt(503, "A"), attempt(200, "B")]).is_err());
     let mut changed = attempt(200, "A");
-    changed.record.as_mut().unwrap().attributes.clear();
+    changed.record.as_mut().unwrap().resource_logs[0].resource = None;
+    assert!(check(&[attempt(503, "A"), changed]).is_err());
+    let mut changed = attempt(200, "A");
+    changed.record.as_mut().unwrap().resource_logs[0].scope_logs[0].scope = None;
     assert!(check(&[attempt(503, "A"), changed]).is_err());
     let mut batch = otlp_payload("A", "retry", false).1;
     batch.extend(otlp_payload("B", "retry", false).1);

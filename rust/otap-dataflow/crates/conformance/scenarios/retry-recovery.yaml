@@ -42,7 +42,6 @@ traffic:
 expect:
   - kind: delivery-attempts
     service: backend
-    statuses: [503, 200]
     same_record: true
   - kind: accepted-records
     service: backend

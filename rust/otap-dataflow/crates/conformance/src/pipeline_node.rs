@@ -693,6 +693,9 @@ pub(super) fn otlp_payload(marker: &str, phase: &str, metrics: bool) -> (&'stati
                 resource_logs: vec![ResourceLogs {
                     resource,
                     scope_logs: vec![ScopeLogs {
+                        scope: (phase == "retry").then(|| otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope {
+                            name: "conformance.retry".into(), ..Default::default()
+                        }),
                         log_records: vec![log],
                         ..Default::default()
                     }],

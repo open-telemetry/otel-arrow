@@ -13,7 +13,6 @@ pub(super) const YAML: &str = include_str!("../../scenarios/retry-recovery.yaml"
 pub(super) struct Recipe {
     pub pipeline: Value,
     pub responses: Vec<u16>,
-    pub statuses: Vec<u16>,
     pub records: u8,
     pub counters: Vec<String>,
 }
@@ -52,19 +51,9 @@ struct Traffic {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum Expectation {
-    DeliveryAttempts {
-        service: String,
-        statuses: Vec<u16>,
-        same_record: bool,
-    },
-    AcceptedRecords {
-        service: String,
-        delivery: String,
-    },
-    MetricIncrease {
-        node: String,
-        name: String,
-    },
+    DeliveryAttempts { service: String, same_record: bool },
+    AcceptedRecords { service: String, delivery: String },
+    MetricIncrease { node: String, name: String },
 }
 
 impl Recipe {
@@ -91,21 +80,20 @@ impl Recipe {
                 && nodes["input"]["config"]["protocols"]["http"]["wait_for_result"] == true,
             "retry recovery requires processor:retry and an input that waits for the result"
         );
-        let mut attempts = None;
+        let mut attempts = false;
         let mut acceptance = false;
         let mut counters = Vec::new();
         for rule in expect {
             match rule {
                 Expectation::DeliveryAttempts {
                     service,
-                    statuses,
                     same_record,
                 } => {
                     ensure!(
-                        service == "backend" && same_record && attempts.is_none(),
+                        service == "backend" && same_record && !attempts,
                         "expected one backend delivery-attempts rule with same_record: true"
                     );
-                    attempts = Some(statuses);
+                    attempts = true;
                 }
                 Expectation::AcceptedRecords { service, delivery } => {
                     ensure!(
@@ -123,19 +111,16 @@ impl Recipe {
                 }
             }
         }
-        let statuses = attempts.unwrap_or_default();
+        let statuses = &services.backend.responses;
         ensure!(
             acceptance
+                && attempts
                 && statuses.len() >= 2
                 && statuses.last() == Some(&200)
                 && statuses[..statuses.len() - 1]
                     .iter()
                     .all(|s| matches!(s, 429 | 502 | 503 | 504)),
             "expect retryable refusals followed by exactly one accepted response"
-        );
-        ensure!(
-            services.backend.responses == statuses,
-            "backend responses must match the expected attempt sequence"
         );
         counters.sort();
         ensure!(
@@ -149,7 +134,6 @@ impl Recipe {
         Ok(Self {
             pipeline,
             responses: services.backend.responses,
-            statuses,
             records: traffic.records,
             counters,
         })

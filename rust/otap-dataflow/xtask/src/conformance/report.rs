@@ -321,6 +321,45 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
+    /// Scenario: A standalone retry run includes a downstream capture summary.
+    /// Guarantees: Both the machine-readable check and the standalone page preserve it.
+    #[test]
+    fn retry_report_preserves_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = dir.path().join("nested/result.json");
+        let page = dir.path().join("result.html");
+        let mut catalog = otel_arrow_dfe_conformance_model::catalog().unwrap();
+        catalog.retain(|id, _| id == "retry-recovery");
+        let detail = "HTTP 503 followed by 200";
+        let report = Report {
+            commit: "candidate",
+            registry: None,
+            observed: Observations {
+                checks: BTreeMap::from([("retry-recovery".into(), true)]),
+                check_details: BTreeMap::from([("retry-recovery".into(), detail.into())]),
+                ..Default::default()
+            },
+            coverage: None,
+            blocking_findings: vec![],
+            elapsed_seconds: 1.0,
+        };
+        report
+            .output(
+                dir.path(),
+                &catalog,
+                None,
+                Some(&metrics),
+                Some(&page),
+                false,
+            )
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_slice(&fs::read(metrics).unwrap()).unwrap();
+        assert_eq!(result["checks"][0]["detail"], detail);
+        let html = fs::read_to_string(page).unwrap();
+        assert!(html.contains("Retry recovery") && html.contains(detail));
+    }
+
     /// Scenario: Rust declarations match the registry but the dashboard cannot observe a signal.
     /// Guarantees: a successful preflight reports counts without replacing or satisfying deployment evidence.
     #[test]
