@@ -2,37 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::pipeline_node::otlp_payload;
 
 /// Scenario: an author changes the workload or adds a second transient refusal.
 /// Guarantees: the recipe controls the workload, while missing evidence, retries at ingress and unknown fields fail closed.
 #[test]
 fn recipe_preserves_the_recovery_contract() -> Result<()> {
-    let yaml = recipe::YAML;
-    let extended = yaml
-        .replace("[503, 200]", "[429, 503, 200]")
-        .replace("records: 1", "records: 2");
-    let parsed = Recipe::parse(&extended, &mut Trace::default())?;
+    let yaml: serde_json::Value = serde_yaml::from_str(recipe::YAML)?;
+    let mut extended = yaml.clone();
+    extended["services"]["backend"]["responses"] = json!([429, 503, 200]);
+    extended["traffic"]["records"] = json!(2);
+    let parsed = Recipe::parse(&extended.to_string(), &mut Trace::default())?;
     assert_eq!(parsed.statuses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
     assert_eq!(
         parsed.counters,
         [
             ("processor.retry.messages.recovered", 2),
-            ("processor.retry.retries.scheduled", 4),
+            ("processor.retry.retries.scheduled", 4)
         ]
     );
-    for (from, to) in [
-        ("client_retries: false", "client_retries: true"),
-        ("same_record: true", "same_record: false"),
-        ("records: 1", "records: 0"),
-        ("records: 1", "records: 1\n  typo: 1"),
-        ("[503, 200]", "[200]"),
-        ("[503, 200]", "[400, 200]"),
-        ("statuses: [503, 200]", "statuses: [502, 200]"),
-        ("delivery: exactly-once", "delivery: any"),
+    for (path, value) in [
+        ("/traffic/client_retries", json!(true)),
+        ("/traffic/records", json!(0)),
+        ("/expect/recovered/0/same_record", json!(false)),
+        ("/services/backend/responses", json!([200])),
+        ("/services/backend/responses", json!([400, 200])),
+        ("/expect/recovered/2/delivery", json!("any")),
         (
-            "/expect/2/name",
+            "/expect/recovered/3/name",
             json!("processor.retry.messages.recovered"),
         ),
         (
@@ -40,14 +37,16 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
             json!(false),
         ),
     ] {
+        let mut changed = yaml.clone();
+        *changed.pointer_mut(path).unwrap() = value;
         assert!(
-            Recipe::parse(&yaml.replace(from, to), &mut Trace::default()).is_err(),
-            "{from}"
+            Recipe::parse(&changed.to_string(), &mut Trace::default()).is_err(),
+            "{path}"
         );
     }
     let mut changed = yaml;
     changed["traffic"]["typo"] = json!(true);
-    assert!(Recipe::parse(&changed.to_string()).is_err());
+    assert!(Recipe::parse(&changed.to_string(), &mut Trace::default()).is_err());
     Ok(())
 }
 

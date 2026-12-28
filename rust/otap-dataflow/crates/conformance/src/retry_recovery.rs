@@ -8,6 +8,7 @@ mod recipe;
 #[cfg(test)]
 mod tests;
 
+use super::pipeline_node::otlp_payload;
 use super::scenario::{
     Delivery, Diagnostic,
     Phase::{Recovered, Refused},
@@ -18,7 +19,7 @@ use otel_arrow_dfe_admin_api::telemetry::{
     AttributeValue, MetricValue, MetricsOptions, MetricsResponse,
 };
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
-    collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value, logs::v1::LogRecord,
+    collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
 };
 use otel_arrow_dfe_validation::deployment::{Engine, EngineSession, wait_for};
 use prost::Message;
@@ -127,11 +128,18 @@ async fn increases(
                 Ok((name, expected, base, current))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(samples.iter().all(|&(_, expected, base, current)| {
+        // A cumulative counter that overshoots cannot recover.
+        Ok(samples.iter().any(|&(_, expected, base, current)| {
+            current.is_some_and(|v| v < base || v - base > expected)
+        }) || samples.iter().all(|&(_, expected, base, current)| {
             current.and_then(|n| n.checked_sub(base)) == Some(expected)
         }))
     })
     .await;
+    let result = match result {
+        Err(error) if !error.is::<tokio::time::error::Elapsed>() => return Err(error),
+        other => other,
+    };
     let mut evidence = Vec::new();
     let mut missing = Vec::new();
     for (name, expected, base, current) in samples {
@@ -149,6 +157,11 @@ async fn increases(
         }
     }
     result.with_context(|| format!("retry evidence missing: {}", missing.join(", ")))?;
+    ensure!(
+        missing.is_empty(),
+        "retry counter mismatch: {}",
+        missing.join(", ")
+    );
     Ok(evidence)
 }
 
@@ -172,12 +185,32 @@ pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Resul
     let ids = (0..usize::from(recipe.records))
         .map(|i| pipeline.marker(i))
         .collect::<Vec<_>>();
-    let sent = pipeline.send_ids(recipe.records).await;
-    let counters = match sent {
+    let sent = async {
+        for (n,id) in ids.iter().enumerate() {
+            let expected = (n+1)*recipe.statuses.len();
+            let request = pipeline.send(id, otlp_payload(id,"retry",false).1);
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                ack = &mut request => {
+                    ack?;
+                    return Err(crate::scenario::InputViolation("acknowledged before backend acceptance").into());
+                }
+                ready = wait_for("final backend attempt", async || Ok(server.requests() >= expected)) => ready?,
+            }
+            server.release_through(expected);
+            request.await?;
+        }
+        Ok(())
+    }.await;
+    server.release();
+    let counters = match trace.acknowledgement(Recovered, sent) {
         Ok(_) => increases(&pipeline.session, &before, &recipe.counters, trace).await,
-        Err(error) => Err(error),
+        Err(error) if error.is::<crate::scenario::InputViolation>() => Err(error),
+        Err(error) => return Err(error),
     };
     let shutdown = pipeline.shutdown().await;
+    drop(pipeline);
     let attempts: Vec<_> = server
         .attempts()
         .await?
@@ -205,16 +238,29 @@ pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Resul
     );
     let sequence = trace.assertion(
         Recovered,
-        recipe::sequence(&recipe.statuses),
+        recipe::sequence(),
         verify_attempts(&attempts, &ids, &recipe.statuses),
     );
     let accepted = attempts
         .iter()
         .filter(|a| a.status == 200)
         .filter_map(|a| a.record.as_ref().ok())
-        .filter_map(|log| match log.body.as_ref()?.value.as_ref()? {
-            any_value::Value::StringValue(id) => Some(id.clone()),
-            _ => None,
+        .filter_map(|log| {
+            match log
+                .resource_logs
+                .first()?
+                .scope_logs
+                .first()?
+                .log_records
+                .first()?
+                .body
+                .as_ref()?
+                .value
+                .as_ref()?
+            {
+                any_value::Value::StringValue(id) => Some(id.clone()),
+                _ => None,
+            }
         })
         .collect();
     let delivery = trace.assertion(

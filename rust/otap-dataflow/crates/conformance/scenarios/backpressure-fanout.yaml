@@ -23,8 +23,8 @@ pipeline:
         await_ack: all
         max_inflight: 2
         destinations:
-          - {port: healthy}
           - {port: slow}
+          - {port: healthy}
     healthy:
       type: exporter:otlp_http
       config: {endpoint: '{{ healthy.url }}', client_pool_size: 1, http: {}}

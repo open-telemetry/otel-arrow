@@ -29,10 +29,9 @@ pub(super) fn refusal() -> Rule {
         service: "backend".into(),
     }
 }
-pub(super) fn sequence(statuses: &[u16]) -> Rule {
+pub(super) fn sequence() -> Rule {
     Rule::DeliveryAttempts {
         service: "backend".into(),
-        statuses: statuses.to_owned(),
         same_record: true,
     }
 }
@@ -91,7 +90,8 @@ impl Recipe {
         *trace = experiment.validate(
             [(Refused, refusal())],
             [
-                (Recovered, sequence(&statuses)),
+                (Recovered, sequence()),
+                (Recovered, Rule::AllInputsAcknowledged {}),
                 (Recovered, Rule::delivery("backend", Delivery::ExactlyOnce)),
                 (Recovered, metric(counters[0].0)),
                 (Recovered, metric(counters[1].0)),

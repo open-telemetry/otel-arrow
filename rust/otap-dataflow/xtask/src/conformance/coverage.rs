@@ -296,8 +296,8 @@ pub fn check(
         check_release_inputs(base, problems)?;
         if let Some(bytes) = read_base(base, &format!("{DOCS}/checks.yaml"))? {
             problems.extend(lost_scenarios(
-                &parse_catalog(&bytes)?,
-                &parse_catalog(&fs::read(format!("{DOCS}/checks.yaml"))?)?,
+                &parse_catalog(std::str::from_utf8(&bytes)?)?,
+                &parse_catalog(&fs::read_to_string(format!("{DOCS}/checks.yaml"))?)?,
             ));
         }
         existing = ids(&read_base(base, INVENTORY)?.context("missing base inventory")?)?;

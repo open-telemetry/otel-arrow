@@ -99,7 +99,7 @@ their per-operation expectations described above.
 ### Add a workload without changing Rust
 
 1. Copy [retry-recovery.yaml](retry-recovery.yaml) to `retry-repeated.yaml`.
-2. Set `records: 2` and use `[429, 503, 200]` for both `responses` and `statuses`.
+2. Set `records: 2` and use `[429, 503, 200]` for the backend `responses`.
 3. Copy the `retry-recovery` entry in the [catalog](../../../docs/conformance/checks.yaml)
    to the key `retry-repeated`. Keep `scenario: retry-recovery`, the URN
    and the source reference. Describe the new workload in `method`.

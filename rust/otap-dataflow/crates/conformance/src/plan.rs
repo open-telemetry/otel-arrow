@@ -320,7 +320,7 @@ impl<'a> ExecutionPlan<'a> {
             operations: (!startup_only).then_some(rollout.operations),
             finding,
             behavior_checks: Default::default(),
-            check_details: observed.check_details,
+            check_details: Default::default(),
             experiments: observed.experiments,
             check_errors: Default::default(),
             deployment_gaps: Default::default(),

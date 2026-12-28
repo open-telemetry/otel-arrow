@@ -27,12 +27,37 @@ pub(super) fn verify_experiments(
         expect: BTreeMap<Phase, Vec<Rule>>,
     }
     fn complete(required: &BTreeMap<Phase, Vec<Rule>>, actual: &[Step]) -> bool {
-        actual.len() == required.values().map(Vec::len).sum::<usize>()
+        !required.is_empty()
+            && actual.len() == required.values().map(Vec::len).sum::<usize>()
             && required.iter().all(|(phase, rules)| {
-                rules
-                    .iter()
-                    .all(|rule| actual.iter().any(|s| s.phase == *phase && s.rule == *rule))
+                !rules.is_empty()
+                    && rules.iter().enumerate().all(|(index, rule)| {
+                        !rules[..index].contains(rule)
+                            && actual
+                                .iter()
+                                .filter(|s| s.phase == *phase && s.rule == *rule)
+                                .count()
+                                == 1
+                    })
             })
+    }
+    for (id, proof) in experiments {
+        ensure!(
+            catalog
+                .get(id)
+                .and_then(|contract| contract.scenario)
+                .and_then(Scenario::recipe_subjects)
+                .is_some(),
+            "{id}: unexpected deployment evidence"
+        );
+        let assessed = proof.assessed_status();
+        // Cleanup may interrupt a deployment after its last passing assertion.
+        ensure!(
+            checks.get(id) == Some(&(proof.verdict == Status::Passed))
+                && (proof.verdict == assessed
+                    || (assessed == Status::Passed && proof.verdict == Status::Inconclusive)),
+            "{id}: scenario verdict disagrees with the recorded checks"
+        );
     }
     for (id, contract) in catalog {
         if contract
@@ -50,9 +75,9 @@ pub(super) fn verify_experiments(
             .join(DFE)
             .join("crates/conformance/scenarios")
             .join(format!("{id}.yaml"));
-        let rules: Required = serde_yaml::from_slice(
+        let rules: Required = serde_yaml::from_value(serde_yaml::from_slice(
             &std::fs::read(&path).with_context(|| path.display().to_string())?,
-        )?;
+        )?)?;
         ensure!(
             proof.verdict == Status::Passed
                 && proof.assessed_status() == Status::Passed
@@ -195,6 +220,19 @@ mod tests {
             {"phase":"delivered","rule":{"kind":"accepted-records","service":"backend","delivery":"exactly-once"},"status":"passed"}]}
         }))?;
         verify(&rows)?;
+        let failed = [("wire-fidelity".into(), false)].into();
+        assert!(verify_experiments(dir.path(), &catalog, &failed, &rows).is_err());
+        let path = folder.join("wire-fidelity.yaml");
+        let source = fs::read_to_string(&path)?;
+        for replacement in [
+            "  delivered: []\n  delivered:",
+            "  saturated: []\n  delivered:",
+            "  delivered: [{kind: all-inputs-acknowledged}, {kind: all-inputs-acknowledged}]\n#",
+        ] {
+            fs::write(&path, source.replace("  delivered:", replacement))?;
+            assert!(verify(&rows).is_err(), "{replacement}");
+        }
+        fs::write(&path, source)?;
         rows.get_mut("wire-fidelity").unwrap().establish[0].status = Status::Inconclusive;
         assert!(verify(&rows).is_err());
         let proof = rows.get_mut("wire-fidelity").unwrap();

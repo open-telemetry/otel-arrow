@@ -93,7 +93,9 @@ impl State {
     /// messages sit between the router and exporter is implementation-specific.
     fn at_limit(&self, condition: Condition) -> bool {
         match condition {
-            Condition::Fanout { limit } => self.active == Some(limit),
+            Condition::Fanout { limit } => {
+                self.active == Some(limit) && self.admitted.is_some_and(|n| n >= limit)
+            }
             Condition::Router { capacity } => {
                 self.slow == Some(capacity) && self.slow_capacity == Some(capacity)
             }
@@ -179,9 +181,9 @@ async fn saturated(
     trace.condition(Saturated, condition.boundary(), last.at_limit(condition))?;
     reached?;
 
-    // Compare the admission counter across an actual control interval. Never
-    // infer how many records the router parks internally from the queue depth.
-    let admitted = last.admitted;
+    // The router can park one more log after the first full-queue sample.
+    // Let one collection interval settle, then measure over a second interval.
+    let mut admitted = None;
     let mut baseline = last.control;
     let progress = wait_for("control progress under pressure", async || {
         last = state(pipeline).await?;
@@ -189,9 +191,24 @@ async fn saturated(
         let Some(control) = last.control else {
             return Ok(false);
         };
-        Ok(control > *baseline.get_or_insert(control))
+        if control <= *baseline.get_or_insert(control) {
+            return Ok(false);
+        }
+        if admitted.is_none() {
+            baseline = Some(control);
+            admitted = last.admitted;
+            return Ok(false);
+        }
+        Ok(true)
     })
     .await;
+    if let Err(error) = &progress
+        && (!error.is::<tokio::time::error::Elapsed>()
+            || last.control.is_none()
+            || last.admitted.is_none())
+    {
+        return progress;
+    }
     trace.assertion(
         Saturated,
         Rule::ControlResponsive {
@@ -224,10 +241,10 @@ async fn saturated(
                 Rule::RouteProgress {
                     service: "healthy".into(),
                 },
-                require(
-                    healthy.requests() > 0,
-                    "parallel fan-out did not reach the healthy destination while blocked",
-                ),
+                wait_for("healthy fan-out delivery while blocked", async || {
+                    Ok(healthy.requests() > 0)
+                })
+                .await,
             )?;
         }
         Condition::Router { .. } => trace.assertion(
@@ -282,6 +299,7 @@ pub(super) async fn run(
         response = sends.try_next() => {
             let (rule,error) = match response {
                 Ok(_) => (Rule::NoPrematureAck {},anyhow::anyhow!("input acknowledged before release")),
+                Err(error) if !error.is::<crate::scenario::InputViolation>() => return Err(error),
                 Err(error) => (Rule::NoUpstreamNack {},error.context("upstream refusal before release")),
             };
             trace.assertion(Saturated,rule,Err::<(),_>(error))?;
@@ -292,7 +310,7 @@ pub(super) async fn run(
     trace.assertion(Saturated, Rule::NoPrematureAck {}, Ok(()))?;
     let start = std::time::Instant::now();
     slow.release();
-    let completed = async {
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(12), async {
         while sends
             .try_next()
             .await
@@ -300,14 +318,20 @@ pub(super) async fn run(
             .is_some()
         {}
         Ok(())
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(crate::scenario::InputViolation(
+            "input acknowledgement deadline exceeded after release",
+        )
+        .into())
+    });
     trace.sample(
         Recovered,
         Diagnostic::RecoveryDuration {},
         Some(start.elapsed().as_millis() as u64),
     );
-    trace.assertion(Recovered, Rule::AllInputsAcknowledged {}, completed)?;
+    trace.acknowledgement(Recovered, completed)?;
     drop(sends);
     let mut last = State::default();
     let drained = wait_for("admission of all logs after release", async || {
@@ -324,7 +348,13 @@ pub(super) async fn run(
                 || (last.active == Some(0) && last.throttled == Some(0))))
     })
     .await;
-    trace.assertion(
+    if drained
+        .as_ref()
+        .is_err_and(|e| !e.is::<tokio::time::error::Elapsed>())
+    {
+        drained?;
+    }
+    let resumed = trace.assertion(
         Recovered,
         Rule::AdmissionResumed {
             node: "subject".into(),
@@ -333,7 +363,7 @@ pub(super) async fn run(
             last.admitted == Some(recipe.records as u64),
             "admission did not resume after release",
         ),
-    )?;
+    );
     if matches!(recipe.condition, Condition::Fanout { .. }) {
         let active = trace.assertion(
             Recovered,
@@ -354,7 +384,7 @@ pub(super) async fn run(
         active?;
         throttle?;
     }
-    drained?;
+    resumed?;
     pipeline.shutdown().await?;
     let (delivery, other, destination) = match recipe.condition {
         Condition::Fanout { .. } => (

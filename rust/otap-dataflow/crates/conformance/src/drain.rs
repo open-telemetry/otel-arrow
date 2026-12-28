@@ -40,6 +40,8 @@ fn parse(yaml: &str, trace: &mut Trace) -> Result<Recipe> {
             && batch["otap"]["min_size"]
                 .as_u64()
                 .is_some_and(|n| n > count)
+            && batch["format"] == "otap"
+            && batch["max_batch_duration"] == "1h"
             && batch["otap"]["sizer"] == "items"
             && nodes["batch"]["type"] == "processor:batch"
             && nodes["buffer"]["type"] == "processor:durable_buffer"
@@ -81,6 +83,52 @@ fn parse(yaml: &str, trace: &mut Trace) -> Result<Recipe> {
     Ok(recipe)
 }
 
+/// Dequeue precedes batch processing. Wait for a later control observation
+/// before asserting that no log has crossed the batch -> buffer boundary.
+async fn retained_batch(
+    engine: &otel_arrow_dfe_validation::deployment::EngineSession,
+    pipeline: &str,
+    count: u64,
+    consumed: &mut Option<u64>,
+) -> Result<bool> {
+    let mut before = None;
+    let mut held = false;
+    until("batch control progress after admission", async || {
+        let snapshot = engine.client().telemetry().metrics(&MetricsOptions{
+            keep_all_zeroes: true, reset: false
+        }).await?;
+        let mut admitted = None;
+        let mut control = None;
+        let mut forwarded = None;
+        for set in &snapshot.metric_sets {
+            let attr = |key: &str| match set.attributes.get(key) {
+                Some(AttributeValue::String(s)) => s.as_str(),
+                _ => "",
+            };
+            if attr("pipeline.id") != pipeline { continue; }
+            for point in &set.metrics {
+                if point.metadata.name != "messages" { continue; }
+                let MetricValue::U64(n) = point.value else { continue; };
+                let kind = attr("channel.kind");
+                if kind == "pdata" && !matches!(point.attributes.get("signal"), Some(AttributeValue::String(s)) if s=="logs") {
+                    continue;
+                }
+                match (set.name.as_str(),attr("node.id"),kind) {
+                    ("channel.receiver","batch","pdata") => admitted = Some(n),
+                    ("channel.receiver","batch","control") => control = Some(n),
+                    ("channel.sender","batch","pdata") if matches!(point.attributes.get("outcome"), Some(AttributeValue::String(s)) if s=="success") => forwarded = Some(n),
+                    _ => (),
+                }
+            }
+        }
+        *consumed = admitted;
+        held = forwarded == Some(0);
+        let Some(tick) = control else { return Ok(false) };
+        Ok(admitted == Some(count) && forwarded.is_some() && tick > *before.get_or_insert(tick))
+    }).await?;
+    Ok(held)
+}
+
 /// Count every admitted ID after shutdown. A partial batch must remain buffered until then.
 pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
     let recipe = parse(yaml, trace)?;
@@ -94,37 +142,12 @@ pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> 
     )
     .await?;
     let admitted = pipeline.send_ids(count).await?;
-    // A successful HTTP response acknowledges ingress. Also wait for the batch
-    // processor to consume every request so the test actually drains buffered work.
     let mut consumed = None;
-    let ready = until(
-        "batch processor to consume every admitted log",
-        async || {
-            let metrics = pipeline
-                .session
-                .client()
-                .telemetry()
-                .metrics(&MetricsOptions::default())
-                .await?;
-            Ok(metrics.metric_sets.iter().any(|set| {
-                let attr = |key: &str| match set.attributes.get(key) {
-                    Some(AttributeValue::String(s)) => Some(s.as_str()),
-                    _ => None,
-                };
-                set.name == "channel.receiver"
-                    && attr("pipeline.id") == Some("drain")
-                    && attr("node.id") == Some("batch")
-                    && attr("channel.kind") == Some("pdata")
-                    && set.metrics.iter().any(|m| {
-                        m.metadata.name == "messages"
-                            && matches!(m.attributes.get("signal"), Some(AttributeValue::String(s)) if s == "logs")
-                            && matches!(m.value, MetricValue::U64(n) if {
-                                consumed = Some(n);
-                                n == admitted.len() as u64
-                            })
-                    })
-            }))
-        },
+    let ready = retained_batch(
+        &pipeline.session,
+        "drain",
+        admitted.len() as u64,
+        &mut consumed,
     )
     .await;
     trace.sample(
@@ -135,11 +158,11 @@ pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> 
         consumed,
     );
     trace.condition(BeforeShutdown, admission(), ready.is_ok())?;
-    ready?;
+    let retained = ready?;
     trace.assertion(
         BeforeShutdown,
         Rule::delivery("backend", Delivery::None),
-        if sink.requests() == 0 {
+        if retained && sink.requests() == 0 {
             Ok(())
         } else {
             Err(anyhow::anyhow!("partial batch escaped before shutdown"))
@@ -188,6 +211,8 @@ mod tests {
         let _ = parse(YAML, &mut Trace::default())?;
         for (from, to) in [
             ("records: 7", "records: 64"),
+            ("format: otap", "format: preserve"),
+            ("max_batch_duration: 1h", "max_batch_duration: 200ms"),
             ("to: buffer", "to: out"),
             ("wait_for_result: false", "wait_for_result: true"),
             ("delivery: none", "delivery: exactly-once"),

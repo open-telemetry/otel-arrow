@@ -62,9 +62,9 @@ fn step(s: &Step) -> Row {
         Rule::RouteIdle { node } => format!("The route to {node} stays idle and writable"),
         Rule::MetricValue { name, equals, .. } => format!("{name} = {equals}"),
         Rule::MetricIncrease { name, .. } => format!("{name} increases by the expected count"),
-        Rule::DeliveryAttempts {
-            service, statuses, ..
-        } => format!("{service} sees the same log across HTTP {statuses:?}"),
+        Rule::DeliveryAttempts { service, .. } => {
+            format!("{service} sees the original log on each scripted attempt")
+        }
         Rule::AcceptedRecords {
             service,
             delivery: Delivery::ExactlyOnce,

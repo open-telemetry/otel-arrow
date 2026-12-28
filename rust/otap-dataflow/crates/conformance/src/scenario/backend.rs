@@ -58,7 +58,7 @@ impl Service {
             Self::Responses(statuses) => statuses.repeat(count),
             _ => vec![200; count],
         };
-        Backend::start(responses, *self == Self::Hold).await
+        Backend::start(responses, *self != Self::Accept).await
     }
 }
 
@@ -68,7 +68,7 @@ type Capture = Vec<(u16, Bytes)>;
 pub struct Backend {
     pub url: String,
     received: Arc<Mutex<Capture>>,
-    release: watch::Sender<bool>,
+    release: watch::Sender<usize>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -77,7 +77,7 @@ impl Backend {
     async fn start(responses: Vec<u16>, hold: bool) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let (release, gate) = watch::channel(!hold);
+        let (release, gate) = watch::channel(if hold { 0 } else { usize::MAX });
         let received = Arc::new(Mutex::new(Vec::new()));
         let capture = Arc::clone(&received);
         let responses = Arc::new(responses);
@@ -86,16 +86,20 @@ impl Backend {
             let mut gate = gate.clone();
             let capture = Arc::clone(&capture);
             async move {
-                let status = {
+                let (index, status) = {
                     let mut records = capture.lock().expect("capture lock");
                     let index = records.len();
                     let status = responses.get(index).copied().unwrap_or(400);
                     if index <= responses.len() {
                         records.push((status, body));
                     }
-                    status
+                    (index, status)
                 };
-                if status == 400 || gate.wait_for(|open| *open).await.is_err() {
+                // Refusals are immediate. A scripted success waits for the
+                // probe to verify that the upstream request is still pending.
+                if status == 400
+                    || (status == 200 && gate.wait_for(|end| index < *end).await.is_err())
+                {
                     return StatusCode::BAD_REQUEST;
                 }
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST)
@@ -120,7 +124,11 @@ impl Backend {
     }
 
     pub fn release(&self) {
-        let _ = self.release.send_replace(true);
+        self.release_through(usize::MAX);
+    }
+
+    pub fn release_through(&self, requests: usize) {
+        let _ = self.release.send_replace(requests);
     }
 
     /// Join the server after engine shutdown. Pending requests must be counted
@@ -132,7 +140,10 @@ impl Backend {
             .expect("capture shutdown")
             .send(())
             .map_err(|()| anyhow::anyhow!("OTLP capture server exited early"))?;
-        (&mut self.task).await.context("joining OTLP capture")??;
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.task)
+            .await
+            .context("capture shutdown timed out")?
+            .context("joining OTLP capture")??;
         Ok(std::mem::take(
             &mut *self.received.lock().expect("capture lock"),
         ))
@@ -175,5 +186,62 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.release();
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_validation::deployment::wait_for;
+    use serde_json::json;
+
+    /// Scenario: a recipe selects an ambiguous, empty or oversized response policy.
+    /// Guarantees: only one supported policy with a bounded sequence is admitted.
+    #[test]
+    fn response_policies_are_bounded() {
+        let parse = serde_json::from_value::<Service>;
+        for invalid in [
+            json!({"kind":"otlp-grpc"}),
+            json!({"kind":"otlp-http","responses":[]}),
+            json!({"kind":"otlp-http","responses":vec![200;33]}),
+            json!({"kind":"otlp-http","behavior":"hold-response","responses":[200]}),
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+        assert!(parse(json!({"kind":"otlp-http","responses":vec![200;32]})).is_ok());
+    }
+
+    /// Scenario: one held attempt is followed by more requests than the script allows.
+    /// Guarantees: capture precedes release and retains only the first unexpected body.
+    #[tokio::test]
+    async fn holds_ack_and_bounds_overflow() -> Result<()> {
+        let server = Service::Hold.start(1).await?;
+        let client = reqwest::Client::new();
+        let request = |body| {
+            client
+                .post(format!("{}/v1/logs", server.url))
+                .body(body)
+                .send()
+        };
+        let pending = request("first");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            response = &mut pending => panic!("early response {response:?}"),
+            ready = wait_for("held request",async || Ok(server.requests()==1)) => ready?,
+        }
+        server.release();
+        assert_eq!(pending.await?.status(), StatusCode::OK);
+        for extra in ["duplicate", "overflow"] {
+            assert_eq!(request(extra).await?.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            server.attempts().await?,
+            vec![
+                (200, Bytes::from_static(b"first")),
+                (400, Bytes::from_static(b"duplicate"))
+            ]
+        );
+        Ok(())
     }
 }

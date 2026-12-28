@@ -31,6 +31,8 @@ fn requires_pending_work_at_the_admission_boundary() {
     assert!(!state.at_limit(router));
     state.active = Some(2);
     assert!(state.at_limit(Condition::Fanout { limit: 2 }));
+    state.admitted = Some(1);
+    assert!(!state.at_limit(Condition::Fanout { limit: 2 }));
 }
 
 /// Parse into a fresh report in each validation test.
@@ -53,6 +55,7 @@ fn protects_both_backpressure_phases() -> Result<()> {
         let source = yaml(id)?;
         let _ = parse(scenario, source)?;
         for (from, to) in [
+            ("to: slow}", "to: healthy}"),
             ("concurrency: 8", "concurrency: 2"),
             ("client_retries: false", "client_retries: true"),
             ("hold-response", "immediate"),
@@ -69,9 +72,22 @@ fn protects_both_backpressure_phases() -> Result<()> {
                 "{id} {from}"
             );
         }
+        if scenario == Scenario::BackpressureContentRouter {
+            for (from, to) in [
+                ("default_output: miss", "default_output: hit"),
+                ("service.name", "service.other"),
+                ("pressure: hit", "pressure: miss"),
+            ] {
+                assert!(
+                    parse(scenario, &source.replace(from, to)).is_err(),
+                    "{from}"
+                );
+            }
+        }
         if scenario != Scenario::BackpressureFanout {
             for (from, to) in [
                 ("pdata: 4", "pdata: 8"),
+                ("pdata: 4", "pdata: 6"),
                 ("on_full: backpressure", "on_full: reject_immediately"),
                 ("route-idle", "route-full"),
             ] {
@@ -106,27 +122,49 @@ fn protects_both_backpressure_phases() -> Result<()> {
 fn separates_pressure_conditions_assertions_and_readings() -> Result<()> {
     let yaml = yaml("backpressure-type-router")?;
     let scenario = Scenario::BackpressureTypeRouter;
-    let (required, _) = yaml.split_once("observe:").unwrap();
-    let mut trace = Trace::default();
-    let _ = recipe::parse(scenario, required, &mut trace)?;
-    assert!(trace.0.observe.is_empty());
-    for (old, new) in [
-        ("    - {kind: route-full, node: slow}\n", ""),
-        ("establish:", "establish:\n  saturated: []"),
-        ("minimum: 1", "minimum: 0"),
-        ("    - {kind: no-upstream-nack}\n", ""),
-        ("kind: queue-depth, node: slow", "kind: no-upstream-nack"),
-        (
-            "kind: queue-depth, node: slow",
-            "kind: queue-depth, node: slow, equals: 4",
-        ),
-        ("queue-depth, node: slow", "queue-depth, node: subject"),
-        ("observe:\n  saturated:", "observe:\n  delivered:"),
-    ] {
-        assert!(
-            parse(scenario, &yaml.replace(old, new)).is_err(),
-            "{old} -> {new}"
-        );
+    use serde_json::{Value, json};
+    for newline in ["\n", "\r\n"] {
+        let text = yaml.replace("\r\n", "\n").replace('\n', newline);
+        let _ = parse(scenario, &text)?;
+        let original: Value = serde_yaml::from_str(&text)?;
+        let mut required = original.clone();
+        let _ = required.as_object_mut().unwrap().remove("observe");
+        let mut trace = Trace::default();
+        let _ = recipe::parse(scenario, &serde_yaml::to_string(&required)?, &mut trace)?;
+        assert!(trace.0.observe.is_empty());
+        assert!(parse(scenario, &format!("establish: {{}}{newline}{text}")).is_err());
+        for (section, index) in [("establish", 2), ("expect", 3)] {
+            let mut changed = original.clone();
+            let _ = changed[section]["saturated"]
+                .as_array_mut()
+                .unwrap()
+                .remove(index);
+            assert!(
+                parse(scenario, &serde_yaml::to_string(&changed)?).is_err(),
+                "{section}"
+            );
+        }
+        for (pointer, value) in [
+            ("/establish/saturated", json!([])),
+            ("/establish/saturated/1/minimum", json!(0)),
+            ("/observe/saturated/1", json!({"kind":"no-upstream-nack"})),
+            (
+                "/observe/saturated/1",
+                json!({"kind":"queue-depth","node":"slow","equals":4}),
+            ),
+            ("/observe/saturated/1/node", json!("subject")),
+            (
+                "/observe",
+                json!({"delivered":original["observe"]["saturated"]}),
+            ),
+        ] {
+            let mut changed = original.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                parse(scenario, &serde_yaml::to_string(&changed)?).is_err(),
+                "{pointer}"
+            );
+        }
     }
     Ok(())
 }
@@ -143,6 +181,22 @@ fn pressure_verdict_requires_evidence_even_without_diagnostics() -> Result<()> {
         &mut trace,
     )?;
     assert_eq!(trace.0.assessed_status(), Status::Inconclusive);
+    assert!(
+        trace
+            .acknowledgement(Recovered, Err(anyhow::anyhow!("decode error")))
+            .is_err()
+    );
+    assert_eq!(trace.0.assessed_status(), Status::Inconclusive);
+    assert!(
+        trace
+            .acknowledgement(
+                Recovered,
+                Err(crate::scenario::InputViolation("refused").into())
+            )
+            .is_err()
+    );
+    assert_eq!(trace.0.assessed_status(), Status::Failed);
+    trace.acknowledgement(Recovered, Ok(()))?;
     let nack = Rule::NoUpstreamNack {};
     assert!(
         trace

@@ -163,7 +163,8 @@ pub fn catalog() -> Result<Catalog> {
     parse_catalog(include_str!("../../../../docs/conformance/checks.yaml"))
 }
 
-fn parse_catalog(yaml: &str) -> Result<Catalog> {
+/// Validate both the current and base revision catalogs before comparing coverage.
+pub fn parse_catalog(yaml: &str) -> Result<Catalog> {
     // Parsing a YAML mapping first rejects duplicate IDs before conversion to BTreeMap.
     let entries: Catalog = serde_yaml::from_value(serde_yaml::from_str(yaml)?)?;
     let mut scenarios = BTreeSet::new();

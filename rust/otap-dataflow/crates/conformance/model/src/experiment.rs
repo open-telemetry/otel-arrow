@@ -44,8 +44,6 @@ pub enum Rule {
     DeliveryAttempts {
         /// Loopback service name.
         service: String,
-        /// HTTP responses per submitted record.
-        statuses: Vec<u16>,
         /// Require identical logs on every attempt.
         same_record: bool,
     },

@@ -46,6 +46,8 @@ traffic:
         request:
           method: GET
           duration_ms: 42
+          offset: -3
+          ratio: 0.25
           success: true
           tags: [production, frontend]
 establish:

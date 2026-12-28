@@ -22,6 +22,17 @@ use std::{
     net::{SocketAddr, TcpListener},
 };
 
+/// Protocol violations are distinct from connection or decoding errors.
+#[derive(Debug)]
+pub(crate) struct InputViolation(pub &'static str);
+
+impl std::fmt::Display for InputViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for InputViolation {}
+
 /// One isolated deployment with reserved listeners, a private data directory
 /// and an ingress client that cannot retry or follow redirects.
 pub struct Pipeline {
@@ -29,6 +40,7 @@ pub struct Pipeline {
     name: &'static str,
     input: SocketAddr,
     second: Option<SocketAddr>,
+    _input: fixture_session::ReservedPort,
     sender: reqwest::Client,
     dir: tempfile::TempDir,
     observer: Option<Observer>,
@@ -66,7 +78,7 @@ impl Pipeline {
     ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let admin = TcpListener::bind(("127.0.0.1", 0))?;
-        let input = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut input = fixture_session::ReservedPort::receiver()?;
         let second = template["nodes"]
             .get("second")
             .map(|_| TcpListener::bind(("127.0.0.1", 0)))
@@ -78,7 +90,7 @@ impl Pipeline {
             .transpose()?;
         let otap_address = otap.as_ref().map(TcpListener::local_addr).transpose()?;
         let admin_address = admin.local_addr()?;
-        let input_address = input.local_addr()?;
+        let input_address = SocketAddr::from(([127, 0, 0, 1], input.port));
         let pipeline = rendered(
             template,
             minijinja::context!(
@@ -124,7 +136,8 @@ impl Pipeline {
         }
         let path = dir.path().join("engine.json");
         fs::write(&path, serde_json::to_vec(&config)?)?;
-        drop((admin, input, otap, second, observer));
+        input.release();
+        drop((admin, otap, second, observer));
         let session = EngineSession::start(
             engine,
             &path,
@@ -161,6 +174,7 @@ impl Pipeline {
             session,
             name,
             input: input_address,
+            _input: input,
             second: second_address,
             sender,
             dir,
@@ -195,7 +209,12 @@ impl Pipeline {
 
     /// Submit one OTLP request and reject partial success with any dropped logs.
     pub async fn send(&self, id: &str, bytes: Vec<u8>) -> Result<()> {
-        self.send_at(0, id, bytes).await
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            self.send_at(0, id, bytes),
+        )
+        .await
+        .map_err(|_| InputViolation("input acknowledgement deadline exceeded"))?
     }
 
     /// Alternate between both receiver instances for a fan-in workload.
@@ -212,17 +231,18 @@ impl Pipeline {
             .body(bytes)
             .send()
             .await?;
-        ensure!(
-            response.status() == 200,
-            "input returned {} for {id}",
-            response.status()
-        );
+        if response.status() != 200 {
+            return Err(anyhow::Error::new(InputViolation("input refused"))
+                .context(format!("input returned {} for {id}", response.status())));
+        }
         let ack = ExportLogsServiceResponse::decode(response.bytes().await?)?;
-        ensure!(
-            ack.partial_success
-                .is_none_or(|p| p.rejected_log_records == 0),
-            "input rejected {id}"
-        );
+        if ack
+            .partial_success
+            .is_some_and(|p| p.rejected_log_records != 0)
+        {
+            return Err(anyhow::Error::new(InputViolation("partial refusal"))
+                .context(format!("input rejected {id}")));
+        }
         Ok(())
     }
 

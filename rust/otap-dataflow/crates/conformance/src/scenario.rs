@@ -12,7 +12,7 @@ use expect::Phases;
 pub use expect::Trace;
 use otel_arrow_dfe_conformance_model::experiment::Status;
 pub use otel_arrow_dfe_conformance_model::experiment::{Delivery, Diagnostic, Phase, Rule};
-pub use pipeline::Pipeline;
+pub(crate) use pipeline::{InputViolation, Pipeline};
 
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::Scenario;
@@ -39,7 +39,7 @@ pub async fn run(
     trace: &mut Trace,
 ) -> Result<String> {
     let yaml = recipe(id)?;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+    let result = tokio::time::timeout(std::time::Duration::from_secs(90), async {
         match scenario {
             Scenario::FiniteIdDrain => crate::drain::finite_id_drain(engine, yaml, trace).await,
             Scenario::WireFidelity => crate::wire_fidelity::run(engine, yaml, trace).await,

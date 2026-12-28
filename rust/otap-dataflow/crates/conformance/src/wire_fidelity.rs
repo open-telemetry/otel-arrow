@@ -113,8 +113,11 @@ fn otlp(value: &Value) -> Result<AnyValue> {
     let field = match value {
         Value::String(s) => Field::StringValue(s.clone()),
         Value::Bool(b) => Field::BoolValue(*b),
-        Value::Number(n) if n.is_f64() => Field::DoubleValue(n.as_f64().context("invalid double")?),
-        Value::Number(n) => Field::IntValue(n.as_i64().context("integer outside OTLP i64 range")?),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Field::IntValue(i),
+            None if n.is_u64() => anyhow::bail!("integer outside OTLP i64 range"),
+            None => Field::DoubleValue(n.as_f64().context("invalid double")?),
+        },
         Value::Array(values) => Field::ArrayValue(ArrayValue {
             values: values.iter().map(otlp).collect::<Result<_>>()?,
         }),
@@ -302,9 +305,8 @@ pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Resul
     trace.condition(Ready, Rule::PipelineReady {}, pipeline.is_ok())?;
     let pipeline = pipeline?;
     let batch = workload(&records, &pipeline.marker(0))?;
-    trace.assertion(
+    trace.acknowledgement(
         Delivered,
-        Rule::AllInputsAcknowledged {},
         pipeline
             .send("structured logs", batch.encode_to_vec())
             .await,
@@ -344,6 +346,16 @@ mod tests {
                 "{from}"
             );
         }
+        Ok(())
+    }
+
+    /// Scenario: a structured body includes signed integers, doubles and an out-of-range value.
+    /// Guarantees: the workload preserves each numeric type and rejects lossy conversions.
+    #[test]
+    fn preserves_number_types() -> Result<()> {
+        assert_eq!(otlp(&json!(-3))?.value, Some(Field::IntValue(-3)));
+        assert_eq!(otlp(&json!(0.25))?.value, Some(Field::DoubleValue(0.25)));
+        assert!(otlp(&json!(u64::MAX)).is_err());
         Ok(())
     }
 

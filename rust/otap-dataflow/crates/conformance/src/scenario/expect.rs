@@ -92,6 +92,17 @@ impl Trace {
         Ok(())
     }
 
+    /// Only a decoded refusal, early ACK or missed ACK deadline is a violation.
+    /// A transport or decoding error leaves the assertion unexercised.
+    pub fn acknowledgement(&mut self, phase: Phase, result: Result<()>) -> Result<()> {
+        if let Err(error) = &result
+            && !error.is::<super::InputViolation>()
+        {
+            return result;
+        }
+        self.assertion(phase, Rule::AllInputsAcknowledged {}, result)
+    }
+
     /// A positive result is required for each assertion independently.
     pub fn assertion<T>(&mut self, phase: Phase, rule: Rule, result: Result<T>) -> Result<T> {
         let step = self

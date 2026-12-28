@@ -93,6 +93,40 @@ pub(super) fn parse(scenario: Scenario, yaml: &str, trace: &mut Trace) -> Result
             && services.healthy == Service::Accept,
         "expected {subject}, acknowledged input and separate healthy and held OTLP outputs"
     );
+    // Bind the observations to the actual edges, including which output is idle.
+    use serde_json::json;
+    let (input, healthy, slow) = match scenario {
+        Scenario::BackpressureFanout => {
+            ensure!(
+                cfg["destinations"] == json!([{"port":"slow"},{"port":"healthy"}]),
+                "put the held destination first to distinguish parallel from serial dispatch"
+            );
+            (json!("input"), "healthy", "slow")
+        }
+        Scenario::BackpressureTypeRouter => (json!(["input", "second"]), "metrics", "logs"),
+        Scenario::BackpressureContentRouter => {
+            ensure!(
+                cfg["routing_key"] == json!({"resource_attribute":"service.name"})
+                    && cfg["routes"] == json!({"pressure":"hit"})
+                    && cfg["default_output"] == "miss",
+                "pressure logs must match the hit route"
+            );
+            (json!(["input", "second"]), "miss", "hit")
+        }
+        _ => anyhow::bail!("expected a pressure recipe"),
+    };
+    let edges = pipeline["connections"]
+        .as_array()
+        .context("missing connections")?;
+    let required = [
+        json!({"from":input, "to":"subject"}),
+        json!({"from":format!("subject[\"{healthy}\"]"),"to":"healthy"}),
+        json!({"from":format!("subject[\"{slow}\"]"),"to":"slow"}),
+    ];
+    ensure!(
+        edges.len() == required.len() && required.iter().all(|edge| edges.contains(edge)),
+        "connect both subject outputs to the expected backends"
+    );
     let mut saturated = vec![
         Rule::AdmissionPaused {
             node: "subject".into(),
@@ -135,8 +169,9 @@ pub(super) fn parse(scenario: Scenario, yaml: &str, trace: &mut Trace) -> Result
             cfg["admission_policy"]["on_full"] == "backpressure"
                 && nodes["second"]["type"] == "receiver:otlp"
                 && nodes["second"]["config"]["protocols"]["http"]["wait_for_result"] == true
-                && capacity < records
-                && records <= 2 * capacity,
+                // One request in flight, one parked at the router, and one queued upstream.
+                && records >= capacity.saturating_add(3)
+                && records <= capacity.saturating_mul(2),
             "router requires two acknowledged inputs, one full route, one idle route and queued input"
         );
         saturated.push(Rule::RouteIdle {

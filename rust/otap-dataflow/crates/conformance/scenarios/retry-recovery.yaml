@@ -47,8 +47,8 @@ expect:
   recovered:
     - kind: delivery-attempts
       service: backend
-      statuses: [503, 200]
       same_record: true
+    - {kind: all-inputs-acknowledged}
     - kind: accepted-records
       service: backend
       delivery: exactly-once
