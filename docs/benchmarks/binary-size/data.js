@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798482273798,
+  "lastUpdate": 1798483279352,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -118669,6 +118669,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/ee5a55ac5be658033b73a5181593cd08b52e437e"
         },
         "date": 1798482249646,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.83,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.65,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 112.9,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "29139614+renovate[bot]@users.noreply.github.com",
+            "name": "renovate[bot]",
+            "username": "renovate[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "12d824981d512640c054a08c167c8abcb37d3b09",
+          "message": "chore(deps): update rust crate kube to v5.3.0 (#5265)\n\n> [!IMPORTANT]\nMend-hosted Renovate will be moving to a proxy for Maven Central in\nearly 2027.\n>\n>Learn more [about why we're making the change, and the dates we're\ncurrently targeting in the announcement\nthread](https://redirect.github.com/renovatebot/renovate/discussions/48599).\n<hr>\n\nThis PR contains the following updates:\n\n| Package | Type | Update | Change |\n|---|---|---|---|\n| [kube](https://redirect.github.com/kube-rs/kube) |\nworkspace.dependencies | minor | `5.2.0` → `5.3.0` |\n\n---\n\n### Release Notes\n\n<details>\n<summary>kube-rs/kube (kube)</summary>\n\n###\n[`v5.3.0`](https://redirect.github.com/kube-rs/kube/blob/HEAD/CHANGELOG.md#530--2026-12-05)\n\n[Compare\nSource](https://redirect.github.com/kube-rs/kube/compare/5.2.0...5.3.0)\n\n\\===================\n\n<!-- Release notes generated using configuration in .github/release.yml\nat 5.3.0 -->\n\n#### What's Changed\n\n##### Changed\n\n- Forward all ListParams query parameters in delete_collection by\n[@&#8203;doxxx93](https://redirect.github.com/doxxx93) in\n[#&#8203;2186](https://redirect.github.com/kube-rs/kube/pull/2186)\n\n##### Fixed\n\n- Keep exec plugin env and args out of AuthExecRun errors by\n[@&#8203;doxxx93](https://redirect.github.com/doxxx93) in\n[#&#8203;2172](https://redirect.github.com/kube-rs/kube/pull/2172)\n\n- schema: hoist uniform scalar type from anyOf branches by\n[@&#8203;aloneangel45](https://redirect.github.com/aloneangel45) in\n[#&#8203;2165](https://redirect.github.com/kube-rs/kube/pull/2165)\n\n- runtime: fix graceful shutdown before store is ready by\n[@&#8203;kwohlfahrt](https://redirect.github.com/kwohlfahrt) in\n[#&#8203;2183](https://redirect.github.com/kube-rs/kube/pull/2183)\n\n- Return errors instead of panicking when parsing Duration by\n[@&#8203;doxxx93](https://redirect.github.com/doxxx93) in\n[#&#8203;2187](https://redirect.github.com/kube-rs/kube/pull/2187)\n\n- Fix exec and attach hangs after the switch to simplex pipes by\n[@&#8203;doxxx93](https://redirect.github.com/doxxx93) in\n[#&#8203;2185](https://redirect.github.com/kube-rs/kube/pull/2185)\n\n- core: validate and encode object name properly by\n[@&#8203;pan93412](https://redirect.github.com/pan93412) in\n[#&#8203;2179](https://redirect.github.com/kube-rs/kube/pull/2179)\n\n- runtime: wake all readers waiting on a store's readiness by\n[@&#8203;diminishedprime](https://redirect.github.com/diminishedprime)\nin [#&#8203;2184](https://redirect.github.com/kube-rs/kube/pull/2184)\n\n- client: close idle connections without further requests by\n[@&#8203;pan93412](https://redirect.github.com/pan93412) in\n[#&#8203;2188](https://redirect.github.com/kube-rs/kube/pull/2188)\n\n- Release pending scheduler items in FIFO order by\n[@&#8203;doxxx93](https://redirect.github.com/doxxx93) in\n[#&#8203;2173](https://redirect.github.com/kube-rs/kube/pull/2173)\n\n- [@&#8203;aloneangel45](https://redirect.github.com/aloneangel45) made\ntheir first contribution in\n[#&#8203;2165](https://redirect.github.com/kube-rs/kube/pull/2165)\n\n- [@&#8203;pan93412](https://redirect.github.com/pan93412) made their\nfirst contribution in\n[#&#8203;2179](https://redirect.github.com/kube-rs/kube/pull/2179)\n\n- [@&#8203;diminishedprime](https://redirect.github.com/diminishedprime)\nmade their first contribution in\n[#&#8203;2184](https://redirect.github.com/kube-rs/kube/pull/2184)\n\n**Full Changelog**:\n<https://github.com/kube-rs/kube/compare/5.2.0...5.3.0>\n\n</details>\n\n---\n\n### Configuration\n\n📅 **Schedule**: (UTC)\n\n- Branch creation\n  - \"before 8am on Friday\"\n- Automerge\n  - At any time (no schedule defined)\n\n🚦 **Automerge**: Disabled by config. Please merge this manually once you\nare satisfied.\n\n♻ **Rebasing**: Whenever PR becomes conflicted, or you tick the\nrebase/retry checkbox.\n\n🔕 **Ignore**: Close this PR and you won't be reminded about this update\nagain.\n\n---\n\n- [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check\nthis box\n\n---\n\nThis PR was generated by [Mend Renovate](https://mend.io/renovate/).\nView the [repository job\nlog](https://developer.mend.io/github/open-telemetry/otel-arrow).\n\n<!--renovate-debug:eyJjcmVhdGVkSW5WZXIiOiI0NS40Ny4xIiwibGFiZWxzIjpbImRlcGVuZGVuY2llcyJdLCJ0YXJnZXRCcmFuY2giOiJtYWluIiwidXBkYXRlZEluVmVyIjoiNDUuNDcuMSJ9-->\n\nCo-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-28T17:40:11Z",
+          "tree_id": "d85288f813748b06a92e4869f3f4011a8b10d8e7",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/12d824981d512640c054a08c167c8abcb37d3b09"
+        },
+        "date": 1798483260552,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
