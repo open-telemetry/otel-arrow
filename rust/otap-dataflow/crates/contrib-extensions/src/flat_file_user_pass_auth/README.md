@@ -89,8 +89,8 @@ extension retries with bounded backoff.
 
 ## Metrics
 
-The `extension.auth` telemetry scope records (with
-`extension.type="urn:otel:extension:flat_file_user_pass_auth"`):
+The `extension.auth` metric set, exported in the `pipeline_extension` scope,
+records (with `extension.type="urn:otel:extension:flat_file_user_pass_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

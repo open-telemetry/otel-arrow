@@ -65,7 +65,7 @@
 //! **Operational guidance:**
 //!
 //! - Monitor `resolved{outcome="permanently_rejected"}` to detect permanent failures (data loss)
-//! - Monitor `retries.scheduled` in the `processor.durable_buffer` metric scope to detect
+//! - Monitor `retries.scheduled` in the `processor.durable_buffer` metric set to detect
 //!   persistently failing data
 //! - Use `retention_size_cap` to bound storage; `drop_oldest` policy evicts
 //!   stuck data when space is needed for new data

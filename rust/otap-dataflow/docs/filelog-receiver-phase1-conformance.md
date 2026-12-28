@@ -372,7 +372,7 @@ than reporting a generic invalid configuration.
 
 ### Cardinality contract
 
-The proposed metric-set scope is `receiver.filelog`; it is not an approved stable
+The proposed metric set name is `receiver.filelog`; it is not an approved stable
 public instrument name.
 
 Metric labels are bounded and use fixed dimensions such as reason, policy, result, or

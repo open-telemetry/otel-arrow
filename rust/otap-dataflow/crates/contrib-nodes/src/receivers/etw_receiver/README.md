@@ -93,7 +93,7 @@ too.
 
 The following table lists the telemetry emitted by this receiver. All metric sets include a fixed registration attribute `signal="logs"`.
 
-| Scope | Instrument | Unit | Attributes | Meaning |
+| Metric set | Instrument | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
 | `receiver.etw.events` | `received` | `{event}` | None | Total ETW events produced/received by the session before channel enqueue (ingress denominator). |
 | `receiver.etw.events` | `forwarded` | `{event}` | None | ETW events successfully handed off to the next pipeline stage in batches (not guaranteed delivery to final backend). |
@@ -105,7 +105,7 @@ The following table lists the telemetry emitted by this receiver. All metric set
 
 ### Counter Algebra
 
-There is a single ingress denominator (expressed here using `<scope>.<instrument>` notation):
+There is a single ingress denominator (expressed here using `<metric_set>.<instrument>` notation):
 
 ```text
 receiver.etw.events.received

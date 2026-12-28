@@ -433,7 +433,10 @@ window. This startup setting does not change pipeline reporting, metrics
 export, or memory limiter checks.
 `metric_unregister_grace_period` (default `0s`) keeps the metric sets of
 components that shut down visible to metric readers, such as the admin metrics
-endpoint, for that long, so a scraper can observe their final values.
+endpoint, for that long, so a scraper can observe their final values. When
+a new pipeline instance replaces one with the same deployment generation on the
+same core, such as after a rollback or a quick resize down and up, exports can
+contain two scopes with equal attributes for about that long.
 `process_metrics` (default `true`) enables the process-wide `engine` metric
 set (memory, CPU utilization, and memory limiter state); set it to `false` to
 skip sampling and reporting those metrics. Console output metrics are reported

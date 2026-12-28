@@ -29,7 +29,9 @@ pub struct TelemetryConfig {
     /// How long an unregistered metric set (e.g. from a pipeline that shut
     /// down) stays visible to metric readers such as the admin `/metrics`
     /// endpoint. Gives scrapers time to observe the final values of components
-    /// that have stopped. Defaults to `0s` (removed as soon as any pending
+    /// that have stopped. Exports can contain two scopes with equal attributes
+    /// for about that long when a new pipeline instance has the generation and
+    /// core of a stopped one. Defaults to `0s` (removed as soon as any pending
     /// internal export completes).
     #[serde(with = "humantime_serde", default)]
     #[schemars(with = "String")]

@@ -33,19 +33,16 @@ Goal:
 | Area             | Gap                                                               |
 |------------------|-------------------------------------------------------------------|
 | Service identity | `service.name` not set everywhere                                 |
-| Service identity | `process.instance.id` used instead of `service.instance.id`       |
-| Execution engine | `thread.id` not set                                               |
-| Execution engine | `core.id` used instead of `cpu.logical_number`                    |
+| Core             | `core.id` used instead of `cpu.logical_number`                    |
 
 ### Tooling and process
 
-| Area           | Gap                                                                                                                                                                                                                                                                                              | Impact                                                        |
-|----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------|
-| Validation     | Registry compliance checks and live checks not covered                                                                                                                                                                                                                                           | Drift between schema and emitted telemetry                    |
-| Stability      | Stability level not declared for all signals                                                                                                                                                                                                                                                     | Hard to apply compatibility discipline                        |
-| Deprecation    | Migration windows and dual emission not implemented                                                                                                                                                                                                                                              | Breaking changes may slip into stable telemetry               |
-| SDK generation | Automated client SDK generation not implemented yet                                                                                                                                                                                                                                              | Manual duplication between schema and code                    |
-| Registry files | Semantic convention registry is not yet available as files; definitions live in macros. A set of files will be created and an optimized client SDK will be generated to mimic the current macro-based SDK, giving us time to refine the optimized SDK code before generating it from a registry. | Limited tooling and visibility until the registry files exist |
+| Area           | Gap                                                    | Impact                                          |
+|----------------|--------------------------------------------------------|-------------------------------------------------|
+| Validation     | Registry compliance checks and live checks not covered | Drift between schema and emitted telemetry      |
+| Stability      | Stability level not declared for all signals           | Hard to apply compatibility discipline          |
+| Deprecation    | Migration windows and dual emission not implemented    | Breaking changes may slip into stable telemetry |
+| SDK generation | Automated client SDK generation not implemented yet    | Manual duplication between schema and code      |
 
 ### Open questions
 

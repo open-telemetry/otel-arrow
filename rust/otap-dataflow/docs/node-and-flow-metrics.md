@@ -229,8 +229,8 @@ backend.
 
 ### Flow Metrics and Attributes
 
-Flow metrics use the `flow.input`, `flow.output`, `flow.compute`, and
-`flow.dropped` instrumentation scopes and include these scope attributes:
+All metrics of a flow are in one `flow` instrumentation scope. Besides the
+attributes of the pipeline instance, it has these scope attributes:
 
 | Attribute | Meaning |
 | --- | --- |

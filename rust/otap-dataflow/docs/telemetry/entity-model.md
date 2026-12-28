@@ -12,6 +12,10 @@ sets of attributes. OpenTelemetry Semantic Conventions can be used to define the
 entities that exist for a given project. A single signal can involve multiple
 entities.
 
+Every metric set belongs to one entity. OTLP metrics are exported in one
+instrumentation scope per entity. Its name is the entity type, such as `node`,
+and its attributes are the entity attributes below.
+
 | Concept    | Role                                          |
 |------------|-----------------------------------------------|
 | Entity     | The observed thing                            |
@@ -80,24 +84,64 @@ Attributes (resource level):
 - `process.pid`
 - `process.creation.time`
 
-### OTAP execution engine
+### NUMA node
 
-The OTAP pipeline execution engine running in the process.
+A NUMA node of the host.
 
 Attributes:
 
-- `numa_node.id`: NUMA node identifier.
-- `core.id`: Core CPU identifier.
-- `thread.id`: Thread identifier.
+- `numa_node.id`: NUMA node identifier, or 0 when it is unknown.
 
-### Pipeline
+### Core
 
-A data processing pipeline running within the OTAP Execution Engine.
+A CPU core that pipeline instances are placed on.
+
+Attributes:
+
+- `core.id`: Core CPU identifier, unique across the host.
+
+### Engine
+
+The OTAP Dataflow Engine running in the process. It is described by the
+resource, so the scope of its metrics has no attributes.
+
+Attributes (resource level):
+
+- `engine.uid`: Generated when the engine starts. A configured or detected value
+  is ignored with a warning.
+
+### Pipeline group
+
+A configured group of pipelines.
 
 Attributes:
 
 - `pipeline_group.id`: Pipeline group unique identifier.
-- `pipeline.id`: Pipeline unique identifier.
+
+### Pipeline
+
+A configured pipeline, whichever instances currently run it.
+
+Attributes:
+
+- `pipeline.id`: Pipeline identifier (in scope of the pipeline group).
+- `pipeline.uid`: Generated when the pipeline is created. It tells a pipeline
+  apart from an earlier one with the same group and id.
+
+### Pipeline instance
+
+One run of a pipeline on one core. The `pipeline`, `pipeline.completion`, and
+`pipeline.runtime_control` metric sets belong to it.
+
+Attributes:
+
+- `pipeline_instance.deployment_generation`: Deployment generation of the
+  instance.
+
+### Runtime
+
+The Tokio runtime of a pipeline instance. It has no attributes of its own. The
+`tokio.runtime` metric set belongs to it.
 
 ### Node
 
@@ -118,14 +162,23 @@ Attributes:
 Metrics that measure one output port of a node have its id in the `port.id` data
 point attribute.
 
-The tracing target and exported `InstrumentationScope.name` identify the static
-component type that produced an event. They do not identify a configured node
-instance. A component scope is derived from its canonical URN by removing the
-`urn:` prefix and replacing colons with dots. Component events use the target
-convention defined in the
-[telemetry crate README](../../crates/telemetry/README.md#logging-macros), while
-`node.id` identifies the runtime instance and `node.urn` carries the complete
-canonical component identity.
+For events, the tracing target and exported `InstrumentationScope.name` identify
+the static component type that produced the event. They do not identify a
+configured node instance. A component scope is derived from its canonical URN by
+removing the `urn:` prefix and replacing colons with dots. Component events use
+the target convention defined in the [telemetry crate
+README](../../crates/telemetry/README.md#logging-macros), while `node.id`
+identifies the runtime instance and `node.urn` carries the complete canonical
+component identity.
+
+### Port
+
+An input or output of a node. Ports have no metrics. They describe how nodes are
+connected.
+
+Attributes:
+
+- `port.id`: Port identifier (in scope of the node).
 
 ### Pipeline extension
 
@@ -135,7 +188,8 @@ built, along with its entity. Background extensions are always kept.
 
 Attributes:
 
-- `pipeline_extension.id`: Extension unique identifier (in scope of the pipeline).
+- `pipeline_extension.id`: Extension unique identifier (in scope of the
+  pipeline).
 - `pipeline_extension.variant`: Variant of the extension ("local" or "shared").
 
 ### Channels
@@ -150,9 +204,9 @@ Channels connect nodes within a pipeline. There are two types of channels:
 Every queue is one `channel` entity, however many nodes send to it or receive
 from it. Its metrics are:
 
-- `channel.sender` and `channel.receiver`: the messages that pass each end of the
-  channel. On PData channels, the `node.id` and `port.id` datapoint attributes
-  name the connected port.
+- `channel.sender` and `channel.receiver`: the messages that pass each end of
+  the channel. On PData channels, the `node.id` and `port.id` datapoint
+  attributes name the connected port.
 - `channel`: the depth and capacity of the queue, once per channel.
 
 The control channel of an extension has the `pipeline_extension.id` and
@@ -173,6 +227,26 @@ The `channel.id` format depends on the channel kind:
 - PData Channel: `hyperedge:<hash>`, where the stable hash covers the complete
   source, destination, and dispatch-policy signature.
 
+### Flow
+
+A configured range of processors in a pipeline instance, see
+[Node and flow metrics](../node-and-flow-metrics.md).
+
+Attributes:
+
+- `flow.id`: Flow identifier (in scope of the pipeline).
+- `flow.start_node`: Identifier of the node where the flow starts.
+- `flow.end_node`: Identifier of the node where the flow ends.
+- `flow.purpose`: Configured purpose of the flow, or an empty value.
+
+### Controller extension
+
+An extension of the controller. It runs outside of pipelines.
+
+Attributes:
+
+- `controller_extension.id`: Extension unique identifier.
+
 ## Stability and identity guarantees
 
 Unless noted otherwise, identifiers are stable for the lifetime of their entity
@@ -186,7 +260,12 @@ and may change on restart or reconfiguration.
 - `process.pid`, `process.creation.time`: Stable for the process lifetime.
 - `numa_node.id`, `core.id`: Stable for a host boot; may change with CPU or NUMA
   reconfiguration.
-- `thread.id`: Stable for the thread lifetime; may be reused after thread exit.
+- `engine.uid`: Unique per engine start.
+- `pipeline.uid`: Unique per created pipeline. It stays the same when a pipeline
+  is reconfigured, and changes when the pipeline is deleted and created again or
+  the engine restarts.
+- `pipeline_instance.deployment_generation`: Changes when a pipeline is deployed
+  again.
 - `pipeline_group.id`, `pipeline.id`, `node.id`: Stable across configuration
   reloads; intended to remain consistent for the same logical pipeline graph.
 - `channel.id`: Stable across configuration reloads while its owner or complete
@@ -195,14 +274,32 @@ and may change on restart or reconfiguration.
 
 ## Entity relationships
 
-Relationships are implicit and expressed through co-located attribute sets on
-the same signal. The entity model can be read as a containment chain plus a DAG
-of channels.
+Each entity refers to the entities it is related to:
 
-Containment chain:
-Service -> Process -> Execution Engine -> Pipeline Group -> Pipeline -> Node
+| Relationship | From | To |
+| --- | --- | --- |
+| `part_of` | `core` | `numa_node` |
+| `part_of` | `pipeline_group`, `controller_extension` | `engine` |
+| `part_of` | `pipeline` | `pipeline_group` |
+| `part_of` | `pipeline_instance` | `pipeline` |
+| `part_of` | `node`, `channel`, `flow`, `runtime`, `pipeline_extension` | `pipeline_instance` |
+| `part_of` | `port` | `node` |
+| `runs_on` | `pipeline_instance` | `core` |
+| `connected_to` | output `port` | `channel` |
+| `connected_to` | PData `channel` | input `port` |
+| `connected_to` | control `channel` | `node` or `pipeline_extension` |
 
-Channels connect nodes:
+The scope of a signal has the attributes of its entity and of every entity that
+it is part of or runs on. The scope of a node therefore also has the attributes
+of its pipeline instance, pipeline, pipeline group, core, and NUMA node. The
+engine is the exception: its attributes are on the resource. Relationships of
+type `connected_to` add no attributes.
+
+The admin endpoint `/api/v1/entities` returns every entity with its attributes
+and relationships, see
+[Self-observability](../self-observability.md#admin-http-endpoints).
+
+Metrics name the ends of a channel as well:
 
 - `channel.id` identifies one control-channel owner or one complete PData
   hyperedge; all ends of a PData hyperedge share the same `channel.id`.

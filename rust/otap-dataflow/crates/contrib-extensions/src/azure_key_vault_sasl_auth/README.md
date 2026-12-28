@@ -195,8 +195,8 @@ real Azure resources, accounts, or secrets.
 
 ## Metrics
 
-The `extension.auth` telemetry scope records (with
-`extension.type="urn:otel:extension:azure_key_vault_sasl_auth"`):
+The `extension.auth` metric set, exported in the `pipeline_extension` scope,
+records (with `extension.type="urn:otel:extension:azure_key_vault_sasl_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

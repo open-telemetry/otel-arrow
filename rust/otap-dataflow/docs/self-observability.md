@@ -46,8 +46,8 @@ When `engine.http_admin` is set, the admin server serves the browser UI at
   Tokio thread statistics from the `pipeline` and `tokio.runtime` metric sets.
   Scope selectors filter by pipeline group, pipeline, and worker core ID, or
   aggregate across all cores when set to `ALL`.
-- The DAG topology view renders live edges from `channel.sender` and
-  `channel.receiver` metric sets, showing PData throughput, queue depth,
+- The DAG topology view renders live edges from the `channel`, `channel.sender`,
+  and `channel.receiver` metric sets, showing PData throughput, queue depth,
   capacity, and send errors.
 - The log viewer queries `GET /api/v1/telemetry/logs` and streams events over
   `GET /api/v1/telemetry/logs/stream` when `engine.telemetry.logs.tap.enabled`
@@ -167,7 +167,7 @@ boundary outcomes, and shared control-plane metrics:
 | Level | Collected runtime instrumentation |
 | --- | --- |
 | `none` | Disables channel transport metrics, node boundary metrics, and control-plane metrics under `pipeline.completion` and `pipeline.runtime_control`. Component-specific metrics and engine, pipeline, or Tokio metrics remain active. |
-| `basic` | Default. Enables `channel.sender` and `channel.receiver` metrics and control-plane state gauges: `pending_sends.buffered`, `drain.active`, `drain.pending_receivers`, `timers.active`, and `telemetry_timers.active`. Enables no node boundary metrics by default. |
+| `basic` | Default. Enables `channel`, `channel.sender`, and `channel.receiver` metrics and control-plane state gauges: `pending_sends.buffered`, `drain.active`, `drain.pending_receivers`, `timers.active`, and `telemetry_timers.active`. Enables no node boundary metrics by default. |
 | `normal` | Adds node boundary message counters `node.input.messages`, `node.output.messages`, `receiver.received.messages`, and `exporter.attempted.messages`, plus `node.completion_emission` counters and control-plane message and phase counters. |
 | `detailed` | Adds per-signal item counts `items`, logical and payload byte sizes `size` and `payload.size`, node completion and local durations `node.completion.duration`, `receiver.processing.duration`, `processor.compute.duration`, and `exporter.attempted.duration`, drain duration summaries, and completion `unwind.depth`. |
 

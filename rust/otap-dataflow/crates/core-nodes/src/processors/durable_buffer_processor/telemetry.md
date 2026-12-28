@@ -3,16 +3,17 @@
 <!-- markdownlint-disable MD013 -->
 
 This document lists telemetry emitted directly by the `durable_buffer_processor`
-module (`crates/otap/src/durable_buffer_processor/`).
+module (`crates/core-nodes/src/processors/durable_buffer_processor/`).
 It includes metric instruments registered via `DurableBufferMetrics` and log
 events emitted via `otel_*` log macros.
 
 ## Metrics
 
-Each metric set has its own scope. Bounded item dimensions are emitted as
-OpenTelemetry attributes rather than encoded in instrument names.
+All metric sets are exported in the `node` scope of the processor. Bounded item
+dimensions are emitted as OpenTelemetry attributes rather than encoded in
+instrument names.
 
-| Scope | Instrument(s) | Datapoint attributes | Description |
+| Metric set | Instrument(s) | Datapoint attributes | Description |
 | --- | --- | --- | --- |
 | `processor.durable_buffer` | `read.errors`, `storage.bytes.used`, `storage.bytes.cap`, `retries.scheduled`, `in.flight`, `flush.failures`, `storage.utilization` | None | Operational storage, retry, and flush health. |
 | `processor.durable_buffer.bundles` | `resolved` | `outcome=acked\|deferred\|permanently_rejected` | Bundle resolution by downstream outcome. |
@@ -119,8 +120,8 @@ When adding or changing telemetry in this module:
      - Declare metric sets, attributes, and instruments in
        `crates/core-nodes/src/processors/durable_buffer_processor/metrics.rs`,
        then add/update the corresponding row in the **Metrics** table.
-     - The effective emitted metric name is `<scope>.<instrument>` (for
-       example, `processor.durable_buffer.items.consumed`). The scope is set
+     - The effective emitted metric name is `<metric_set>.<instrument>` (for
+       example, `processor.durable_buffer.items.consumed`). The metric set name is set
        by `#[metric_set(name = "...")]`; the instrument name is derived from
        the field name or overridden by `#[metric(name = "...")]`.
      - Note the instrument type (`Counter`, `Gauge`, or `ObserveCounter`) in

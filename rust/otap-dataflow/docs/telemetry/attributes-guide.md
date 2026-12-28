@@ -92,6 +92,9 @@ Do not duplicate information:
 
 - If a value is already present as an entity attribute, do not repeat it as a
   signal-specific attribute.
+- A signal-specific attribute can name another entity that a measurement
+  involves. For example, `channel.sender` metrics belong to the channel, and
+  their `node.id` names the node that sends.
 - Prefer a single canonical key.
 
 ### How the layers are rendered
