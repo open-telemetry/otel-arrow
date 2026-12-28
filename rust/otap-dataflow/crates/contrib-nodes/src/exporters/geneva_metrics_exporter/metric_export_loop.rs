@@ -1194,23 +1194,48 @@ mod tests {
     /// Guarantees: The input deadline cancels the active packet and prevents later packets without waiting for another inbox message.
     #[tokio::test(start_paused = true)]
     async fn shutdown_bounds_split_publication_while_upstream_remains_open() {
-        assert_shutdown_bounds_split_publication(true, true, Duration::from_secs(60)).await;
+        assert_shutdown_bounds_split_publication(
+            true,
+            ShutdownMode::Explicit {
+                upstream_open: true,
+            },
+            Duration::from_secs(60),
+        )
+        .await;
     }
 
-    /// Scenario: A split input is the first buffered input drained with ready auth and an engine clock ahead of paused Tokio time, with upstream open or closed and either a short or long shutdown grace period.
-    /// Guarantees: The first input shares one publication budget, honors an earlier delivered shutdown deadline (including channel closure), is retryably NACKed on expiry, and starts no further packets.
+    #[derive(Clone, Copy)]
+    enum ShutdownMode {
+        /// Queue `Shutdown { deadline }` with upstream staying open during
+        /// startup or closing before the loop starts draining.
+        Explicit { upstream_open: bool },
+        /// Close upstream without queueing `Shutdown`, exercising the inbox's
+        /// `closed_pdata_shutdown()` fallback deadline.
+        ChannelClosureOnly,
+    }
+
+    /// Scenario: A split input is the first buffered input drained with ready auth and an engine clock ahead of paused Tokio time, with explicit shutdown (upstream open or closed) or channel-closure-only shutdown and either a short or long grace period.
+    /// Guarantees: The first input shares one publication budget, preserves any explicit shutdown deadline across upstream closure, honors an earlier channel-closure shutdown deadline when no `Shutdown` was sent, is retryably NACKed on expiry, and starts no further packets.
     #[tokio::test(start_paused = true)]
     async fn shutdown_bounds_first_buffered_split_publication() {
-        for upstream_open in [true, false] {
+        for mode in [
+            ShutdownMode::Explicit {
+                upstream_open: true,
+            },
+            ShutdownMode::Explicit {
+                upstream_open: false,
+            },
+            ShutdownMode::ChannelClosureOnly,
+        ] {
             for grace_period in [Duration::from_secs(6), Duration::from_secs(60)] {
-                assert_shutdown_bounds_split_publication(false, upstream_open, grace_period).await;
+                assert_shutdown_bounds_split_publication(false, mode, grace_period).await;
             }
         }
     }
 
     async fn assert_shutdown_bounds_split_publication(
         preliminary_input: bool,
-        upstream_open: bool,
+        mode: ShutdownMode,
         grace_period: Duration,
     ) {
         let clock = SimClock::new();
@@ -1250,9 +1275,18 @@ mod tests {
             .send_async(split_data)
             .await
             .expect("split input should be buffered");
+        let expect_second_packet = !matches!(mode, ShutdownMode::ChannelClosureOnly);
         let deadline = (tokio::time::Instant::now() + grace_period).into_std();
-        send_shutdown(&control_tx, deadline).await;
-        let pdata_tx = upstream_open.then_some(pdata_tx);
+        if expect_second_packet {
+            send_shutdown(&control_tx, deadline).await;
+        }
+        let pdata_tx = matches!(
+            mode,
+            ShutdownMode::Explicit {
+                upstream_open: true
+            }
+        )
+        .then_some(pdata_tx);
 
         let driver = async {
             requests
@@ -1260,7 +1294,7 @@ mod tests {
                 .await
                 .expect("the first input should start a publication");
             let first_started_at = tokio::time::Instant::now();
-            if upstream_open {
+            if expect_second_packet {
                 requests
                     .next()
                     .await
@@ -1272,7 +1306,7 @@ mod tests {
             let nack = expect_nack(&mut completions).await;
             assert!(!nack.permanent, "deadline expiry should allow retry");
             let budget_deadline = first_started_at + publisher_timeout.min(grace_period);
-            if upstream_open {
+            if expect_second_packet {
                 assert_eq!(
                     tokio::time::Instant::now(),
                     budget_deadline,
@@ -1308,7 +1342,7 @@ mod tests {
             })
             .await
         };
-        if upstream_open {
+        if expect_second_packet {
             assert_eq!(terminal.deadline(), deadline);
             assert_metric(terminal.metrics(), "success", "messages", 1);
         } else {
