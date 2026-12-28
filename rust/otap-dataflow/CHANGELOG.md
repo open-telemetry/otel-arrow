@@ -12,6 +12,25 @@ changes. See [`RELEASING.md`](../../RELEASING.md) for the versioning policy.
 
 <!-- next version -->
 
+## v0.71.1
+
+### :toolbox: Bug fixes :toolbox:
+
+- `engine`: Preserve the requested Shutdown deadline in InboxCore when upstream closes after queued pdata drains. ([#4998](https://github.com/open-telemetry/otel-arrow/issues/4998))
+  Prevents the eager !accept_pdata closed-channel probe from replacing a latched or queued Shutdown deadline with a 1s fallback.
+- `otap`: Reload TLS server certificates after subsecond file changes, and read each certificate/key pair from one Kubernetes volume version. ([#4165](https://github.com/open-telemetry/otel-arrow/issues/4165))
+  Previously, a rotation within the same second as the last accepted change was missed, and a Secret update during startup could pair a certificate with the wrong key.
+- `otap`: Keep the active TLS server identity when a reload pairs a certificate with a private key that does not match. ([#4165](https://github.com/open-telemetry/otel-arrow/issues/4165))
+  A mismatched pair at startup is still accepted, with a warning. Matching legacy X.509 v1/v2 server certificates keep working.
+- `query-engine`: transport_header_string_value and other metadata functions can now be assigned to resource.attributes and scope.attributes ([#5185](https://github.com/open-telemetry/otel-arrow/issues/5185))
+  BatchEval functions (e.g. transport_header_string_value,
+  has_transport_header, is_transport_header_string) now produce a
+  StaticScalar at plan time, matching their eval-time behavior. This
+  allows them to be assigned to resource or scope attributes without
+  triggering a cardinality validation error.
+
+<!-- previous-version -->
+
 ## v0.71.0
 
 ### :stop_sign: Breaking changes :stop_sign:
