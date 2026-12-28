@@ -632,9 +632,9 @@ fn assert_log_record_common(
         attr_keys(&attrs)
     );
     // provider_id is a 16-byte GUID rendered as a 36-char dashed hex
-    // string (lowercase) by the encoder's `format_guid`. The little-endian
+    // string (lowercase) by `CanonicalGuid::to_ascii_bytes`. The little-endian
     // Data1/2/3 fields are byte-swapped into canonical GUID form once at the
-    // session boundary (`CanonicalGuid`), so `format_guid` just renders it.
+    // session boundary, so `to_ascii_bytes` just renders it.
     // Check the shape as well as the exact subscribed provider GUID below.
     let provider_id = attr_str(&attrs, "etw.provider.id");
     assert_eq!(

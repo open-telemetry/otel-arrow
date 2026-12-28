@@ -9,7 +9,12 @@
 //! under [`crate::capability`] and are re-exported through
 //! [`local::capability`](crate::local::capability) /
 //! [`shared::capability`](crate::shared::capability).
+//!
+//! `metadata_lookup` is different: it is a test-only *provider* of the
+//! production `metadata_lookup` capability, for tests of its consumers.
 
+#[cfg(any(test, feature = "test-utils"))]
+pub mod metadata_lookup;
 pub mod no_op_stateful;
 pub mod no_op_stateless;
 
