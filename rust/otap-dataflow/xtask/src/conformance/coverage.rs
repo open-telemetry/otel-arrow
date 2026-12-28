@@ -207,9 +207,10 @@ fn check_release_inputs(base: &str, problems: &mut Vec<String>) -> Result<()> {
     let paths = git(&["ls-tree", "-r", "-z", "--name-only", base, "--", &directory])?;
     for bytes in paths.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let path = std::str::from_utf8(bytes)?;
-        let original = git(&["show", &format!("{base}:{path}")])?;
+        // Use Git clean filters, including autocrlf, without writing a blob.
+        let original = git(&["rev-parse", &format!("{base}:{path}")])?;
         if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-            || !fs::read(path).is_ok_and(|contents| contents == original)
+            || git(&["hash-object", "--path", path, "--", path])? != original
         {
             problems.push(format!("keep released fixture {path} intact"));
         }

@@ -7,6 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
+// Startup prints the entire component inventory before parsing. Only the
+// failure returned by main can identify a migration diagnostic.
+fn rejection_matches(stderr: &str, expected: &str) -> bool {
+    stderr
+        .lines()
+        .skip_while(|line| !line.starts_with("Error: "))
+        .any(|line| line.contains(expected))
+}
+
 /// Native df_engine binary used for validation and live deployments.
 pub struct Engine {
     binary: PathBuf,
@@ -37,13 +46,14 @@ impl Engine {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         let valid = match rejection {
             Some(reason) => {
-                output.status.code().is_some_and(|code| code > 0) && diagnostic.contains(reason)
+                output.status.code().is_some_and(|code| code > 0)
+                    && rejection_matches(&diagnostic, reason)
             }
             None => output.status.success(),
         };
         ensure!(
             valid,
-            "{}: {}: {diagnostic}",
+            "{}: {} (expected rejection: {rejection:?}): {diagnostic}",
             config.display(),
             output.status
         );
@@ -78,13 +88,13 @@ impl Running {
             };
             self.check()?;
             kill(Pid::from_raw(self.child.id().try_into()?), Signal::SIGTERM)?;
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(status) = self.child.try_wait()? {
                         anyhow::ensure!(status.success(), "engine shutdown: {status}");
                         return Ok(());
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await?
@@ -109,4 +119,13 @@ impl Drop for Running {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Scenario: A component is named only in the startup banner.
+/// Guarantees: An unrelated failure cannot prove a migration.
+#[test]
+fn ignore_startup_inventory() {
+    let stderr = "System Information:\n  Receivers: urn:otel:receiver:otlp\nError: missing-node";
+    assert!(!rejection_matches(stderr, "receiver:otlp"));
+    assert!(rejection_matches(stderr, "missing-node"));
 }

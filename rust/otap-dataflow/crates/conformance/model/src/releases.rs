@@ -13,7 +13,7 @@ pub const FIXTURES: &str = "crates/conformance/fixtures/releases";
 
 /// Outcome of running the candidate against one whole configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Outcome {
     /// The engine accepted the released configuration.
     Accepted,
@@ -113,6 +113,7 @@ pub fn corpus(workspace: &Path) -> Result<Corpus> {
 
 /// A retired input must yield this diagnostic and have an accepted, non-retired replacement.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Migration {
     /// Key of the replacement in the same corpus.
     pub replacement: String,

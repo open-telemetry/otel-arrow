@@ -18,7 +18,7 @@ pub(super) fn verify_artifact(root: &Path, report: &Observations) -> Result<()> 
             "passing inventory preflight requires linked validator observations"
         );
     }
-    if report.checks.contains_key("released-inputs") || !report.released_inputs.is_empty() {
+    if report.checks.get("released-inputs") == Some(&true) || !report.released_inputs.is_empty() {
         let workspace = root.join(DFE);
         let expected = releases::corpus(&workspace)?;
         let migrations = releases::migrations(&workspace, &expected)?;
@@ -114,6 +114,68 @@ mod tests {
     use super::coverage::CATALOG;
     use super::*;
     use std::fs;
+
+    /// Scenario: A release input is retired and the candidate reports partial results.
+    /// Guarantees: A migration requires its exact accepted replacement and an unambiguous diagnostic.
+    #[test]
+    fn migration_evidence_matches_declared_outcomes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let workspace = root.join(DFE);
+        let release = workspace.join(releases::FIXTURES).join("v1");
+        fs::create_dir_all(root.join(CATALOG).parent().unwrap())?;
+        fs::write(root.join(CATALOG), "[]")?;
+        let docs = workspace.join("docs/conformance");
+        fs::create_dir_all(&release)?;
+        fs::create_dir_all(&docs)?;
+        for name in ["old.yaml", "new.yaml"] {
+            fs::write(
+                release.join(name),
+                include_bytes!(
+                    "../../../crates/conformance/fixtures/releases/v0.60.0/syslog-console.yaml"
+                ),
+            )?;
+        }
+        let path = docs.join("release-migrations.json");
+        let corpus = releases::corpus(&workspace)?;
+        for invalid in [
+            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"  "}}"#,
+            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"a","typo":1}}"#,
+            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"a"},"v1/new.yaml":{"replacement":"v1/old.yaml","diagnostic":"b"}}"#,
+        ] {
+            fs::write(&path, invalid)?;
+            assert!(releases::migrations(&workspace, &corpus).is_err());
+        }
+        fs::write(
+            path,
+            r#"{"v1/old.yaml":{"replacement":"v1/new.yaml","diagnostic":"removed"}}"#,
+        )?;
+        let mut report = Observations::default();
+        let _ = report.checks.insert("released-inputs".into(), true);
+        let _ = report
+            .released_inputs
+            .insert("v1/new.yaml".into(), Outcome::Accepted);
+        assert!(verify_artifact(root, &report).is_err());
+        for invalid in [
+            Outcome::Accepted,
+            Outcome::Failed {
+                reason: String::new(),
+            },
+            Outcome::Migrated {
+                replacement: "bad".into(),
+            },
+        ] {
+            let _ = report.released_inputs.insert("v1/old.yaml".into(), invalid);
+            assert!(verify_artifact(root, &report).is_err());
+        }
+        let _ = report.released_inputs.insert(
+            "v1/old.yaml".into(),
+            Outcome::Migrated {
+                replacement: "v1/new.yaml".into(),
+            },
+        );
+        verify_artifact(root, &report)
+    }
 
     /// Scenario: a valid syslog rollout and a failed processor rollout are summarized as a passing live contract.
     /// Guarantees: a required receiver's success cannot hide another scheduled node's failure, and an honest failure is reportable.

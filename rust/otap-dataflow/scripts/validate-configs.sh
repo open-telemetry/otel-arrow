@@ -72,6 +72,20 @@ for config in $CONFIG_FILES; do
         continue
     fi
 
+    # Conformance checks a retired input's rejection diagnostic and its
+    # replacement. Keep validating every other released YAML as usual.
+    releases="$PROJECT_DIR/crates/conformance/fixtures/releases"
+    manifest="$PROJECT_DIR/docs/conformance/release-migrations.json"
+    if [[ "$config" == "$releases/"* && -f "$manifest" ]]; then
+        key="${config#"$releases/"}"
+        retired=$(jq -r --arg key "$key" 'has($key)' "$manifest")
+        if [[ "$retired" == true ]]; then
+            echo "  $REL_PATH (retired input checked by conformance)"
+            SKIPPED=$((SKIPPED+1))
+            continue
+        fi
+    fi
+
     # Check for a "# platform:" marker at the top of the file.
     required_platform=$(sed -n 's/^# platform: //p' "$config" | head -1)
 

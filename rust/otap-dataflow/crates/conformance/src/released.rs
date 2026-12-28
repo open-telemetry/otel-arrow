@@ -16,9 +16,15 @@ pub async fn run(
     component: Option<&str>,
     observations: &mut Results,
 ) -> Result<bool> {
-    let root = Path::new(FIXTURES);
-    let corpus = releases::corpus(Path::new("."))?;
-    let migrations = releases::migrations(Path::new("."), &corpus)?;
+    // xtask sets the workspace. A standalone driver may run from its own crate.
+    let workspace = if Path::new("crates/conformance/Cargo.toml").is_file() {
+        Path::new(".").to_owned()
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    };
+    let root = workspace.join(FIXTURES);
+    let corpus = releases::corpus(&workspace)?;
+    let migrations = releases::migrations(&workspace, &corpus)?;
     let selected: BTreeSet<_> = corpus
         .iter()
         .filter(|(_, urns)| component.is_none_or(|urn| urns.contains(urn)))
