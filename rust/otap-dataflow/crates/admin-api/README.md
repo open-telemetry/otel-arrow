@@ -47,7 +47,7 @@ cargo add otel-arrow-dfe-admin-api
 This enables:
 
 - `http-client`
-- `crypto-ring`
+- `crypto-default`
 
 Find [more details](../../docs/crypto.md) about enabling a different
 rustls crypto backend or FIPS deployments.

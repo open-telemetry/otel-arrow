@@ -25,8 +25,10 @@ humantime-serde = { workspace = true }
 testcontainers = { workspace = true, features = ["http_wait_plain"] }
 minijinja = { workspace = true }
 
-otel-arrow-dfe-admin-api = { workspace = true }
+otel-arrow-dfe-admin-api = { workspace = true, features = ["http-client"] }
 otel-arrow-dfe-engine = { workspace = true }
+otel-arrow-dfe-contrib-extensions = { workspace = true, optional = true }
+otel-arrow-dfe-contrib-nodes = { workspace = true, optional = true }
 otel-arrow-dfe-config = { workspace = true }
 otel-arrow-dfe-core-nodes = { workspace = true, features = ["core-nodes"] }
 otel-arrow-dfe-dev-nodes = { workspace = true }
@@ -39,6 +41,7 @@ otel-arrow-dfe-controller = { workspace = true }
 prost = { workspace = true }
 
 [features]
+default = ["crypto-default"]
 integration-tests = []
 # Offline real-factory coverage; keep Azure and database features opt-in.
 akv-database-bindings = [
@@ -47,10 +50,45 @@ akv-database-bindings = [
     "otel-arrow-dfe-contrib-nodes/postgresql",
     "otel-arrow-dfe-contrib-nodes/sql-server",
 ]
-crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
-crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
-crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
-crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-default = ["crypto-ring"]
+crypto-ring = [
+    "testcontainers/ring",
+    "otel-arrow-dfe-admin-api/crypto-ring",
+    "otel-arrow-dfe-contrib-extensions?/crypto-ring",
+    "otel-arrow-dfe-contrib-nodes?/crypto-ring",
+    "otel-arrow-dfe-controller/crypto-ring",
+    "otel-arrow-dfe-core-nodes/crypto-ring",
+    "otel-arrow-dfe-dev-nodes/crypto-ring",
+    "otel-arrow-dfe-otap/crypto-ring",
+]
+crypto-aws-lc = [
+    "testcontainers/aws-lc-rs",
+    "otel-arrow-dfe-admin-api/crypto-aws-lc",
+    "otel-arrow-dfe-contrib-extensions?/crypto-aws-lc",
+    "otel-arrow-dfe-contrib-nodes?/crypto-aws-lc",
+    "otel-arrow-dfe-controller/crypto-aws-lc",
+    "otel-arrow-dfe-core-nodes/crypto-aws-lc",
+    "otel-arrow-dfe-dev-nodes/crypto-aws-lc",
+    "otel-arrow-dfe-otap/crypto-aws-lc",
+]
+crypto-symcrypt = [
+    "otel-arrow-dfe-admin-api/crypto-symcrypt",
+    "otel-arrow-dfe-contrib-extensions?/crypto-symcrypt",
+    "otel-arrow-dfe-contrib-nodes?/crypto-symcrypt",
+    "otel-arrow-dfe-controller/crypto-symcrypt",
+    "otel-arrow-dfe-core-nodes/crypto-symcrypt",
+    "otel-arrow-dfe-dev-nodes/crypto-symcrypt",
+    "otel-arrow-dfe-otap/crypto-symcrypt",
+]
+crypto-openssl = [
+    "otel-arrow-dfe-admin-api/crypto-openssl",
+    "otel-arrow-dfe-contrib-extensions?/crypto-openssl",
+    "otel-arrow-dfe-contrib-nodes?/crypto-openssl",
+    "otel-arrow-dfe-controller/crypto-openssl",
+    "otel-arrow-dfe-core-nodes/crypto-openssl",
+    "otel-arrow-dfe-dev-nodes/crypto-openssl",
+    "otel-arrow-dfe-otap/crypto-openssl",
+]
 
 [dev-dependencies]
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }

@@ -25,7 +25,7 @@ Available crypto providers are:
 | `crypto-openssl` | `rustls-openssl` | OpenSSL-based deployments on Linux. Recommended starting point for FIPS |
 | `crypto-symcrypt` | `rustls-symcrypt` | SymCrypt-based deployments on Windows |
 
-The default workspace build enables `crypto-ring`.
+The default workspace build uses a feature `crypto-default` which aliases `crypto-ring`.
 
 ```sh
 cargo build <some package> <any option not related to features>  # Will build crypto-ring.

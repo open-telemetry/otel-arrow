@@ -950,7 +950,7 @@ jobs:
           OTAP_HOST_METRICS_SEMCONV_REGISTRY: ${{ github.workspace }}/semantic-conventions/model
         run: |
           cargo test --locked -p otel-arrow-dfe-core-nodes \
-            --features dev-tools,otel-arrow-dfe-otap/crypto-ring \
+            --features dev-tools,otel-arrow-dfe-otap/crypto-default \
             emitted_phase1_metric_shapes_match_weaver_semconv --lib -- --ignored
         working-directory: ./rust/otap-dataflow
 

@@ -16,9 +16,15 @@ rust-version.workspace = true
 workspace = true
 
 [features]
+default = ["crypto-default"]
 testing = []
 admin-live-logs-ws = ["otel-arrow-dfe-admin/live-logs-ws"]
 jemalloc-pprof = ["otel-arrow-dfe-admin/jemalloc-pprof"]
+crypto-default = ["crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
+crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
+crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
 
 [dependencies]
 otel-arrow-dfe-config = { workspace = true }
