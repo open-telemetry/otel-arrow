@@ -3,9 +3,11 @@
 To generate the standalone SVG, run `cargo xtask semconv-graph` from
 `rust/otap-dataflow` with Weaver v0.28.0 on your path. It writes
 `semconv/entity-signal-graph.svg`, which is ignored by git; the
-[published map](https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg)
-is rendered from `main` after merge. Edit the registry to change what the map shows; edit these files
-to change how it is presented.
+[published map][published-map] is rendered from `main` after merge. Edit the
+registry to change what the map shows; edit these files to change how it is
+presented.
+
+[published-map]: https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg
 
 ## At generation time
 
