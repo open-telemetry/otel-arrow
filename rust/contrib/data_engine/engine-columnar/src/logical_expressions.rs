@@ -47,7 +47,7 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                         (
                             DictionaryKeyArray::BooleanArray { data_type, values },
                             DictionaryValueArray::Boolean,
-                        ) => return ResolvedLogicalValue::Array { data_type, values },
+                        ) => return convert_to_resolved(data_type, BooleanArrayOrValue::Array(values)),
                         parts => parts,
                     };
 
@@ -147,30 +147,26 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                     }
                 },
                 |data_type, left_array| {
-                    if left_array.null_count() == 0 && left_array.true_count() == 0 {
-                        ResolvedLogicalValue::Single(Some(false))
-                    } else {
-                        execute_logical_expression(execution_context, a.get_right())
-                            .map_into_with_state(
-                                left_array,
-                                |left_array, right_single| match right_single {
-                                    Some(false) => ResolvedLogicalValue::Single(Some(false)),
-                                    Some(true) => ResolvedLogicalValue::Array {
-                                        data_type,
-                                        values: left_array,
-                                    },
-                                    None => and_with_null(ResolvedLogicalValue::Array {
-                                        data_type,
-                                        values: left_array,
-                                    }),
-                                },
-                                |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                    execute_logical_expression(execution_context, a.get_right())
+                        .map_into_with_state(
+                            left_array,
+                            |left_array, right_single| match right_single {
+                                Some(false) => ResolvedLogicalValue::Single(Some(false)),
+                                Some(true) => ResolvedLogicalValue::Array {
                                     data_type,
-                                    values: arrow::compute::and_kleene(&left_array, &right_array)
-                                        .expect("and operation failed"),
+                                    values: left_array,
                                 },
-                            )
-                    }
+                                None => and_with_null(ResolvedLogicalValue::Array {
+                                    data_type,
+                                    values: left_array,
+                                }),
+                            },
+                            |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                                data_type,
+                                values: arrow::compute::and_kleene(&left_array, &right_array)
+                                    .expect("and operation failed"),
+                            },
+                        )
                 },
             ),
         LogicalExpression::Or(o) => execute_logical_expression(execution_context, o.get_left())
@@ -183,30 +179,26 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
                     }
                 },
                 |data_type, left_array| {
-                    if left_array.null_count() == 0 && left_array.true_count() == left_array.len() {
-                        ResolvedLogicalValue::Single(Some(true))
-                    } else {
-                        execute_logical_expression(execution_context, o.get_right())
-                            .map_into_with_state(
-                                left_array,
-                                |left_array, right_single| match right_single {
-                                    Some(true) => ResolvedLogicalValue::Single(Some(true)),
-                                    Some(false) => ResolvedLogicalValue::Array {
-                                        data_type,
-                                        values: left_array,
-                                    },
-                                    None => or_with_null(ResolvedLogicalValue::Array {
-                                        data_type,
-                                        values: left_array,
-                                    }),
-                                },
-                                |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                    execute_logical_expression(execution_context, o.get_right())
+                        .map_into_with_state(
+                            left_array,
+                            |left_array, right_single| match right_single {
+                                Some(true) => ResolvedLogicalValue::Single(Some(true)),
+                                Some(false) => ResolvedLogicalValue::Array {
                                     data_type,
-                                    values: arrow::compute::or_kleene(&left_array, &right_array)
-                                        .expect("or operation failed"),
+                                    values: left_array,
                                 },
-                            )
-                    }
+                                None => or_with_null(ResolvedLogicalValue::Array {
+                                    data_type,
+                                    values: left_array,
+                                }),
+                            },
+                            |left_array, data_type, right_array| ResolvedLogicalValue::Array {
+                                data_type,
+                                values: arrow::compute::or_kleene(&left_array, &right_array)
+                                    .expect("or operation failed"),
+                            },
+                        )
                 },
             ),
         LogicalExpression::Contains(c) => compare(
@@ -222,6 +214,8 @@ pub fn execute_logical_expression<'a, 'pipeline, TRecords: ColumnarRecords<'pipe
             |l, r| Value::matches(m.get_query_location(), l, r),
         ),
     };
+
+    let value = fold(value);
 
     execution_context.add_diagnostic_if_enabled(
         ColumnarEngineDiagnosticLevel::Verbose,
@@ -510,20 +504,30 @@ fn convert_to_resolved(
 ) -> ResolvedLogicalValue {
     match boolean_array_or_value {
         BooleanArrayOrValue::Value(v) => ResolvedLogicalValue::Single(Some(v)),
-        BooleanArrayOrValue::Array(a) => {
-            let true_count = a.true_count();
-            let len = a.len();
-            if true_count == len {
-                ResolvedLogicalValue::Single(Some(true))
-            } else if true_count == 0 && a.null_count() == 0 {
-                ResolvedLogicalValue::Single(Some(false))
-            } else {
-                ResolvedLogicalValue::Array {
-                    data_type,
-                    values: a,
-                }
-            }
-        }
+        BooleanArrayOrValue::Array(values) => ResolvedLogicalValue::Array { data_type, values },
+    }
+}
+
+/// Collapses uniform arrays (all true, all false, or all null) into `Single`.
+/// Arrays mixing only false and null stay row-wise because `not` treats them differently.
+fn fold(value: ResolvedLogicalValue) -> ResolvedLogicalValue {
+    let ResolvedLogicalValue::Array { data_type, values } = value else {
+        return value;
+    };
+
+    let len = values.len();
+    let true_count = values.true_count();
+    if true_count == len {
+        return ResolvedLogicalValue::Single(Some(true));
+    }
+
+    let null_count = values.null_count();
+    if true_count == 0 && null_count == 0 {
+        ResolvedLogicalValue::Single(Some(false))
+    } else if null_count == len {
+        ResolvedLogicalValue::Single(None)
+    } else {
+        ResolvedLogicalValue::Array { data_type, values }
     }
 }
 
@@ -2033,6 +2037,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Scenario: AND/OR combine mixed Boolean columns or scalar nulls into uniform or false/null-only rows.
+    /// Guarantees: Uniform compound results fold to the matching Single, while false/null mixes stay row-wise.
+    #[test]
+    fn logical_compound_results_fold_uniform_arrays() {
+        let column = |values: Vec<Option<bool>>| {
+            Dictionary::new_boolean(DictionaryKeyType::Int8, BooleanArray::from(values))
+        };
+        let records = || {
+            TestRecords::new().with_values(HashMap::from([
+                ("left".into(), column(vec![Some(true), Some(false)])),
+                ("right".into(), column(vec![Some(false), Some(true)])),
+                ("partial".into(), column(vec![Some(true), None])),
+                ("falsy".into(), column(vec![Some(false), None])),
+            ]))
+        };
+        let and = |left, right| {
+            LogicalExpression::And(AndLogicalExpression::new(
+                QueryLocation::new_fake(),
+                left,
+                right,
+            ))
+        };
+        let or = |left, right| {
+            LogicalExpression::Or(OrLogicalExpression::new(
+                QueryLocation::new_fake(),
+                left,
+                right,
+            ))
+        };
+
+        for (expression, expected) in [
+            (
+                or(
+                    logical_source_expression("left"),
+                    logical_source_expression("right"),
+                ),
+                Some(true),
+            ),
+            (
+                and(
+                    logical_source_expression("left"),
+                    logical_source_expression("right"),
+                ),
+                Some(false),
+            ),
+            (
+                and(
+                    logical_source_expression("partial"),
+                    logical_boolean_literal(None),
+                ),
+                None,
+            ),
+        ] {
+            run_logical_expression_test(records(), &expression, |result, _| {
+                assert!(
+                    matches!(result, ResolvedLogicalValue::Single(actual) if actual == expected),
+                    "{result:?}",
+                );
+            });
+        }
+
+        run_logical_expression_test(
+            records(),
+            &and(
+                logical_source_expression("falsy"),
+                logical_boolean_literal(Some(true)),
+            ),
+            |result, _| {
+                let ResolvedLogicalValue::Array { values, .. } = result else {
+                    panic!("false/null mix must stay row-wise: {result:?}");
+                };
+                assert_eq!(values.iter().collect::<Vec<_>>(), [Some(false), None]);
+            },
+        );
     }
 
     /// Scenario: Scalar-null AND/OR receive empty, sliced, and word-boundary Boolean arrays with independently offset validity buffers or all-null inputs.

@@ -1167,9 +1167,6 @@ events:
   brief: Emitted by OTAP Dataflow as `tls.client_keys_match.skipped`.
   stability: development
   requirement_level: recommended
-  attributes:
-  - ref: error
-    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -1485,6 +1482,30 @@ events:
         sources:
         - crates/otap/src/tls_utils.rs
         availability: []
+- name: tls.keys_match.skipped
+  brief: Emitted by OTAP Dataflow as `tls.keys_match.skipped`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: context
+    requirement_level: required
+  - ref: error
+    requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - debug
+        sources:
+        - crates/otap/src/tls_utils.rs
+        availability: []
 - name: tls.mtls.configure_static_pem
   brief: The tls.mtls.configure_static_pem internal telemetry event occurred.
   stability: development
@@ -1740,6 +1761,28 @@ events:
         - otel-arrow-dfe-otap
         severity_levels:
         - info
+        sources:
+        - crates/otap/src/tls_utils.rs
+        availability: []
+- name: tls.server_keys_match.failed
+  brief: Emitted by OTAP Dataflow as `tls.server_keys_match.failed`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-otap
+        severity_levels:
+        - warn
         sources:
         - crates/otap/src/tls_utils.rs
         availability: []
