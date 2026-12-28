@@ -1046,6 +1046,34 @@ fn metric_sets_keep_their_entity() {
     assert_eq!(topology.registry.entity_count(), 0);
 }
 
+/// Scenario: all owners release their entities while two metric sets are registered on one
+/// of them, next to a de-duplicated attribute set, and the metric sets are then unregistered.
+/// Guarantees: every typed entity stays listed, along with the targets of its relationships,
+/// until the last metric set is removed. The attribute set is never listed.
+#[test]
+fn entities_are_listed_until_the_last_reference_goes() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    let [first, second] = metric_sets_on_released_instance(&topology);
+    let _ = registry.register_entity(Port { port: "a".into() });
+    let listed = || -> HashSet<_> {
+        let entities = registry.typed_entities();
+        let keys: HashSet<_> = entities.iter().map(|entity| entity.key()).collect();
+        assert_eq!(keys.len(), entities.len());
+        for relationship in entities.iter().flat_map(|entity| entity.relationships()) {
+            assert!(keys.contains(&relationship.target));
+        }
+        keys
+    };
+
+    assert_eq!(listed(), HashSet::from(topology.keys()));
+    assert!(registry.unregister_metric_set(first.metric_set_key()));
+    assert_eq!(listed(), HashSet::from(topology.keys()));
+    assert!(registry.unregister_metric_set(second.metric_set_key()));
+    assert_eq!(listed(), HashSet::new());
+    assert_eq!(registry.entity_count(), 1);
+}
+
 /// Scenario: a metric set is unregistered while an export with its last values is in
 /// flight, and the export is then committed.
 /// Guarantees: the entity stays until the export is committed, and is removed then.

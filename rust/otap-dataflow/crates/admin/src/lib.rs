@@ -7,6 +7,7 @@ mod convert;
 mod dashboard;
 mod debug;
 mod engine_config;
+mod entities;
 pub mod error;
 mod health;
 mod pipeline;
@@ -420,6 +421,7 @@ pub async fn run(
     let api_routes = Router::new()
         .merge(debug::routes())
         .merge(health::routes())
+        .merge(entities::routes())
         .merge(telemetry::routes())
         .merge(engine_config::routes())
         .merge(pipeline_group::routes())

@@ -7579,6 +7579,7 @@ version = "0.71.0"
 dependencies = [
  "axum",
  "chrono",
+ "futures-util",
  "include_dir",
  "jemalloc_pprof",
  "mime_guess",

@@ -216,6 +216,7 @@ method and its operational purpose.
 | Route | SDK method | Purpose |
 | --- | --- | --- |
 | `GET /api/v1/status` | `engine().status()` | Full engine status snapshot across pipelines and cores. |
+| `GET /api/v1/entities` | `engine().entities()` | Every entity of the engine with its attributes and relationships. |
 | `GET /api/v1/livez` | `engine().livez()` | Engine liveness probe with structured failure details. |
 | `GET /api/v1/readyz` | `engine().readyz()` | Readiness probe for orchestration or traffic gating. |
 | `GET /api/v1/groups/status` | `groups().status()` | Fleet-style pipeline status view. |

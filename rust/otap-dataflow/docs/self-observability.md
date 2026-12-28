@@ -74,6 +74,7 @@ it behind an authenticated reverse proxy. See the
 | `GET /api/v1/telemetry/logs` | Paginated query over the in-memory log tap buffer. Accepts `after` and `limit`. Returns `404` when the log tap is disabled. |
 | `GET /api/v1/telemetry/logs/stream` | WebSocket live stream of internal log tap records. |
 | `GET /api/v1/status` | Engine status snapshot, observed state store report, and build info. |
+| `GET /api/v1/entities` | Every entity of the engine with its attributes and relationships, as newline-delimited JSON with one entity per line. User-configured (`custom`) node attributes are not included, because they belong to the node's metric scope and not to the entity. |
 | `GET /api/v1/livez`, `GET /api/v1/readyz` | Engine-wide liveness and readiness probes across deployed pipelines. |
 | `GET /api/v1/groups/status` | Pipeline status grouped by pipeline group ID. |
 | `GET /api/v1/groups/{pipeline_group_id}/pipelines/{pipeline_id}/status` | Status and conditions for a single logical pipeline. |

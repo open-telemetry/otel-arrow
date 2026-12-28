@@ -8,6 +8,7 @@ use crate::attributes::AttributeValue;
 use crate::descriptor::{AttributeField, AttributesDescriptor};
 use crate::otel_error;
 use crate::registry::EntityKey;
+use serde::{Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Display};
 use std::sync::Arc;
@@ -45,6 +46,12 @@ impl Display for Uid {
 impl Debug for Uid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Uid({})", self.0)
+    }
+}
+
+impl Serialize for Uid {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
@@ -360,6 +367,17 @@ impl EntityRegistry {
 
     pub(crate) fn typed_record(&self, key: EntityKey) -> Option<Arc<EntityRecord>> {
         self.typed(key).map(|typed| Arc::clone(&typed.record))
+    }
+
+    pub(crate) fn typed_records(&self) -> Vec<Arc<EntityRecord>> {
+        let mut records = Vec::with_capacity(self.len());
+        records.extend(
+            self.entities
+                .values()
+                .filter_map(EntityEntry::typed)
+                .map(|typed| Arc::clone(&typed.record)),
+        );
+        records
     }
 
     /// Registers a new typed entity, leaving out the parts that are invalid.

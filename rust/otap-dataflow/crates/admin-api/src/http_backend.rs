@@ -5,7 +5,7 @@
 
 use crate::client::{AdminBackend, HttpAdminClientSettings};
 use crate::endpoint::{AdminAuth, AdminEndpoint, AdminScheme};
-use crate::{Error, config, engine, groups, operations, pipelines, telemetry};
+use crate::{Error, config, engine, entities, groups, operations, pipelines, telemetry};
 use async_trait::async_trait;
 use reqwest::{Certificate, ClientBuilder, Identity, Method, Url, header::HeaderValue};
 use serde::de::DeserializeOwned;
@@ -167,6 +167,25 @@ impl AdminBackend for HttpBackend {
         self.request_json(Method::GET, &["api", "v1", "status"], &[], &[200])
             .await
             .map(|(_, body)| body)
+    }
+
+    async fn engine_entities(&self) -> Result<Vec<entities::Entity>, Error> {
+        let (_, body) = self
+            .request_raw(Method::GET, &["api", "v1", "entities"], &[], None, &[200])
+            .await?;
+        let entities = serde_json::Deserializer::from_slice(&body)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| Error::Decode {
+                details: err.to_string(),
+            })?;
+        // An engine always lists at least its own entity.
+        if entities.is_empty() {
+            return Err(Error::Decode {
+                details: "the response contains no entities".to_string(),
+            });
+        }
+        Ok(entities)
     }
 
     async fn engine_livez(&self) -> Result<engine::ProbeResponse, Error> {
@@ -1873,6 +1892,74 @@ mod tests {
             .expect("metrics should decode");
 
         assert_eq!(response.timestamp, "2026-01-01T00:00:00Z");
+    }
+
+    /// Scenario: the server returns two entities, one of them without attributes, and then a
+    /// response that ends in the middle of an entity.
+    /// Guarantees: the client returns both entities in order with plain attribute values, and
+    /// reports the incomplete response as an error instead of returning a part of it.
+    #[tokio::test]
+    async fn engine_entities_decodes_newline_delimited_json() {
+        let engine = r#"{"type":"engine","uid":"uid-1","attributes":{},"relationships":[]}"#;
+        let group = concat!(
+            r#"{"type":"pipeline_group","uid":"uid-2","attributes":{"id":"default"},"#,
+            r#""relationships":[{"type":"part_of","uid":"uid-1"}]}"#
+        );
+        let server = MockServer::start().await;
+        for body in [
+            format!("{engine}\n{group}\n"),
+            format!("{engine}\n{}", &group[..40]),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/entities"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        let client = client(&server);
+
+        assert_eq!(
+            client.engine().entities().await.expect("should decode"),
+            [
+                entities::Entity {
+                    r#type: "engine".into(),
+                    uid: "uid-1".into(),
+                    attributes: Default::default(),
+                    relationships: vec![],
+                },
+                entities::Entity {
+                    r#type: "pipeline_group".into(),
+                    uid: "uid-2".into(),
+                    attributes: [("id".into(), json!("default"))].into(),
+                    relationships: vec![entities::Relationship {
+                        r#type: "part_of".into(),
+                        uid: "uid-1".into(),
+                    }],
+                },
+            ]
+        );
+        assert!(matches!(
+            client.engine().entities().await,
+            Err(Error::Decode { .. })
+        ));
+    }
+
+    /// Scenario: the server answers the entities request with status 200 and an empty body.
+    /// Guarantees: the client reports a decode error instead of an engine without entities.
+    #[tokio::test]
+    async fn engine_entities_rejects_empty_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/entities"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        assert!(matches!(
+            client(&server).engine().entities().await,
+            Err(Error::Decode { .. })
+        ));
     }
 
     #[tokio::test]
