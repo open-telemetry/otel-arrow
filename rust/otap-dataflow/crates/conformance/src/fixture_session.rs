@@ -228,6 +228,13 @@ impl FixtureSession {
         Ok(session)
     }
 
+    /// Await shutdown even after a failed check. Keep the original failure if
+    /// shutdown also fails, and never report a clean run if shutdown alone fails.
+    pub(super) async fn finish(self, result: Result<()>) -> Result<()> {
+        let shutdown = self.engine.finish().await.context("finish live deployment");
+        result.and(shutdown)
+    }
+
     /// A run-specific suffix prevents a late delivery from matching another fixture.
     pub(super) fn marker(&self, label: &str) -> String {
         let id = self

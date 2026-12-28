@@ -15,13 +15,27 @@ use otel_arrow_dfe_admin_api::{
 use otel_arrow_dfe_validation::deployment::Engine;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use wiremock::MockServer;
+
+/// Keep the fixture services alive until the engine has flushed its exit-time profile.
+/// A check borrows the deployment so an early return cannot skip shutdown.
+pub(super) async fn run(
+    engine: &Engine,
+    check: impl AsyncFnOnce(&FixtureSession, &MockServer) -> Result<()>,
+) -> Result<()> {
+    let server = pipeline_node::services().await;
+    let session = FixtureSession::start(engine, None, &server, |_, _| {}).await?;
+    let result = check(&session, &server).await;
+    session.finish(result).await
+}
 
 /// Hold the candidate's first OAuth request until the observer has delivered.
 /// This separate deployment avoids adding a dependency or minimum rollout time
 /// to the component being tested. The scenario deadline bounds all socket I/O.
-pub async fn observer_continuity(engine: &Engine) -> Result<()> {
-    let server = pipeline_node::services().await;
-    let session = FixtureSession::start(engine, None, &server, |_, _| {}).await?;
+pub(super) async fn observer_continuity(
+    session: &FixtureSession,
+    server: &MockServer,
+) -> Result<()> {
     let gate = TcpListener::bind(("127.0.0.1", 0)).await?;
     let mut candidate = session.original.clone();
     candidate["extensions"] = json!({"auth": {
@@ -76,7 +90,7 @@ pub async fn observer_continuity(engine: &Engine) -> Result<()> {
     }
     session.observer("after-replacement").await?;
     http_probe(
-        &server,
+        server,
         session.input,
         "after-commit",
         Some(("authorization", Some("Bearer add"))),
@@ -106,9 +120,7 @@ async fn observe_while_running(
 
 /// Commit a new output, submit invalid updates, and verify that traffic still reaches
 /// the committed output with the same serving generation.
-pub async fn rejected_update(engine: &Engine) -> Result<()> {
-    let server = pipeline_node::services().await;
-    let session = FixtureSession::start(engine, None, &server, |_, _| {}).await?;
+pub(super) async fn rejected_update(session: &FixtureSession, _server: &MockServer) -> Result<()> {
     let mut committed = session.original.clone();
     committed["nodes"]["out"]["config"]["path"] =
         json!(output_path(session.directory.path(), "committed"));
@@ -116,14 +128,15 @@ pub async fn rejected_update(engine: &Engine) -> Result<()> {
     session
         .probe(session.input, "committed", "before-rejection", None)
         .await?;
-    assert_rejection(&session, "committed").await
+    assert_rejection(session, "committed").await
 }
 
 /// Reapply the active graph as a no-op, then force a replacement to fail at startup
 /// on an occupied port. Check the retained graph, generation and delivery on both pipelines.
-pub async fn reconfiguration_consistency(engine: &Engine) -> Result<()> {
-    let server = pipeline_node::services().await;
-    let session = FixtureSession::start(engine, None, &server, |_, _| {}).await?;
+pub(super) async fn reconfiguration_consistency(
+    session: &FixtureSession,
+    _server: &MockServer,
+) -> Result<()> {
     session.noop(&session.original).await?;
     session
         .probe(session.input, "main", "after-noop", None)

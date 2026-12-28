@@ -151,21 +151,21 @@ impl<'a> ExecutionPlan<'a> {
                 }
                 Scenario::ReconfigurationConsistency => timeout(
                     Duration::from_secs(45),
-                    reconfiguration::reconfiguration_consistency(engine),
+                    reconfiguration::run(engine, reconfiguration::reconfiguration_consistency),
                 )
                 .await
                 .context("reconfiguration consistency timed out")
                 .and_then(|r| r),
                 Scenario::ObserverContinuity => timeout(
                     Duration::from_secs(45),
-                    reconfiguration::observer_continuity(engine),
+                    reconfiguration::run(engine, reconfiguration::observer_continuity),
                 )
                 .await
                 .context("observer continuity timed out")
                 .and_then(|r| r),
                 Scenario::RejectedUpdate => timeout(
                     Duration::from_secs(60),
-                    reconfiguration::rejected_update(engine),
+                    reconfiguration::run(engine, reconfiguration::rejected_update),
                 )
                 .await
                 .context("rejected-update scenario timed out")

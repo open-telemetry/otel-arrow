@@ -100,15 +100,11 @@ async fn run_stages(
                     reason: format!("{error:#}"),
                 },
             );
-            return Err(error.context(name));
+            return session.finish(Err(error.context(name))).await;
         }
         let _ = results.insert(name.to_owned(), Outcome::Passed);
     }
-    session
-        .engine
-        .finish()
-        .await
-        .context("finish live deployment")
+    session.finish(Ok(())).await
 }
 
 /// Apply a candidate and check its effect on traffic. The change stage also requires
