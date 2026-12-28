@@ -124,7 +124,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // starting the independent registry scan, which overlaps deployment and coverage.
     std::env::set_current_dir(root)?;
     let now = Instant::now();
-    let registry = (!opt.write && opt.check != Some(Check::EmbeddedUi)).then(|| {
+    let registry = opt.run_registry().then(|| {
         let workspace = root.join(DFE);
         std::thread::spawn(move || crate::semconv::check_registry(&workspace))
     });

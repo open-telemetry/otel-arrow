@@ -14,14 +14,6 @@
 
 {% macro check_row(name, status, detail=none, label=none) -%}
   {% set guide = guides[name] %}
-  {% if name == 'semconv' %}
-    {% set guide = {
-      'contract': 'The checked-in semantic-convention registry agrees with production Rust telemetry declarations.',
-      'method': 'The source preflight compares Rust declarations and the metric-set catalog with the Weaver v2 registry. The embedded-ui deployment separately checks signals emitted by a running engine.',
-      'source': 'rust/otap-dataflow/xtask/src/semconv.rs',
-      'functions': ['check_registry']
-    } %}
-  {% endif %}
   {% if guide %}
     <div class="check-guide">
       <details>

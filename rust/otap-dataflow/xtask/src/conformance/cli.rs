@@ -37,6 +37,12 @@ pub(super) struct Options {
     pub(super) write: bool,
 }
 
+impl Options {
+    pub(super) fn run_registry(&self) -> bool {
+        !self.write && matches!(self.check, None | Some(Check::Semconv))
+    }
+}
+
 pub(super) fn parse(args: &[String]) -> Result<Options> {
     let mut opt = Options::default();
     let mut args = args.iter();
@@ -126,6 +132,20 @@ mod tests {
         for flag in ["--metrics", "--html"] {
             assert!(parse(&[flag.into(), "--open".into()]).is_err());
         }
+    }
+
+    /// Scenario: An author selects the UI deployment or an unknown preflight.
+    /// Guarantees: A standalone UI run cannot start the registry check.
+    #[test]
+    fn standalone_check_selects_one_source() {
+        let options = parse(&["--check".into(), "embedded-ui".into()]).unwrap();
+        assert!(!options.run_registry());
+        assert!(parse(&["--check".into(), "unknown".into()]).is_err());
+        assert!(
+            parse(&["--check".into(), "semconv".into()])
+                .unwrap()
+                .run_registry()
+        );
     }
 
     /// Scenario: an author passes a focused component report as full candidate evidence.

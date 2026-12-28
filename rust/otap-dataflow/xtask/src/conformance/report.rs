@@ -309,6 +309,7 @@ impl Report<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     /// Scenario: Rust declarations match the registry but the dashboard cannot observe a signal.
     /// Guarantees: a successful preflight reports counts without replacing or satisfying deployment evidence.
