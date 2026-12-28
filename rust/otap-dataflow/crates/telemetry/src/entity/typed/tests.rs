@@ -9,7 +9,7 @@ use crate::descriptor::{
 use crate::metrics::{MetricSet, MetricSetHandler, MetricValue};
 use crate::registry::TelemetryRegistryHandle;
 use crate::testing::capture_errors;
-use otel_arrow_dfe_telemetry_macros::{AttributeEnum, AttributeSetHandler, attribute_set, entity};
+use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, entity};
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -96,22 +96,22 @@ impl Topology {
     }
 
     fn with_registry(registry: TelemetryRegistryHandle) -> Self {
-        let engine = registry.register_typed_entity(
+        let engine = registry.register_entity(
             Engine {
                 version: "1.0".into(),
             },
             &[],
         );
-        let pipeline = registry.register_typed_entity(
+        let pipeline = registry.register_entity(
             Pipeline {
                 id: "main".into(),
                 engine,
             },
             &[],
         );
-        let numa_node = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
-        let core = registry.register_typed_entity(Core { id: 3, numa_node }, &[]);
-        let instance = registry.register_typed_entity(
+        let numa_node = registry.register_entity(NumaNode { id: 0 }, &[]);
+        let core = registry.register_entity(Core { id: 3, numa_node }, &[]);
+        let instance = registry.register_entity(
             Instance {
                 generation: 2,
                 pipeline,
@@ -141,10 +141,10 @@ impl Topology {
 
     /// Registers a second NUMA node with a core on it.
     fn other_core(&self) -> (EntityKey, EntityKey) {
-        let numa_node = self.registry.register_typed_entity(NumaNode { id: 1 }, &[]);
+        let numa_node = self.registry.register_entity(NumaNode { id: 1 }, &[]);
         let core = self
             .registry
-            .register_typed_entity(Core { id: 9, numa_node }, &[]);
+            .register_entity(Core { id: 9, numa_node }, &[]);
         (numa_node, core)
     }
 
@@ -187,7 +187,7 @@ fn relationships(
     key: EntityKey,
 ) -> Vec<(RelationshipType, EntityKey)> {
     registry
-        .typed_entity(key)
+        .entity(key)
         .expect("the entity should be registered")
         .relationships()
         .iter()
@@ -211,7 +211,7 @@ fn strict_panic<E: Entity>(
     extra_scope: &[ScopeAttribute],
 ) -> String {
     let panic = catch_unwind(AssertUnwindSafe(|| {
-        registry.register_typed_entity_with(entity, extra_scope, true)
+        registry.register_entity_with(entity, extra_scope, true)
     }))
     .expect_err("the registration should panic");
     *panic
@@ -226,7 +226,7 @@ fn lenient<E: Entity>(
     extra_scope: &[ScopeAttribute],
 ) -> (EntityKey, Vec<String>) {
     capture_errors("registry.entity.invalid", || {
-        registry.register_typed_entity_with(entity, extra_scope, false)
+        registry.register_entity_with(entity, extra_scope, false)
     })
 }
 
@@ -276,8 +276,8 @@ fn does_not_project_what_is_behind_a_resource_entity() {
     let topology = Topology::new();
     let registry = &topology.registry;
     let core = topology.core;
-    let process = registry.register_typed_entity(Process { core }, &[]);
-    let task = registry.register_typed_entity(Task { id: 1, process }, &[]);
+    let process = registry.register_entity(Process { core }, &[]);
+    let task = registry.register_entity(Task { id: 1, process }, &[]);
 
     assert_eq!(scope(registry, task), ["task.id=1"]);
 }
@@ -287,7 +287,7 @@ fn does_not_project_what_is_behind_a_resource_entity() {
 #[test]
 fn projects_member_of() {
     let topology = Topology::new();
-    let member = topology.registry.register_typed_entity(
+    let member = topology.registry.register_entity(
         Member {
             id: "m".into(),
             pipeline: topology.pipeline,
@@ -316,9 +316,9 @@ fn projects_member_of() {
 fn does_not_project_connected_to() {
     let topology = Topology::new();
     let registry = &topology.registry;
-    let first = registry.register_typed_entity(Link { id: 1, next: None }, &[]);
-    let second = registry.register_typed_entity(Link { id: 2, next: None }, &[]);
-    let hub = registry.register_typed_entity(
+    let first = registry.register_entity(Link { id: 1, next: None }, &[]);
+    let second = registry.register_entity(Link { id: 2, next: None }, &[]);
+    let hub = registry.register_entity(
         Hub {
             targets: vec![first, second, topology.core],
             pipeline: topology.pipeline,
@@ -371,7 +371,7 @@ fn projects_target_reached_by_two_paths_once() {
 fn extra_scope_applies_to_one_entity() {
     let topology = Topology::new();
     let custom = AttributeValue::Map([("team".into(), AttributeValue::Int(7))].into());
-    let instance = topology.registry.register_typed_entity(
+    let instance = topology.registry.register_entity(
         Instance {
             generation: 1,
             pipeline: topology.pipeline,
@@ -386,7 +386,7 @@ fn extra_scope_applies_to_one_entity() {
             extra("any.key", "x"),
         ],
     );
-    let worker = topology.registry.register_typed_entity(
+    let worker = topology.registry.register_entity(
         Worker {
             id: "w".into(),
             instance,
@@ -428,7 +428,7 @@ fn macro_supports_all_attribute_types() {
     }
 
     let registry = TelemetryRegistryHandle::new();
-    let key = registry.register_typed_entity(
+    let key = registry.register_entity(
         Sample {
             r#type: "t".into(),
             some_count: -1,
@@ -440,7 +440,7 @@ fn macro_supports_all_attribute_types() {
         &[],
     );
 
-    let record = registry.typed_entity(key).expect("registered");
+    let record = registry.entity(key).expect("registered");
     assert_eq!(record.entity_type(), "sample");
     assert_eq!(
         record.attributes().collect::<Vec<_>>(),
@@ -469,7 +469,7 @@ fn equal_entities_stay_separate() {
     let topology = Topology::new();
     let registry = &topology.registry;
     let register = || {
-        registry.register_typed_entity(
+        registry.register_entity(
             Core {
                 id: 3,
                 numa_node: topology.numa_node,
@@ -495,37 +495,32 @@ fn equal_entities_stay_separate() {
     assert!(is_registered(registry, second));
 }
 
-/// Scenario: an attribute set and a typed entity with equal scope attributes are
-/// registered in one registry.
-/// Guarantees: the attribute set is still de-duplicated and released once per
-/// registration, it has no uid, and the typed entity never shares its entry.
+/// Scenario: a handwritten entity type returns fewer or more values than its descriptor
+/// has attributes.
+/// Guarantees: registration panics immediately, including in release builds.
 #[test]
-fn deduplicated_attribute_sets_are_unaffected() {
-    #[derive(Debug, AttributeSetHandler)]
-    #[attributes(name = "numa_node")]
-    struct NumaNodeAttributes {
-        #[attribute_key = "numa_node.id"]
-        id: u32,
+fn registration_rejects_a_wrong_number_of_values() {
+    struct Handwritten(Vec<AttributeValue>);
+
+    impl Entity for Handwritten {
+        const DESCRIPTOR: &'static EntityDescriptor = NumaNode::DESCRIPTOR;
+
+        fn attribute_values(&self) -> Vec<AttributeValue> {
+            self.0.clone()
+        }
+
+        fn relationships(&self) -> Vec<Relationship> {
+            Vec::new()
+        }
     }
 
     let registry = TelemetryRegistryHandle::new();
-    let typed = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
-    let first = registry.register_entity(NumaNodeAttributes { id: 0 });
-    let second = registry.register_entity(NumaNodeAttributes { id: 0 });
-
-    assert_eq!(first, second);
-    assert_ne!(first, typed);
-    assert_eq!(scope(&registry, first), scope(&registry, typed));
-    assert!(first.uid().as_uuid().is_nil());
-    assert!(registry.typed_entity(first).is_none());
-    assert_eq!(registry.entity_count(), 2);
-
-    assert!(registry.unregister_entity(first));
-    assert!(is_registered(&registry, first));
-    assert!(registry.unregister_entity(first));
-    assert!(!is_registered(&registry, first));
-    assert!(!registry.unregister_entity(first));
-    assert!(is_registered(&registry, typed));
+    for count in [0, 2] {
+        let entity = Handwritten(vec![AttributeValue::Int(0); count]);
+        let result = catch_unwind(AssertUnwindSafe(|| registry.register_entity(entity, &[])));
+        assert!(result.is_err(), "{count} values");
+    }
+    assert_eq!(registry.entity_count(), 0);
 }
 
 /// Scenario: the owner of a core releases it three times while an instance and a
@@ -608,7 +603,7 @@ fn removes_long_chains_without_recursion() {
     let registry = TelemetryRegistryHandle::new();
     let mut last = None;
     for id in 0..100_000 {
-        let key = registry.register_typed_entity(Link { id, next: last }, &[]);
+        let key = registry.register_entity(Link { id, next: last }, &[]);
         if let Some(previous) = last.replace(key) {
             assert!(registry.unregister_entity(previous));
         }
@@ -626,7 +621,7 @@ fn repeated_target_is_released_as_often_as_it_is_held() {
     let topology = Topology::new();
     let registry = &topology.registry;
     let before = refs(registry, topology.core);
-    let hub = registry.register_typed_entity(
+    let hub = registry.register_entity(
         Hub {
             targets: vec![topology.core, topology.core],
             pipeline: topology.pipeline,
@@ -644,12 +639,12 @@ fn repeated_target_is_released_as_often_as_it_is_held() {
 #[test]
 fn stale_key_does_not_resolve_to_a_new_entity() {
     let registry = TelemetryRegistryHandle::new();
-    let old = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
+    let old = registry.register_entity(NumaNode { id: 0 }, &[]);
     assert!(registry.unregister_entity(old));
-    let new = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
+    let new = registry.register_entity(NumaNode { id: 0 }, &[]);
 
     assert!(!is_registered(&registry, old));
-    assert!(registry.typed_entity(old).is_none());
+    assert!(registry.entity(old).is_none());
     assert!(!registry.unregister_entity(old));
     assert!(is_registered(&registry, new));
     assert!(!is_registered(&registry, EntityKey::default()));
@@ -662,12 +657,12 @@ fn stale_key_does_not_resolve_to_a_new_entity() {
 #[test]
 fn key_of_another_registry_does_not_resolve() {
     let registry = TelemetryRegistryHandle::new();
-    let own = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
-    let foreign = TelemetryRegistryHandle::new().register_typed_entity(NumaNode { id: 0 }, &[]);
+    let own = registry.register_entity(NumaNode { id: 0 }, &[]);
+    let foreign = TelemetryRegistryHandle::new().register_entity(NumaNode { id: 0 }, &[]);
     assert_eq!(own.slot(), foreign.slot());
 
     assert!(!is_registered(&registry, foreign));
-    assert!(registry.typed_entity(foreign).is_none());
+    assert!(registry.entity(foreign).is_none());
     assert!(!registry.unregister_entity(foreign));
     let core = Core {
         id: 3,
@@ -698,7 +693,7 @@ fn unregistered_target() {
     let count = registry.entity_count();
     let pipeline_refs = refs(registry, topology.pipeline);
     let error = format!(
-        "the `runs_on` target {} is not a registered typed entity",
+        "the `runs_on` target {} is not a registered entity",
         removed.uid()
     );
 
@@ -821,7 +816,7 @@ fn conflict_behind_a_target_skips_what_is_behind_it() {
     let topology = Topology::new();
     let registry = &topology.registry;
     // This core has no NUMA node, so only the conflicting core could add one.
-    let removed = registry.register_typed_entity(NumaNode { id: 7 }, &[]);
+    let removed = registry.register_entity(NumaNode { id: 7 }, &[]);
     assert!(registry.unregister_entity(removed));
     let (bare_core, _) = lenient(
         registry,
@@ -831,14 +826,14 @@ fn conflict_behind_a_target_skips_what_is_behind_it() {
         },
         &[],
     );
-    let bare_seat = registry.register_typed_entity(
+    let bare_seat = registry.register_entity(
         Seat {
             id: 1,
             core: bare_core,
         },
         &[],
     );
-    let guest = registry.register_typed_entity(
+    let guest = registry.register_entity(
         Guest {
             core: bare_core,
             seat: bare_seat,
@@ -847,7 +842,7 @@ fn conflict_behind_a_target_skips_what_is_behind_it() {
     );
     assert_eq!(scope(registry, guest), ["core.id=1", "seat.id=1"]);
 
-    let seat = registry.register_typed_entity(
+    let seat = registry.register_entity(
         Seat {
             id: 2,
             core: topology.core,
@@ -960,7 +955,7 @@ fn undeclared_target_type() {
 fn public_registration_panics_with_debug_assertions() {
     let registry = TelemetryRegistryHandle::new();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        registry.register_typed_entity(NumaNode { id: 0 }, &[extra("numa_node.id", "x")])
+        registry.register_entity(NumaNode { id: 0 }, &[extra("numa_node.id", "x")])
     }));
     assert_eq!(result.is_err(), cfg!(debug_assertions));
 }
@@ -1047,17 +1042,16 @@ fn metric_sets_keep_their_entity() {
 }
 
 /// Scenario: all owners release their entities while two metric sets are registered on one
-/// of them, next to a de-duplicated attribute set, and the metric sets are then unregistered.
-/// Guarantees: every typed entity stays listed, along with the targets of its relationships,
-/// until the last metric set is removed. The attribute set is never listed.
+/// of them, and the metric sets are then unregistered.
+/// Guarantees: every entity stays listed, along with the targets of its relationships,
+/// until the last metric set is removed.
 #[test]
 fn entities_are_listed_until_the_last_reference_goes() {
     let topology = Topology::new();
     let registry = &topology.registry;
     let [first, second] = metric_sets_on_released_instance(&topology);
-    let _ = registry.register_entity(Port { port: "a".into() });
     let listed = || -> HashSet<_> {
-        let entities = registry.typed_entities();
+        let entities = registry.entities();
         let keys: HashSet<_> = entities.iter().map(|entity| entity.key()).collect();
         assert_eq!(keys.len(), entities.len());
         for relationship in entities.iter().flat_map(|entity| entity.relationships()) {
@@ -1071,7 +1065,7 @@ fn entities_are_listed_until_the_last_reference_goes() {
     assert_eq!(listed(), HashSet::from(topology.keys()));
     assert!(registry.unregister_metric_set(second.metric_set_key()));
     assert_eq!(listed(), HashSet::new());
-    assert_eq!(registry.entity_count(), 1);
+    assert_eq!(registry.entity_count(), 0);
 }
 
 /// Scenario: a metric set is unregistered while an export with its last values is in
@@ -1159,7 +1153,7 @@ fn metric_set_in_its_grace_period_keeps_its_entity() {
 #[test]
 fn entity_key_is_small_and_prints_its_slot() {
     let registry = TelemetryRegistryHandle::new();
-    let key = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
+    let key = registry.register_entity(NumaNode { id: 0 }, &[]);
 
     assert_eq!(format!("{key:?}"), "EntityKey(1v1)");
     assert_eq!(format!("{:?}", EntityKey::default()), "EntityKey(null)");

@@ -145,7 +145,7 @@ impl ControllerEntities {
     fn engine(&self) -> EntityKey {
         *self
             .engine
-            .get_or_init(|| self.registry.register_typed_entity(Engine {}, &[]))
+            .get_or_init(|| self.registry.register_entity(Engine {}, &[]))
     }
 
     fn core(&self, core_id: usize, numa_node_id: usize) -> EntityKey {
@@ -160,12 +160,10 @@ impl ControllerEntities {
             .map(|core| core.numa_node)
             .unwrap_or_else(|| {
                 let id = numa_node_id as u32;
-                self.registry.register_typed_entity(NumaNode { id }, &[])
+                self.registry.register_entity(NumaNode { id }, &[])
             });
         let id = core_id as u32;
-        let key = self
-            .registry
-            .register_typed_entity(Core { id, numa_node }, &[]);
+        let key = self.registry.register_entity(Core { id, numa_node }, &[]);
         if cores.len() <= core_id {
             cores.resize(core_id + 1, None);
         }
@@ -292,9 +290,8 @@ impl<'a> EntityMetricSetRegistrar<'a> {
     /// returned registrar, in addition to the metric set's own ones.
     ///
     /// Use this for attributes that only some of the nodes sharing a metric set have.
-    /// Declare attributes that always apply on the metric set instead. On a typed
-    /// entity, a key must not repeat a scope attribute or another attribute of the
-    /// metric set.
+    /// Declare attributes that always apply on the metric set instead. A key must not
+    /// repeat a scope attribute of the entity or another attribute of the metric set.
     ///
     /// Pass a struct literal, or name the type as in `with_registration_attributes::<Topic>(topic)`.
     /// The semantic convention check reads the type from the source, and finds the calls by
@@ -1000,7 +997,7 @@ impl PipelineContext {
 
         self.controller_context
             .telemetry_registry_handle
-            .register_typed_entity(entity(instance.instance), extra_scope)
+            .register_entity(entity(instance.instance), extra_scope)
     }
 
     /// Returns a metrics registry handle.
@@ -1283,7 +1280,7 @@ impl ExtensionHostContext {
     ) -> EntityKey {
         self.controller_context
             .telemetry_registry_handle
-            .register_typed_entity(
+            .register_entity(
                 PipelineExtension {
                     id: extension_id.into_owned(),
                     variant,
@@ -1321,7 +1318,7 @@ impl ExtensionHostContext {
     ) -> EntityKey {
         self.controller_context
             .telemetry_registry_handle
-            .register_typed_entity(
+            .register_entity(
                 Channel {
                     id: extension_control_channel_id(extension_id),
                     kind: ChannelKind::Control,
@@ -1686,12 +1683,12 @@ mod tests {
         // The engine, three cores and two NUMA nodes.
         assert_eq!(registry.entity_count(), 6);
         let numa_node = |core| {
-            let core = registry.typed_entity(core).expect("core is registered");
+            let core = registry.entity(core).expect("core is registered");
             core.relationships()[0].target
         };
         assert_eq!(numa_node(core_5), numa_node(core_2));
         let node = registry
-            .typed_entity(numa_node(unknown))
+            .entity(numa_node(unknown))
             .expect("NUMA node is registered");
         assert_eq!(
             node.attributes().collect::<Vec<_>>(),

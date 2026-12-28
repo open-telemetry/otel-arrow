@@ -1452,7 +1452,7 @@ mod tests {
         let reporter = metrics_system.reporter();
         let collector_task = tokio::spawn(metrics_system.collector().run_collection_loop());
 
-        let entity_key = registry.register_typed_entity(crate::entities::Engine {}, &[]);
+        let entity_key = registry.register_entity(crate::entities::Engine {}, &[]);
         let telemetry_handle = NodeTelemetryHandle::new(registry.clone(), entity_key);
         let telemetry_guard = NodeTelemetryGuard::new(telemetry_handle.clone());
         let mut metric_set = telemetry_handle

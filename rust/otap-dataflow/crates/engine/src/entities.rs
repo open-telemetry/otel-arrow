@@ -191,7 +191,7 @@ impl EntityOwner {
     /// Registers a new entity.
     #[must_use]
     pub fn register<E: Entity>(registry: TelemetryRegistryHandle, entity: E) -> Self {
-        let key = registry.register_typed_entity(entity, &[]);
+        let key = registry.register_entity(entity, &[]);
         Self { registry, key }
     }
 
@@ -383,6 +383,6 @@ mod tests {
 
         assert_eq!(scopes["pipeline"], INSTANCE_SCOPE);
         assert_eq!(registry.entity_count(), before);
-        assert!(registry.typed_entity(core).is_some());
+        assert!(registry.entity(core).is_some());
     }
 }

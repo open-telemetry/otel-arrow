@@ -466,8 +466,7 @@ pub fn derive_metric_set_handler(input: TokenStream) -> TokenStream {
 ///   - `#[attributes(name = "my.attributes.name")]`
 ///     Field attributes:
 ///   - `#[attribute_key = "field.key"]` (optional, defaults to field name with dots)
-///   - `#[compose]` for fields that implement AttributeSetHandler
-#[proc_macro_derive(AttributeSetHandler, attributes(attributes, attribute_key, compose))]
+#[proc_macro_derive(AttributeSetHandler, attributes(attributes, attribute_key))]
 pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
 
@@ -524,37 +523,19 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
     let descriptor_path = quote!(#root::descriptor::AttributesDescriptor);
     let field_path = quote!(#root::descriptor::AttributeField);
     let attr_value_path = quote!(#root::attributes::AttributeValue);
-    let key_schema_path = quote!(#root::attributes::AttributeKeySchema);
     let key_schema_trait_path = quote!(#root::attributes::AttributeSetKeySchema);
 
-    // Collect attribute fields and composed attribute sets
-    let mut attr_field_idents = Vec::new();
+    // Collect attribute fields
     let mut attr_field_keys = Vec::new();
     let mut attr_field_descriptions = Vec::new();
     let mut attr_field_types: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut attr_iter_values: Vec<proc_macro2::TokenStream> = Vec::new();
-
-    let mut composed_field_idents = Vec::new();
-    let mut composed_field_types = Vec::new();
 
     for field in fields {
         let ident = field
             .ident
             .clone()
             .expect("AttributeSetHandler only supports named struct fields");
-
-        // Check if this field is marked with #[compose]
-        let is_composed = field
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("compose"));
-
-        if is_composed {
-            // This field should implement AttributeSetHandler
-            composed_field_idents.push(ident);
-            composed_field_types.push(field.ty.clone());
-            continue;
-        }
 
         let description = field_description(field, &ident);
 
@@ -577,7 +558,6 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
             Err(error) => return error.to_compile_error().into(),
         };
 
-        attr_field_idents.push(ident);
         attr_field_keys.push(final_key);
         attr_field_descriptions.push(description);
         attr_field_types.push(attr_type);
@@ -585,113 +565,35 @@ pub fn derive_attribute_set_handler(input: TokenStream) -> TokenStream {
     }
 
     let desc_ident = format_ident!("ATTRIBUTES_DESCRIPTOR");
-    let key_schema_entries = quote! {
-        #(
-            #key_schema_path::Key(#attr_field_keys),
-        )*
-        #(
-            #key_schema_path::Composed(
-                <#composed_field_types as #key_schema_trait_path>::KEY_SCHEMA,
-            ),
-        )*
-    };
-
     // Generate the descriptor and iterator implementation
-    if composed_field_idents.is_empty() {
-        // Simple case: no composition.
-        let generated = quote! {
-            impl #generics #attr_handler_path for #struct_ident #generics {
-                fn descriptor(&self) -> &'static #descriptor_path {
-                    static #desc_ident: #descriptor_path = #descriptor_path {
-                        name: #attributes_name,
-                        fields: &[
-                            #( #field_path {
-                                key: #attr_field_keys,
-                                brief: #attr_field_descriptions,
-                                r#type: #attr_field_types
-                            } ),*
-                        ],
-                    };
-                    &#desc_ident
-                }
-
-                fn attribute_values(&self) -> ::std::borrow::Cow<'_, [#attr_value_path]> {
-                    ::std::borrow::Cow::Owned(::std::vec![
-                        #( #attr_iter_values ),*
-                    ])
-                }
+    let generated = quote! {
+        impl #generics #attr_handler_path for #struct_ident #generics {
+            fn descriptor(&self) -> &'static #descriptor_path {
+                static #desc_ident: #descriptor_path = #descriptor_path {
+                    name: #attributes_name,
+                    fields: &[
+                        #( #field_path {
+                            key: #attr_field_keys,
+                            brief: #attr_field_descriptions,
+                            r#type: #attr_field_types
+                        } ),*
+                    ],
+                };
+                &#desc_ident
             }
 
-            impl #generics #key_schema_trait_path for #struct_ident #generics {
-                const KEY_SCHEMA: &'static [#key_schema_path] = &[
-                    #key_schema_entries
-                ];
+            fn attribute_values(&self) -> ::std::borrow::Cow<'_, [#attr_value_path]> {
+                ::std::borrow::Cow::Owned(::std::vec![
+                    #( #attr_iter_values ),*
+                ])
             }
-        };
-        generated.into()
-    } else {
-        // Composed descriptors are initialized once and shared as immutable metadata.
-        let local_fields_len = attr_field_idents.len();
+        }
 
-        let generated = quote! {
-            impl #generics #attr_handler_path for #struct_ident #generics {
-                fn descriptor(&self) -> &'static #descriptor_path {
-                    static #desc_ident: ::std::sync::OnceLock<#descriptor_path> =
-                        ::std::sync::OnceLock::new();
-
-                    #desc_ident.get_or_init(|| {
-                        // Calculate total field count
-                        let mut total_fields = #local_fields_len;
-                        #( total_fields += self.#composed_field_idents.descriptor().fields.len(); )*
-
-                        // Create a vector to hold all fields
-                        let mut all_fields = ::std::vec::Vec::with_capacity(total_fields);
-
-                        // Add local fields
-                        all_fields.extend_from_slice(&[
-                            #( #field_path {
-                                key: #attr_field_keys,
-                                brief: #attr_field_descriptions,
-                                r#type: #attr_field_types
-                            } ),*
-                        ]);
-
-                        // Add fields from composed sets
-                        #( all_fields.extend_from_slice(self.#composed_field_idents.descriptor().fields); )*
-
-                        // Leak the vector to get a 'static reference
-                        let fields_slice: &'static [#field_path] = ::std::boxed::Box::leak(all_fields.into_boxed_slice());
-
-                        #descriptor_path {
-                            name: #attributes_name,
-                            fields: fields_slice,
-                        }
-                    })
-                }
-
-                fn attribute_values(&self) -> ::std::borrow::Cow<'_, [#attr_value_path]> {
-                    let mut values = ::std::vec::Vec::with_capacity(self.descriptor().fields.len());
-                    values.extend([
-                        #( #attr_iter_values ),*
-                    ]);
-                    #(
-                        match self.#composed_field_idents.attribute_values() {
-                            ::std::borrow::Cow::Borrowed(child_values) => values.extend_from_slice(child_values),
-                            ::std::borrow::Cow::Owned(child_values) => values.extend(child_values),
-                        }
-                    )*
-                    ::std::borrow::Cow::Owned(values)
-                }
-            }
-
-            impl #generics #key_schema_trait_path for #struct_ident #generics {
-                const KEY_SCHEMA: &'static [#key_schema_path] = &[
-                    #key_schema_entries
-                ];
-            }
-        };
-        generated.into()
-    }
+        impl #generics #key_schema_trait_path for #struct_ident #generics {
+            const KEY_SCHEMA: &'static [&'static str] = &[ #( #attr_field_keys ),* ];
+        }
+    };
+    generated.into()
 }
 
 /// Returns the description of an attribute field: its doc comment joined into one
@@ -1099,8 +1001,6 @@ pub fn metric_set(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 #[derive(Debug, Default)]
 struct AttributeSetArgs {
-    name: Option<String>,
-    scope: bool,
     item: bool,
     registration: bool,
     measurement: bool,
@@ -1112,13 +1012,7 @@ fn parse_attribute_set_args(args: proc_macro2::TokenStream) -> syn::Result<Attri
         |input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
             while !input.is_empty() {
                 let ident: syn::Ident = input.parse()?;
-                if ident == "name" {
-                    let _: syn::Token![=] = input.parse()?;
-                    let lit: LitStr = input.parse()?;
-                    parsed.name = Some(lit.value());
-                } else if ident == "scope" {
-                    parsed.scope = true;
-                } else if ident == "item" {
+                if ident == "item" {
                     parsed.item = true;
                 } else if ident == "registration" {
                     parsed.registration = true;
@@ -1139,18 +1033,6 @@ fn parse_attribute_set_args(args: proc_macro2::TokenStream) -> syn::Result<Attri
         args,
     )?;
 
-    if parsed.scope && (parsed.item || parsed.registration || parsed.measurement) {
-        return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "`scope` cannot be combined with item modes",
-        ));
-    }
-    if parsed.scope && parsed.name.is_none() {
-        return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "`scope` requires `name = \"...\"`",
-        ));
-    }
     if parsed.registration && !parsed.item {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -1163,32 +1045,25 @@ fn parse_attribute_set_args(args: proc_macro2::TokenStream) -> syn::Result<Attri
             "`measurement` requires `item`",
         ));
     }
-    if parsed.name.is_some() && parsed.item {
-        return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "`name` cannot be combined with `item`",
-        ));
-    }
     if parsed.item && parsed.registration == parsed.measurement {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
             "`item` requires exactly one of `registration` or `measurement`",
         ));
     }
-    if !parsed.scope && !parsed.item {
+    if !parsed.item {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            "missing `scope, name = \"...\"` or `item, registration|measurement` in attribute_set attribute",
+            "missing `item, registration|measurement` in attribute_set attribute",
         ));
     }
 
     Ok(parsed)
 }
 
-/// Declares either a named scope attribute set or an emitted-item attribute set.
+/// Declares an emitted-item attribute set.
 ///
 /// ```ignore
-/// #[attribute_set(scope, name = "node.scope")] // scope attributes
 /// #[attribute_set(item, registration)] // fixed item attributes
 /// #[attribute_set(item, measurement)] // per-recording metric item attributes
 /// ```
@@ -1210,15 +1085,7 @@ pub fn attribute_set(attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         proc_macro2::TokenStream::new()
     };
-    let attributes_name = match args.name {
-        Some(name) if name.is_empty() => {
-            return syn::Error::new(s.span(), "attribute set name must not be empty")
-                .to_compile_error()
-                .into();
-        }
-        Some(name) => name,
-        None => format!("{}.item", to_snake_case(&s.ident.to_string())),
-    };
+    let attributes_name = format!("{}.item", to_snake_case(&s.ident.to_string()));
 
     // All item attribute sets implement AttributeSetHandler so future signal
     // emitters can serialize their values without depending on metric buckets.
@@ -1255,12 +1122,6 @@ fn build_measurement_attribute_set_impl_for_fields(
     let mut field_types = Vec::new();
     let mut seen_keys = HashSet::new();
     for field in fields {
-        if field.attrs.iter().any(|a| a.path().is_ident("compose")) {
-            return Err(syn::Error::new(
-                field.span(),
-                "measurement attributes do not support #[compose] fields",
-            ));
-        }
         let ident = field.ident.clone().expect("named field must have an ident");
         let mut key_attr: Option<String> = None;
         for attr in &field.attrs {
@@ -1566,32 +1427,6 @@ mod tests {
         );
     }
 
-    /// Scenario: a measurement attribute set contains a composed field.
-    /// Guarantees: composition is rejected before bucket code generation.
-    #[test]
-    fn measurement_attribute_set_rejects_composed_fields() {
-        let attributes: ItemStruct = syn::parse_str(
-            r#"
-            struct Attributes {
-                #[compose]
-                shared: Shared,
-            }
-            "#,
-        )
-        .expect("test attribute set should parse");
-
-        let error = build_measurement_attribute_set_impl_for_fields(
-            &attributes.ident,
-            &attributes.fields,
-            attributes.span(),
-        )
-        .expect_err("composed measurement fields should fail");
-        assert_eq!(
-            error.to_string(),
-            "measurement attributes do not support #[compose] fields"
-        );
-    }
-
     /// Scenario: a measurement attribute set omits field annotations.
     /// Guarantees: every field is accepted as an attribute without a marker.
     #[test]
@@ -1644,47 +1479,35 @@ mod tests {
         );
     }
 
-    /// Scenario: a named attribute set is declared for telemetry scope attributes.
-    /// Guarantees: scope declarations require the explicit `scope` keyword.
+    /// Scenario: an attribute set is declared without its mode, or with an argument that
+    /// does not exist.
+    /// Guarantees: each declaration fails with an error that names the problem.
     #[test]
-    fn scope_attribute_sets_require_the_scope_keyword() {
-        let scope = parse_attribute_set_args(quote::quote!(scope, name = "test.scope"))
-            .expect("explicit scope attribute sets should parse");
-        assert_eq!(scope.name.as_deref(), Some("test.scope"));
-        assert!(scope.scope);
-
-        let error = parse_attribute_set_args(quote::quote!(name = "test.scope"))
-            .expect_err("named attribute sets without a scope must fail");
-        assert_eq!(
-            error.to_string(),
-            "missing `scope, name = \"...\"` or `item, registration|measurement` in attribute_set attribute"
-        );
-    }
-
-    /// Scenario: registration and measurement attribute sets use a schema name.
-    /// Guarantees: names are reserved for explicitly declared scope attribute sets.
-    #[test]
-    fn item_attribute_sets_cannot_be_named() {
+    fn attribute_set_rejects_incomplete_and_unknown_arguments() {
         for (args, expected_error) in [
             (
-                quote::quote!(item, measurement, name = "test.measurement"),
-                "`name` cannot be combined with `item`",
+                quote::quote!(),
+                "missing `item, registration|measurement` in attribute_set attribute",
             ),
+            (quote::quote!(measurement), "`measurement` requires `item`"),
             (
-                quote::quote!(item, registration, name = "test.registration"),
-                "`name` cannot be combined with `item`",
-            ),
-            (
-                quote::quote!(name = "test.measurement", measurement),
-                "`measurement` requires `item`",
-            ),
-            (
-                quote::quote!(name = "test.registration", registration),
+                quote::quote!(registration),
                 "`registration` requires `item`",
             ),
+            (
+                quote::quote!(item),
+                "`item` requires exactly one of `registration` or `measurement`",
+            ),
+            (
+                quote::quote!(item, measurement, name = "test.measurement"),
+                "unknown attribute_set argument `name`",
+            ),
+            (
+                quote::quote!(scope),
+                "unknown attribute_set argument `scope`",
+            ),
         ] {
-            let error = parse_attribute_set_args(args)
-                .expect_err("item attribute sets must not declare names");
+            let error = parse_attribute_set_args(args).expect_err("the arguments must fail");
             assert_eq!(error.to_string(), expected_error);
         }
     }

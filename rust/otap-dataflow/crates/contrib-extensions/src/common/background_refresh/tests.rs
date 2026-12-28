@@ -223,7 +223,7 @@ async fn once_reuses_value_acquired_before_start() {
     use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
     use otel_arrow_dfe_telemetry::metrics::MetricSet;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-    use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
+    use otel_arrow_dfe_telemetry::testing::register_test_metric_set;
     use otel_arrow_dfe_telemetry_macros::metric_set;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -286,7 +286,7 @@ async fn once_reuses_value_acquired_before_start() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx, _rx) = tokio::sync::watch::channel(None);
     let registry = TelemetryRegistryHandle::new();
-    let metrics = registry.register_metric_set::<Metrics>(EmptyAttributes());
+    let metrics = register_test_metric_set::<Metrics>(&registry, &[]);
     let extension = BackgroundProviderExtension::<_, _, _, BearerTokenProvider>::new(
         "once-test",
         Source(Arc::clone(&calls)),

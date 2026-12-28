@@ -23,6 +23,8 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_dfe_config::observed_state::SendPolicy;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ConfigAttributeValue;
 use otel_arrow_dfe_config::pipeline::telemetry::TelemetryConfig;
+use otel_arrow_dfe_telemetry::attributes::AttributeValue;
+use otel_arrow_dfe_telemetry::entity::ScopeAttribute;
 use otel_arrow_dfe_telemetry::instrument::{
     Counter, Gauge, Mmsc, ObserveCounter, ObserveUpDownCounter,
 };
@@ -32,7 +34,7 @@ use otel_arrow_dfe_telemetry::metrics::otlp::{
 };
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+use otel_arrow_dfe_telemetry_macros::{entity, metric_set};
 
 #[cfg(not(windows))]
 use tikv_jemallocator::Jemalloc;
@@ -43,20 +45,11 @@ static GLOBAL: Jemalloc = Jemalloc;
 
 const ENTITY_COUNTS: [usize; 2] = [100, 1_000];
 const METRICS_PER_SET: u64 = 8;
-const SCOPE_NAME: &str = "benchmark.internal_metrics_bridge.attrs";
+const SCOPE_NAME: &str = "benchmark_internal_metrics_bridge_attrs";
 const WORKLOAD_KIND: &str = "representative";
 
-#[attribute_set(scope, name = "benchmark.internal_metrics_bridge.attrs")]
-#[derive(Debug, Clone, Hash)]
-struct BenchmarkAttributes {
-    /// Unique entity identifier.
-    #[attribute_key = "benchmark.entity.id"]
-    entity_id: u64,
-
-    /// Stable workload discriminator used by scope-attribute views.
-    #[attribute_key = "benchmark.workload.kind"]
-    workload_kind: String,
-}
+#[entity(type = "benchmark_internal_metrics_bridge_attrs")]
+struct BenchmarkEntity {}
 
 #[metric_set(name = "benchmark.internal_metrics_bridge")]
 #[derive(Debug, Default)]
@@ -139,10 +132,22 @@ impl BridgeBenchmark {
         let reporter = telemetry.reporter();
         let metric_sets = (0..entity_count)
             .map(|entity_id| {
-                registry.register_metric_set::<BenchmarkMetrics>(BenchmarkAttributes {
-                    entity_id: entity_id as u64,
-                    workload_kind: WORKLOAD_KIND.to_owned(),
-                })
+                let entity = registry.register_entity(
+                    BenchmarkEntity {},
+                    &[
+                        ScopeAttribute {
+                            key: "benchmark.entity.id",
+                            brief: "Unique entity identifier.",
+                            value: AttributeValue::UInt(entity_id as u64),
+                        },
+                        ScopeAttribute {
+                            key: "benchmark.workload.kind",
+                            brief: "Stable workload discriminator used by scope-attribute views.",
+                            value: AttributeValue::String(WORKLOAD_KIND.to_owned()),
+                        },
+                    ],
+                );
+                registry.register_metric_set_for_entity::<BenchmarkMetrics>(entity)
             })
             .collect();
 

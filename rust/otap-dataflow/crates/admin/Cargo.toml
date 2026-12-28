@@ -46,4 +46,5 @@ jemalloc_pprof = { workspace = true, optional = true }
 [dev-dependencies]
 otel-arrow-dfe-pdata = { workspace = true }
 prost = { workspace = true }
+otel-arrow-dfe-telemetry = { workspace = true, features = ["testing"] }
 otel-arrow-dfe-telemetry-macros = { workspace = true }

@@ -13774,20 +13774,20 @@ fn pipeline_entity_lives_as_long_as_the_logical_pipeline() {
         reconcile("urn:test:receiver:failing", 2, false),
         (EngineConfigReconcileState::Failed, created)
     );
-    assert!(registry.typed_entity(created.0).is_some());
+    assert!(registry.entity(created.0).is_some());
 
     let _ = runtime
         .request_delete_pipeline("g1", "p1", 5)
         .expect("pipeline should be deleted");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while registry.typed_entity(created.0).is_some() {
+    while registry.entity(created.0).is_some() {
         assert!(
             Instant::now() < deadline,
             "pipeline entity was not released"
         );
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(registry.typed_entity(created.1).is_some());
+    assert!(registry.entity(created.1).is_some());
 
     let (state, recreated) = reconcile("urn:test:receiver:example", 1, false);
     assert_eq!(state, succeeded);
@@ -13808,12 +13808,12 @@ fn failed_create_releases_the_pipeline_entity() {
     let registry = runtime.controller_context.telemetry_registry();
     let pipeline = plan.target_deployment.entity.key();
     let group = plan.target_deployment.entity.group.key();
-    assert!(registry.typed_entity(pipeline).is_some());
+    assert!(registry.entity(pipeline).is_some());
 
     Arc::clone(&runtime).run_rollout(plan);
 
-    assert!(registry.typed_entity(pipeline).is_none());
-    assert!(registry.typed_entity(group).is_some());
+    assert!(registry.entity(pipeline).is_none());
+    assert!(registry.entity(group).is_some());
 }
 
 /// Scenario: one reconcile adds a group with two pipelines.
@@ -13899,9 +13899,9 @@ fn create_does_not_commit_into_a_recreated_group() {
     assert_eq!(error, "pipeline group was recreated during the rollout");
     assert!(runtime.state.lock().unwrap().logical_pipelines.is_empty());
 
-    assert!(registry.typed_entity(old_group).is_some());
+    assert!(registry.entity(old_group).is_some());
     drop(plan);
-    assert!(registry.typed_entity(old_group).is_none());
+    assert!(registry.entity(old_group).is_none());
 }
 
 /// Scenario: an instance is launched and shut down, and another one fails to build.
@@ -13935,6 +13935,6 @@ fn instance_entities_are_released_when_the_instance_ends() {
         }
 
         wait_for_entity_count(&runtime, before);
-        assert!(registry.typed_entity(deployment.entity.key()).is_some());
+        assert!(registry.entity(deployment.entity.key()).is_some());
     }
 }

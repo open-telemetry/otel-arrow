@@ -23,8 +23,9 @@ use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetRegistrar,
     RegistrationMetricSetHandler,
 };
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use otel_arrow_dfe_telemetry::testing::register_test_entity;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 use prost::Message;
 
@@ -62,12 +63,6 @@ pub struct RegistrationAttributes {
 #[derive(Debug, Clone)]
 pub struct TextRegistrationAttributes {
     pub label: String,
-}
-
-#[attribute_set(scope, name = "test.scope")]
-#[derive(Debug, Clone)]
-pub struct TestScopeAttributes {
-    pub scope: String,
 }
 
 #[metric_set(
@@ -120,74 +115,21 @@ pub struct MixedMetrics {
 
 struct TestRegistrar {
     registry: TelemetryRegistryHandle,
+    entity_key: EntityKey,
 }
 
 impl TestRegistrar {
     fn new() -> Self {
+        let registry = TelemetryRegistryHandle::new();
+        let entity_key = register_test_entity(&registry, &[("scope", "test")]);
         Self {
-            registry: TelemetryRegistryHandle::new(),
-        }
-    }
-
-    fn scope() -> TestScopeAttributes {
-        TestScopeAttributes {
-            scope: "test".to_string(),
+            registry,
+            entity_key,
         }
     }
 }
 
 impl MetricSetRegistrar for TestRegistrar {
-    fn register_metric_set<
-        M: otel_arrow_dfe_telemetry::metrics::MetricSetHandler
-            + Default
-            + std::fmt::Debug
-            + Send
-            + Sync,
-    >(
-        &self,
-    ) -> MetricSet<M> {
-        self.registry.register_metric_set(Self::scope())
-    }
-
-    fn register_registration_metric_set<
-        M: RegistrationMetricSetHandler + std::fmt::Debug + Send + Sync,
-    >(
-        &self,
-        registration_attrs: &M::RegistrationAttributes,
-    ) -> MetricSet<M> {
-        self.registry
-            .register_metric_set_with_registration_attributes(Self::scope(), registration_attrs)
-    }
-
-    fn register_measurement_metric_set<
-        M: MeasurementMetricSetHandler + std::fmt::Debug + Send + Sync,
-    >(
-        &self,
-    ) -> MeasurementMetricSet<M> {
-        self.registry
-            .register_metric_set_with_measurement_attributes(Self::scope())
-    }
-
-    fn register_registration_and_measurement_metric_set<
-        M: RegistrationMetricSetHandler + MeasurementMetricSetHandler + std::fmt::Debug + Send + Sync,
-    >(
-        &self,
-        registration_attrs: &M::RegistrationAttributes,
-    ) -> MeasurementMetricSet<M> {
-        self.registry
-            .register_metric_set_with_registration_and_measurement_attributes(
-                Self::scope(),
-                registration_attrs,
-            )
-    }
-}
-
-struct ExistingEntityRegistrar {
-    registry: TelemetryRegistryHandle,
-    entity_key: otel_arrow_dfe_telemetry::registry::EntityKey,
-}
-
-impl MetricSetRegistrar for ExistingEntityRegistrar {
     fn register_metric_set<
         M: otel_arrow_dfe_telemetry::metrics::MetricSetHandler
             + Default
@@ -379,10 +321,8 @@ fn measurement_metric_set_its_export_preserves_bucket_points() {
     let registry = TelemetryRegistryHandle::new();
     let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(64);
     let mut metrics = registry
-        .register_metric_set_with_measurement_attributes::<MeasurementMetrics>(
-            TestScopeAttributes {
-                scope: "its".to_string(),
-            },
+        .register_metric_set_with_measurement_attributes_for_entity::<MeasurementMetrics>(
+            register_test_entity(&registry, &[("scope", "its")]),
         );
 
     metrics
@@ -681,7 +621,7 @@ fn registration_attributes_are_borrowed() {
     };
 
     let _first = TextRegistrationMetrics::register(&registrar, &attributes);
-    let _second = TextRegistrationMetrics::register(&registrar, &attributes);
+    let _second = TextRegistrationMetrics::register(&TestRegistrar::new(), &attributes);
 }
 
 /// Scenario: registration and measurement metric sets share a registered entity.
@@ -693,10 +633,8 @@ fn register_metric_sets_for_existing_entity() {
 
     // Register the owning entity once, then attach both a registration and a measurement
     // metric set to that same entity key.
-    let entity = registry.register_entity(TestScopeAttributes {
-        scope: "shared".to_string(),
-    });
-    let registrar = ExistingEntityRegistrar {
+    let entity = register_test_entity(&registry, &[("scope", "shared")]);
+    let registrar = TestRegistrar {
         registry: registry.clone(),
         entity_key: entity,
     };

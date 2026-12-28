@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The rules for registering a metric set on a typed entity.
+//! The rules for registering a metric set on an entity.
 
 use super::MetricSetRegistry;
 use super::otlp::StreamName;
@@ -52,8 +52,7 @@ pub(crate) fn report_rejections(
 }
 
 impl MetricSetRegistry {
-    /// Checks a metric set that is about to be registered. Entities that are not typed
-    /// have no rules.
+    /// Checks a metric set that is about to be registered.
     ///
     /// The cost depends on the metric sets of this entity, not on the size of the
     /// registry.
@@ -66,9 +65,6 @@ impl MetricSetRegistry {
         registration_attributes: &[(String, String)],
     ) -> Vec<MetricSetRejection> {
         let mut rejections = Vec::new();
-        if !entity_key.is_typed() {
-            return rejections;
-        }
         let Some(scope) = entities.get(entity_key) else {
             return rejections;
         };

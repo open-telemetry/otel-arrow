@@ -10,8 +10,9 @@ boilerplate.
 
 - metric_set: declare a metrics container struct and auto-derive the handler and
   descriptor
-- attribute_set: declare an attribute container struct and auto-derive its
+- attribute_set: declare the attributes of metric items and auto-derive their
   handler and descriptor
+- entity: declare an entity type, its attributes and its relationships
 
 Below is a quick guide for defining and using a metric set.
 
@@ -53,10 +54,7 @@ source for metric and attribute-set design:
 `AttributeSetHandler::attribute_values()` returns `Cow<'_, [AttributeValue]>`.
 Derived sets create owned snapshots, so callers may retain values or interleave
 iterators from the same type without one call overwriting another's storage.
-Composition preserves local fields followed by composed fields in declaration
-order. Each nonempty derived snapshot allocates a vector; composed snapshots
-preallocate their full field count and move owned child values without cloning
-them. Borrowed child values are cloned into the composed snapshot.
+Each nonempty derived snapshot allocates a vector.
 
 Handwritten sets with stored values should return `Cow::Borrowed`, preserving
 allocation-free, zero-copy iteration (including registered entity attributes).
