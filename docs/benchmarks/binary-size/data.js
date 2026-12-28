@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798485534289,
+  "lastUpdate": 1798495489126,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -119077,6 +119077,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 112.9,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "l.querel@f5.com",
+            "name": "Laurent Quérel",
+            "username": "lquerel"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "5af08ffba8a523f1347169321dc8da4cafceb25e",
+          "message": "chore(compliance) check live pipeline reconfiguration with `cargo xtask conformance` (#4933)\n\nThis PR provides a generic way to check that a node can be added,\nreconfigured and removed from a running pipeline while other pipelines\nkeep serving traffic. `cargo xtask conformance` starts `df_engine`,\nverifies the effect of each change and checks that an independent\npipeline keeps delivering without restarting.\n\nMaintainers can run all 51 fixtures locally. Component authors can\nselect their node by URN. The report highlights failed operations and\nexplains why some components went untested. Use `--base` to detect lost\ncoverage. The Linux coverage job runs the suite today, and we plan to\nmake it a required CI gate.\n\n![The attribute processor sets guarantee.phase to add, then change. A\nno-op retains the generation. After removal the attribute is absent. The\nobserver keeps delivering\nthroughout.](https://raw.githubusercontent.com/open-telemetry/otel-arrow/9960a2b4adfa9e4592e0944ea205e4900d7460d7/rust/otap-dataflow/crates/conformance/fixtures/attribute-processor-rollout.svg)\n\n<details>\n<summary>How to run it and what we verified</summary>\n\nFrom `rust/otap-dataflow`\n\n```sh\ncargo xtask conformance --component urn:otel:processor:attribute --open\ncargo xtask conformance --base origin/main --open\n```\n\nThe Linux run covered 51 live fixtures and two controller startup\nchecks. In a deliberately broken fixture, traffic bypassed the OTLP\nreceiver. The add failed and the report marked change and remove as\nunexercised.\n\n</details>\n\n[Fixture\nguide](https://github.com/open-telemetry/otel-arrow/blob/9960a2b4adfa9e4592e0944ea205e4900d7460d7/rust/otap-dataflow/crates/conformance/fixtures/README.md)\n· [Conformance\nstack](https://github.com/open-telemetry/otel-arrow/stack/4938)\n\n---------\n\nSigned-off-by: lquerel <laurent.querel@gmail.com>",
+          "timestamp": "2026-12-28T21:17:18Z",
+          "tree_id": "0ef41a3c5f5c2fb64070b143914494b145ecc648",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/5af08ffba8a523f1347169321dc8da4cafceb25e"
+        },
+        "date": 1798495459523,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.49,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.83,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.86,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.65,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 112.96,
             "unit": "MB"
           }
         ]
