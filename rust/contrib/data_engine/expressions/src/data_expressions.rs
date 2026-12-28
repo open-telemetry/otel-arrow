@@ -230,13 +230,8 @@ impl BranchDataExpression {
     ///   (no condition). This rejects multiple default branches and default branches placed
     ///   before conditional branches.
     ///
-    /// Expressions nested inside each branch are validated recursively.
-    pub(crate) fn validate(&self) -> Result<(), ExpressionError> {
-        self.validate_at_depth(1)
-    }
-
-    /// Validates the expression. `depth` is its nesting level; top-level branch expressions
-    /// are at depth 1.
+    /// Expressions nested inside each branch are validated recursively. `depth` is the
+    /// nesting level of this expression; top-level branch expressions are at depth 1.
     fn validate_at_depth(&self, depth: usize) -> Result<(), ExpressionError> {
         if depth > MAX_BRANCH_DEPTH {
             return Err(ExpressionError::ValidationFailure(
@@ -1025,7 +1020,7 @@ mod test {
 
     fn validation_message(expression: &BranchDataExpression) -> Option<String> {
         expression
-            .validate()
+            .validate_at_depth(1)
             .err()
             .map(|e| e.get_message().to_string())
     }
