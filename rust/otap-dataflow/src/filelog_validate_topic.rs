@@ -83,7 +83,7 @@ fn validate_accepts_balanced_group_local_topic_with_auto_ack() {
 fn validate_rejects_two_implicit_filelog_ports() {
     let config = topic_config("auto", "auto").replace(
         "connections: [{ from: source, to: publisher }]",
-        r#"connections: [{ from: 'source["a"]', to: publisher }, { from: 'source["b"]', to: publisher }]"#,
+        r#"connections: [{ from: ['source["a"]', 'source["b"]'], to: publisher }]"#,
     );
     let spec = OtelDataflowSpec::from_yaml(&config).expect("valid pipeline syntax");
     let error = validate_engine_config_for_startup(&spec, &ControllerRunOptions::default())

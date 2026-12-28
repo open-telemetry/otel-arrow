@@ -1120,6 +1120,9 @@ Config loading validates:
 
 - Missing source/destination nodes in connections.
 - Graph cycles.
+- Connections that share a destination but cannot be combined into one input.
+  They must list the same `to` nodes, and different outputs of one source node
+  must be listed in the `from` of a single connection.
 - Source output selector validity when node `outputs` is declared.
 - Non-zero channel capacities (`control.node`, `control.pipeline`,
   `control.completion`, `pdata`).
