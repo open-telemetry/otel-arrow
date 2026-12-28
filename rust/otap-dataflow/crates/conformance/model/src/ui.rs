@@ -4,7 +4,7 @@
 //! Evaluate the dashboard's YAML expectations against live schema and wire samples.
 mod aggregation;
 mod status;
-pub use status::{PENDING, PipelineState, PipelineStates, UNHEALTHY};
+pub use status::{PENDING, PENDING_NOT_OBSERVED, PipelineState, PipelineStates, UNHEALTHY};
 
 use crate::UiSignal;
 use anyhow::{Context, Result, ensure};
@@ -554,10 +554,7 @@ impl Inputs {
         for row in rows {
             ensure!(
                 actual
-                    .insert(
-                        (row.consumer.clone(), row.signal.clone()),
-                        row.result.as_str()
-                    )
+                    .insert((row.consumer.clone(), row.signal.clone()), row)
                     .is_none(),
                 "duplicate UI observation: {} / {}",
                 row.consumer,
@@ -565,10 +562,11 @@ impl Inputs {
             );
         }
         let mut require = |consumer: &str, signal: &str, expected: &str| -> Result<()> {
-            let result = actual.remove(&(consumer.to_owned(), signal.to_owned()));
+            let row = actual.remove(&(consumer.to_owned(), signal.to_owned()));
             ensure!(
-                result == Some(expected),
-                "incomplete UI observation: {consumer} / {signal}: expected {expected}, got {result:?}"
+                row.is_some_and(|r| r.result == expected || r.missed_pending()),
+                "incomplete UI observation: {consumer} / {signal}: expected {expected}, got {:?}",
+                row.map(|r| &r.result)
             );
             Ok(())
         };
@@ -677,6 +675,27 @@ events:
                 .verify_success(&UiPlatform::default(), r)
         };
         verify(&rows).unwrap();
+        let pending = rows.iter().position(|r| r.signal == PENDING).unwrap();
+        let mut missed = rows.clone();
+        missed[pending].result = PENDING_NOT_OBSERVED.into();
+        verify(&missed).unwrap();
+        missed[pending].result = "invalid pending conditions".into();
+        assert!(verify(&missed).is_err());
+        let _ = missed.remove(pending);
+        assert!(verify(&missed).is_err());
+        for signal in [
+            UNHEALTHY,
+            "running pipeline and renderable Ready event",
+            "default:broken Error",
+        ] {
+            let mut incomplete = rows.clone();
+            incomplete
+                .iter_mut()
+                .find(|r| r.signal == signal)
+                .unwrap()
+                .result = PENDING_NOT_OBSERVED.into();
+            assert!(verify(&incomplete).is_err(), "{signal}");
+        }
         assert!(verify(&rows[1..]).is_err());
         rows.push(UiSignal {
             consumer: "other".into(),

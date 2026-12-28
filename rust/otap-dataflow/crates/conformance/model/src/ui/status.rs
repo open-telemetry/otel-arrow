@@ -6,11 +6,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Pending and unhealthy observations required from the deployed engine.
+/// Expected status snapshots for the receiver startup scenario.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineStates {
-    /// A new pipeline with no observed runtime.
+    /// A new pipeline with no runtime, if captured before startup.
     pub pending: PipelineState,
     /// A pipeline whose receiver failed to bind.
     pub unhealthy: PipelineState,
@@ -61,6 +61,19 @@ impl PipelineState {
 
 /// Status row for a pipeline whose runtime has yet to appear.
 pub const PENDING: &str = "pending before runtime admission";
+/// The first visible snapshot already contained a runtime.
+pub const PENDING_NOT_OBSERVED: &str = "not observed (transient state)";
+
+impl crate::UiSignal {
+    /// Only the transient Pending snapshot may be missed by HTTP polling.
+    #[must_use]
+    pub fn missed_pending(&self) -> bool {
+        self.consumer == "Status overlay"
+            && self.signal == PENDING
+            && self.result == PENDING_NOT_OBSERVED
+    }
+}
+
 /// Status row for the receiver whose startup fails on the occupied port.
 pub const UNHEALTHY: &str = "unhealthy after receiver bind failure";
 

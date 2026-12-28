@@ -46,6 +46,7 @@ fn href(root: &Path, value: &str) -> Option<String> {
 #[derive(Default, Serialize)]
 pub(super) struct DashboardRows<'a> {
     failed: Vec<&'a UiSignal>,
+    unobserved: Vec<&'a UiSignal>,
     passed: Vec<&'a UiSignal>,
     inapplicable: Vec<&'a UiSignal>,
 }
@@ -56,6 +57,7 @@ impl<'a> From<&'a [UiSignal]> for DashboardRows<'a> {
         for row in rows {
             match row.result.as_str() {
                 "observed" | "declared and observed" => dashboard.passed.push(row),
+                _ if row.missed_pending() => dashboard.unobserved.push(row),
                 result if result.starts_with("platform-inapplicable (") => {
                     dashboard.inapplicable.push(row);
                 }
@@ -247,6 +249,32 @@ mod tests {
         assert!(!details.contains("broken counter") && !details.contains("<details open"));
         assert!(details.contains("Passing dashboard observations <span class=\"count\">2"));
         assert!(details.contains("Platform-inapplicable observations <span class=\"count\">1"));
+    }
+
+    /// Scenario: the first HTTP snapshot already contains the new pipeline's runtime.
+    /// Guarantees: the HTML report separates a missed transition from passes and failures.
+    #[test]
+    fn missed_pending_is_informational() {
+        use otel_arrow_dfe_conformance_model::ui::{PENDING, PENDING_NOT_OBSERVED};
+
+        let rows = [UiSignal {
+            consumer: "Status overlay".into(),
+            signal: PENDING.into(),
+            result: PENDING_NOT_OBSERVED.into(),
+        }];
+        let page = render(
+            Path::new("/"),
+            context!(
+                passed => true,
+                checks => [json!({"name":"embedded-ui","status":"tested"})],
+                dashboard => DashboardRows::from(rows.as_slice()),
+            ),
+        )
+        .unwrap();
+        assert!(page.contains("Transient states not observed"));
+        assert!(page.contains(PENDING) && page.contains(PENDING_NOT_OBSERVED));
+        assert!(!page.contains("Passing dashboard observations"));
+        assert!(!page.contains("Blocking findings"));
     }
 
     /// Scenario: a catalog entry is added or its referenced source moves.

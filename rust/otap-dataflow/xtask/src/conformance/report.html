@@ -150,6 +150,9 @@
         {% endfor %}
       {% endcall %}
     {% endif %}
+    {% if dashboard.unobserved %}
+      {% call panel('Transient states not observed', dashboard.unobserved|length, 'Informational') %}{{ signal_table(dashboard.unobserved) }}{% endcall %}
+    {% endif %}
     {% if dashboard.passed %}
       {% call panel('Passing dashboard observations', dashboard.passed|length) %}{{ signal_table(dashboard.passed) }}{% endcall %}
     {% endif %}

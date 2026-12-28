@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_admin_api::pipelines::{ErrorEvent, EventType, RequestEvent, SuccessEvent};
 use otel_arrow_dfe_conformance_model::{
     UiSignal,
-    ui::{Events, PENDING, UNHEALTHY, event_pipeline},
+    ui::{Events, PENDING, PENDING_NOT_OBSERVED, UNHEALTHY, event_pipeline},
 };
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -65,7 +65,61 @@ pub(super) fn healthy(status: &Value, events: &Events, rows: &mut Vec<UiSignal>)
     Ok(())
 }
 
-/// Observe a new pipeline while pending and after its receiver fails to bind.
+/// HTTP can miss the interval between rollout registration and the first runtime event.
+/// A later runtime event must not overwrite a malformed Pending snapshot.
+#[derive(Default)]
+enum Pending {
+    #[default]
+    AwaitingPipeline,
+    Missed,
+    Observed,
+    Invalid(anyhow::Error),
+}
+
+impl Pending {
+    fn observe(&mut self, pipeline: &Value, events: &Events) {
+        if pipeline.is_null() || matches!(self, Self::Invalid(_)) {
+            return;
+        }
+        if pipeline["totalCores"] == 1 && matches!(pipeline["runningCores"].as_u64(), Some(0 | 1)) {
+            if matches!(self, Self::AwaitingPipeline) {
+                *self = Self::Missed;
+            }
+        } else if events
+            .pipeline_states
+            .pending
+            .matches(pipeline, &events.conditions)
+        {
+            *self = Self::Observed;
+        } else {
+            *self = Self::Invalid(anyhow::anyhow!(
+                "invalid pending status: cores={}/{}, conditions={}",
+                pipeline["runningCores"],
+                pipeline["totalCores"],
+                pipeline["conditions"]
+            ));
+        }
+    }
+
+    fn report(self, rows: &mut Vec<UiSignal>) -> Result<()> {
+        let result = match self {
+            Self::AwaitingPipeline => Err(anyhow::anyhow!("new pipeline absent from status")),
+            Self::Invalid(error) => Err(error),
+            Self::Observed => Ok(()),
+            Self::Missed => {
+                rows.push(UiSignal {
+                    consumer: "Status overlay".into(),
+                    signal: PENDING.into(),
+                    result: PENDING_NOT_OBSERVED.into(),
+                });
+                return Ok(());
+            }
+        };
+        observation(rows, "Status overlay", PENDING, result)
+    }
+}
+
+/// Require the receiver bind failure and validate Pending whenever it is visible.
 /// Shutting down the observer supplies the request event alongside the ready and error events.
 pub(super) async fn lifecycle(
     http: &Client,
@@ -78,59 +132,23 @@ pub(super) async fn lifecycle(
     let mut broken = config["groups"]["default"]["pipelines"]["observer"].clone();
     broken["nodes"]["input"]["config"]["protocol"]["tcp"]["listening_addr"] =
         json!(format!("127.0.0.1:{occupied}"));
-    let (armed, wait_for_observer) = tokio::sync::oneshot::channel();
-    let create = async {
-        wait_for_observer
-            .await
-            .context("status observer failed to arm")?;
-        let _ = http
-            .put(base.join("/api/v1/groups/default/pipelines/broken?wait=false")?)
-            .json(&json!({"pipeline":broken}))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok::<(), anyhow::Error>(())
-    };
-    // Observe absence before allowing the create, then keep a status request in
-    // flight during admission. A rollout acknowledgement alone is insufficient.
-    let observe_pending = async {
-        let before = get_json(http, base.join(STATUS)?).await?;
-        ensure!(
-            before["pipelines"]["default:broken"].is_null(),
-            "failed receiver fixture already exists"
-        );
-        armed
-            .send(())
-            .map_err(|()| anyhow::anyhow!("create request cancelled"))?;
-        let deadline = Instant::now() + Duration::from_secs(4);
-        // Admission is emitted before node construction. Keep one request in
-        // flight during submission, then back off if the controller is delayed.
-        let mut polls = 0;
-        loop {
-            polls += 1;
-            if polls > 8 {
-                sleep(Duration::from_millis(20)).await;
-            }
-            let status = get_json(http, base.join(STATUS)?).await?;
-            let p = &status["pipelines"]["default:broken"];
-            if !p.is_null() {
-                ensure!(
-                    events
-                        .pipeline_states
-                        .pending
-                        .matches(p, &events.conditions),
-                    "pending status not observed before admission: cores={}/{}, conditions={}",
-                    p["runningCores"],
-                    p["totalCores"],
-                    p["conditions"]
-                );
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "new pipeline absent from status");
-        }
-    };
-    let pending_state = tokio::try_join!(create, observe_pending).map(|_| ());
-    let pending_state = observation(rows, "Status overlay", PENDING, pending_state);
+    let before = get_json(http, base.join(STATUS)?).await?;
+    ensure!(
+        before["pipelines"]["default:broken"].is_null(),
+        "failed receiver fixture already exists"
+    );
+    let _ = http
+        .put(base.join("/api/v1/groups/default/pipelines/broken?wait=false")?)
+        .json(&json!({"pipeline":broken}))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    // Sample immediately, even though the runtime may already have started.
+    // Only snapshots taken after shutdown can supply the request event.
+    let mut pending = Pending::default();
+    let first = get_json(http, base.join(STATUS)?).await?;
+    pending.observe(&first["pipelines"]["default:broken"], events);
     let _ = http
         .post(base.join("/api/v1/groups/default/pipelines/observer/shutdown")?)
         .json(&json!({}))
@@ -138,17 +156,18 @@ pub(super) async fn lifecycle(
         .await?
         .error_for_status()?;
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut pending = events.kinds.clone();
+    let mut missing_events = events.kinds.clone();
     let mut unhealthy = false;
-    while !pending.is_empty() || !unhealthy {
+    loop {
         let status = get_json(http, base.join(STATUS)?).await?;
         let broken = &status["pipelines"]["default:broken"];
+        pending.observe(broken, events);
         unhealthy |= events
             .pipeline_states
             .unhealthy
             .matches(broken, &events.conditions)
             && observed_kind(broken, &events.kinds["error"]);
-        pending.retain(|key, kind| {
+        missing_events.retain(|key, kind| {
             let Some(pipeline) = event_pipeline(key) else {
                 return true;
             };
@@ -162,14 +181,12 @@ pub(super) async fn lifecycle(
             }
             !observed
         });
-        if Instant::now() >= deadline {
+        if (missing_events.is_empty() && unhealthy) || Instant::now() >= deadline {
             break;
         }
-        if !pending.is_empty() || !unhealthy {
-            sleep(Duration::from_millis(50)).await;
-        }
+        sleep(Duration::from_millis(50)).await;
     }
-    for (key, kind) in &pending {
+    for (key, kind) in &missing_events {
         rows.push(UiSignal {
             consumer: "Status overlay".into(),
             signal: format!(
@@ -179,6 +196,7 @@ pub(super) async fn lifecycle(
             result: "expected event not observed".into(),
         });
     }
+    let pending_state = pending.report(rows);
     observation(
         rows,
         "Status overlay",
@@ -189,8 +207,8 @@ pub(super) async fn lifecycle(
     )?;
     pending_state?;
     ensure!(
-        pending.is_empty(),
-        "expected event not observed: {pending:?}"
+        missing_events.is_empty(),
+        "expected event not observed: {missing_events:?}"
     );
     Ok(())
 }
@@ -220,6 +238,44 @@ fn observed_kind(pipeline: &Value, kind: &str) -> bool {
 mod tests {
     use super::*;
     use otel_arrow_dfe_conformance_model::ui::{Inputs, SIGNAL_CATALOG};
+
+    /// Scenario: HTTP first sees the pipeline either before or after its runtime starts.
+    /// Guarantees: only a valid 0/0 snapshot earns evidence; a missed state is informational,
+    /// and neither absence nor a malformed snapshot can pass as a missed transition.
+    #[test]
+    fn pending_evidence_depends_on_the_snapshots_received() {
+        let events = Inputs::parse(SIGNAL_CATALOG).unwrap().events;
+        let report = |snapshots: &[&Value]| {
+            let mut pending = Pending::default();
+            for snapshot in snapshots {
+                pending.observe(snapshot, &events);
+            }
+            let mut rows = Vec::new();
+            let outcome = pending.report(&mut rows);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].signal, PENDING);
+            (outcome, rows.remove(0))
+        };
+        let runtime = json!({"runningCores": 0, "totalCores": 1});
+        let mut waiting = json!({"runningCores": 0, "totalCores": 0, "conditions": [
+            {"type":"Accepted","status":"Unknown","reason":"NoPipelineRuntime","message":"Waiting"},
+            {"type":"Ready","status":"Unknown","reason":"NoPipelineRuntime","message":"Waiting"}
+        ]});
+        let (result, row) = report(&[&Value::Null, &waiting, &runtime]);
+        result.unwrap();
+        assert_eq!(row.result, "observed");
+
+        let (result, row) = report(&[&Value::Null, &runtime]);
+        result.unwrap();
+        assert!(row.missed_pending());
+
+        waiting["conditions"][1]["message"] = json!(" ");
+        let (result, row) = report(&[&waiting, &runtime]);
+        assert!(result.is_err());
+        assert!(row.result.contains("invalid pending status"));
+        assert!(report(&[&Value::Null]).0.is_err());
+        assert!(report(&[&json!({}), &runtime]).0.is_err());
+    }
 
     /// Scenario: an otherwise ready pipeline loses the recent-events field rendered by the overlay.
     /// Guarantees: passing health checks cannot supply missing lifecycle event evidence.

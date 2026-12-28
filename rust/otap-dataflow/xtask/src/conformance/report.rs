@@ -143,9 +143,14 @@ impl Report<'_> {
             }
         }
         for signal in &self.observed.ui_signals {
+            let prefix = if signal.missed_pending() {
+                "**INFO** "
+            } else {
+                ""
+            };
             writeln!(
                 summary,
-                "- {} / {}: {}",
+                "- {prefix}{} / {}: {}",
                 signal.consumer, signal.signal, signal.result
             )?;
         }

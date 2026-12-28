@@ -120,8 +120,16 @@ topic and reaches the file exporter. The probe checks the following observations
 | Channel charts and DAG | Both metrics routes expose scoped senders and receivers for data and control channels. Each pair joins on a channel ID. Sent and received counts increase during the workload. Idle gauges and error counters can be zero. |
 | Charts and tooltips | Each applicable instrument has the expected unit, instrument kind and temporality, and a nonempty brief in the live schema and both metrics responses. The catalog identifies platform-specific instruments. |
 | All-core selector | Two reader instances supply distinct core IDs. Removing the core, thread and NUMA dimensions leaves one series. Worker counts sum to two and the mean of the two 32-slot channel capacities is 32. |
-| Status overlay | During creation, a pipeline with no observed runtime reports 0/0 cores and both conditions are unknown. A held receiver port then produces a runtime error, 0/1 running cores and a failed ready quorum. The healthy and shutdown event checks run on separate pipelines. |
+| Status overlay | A held receiver port must produce a runtime error, 0/1 running cores and a failed ready quorum. The probe also requires a Ready event on the main pipeline and a shutdown request on the observer. |
 | Live logs | A slow WebSocket subscriber falls behind while the fixture generates local audit events. The error supplies the last delivered sequence in `lag_before_seq`. The probe backfills from it, verifies contiguous pages against the retained HTTP logs and recovers the missed events. |
+
+The controller can start the first runtime between two HTTP requests. When
+the probe sees a pipeline with 0/0 cores, both `Accepted` and `Ready` must be
+`Unknown` with reason `NoPipelineRuntime` and a nonempty message. An invalid
+snapshot fails the check. If the first snapshot already includes a runtime,
+the report labels `Pending` as `not observed (transient state)`. A separate
+[controller test](../../crates/controller/src/live_control_tests.rs) verifies
+the 0/0 snapshot before startup. It supplies no deployment evidence.
 
 The topic topology uses an empty string when a process ID is absent, matching
 the UI's single-process behavior. The log viewer renders arbitrary event names.
