@@ -7,8 +7,8 @@
 services:
   backend:
     kind: otlp-http
-    # To exercise more refusals, add retryable codes before the final 200
-    # here and in the expected statuses below.
+    # Add retryable codes before the final 200. This sequence also defines
+    # the expected attempts and counter increments for each submitted log.
     responses: [503, 200]
 
 pipeline:
@@ -50,7 +50,8 @@ establish:
     - {kind: transient-refusal, service: backend}
 
 expect:
-  # Compare the decoded log across attempts and count acceptances per ID.
+  # Compare every attempt with the original log, including resource and scope.
+  # Hold the final response until the probe checks that ingress is still waiting.
   recovered:
     - kind: delivery-attempts
       service: backend

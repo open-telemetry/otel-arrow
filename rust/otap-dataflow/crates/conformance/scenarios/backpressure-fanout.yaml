@@ -30,6 +30,8 @@ pipeline:
         # Each log occupies a slot until both destinations acknowledge it.
         await_ack: all
         max_inflight: 2
+        # Block the first destination so a serial dispatcher cannot pass
+        # the healthy-route progress check by serving it first.
         destinations:
           - {port: slow}
           - {port: healthy}

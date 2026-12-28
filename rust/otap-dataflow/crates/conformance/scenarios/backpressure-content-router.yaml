@@ -50,8 +50,9 @@ pipeline:
     - {from: 'subject["hit"]', to: slow}
 
 # The runner sets service.name to "pressure" on every log, selecting hit.
-# Send one wave with concurrency equal to records. It must exceed one
-# queue's capacity and fit within the two receivers' combined capacity.
+# Send one wave with concurrency equal to records. Keep capacity + 3 <=
+# records <= 2 * capacity for a held export, a full queue, one parked log
+# and at least one log still waiting upstream.
 traffic:
   protocol: otlp-http
   signal: logs

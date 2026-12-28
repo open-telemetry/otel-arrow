@@ -48,7 +48,8 @@ pipeline:
 
 # Send only logs so the metrics queue stays empty. The runner alternates
 # receivers within one wave. Keep concurrency equal to records and choose
-# a count above one queue's capacity but within the combined input capacity.
+# capacity + 3 <= records <= 2 * capacity for a held export, a full queue,
+# one parked log and at least one log still waiting upstream.
 traffic:
   protocol: otlp-http
   signal: logs

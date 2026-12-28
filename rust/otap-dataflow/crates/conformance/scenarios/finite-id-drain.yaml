@@ -50,7 +50,8 @@ establish:
     - {kind: admitted-records, node: batch, count: all}
 
 expect:
-  # An early export would bypass the partial-batch drain we want to test.
+  # After another control tick, verify that batch has sent nothing to
+  # the buffer. The sink alone could miss a premature flush into the buffer.
   before_shutdown:
     - {kind: accepted-records, service: backend, delivery: none}
   # Stop only this pipeline. Compare IDs, including duplicates, and send

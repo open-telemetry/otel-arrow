@@ -50,8 +50,8 @@ For changes spanning components, compare coverage with the PR's base branch.
 For example, `cargo xtask conformance --base origin/main` runs the full suite
 and flags lost coverage relative to your local copy of `origin/main`.
 
-If a component has no live fixture yet, document the missing setup and
-expected observation in [prerequisites.yaml](crates/conformance/fixtures/prerequisites.yaml).
+If a pipeline component has no live fixture yet, document the missing setup
+and expected observation in [prerequisites.yaml](crates/conformance/fixtures/prerequisites.yaml).
 The comparison still flags a new pipeline component without a fixture.
 For an existing fixture, declare environment requirements in its `requires`
 field instead.
