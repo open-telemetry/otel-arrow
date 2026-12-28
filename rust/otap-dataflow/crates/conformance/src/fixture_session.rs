@@ -44,6 +44,8 @@ fn pipeline(port: u16, dir: &Path, name: &str) -> Result<Value> {
 pub(super) struct ReservedPort {
     pub(super) port: u16,
     listener: Option<TcpListener>,
+    #[cfg(target_os = "linux")]
+    _lease: Option<tokio::net::TcpSocket>,
 }
 
 impl ReservedPort {
@@ -52,7 +54,28 @@ impl ReservedPort {
         Ok(Self {
             port: listener.local_addr()?.port(),
             listener: Some(listener),
+            #[cfg(target_os = "linux")]
+            _lease: None,
         })
+    }
+
+    /// Keep Linux's ephemeral allocator from giving a retired listener's port
+    /// to another fixture before the refusal probe. Only the engine listens.
+    /// Its TCP effect handler also enables SO_REUSEPORT.
+    pub(super) fn receiver() -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let lease = tokio::net::TcpSocket::new_v4()?;
+            lease.set_reuseport(true)?;
+            lease.bind(([127, 0, 0, 1], 0).into())?;
+            Ok(Self {
+                port: lease.local_addr()?.port(),
+                listener: None,
+                _lease: Some(lease),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::bind()
     }
 
     pub(super) fn release(&mut self) {
@@ -72,6 +95,7 @@ pub(super) struct FixtureSession {
     pub(super) original: Value,
     pub(super) add_listener: ReservedPort,
     pub(super) change_listener: ReservedPort,
+    pub(super) remove_listener: ReservedPort,
     pub(super) tls: Option<super::tls::TlsCapture>,
 }
 
@@ -137,8 +161,13 @@ impl FixtureSession {
         let admin_listener = ReservedPort::bind()?;
         let input_listener = ReservedPort::bind()?;
         let observer_listener = ReservedPort::bind()?;
-        let add_listener = ReservedPort::bind()?;
-        let change_listener = ReservedPort::bind()?;
+        let reserve = match fixture.map(|f| &f.probe) {
+            Some(Probe::PipelineNode(node)) if node.check_tcp_listener => ReservedPort::receiver,
+            _ => ReservedPort::bind,
+        };
+        let add_listener = reserve()?;
+        let change_listener = reserve()?;
+        let remove_listener = ReservedPort::bind()?;
         let (admin, input, observer) = (
             admin_listener.port,
             input_listener.port,
@@ -185,6 +214,7 @@ impl FixtureSession {
             original,
             add_listener,
             change_listener,
+            remove_listener,
             tls,
         };
         if header_probe.is_some() {

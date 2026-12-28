@@ -44,6 +44,30 @@ pub(super) struct Running {
 }
 
 impl Running {
+    pub(super) async fn finish(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use nix::{
+                sys::signal::{Signal, kill},
+                unistd::Pid,
+            };
+            self.check()?;
+            kill(Pid::from_raw(self.child.id().try_into()?), Signal::SIGTERM)?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(status) = self.child.try_wait()? {
+                        anyhow::ensure!(status.success(), "engine shutdown: {status}");
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await?
+        }
+        #[cfg(not(unix))]
+        self.check()
+    }
+
     pub(super) fn check(&mut self) -> Result<()> {
         if let Some(status) = self.child.try_wait()? {
             anyhow::bail!(

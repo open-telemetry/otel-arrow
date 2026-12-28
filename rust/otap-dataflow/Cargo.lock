@@ -8479,6 +8479,7 @@ dependencies = [
  "humantime-serde",
  "linkme",
  "minijinja",
+ "nix 0.32.0",
  "otel-arrow-dfe-admin-api",
  "otel-arrow-dfe-config",
  "otel-arrow-dfe-contrib-extensions",

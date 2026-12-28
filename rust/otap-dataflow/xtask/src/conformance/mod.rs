@@ -56,6 +56,14 @@ fn repository_file(path: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+fn write_metrics(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, data)?;
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     if args == ["--help"] || args == ["-h"] {
         println!("{}", cli::HELP);
@@ -73,7 +81,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let (report, passed) = runner::component(root, &sha, urn, &opt)?;
         report::print_component(&report);
         if let Some(path) = opt.metrics {
-            fs::write(path, serde_json::to_vec_pretty(&report)?)?;
+            write_metrics(&path, &serde_json::to_vec_pretty(&report)?)?;
         }
         if let Some(path) = opt.html {
             html::export(

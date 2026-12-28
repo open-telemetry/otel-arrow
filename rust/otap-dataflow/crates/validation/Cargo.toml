@@ -26,7 +26,7 @@ humantime-serde = { workspace = true }
 testcontainers = { workspace = true, features = ["http_wait_plain"] }
 minijinja = { workspace = true }
 
-otel-arrow-dfe-admin-api = { workspace = true }
+otel-arrow-dfe-admin-api = { path = "../admin-api", default-features = false, features = ["http-client"] }
 otel-arrow-dfe-engine = { workspace = true }
 otel-arrow-dfe-config = { workspace = true }
 otel-arrow-dfe-core-nodes = { workspace = true, features = ["core-nodes"] }
@@ -39,6 +39,9 @@ otel-arrow-dfe-otap = { workspace = true }
 otel-arrow-dfe-controller = { workspace = true }
 prost = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 [features]
 integration-tests = []
 experimental-filelog = ["otel-arrow-dfe-core-nodes/experimental-filelog"]
@@ -49,10 +52,10 @@ akv-database-bindings = [
     "otel-arrow-dfe-contrib-nodes/postgresql",
     "otel-arrow-dfe-contrib-nodes/sql-server",
 ]
-crypto-ring = ["otel-arrow-dfe-otap/crypto-ring"]
-crypto-aws-lc = ["otel-arrow-dfe-otap/crypto-aws-lc"]
-crypto-symcrypt = ["otel-arrow-dfe-otap/crypto-symcrypt"]
-crypto-openssl = ["otel-arrow-dfe-otap/crypto-openssl"]
+crypto-ring = ["otel-arrow-dfe-admin-api/crypto-ring", "otel-arrow-dfe-otap/crypto-ring"]
+crypto-aws-lc = ["otel-arrow-dfe-admin-api/crypto-aws-lc", "otel-arrow-dfe-otap/crypto-aws-lc"]
+crypto-symcrypt = ["otel-arrow-dfe-admin-api/crypto-symcrypt", "otel-arrow-dfe-otap/crypto-symcrypt"]
+crypto-openssl = ["otel-arrow-dfe-admin-api/crypto-openssl", "otel-arrow-dfe-otap/crypto-openssl"]
 
 [dev-dependencies]
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }

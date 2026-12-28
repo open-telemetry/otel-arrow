@@ -68,6 +68,7 @@ fn base_comparison_reports_lost_coverage_from_the_working_tree() {
     let docs = workspace.join("docs/conformance");
     fs::create_dir_all(&fixtures).unwrap();
     fs::create_dir_all(&docs).unwrap();
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
     const URN: &str = "urn:otel:processor:attribute";
     fs::write(workspace.join("component-inventory.toml"), "skip_dirs = []").unwrap();
     fs::write(

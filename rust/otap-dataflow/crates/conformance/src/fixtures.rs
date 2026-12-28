@@ -198,6 +198,36 @@ mod tests {
         }
     }
 
+    /// Scenario: Render every add/change stage without assuming that the factory is linked.
+    /// Guarantees: Assets, peer routes, templates and extension bindings work on every build.
+    #[test]
+    fn renders_the_entire_catalog() -> Result<()> {
+        for (urn, fixture) in catalog()? {
+            let dir = tempfile::tempdir()?;
+            for (change, phase) in [(false, "add"), (true, "change")] {
+                let vars = minijinja::context!(phase, address => "127.0.0.1:1234",
+                    dir => dir.path(), output_file => dir.path().join("output"),
+                    http_url => "http://localhost", https_url => "https://localhost", brokers => "localhost:1234");
+                fixture.prepare.install(&dir.path().join(phase), &vars)?;
+                let config = rendered(fixture.template(change), &vars)?;
+                match &fixture.probe {
+                    Probe::PipelineNode(node) => {
+                        let original =
+                            json!({"nodes":{"input":{},"out":{"config":{"path":"base"}}}});
+                        let subject = json!({"type":urn,"config":config});
+                        let candidate = node.configure(change, &original, subject, &vars)?;
+                        assert!(candidate["nodes"]["subject"].is_object(), "{urn}");
+                    }
+                    Probe::OtlpHttpHeader(header) => {
+                        let _ = header.consumer("http://localhost", change)?;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Scenario: a processor changes a typed setting and a marked string in its second configuration.
     /// Guarantees: rendering preserves JSON types, selects the right phase, and rejects undefined variables.
     #[test]

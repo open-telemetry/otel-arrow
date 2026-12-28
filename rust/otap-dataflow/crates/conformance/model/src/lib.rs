@@ -106,8 +106,12 @@ impl Scenario {
 
 /// Load the compiled-in catalog and reject ambiguous execution sources.
 pub fn catalog() -> Result<Catalog> {
-    let entries: Catalog =
-        serde_yaml::from_str(include_str!("../../../../docs/conformance/checks.yaml"))?;
+    parse_catalog(include_bytes!("../../../../docs/conformance/checks.yaml"))
+}
+
+/// Apply the same validation to the reference and candidate catalogs.
+pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog> {
+    let entries: Catalog = serde_yaml::from_slice(bytes)?;
     let mut scenarios = BTreeSet::new();
     for (id, check) in &entries {
         match (&check.gap, check.scenario) {

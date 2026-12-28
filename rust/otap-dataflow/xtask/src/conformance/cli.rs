@@ -45,15 +45,19 @@ pub(super) fn parse(args: &[String]) -> Result<Options> {
                 "select one component"
             ),
             "--base" => opt.base = Some(value()?.clone()),
-            "--html" => {
+            "--html" | "--metrics" => {
                 let value = value()?;
                 ensure!(
                     !value.is_empty() && !value.starts_with("--"),
-                    "--html requires an output path"
+                    "{flag} requires an output path"
                 );
-                opt.html = Some(cwd.join(value));
+                let target = if flag == "--html" {
+                    &mut opt.html
+                } else {
+                    &mut opt.metrics
+                };
+                *target = Some(cwd.join(value));
             }
-            "--metrics" => opt.metrics = Some(cwd.join(value()?)),
             "--with" => {
                 let _ = opt.prerequisites.insert(value()?.clone());
             }
@@ -89,6 +93,15 @@ mod tests {
     use super::parse;
     use otel_arrow_dfe_conformance_model::Observations;
     use serde_json::json;
+
+    /// Scenario: An export flag is followed by another flag instead of a path.
+    /// Guarantees: Neither output consumes --open as a filename.
+    #[test]
+    fn output_requires_a_path() {
+        for flag in ["--metrics", "--html"] {
+            assert!(parse(&[flag.into(), "--open".into()]).is_err());
+        }
+    }
 
     /// Scenario: an author passes a focused component report as full candidate evidence.
     /// Guarantees: The checker rejects the scoped schema and the CLI keeps focused and PR review modes distinct.

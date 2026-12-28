@@ -203,8 +203,8 @@
   config:
     targets:
       - '{{ http_url }}/metrics/{{ phase }}'
-    scrape_interval: 200ms
-    scrape_timeout: 100ms
+    scrape_interval: 1s
+    scrape_timeout: 1s
 
 # Scenario: Move the Syslog/CEF TCP listener to a new port.
 # Guarantees: The log arrives on each port. Retired ports refuse connections.

@@ -9,7 +9,7 @@ use otel_arrow_dfe_conformance_model::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::{fmt::Write, fs, path::Path};
+use std::{fmt::Write, path::Path};
 
 #[derive(Serialize)]
 pub(super) struct OperationGroup<'a> {
@@ -207,9 +207,9 @@ impl Report<'_> {
         let elapsed = format!("{:.2}", self.elapsed_seconds);
         println!("{summary}\nExecution after build: {elapsed}s");
         if let Some(path) = metrics {
-            fs::write(
+            super::write_metrics(
                 path,
-                serde_json::to_vec_pretty(&serde_json::json!({
+                &serde_json::to_vec_pretty(&serde_json::json!({
                     "commit": self.commit, "seed_results": self.observed.checks, "checks": checks, "coverage": self.coverage,
                     "rollouts": self.observed.rollouts,
                     "blocking_findings": self.blocking_findings, "elapsed_seconds": self.elapsed_seconds,

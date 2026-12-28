@@ -12,6 +12,7 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::{Operation, OperationOutcome as Outcome, Rollout};
 use otel_arrow_dfe_validation::deployment::{Engine, syslog::delivered, wait_for as until};
+#[cfg(feature = "offline-fixtures")]
 use rdkafka::{mocking::MockCluster, producer::DefaultProducerContext};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -55,6 +56,7 @@ async fn run_stages(
     })
     .await
     .context("fixture setup timed out")??;
+    #[cfg(feature = "offline-fixtures")]
     let cluster = if fixture.services.contains(&Service::Kafka) {
         let cluster = MockCluster::<DefaultProducerContext>::new(1)?;
         for topic in ["add", "change"] {
@@ -64,6 +66,15 @@ async fn run_stages(
     } else {
         None
     };
+    #[cfg(not(feature = "offline-fixtures"))]
+    let brokers = {
+        ensure!(
+            !fixture.services.contains(&Service::Kafka),
+            "Kafka requires offline-fixtures"
+        );
+        String::new()
+    };
+    #[cfg(feature = "offline-fixtures")]
     let brokers = cluster
         .as_ref()
         .map(MockCluster::bootstrap_servers)
@@ -93,7 +104,11 @@ async fn run_stages(
         }
         let _ = results.insert(name.to_owned(), Outcome::Passed);
     }
-    Ok(())
+    session
+        .engine
+        .finish()
+        .await
+        .context("finish live deployment")
 }
 
 /// Apply a candidate and check its effect on traffic. The change stage also requires
@@ -107,7 +122,8 @@ async fn step(
     noop: &mut Option<bool>,
 ) -> Result<()> {
     let port = match operation {
-        Operation::Add | Operation::Remove => session.add_listener.port,
+        Operation::Add => session.add_listener.port,
+        Operation::Remove => session.remove_listener.port,
         Operation::Change => session.change_listener.port,
     };
     let candidate = candidate_pipeline(session, fixture, operation, capture, brokers, port)?;
@@ -129,7 +145,7 @@ async fn step(
     match operation {
         Operation::Add => session.add_listener.release(),
         Operation::Change => session.change_listener.release(),
-        Operation::Remove => (),
+        Operation::Remove => session.remove_listener.release(),
     }
     let receipt = session.rollout(&candidate, operation.name()).await?;
     if operation == Operation::Change {
@@ -175,13 +191,16 @@ fn candidate_pipeline(
         let subject = json!({"type": fixture.urn, "config": rendered(fixture.template(operation == Operation::Change), &vars)?});
         match &fixture.probe {
             Probe::PipelineNode(node_probe) => {
-                candidate["nodes"]["out"]["config"]["path"] = json!(output_file);
                 candidate = node_probe.configure(
                     operation == Operation::Change,
                     &candidate,
                     subject,
                     &vars,
                 )?;
+                // configure may clone the original exporter for the independent baseline.
+                if let Some(out) = candidate["nodes"].get_mut("out") {
+                    out["config"]["path"] = json!(output_file);
+                }
             }
             Probe::OtlpAuthorization => {
                 candidate["extensions"] = json!({"subject":subject});
@@ -350,6 +369,32 @@ async fn check_tcp_listener(operation: Operation, add_port: u16, change_port: u1
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    /// Scenario: Another fixture tries to reuse a retired receiver's address.
+    /// Guarantees: The lease prevents reassignment, accepts no traffic and cannot hide a live listener.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn retired_port_stays_reserved_without_listening() -> Result<()> {
+        let lease = crate::fixture_session::ReservedPort::receiver()?;
+        let addr = ([127, 0, 0, 1], lease.port).into();
+        let engine = tokio::net::TcpSocket::new_v4()?;
+        engine.set_reuseaddr(true)?;
+        engine.set_reuseport(true)?;
+        engine.bind(addr)?;
+        let listener = engine.listen(1)?;
+        check_tcp_listener(Operation::Add, lease.port, 0).await?;
+        assert!(
+            check_tcp_listener(Operation::Remove, 0, lease.port)
+                .await
+                .is_err()
+        );
+        drop(listener);
+        assert_eq!(
+            TcpListener::bind(addr).await.unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        check_tcp_listener(Operation::Remove, 0, lease.port).await
+    }
 
     /// Scenario: Both stage addresses still accept connections after a rollout.
     /// Guarantees: Change and removal each flag the specific listener that should have closed.

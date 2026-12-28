@@ -6,7 +6,7 @@ use super::{DOCS, read_base, repository_file};
 use crate::component_inventory::BaselineComponent;
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::{
-    Catalog, Fixture, Observations, Operation, OperationOutcome, catalog,
+    Catalog, Fixture, Observations, Operation, OperationOutcome, parse_catalog,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -273,8 +273,8 @@ pub fn check(
     if let Some(base) = base {
         if let Some(bytes) = read_base(base, &format!("{DOCS}/checks.yaml"))? {
             problems.extend(lost_scenarios(
-                &serde_yaml::from_slice(&bytes)?,
-                &catalog()?,
+                &parse_catalog(&bytes)?,
+                &parse_catalog(&fs::read(format!("{DOCS}/checks.yaml"))?)?,
             ));
         }
         existing = ids(&read_base(base, INVENTORY)?.context("missing base inventory")?)?;
@@ -361,11 +361,14 @@ pub fn check(
                 match reference.kind.as_str() {
                     "scenario" => {
                         ensure!(
-                            (key == "component-rollout" && path == Path::new(CATALOG))
-                                || matches!(
+                            if key == "component-rollout" {
+                                path == Path::new(CATALOG)
+                            } else {
+                                matches!(
                                     path.extension().and_then(|x| x.to_str()),
                                     Some("rs" | "sh" | "yaml" | "yml")
-                                ),
+                                )
+                            },
                             "{id} {op}: expected an executable scenario"
                         );
                         let passed = reference.exercised(key, id, op, observed)?;
@@ -390,18 +393,29 @@ pub fn check(
                                 && (prior != Some(key)
                                     || previous.evidence.get(key) != Some(reference)));
                         if !write && !passed {
-                            if base.is_some()
-                                && fixture.is_some_and(|f| f.missing_factory(observed))
-                            {
+                            if fixture.is_some_and(|f| f.missing_factory(observed)) {
                                 gaps.push(format!(
                                     "{id} {op}: eligible fixture has no linked factory"
                                 ));
-                            } else if scheduled || (base.is_some() && new_claim) {
+                            } else if *controller || scheduled || (base.is_some() && new_claim) {
                                 gaps.push(format!("{id} {op}: missing passing {key}"));
                             }
                         }
                     }
-                    "manual" | "deployment gap" => (),
+                    "manual" | "deployment gap" => {
+                        let was_automatic = prior
+                            .and_then(|k| previous.evidence.get(k))
+                            .is_some_and(|r| r.kind == "scenario");
+                        if base.is_some()
+                            && needs_evidence(
+                                existing.contains_key(id),
+                                was_automatic,
+                                required.contains(&op),
+                            )
+                        {
+                            gaps.push(format!("{id} {op}: missing automated evidence"));
+                        }
+                    }
                     _ => bail!("{id} {op}: unknown evidence kind"),
                 }
                 let prerequisites = fixture
@@ -455,7 +469,8 @@ pub fn check(
             entry.verify
         )?;
     }
-    let doc = fs::read_to_string(SUPPORT)?;
+    let original = fs::read_to_string(SUPPORT)?;
+    let doc = original.replace("\r\n", "\n");
     let (pre, rest) = doc
         .split_once(START)
         .context("missing generated table marker")?;
@@ -464,7 +479,12 @@ pub fn check(
         .context("missing end of generated table")?;
     let rendered = format!("{pre}{START}\n\n{rows}\n{END}{post}");
     if write {
-        fs::write(SUPPORT, &rendered)?;
+        let output = if original.contains("\r\n") {
+            rendered.replace('\n', "\r\n")
+        } else {
+            rendered.clone()
+        };
+        fs::write(SUPPORT, output)?;
     }
     if !gaps.is_empty() {
         problems.push(missing_evidence_message(&gaps));
@@ -507,6 +527,7 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use otel_arrow_dfe_conformance_model::catalog;
 
     /// Scenario: the driver loses Kafka support with its source and both fixture entries unchanged.
     /// Guarantees: both missing factories are detected while Linux-only fixtures depend on host eligibility.

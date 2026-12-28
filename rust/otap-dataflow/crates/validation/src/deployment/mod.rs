@@ -34,12 +34,18 @@ pub async fn wait_for(label: &str, mut probe: impl AsyncFnMut() -> Result<bool>)
 
 /// Owns one deployed engine process until the session is dropped.
 pub struct EngineSession {
-    _process: process::Running,
+    process: process::Running,
     client: AdminClient,
     admin_url: String,
 }
 
 impl EngineSession {
+    /// Allow the controller to drain and flush exit-time profiles on Unix.
+    /// Cancellation or a stuck child still reaches the hard stop in Running::drop.
+    pub async fn finish(mut self) -> Result<()> {
+        self.process.finish().await
+    }
+
     /// Start the candidate and wait for admin readiness and the requested running core counts.
     pub async fn start(
         engine: &Engine,
@@ -67,7 +73,7 @@ impl EngineSession {
             Ok(true)
         }).await?;
         Ok(Self {
-            _process: process,
+            process,
             client,
             admin_url,
         })
