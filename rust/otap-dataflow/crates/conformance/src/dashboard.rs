@@ -76,6 +76,10 @@ pub async fn run(engine: &Engine, rows: &mut Vec<UiSignal>) -> Result<()> {
 /// Publish from `main` to a topic consumed by a two-core reader. Its file output
 /// confirms delivery and its two instances supply samples for the all-core selector.
 fn configure(config: &mut Value, cores: [usize; 2]) {
+    // Retain the complete resync burst even when the tap consumer is delayed.
+    config["engine"]["observed_state"] = json!({"reporting_channel_size":2048,
+        "engine_events":{"blocking_timeout":{"secs":0,"nanos":1000000},"console_fallback":true},
+        "logging_events":{"blocking_timeout":null,"console_fallback":false}});
     config["engine"]["telemetry"] = json!({"reporting_interval":"200ms","logs":{"level":"info","providers":{"admin":"its"},"tap":{"enabled":true,"max_entries":2048,"max_bytes":8388608}}});
     config["engine"]["observability"]["pipeline"] = json!({
         "nodes": {
@@ -227,7 +231,7 @@ async fn samples(
             let result = inputs.measure(&schema, &data, path, before.and_then(|b| b.get(path)))?;
             let passed = result.passed();
             if passed || Instant::now() >= deadline {
-                if before.is_some() {
+                if before.is_some() || !passed {
                     if !passed {
                         failures.push(path);
                     }
@@ -281,20 +285,34 @@ async fn assets(http: &Client, base: &Url, inputs: &Inputs) -> Result<readers::R
                 .is_some_and(|v| v.starts_with("text/html")),
             "{entry}: expected HTML"
         );
-        if let Some(header) = headers.get("content-security-policy") {
-            let directives: BTreeMap<_, _> = header
-                .to_str()?
-                .split(';')
-                .filter_map(|d| d.trim().split_once(' '))
-                .collect();
+        ensure!(
+            headers.contains_key("content-security-policy"),
+            "{entry}: missing dashboard CSP"
+        );
+        for header in headers.get_all("content-security-policy") {
+            let mut directives = BTreeMap::new();
+            for directive in header.to_str()?.split(';') {
+                let mut parts = directive.split_ascii_whitespace();
+                if let Some(name) = parts.next() {
+                    let _ = directives
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert_with(|| parts.collect::<Vec<_>>());
+                }
+            }
             for kind in ["script-src", "connect-src", "style-src", "img-src"] {
                 if let Some(sources) = directives.get(kind).or(directives.get("default-src")) {
                     ensure!(
                         sources
-                            .split_whitespace()
-                            .any(|s| s == "'self'" || s == "*"),
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case("'self'") || *s == "*"),
                         "{entry}: {kind} blocks dashboard resources on its own origin"
                     );
+                    if kind == "style-src" {
+                        ensure!(
+                            sources.contains(&"'unsafe-inline'"),
+                            "{entry}: dashboard inline styles blocked"
+                        );
+                    }
                 }
             }
         }
@@ -527,9 +545,14 @@ async fn logs(http: &Client, base: &Url, events: &Events, rows: &mut Vec<UiSigna
             .all(|r| r.result == "observed"),
         "missing named dashboard log event (see per-signal results)"
     );
+    // The server paginates before filtering. Start immediately before the event.
+    let after = event["seq"]
+        .as_u64()
+        .and_then(|n| n.checked_sub(1))
+        .context("invalid event sequence")?;
     command(
         &mut ws,
-        json!({"type":"backfill","after":cursor,"limit":100}),
+        json!({"type":"backfill","after":after,"limit":100}),
     )
     .await?;
     let backfill = receive(&mut ws, "snapshot").await?;

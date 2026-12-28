@@ -187,15 +187,31 @@ impl Inputs {
     /// Readers select both resource dimensions and point-level series labels.
     #[must_use]
     pub fn has_dimension(&self, name: &str) -> bool {
-        self.sets.values().any(|set| {
-            set.dimensions
+        (!self.all_cores.is_empty()
+            && ["numa", "thread"]
                 .iter()
-                .chain(set.fallback_dimensions.keys())
-                .any(|key| self.dimensions.get(key).is_some_and(|d| d == name))
-                || set
-                    .series
-                    .values()
-                    .any(|series| series.attributes.contains_key(name))
+                .any(|k| self.dimensions.get(*k).is_some_and(|v| v == name)))
+            || self.sets.values().any(|set| {
+                set.dimensions
+                    .iter()
+                    .chain(set.fallback_dimensions.keys())
+                    .any(|key| self.dimensions.get(key).is_some_and(|d| d == name))
+                    || set
+                        .series
+                        .values()
+                        .any(|series| series.attributes.contains_key(name))
+            })
+    }
+
+    /// Require literal point filters to belong to the selected metric and series.
+    #[must_use]
+    pub fn has_filter(&self, set: &str, metric: &str, key: &str, value: &str) -> bool {
+        self.sets.values().any(|s| {
+            s.name == set
+                && s.series.values().any(|series| {
+                    series.metric == metric
+                        && series.attributes.get(key).is_some_and(|v| v == value)
+                })
         })
     }
 
@@ -204,6 +220,19 @@ impl Inputs {
         let inputs: Self =
             serde_yaml::from_str(source).context("invalid telemetry-signals.yaml")?;
         ensure!(!inputs.sets.is_empty(), "empty UI catalog");
+        ensure!(
+            inputs
+                .events
+                .kinds
+                .keys()
+                .all(|k| event_pipeline(k).is_some())
+                && ["request", "success", "error"].iter().all(|k| inputs
+                    .events
+                    .kinds
+                    .get(*k)
+                    .is_some_and(|v| !v.is_empty())),
+            "invalid or missing lifecycle trigger"
+        );
         ensure!(
             inputs.events.named_logs.is_empty() || inputs.events.log_fields.contains_key("name"),
             "namedLogs requires a log name field"
@@ -486,8 +515,6 @@ impl UiPlatform {
     fn available(&self, platform: &str) -> Result<bool> {
         Ok(match platform {
             "windows" => self.os == "windows",
-            "non-windows" => self.os != "windows",
-            "unix-rusage" => matches!(self.os.as_str(), "linux" | "freebsd" | "openbsd"),
             "atomic64" => self.atomic64,
             _ => anyhow::bail!("unknown signal platform {platform}"),
         })
@@ -545,6 +572,19 @@ impl Inputs {
             );
             Ok(())
         };
+        self.required_observations(&mut require)?;
+        ensure!(
+            actual.is_empty(),
+            "unknown UI observations: {:?}",
+            actual.keys()
+        );
+        Ok(())
+    }
+
+    fn required_observations(
+        &self,
+        require: &mut impl FnMut(&str, &str, &str) -> Result<()>,
+    ) -> Result<()> {
         let empty = serde_json::json!({"metric_sets":[]});
         for endpoint in METRICS {
             for row in self.measure(&empty, &empty, endpoint, None)?.rows {
@@ -584,11 +624,6 @@ impl Inputs {
         for name in &self.events.named_logs {
             require("Live logs", name, "observed")?;
         }
-        ensure!(
-            actual.is_empty(),
-            "unknown UI observations: {:?}",
-            actual.keys()
-        );
         Ok(())
     }
 }
@@ -610,7 +645,7 @@ sets:
         traffic: true
 dimensions: {}
 events:
-  kinds: {}
+  kinds: {request: Request, success: Success, error: Error}
   conditions: {ready: Ready, accepted: Accepted}
   pipelineStates:
     pending: &state {runningCores: 0, totalCores: 0, accepted: {status: Unknown, reason: NoPipelineRuntime}, ready: {status: Unknown, reason: NoPipelineRuntime}}
@@ -625,7 +660,49 @@ events:
     #[test]
     fn passing_ui_requires_each_observation() {
         let inputs = Inputs::parse(SIGNAL_CATALOG).unwrap();
-        assert!(inputs.verify_success(&UiPlatform::default(), &[]).is_err());
+        let mut rows = Vec::new();
+        inputs
+            .required_observations(&mut |consumer, signal, result| {
+                rows.push(UiSignal {
+                    consumer: consumer.into(),
+                    signal: signal.into(),
+                    result: result.into(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        let verify = |r: &[UiSignal]| {
+            Inputs::parse(SIGNAL_CATALOG)
+                .unwrap()
+                .verify_success(&UiPlatform::default(), r)
+        };
+        verify(&rows).unwrap();
+        assert!(verify(&rows[1..]).is_err());
+        rows.push(UiSignal {
+            consumer: "other".into(),
+            signal: "other".into(),
+            result: "observed".into(),
+        });
+        assert!(
+            verify(&rows)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown UI")
+        );
+        let _ = rows.pop();
+        rows[0].result = "absent".into();
+        assert!(verify(&rows).is_err());
+        rows.push(UiSignal {
+            consumer: rows[0].consumer.clone(),
+            signal: rows[0].signal.clone(),
+            result: "observed".into(),
+        });
+        assert!(
+            verify(&rows)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate UI")
+        );
     }
 
     /// Scenario: an author changes a counter's wire name in the YAML.

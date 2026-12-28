@@ -76,6 +76,13 @@ async fn frame(ws: &mut Socket) -> Result<Value> {
 pub(super) async fn check(http: &Client, base: &Url, events: &Events) -> Result<()> {
     // Seed a full 100-entry backfill page before applying socket backpressure.
     emit(http, base, 128).await?;
+    otel_arrow_dfe_validation::deployment::wait_for("retained seed page", async || {
+        let page = get_json(http, base.join(&format!("{LOGS}?after=0&limit=100"))?).await?;
+        Ok(page["logs"]
+            .as_array()
+            .is_some_and(|logs| logs.len() == 100))
+    })
+    .await?;
     let mut ws = slow_socket(base).await?;
     command(&mut ws, json!({"type":"subscribe","limit":100})).await?;
     let snapshot = receive(&mut ws, "snapshot").await?;

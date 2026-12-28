@@ -17,6 +17,10 @@ use tokio::time::{Instant, sleep};
 
 /// Require running core counts, positive catalog conditions and a renderable Ready event for `main`.
 pub(super) fn healthy(status: &Value, events: &Events, rows: &mut Vec<UiSignal>) -> Result<()> {
+    ensure!(
+        timestamp(&status["generatedAt"]),
+        "invalid status timestamp"
+    );
     let pipeline = &status["pipelines"]["default:main"];
     ensure!(
         pipeline["runningCores"] == 1 && pipeline["totalCores"] == 1,
@@ -48,13 +52,13 @@ pub(super) fn healthy(status: &Value, events: &Events, rows: &mut Vec<UiSignal>)
         "missing dashboard status condition"
     );
     let cores = pipeline["cores"].as_object().context("missing cores")?;
-    let events = cores
+    let recent = cores
         .values()
         .filter_map(|c| c["recentEvents"].as_array())
         .flatten();
     ensure!(
-        events.map(|e| &e["Engine"]).any(|e| timestamp(&e["time"])
-            && e["type"]["Success"] == "Ready"
+        recent.map(|e| &e["Engine"]).any(|e| timestamp(&e["time"])
+            && e["type"][&events.kinds["success"]] == "Ready"
             && e["message"].is_string()),
         "missing renderable Ready event"
     );
@@ -99,7 +103,14 @@ pub(super) async fn lifecycle(
             .send(())
             .map_err(|()| anyhow::anyhow!("create request cancelled"))?;
         let deadline = Instant::now() + Duration::from_secs(4);
+        // Admission is emitted before node construction. Keep one request in
+        // flight during submission, then back off if the controller is delayed.
+        let mut polls = 0;
         loop {
+            polls += 1;
+            if polls > 8 {
+                sleep(Duration::from_millis(20)).await;
+            }
             let status = get_json(http, base.join(STATUS)?).await?;
             let p = &status["pipelines"]["default:broken"];
             if !p.is_null() {
@@ -118,8 +129,7 @@ pub(super) async fn lifecycle(
             ensure!(Instant::now() < deadline, "new pipeline absent from status");
         }
     };
-    let (created, pending_state) = tokio::join!(create, observe_pending);
-    created?;
+    let pending_state = tokio::try_join!(create, observe_pending).map(|_| ());
     let pending_state = observation(rows, "Status overlay", PENDING, pending_state);
     let _ = http
         .post(base.join("/api/v1/groups/default/pipelines/observer/shutdown")?)
@@ -137,7 +147,7 @@ pub(super) async fn lifecycle(
             .pipeline_states
             .unhealthy
             .matches(broken, &events.conditions)
-            && observed_kind(broken, "Error");
+            && observed_kind(broken, &events.kinds["error"]);
         pending.retain(|key, kind| {
             let Some(pipeline) = event_pipeline(key) else {
                 return true;
@@ -215,7 +225,7 @@ mod tests {
     /// Guarantees: passing health checks cannot supply missing lifecycle event evidence.
     #[test]
     fn healthy_status_requires_a_renderable_lifecycle_event() {
-        let mut status = json!({"pipelines":{"default:main":{"runningCores":1,"totalCores":1,
+        let mut status = json!({"generatedAt":"2026-01-01T00:00:00Z","pipelines":{"default:main":{"runningCores":1,"totalCores":1,
             "conditions":[{"type":"Ready","status":"True"},{"type":"Accepted","status":"True"}],
             "cores":{"0":{"recentEvents":[{"Engine":{"time":"2026-01-01T00:00:00Z","type":{"Success":"Ready"},"message":"running"}}]}}}}});
         let inputs = Inputs::parse(SIGNAL_CATALOG).unwrap();

@@ -163,6 +163,37 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Scenario: A control edge or another receiver reports the same channel gauge.
+    /// Guarantees: Only the reader output's data channels contribute to the two-core mean.
+    #[test]
+    fn capacity_mean_uses_matching_channels() {
+        let inputs = Inputs::parse(super::super::SIGNAL_CATALOG).unwrap();
+        let sample = |core, kind: &str, node: &str| {
+            json!({
+            "name":"channel.receiver","attributes":{"pipeline.group.id":"default",
+            "pipeline.id":"reader", "core.id":core,"channel.kind":kind,"node.id":node},
+            "metrics":[{"name":"capacity","brief":"Slots","instrument":"gauge","unit":"{message}","value":32}]})
+        };
+        let evidence = |other| {
+            let mut measured = Measurements::default();
+            inputs.measure_aggregation(
+                &[sample(1, "pdata", "out"), other],
+                "metrics",
+                &mut measured,
+            );
+            measured
+                .rows
+                .into_iter()
+                .find(|r| r.signal.contains("capacity"))
+                .unwrap()
+                .result
+        };
+        assert_eq!(evidence(sample(2, "pdata", "out")), "declared and observed");
+        for other in [sample(2, "control", "out"), sample(2, "pdata", "input")] {
+            assert!(evidence(other).contains("1 cores"));
+        }
+    }
+
     /// Scenario: similarly named runtime samples belong to distinct reader cores, duplicate cores, or distinct generations.
     /// Guarantees: only two distinct cores in the same UI aggregation group with the expected worker values supply evidence.
     #[test]

@@ -9,6 +9,38 @@ use otel_arrow_dfe_conformance_model::ui::Inputs;
 use regex::Regex;
 use std::collections::BTreeSet;
 
+// Follow the enclosing set iteration rather than guessing the set from
+// the metric name. A metric can exist in both an engine and a pipeline.
+fn scope(module: &str, prefix: &str, read: &str) -> Option<&'static str> {
+    for (field, name) in [
+        ("runtime", "pipeline.runtime_control"),
+        ("completion", "pipeline.completion"),
+        ("deltas", "pipeline"),
+    ] {
+        if read.starts_with(field) {
+            return Some(name);
+        }
+    }
+    let iterations: &[(&str, &str)] = match module {
+        "selectors-ui.js" => return Some("pipeline"),
+        "main.js" | "engine-metrics.js" => &[
+            ("pipelineSets.forEach", "pipeline"),
+            ("engineSets.forEach", "engine"),
+            ("runtimeSets.forEach", "tokio.runtime"),
+        ],
+        "charts-controller.js" => &[
+            ("summarizeChannelSenderMetrics", "channel.sender"),
+            ("summarizeChannelReceiverMetrics", "channel.receiver"),
+        ],
+        _ => return None,
+    };
+    iterations
+        .iter()
+        .filter_map(|(marker, name)| prefix.rfind(marker).map(|at| (at, *name)))
+        .max()
+        .map(|(_, name)| name)
+}
+
 /// Collect every unmatched read so an author can fix a whole module in one pass.
 #[derive(Default)]
 pub(super) struct Readers {
@@ -43,13 +75,11 @@ impl Readers {
                 continue; // A JS type guard does not select a metric.
             }
             let name = &read[1];
-            // Engine cards fetch uptime from pipeline. Other cards here
-            // use engine metrics. Shared views can read several sets.
-            let set = match module {
-                "engine-metrics.js" if name != "uptime" => Some("engine"),
-                "engine-metrics.js" | "selectors-ui.js" => Some("pipeline"),
-                _ => None,
-            };
+            let set = scope(
+                module,
+                &js[..read.get(0).expect("regex match").start()],
+                &read[0],
+            );
             record(name, set);
         }
 
@@ -61,7 +91,14 @@ impl Readers {
                 match &read[1] {
                     "send.count" | "send.error_full" | "send.error_closed" | "recv.count"
                     | "recv.error_empty" | "recv.error_closed" => (),
-                    name => record(name, None),
+                    name => record(
+                        name,
+                        scope(
+                            module,
+                            &js[..read.get(0).expect("regex match").start()],
+                            name,
+                        ),
+                    ),
                 }
             }
         }
@@ -73,8 +110,11 @@ impl Readers {
             }
         }
 
-        let attrs = Regex::new(r#"\battrs(?:\?\.)?(?:\[["']([^"']+)["']\]|\.(\w+))"#)?;
+        let attrs = Regex::new(r#"\b(?:attrs|\w+Attrs)(?:\?\.)?(?:\[["']([^"']+)["']\]|\.(\w+))"#)?;
         for read in attrs.captures_iter(js) {
+            if read[0].starts_with("measurementAttrs.") {
+                continue; // Array of label pairs, not a metric attribute map.
+            }
             let (_, [key]) = read.extract();
             match key {
                 // UI-local key and older pipeline identity spellings.
@@ -84,6 +124,24 @@ impl Readers {
                 | "otelcol.pipeline.id"
                 | "otelcol.pipeline_group.id" => (),
                 _ => check("dimension", key, inputs.has_dimension(key)),
+            }
+        }
+        if module == "charts-controller.js" {
+            let filter =
+                Regex::new(r#"\battrs(?:\.(\w+)|\[['"]([^'"]+)['"]\])\s*===\s*["']([^"']+)["']"#)?;
+            for read in filter.captures_iter(js) {
+                let (_, [key, value]) = read.extract();
+                let prefix = &js[..read.get(0).expect("regex match").start()];
+                let metric = prefix
+                    .rsplit_once("case ")
+                    .and_then(|(_, tail)| tail.split(['"', '\'']).nth(1))
+                    .unwrap_or_default();
+                let set = scope(module, prefix, metric).unwrap_or_default();
+                check(
+                    "series",
+                    &format!("{set}.{metric} {key}={value}"),
+                    inputs.has_filter(set, metric, key, value),
+                );
             }
         }
         let condition = Regex::new(r#"\bfindStatusCondition\([^,]+,\s*["']([^"']+)["']"#)?;
@@ -152,6 +210,38 @@ mod tests {
     use super::*;
     use otel_arrow_dfe_conformance_model::ui::SIGNAL_CATALOG;
 
+    /// Scenario: A shipped UI module reads a signal or selector absent from the catalog.
+    /// Guarantees: Required Rust tests cover every first-party module and literal channel filters.
+    #[test]
+    fn shipped_readers_match_catalog() -> Result<()> {
+        let inputs = Inputs::parse(SIGNAL_CATALOG)?;
+        let mut readers = Readers::default();
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../admin/ui/js"))? {
+            let path = file?.path();
+            if path.extension().is_some_and(|ext| ext == "js") {
+                readers.inspect(
+                    &path.to_string_lossy().replace('\\', "/"),
+                    &std::fs::read_to_string(&path)?,
+                    &inputs,
+                )?;
+            }
+        }
+        readers.finish(&inputs)?;
+        let mut readers = Readers::default();
+        let js = include_str!("../../../admin/ui/js/charts-controller.js")
+            .replace("\"success\"", "\"unknown\"");
+        readers.inspect("charts-controller.js", &js, &inputs)?;
+        assert!(
+            readers
+                .missing
+                .iter()
+                .any(|m| m.contains("outcome=unknown"))
+        );
+        readers.inspect("graph-model.js", "displayAttrs['unlisted.id']", &inputs)?;
+        assert!(readers.missing.iter().any(|m| m.contains("unlisted.id")));
+        Ok(())
+    }
+
     /// Scenario: an engine card reads a new name, or a name available only on another set.
     /// Guarantees: a passing live sample for the old metric cannot cover either edit.
     #[test]
@@ -162,7 +252,7 @@ mod tests {
         readers.inspect("main.js", r#"typeof metric.name === "string""#, &inputs)?;
         readers.inspect("engine-metrics.js", js, &inputs)?;
         assert!(readers.missing.is_empty());
-        for name in ["cpu.utilization.renamed", "cpu.time"] {
+        for name in ["cpu.utilization.renamed", "cpu.time", "uptime"] {
             let changed = js.replace("cpu.utilization", name);
             readers.inspect("engine-metrics.js", &changed, &inputs)?;
             assert!(

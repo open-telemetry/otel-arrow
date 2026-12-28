@@ -31,14 +31,6 @@ sets:
       pageFaultsMinor: {name: page.faults.minor, unit: '{1}', instrument: counter, temporality: cumulative}
       pageFaultsMajor: {name: page.faults.major, unit: '{1}', instrument: counter, temporality: cumulative}
     dimensions: [group, pipeline, core]
-    platform:
-      memoryUsage: non-windows
-      memoryAllocatedDelta: non-windows
-      memoryFreedDelta: non-windows
-      contextSwitchesVoluntary: unix-rusage
-      contextSwitchesInvoluntary: unix-rusage
-      pageFaultsMinor: unix-rusage
-      pageFaultsMajor: unix-rusage
 
   tokio:
     name: tokio.runtime
