@@ -150,9 +150,9 @@ does not connect.
 
 ## Reload on Servers
 
-A server loads changed files without a restart and uses them for new
-connections. Open connections are not affected. If a new file cannot be read or
-parsed, the server keeps using the previous one.
+A server reloads changed TLS files without a restart. A successful reload
+applies to subsequent full TLS handshakes, not to open connections. If a reload
+fails, the server keeps using the previous TLS material.
 
 <!-- markdownlint-disable MD013 -->
 
@@ -175,14 +175,22 @@ changes to the system CA list.
 
 ### Server certificate and key
 
-- The connection that triggers a reload still gets the old certificate. Later
-  connections get the new one. Replace certificates before they expire.
-- The server does not check that `cert_file` and `key_file` match. If they do
-  not, handshakes fail until a later check loads a matching pair. Replace both
-  files in one step, as Kubernetes does.
+- A full handshake that triggers a reload still uses the old certificate. Later
+  full handshakes use the new one once the reload succeeds. Replace
+  certificates before they expire.
+- At startup, the server logs a warning if `cert_file` and `key_file` do not
+  match, but starts anyway. Handshakes using that pair may fail.
+- During reload, the server rejects a mismatched pair and keeps using the
+  previous pair. Replace both files in one step, as Kubernetes does.
 - The log events are `tls.cert_reloaded` and `tls.cert_reload_failed`.
 
 ### Client CA
+
+Reloading `client_ca_file` does not clear the TLS session cache. A client
+resuming a session may not have its certificate checked against the updated CA
+list. If removing a trusted CA must take effect immediately, restart the engine
+after updating the CA file. This clears cached sessions and closes open
+connections.
 
 With `watch_client_ca: false`:
 
