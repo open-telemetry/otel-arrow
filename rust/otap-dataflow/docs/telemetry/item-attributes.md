@@ -36,15 +36,9 @@ attributes for the dimensions that vary.
 
 ## Declare attribute attachment
 
-`#[attribute_set]` explicitly declares where attributes attach:
+`#[attribute_set]` explicitly declares when the attributes are supplied:
 
 ```rust
-// Stable entity context, exported as instrumentation scope attributes.
-#[attribute_set(scope, name = "component.scope")]
-struct ComponentScopeAttributes {
-    component_id: String,
-}
-
 // Fixed attributes emitted on every item from one metric-set registration.
 #[attribute_set(item, registration)]
 struct RegistrationAttributes {
@@ -58,8 +52,8 @@ struct MeasurementAttributes {
 }
 ```
 
-Scope attribute sets MUST declare both `scope` and `name`. Registration and
-measurement attribute sets MUST declare `item` and MUST NOT declare `name`.
+Both kinds MUST declare `item`. Stable context that is exported as
+instrumentation scope attributes is declared with `#[entity]` instead.
 
 ## Declare closed values
 
@@ -118,8 +112,7 @@ let metrics = ReceiverMetrics::register(&registrar);
 
 The other registrar and registry methods are intentionally hidden from
 generated documentation: they exist so macro-generated code can select the
-component's entity scope and so pre-existing metric declarations can continue to
-register during migration. Do not call them from new component instrumentation.
+component's entity scope. Do not call them from component instrumentation.
 
 ## Registration-time attributes
 
@@ -127,7 +120,7 @@ Declare `#[attribute_set(item, registration)]`, attach it to the metric set
 with `registration_attributes`, and pass the value when registering. The value
 applies to every emitted item from that registration.
 
-Every non-composed field in an attribute set becomes an attribute. Its key
+Every field in an attribute set becomes an attribute. Its key
 defaults to the field name with underscores replaced by dots. Use
 `#[attribute_key = "..."]` only when the exported key differs from that default.
 Registration attributes are emitted directly on telemetry items, so they do not

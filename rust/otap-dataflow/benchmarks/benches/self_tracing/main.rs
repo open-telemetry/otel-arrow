@@ -36,17 +36,16 @@ use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, 
 use otel_arrow_dfe_config::observed_state::SendPolicy;
 use otel_arrow_dfe_config::settings::telemetry::logs::LogLevel;
 use otel_arrow_dfe_pdata::otlp::{BoundedBuf, ProtoBuffer};
-use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
-use otel_arrow_dfe_telemetry::descriptor::{
-    AttributeField, AttributeValueType, AttributesDescriptor,
-};
+use otel_arrow_dfe_telemetry::attributes::AttributeValue;
+use otel_arrow_dfe_telemetry::entity::ScopeAttribute;
 use otel_arrow_dfe_telemetry::event::{LogEvent, ObservedEvent, ObservedEventReporter};
 use otel_arrow_dfe_telemetry::log_filter::RuntimeLogFilter;
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use otel_arrow_dfe_telemetry::self_tracing::{
     DirectLogRecordEncoder, LogContext, LogRecord, ScopeToBytesMap, encode_export_logs_request,
     format_log_record_to_string,
 };
+use otel_arrow_dfe_telemetry_macros::entity;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -64,45 +63,25 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-// Test scope attributes for entity benchmarks
-static BENCH_SCOPE_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-    name: "BenchScope",
-    fields: &[
-        AttributeField {
-            key: "pipeline.name",
-            r#type: AttributeValueType::String,
-            brief: "Pipeline name",
-        },
-        AttributeField {
-            key: "cpu.id",
-            r#type: AttributeValueType::Int,
-            brief: "CPU ID",
-        },
-    ],
-};
+#[entity(type = "bench")]
+struct BenchEntity {}
 
-/// Mock attribute set for benchmarking scope attributes.
-#[derive(Debug)]
-struct BenchScopeAttributes {
-    values: Vec<AttributeValue>,
-}
-
-impl BenchScopeAttributes {
-    fn new(name: &str, id: i64) -> Self {
-        Self {
-            values: vec![AttributeValue::String(name.into()), AttributeValue::Int(id)],
-        }
-    }
-}
-
-impl AttributeSetHandler for BenchScopeAttributes {
-    fn descriptor(&self) -> &'static AttributesDescriptor {
-        &BENCH_SCOPE_ATTRIBUTES_DESCRIPTOR
-    }
-
-    fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-        std::borrow::Cow::Borrowed(&self.values)
-    }
+fn register_bench_entity(registry: &TelemetryRegistryHandle, name: &str, id: i64) -> EntityKey {
+    registry.register_entity(
+        BenchEntity {},
+        &[
+            ScopeAttribute {
+                key: "pipeline.name",
+                brief: "Pipeline name",
+                value: AttributeValue::String(name.into()),
+            },
+            ScopeAttribute {
+                key: "cpu.id",
+                brief: "CPU ID",
+                value: AttributeValue::Int(id),
+            },
+        ],
+    )
 }
 
 /// The operation to perform on each event within the layer.  The cost
@@ -165,7 +144,7 @@ impl BenchLayer {
 
     fn with_entity(iterations: usize, op: BenchOp) -> Self {
         let registry = TelemetryRegistryHandle::new();
-        let entity_key = registry.register_entity(BenchScopeAttributes::new("bench-pipeline", 42));
+        let entity_key = register_bench_entity(&registry, "bench-pipeline", 42);
         // Empty resource bytes - we're benchmarking scope encoding, not resource encoding
         let resource_bytes = bytes::Bytes::new();
         Self {
@@ -380,8 +359,7 @@ fn bench_encode_otlp_log_batches(c: &mut Criterion) {
             let registry = TelemetryRegistryHandle::new();
             let contexts = (0..scope_count)
                 .map(|index| {
-                    let key = registry
-                        .register_entity(BenchScopeAttributes::new("bench-pipeline", index as i64));
+                    let key = register_bench_entity(&registry, "bench-pipeline", index as i64);
                     LogContext::from_buf([key])
                 })
                 .collect::<Vec<_>>();

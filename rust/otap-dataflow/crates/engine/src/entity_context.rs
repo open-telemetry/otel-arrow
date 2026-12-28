@@ -582,7 +582,7 @@ impl WiringOwner {
         node: EntityKey,
         channel: Option<EntityKey>,
     ) -> EntityKey {
-        let key = self.registry.register_typed_entity(
+        let key = self.registry.register_entity(
             Port {
                 id: id.to_owned(),
                 node,

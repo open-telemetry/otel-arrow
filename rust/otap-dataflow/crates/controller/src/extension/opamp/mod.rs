@@ -1707,8 +1707,8 @@ mod test {
     mod util;
 
     fn opamp_entity(registry: &TelemetryRegistryHandle) -> EntityKey {
-        let engine = registry.register_typed_entity(Engine {}, &[]);
-        registry.register_typed_entity(
+        let engine = registry.register_entity(Engine {}, &[]);
+        registry.register_entity(
             ControllerExtension {
                 id: "opamp".to_owned(),
                 engine,

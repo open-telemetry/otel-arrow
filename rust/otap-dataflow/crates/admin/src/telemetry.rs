@@ -2934,14 +2934,14 @@ mod tests {
     use otel_arrow_dfe_engine::memory_limiter::MemoryPressureState;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_state::store::ObservedStateStore;
-    use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
-    use otel_arrow_dfe_telemetry::descriptor::{
-        AttributeField, AttributeValueType, AttributesDescriptor, Instrument, MetricsField,
-        Temporality,
-    };
+    use otel_arrow_dfe_telemetry::descriptor::{Instrument, MetricsField, Temporality};
     use otel_arrow_dfe_telemetry::instrument::{Gauge, HistogramDetailed, HistogramNormal};
     use otel_arrow_dfe_telemetry::metrics::MetricSetHandler;
     use otel_arrow_dfe_telemetry::metrics::otlp::MetricsOtlpEncoder;
+    use otel_arrow_dfe_telemetry::testing::{
+        register_measurement_metric_set_without_debug_checks, register_test_entity,
+        register_test_metric_set,
+    };
     use prost::Message as _;
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -3192,46 +3192,6 @@ mod tests {
     /// selected group keys (`env`, `region`) and preserves grouped attributes.
     #[test]
     fn test_aggregate_metric_groups_group_by_attribute() {
-        // Mock Attributes: [env, region]
-        static MOCK_ATTR_DESC: AttributesDescriptor = AttributesDescriptor {
-            name: "test_attrs",
-            fields: &[
-                AttributeField {
-                    key: "env",
-                    r#type: AttributeValueType::String,
-                    brief: "Environment",
-                },
-                AttributeField {
-                    key: "region",
-                    r#type: AttributeValueType::String,
-                    brief: "Region",
-                },
-            ],
-        };
-
-        #[derive(Debug)]
-        struct MockAttrSet {
-            values: Vec<AttributeValue>,
-        }
-        impl MockAttrSet {
-            fn new(env: &str, region: &str) -> Self {
-                Self {
-                    values: vec![
-                        AttributeValue::String(env.to_string()),
-                        AttributeValue::String(region.to_string()),
-                    ],
-                }
-            }
-        }
-        impl AttributeSetHandler for MockAttrSet {
-            fn descriptor(&self) -> &'static AttributesDescriptor {
-                &MOCK_ATTR_DESC
-            }
-            fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-                std::borrow::Cow::Borrowed(&self.values)
-            }
-        }
-
         // Three metric set implementations sharing the same descriptor but different default values
         #[derive(Debug, Default)]
         struct MetricSetA;
@@ -3294,13 +3254,13 @@ mod tests {
         // Build registry with two entries for the same metric set but different attributes
         let telemetry_registry = TelemetryRegistryHandle::new();
         let _m1: otel_arrow_dfe_telemetry::metrics::MetricSet<MetricSetA> =
-            telemetry_registry.register_metric_set(MockAttrSet::new("prod", "us"));
+            register_test_metric_set(&telemetry_registry, &[("env", "prod"), ("region", "us")]);
         let _m2: otel_arrow_dfe_telemetry::metrics::MetricSet<MetricSetB> =
-            telemetry_registry.register_metric_set(MockAttrSet::new("dev", "eu"));
+            register_test_metric_set(&telemetry_registry, &[("env", "dev"), ("region", "eu")]);
         let _m3: otel_arrow_dfe_telemetry::metrics::MetricSet<MetricSetC> =
-            telemetry_registry.register_metric_set(MockAttrSet::new("prod", "us"));
+            register_test_metric_set(&telemetry_registry, &[("env", "prod"), ("region", "us")]);
         let _m4: otel_arrow_dfe_telemetry::metrics::MetricSet<MetricSetD> =
-            telemetry_registry.register_metric_set(MockAttrSet::new("dev", "us"));
+            register_test_metric_set(&telemetry_registry, &[("env", "dev"), ("region", "us")]);
 
         // Group by the "env" attribute and do not reset
         let groups = aggregate_metric_groups(&telemetry_registry, false, &["env"])
@@ -3573,14 +3533,6 @@ mod tests {
         assert!(output.contains("request_duration_count=10i"));
     }
 
-    #[attribute_set(scope, name = "test.shared.channel")]
-    #[derive(Debug, Clone)]
-    struct SharedChannelScopeAttributes {
-        /// Channel identifier
-        #[attribute_key = "channel.id"]
-        channel_id: String,
-    }
-
     #[metric_set(name = "channel.sender")]
     #[derive(Debug, Default, Clone)]
     struct SharedScopeSenderMessagesMetrics {
@@ -3615,14 +3567,15 @@ mod tests {
     fn shared_scope_descriptors_retain_all_instruments_in_aggregate_outputs() {
         let run = |reverse_order: bool| {
             let registry = TelemetryRegistryHandle::new();
-            let attrs = || SharedChannelScopeAttributes {
-                channel_id: "ch-1".to_string(),
-            };
+            let attrs = &[("channel.id", "ch-1")];
             if reverse_order {
-                let q = registry.register_metric_set::<SharedScopeSenderQueueMetrics>(attrs());
-                let f = registry.register_metric_set::<SharedScopeSenderFailuresMetrics>(attrs());
-                let c = registry.register_metric_set::<SharedScopeControlMessagesMetrics>(attrs());
-                let m = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(attrs());
+                let q = register_test_metric_set::<SharedScopeSenderQueueMetrics>(&registry, attrs);
+                let f =
+                    register_test_metric_set::<SharedScopeSenderFailuresMetrics>(&registry, attrs);
+                let c =
+                    register_test_metric_set::<SharedScopeControlMessagesMetrics>(&registry, attrs);
+                let m =
+                    register_test_metric_set::<SharedScopeSenderMessagesMetrics>(&registry, attrs);
                 registry.accumulate_metric_set_snapshot(
                     q.metric_set_key(),
                     0,
@@ -3644,10 +3597,13 @@ mod tests {
                     &[MetricValue::from(42u64)],
                 );
             } else {
-                let m = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(attrs());
-                let c = registry.register_metric_set::<SharedScopeControlMessagesMetrics>(attrs());
-                let f = registry.register_metric_set::<SharedScopeSenderFailuresMetrics>(attrs());
-                let q = registry.register_metric_set::<SharedScopeSenderQueueMetrics>(attrs());
+                let m =
+                    register_test_metric_set::<SharedScopeSenderMessagesMetrics>(&registry, attrs);
+                let c =
+                    register_test_metric_set::<SharedScopeControlMessagesMetrics>(&registry, attrs);
+                let f =
+                    register_test_metric_set::<SharedScopeSenderFailuresMetrics>(&registry, attrs);
+                let q = register_test_metric_set::<SharedScopeSenderQueueMetrics>(&registry, attrs);
                 registry.accumulate_metric_set_snapshot(
                     m.metric_set_key(),
                     0,
@@ -3772,7 +3728,7 @@ mod tests {
                     "channel_sender_messages_total{",
                     "} 52 1000",
                     &[
-                        r#"otel_scope_name="test.shared.channel""#,
+                        r#"otel_scope_name="test""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
@@ -3784,7 +3740,7 @@ mod tests {
                     "channel_sender_failures_total{",
                     "} 3 1000",
                     &[
-                        r#"otel_scope_name="test.shared.channel""#,
+                        r#"otel_scope_name="test""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
@@ -3796,7 +3752,7 @@ mod tests {
                     "channel_sender_queue_size_bytes{",
                     "} 512 1000",
                     &[
-                        r#"otel_scope_name="test.shared.channel""#,
+                        r#"otel_scope_name="test""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
@@ -3828,20 +3784,17 @@ mod tests {
     async fn get_metrics_aggregate_handler_covers_all_formats_and_reset() {
         let state = test_app_state();
         let registry = state.metrics_registry.clone();
-        let m1 = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "ch-1".to_string(),
-            },
+        let m1 = register_test_metric_set::<SharedScopeSenderMessagesMetrics>(
+            &registry,
+            &[("channel.id", "ch-1")],
         );
-        let f1 = registry.register_metric_set::<SharedScopeSenderFailuresMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "ch-1".to_string(),
-            },
+        let f1 = register_test_metric_set::<SharedScopeSenderFailuresMetrics>(
+            &registry,
+            &[("channel.id", "ch-1")],
         );
-        let q2 = registry.register_metric_set::<SharedScopeSenderQueueMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "ch-2".to_string(),
-            },
+        let q2 = register_test_metric_set::<SharedScopeSenderQueueMetrics>(
+            &registry,
+            &[("channel.id", "ch-2")],
         );
         registry.accumulate_metric_set_snapshot(m1.metric_set_key(), 0, &[MetricValue::from(7u64)]);
         registry.accumulate_metric_set_snapshot(f1.metric_set_key(), 0, &[MetricValue::from(2u64)]);
@@ -3969,19 +3922,11 @@ mod tests {
             .await
             .expect("prometheus body should collect");
         let prom_text = std::str::from_utf8(&prom_body).expect("prometheus should be utf-8");
+        assert!(prom_text.contains("channel_sender_failures_total{otel_scope_name=\"test\"} 2 "));
+        assert!(prom_text.contains("channel_sender_messages_total{otel_scope_name=\"test\"} 7 "));
         assert!(
-            prom_text.contains(
-                "channel_sender_failures_total{otel_scope_name=\"test.shared.channel\"} 2 "
-            )
+            prom_text.contains("channel_sender_queue_size_bytes{otel_scope_name=\"test\"} 256 ")
         );
-        assert!(
-            prom_text.contains(
-                "channel_sender_messages_total{otel_scope_name=\"test.shared.channel\"} 7 "
-            )
-        );
-        assert!(prom_text.contains(
-            "channel_sender_queue_size_bytes{otel_scope_name=\"test.shared.channel\"} 256 "
-        ));
 
         // Second scrape after reset returns empty output.
         let after_reset = get_metrics_aggregate(
@@ -4061,15 +4006,13 @@ mod tests {
 
         // Case 1: Basic + Normal downgrades to Basic summary.
         let registry = TelemetryRegistryHandle::new();
-        let basic = registry.register_metric_set::<SharedScopeDurationBasicMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-1".to_string(),
-            },
+        let basic = register_test_metric_set::<SharedScopeDurationBasicMetrics>(
+            &registry,
+            &[("channel.id", "exp-1")],
         );
-        let normal = registry.register_metric_set::<SharedScopeDurationNormalMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-1".to_string(),
-            },
+        let normal = register_test_metric_set::<SharedScopeDurationNormalMetrics>(
+            &registry,
+            &[("channel.id", "exp-1")],
         );
         registry.accumulate_metric_set_snapshot(
             basic.metric_set_key(),
@@ -4107,15 +4050,13 @@ mod tests {
 
         // Case 2: Normal + Detailed (both ExponentialHistogram metadata) also downgrades cleanly.
         let registry = TelemetryRegistryHandle::new();
-        let normal = registry.register_metric_set::<SharedScopeDurationNormalMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-2".to_string(),
-            },
+        let normal = register_test_metric_set::<SharedScopeDurationNormalMetrics>(
+            &registry,
+            &[("channel.id", "exp-2")],
         );
-        let detailed = registry.register_metric_set::<SharedScopeDurationDetailedMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-2".to_string(),
-            },
+        let detailed = register_test_metric_set::<SharedScopeDurationDetailedMetrics>(
+            &registry,
+            &[("channel.id", "exp-2")],
         );
         registry.accumulate_metric_set_snapshot(
             normal.metric_set_key(),
@@ -4142,15 +4083,13 @@ mod tests {
 
         // Case 3: Matching tiers (Normal + Normal) retain ExponentialHistogram buckets.
         let registry = TelemetryRegistryHandle::new();
-        let n1 = registry.register_metric_set::<SharedScopeDurationNormalMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-3".to_string(),
-            },
+        let n1 = register_test_metric_set::<SharedScopeDurationNormalMetrics>(
+            &registry,
+            &[("channel.id", "exp-3")],
         );
-        let n2 = registry.register_metric_set::<SharedScopeDurationNormalMetrics>(
-            SharedChannelScopeAttributes {
-                channel_id: "exp-3".to_string(),
-            },
+        let n2 = register_test_metric_set::<SharedScopeDurationNormalMetrics>(
+            &registry,
+            &[("channel.id", "exp-3")],
         );
         registry.accumulate_metric_set_snapshot(n1.metric_set_key(), 0, &[make_normal(&[2.0])]);
         registry.accumulate_metric_set_snapshot(n2.metric_set_key(), 0, &[make_normal(&[6.0])]);
@@ -4230,15 +4169,13 @@ mod tests {
         let run = |pdata_first: bool| {
             let registry = TelemetryRegistryHandle::new();
             if pdata_first {
-                let pdata = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(
-                    SharedChannelScopeAttributes {
-                        channel_id: "ch-1".to_string(),
-                    },
+                let pdata = register_test_metric_set::<SharedScopeSenderMessagesMetrics>(
+                    &registry,
+                    &[("channel.id", "ch-1")],
                 );
-                let ctrl = registry.register_metric_set::<SharedScopeControlMessagesMetrics>(
-                    SharedChannelScopeAttributes {
-                        channel_id: "ch-1".to_string(),
-                    },
+                let ctrl = register_test_metric_set::<SharedScopeControlMessagesMetrics>(
+                    &registry,
+                    &[("channel.id", "ch-1")],
                 );
                 registry.accumulate_metric_set_snapshot(
                     pdata.metric_set_key(),
@@ -4251,15 +4188,13 @@ mod tests {
                     &[MetricValue::from(2u64)],
                 );
             } else {
-                let ctrl = registry.register_metric_set::<SharedScopeControlMessagesMetrics>(
-                    SharedChannelScopeAttributes {
-                        channel_id: "ch-1".to_string(),
-                    },
+                let ctrl = register_test_metric_set::<SharedScopeControlMessagesMetrics>(
+                    &registry,
+                    &[("channel.id", "ch-1")],
                 );
-                let pdata = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(
-                    SharedChannelScopeAttributes {
-                        channel_id: "ch-1".to_string(),
-                    },
+                let pdata = register_test_metric_set::<SharedScopeSenderMessagesMetrics>(
+                    &registry,
+                    &[("channel.id", "ch-1")],
                 );
                 registry.accumulate_metric_set_snapshot(
                     ctrl.metric_set_key(),
@@ -4397,10 +4332,9 @@ mod tests {
         ] {
             let state = test_app_state();
             let registry = state.metrics_registry.clone();
-            let base = registry.register_metric_set::<ConflictBaseCounterMetrics>(
-                SharedChannelScopeAttributes {
-                    channel_id: "c-1".to_string(),
-                },
+            let base = register_test_metric_set::<ConflictBaseCounterMetrics>(
+                &registry,
+                &[("channel.id", "c-1")],
             );
             registry.accumulate_metric_set_snapshot(
                 base.metric_set_key(),
@@ -4410,10 +4344,9 @@ mod tests {
 
             match kind {
                 ConflictKind::Unit => {
-                    let other = registry.register_metric_set::<ConflictUnitMetrics>(
-                        SharedChannelScopeAttributes {
-                            channel_id: "c-1".to_string(),
-                        },
+                    let other = register_test_metric_set::<ConflictUnitMetrics>(
+                        &registry,
+                        &[("channel.id", "c-1")],
                     );
                     registry.accumulate_metric_set_snapshot(
                         other.metric_set_key(),
@@ -4422,10 +4355,9 @@ mod tests {
                     );
                 }
                 ConflictKind::Instrument => {
-                    let other = registry.register_metric_set::<ConflictInstrumentMetrics>(
-                        SharedChannelScopeAttributes {
-                            channel_id: "c-1".to_string(),
-                        },
+                    let other = register_test_metric_set::<ConflictInstrumentMetrics>(
+                        &registry,
+                        &[("channel.id", "c-1")],
                     );
                     registry.accumulate_metric_set_snapshot(
                         other.metric_set_key(),
@@ -4434,10 +4366,9 @@ mod tests {
                     );
                 }
                 ConflictKind::ValueType => {
-                    let other = registry.register_metric_set::<ConflictValueTypeMetrics>(
-                        SharedChannelScopeAttributes {
-                            channel_id: "c-1".to_string(),
-                        },
+                    let other = register_test_metric_set::<ConflictValueTypeMetrics>(
+                        &registry,
+                        &[("channel.id", "c-1")],
                     );
                     registry.accumulate_metric_set_snapshot(
                         other.metric_set_key(),
@@ -4446,10 +4377,9 @@ mod tests {
                     );
                 }
                 ConflictKind::ScalarVsDistribution => {
-                    let other = registry.register_metric_set::<ConflictDistributionMetrics>(
-                        SharedChannelScopeAttributes {
-                            channel_id: "c-1".to_string(),
-                        },
+                    let other = register_test_metric_set::<ConflictDistributionMetrics>(
+                        &registry,
+                        &[("channel.id", "c-1")],
                     );
                     let mut dist = Mmsc::default();
                     dist.record(1.25);
@@ -4504,20 +4434,18 @@ mod tests {
         // both the unrelated healthy scope and the conflicting scope intact.
         {
             let registry = TelemetryRegistryHandle::new();
-            let healthy = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(
-                SharedChannelScopeAttributes {
-                    channel_id: "ch-1".to_string(),
-                },
+            let healthy = register_test_metric_set::<SharedScopeSenderMessagesMetrics>(
+                &registry,
+                &[("channel.id", "ch-1")],
             );
-            let base = registry.register_metric_set::<ConflictBaseCounterMetrics>(
-                SharedChannelScopeAttributes {
-                    channel_id: "c-1".to_string(),
-                },
+            let base = register_test_metric_set::<ConflictBaseCounterMetrics>(
+                &registry,
+                &[("channel.id", "c-1")],
             );
-            let idle_conflict =
-                registry.register_metric_set::<ConflictUnitMetrics>(SharedChannelScopeAttributes {
-                    channel_id: "c-1".to_string(),
-                });
+            let idle_conflict = register_test_metric_set::<ConflictUnitMetrics>(
+                &registry,
+                &[("channel.id", "c-1")],
+            );
             registry.accumulate_metric_set_snapshot(
                 healthy.metric_set_key(),
                 0,
@@ -4572,20 +4500,18 @@ mod tests {
         // idle conflicting descriptor and verify strict linearizability each run.
         for _ in 0..64 {
             let registry = TelemetryRegistryHandle::new();
-            let healthy = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(
-                SharedChannelScopeAttributes {
-                    channel_id: "ch-1".to_string(),
-                },
+            let healthy = register_test_metric_set::<SharedScopeSenderMessagesMetrics>(
+                &registry,
+                &[("channel.id", "ch-1")],
             );
-            let base = registry.register_metric_set::<ConflictBaseCounterMetrics>(
-                SharedChannelScopeAttributes {
-                    channel_id: "c-1".to_string(),
-                },
+            let base = register_test_metric_set::<ConflictBaseCounterMetrics>(
+                &registry,
+                &[("channel.id", "c-1")],
             );
-            let idle_conflict =
-                registry.register_metric_set::<ConflictUnitMetrics>(SharedChannelScopeAttributes {
-                    channel_id: "c-1".to_string(),
-                });
+            let idle_conflict = register_test_metric_set::<ConflictUnitMetrics>(
+                &registry,
+                &[("channel.id", "c-1")],
+            );
             registry.accumulate_metric_set_snapshot(
                 healthy.metric_set_key(),
                 0,
@@ -4679,14 +4605,6 @@ mod tests {
         messages_total: Counter<u64>,
     }
 
-    #[attribute_set(scope, name = "test.label.collision")]
-    #[derive(Debug, Clone)]
-    struct CollidingLabelScopeAttributes {
-        /// Reserved scope key dropped during Prometheus sanitization
-        #[attribute_key = "name"]
-        name: String,
-    }
-
     #[metric_set(name = "dist.collision.scope")]
     #[derive(Debug, Default, Clone)]
     struct CollisionDistributionWithSiblingMetrics {
@@ -4716,13 +4634,13 @@ mod tests {
     async fn shared_scope_prometheus_series_collision_returns_conflict_and_preserves_reset_state() {
         let state = test_app_state();
         let registry = state.metrics_registry.clone();
-        let attrs = || SharedChannelScopeAttributes {
-            channel_id: "ch-1".to_string(),
-        };
+        let attrs = &[("channel.id", "ch-1")];
 
-        let healthy = registry.register_metric_set::<SharedScopeSenderMessagesMetrics>(attrs());
-        let plain = registry.register_metric_set::<CollisionMessagesMetrics>(attrs());
-        let with_total = registry.register_metric_set::<CollisionMessagesTotalMetrics>(attrs());
+        let healthy =
+            register_test_metric_set::<SharedScopeSenderMessagesMetrics>(&registry, attrs);
+        let plain = register_test_metric_set::<CollisionMessagesMetrics>(&registry, attrs);
+        let with_total =
+            register_test_metric_set::<CollisionMessagesTotalMetrics>(&registry, attrs);
 
         registry.accumulate_metric_set_snapshot(
             healthy.metric_set_key(),
@@ -4857,16 +4775,10 @@ mod tests {
     {
         let state = test_app_state();
         let registry = state.metrics_registry.clone();
-        let a = registry.register_metric_set::<CollisionMessagesMetrics>(
-            CollidingLabelScopeAttributes {
-                name: "alpha".to_string(),
-            },
-        );
-        let b = registry.register_metric_set::<CollisionMessagesMetrics>(
-            CollidingLabelScopeAttributes {
-                name: "beta".to_string(),
-            },
-        );
+        let a =
+            register_test_metric_set::<CollisionMessagesMetrics>(&registry, &[("name", "alpha")]);
+        let b =
+            register_test_metric_set::<CollisionMessagesMetrics>(&registry, &[("name", "beta")]);
         registry.accumulate_metric_set_snapshot(a.metric_set_key(), 0, &[MetricValue::from(11u64)]);
         registry.accumulate_metric_set_snapshot(b.metric_set_key(), 0, &[MetricValue::from(29u64)]);
 
@@ -4889,7 +4801,7 @@ mod tests {
         assert_eq!(compact.metric_sets.len(), 2);
 
         // Prometheus drops reserved `otel_scope_name` attribute collision, causing both
-        // groups to emit `collision_scope_messages_total{otel_scope_name="test.label.collision"}`.
+        // groups to emit `collision_scope_messages_total{otel_scope_name="test"}`.
         let err = get_metrics_aggregate(
             State(state),
             Query(AggregateQuery {
@@ -4902,9 +4814,8 @@ mod tests {
         .expect_err("cross-group exported series collision should fail with 409");
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert!(
-            err.1.contains(
-                "collision_scope_messages_total{otel_scope_name=\"test.label.collision\"}"
-            ),
+            err.1
+                .contains("collision_scope_messages_total{otel_scope_name=\"test\"}"),
             "conflict error should report colliding exported series, got: {}",
             err.1
         );
@@ -4927,13 +4838,12 @@ mod tests {
     async fn aggregate_prometheus_distribution_submetric_collision_respects_empty_distributions() {
         let state = test_app_state();
         let registry = state.metrics_registry.clone();
-        let attrs = || SharedChannelScopeAttributes {
-            channel_id: "d-1".to_string(),
-        };
+        let attrs = &[("channel.id", "d-1")];
 
         let dist_set =
-            registry.register_metric_set::<CollisionDistributionWithSiblingMetrics>(attrs());
-        let gauge_set = registry.register_metric_set::<CollisionDurationMinGaugeMetrics>(attrs());
+            register_test_metric_set::<CollisionDistributionWithSiblingMetrics>(&registry, attrs);
+        let gauge_set =
+            register_test_metric_set::<CollisionDurationMinGaugeMetrics>(&registry, attrs);
 
         // Bucket is active due to `events`, while `duration` has zero observations.
         registry.accumulate_metric_set_snapshot(
@@ -5010,12 +4920,10 @@ mod tests {
 
         for _ in 0..64 {
             let registry = TelemetryRegistryHandle::new();
-            let attrs = || SharedChannelScopeAttributes {
-                channel_id: "ch-1".to_string(),
-            };
-            let plain = registry.register_metric_set::<CollisionMessagesMetrics>(attrs());
+            let attrs = &[("channel.id", "ch-1")];
+            let plain = register_test_metric_set::<CollisionMessagesMetrics>(&registry, attrs);
             let idle_colliding =
-                registry.register_metric_set::<CollisionMessagesTotalMetrics>(attrs());
+                register_test_metric_set::<CollisionMessagesTotalMetrics>(&registry, attrs);
             registry.accumulate_metric_set_snapshot(
                 plain.metric_set_key(),
                 0,
@@ -5795,15 +5703,6 @@ mod tests {
         ],
     };
 
-    static E2E_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-        name: "http_attrs",
-        fields: &[AttributeField {
-            key: "http.method",
-            r#type: AttributeValueType::String,
-            brief: "HTTP method",
-        }],
-    };
-
     impl MetricSetHandler for E2eMetricSet {
         fn descriptor(&self) -> &'static MetricsDescriptor {
             &E2E_METRICS_DESCRIPTOR
@@ -5822,33 +5721,16 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct E2eAttributeSet {
-        values: Vec<AttributeValue>,
-    }
-
-    impl AttributeSetHandler for E2eAttributeSet {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            &E2E_ATTRIBUTES_DESCRIPTOR
-        }
-
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.values)
-        }
-    }
-
     /// Scenario: compact JSON requests retain an unobserved all-zero metric set.
     /// Guarantees: `keep_all_zeroes` is honored with and without resetting metrics.
     #[tokio::test]
     async fn metrics_handler_compact_json_honors_keep_all_zeroes() {
         for reset in [false, true] {
             let state = test_app_state();
-            let _metric_set =
-                state
-                    .metrics_registry
-                    .register_metric_set::<E2eMetricSet>(E2eAttributeSet {
-                        values: vec![AttributeValue::String("GET".to_string())],
-                    });
+            let _metric_set = register_test_metric_set::<E2eMetricSet>(
+                &state.metrics_registry,
+                &[("http.method", "GET")],
+            );
 
             let response = get_metrics(
                 State(state),
@@ -5880,13 +5762,6 @@ mod tests {
                 ])
             );
         }
-    }
-
-    #[attribute_set(scope, name = "test.prometheus.scope")]
-    #[derive(Debug, Clone)]
-    struct PrometheusScopeAttributes {
-        #[attribute_key = "foo"]
-        foo: String,
     }
 
     #[derive(Debug, Clone, Copy, AttributeEnum)]
@@ -5921,10 +5796,8 @@ mod tests {
         let registry = TelemetryRegistryHandle::new();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
         let mut metrics = registry
-            .register_metric_set_with_measurement_attributes::<DatapointSignalMetrics>(
-                PrometheusScopeAttributes {
-                    foo: "scope".to_string(),
-                },
+            .register_metric_set_with_measurement_attributes_for_entity::<DatapointSignalMetrics>(
+                register_test_entity(&registry, &[("foo", "scope")]),
             );
         metrics
             .with(DatapointSignalAttributes {
@@ -5994,10 +5867,8 @@ mod tests {
         let registry = state.metrics_registry.clone();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(1);
         let mut metrics = registry
-            .register_metric_set_with_measurement_attributes::<DatapointSignalMetrics>(
-                PrometheusScopeAttributes {
-                    foo: "scope".to_string(),
-                },
+            .register_metric_set_with_measurement_attributes_for_entity::<DatapointSignalMetrics>(
+                register_test_entity(&registry, &[("foo", "scope")]),
             );
         metrics
             .with(DatapointSignalAttributes {
@@ -6059,10 +5930,8 @@ mod tests {
         let registry = state.metrics_registry.clone();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(1);
         let mut metrics = registry
-            .register_metric_set_with_measurement_attributes::<DatapointSignalMetrics>(
-                PrometheusScopeAttributes {
-                    foo: "scope".to_string(),
-                },
+            .register_metric_set_with_measurement_attributes_for_entity::<DatapointSignalMetrics>(
+                register_test_entity(&registry, &[("foo", "scope")]),
             );
         metrics
             .with(DatapointSignalAttributes {
@@ -6173,9 +6042,8 @@ mod tests {
         let registry = TelemetryRegistryHandle::new();
 
         // Register a metric set with attributes
-        let metric_set = registry.register_metric_set::<E2eMetricSet>(E2eAttributeSet {
-            values: vec![AttributeValue::String("GET".to_string())],
-        });
+        let metric_set =
+            register_test_metric_set::<E2eMetricSet>(&registry, &[("http.method", "GET")]);
 
         // Accumulate some metric values
         registry.accumulate_metric_set_snapshot(
@@ -6240,7 +6108,7 @@ mod tests {
                 "http_server_http_requests_total{",
                 "} 42 1000",
                 &[
-                    r#"otel_scope_name="http_attrs""#,
+                    r#"otel_scope_name="test""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6273,7 +6141,7 @@ mod tests {
                 "http_server_http_request_duration_seconds_total{",
                 "} 1.25 1000",
                 &[
-                    r#"otel_scope_name="http_attrs""#,
+                    r#"otel_scope_name="test""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6299,7 +6167,7 @@ mod tests {
                 "http_server_memory_usage_bytes{",
                 "} 1024 1000",
                 &[
-                    r#"otel_scope_name="http_attrs""#,
+                    r#"otel_scope_name="test""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6309,7 +6177,7 @@ mod tests {
         // --- Validate labels ---
         assert!(!output.contains("set=\""), "should not use old 'set' label");
         assert!(
-            output.contains("otel_scope_name=\"http_attrs\""),
+            output.contains("otel_scope_name=\"test\""),
             "should use otel_scope_name label"
         );
         assert!(
@@ -6333,12 +6201,8 @@ mod tests {
 
         // Register two entities sharing the same metric set (simulates
         // multiple pipeline-thread cores).
-        let ms1 = registry.register_metric_set::<E2eMetricSet>(E2eAttributeSet {
-            values: vec![AttributeValue::String("core_0".to_string())],
-        });
-        let ms2 = registry.register_metric_set::<E2eMetricSet>(E2eAttributeSet {
-            values: vec![AttributeValue::String("core_1".to_string())],
-        });
+        let ms1 = register_test_metric_set::<E2eMetricSet>(&registry, &[("http.method", "core_0")]);
+        let ms2 = register_test_metric_set::<E2eMetricSet>(&registry, &[("http.method", "core_1")]);
 
         registry.accumulate_metric_set_snapshot(
             ms1.metric_set_key(),
@@ -6419,13 +6283,6 @@ mod tests {
         );
     }
 
-    #[attribute_set(scope, name = "test.line_protocol.scope")]
-    #[derive(Debug, Clone)]
-    struct LineProtocolAuthScopeAttributes {
-        #[attribute_key = "pipeline_extension.id"]
-        extension_id: String,
-    }
-
     #[attribute_set(item, registration)]
     #[derive(Debug, Clone)]
     struct LineProtocolAuthRegistrationAttributes {
@@ -6464,10 +6321,8 @@ mod tests {
         let registry = state.metrics_registry.clone();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
         let mut metrics = registry
-            .register_metric_set_with_registration_and_measurement_attributes::<LineProtocolAuthMetrics>(
-                LineProtocolAuthScopeAttributes {
-                    extension_id: "primary_auth".to_string(),
-                },
+            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<LineProtocolAuthMetrics>(
+                register_test_entity(&registry, &[("pipeline_extension.id", "primary_auth")]),
                 &LineProtocolAuthRegistrationAttributes {
                     extension_type: "urn:otel:extension:test_auth".to_string(),
                 },
@@ -6602,22 +6457,6 @@ mod tests {
         );
     }
 
-    #[attribute_set(scope, name = "test.lp.collision.scope")]
-    #[derive(Debug, Clone)]
-    struct LineProtocolCollisionScopeAttributes {
-        #[attribute_key = "shared.key"]
-        shared_key: String,
-    }
-
-    #[attribute_set(scope, name = "test.lp.collision.nested_scope")]
-    #[derive(Debug, Clone)]
-    struct LineProtocolPrefixedCollisionScopeAttributes {
-        #[attribute_key = "shared.key"]
-        shared_key: String,
-        #[attribute_key = "otel_scope_shared.key"]
-        otel_scope_shared_key: String,
-    }
-
     #[derive(Debug, Clone, Copy, AttributeEnum)]
     enum LineProtocolCollisionValue {
         Same,
@@ -6642,17 +6481,18 @@ mod tests {
         count: Counter<u64>,
     }
 
+    /// Scenario: two entities have a metric whose item attribute repeats a scope attribute.
+    /// Guarantees: line protocol keeps both values, so the two series stay distinct.
     #[tokio::test]
     async fn metrics_handler_line_protocol_preserves_colliding_scope_and_item_attributes() {
         let state = test_app_state();
         let registry = state.metrics_registry.clone();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(4);
 
-        let mut metrics_a = registry
-            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
-                LineProtocolCollisionScopeAttributes {
-                    shared_key: "A".to_string(),
-                },
+        let mut metrics_a =
+            register_measurement_metric_set_without_debug_checks::<LineProtocolCollisionMetrics>(
+                &registry,
+                register_test_entity(&registry, &[("shared.key", "A")]),
             );
         metrics_a
             .with(LineProtocolCollisionItemAttributes {
@@ -6661,11 +6501,10 @@ mod tests {
             .count
             .add(2);
 
-        let mut metrics_b = registry
-            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
-                LineProtocolCollisionScopeAttributes {
-                    shared_key: "B".to_string(),
-                },
+        let mut metrics_b =
+            register_measurement_metric_set_without_debug_checks::<LineProtocolCollisionMetrics>(
+                &registry,
+                register_test_entity(&registry, &[("shared.key", "B")]),
             );
         metrics_b
             .with(LineProtocolCollisionItemAttributes {
@@ -6746,17 +6585,23 @@ mod tests {
         }
     }
 
+    /// Scenario: a scope attribute repeats an item key, and its replacement key is taken too.
+    /// Guarantees: line protocol keeps all three tags under distinct keys.
     #[test]
     fn format_line_protocol_disambiguates_existing_otel_scope_tag_on_collision() {
         let registry = TelemetryRegistryHandle::new();
         let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(2);
 
-        let mut metrics = registry
-            .register_metric_set_with_measurement_attributes::<LineProtocolCollisionMetrics>(
-                LineProtocolPrefixedCollisionScopeAttributes {
-                    shared_key: "A".to_string(),
-                    otel_scope_shared_key: "preexisting".to_string(),
-                },
+        let mut metrics =
+            register_measurement_metric_set_without_debug_checks::<LineProtocolCollisionMetrics>(
+                &registry,
+                register_test_entity(
+                    &registry,
+                    &[
+                        ("shared.key", "A"),
+                        ("otel_scope_shared.key", "preexisting"),
+                    ],
+                ),
             );
         metrics
             .with(LineProtocolCollisionItemAttributes {

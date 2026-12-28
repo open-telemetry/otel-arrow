@@ -132,7 +132,7 @@ impl CapturedAttributes {
     }
 
     /// Adds the attributes of a set. Repeated keys are kept, and are rejected when a
-    /// metric set is registered on a typed entity.
+    /// metric set is registered.
     #[must_use]
     pub fn with(mut self, attrs: &dyn AttributeSetHandler) -> Self {
         self.0.extend(
@@ -146,20 +146,11 @@ impl CapturedAttributes {
 
 /// Compile-time key schema for an [`AttributeSetHandler`].
 ///
-/// Generated implementations preserve composed attribute sets so metric-set
-/// macros can validate item attribute keys without a runtime registration
-/// path.
+/// Metric-set macros use it to validate item attribute keys without a runtime
+/// registration path.
 pub trait AttributeSetKeySchema {
-    /// Keys declared directly by this attribute set or by its composed sets.
-    const KEY_SCHEMA: &'static [AttributeKeySchema];
-}
-
-/// One node in an [`AttributeSetKeySchema`].
-pub enum AttributeKeySchema {
-    /// A key declared directly on an attribute set.
-    Key(&'static str),
-    /// The key schema of a composed attribute set.
-    Composed(&'static [AttributeKeySchema]),
+    /// The keys of this attribute set.
+    const KEY_SCHEMA: &'static [&'static str];
 }
 
 /// Checks for an overlapping registration and measurement attribute key.
@@ -169,26 +160,20 @@ pub enum AttributeKeySchema {
 #[doc(hidden)]
 #[must_use]
 pub const fn has_item_attribute_key_collision(
-    registration_schema: &[AttributeKeySchema],
+    registration_schema: &[&str],
     measurement: &[MeasurementAttributeDescriptor],
 ) -> bool {
     let mut index = 0;
     while index < registration_schema.len() {
-        match registration_schema[index] {
-            AttributeKeySchema::Key(registration_key) => {
-                let mut measurement_index = 0;
-                while measurement_index < measurement.len() {
-                    if str_eq(registration_key, measurement[measurement_index].key) {
-                        return true;
-                    }
-                    measurement_index += 1;
-                }
+        let mut measurement_index = 0;
+        while measurement_index < measurement.len() {
+            if str_eq(
+                registration_schema[index],
+                measurement[measurement_index].key,
+            ) {
+                return true;
             }
-            AttributeKeySchema::Composed(schema) => {
-                if has_item_attribute_key_collision(schema, measurement) {
-                    return true;
-                }
-            }
+            measurement_index += 1;
         }
         index += 1;
     }
@@ -328,23 +313,6 @@ mod tests {
         count: u64,
     }
 
-    #[derive(otel_arrow_dfe_telemetry_macros::AttributeSetHandler)]
-    #[attributes(name = "composed.snapshot")]
-    struct ComposedSnapshotAttributes {
-        active: bool,
-        #[compose]
-        first: SnapshotAttributes,
-        #[compose]
-        second: SnapshotAttributes,
-    }
-
-    #[derive(otel_arrow_dfe_telemetry_macros::AttributeSetHandler)]
-    #[attributes(name = "nested.snapshot")]
-    struct NestedSnapshotAttributes {
-        #[compose]
-        inner: ComposedSnapshotAttributes,
-    }
-
     struct StoredAttributes(Vec<AttributeValue>);
 
     impl AttributeSetHandler for StoredAttributes {
@@ -362,10 +330,6 @@ mod tests {
         fn attribute_values(&self) -> Cow<'_, [AttributeValue]> {
             Cow::Borrowed(&self.0)
         }
-    }
-
-    impl AttributeSetKeySchema for StoredAttributes {
-        const KEY_SCHEMA: &'static [AttributeKeySchema] = &[AttributeKeySchema::Key("label")];
     }
 
     /// Scenario: two instances of one derived type produce values while earlier slices are live.
@@ -439,115 +403,6 @@ mod tests {
         assert!(second_iter.next().is_none());
     }
 
-    /// Scenario: nested composition contains two fields of the same derived type.
-    /// Guarantees: local-first order and both sibling values survive repeated composed calls.
-    #[test]
-    fn composed_attribute_snapshots_are_independent() {
-        let make = |count| NestedSnapshotAttributes {
-            inner: ComposedSnapshotAttributes {
-                active: true,
-                first: SnapshotAttributes {
-                    label: "left".into(),
-                    count,
-                },
-                second: SnapshotAttributes {
-                    label: "right".into(),
-                    count: count + 1,
-                },
-            },
-        };
-        let first = make(10);
-        let second = make(20);
-        assert!(std::ptr::eq(first.descriptor(), second.descriptor()));
-        assert_eq!(
-            first
-                .descriptor()
-                .fields
-                .iter()
-                .map(|field| field.key)
-                .collect::<Vec<_>>(),
-            ["active", "label", "count", "label", "count"]
-        );
-        let snapshot = first.attribute_values();
-        let retained = snapshot.as_ref();
-        let mut iter = first.iter_attributes();
-        let first_item = iter.next().unwrap();
-        let other_snapshot = second.attribute_values();
-        let other_items: Vec<_> = second.iter_attributes().collect();
-        let expected = [
-            AttributeValue::Boolean(true),
-            AttributeValue::String("left".into()),
-            AttributeValue::UInt(10),
-            AttributeValue::String("right".into()),
-            AttributeValue::UInt(11),
-        ];
-        assert_eq!(retained, &expected);
-        assert_eq!(first_item.1.as_ref(), &expected[0]);
-        let remaining: Vec<_> = iter.map(|(key, value)| (key, value.into_owned())).collect();
-        assert_eq!(
-            remaining,
-            vec![
-                ("label", expected[1].clone()),
-                ("count", expected[2].clone()),
-                ("label", expected[3].clone()),
-                ("count", expected[4].clone()),
-            ]
-        );
-        assert_eq!(other_snapshot[2], AttributeValue::UInt(20));
-        assert_eq!(other_items[4].1.as_ref(), &AttributeValue::UInt(21));
-    }
-
-    /// Scenario: composition combines a borrowed child and an owned child after local fields.
-    /// Guarantees: snapshots retain ordered values independently of subsequent child mutations.
-    #[test]
-    fn composed_attribute_snapshots_mix_borrowed_and_owned_children() {
-        #[derive(otel_arrow_dfe_telemetry_macros::AttributeSetHandler)]
-        #[attributes(name = "mixed.snapshot")]
-        struct MixedAttributes {
-            active: bool,
-            #[compose]
-            stored: StoredAttributes,
-            #[compose]
-            generated: SnapshotAttributes,
-        }
-
-        let mut attrs = MixedAttributes {
-            active: true,
-            stored: StoredAttributes(vec![AttributeValue::String("stored".into())]),
-            generated: SnapshotAttributes {
-                label: "generated".into(),
-                count: 7,
-            },
-        };
-        let snapshot = attrs.attribute_values().into_owned();
-        let items: Vec<_> = attrs
-            .iter_attributes()
-            .map(|(key, value)| (key, value.into_owned()))
-            .collect();
-        attrs.stored.0[0] = AttributeValue::String("changed stored".into());
-        attrs.generated.label = "changed generated".into();
-        let updated = attrs.attribute_values();
-        let expected = vec![
-            AttributeValue::Boolean(true),
-            AttributeValue::String("stored".into()),
-            AttributeValue::String("generated".into()),
-            AttributeValue::UInt(7),
-        ];
-        assert_eq!(snapshot, expected);
-        assert_eq!(
-            items,
-            ["active", "label", "label", "count"]
-                .into_iter()
-                .zip(expected)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(updated[1], AttributeValue::String("changed stored".into()));
-        assert_eq!(
-            updated[2],
-            AttributeValue::String("changed generated".into())
-        );
-    }
-
     /// Scenario: a stored attribute set exposes a string through the trait-object iterator.
     /// Guarantees: iteration borrows existing storage without cloning or allocating a snapshot.
     #[test]
@@ -586,10 +441,7 @@ mod tests {
     /// Guarantees: only overlapping keys are identified as collisions.
     #[test]
     fn item_attribute_key_collision_detection() {
-        const STATIC: &[AttributeKeySchema] = &[
-            AttributeKeySchema::Key("signal"),
-            AttributeKeySchema::Composed(&[AttributeKeySchema::Key("component")]),
-        ];
+        const STATIC: &[&str] = &["signal", "component"];
         const MEASUREMENT_WITH_COLLISION: &[MeasurementAttributeDescriptor] =
             &[MeasurementAttributeDescriptor {
                 key: "component",

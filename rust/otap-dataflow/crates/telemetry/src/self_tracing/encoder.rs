@@ -900,10 +900,10 @@ mod tests {
     use super::*;
     use crate::__log_record_impl;
     use crate::LogContext;
-    use crate::attributes::AttributeSetHandler;
-    use crate::descriptor::{AttributeField, AttributeValueType, AttributesDescriptor};
+    use crate::entity::ScopeAttribute;
     use crate::self_tracing::encoder::DirectFieldVisitor;
     use crate::self_tracing::format_log_record_to_string;
+    use crate::testing::TestEntity;
     use otel_arrow_dfe_pdata::otlp::common::{BoundedBuf, StackProtoBuffer};
     use otel_arrow_dfe_pdata::proto::consts::wire_types;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceRequest;
@@ -921,45 +921,17 @@ mod tests {
     use tracing::Level;
     use tracing::field::Visit;
 
-    static TEST_SCOPE_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-        name: "TestScope",
-        fields: &[
-            AttributeField {
-                key: "pipeline.name",
-                r#type: AttributeValueType::String,
-                brief: "Pipeline name",
-            },
-            AttributeField {
-                key: "cpu.id",
-                r#type: AttributeValueType::Int,
-                brief: "CPU ID",
-            },
-        ],
-    };
-
-    /// Mock attribute set for testing scope attributes.
-    #[derive(Debug)]
-    struct TestScopeAttributes {
-        values: Vec<AttributeValue>,
-    }
-
-    impl TestScopeAttributes {
-        fn new(name: &str, id: i64) -> Self {
-            Self {
-                // Note: order matches the AttributeFields.
-                values: vec![AttributeValue::String(name.into()), AttributeValue::Int(id)],
-            }
-        }
-    }
-
-    impl AttributeSetHandler for TestScopeAttributes {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            &TEST_SCOPE_ATTRIBUTES_DESCRIPTOR
-        }
-
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.values)
-        }
+    fn register_pipeline(registry: &TelemetryRegistryHandle, name: &str, cpu: i64) -> EntityKey {
+        let scope = [
+            ("pipeline.name", AttributeValue::String(name.into())),
+            ("cpu.id", AttributeValue::Int(cpu)),
+        ]
+        .map(|(key, value)| ScopeAttribute {
+            key,
+            brief: "",
+            value,
+        });
+        registry.register_entity(TestEntity {}, &scope)
     }
 
     /// Scenario: configured scalar and array resource attributes are encoded directly.
@@ -1053,7 +1025,7 @@ mod tests {
     #[test]
     fn encode_export_logs_request_with_scope_attributes() {
         let registry = TelemetryRegistryHandle::new();
-        let entity_key = registry.register_entity(TestScopeAttributes::new("my-pipeline", 3));
+        let entity_key = register_pipeline(&registry, "my-pipeline", 3);
         let mut scope_cache = ScopeToBytesMap::new(registry.clone());
 
         // Use the macro to create a LogRecord, then override context with entity
@@ -1132,7 +1104,7 @@ mod tests {
     #[test]
     fn encode_export_logs_request_with_unregistered_entity() {
         let registry = TelemetryRegistryHandle::new();
-        let entity_key = registry.register_entity(TestScopeAttributes::new("removed", 1));
+        let entity_key = register_pipeline(&registry, "removed", 1);
         assert!(registry.unregister_entity(entity_key));
         let mut scope_cache = ScopeToBytesMap::new(registry);
         let record = __log_record_impl!(Level::INFO, "test.unregistered.entity")
@@ -1195,8 +1167,8 @@ mod tests {
         }
 
         let registry = TelemetryRegistryHandle::new();
-        let key_a = registry.register_entity(TestScopeAttributes::new("pipeline-a", 1));
-        let key_b = registry.register_entity(TestScopeAttributes::new("pipeline-b", 2));
+        let key_a = register_pipeline(&registry, "pipeline-a", 1);
+        let key_b = register_pipeline(&registry, "pipeline-b", 2);
         let mut scope_cache = ScopeToBytesMap::new(registry);
         let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         let mut events = vec![
@@ -1239,41 +1211,6 @@ mod tests {
         assert_scope(scope_logs, "pipeline-a", 1, ["test.batch.a"]);
     }
 
-    // --- Test infrastructure for Map (kvlist) scope attributes ---
-
-    static TEST_MAP_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-        name: "TestMap",
-        fields: &[AttributeField {
-            key: "custom",
-            r#type: AttributeValueType::Map,
-            brief: "Custom user-defined attributes",
-        }],
-    };
-
-    /// A single "custom" field of type Map, like the user-defined attributes of a node scope.
-    #[derive(Debug)]
-    struct TestMapAttributes {
-        values: Vec<AttributeValue>,
-    }
-
-    impl TestMapAttributes {
-        fn new(map: BTreeMap<String, AttributeValue>) -> Self {
-            Self {
-                values: vec![AttributeValue::Map(map)],
-            }
-        }
-    }
-
-    impl AttributeSetHandler for TestMapAttributes {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            &TEST_MAP_ATTRIBUTES_DESCRIPTOR
-        }
-
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.values)
-        }
-    }
-
     /// Scenario: a registered scope attribute contains a map.
     /// Guarantees: the map is encoded as an OTLP kvlist with all entries preserved.
     #[test]
@@ -1287,7 +1224,14 @@ mod tests {
             AttributeValue::String("us-east-1".into()),
         );
 
-        let entity_key = registry.register_entity(TestMapAttributes::new(custom_map));
+        let entity_key = registry.register_entity(
+            TestEntity {},
+            &[ScopeAttribute {
+                key: "custom",
+                brief: "",
+                value: AttributeValue::Map(custom_map),
+            }],
+        );
         let mut scope_cache = ScopeToBytesMap::new(registry.clone());
 
         let record = __log_record_impl!(Level::INFO, "test.map.encoding")

@@ -28,7 +28,7 @@ pub(crate) fn routes() -> Router<AppState> {
 
 async fn list_entities(State(state): State<AppState>) -> Response {
     // The registry is only locked to copy a pointer to each entity.
-    entities_response(state.metrics_registry.typed_entities())
+    entities_response(state.metrics_registry.entities())
 }
 
 /// The entities are serialized while the response is sent, so it is never in memory as a
@@ -165,24 +165,24 @@ mod tests {
     #[tokio::test]
     async fn returns_one_line_of_json_per_entity() {
         let registry = TelemetryRegistryHandle::new();
-        let engine = registry.register_typed_entity(Engine {}, &[]);
-        let numa_node = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
-        let core = registry.register_typed_entity(Core { id: 3, numa_node }, &[]);
-        let pipeline_group = registry.register_typed_entity(
+        let engine = registry.register_entity(Engine {}, &[]);
+        let numa_node = registry.register_entity(NumaNode { id: 0 }, &[]);
+        let core = registry.register_entity(Core { id: 3, numa_node }, &[]);
+        let pipeline_group = registry.register_entity(
             PipelineGroup {
                 id: "default".into(),
                 engine,
             },
             &[],
         );
-        let pipeline = registry.register_typed_entity(
+        let pipeline = registry.register_entity(
             Pipeline {
                 id: "main".into(),
                 pipeline_group,
             },
             &[],
         );
-        let pipeline_instance = registry.register_typed_entity(
+        let pipeline_instance = registry.register_entity(
             PipelineInstance {
                 deployment_generation: 2,
                 pipeline,
@@ -190,7 +190,7 @@ mod tests {
             },
             &[],
         );
-        let node = registry.register_typed_entity(
+        let node = registry.register_entity(
             Node {
                 id: "recv".into(),
                 urn: "urn:otel:receiver:otlp".into(),
@@ -199,7 +199,7 @@ mod tests {
             },
             &[],
         );
-        let sample = registry.register_typed_entity(
+        let sample = registry.register_entity(
             Sample {
                 signed: -1,
                 ratio: 0.5,
@@ -210,7 +210,7 @@ mod tests {
             &[],
         );
 
-        let response = entities_response(registry.typed_entities());
+        let response = entities_response(registry.entities());
 
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
@@ -278,10 +278,10 @@ mod tests {
         let registry = TelemetryRegistryHandle::new();
         let count: u32 = 1_000;
         for id in 0..count {
-            let _ = registry.register_typed_entity(NumaNode { id }, &[]);
+            let _ = registry.register_entity(NumaNode { id }, &[]);
         }
 
-        let chunks: Vec<_> = chunks(registry.typed_entities())
+        let chunks: Vec<_> = chunks(registry.entities())
             .collect::<Result<_, _>>()
             .expect("entities should serialize");
 

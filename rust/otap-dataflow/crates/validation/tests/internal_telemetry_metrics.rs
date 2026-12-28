@@ -34,8 +34,9 @@ use otel_arrow_dfe_pdata_codec::PdataEncoding;
 use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+use otel_arrow_dfe_telemetry::testing::register_test_metric_set;
 use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
-use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
+use otel_arrow_dfe_telemetry_macros::metric_set;
 use parking_lot::Mutex;
 use prost::Message as _;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -118,14 +119,6 @@ struct TestMetrics {
     emitted: Counter<u64>,
 }
 
-#[attribute_set(scope, name = "test.its.pipeline.attrs")]
-#[derive(Debug, Clone)]
-struct TestAttributes {
-    /// Test route used to select one metric-set entity.
-    #[attribute_key = "test.route"]
-    route: String,
-}
-
 fn decode_test_metrics(bytes: &[u8]) -> ((String, String, i64), i64) {
     let request = ExportMetricsServiceRequest::decode(bytes).expect("valid OTLP metrics request");
     let mut viewed = None;
@@ -135,7 +128,7 @@ fn decode_test_metrics(bytes: &[u8]) -> ((String, String, i64), i64) {
             let Some(scope) = scope_metrics.scope else {
                 continue;
             };
-            if scope.name != "test.its.pipeline.attrs" {
+            if scope.name != "test" {
                 continue;
             }
             for metric in scope_metrics.metrics {
@@ -264,9 +257,8 @@ groups: {{}}
 
     // Exercise the real hot metric set -> reporter -> collector path rather
     // than inserting values directly into the registry.
-    let mut selected_metric_set = registry.register_metric_set::<TestMetrics>(TestAttributes {
-        route: "selected".to_owned(),
-    });
+    let mut selected_metric_set =
+        register_test_metric_set::<TestMetrics>(&registry, &[("test.route", "selected")]);
     selected_metric_set.emitted.add(3);
     telemetry_system
         .reporter()
@@ -277,9 +269,8 @@ groups: {{}}
         0,
         "successful report resets the hot set"
     );
-    let mut unselected_metric_set = registry.register_metric_set::<TestMetrics>(TestAttributes {
-        route: "unselected".to_owned(),
-    });
+    let mut unselected_metric_set =
+        register_test_metric_set::<TestMetrics>(&registry, &[("test.route", "unselected")]);
     unselected_metric_set.emitted.add(5);
     telemetry_system
         .reporter()

@@ -16,9 +16,8 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprArray, ExprLit, ExprMacro, ExprReference, ExprStruct, FieldValue,
-    GenericArgument, Item, ItemConst, ItemEnum, ItemImpl, ItemStatic, ItemStruct, Lit, Meta,
-    PathArguments, Token, Type,
+    Attribute, Expr, ExprLit, ExprMacro, GenericArgument, Item, ItemConst, ItemEnum, ItemImpl,
+    ItemStruct, Lit, Meta, PathArguments, Token, Type,
 };
 
 const SEMCONV_DIR: &str = "semconv";
@@ -111,10 +110,6 @@ struct Inventory {
     constants: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
     event_wrappers: BTreeMap<String, TokenStream>,
-    #[serde(skip)]
-    manual_descriptors: BTreeMap<String, AttributeSetDefinition>,
-    #[serde(skip)]
-    manual_handlers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,7 +279,6 @@ impl Inventory {
             }
         }
 
-        inventory.finish_manual_attribute_sets();
         inventory.validate_composition()?;
         inventory.drop_unregistered_entities();
         Ok(inventory)
@@ -550,10 +544,6 @@ impl Inventory {
                 self.scan_attribute_set(item_struct, package, source, guards)?;
                 self.scan_entity(item_struct, package, source, guards)?;
             }
-            Item::Static(item_static) => {
-                self.scan_attribute_descriptor(item_static, package, source, guards)?;
-            }
-            Item::Impl(item_impl) => self.scan_attribute_handler(item_impl),
             _ => {}
         }
         Ok(())
@@ -675,16 +665,11 @@ impl Inventory {
         source: &str,
         guards: &[String],
     ) -> Result<()> {
-        let Some(attr) = find_attr(&item.attrs, "attribute_set") else {
+        if find_attr(&item.attrs, "attribute_set").is_none() {
             return Ok(());
-        };
-        let explicit_descriptor = optional_name_value(attr, "name")?;
-        let inventory_key = explicit_descriptor.as_ref().map_or_else(
-            || format!("{package}:{source}:{}", item.ident),
-            |_| item.ident.to_string(),
-        );
-        let descriptor = explicit_descriptor
-            .unwrap_or_else(|| format!("{}.item", to_snake_case(&item.ident.to_string())));
+        }
+        let inventory_key = format!("{package}:{source}:{}", item.ident);
+        let descriptor = format!("{}.item", to_snake_case(&item.ident.to_string()));
         let fields = match &item.fields {
             syn::Fields::Named(fields) => &fields.named,
             syn::Fields::Unit => {
@@ -721,10 +706,6 @@ impl Inventory {
                 .as_ref()
                 .ok_or_else(|| anyhow!("attribute field must be named"))?
                 .to_string();
-            if find_attr(&field.attrs, "compose").is_some() {
-                definition.composes.push(type_name(&field.ty)?);
-                continue;
-            }
             let key = find_attr(&field.attrs, "attribute_key")
                 .map(parse_attribute_key)
                 .transpose()?
@@ -844,83 +825,12 @@ impl Inventory {
         });
     }
 
-    fn scan_attribute_descriptor(
-        &mut self,
-        item: &ItemStatic,
-        package: &str,
-        source: &str,
-        guards: &[String],
-    ) -> Result<()> {
-        if type_name(&item.ty).ok().as_deref() != Some("AttributesDescriptor") {
-            return Ok(());
-        }
-        let Expr::Struct(expr) = item.expr.as_ref() else {
-            return Ok(());
-        };
-        let mut descriptor = parse_manual_descriptor(expr)?;
-        descriptor.package = package.to_owned();
-        descriptor.source = source.to_owned();
-        descriptor.availability = guard_string(guards);
-        self.manual_descriptors
-            .insert(item.ident.to_string(), descriptor);
-        Ok(())
-    }
-
-    fn scan_attribute_handler(&mut self, item: &ItemImpl) {
-        let Some((_, trait_path, _)) = &item.trait_ else {
-            return;
-        };
-        if trait_path
-            .segments
-            .last()
-            .is_none_or(|segment| segment.ident != "AttributeSetHandler")
-        {
-            return;
-        }
-        let Ok(rust_type) = type_name(&item.self_ty) else {
-            return;
-        };
-        for impl_item in &item.items {
-            let syn::ImplItem::Fn(function) = impl_item else {
-                continue;
-            };
-            if function.sig.ident != "descriptor" {
-                continue;
-            }
-            let Some(syn::Stmt::Expr(expr, _)) = function.block.stmts.last() else {
-                continue;
-            };
-            let Expr::Reference(ExprReference { expr, .. }) = expr else {
-                continue;
-            };
-            let Expr::Path(path) = expr.as_ref() else {
-                continue;
-            };
-            if let Some(descriptor) = path.path.segments.last() {
-                self.manual_handlers
-                    .insert(rust_type.clone(), descriptor.ident.to_string());
-            }
-        }
-    }
-
-    fn finish_manual_attribute_sets(&mut self) {
-        for (rust_type, descriptor_name) in &self.manual_handlers {
-            let Some(mut definition) = self.manual_descriptors.get(descriptor_name).cloned() else {
-                continue;
-            };
-            definition.rust_type.clone_from(rust_type);
-            self.attribute_sets
-                .entry(rust_type.clone())
-                .or_insert(definition);
-        }
-    }
-
     fn validate_composition(&self) -> Result<()> {
         for definition in self.attribute_sets.values() {
             for composed in &definition.composes {
                 if !self.attribute_sets.contains_key(composed) {
                     bail!(
-                        "attribute set {} composes unknown production attribute set {}",
+                        "entity {} projects unknown production entity {}",
                         definition.rust_type,
                         composed
                     );
@@ -1508,86 +1418,6 @@ fn resolve_string_expr(
         Expr::Group(group) => resolve_string_expr(&group.expr, constants),
         _ => None,
     }
-}
-
-fn parse_manual_descriptor(expr: &ExprStruct) -> Result<AttributeSetDefinition> {
-    let descriptor = string_field(&expr.fields, "name")?.unwrap_or_default();
-    let mut definition = AttributeSetDefinition {
-        descriptor,
-        ..AttributeSetDefinition::default()
-    };
-    let Some(fields_expr) = expression_field(&expr.fields, "fields") else {
-        return Ok(definition);
-    };
-    let Expr::Reference(reference) = fields_expr else {
-        return Ok(definition);
-    };
-    let Expr::Array(ExprArray { elems, .. }) = reference.expr.as_ref() else {
-        return Ok(definition);
-    };
-    for elem in elems {
-        let Expr::Struct(field) = elem else {
-            continue;
-        };
-        let key = string_field(&field.fields, "key")?.unwrap_or_default();
-        let brief = string_field(&field.fields, "brief")?.unwrap_or_default();
-        let r#type = expression_field(&field.fields, "r#type")
-            .or_else(|| expression_field(&field.fields, "type"))
-            .and_then(last_path_ident)
-            .map(|value| match value.as_str() {
-                "String" => "string",
-                "Boolean" => "boolean",
-                "Int" => "int",
-                "Double" => "double",
-                _ => "any",
-            })
-            .unwrap_or("any")
-            .to_owned();
-        definition.fields.push(AttributeFieldDefinition {
-            key,
-            brief,
-            r#type: AttributeType::Primitive(r#type),
-            rust_field: String::new(),
-            availability: None,
-        });
-    }
-    Ok(definition)
-}
-
-fn expression_field<'a>(
-    fields: &'a Punctuated<FieldValue, Token![,]>,
-    name: &str,
-) -> Option<&'a Expr> {
-    fields.iter().find_map(|field| {
-        let syn::Member::Named(member) = &field.member else {
-            return None;
-        };
-        (member == name).then_some(&field.expr)
-    })
-}
-
-fn string_field(fields: &Punctuated<FieldValue, Token![,]>, name: &str) -> Result<Option<String>> {
-    let Some(expr) = expression_field(fields, name) else {
-        return Ok(None);
-    };
-    let Expr::Lit(ExprLit {
-        lit: Lit::Str(value),
-        ..
-    }) = expr
-    else {
-        bail!("descriptor field {name} must be a string literal");
-    };
-    Ok(Some(value.value()))
-}
-
-fn last_path_ident(expr: &Expr) -> Option<String> {
-    let Expr::Path(path) = expr else {
-        return None;
-    };
-    path.path
-        .segments
-        .last()
-        .map(|segment| segment.ident.to_string())
 }
 
 fn component_scope_target(items: &[Item]) -> Result<Option<String>> {
@@ -3235,18 +3065,14 @@ fn expected_metric_attributes(
     errors: &mut Vec<String>,
 ) -> BTreeMap<String, AttributeType> {
     let mut result = BTreeMap::new();
-    let mut pending = metric
+    let rust_types = metric
         .registration_attribute_sets
         .iter()
         .chain(&metric.measurement_attribute_sets)
         .cloned()
         .chain(registrar_attribute_sets(&metric.metric_set).map(str::to_owned))
-        .collect::<Vec<_>>();
-    let mut visited = BTreeSet::new();
-    while let Some(rust_type) = pending.pop() {
-        if !visited.insert(rust_type.clone()) {
-            continue;
-        }
+        .collect::<BTreeSet<_>>();
+    for rust_type in rust_types {
         let mut found = false;
         let local = inventory
             .attribute_sets
@@ -3261,7 +3087,6 @@ fn expected_metric_attributes(
             for field in &set.fields {
                 merge_attribute_type(&mut result, &field.key, &field.r#type);
             }
-            pending.extend(set.composes.iter().cloned());
         }
         if !found {
             errors.push(format!(
@@ -3813,34 +3638,24 @@ mod tests {
         assert!(checked > 0);
     }
 
-    /// Scenario: Item attribute sets have either an implicit descriptor or an explicit name.
-    /// Guarantees: Inventory uses the macro's snake_case default but preserves explicit names.
+    /// Scenario: an item attribute set is declared.
+    /// Guarantees: the inventory uses the descriptor name that the macro generates.
     #[test]
     fn inventory_uses_item_descriptor_names() {
         let mut inventory = Inventory::default();
-        for item in [
-            syn::parse_quote!(
-                #[attribute_set(item)]
-                struct HostMetricsErrorAttributes;
-            ),
-            syn::parse_quote!(
-                #[attribute_set(item, name = "explicit.name")]
-                struct Other;
-            ),
-        ] {
-            inventory
-                .scan_attribute_set(&item, "pkg", "src/lib.rs", &[])
-                .unwrap();
-        }
-        let names: BTreeSet<_> = inventory
+        let item = syn::parse_quote!(
+            #[attribute_set(item, registration)]
+            struct HostMetricsErrorAttributes;
+        );
+        inventory
+            .scan_attribute_set(&item, "pkg", "src/lib.rs", &[])
+            .unwrap();
+        let names: Vec<_> = inventory
             .attribute_sets
             .values()
             .map(|set| set.descriptor.as_str())
             .collect();
-        assert_eq!(
-            names,
-            BTreeSet::from(["explicit.name", "host_metrics_error_attributes.item"])
-        );
+        assert_eq!(names, ["host_metrics_error_attributes.item"]);
     }
 
     /// Scenario: Three resolution levels implement the same receiver duration wire metric.

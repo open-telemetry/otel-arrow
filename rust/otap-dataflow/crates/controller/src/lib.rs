@@ -5048,7 +5048,7 @@ groups: {{}}
             move |context| {
                 let record = context
                     .telemetry_registry
-                    .typed_entity(context.entity)
+                    .entity(context.entity)
                     .expect("the entity should be registered");
                 let id = record
                     .attributes()
@@ -5080,7 +5080,7 @@ groups: {{}}
         for ((entity_type, id, registry, key), expected) in observed.iter().zip(["alpha", "beta"]) {
             assert_eq!(*entity_type, "controller_extension");
             assert_eq!(id, &[format!("id={expected}")]);
-            assert!(registry.typed_entity(*key).is_none());
+            assert!(registry.entity(*key).is_none());
         }
     }
 

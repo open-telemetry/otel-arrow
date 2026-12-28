@@ -422,7 +422,7 @@ impl Fixture {
         wiring
             .entities
             .iter()
-            .map(|key| self.registry.typed_entity(*key).expect("registered"))
+            .map(|key| self.registry.entity(*key).expect("registered"))
             .filter(|entity| entity.entity_type() == r#type)
             .collect()
     }
@@ -431,7 +431,7 @@ impl Fixture {
     fn port_name(&self, port: &EntityRecord) -> String {
         let node = self
             .registry
-            .typed_entity(port.relationships()[0].target)
+            .entity(port.relationships()[0].target)
             .expect("the node outlives its ports");
         format!("{}:{}", text(&node, "id"), text(port, "id"))
     }
@@ -441,7 +441,7 @@ impl Fixture {
         channel.relationships()[1..]
             .iter()
             .map(|to| {
-                let port = self.registry.typed_entity(to.target).expect("registered");
+                let port = self.registry.entity(to.target).expect("registered");
                 self.port_name(&port)
             })
             .collect()
@@ -1022,7 +1022,7 @@ fn only_used_extension_variants_are_registered() {
 
         let mut variants = Vec::new();
         for (_, key) in &pipeline.extensions {
-            let extension = fixture.registry.typed_entity(*key).expect("registered");
+            let extension = fixture.registry.entity(*key).expect("registered");
             assert_eq!(extension.entity_type(), "pipeline_extension");
             assert_eq!(text(&extension, "id"), "r1");
             variants.push(text(&extension, "variant"));
