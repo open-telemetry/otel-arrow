@@ -169,7 +169,8 @@ With the option on, the certificate is rejected if:
 - its key usage does not allow digital signatures.
 - its extended key usage does not allow server authentication (for servers) or
   client authentication (for clients).
-- the private key does not match it.
+- the private key does not match it, or the match cannot be confirmed.
+- for clients, the key file or `key_pem` contains more than one private key.
 
 A certificate without key usage or extended key usage is accepted.
 
@@ -191,7 +192,8 @@ before they expire.
 
 All servers support this option. Of the clients, the OTLP/gRPC, OTLP/HTTP,
 OTAP, and ClickHouse exporters support it. The HTTPS proxy, the OAuth2 client
-auth extension, and the OpAMP controller extension ignore it.
+auth extension, the OpAMP controller extension, and the Admin API client ignore
+it.
 
 ## Reload on Servers
 

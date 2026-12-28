@@ -795,7 +795,8 @@ pub(crate) async fn build_rustls_client_config_from_material(
 /// Certificate parsing errors are rejected. When no crypto provider is
 /// installed or the key cannot produce a verifiable signature, only the
 /// cert/key match check is skipped.
-/// With `strict_identity_validation`, also checks local leaf dates and usage.
+/// With `strict_identity_validation`, also checks local leaf dates and usage,
+/// requires a confirmed match, and requires exactly one private key in `key_pem`.
 pub(crate) fn validate_client_keys_match(
     cert_pem: &[u8],
     key_pem: &[u8],
@@ -812,10 +813,23 @@ pub(crate) fn validate_client_keys_match(
     validate_client_certificate_chain(&certs)?;
     let key = PrivateKeyDer::from_pem_reader(&mut BufReader::new(key_pem))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // This check reads the first key, but reqwest uses the last one in a bundle.
+    if strict_identity_validation && PrivateKeyDer::pem_slice_iter(key_pem).nth(1).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS configuration error: client private key PEM contains more than one private key",
+        ));
+    }
 
     // Without a default provider we cannot load a signing key. Skip: the
     // transport layer installs a provider before it performs a handshake.
     let Some(provider) = rustls::crypto::CryptoProvider::get_default() else {
+        if strict_identity_validation {
+            return Err(unconfirmed_key_match_error(
+                "client",
+                "no rustls crypto provider is installed",
+            ));
+        }
         otel_debug!(
             "tls.client_keys_match.skipped",
             message = "no rustls crypto provider installed; skipping client cert/key match check"
@@ -830,18 +844,27 @@ pub(crate) fn validate_client_keys_match(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     let certified_key = CertifiedKey::new(certs, signing_key);
-    validate_certified_key_match(&certified_key, provider, "client", false)
+    validate_certified_key_match(
+        &certified_key,
+        provider,
+        "client",
+        false,
+        strict_identity_validation,
+    )
 }
 
 /// Checks that the leaf certificate and signing key match.
 ///
 /// With `tolerate_legacy_leaf`, X.509 v1/v2 leaves that WebPKI cannot parse are
-/// still checked against their independently parsed public key.
+/// still checked against their independently parsed public key. With
+/// `require_confirmed_match`, a check that cannot reach a result is an error
+/// instead of being skipped.
 fn validate_certified_key_match(
     certified_key: &CertifiedKey,
     provider: &rustls::crypto::CryptoProvider,
     context: &str,
     tolerate_legacy_leaf: bool,
+    require_confirmed_match: bool,
 ) -> Result<(), io::Error> {
     let leaf = certified_key
         .cert
@@ -874,6 +897,7 @@ fn validate_certified_key_match(
         provider,
         context,
         tolerate_legacy_leaf,
+        require_confirmed_match,
     )
 }
 
@@ -942,21 +966,27 @@ fn validate_identity_leaf(
     if now > validity.not_after.timestamp() {
         return Err(invalid("has expired".to_string()));
     }
+    // Parse both usage extensions first, so duplicate or malformed ones are reported as
+    // such before their flags are trusted.
+    let key_usage = certificate
+        .key_usage()
+        .map_err(|error| invalid(format!("has invalid key usage: {error}")))?;
+    let extended_key_usage = certificate
+        .extended_key_usage()
+        .map_err(|error| invalid(format!("has invalid extended key usage: {error}")))?;
+    if let Some(extension) = incomplete_usage_extension(&certificate) {
+        return Err(invalid(format!("has invalid {extension}: trailing bytes")));
+    }
 
     // Rustls identities sign TLS handshakes; absent usage extensions stay unrestricted.
-    if let Some(usage) = certificate
-        .key_usage()
-        .map_err(|error| invalid(format!("has invalid key usage: {error}")))?
+    if let Some(usage) = key_usage
         && !usage.value.digital_signature()
     {
         return Err(invalid(
             "key usage does not permit digital signatures".to_string(),
         ));
     }
-    if let Some(usage) = certificate
-        .extended_key_usage()
-        .map_err(|error| invalid(format!("has invalid extended key usage: {error}")))?
-    {
+    if let Some(usage) = extended_key_usage {
         let permitted = match role {
             IdentityRole::Client => usage.value.client_auth,
             IdentityRole::Server => usage.value.server_auth,
@@ -969,6 +999,33 @@ fn validate_identity_leaf(
         }
     }
     Ok(())
+}
+
+/// Returns the name of a key usage or extended key usage extension whose value has
+/// trailing bytes. x509-parser ignores them, so its usage flags cannot be trusted.
+fn incomplete_usage_extension(certificate: &X509Certificate<'_>) -> Option<&'static str> {
+    use x509_parser::asn1_rs::Oid;
+    use x509_parser::der_parser::der::parse_der_bitstring;
+    use x509_parser::oid_registry::{OID_X509_EXT_EXTENDED_KEY_USAGE, OID_X509_EXT_KEY_USAGE};
+
+    certificate.extensions().iter().find_map(|extension| {
+        let (name, complete) = if extension.oid == OID_X509_EXT_KEY_USAGE {
+            let parsed = parse_der_bitstring(extension.value);
+            (
+                "key usage",
+                matches!(parsed, Ok((rest, _)) if rest.is_empty()),
+            )
+        } else if extension.oid == OID_X509_EXT_EXTENDED_KEY_USAGE {
+            let parsed = <Vec<Oid<'_>>>::from_der(extension.value);
+            (
+                "extended key usage",
+                matches!(parsed, Ok((rest, _)) if rest.is_empty()),
+            )
+        } else {
+            return None;
+        };
+        (!complete).then_some(name)
+    })
 }
 
 fn collect_pem_certificate_chain(
@@ -1029,9 +1086,16 @@ fn validate_key_with_probe(
     provider: &rustls::crypto::CryptoProvider,
     context: &str,
     tolerate_legacy_leaf: bool,
+    require_confirmed_match: bool,
 ) -> Result<(), io::Error> {
     let algorithms = &provider.signature_verification_algorithms;
     let Some(signer) = signing_key.choose_scheme(&algorithms.supported_schemes()) else {
+        if require_confirmed_match {
+            return Err(unconfirmed_key_match_error(
+                context,
+                "the private key has no verifiable signature scheme",
+            ));
+        }
         otel_debug!(
             "tls.keys_match.skipped",
             context,
@@ -1055,6 +1119,12 @@ fn validate_key_with_probe(
                 .as_ref()
                 .and_then(|spki| webpki::RawPublicKeyEntity::try_from(spki).ok());
             let Some(raw_key) = raw_key else {
+                if require_confirmed_match {
+                    return Err(unconfirmed_key_match_error(
+                        context,
+                        "the certificate could not be parsed for the check",
+                    ));
+                }
                 otel_debug!(
                     "tls.keys_match.skipped",
                     context,
@@ -1084,6 +1154,12 @@ fn validate_key_with_probe(
     }
 
     if !attempted_verification {
+        if require_confirmed_match {
+            return Err(unconfirmed_key_match_error(
+                context,
+                "the crypto provider cannot verify the probe signature",
+            ));
+        }
         otel_debug!(
             "tls.keys_match.skipped",
             context,
@@ -1093,6 +1169,16 @@ fn validate_key_with_probe(
     }
 
     Err(key_mismatch_error(context))
+}
+
+/// Strict identity validation requires a confirmed match, so an inconclusive check is an error.
+fn unconfirmed_key_match_error(context: &str, reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "TLS configuration error: cannot confirm that the {context} certificate and private key match: {reason}"
+        ),
+    )
 }
 
 fn key_mismatch_error(context: &str) -> io::Error {
@@ -2150,6 +2236,7 @@ fn parse_server_identity(
         provider,
         "server",
         !strict_identity_validation,
+        strict_identity_validation,
     ) {
         // Default mode keeps the original acceptance, except that a reload never replaces
         // the active identity with a pair proven not to match (`key_mismatch_error`).
@@ -2812,6 +2899,18 @@ mod tests {
                 ],
                 true,
             ),
+            (
+                vec![2, 5, 29, 15],
+                vec![0x03, 0x02, 0x07, 0x80, 0x00],
+                false,
+            ),
+            (
+                vec![2, 5, 29, 37],
+                vec![
+                    0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x00,
+                ],
+                false,
+            ),
         ] {
             let mut params =
                 rcgen::CertificateParams::new(Vec::new()).expect("Identity parameters");
@@ -2826,6 +2925,28 @@ mod tests {
             let leaf =
                 CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).expect("Identity DER");
             assert!(validate_identity_leaf(&leaf, IdentityRole::Server, UnixTime::now()).is_err());
+        }
+
+        // The same usage values without trailing bytes are accepted.
+        for (oid, content) in [
+            (vec![2, 5, 29, 15], vec![0x03, 0x02, 0x07, 0x80]),
+            (
+                vec![2, 5, 29, 37],
+                vec![
+                    0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+                ],
+            ),
+        ] {
+            let mut params =
+                rcgen::CertificateParams::new(Vec::new()).expect("Identity parameters");
+            params
+                .custom_extensions
+                .push(rcgen::CustomExtension::from_oid_content(&oid, content));
+            let identity = identity_from_params(params);
+            let leaf =
+                CertificateDer::from_pem_slice(identity.cert_pem.as_bytes()).expect("Identity DER");
+            validate_identity_leaf(&leaf, IdentityRole::Server, UnixTime::now())
+                .expect("Complete usage values are accepted");
         }
 
         let identity = tls_certs::generate_self_signed_cert("localhost", Some("localhost"), false);
@@ -4772,7 +4893,8 @@ mod tests {
     /// Scenario: probe a matching cert/key pair whose unknown critical extension
     /// WebPKI cannot parse.
     /// Guarantees: an inconclusive WebPKI parse does not reject client TLS
-    /// material that the configured transport provider may support.
+    /// material that the configured transport provider may support, unless strict
+    /// identity validation requires a confirmed match.
     #[test]
     fn validate_key_with_probe_accepts_inconclusive_webpki_parse() {
         use std::io::BufReader;
@@ -4804,9 +4926,14 @@ mod tests {
                 provider,
                 "client",
                 tolerate_legacy_leaf,
+                false,
             )
             .expect("inconclusive WebPKI parsing must preserve prior behavior");
         }
+        let error =
+            validate_key_with_probe(&cert, signing_key.as_ref(), provider, "client", false, true)
+                .expect_err("strict validation must not accept an inconclusive check");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     /// Scenario: the signature probe checks X.509 v1 leaves with matching and mismatched keys,
@@ -4831,13 +4958,38 @@ mod tests {
         let cert = CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER");
         let (matching, mismatched) = (load_key(&legacy), load_key(&other));
 
-        validate_key_with_probe(&cert, matching.as_ref(), provider, "server", true)
+        validate_key_with_probe(&cert, matching.as_ref(), provider, "server", true, false)
             .expect("A matching legacy key must be accepted");
-        let error = validate_key_with_probe(&cert, mismatched.as_ref(), provider, "server", true)
-            .expect_err("A mismatched legacy key must be rejected");
+        let error =
+            validate_key_with_probe(&cert, mismatched.as_ref(), provider, "server", true, false)
+                .expect_err("A mismatched legacy key must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        validate_key_with_probe(&cert, mismatched.as_ref(), provider, "client", false)
+        validate_key_with_probe(&cert, mismatched.as_ref(), provider, "client", false, false)
             .expect("An untolerated legacy leaf must keep the inconclusive-parse behavior");
+    }
+
+    /// Scenario: a client key PEM holds the matching key followed by another private key.
+    /// Guarantees: default mode keeps using the first key, and strict validation rejects the
+    /// bundle, because reqwest would use the last key rather than the one that was checked.
+    #[test]
+    fn strict_client_validation_rejects_multiple_private_keys() {
+        crate::crypto::ensure_crypto_provider();
+        let identity = tls_certs::generate_self_signed_cert("client", Some("client"), false);
+        let other = tls_certs::generate_self_signed_cert("other", Some("other"), false);
+        let bundle = format!("{}{}", identity.key_pem, other.key_pem);
+
+        validate_client_keys_match(identity.cert_pem.as_bytes(), bundle.as_bytes(), false)
+            .expect("Default mode checks the first key, which matches");
+        let error =
+            validate_client_keys_match(identity.cert_pem.as_bytes(), bundle.as_bytes(), true)
+                .expect_err("Strict validation must reject more than one private key");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        validate_client_keys_match(
+            identity.cert_pem.as_bytes(),
+            identity.key_pem.as_bytes(),
+            true,
+        )
+        .expect("Strict validation accepts a single matching key");
     }
 
     /// Scenario: load client TLS material whose cert and key do not match.
