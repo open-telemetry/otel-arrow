@@ -175,7 +175,12 @@ impl<'a> ExecutionPlan<'a> {
                         result => result.map(|_| ()),
                     }
                 }
-                Scenario::FiniteIdDrain => drain::finite_id_drain(engine).await,
+                Scenario::FiniteIdDrain => {
+                    timeout(Duration::from_secs(45), drain::finite_id_drain(engine))
+                        .await
+                        .context("finite-ID drain timed out")
+                        .and_then(|r| r)
+                }
                 Scenario::EmbeddedUi => dashboard::run(engine, &mut observed.ui_signals).await,
                 Scenario::ReconfigurationConsistency => timeout(
                     Duration::from_secs(45),
@@ -359,6 +364,14 @@ mod tests {
         let selects = |plan: &ExecutionPlan<'_>, id: &str| {
             plan.contracts.iter().any(|&(check, _)| check == id)
         };
+        for (component, expected) in [
+            ("urn:otel:processor:batch", true),
+            ("urn:otel:processor:attribute", false),
+        ] {
+            let plan =
+                ExecutionPlan::new(Some(component), &contracts, &fixtures, &enabled).unwrap();
+            assert_eq!(selects(&plan, "finite-id-drain"), expected);
+        }
         assert!(selects(&full, "finite-id-drain") && selects(&focused, "finite-id-drain"));
         assert!(selects(&full, "embedded-ui") && !selects(&focused, "embedded-ui"));
         assert!(selects(&focused, "reconfiguration-noop"));
