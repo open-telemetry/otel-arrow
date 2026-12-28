@@ -13,12 +13,8 @@ exporters:
 processors:
   filter:
     error_mode: ignore
-    logs:
-      include:
-        match_type: strict
-        record_attributes:
-          - key: ios.app.state
-            value: active
+    log_conditions:
+      - 'log.attributes["ios.app.state"] != "active"'
 service:
   telemetry:
     metrics:

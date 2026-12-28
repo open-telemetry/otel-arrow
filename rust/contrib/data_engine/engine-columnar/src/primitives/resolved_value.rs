@@ -212,6 +212,21 @@ pub enum ResolvedSingleOrDictionaryValue<'a> {
     Dictionary(Dictionary<'a>),
 }
 
+impl<'a> ResolvedSingleOrDictionaryValue<'a> {
+    pub fn into_dictionary(
+        self,
+        key_data_type: DictionaryKeyType,
+        key_count: usize,
+    ) -> Dictionary<'a> {
+        match self {
+            ResolvedSingleOrDictionaryValue::Single(v) => {
+                v.into_dictionary(key_data_type, key_count)
+            }
+            ResolvedSingleOrDictionaryValue::Dictionary(d) => d,
+        }
+    }
+}
+
 impl<'a> From<ResolvedSingleOrDictionaryValue<'a>> for ResolvedScalarValue<'a, '_> {
     fn from(value: ResolvedSingleOrDictionaryValue<'a>) -> Self {
         match value {

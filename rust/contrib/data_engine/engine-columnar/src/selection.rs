@@ -190,18 +190,18 @@ pub fn select<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     current
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Reserved for columnar mutation expression execution"
-    )
-)]
-pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
+pub(crate) struct CapturedSelectionPath<'pipeline> {
+    pub path: Vec<ColumnarEngineSelectionPath<'pipeline>>,
+    pub first_dictionary_key_info: Option<(DictionaryKeyType, usize)>,
+}
+
+/// Captures the path and the key type and row count of its first dictionary selector.
+pub(crate) fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
     execution_context: &ExecutionContext<'_, 'pipeline, TRecords>,
     selectors: &'pipeline [ScalarExpression],
-) -> Result<Vec<ColumnarEngineSelectionPath<'pipeline>>, ()> {
+) -> Result<CapturedSelectionPath<'pipeline>, ()> {
     let mut path = Vec::with_capacity(selectors.len());
+    let mut first_dictionary_key_info = None;
 
     for selector in selectors {
         execute_scalar_expression(execution_context, selector).map_into_with_state(
@@ -225,6 +225,9 @@ pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
                 }
             },
             |path, dictionary| {
+                first_dictionary_key_info.get_or_insert_with(|| {
+                    (dictionary.keys().data_type(), dictionary.len())
+                });
                 path.push(ColumnarEngineSelectionPath::Dictionary{ expression: selector, value: dictionary });
                 Ok(())
             },
@@ -238,7 +241,10 @@ pub fn capture_selector_values<'pipeline, TRecords: ColumnarRecords<'pipeline>>(
             })?;
     }
 
-    Ok(path)
+    Ok(CapturedSelectionPath {
+        path,
+        first_dictionary_key_info,
+    })
 }
 
 fn select_using_dictionary<
@@ -774,7 +780,7 @@ mod tests {
     use super::*;
 
     /// Scenario: An accessor mixes a literal key, a negative index, and a nullable row-dependent selector.
-    /// Guarantees: Capture preserves selector order, dictionary rows, and the exact expression responsible for each step.
+    /// Guarantees: Capture preserves selector order, dictionary rows, and expression attribution, and reports key info only for row-dependent paths.
     #[test]
     fn capture_selector_values_preserves_mixed_paths() {
         let dictionary = build_dictionary(
@@ -805,7 +811,7 @@ mod tests {
         let pipeline = PipelineExpression::default();
         let globals = RefCell::new(AHashMap::new());
         let diagnostics = RefCell::new(vec![]);
-        let context = ExecutionContext::new(
+        let context = ExecutionContext::new_root(
             ColumnarEngineDiagnosticLevel::Warn,
             &diagnostics,
             &pipeline,
@@ -816,7 +822,20 @@ mod tests {
             ),
         );
 
-        let path = capture_selector_values(&context, &selectors).expect("valid selectors");
+        let CapturedSelectionPath {
+            path,
+            first_dictionary_key_info,
+        } = capture_selector_values(&context, &selectors).expect("valid selectors");
+        assert_eq!(
+            first_dictionary_key_info,
+            Some((DictionaryKeyType::UInt16, 4))
+        );
+        assert_eq!(
+            capture_selector_values(&context, &selectors[..2])
+                .expect("valid literal selectors")
+                .first_dictionary_key_info,
+            None,
+        );
         let [
             ColumnarEngineSelectionPath::Key {
                 expression: key_expression,
@@ -883,7 +902,7 @@ mod tests {
             let pipeline = PipelineExpression::default();
             let globals = RefCell::new(AHashMap::new());
             let diagnostics = RefCell::new(vec![]);
-            let context = ExecutionContext::new(
+            let context = ExecutionContext::new_root(
                 ColumnarEngineDiagnosticLevel::Warn,
                 &diagnostics,
                 &pipeline,

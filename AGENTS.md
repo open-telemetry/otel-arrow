@@ -14,6 +14,24 @@ reviewers: architectural invariants, runtime and performance characteristics,
 bounded resources, backpressure, correctness, semantic fidelity, test adequacy,
 and security.
 
+## GitHub issues, PR descriptions, and comments
+
+Write GitHub text for human readers. Follow
+[Keep Issues, PR Descriptions, and Comments Concise](CONTRIBUTING.md#keep-issues-pr-descriptions-and-comments-concise)
+and the
+[OpenTelemetry Generative AI Contribution Policy](https://github.com/open-telemetry/community/blob/main/policies/genai.md):
+
+- Keep the visible body of an issue description, PR description, or comment to
+  1 to 2 short paragraphs.
+- Move supporting tables, benchmark outputs, logs, or file-by-file breakdowns
+  into `<details><summary>...</summary></details>` blocks.
+- Do not paste multi-section design specs, RFCs, or agent-oriented context into
+  issue bodies, PR descriptions, or comments. Write substantial proposals and
+  supporting evidence as Markdown files reviewed in PRs
+  ([`rust/otap-dataflow/rfcs/`](rust/otap-dataflow/rfcs/README.md), `docs/`, or
+  an OTEP for cross-SIG spec changes) and link to them from a short tracking
+  issue.
+
 ## ASCII-only source
 
 Rust source under `rust/otap-dataflow` must be ASCII-only; CI

@@ -12,7 +12,7 @@ jobs:
   pipeline-perf-test:
     runs-on: oracle-bare-metal-64cpu-1024gb-x86-64-ubuntu-24
     outputs:
-      clickhouse_results_ready: ${{ steps.validate_clickhouse_results.outcome == 'success' }}
+      clickhouse_results_ready: ${{ steps.upload_clickhouse_results.outcome == 'success' }}
     steps:
       # Route tool-created temp files to RUNNER_TEMP, which GitHub Actions empties
       # at the start and end of every job. Required when running directly on the
@@ -335,7 +335,8 @@ jobs:
           PY
 
       - name: Upload ClickHouse comparison results for processing
-        if: ${{ steps.validate_clickhouse_results.outcome == 'success' }}
+        id: upload_clickhouse_results
+        if: ${{ !cancelled() && steps.validate_clickhouse_results.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clickhouse-nightly-results

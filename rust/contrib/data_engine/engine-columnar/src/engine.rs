@@ -5,6 +5,7 @@
 
 use std::{
     cell::RefCell,
+    collections::hash_map::Entry,
     fmt::{Debug, Display, Write},
 };
 
@@ -14,11 +15,18 @@ use otel_arrow_contrib_data_engine_expressions::*;
 
 use crate::{
     engine_diagnostic::{ColumnarEngineDiagnostic, ColumnarEngineDiagnosticLevel},
-    execution_context::ExecutionContext,
+    execution_context::{ExecutionContext, VariableMap},
+    logical_expressions::execute_logical_expression,
     resolved_value::*,
     scalars::execute_scalar_expression,
+    selection::{CapturedSelectionPath, capture_selector_values},
     *,
 };
+
+mod discard;
+mod set;
+
+use discard::DiscardOutcome;
 
 pub struct ColumnarEngineOptions {
     pub(crate) diagnostic_level: ColumnarEngineDiagnosticLevel,
@@ -98,6 +106,31 @@ pub struct ColumnarEngineBatch<'a, const BATCH_SIZE: usize> {
     dropped_record_count: usize,
 }
 
+/// Engine-owned inputs shared by every scope created while processing one push.
+struct ScopeTemplate<'b, 'a> {
+    diagnostic_level: ColumnarEngineDiagnosticLevel,
+    diagnostics: &'b RefCell<Vec<ColumnarEngineDiagnostic<'a>>>,
+    pipeline: &'a PipelineExpression,
+    global_variables: &'b RefCell<VariableMap<'a>>,
+}
+
+impl<'b, 'a> ScopeTemplate<'b, 'a> {
+    fn create<TRecords: ColumnarRecords<'a>>(
+        &self,
+        local_variables: Option<RefCell<VariableMap<'a>>>,
+        records: TRecords,
+    ) -> ExecutionContext<'b, 'a, TRecords> {
+        ExecutionContext::new_scope(
+            self.diagnostic_level,
+            self.diagnostics,
+            self.pipeline,
+            self.global_variables,
+            local_variables,
+            Some(records),
+        )
+    }
+}
+
 impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     pub(crate) fn new(engine: &'a ColumnarEngine) -> ColumnarEngineBatch<'a, BATCH_SIZE> {
         Self {
@@ -119,7 +152,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
             return;
         }
 
-        let execution_context = ExecutionContext::<EmptyRecords>::new(
+        let execution_context = ExecutionContext::<EmptyRecords>::new_root(
             self.engine.diagnostic_level,
             &self.diagnostics,
             pipeline,
@@ -177,6 +210,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         }
     }
 
+    /// Processes records in a fresh local scope. Row-wise discards keep dictionary locals
+    /// aligned with the surviving records; scalar locals and initialized globals are unchanged.
     pub fn push_records<TRecordFactory: ColumnarRecordsFactory<BATCH_SIZE>>(
         &mut self,
         factory: &TRecordFactory,
@@ -195,40 +230,71 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         let diagnostic_level = records
             .get_diagnostic_level()
             .unwrap_or(self.engine.diagnostic_level);
-
-        let mut execution_context = ExecutionContext::new(
+        let receiver =
+            ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics);
+        let scope = ScopeTemplate {
             diagnostic_level,
-            &self.diagnostics,
+            diagnostics: &self.diagnostics,
             pipeline,
-            &self.global_variables,
-            Some(records),
-        );
+            global_variables: &self.global_variables,
+        };
+
+        let mut execution_context = scope.create(None, records);
 
         for expression in pipeline.get_expressions() {
             match expression {
-                DataExpression::Discard(_) => todo!(),
+                DataExpression::Discard(d) => {
+                    let pending =
+                        match Self::evaluate_discard::<TRecordFactory>(execution_context, d) {
+                            DiscardOutcome::KeepAll(context) => {
+                                execution_context = context;
+                                continue;
+                            }
+                            DiscardOutcome::DropAll => {
+                                self.dropped_record_count += current_batch_record_count;
+                                return;
+                            }
+                            DiscardOutcome::Filter(pending) => pending,
+                        };
+
+                    let (context, dropped_count) = Self::execute_discard_filter(
+                        &scope,
+                        factory,
+                        d,
+                        pending,
+                        &mut batches,
+                        &mut current_batch_record_count,
+                    );
+                    self.dropped_record_count += dropped_count;
+                    if current_batch_record_count == 0 {
+                        return;
+                    }
+                    execution_context = context;
+                }
                 DataExpression::Summary(_) => todo!(),
-                DataExpression::Transform(_) => todo!(),
+                DataExpression::Transform(t) => match t {
+                    TransformExpression::Move(_) => todo!(),
+                    TransformExpression::ReduceMap(_) => todo!(),
+                    TransformExpression::Remove(_) => todo!(),
+                    TransformExpression::RemoveMapKeys(_) => todo!(),
+                    TransformExpression::RenameMapKeys(_) => todo!(),
+                    TransformExpression::Scale(_) => todo!(),
+                    TransformExpression::Set(s) => {
+                        Self::execute_set(&mut execution_context, &receiver, expression, s);
+                    }
+                },
                 DataExpression::Branch(_) => todo!(),
                 DataExpression::Output(_) => todo!(),
             }
         }
 
-        if current_batch_record_count > 0 {
-            let mut state = execution_context.into_parts().expect("has records").into();
-
-            factory.apply(
-                &ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, &self.diagnostics),
-                pipeline,
-                &mut state,
-                &mut batches,
-            );
-
-            self.included_record_count += current_batch_record_count;
-        } else {
-            std::mem::drop(execution_context);
-        }
-
+        let mut state = execution_context
+            .into_parts()
+            .0
+            .expect("has records")
+            .into();
+        factory.apply(&receiver, pipeline, &mut state, &mut batches);
+        self.included_record_count += current_batch_record_count;
         self.included_batches.push(batches);
     }
 
@@ -370,4 +436,171 @@ fn write_diagnostics(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arrow::array::{AsArray, Int64Array, StringArray};
+    use arrow::datatypes::*;
+
+    use crate::test_helpers::*;
+
+    use super::*;
+
+    pub(super) fn integer(value: i64) -> ScalarExpression {
+        ScalarExpression::Static(StaticScalarExpression::Integer(
+            IntegerScalarExpression::new(QueryLocation::new_fake(), value),
+        ))
+    }
+
+    pub(super) fn accessor(path: &[&str]) -> ValueAccessor {
+        ValueAccessor::new_with_selectors(
+            path.iter()
+                .map(|key| {
+                    ScalarExpression::Static(StaticScalarExpression::String(
+                        StringScalarExpression::new(QueryLocation::new_fake(), key),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn source(path: &[&str]) -> SourceScalarExpression {
+        SourceScalarExpression::new(QueryLocation::new_fake(), accessor(path))
+    }
+
+    pub(super) fn variable(name: &str, path: &[&str]) -> VariableScalarExpression {
+        VariableScalarExpression::new(
+            QueryLocation::new_fake(),
+            StringScalarExpression::new(QueryLocation::new_fake(), name),
+            accessor(path),
+        )
+    }
+
+    pub(super) fn set(
+        value: ScalarExpression,
+        destination: MutableValueExpression,
+    ) -> DataExpression {
+        DataExpression::Transform(TransformExpression::Set(SetTransformExpression::new(
+            QueryLocation::new_fake(),
+            value,
+            destination,
+        )))
+    }
+
+    pub(super) fn run<'a>(engine: &'a ColumnarEngine, ids: &[i64]) -> ColumnarEngineResults<'a, 2> {
+        run_records(
+            engine,
+            TestRecords::new().with_ids(Int64Array::from_iter_values(ids.iter().copied())),
+        )
+    }
+
+    pub(super) fn run_records<'a>(
+        engine: &'a ColumnarEngine,
+        records: TestRecords<'a>,
+    ) -> ColumnarEngineResults<'a, 2> {
+        let mut batch = engine.begin_batch();
+        push_test_records(&mut batch, records);
+        batch.flush()
+    }
+
+    pub(super) fn push_test_records<'a>(
+        batch: &mut ColumnarEngineBatch<'a, 2>,
+        mut records: TestRecords<'a>,
+    ) {
+        batch.push_records(
+            &TestRecordsFactory {},
+            records.take_batches(
+                &ColumnarEngineDiagnosticReceiverImpl::new(
+                    batch.engine.diagnostic_level,
+                    &batch.diagnostics,
+                )
+                .bind(batch.engine.get_pipeline()),
+            ),
+        );
+    }
+
+    pub(super) fn only_records<'a>(results: &'a ColumnarEngineResults<'_, 2>) -> &'a RecordBatch {
+        let [batches] = results.included_batches.as_slice() else {
+            panic!("expected exactly one included batch");
+        };
+        batches[0].as_ref().expect("has records")
+    }
+
+    pub(super) fn assert_attribute(records: &RecordBatch, name: &str, expected: &[Option<&str>]) {
+        let column = records
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("missing column '{name}'"))
+            .as_dictionary::<UInt16Type>()
+            .downcast_dict::<StringArray>()
+            .expect("string dictionary");
+        assert_eq!(column.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// Scenario: A batch initializes a scalar global and assigns it to a source field.
+    /// Guarantees: The initialized value is broadcast to every record without dropping any rows.
+    #[test]
+    fn test_engine_with_initialization() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_global_variable("gvar1", integer(42));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("gvar1", &[])),
+            MutableValueExpression::Source(source(&["tag"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let results = run(&engine, &[1, 2]);
+
+        assert_eq!(results.included_record_count, 2);
+        assert_eq!(results.dropped_record_count, 0);
+        assert_attribute(only_records(&results), "tag", &[Some("42"), Some("42")]);
+    }
+
+    /// Scenario: Two pushes read an initialized global, shadow it with a per-row local, and read the local.
+    /// Guarantees: Locals last only for their push, so the next push and the global map still see the initialized value.
+    #[test]
+    fn test_engine_locals_do_not_leak_across_pushes() {
+        let mut pipeline = PipelineExpressionBuilder::new("");
+        pipeline.push_global_variable("value", integer(1));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("value", &[])),
+            MutableValueExpression::Source(source(&["before"])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Source(source(&["ids"])),
+            MutableValueExpression::Variable(variable("value", &[])),
+        ));
+        pipeline.push_expression(set(
+            ScalarExpression::Variable(variable("value", &[])),
+            MutableValueExpression::Source(source(&["after"])),
+        ));
+        let engine = ColumnarEngine::new(pipeline.build().unwrap());
+        let mut batch = engine.begin_batch();
+        push_test_records(
+            &mut batch,
+            TestRecords::new().with_ids(Int64Array::from(vec![20, 10])),
+        );
+        push_test_records(
+            &mut batch,
+            TestRecords::new().with_ids(Int64Array::from(vec![30])),
+        );
+        assert!(matches!(
+            batch.global_variables.borrow().get("value"),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(1)
+            )),
+        ));
+        let results = batch.flush();
+
+        let [first, second] = results.included_batches.as_slice() else {
+            panic!("expected two included batches");
+        };
+        let first = first[0].as_ref().expect("has records");
+        let second = second[0].as_ref().expect("has records");
+        assert_attribute(first, "before", &[Some("1"), Some("1")]);
+        assert_attribute(first, "after", &[Some("20"), Some("10")]);
+        assert_attribute(second, "before", &[Some("1")]);
+        assert_attribute(second, "after", &[Some("30")]);
+    }
 }

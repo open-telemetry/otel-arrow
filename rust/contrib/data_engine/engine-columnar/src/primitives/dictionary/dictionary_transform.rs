@@ -380,7 +380,7 @@ impl<'a> Dictionary<'a> {
         }
     }
 
-    /// Materializes one primitive output element per row.
+    /// Materializes one primitive output element per row, returning `None` for empty or all-null output.
     /// Matching Arrow storage is reused for implicit keys, limited to the referenced prefix,
     /// only when conversion to the engine value representation is infallible.
     /// Output uses `T::DATA_TYPE`; timestamp timezone metadata is not retained.
@@ -397,19 +397,22 @@ impl<'a> Dictionary<'a> {
         self,
         diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
         resolve: FResolve,
-    ) -> PrimitiveArray<T>
+    ) -> Option<PrimitiveArray<T>>
     where
         FResolve: Fn(ValueOrRef) -> Option<T::Native>,
     {
         let (keys, values) = self.into_parts();
         let key_length = keys.len();
 
-        if matches!(keys, DictionaryKeyArray::UniqueValues(_))
+        if keys.is_empty() || keys.is_null() {
+            return None;
+        } else if matches!(keys, DictionaryKeyArray::UniqueValues(_))
             && let DictionaryValueArray::Array(array) = &values
             && !array.is_fallible_conversion()
             && let Some(array) = array.as_array().as_primitive_opt()
         {
-            return array.slice(0, key_length).with_data_type(T::DATA_TYPE);
+            let array = array.slice(0, key_length);
+            return (array.null_count() < key_length).then(|| array.with_data_type(T::DATA_TYPE));
         }
 
         let mut builder = PrimitiveBuilder::<T>::with_capacity(key_length);
@@ -438,7 +441,8 @@ impl<'a> Dictionary<'a> {
 
         report_comparison_failures(diagnostic_receiver, failures.into_values());
 
-        builder.finish()
+        let array = builder.finish();
+        (array.null_count() < key_length).then_some(array)
     }
 }
 
@@ -1351,11 +1355,11 @@ mod tests {
         }
     }
 
-    /// Scenario: Implicit keys address empty, partial, or full prefixes of a sliced matching Arrow primitive array.
-    /// Guarantees: The fast path preserves row count, values, and nulls while reusing storage without invoking the callback.
+    /// Scenario: Implicit keys address empty, all-null, or mixed prefixes of a sliced matching Arrow array.
+    /// Guarantees: Empty and all-null prefixes return None; mixed prefixes retain row count and share storage without invoking the resolver.
     #[test]
     fn primitive_output_fast_path_respects_implicit_prefixes() {
-        let values = Int64Array::from(vec![Some(99), Some(7), None, Some(9), Some(10)]).slice(1, 4);
+        let values = Int64Array::from(vec![Some(99), None, Some(7), None, Some(10)]).slice(1, 4);
         for length in [0, 1, 2, 4] {
             run_bound_diagnostic_test(
                 |receiver| {
@@ -1368,9 +1372,14 @@ mod tests {
                         .into_primitive_array::<Int64Type, _, _>(receiver, |_| {
                             panic!("matching Arrow storage must bypass the callback")
                         });
+                    if length <= 1 {
+                        assert!(output.is_none());
+                        return;
+                    }
+                    let output = output.expect("prefix contains a value");
                     assert_eq!(
                         output.iter().collect::<Vec<_>>(),
-                        [Some(7), None, Some(9), Some(10)][..length],
+                        [None, Some(7), None, Some(10)][..length],
                     );
                     assert_eq!(output.values().as_ptr(), values.values().as_ptr());
                 },
@@ -1394,7 +1403,8 @@ mod tests {
                 .unwrap()
                 .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
                     panic!("matching nanosecond storage must bypass the resolver")
-                });
+                })
+                .expect("output contains values");
                 assert_eq!(output.iter().collect::<Vec<_>>(), expected);
                 assert_eq!(output.values().as_ptr(), values.values().as_ptr());
             },
@@ -1434,6 +1444,13 @@ mod tests {
                         .into_primitive_array::<TimestampNanosecondType, _, _>(receiver, |_| {
                             panic!("matching nanosecond storage must bypass the resolver")
                         });
+                        if length == 0 {
+                            assert!(explicit.is_none());
+                            assert!(implicit.is_none());
+                            return;
+                        }
+                        let explicit = explicit.expect("prefix contains a timestamp");
+                        let implicit = implicit.expect("prefix contains a timestamp");
                         assert_eq!(explicit.data_type(), &TimestampNanosecondType::DATA_TYPE);
                         assert_eq!(implicit.data_type(), explicit.data_type());
                         assert_eq!(explicit.iter().collect::<Vec<_>>(), expected[..length]);
@@ -1504,8 +1521,10 @@ mod tests {
                                     value => panic!("expected a non-null integer, got {value:?}"),
                                 }
                             });
-                        assert_eq!(output.len(), length);
-                        assert_eq!(output.iter().collect::<Vec<_>>(), expected[..length]);
+                        assert_eq!(
+                            output.map(|array| array.iter().collect::<Vec<_>>()),
+                            (length != 0).then(|| expected[..length].to_vec()),
+                        );
                     },
                     |diagnostics| assert!(diagnostics.is_empty()),
                 );
@@ -1563,7 +1582,10 @@ mod tests {
                         let output = Dictionary::new(keys.clone(), values.clone())
                             .unwrap()
                             .into_primitive_array::<T, _, _>(receiver, &resolve);
-                        assert_eq!(output.iter().collect::<Vec<_>>(), *expected);
+                        assert_eq!(
+                            output.map(|array| array.iter().collect::<Vec<_>>()),
+                            (!expected.is_empty()).then(|| expected.clone()),
+                        );
                     },
                     |diagnostics| {
                         if *failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
@@ -1647,7 +1669,7 @@ mod tests {
     }
 
     /// Scenario: Primitive, scalar, null, and implicit keys reference repeated UInt64 or timestamp conversion failures with unused suffixes.
-    /// Guarantees: Warnings count distinct referenced entries, empty and unused entries stay silent, and disabled warnings preserve output.
+    /// Guarantees: Empty and all-null results return None, but enabled warnings still count distinct referenced conversion failures.
     #[test]
     fn primitive_output_reports_distinct_referenced_conversion_failures() {
         for (values, message_suffix) in [
@@ -1728,7 +1750,10 @@ mod tests {
                                         value => panic!("unexpected source value: {value:?}"),
                                     }
                                 });
-                            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
+                            assert_eq!(
+                                output.map(|array| array.iter().collect::<Vec<_>>()),
+                                expected.iter().any(Option::is_some).then_some(expected),
+                            );
                         },
                         |diagnostics| {
                             if failure_count > 0 && level == ColumnarEngineDiagnosticLevel::Warn {
@@ -1766,14 +1791,12 @@ mod tests {
                     UInt64Array::from(vec![Some(u64::MAX), None, Some(7), Some(128)]).into(),
                 )
                 .expect("valid keys");
-                let output =
-                    dictionary.into_primitive_array::<Int8Type, _, _>(
-                        receiver,
-                        |value| match value {
-                            ValueOrRef::Integer(value) => i8::try_from(value).ok(),
-                            value => panic!("expected a non-null integer, got {value:?}"),
-                        },
-                    );
+                let output = dictionary
+                    .into_primitive_array::<Int8Type, _, _>(receiver, |value| match value {
+                        ValueOrRef::Integer(value) => i8::try_from(value).ok(),
+                        value => panic!("expected a non-null integer, got {value:?}"),
+                    })
+                    .expect("output contains valid integers");
                 assert_eq!(
                     output.iter().collect::<Vec<_>>(),
                     [None, None, None, None, Some(7), Some(7), None],
@@ -1785,6 +1808,22 @@ mod tests {
                     "Encountered 1 UInt64 value(s) which could not be converted into 'Integer'",
                 );
             },
+        );
+    }
+
+    /// Scenario: All referenced integers are rejected by the Int8 resolver.
+    /// Guarantees: A nonempty dictionary with no representable output returns None without a source conversion warning.
+    #[test]
+    fn primitive_output_omits_all_resolver_rejections() {
+        run_bound_diagnostic_test(
+            |receiver| {
+                let dictionary =
+                    Dictionary::new_scalar(DictionaryKeyType::Int8, 2, ValueOrRef::Integer(128));
+                let output = dictionary
+                    .into_primitive_array::<Int8Type, _, _>(receiver, |value| value.to_int::<i8>());
+                assert!(output.is_none());
+            },
+            |diagnostics| assert!(diagnostics.is_empty()),
         );
     }
 
