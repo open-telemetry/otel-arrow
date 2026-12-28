@@ -1367,33 +1367,26 @@ impl<'a> ExprPlanner<'a> {
         }
 
         // When the value expression cannot be evaluated directly as a DataFusion expression (for
-        // example a batch-eval scalar such as a metadata access function), evaluate it as a using
-        // the OTAP engine to a columnar value, then evaluate DataFusion on single column batch.
+        // example a batch-eval scalar such as a metadata access function), evaluate it using
+        // the OTAP engine to a columnar value, then evaluate DataFusion on a single column batch.
+        // Simple attribute accesses are already handled above as `BitmapNot(key_exists)`, so do
+        // not reduce compound expressions with an attribute scope to key existence here.
         let value = self.plan_scalar(value_expr, functions)?;
         if !value.expr.is_df_eval_expr() {
-            return match value
-                .expr
-                .effective_value_scope(&self.record_type)?
-                .as_ref()
-            {
-                DataScope::Attribute(attrs_id, key, path) => {
-                    Ok(Some(ScopedExpr::BitmapNot(Box::new(ScopedExpr::Eval {
-                        scope: DataScope::Attribute(*attrs_id, key.clone(), path.clone()),
-                        eval: LeafEval::new_df_expr_with_key_case(
-                            lit(true),
-                            false,
-                            self.attr_key_case_sensitive,
-                        )?,
-                    }))))
-                }
-                _ => Ok(Some(ScopedExpr::JoinAndEval {
-                    children: vec![value.expr],
-                    default_null_children: true,
-                    align_children_to_record: false,
-                    short_circuit: None,
-                    eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
-                })),
-            };
+            let align_children_to_record = matches!(
+                value
+                    .expr
+                    .effective_value_scope(&self.record_type)?
+                    .as_ref(),
+                DataScope::Attribute(_, _, _)
+            );
+            return Ok(Some(ScopedExpr::JoinAndEval {
+                children: vec![value.expr],
+                default_null_children: true,
+                align_children_to_record,
+                short_circuit: None,
+                eval: LeafEval::new_df_expr(col(arg_column_name(0)).is_null(), true)?,
+            }));
         }
 
         Ok(None)

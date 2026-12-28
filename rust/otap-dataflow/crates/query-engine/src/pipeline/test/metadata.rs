@@ -1437,3 +1437,67 @@ async fn test_filter_by_transport_header_null_comparison() {
         assert_eq!(result.num_items(), 3, "query: {query}");
     }
 }
+
+/// Scenario: `replace` combines an existing resource attribute with a missing resource attribute
+/// or a transport header value, and the result is compared against `null`.
+/// Guarantees: null propagation is evaluated instead of reducing the check to existence of the
+/// first attribute, so rows are kept when the second argument is null and dropped when both
+/// arguments are present.
+#[tokio::test]
+async fn test_filter_by_replace_with_attribute_null_comparison() {
+    let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
+    let pipeline_options = PipelineOptions {
+        node_bindings: context.node_bindings(),
+        signal_context: SignalContext::Single(SignalKind::Logs),
+        ..Default::default()
+    };
+
+    let mut attr_logs = to_logs_data(vec![LogRecord::build().event_name("hello.world").finish()]);
+    attr_logs.resource_logs[0].resource = Some(
+        Resource::build()
+            .attributes(vec![KeyValue::new("x", AnyValue::new_string("baz"))])
+            .finish(),
+    );
+    let attr_batch = otlp_to_otap(&OtlpProtoMessage::Logs(attr_logs));
+
+    let attr_query = "signals | where replace(resource.attributes[\"x\"], resource.attributes[\"y\"], \"bar\") == null";
+    let result = execute_pipeline(
+        attr_query,
+        pipeline_options.clone(),
+        attr_batch,
+        context.without_header(),
+    )
+    .await;
+    assert_eq!(result.num_items(), 1, "query: {attr_query}");
+
+    let mut header_logs = to_logs_data(vec![LogRecord::build().event_name("hello.world").finish()]);
+    header_logs.resource_logs[0].resource = Some(
+        Resource::build()
+            .attributes(vec![KeyValue::new("k", AnyValue::new_string("bar"))])
+            .finish(),
+    );
+    let header_batch = otlp_to_otap(&OtlpProtoMessage::Logs(header_logs));
+
+    let header_query = "signals | where replace(resource.attributes[\"k\"], transport_header_string_value(\"foo\"), \"z\") == null";
+
+    // header present -- replace evaluates to "baz", so predicate is false
+    let result = execute_pipeline(
+        header_query,
+        pipeline_options.clone(),
+        header_batch.clone(),
+        context.with_text(&["bar"]),
+    )
+    .await;
+    assert_eq!(result.num_items(), 0, "query: {header_query}");
+
+    // header absent -- replace evaluates to null, so predicate is true and row is kept
+    let result = execute_pipeline(
+        header_query,
+        pipeline_options,
+        header_batch,
+        context.without_header(),
+    )
+    .await;
+    assert_eq!(result.num_items(), 1, "query: {header_query}");
+}
