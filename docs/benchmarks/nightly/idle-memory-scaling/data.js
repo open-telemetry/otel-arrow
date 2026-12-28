@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798422456196,
+  "lastUpdate": 1798479272272,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Drew Relmas",
-            "username": "drewrelmas",
-            "email": "drewrelmas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "32abb25dd613ea36a97504ba79da5e427a3bef72",
-          "message": "Add AaronRM as Triager (#3063)\n\n# Change Summary\n\nUpdate docs\n\n## What issue does this PR close?\n\n* Closes #3062",
-          "timestamp": "2026-05-22T15:56:41Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/32abb25dd613ea36a97504ba79da5e427a3bef72"
-        },
-        "date": 1779507450829,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.07,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.83,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.9997,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 15.76,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=15.9 MiB, error=0.9%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 16.52,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.7 MiB, error=1.3%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 18.63,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.4 MiB, error=1.3%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.86,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.7 MiB, error=0.7%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 28.35,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=28.3 MiB, error=0.0%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 41.58,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=41.6 MiB, error=0.1%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 40.49,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=41.0 MiB, error=1.2%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "renovate[bot]",
+            "username": "renovate[bot]",
+            "email": "29139614+renovate[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "5708e1119d5731aa5c1ce48c0edd5877b5f01ee1",
+          "message": "chore(deps): update python:3.15-slim docker digest to 0f67aa5 (#5263)\n\n> [!IMPORTANT]\nMend-hosted Renovate will be moving to a proxy for Maven Central in\nearly 2027.\n>\n>Learn more [about why we're making the change, and the dates we're\ncurrently targeting in the announcement\nthread](https://redirect.github.com/renovatebot/renovate/discussions/48599).\n<hr>\n\nThis PR contains the following updates:\n\n| Package | Type | Update | Change |\n|---|---|---|---|\n| [python](https://hub.docker.com/_/python)\n([source](https://redirect.github.com/docker-library/python)) | final |\ndigest | `b70a7fb` → `0f67aa5` |\n\nFor interpreter upgrades, regenerate all three Python lockfiles with the\ntarget Python using the command in each header, include any required\ncompanion dependency upgrades, and verify compatibility before merging.\n\n---\n\n### Configuration\n\n📅 **Schedule**: (UTC)\n\n- Branch creation\n  - \"before 8am on Friday\"\n- Automerge\n  - At any time (no schedule defined)\n\n🚦 **Automerge**: Disabled by config. Please merge this manually once you\nare satisfied.\n\n♻ **Rebasing**: Whenever PR becomes conflicted, or you tick the\nrebase/retry checkbox.\n\n🔕 **Ignore**: Close this PR and you won't be reminded about this update\nagain.\n\n---\n\n- [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check\nthis box\n\n---\n\nThis PR was generated by [Mend Renovate](https://mend.io/renovate/).\nView the [repository job\nlog](https://developer.mend.io/github/open-telemetry/otel-arrow).\n\n<!--renovate-debug:eyJjcmVhdGVkSW5WZXIiOiI0NS40Ny4xIiwibGFiZWxzIjpbImRlcGVuZGVuY2llcyJdLCJ0YXJnZXRCcmFuY2giOiJtYWluIiwidXBkYXRlZEluVmVyIjoiNDUuNDcuMSJ9-->\n\nCo-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-28T16:25:54Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/5708e1119d5731aa5c1ce48c0edd5877b5f01ee1"
+        },
+        "date": 1798479271548,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.95,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.85,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9996,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.66,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.8 MiB, error=1.0%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.61,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.7 MiB, error=0.3%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.34,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.4 MiB, error=0.2%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.18,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.8 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.51,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.6 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.29,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.3 MiB, error=0.1%"
           }
         ]
       }
