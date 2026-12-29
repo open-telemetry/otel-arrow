@@ -133,7 +133,8 @@ canonical component identity.
 ### Pipeline extension
 
 An extension in a pipeline. The local and the shared variant of an extension are
-separate entities. A variant that no node uses is not registered.
+separate entities. If no node uses a variant, it is dropped while the pipeline is
+built, along with its entity. Background extensions are always kept.
 
 Attributes:
 

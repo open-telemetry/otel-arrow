@@ -138,9 +138,9 @@ flowchart LR
 1. **Construction.** At factory time, `create()` deserializes and validates the
    config, builds an `Auth` (an OAuth 2.0 client bound to the grant type,
    `token_url`, scopes, `endpoint_params`, and a TLS-configured HTTP client),
-   and constructs the extension with an empty `watch` channel
-   (`Option<BearerToken> = None`). The engine registers the metric set once it
-   knows that a node uses the extension.
+   registers the metric set, and constructs the extension with an empty `watch`
+   channel (`Option<BearerToken> = None`). If no node uses the extension, the
+   engine drops it and releases the metric set.
 2. **Background refresh.** When the engine spawns the extension, `start()` runs a
    loop that requests a token, publishes it onto the `watch` channel, and
    schedules the next refresh `expiry_buffer` ahead of expiry. After the first
