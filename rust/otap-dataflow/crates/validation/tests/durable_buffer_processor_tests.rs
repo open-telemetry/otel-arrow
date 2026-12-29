@@ -570,10 +570,16 @@ where
         0,
         "metric sets should be cleaned up"
     );
+    let mut remaining: Vec<_> = registry
+        .typed_entities()
+        .iter()
+        .map(|entity| entity.entity_type())
+        .collect();
+    remaining.sort_unstable();
     assert_eq!(
-        registry.entity_count(),
-        3,
-        "only the engine, NUMA node and core of the controller should remain"
+        remaining,
+        ["core", "engine", "numa_node"],
+        "only the entities of the controller should remain"
     );
     drop(controller_ctx);
     assert_eq!(registry.entity_count(), 0, "entities should be cleaned up");
