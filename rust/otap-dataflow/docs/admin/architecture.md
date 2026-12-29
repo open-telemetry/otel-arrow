@@ -123,14 +123,15 @@ UI state lives in module-level variables in `main.js`.
 
 ### Filter and selection state
 
-- `selectedPipelineKey`, `selectedCoreId`
+- `selectedPipelineKey`, `selectedGenerationKey` (null for all), `selectedCoreId`
 - `selectedEdgeId`, `selectedNodeId`
 - `hideZeroActivity`, `dagSearchQuery`, `metricMode`
 - `showControlChannels`, `showPipelineCharts`
 
 Filter changes reset dependent visualization state through
 `resetVisualizationStateForFilterChange()`. This includes the automatic choice of
-another pipeline or core when the selected one is gone (`resolveSelection()`).
+another pipeline, generation or core when the selected one is gone
+(`resolveSelection()`). Polls that leave the view as it was do not reset it.
 
 ### Time and hover state
 
@@ -161,6 +162,23 @@ Series are trimmed to `MAX_WINDOW_MS`.
 Selector entries come from `entity-model.js`: pipelines from `getPipelineEntries()`
 and the cores that they run on from `getPipelineCoreIds()`. A pipeline without
 instances can be selected, and shows no cores and an empty graph.
+
+The generation selector lists the generations of the selected pipeline with their
+cores (`getPipelineGenerations()`), and is shown only if there are several, for
+example during a rollout:
+
+- The default is all generations. A selected generation that goes away falls back
+  to all.
+- The core selector lists only cores of the selected generation. A selected core
+  that the generation does not run on falls back to all cores.
+- A generation is identified by `pipeline.uid` and its number, because a pipeline
+  that was deleted and created again starts over with its numbers. The labels then
+  name the end of the pipeline uid.
+- The view of connected pipelines always shows all generations.
+- Only one of the generation and core selectors is open at a time, and Escape
+  closes it (`setOpenDropdown()`).
+- The engine lists an entity until its last metrics are exported, so a stopped
+  generation can stay in the list for a short time.
 
 Pipeline selector UI keeps hierarchy readability using optgroups by
 `pipeline_group.id`.
@@ -232,6 +250,14 @@ channel kind (`pdata` or `control`), without values:
   in `node.id` and `port.id`, which are matched within the instance
 - sets and data points that match nothing are skipped
 - nodes and edges without metrics stay in the graph without values
+- a `channel` set with a capacity of 0 has not been reported yet and is skipped,
+  so the queue has no values and does not count in averages
+- traffic of all shown instances is added up
+- queue depth, capacity and node gauges are averaged over the cores of one
+  generation, but never over generations: `getGaugeGroups()` gives each generation
+  its own labelled values
+- with one core selected, each instance has its own exact values, because two
+  instances of one generation can overlap on a core during a resize or rollback
 - nodes without channels stay in the graph too; "No pdata channels found." is
   shown only for a graph without nodes
 - user-configured (`custom`) node attributes are not part of the entity, so they
@@ -282,6 +308,7 @@ node --check crates/admin/ui/js/main.js \
   crates/admin/ui/js/engine-metrics.js \
   crates/admin/ui/js/pipeline-metrics.js \
   crates/admin/ui/js/selection-model.js \
+  crates/admin/ui/js/selectors-ui.js \
   crates/admin/ui/js/inter-pipeline-topology.js \
   crates/admin/ui/js/control-utils.js \
   crates/admin/ui/js/dom-safety.js

@@ -201,9 +201,17 @@
               <select id="pipeline-select" class="sr-only"></select>
             </div>
           </div>
+          <div id="generation-selector" class="relative flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900/60 px-3 py-1 hidden">
+            <span>Generation</span>
+            <button id="generation-select-btn" type="button" aria-haspopup="true" aria-expanded="false" class="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900/60 px-2 py-0.5 text-slate-200 focus:border-sky-400 focus:outline-none">
+              <span id="generation-select-value">n/a</span>
+              <span class="text-slate-400">▾</span>
+            </button>
+            <div id="generation-overlay" class="pipeline-overlay hidden"></div>
+          </div>
           <div id="core-selector" class="relative flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900/60 px-3 py-1">
             <span>Core</span>
-            <button id="core-select-btn" class="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900/60 px-2 py-0.5 text-slate-200 focus:border-sky-400 focus:outline-none">
+            <button id="core-select-btn" aria-haspopup="true" aria-expanded="false" class="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900/60 px-2 py-0.5 text-slate-200 focus:border-sky-400 focus:outline-none">
               <span id="core-select-swatch" class="core-select-swatch"></span>
               <span id="core-select-value">n/a</span>
               <span class="text-slate-400">▾</span>

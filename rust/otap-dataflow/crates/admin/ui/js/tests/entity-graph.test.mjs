@@ -97,7 +97,7 @@ test("buildEntityGraph needs no metrics", () => {
     ]
   );
   assert.ok(graph.nodes.every((node) => node.metricSets.length === 0));
-  assert.ok(graph.edges.every((edge) => edge.data.metrics.length === 0));
+  assert.ok(graph.edges.every((edge) => edge.data.queues[0].metrics.length === 0));
   assert.ok(graph.edges.every((edge) => edge.data.sender.metrics.length === 0));
 });
 
@@ -170,7 +170,6 @@ test("the graph of a reporting instance has the shape that rendering expects", (
           "channel.type": "mpsc",
           "channel.impl": "internal",
         },
-        metrics: sets.find((set) => set.name === "channel").metrics,
         sender: {
           nodeId: `${scope}router`,
           displayNodeId: "router",
@@ -185,6 +184,7 @@ test("the graph of a reporting instance has the shape that rendering expects", (
           metrics: sets.find((set) => set.name === "channel.receiver").metrics,
           port: "input",
         },
+        queues: [{ label: null, metrics: sets.find((set) => set.name === "channel").metrics }],
         multiSender: false,
         multiReceiver: true,
       },
@@ -233,10 +233,12 @@ test("aggregate merges the values of all cores", () => {
   const { data } = findEdge(graph, "filter_a", "sink");
   assert.deepEqual(data.sender.metrics.map((metric) => metric.value), [12]);
   assert.deepEqual(
-    data.metrics.map((metric) => [metric.name, metric.value]),
+    data.queues.map((queue) => queue.metrics.map((metric) => [metric.name, metric.value])),
     [
-      ["queue.depth", 15],
-      ["capacity", 128],
+      [
+        ["queue.depth", 15],
+        ["capacity", 128],
+      ],
     ]
   );
   for (const node of graph.nodes) {
@@ -282,7 +284,7 @@ test("control channels belong to the node that they are connected to", () => {
   const { data } = graph.edges[0];
   assert.equal(total(data.sender.metrics), 3);
   assert.equal(total(data.receiver.metrics), 3);
-  assert.equal(data.metrics.length, 2);
+  assert.equal(data.queues[0].metrics.length, 2);
 });
 
 // Scenario: One channel endpoint reports its outcomes and failures in several metric sets.
@@ -303,29 +305,181 @@ test("attachMetricSets collects the data points of an endpoint", () => {
   const { data } = findEdge(graph, "router", "filter_a");
   assert.equal(data.sender.metrics.length, 3);
   assert.equal(data.receiver.metrics.length, 1);
-  assert.deepEqual(data.metrics.map((metric) => metric.name), ["queue.depth", "capacity"]);
+  assert.deepEqual(data.queues[0].metrics.map((metric) => metric.name), ["queue.depth", "capacity"]);
 });
 
-// Scenario: During a rollout, the queue of the old instance is full and the channel of the
-// new instance reports an empty queue without a capacity.
-// Guarantees: The first depth and capacity of the edge, which are shown, come from the same
-// instance and are not averaged over generations.
-test("attachMetricSets does not mix the queue gauges of two generations", () => {
+const queuesOf = (graph) =>
+  findEdge(graph, "router", "filter_a").data.queues.map((queue) => [
+    queue.label,
+    queue.metrics.find((metric) => metric.name === "queue.depth")?.value ?? null,
+  ]);
+
+const sentOf = (graph) =>
+  findEdge(graph, "router", "filter_a").data.sender.metrics.map((metric) => metric.value);
+
+// Scenario: Generation 0 runs on two cores and generation 1 on one of them, all with
+// traffic and queued messages. Generation 2 has not reported yet.
+// Guarantees: Over all cores, traffic is added up, each generation has its own queue depth,
+// averaged over its own cores only, and the silent one is listed without a value.
+test("each generation has its own queue", () => {
+  const list = [
+    { core: 2, generation: 0 },
+    { core: 3, generation: 0 },
+    { core: 2, generation: 1 },
+    { core: 3, generation: 2 },
+  ];
   const instances = instancesOf(
-    instanceEntities({ ...WIRING, generation: 0 }),
-    instanceEntities({ ...WIRING, generation: 1 })
+    ...list.map((instance) => instanceEntities({ ...WIRING, ...instance }))
   );
-  const queue = (generation, depth, capacity) => ({
-    ...trafficSets({ generation }, 0).find((set) => set.name === "channel"),
-    metrics: [gauge("queue.depth", depth), gauge("capacity", capacity)],
+  const sets = [
+    ...trafficSets(list[0], 1, 10),
+    ...trafficSets(list[1], 2, 30),
+    ...trafficSets(list[2], 4, 100),
+  ];
+
+  const graph = attachMetricSets(buildEntityGraph(instances, { aggregate: true }), sets);
+  assert.deepEqual(queuesOf(graph), [
+    ["Generation 0", 20],
+    ["Generation 1", 100],
+    ["Generation 2", null],
+  ]);
+  const { data } = findEdge(graph, "router", "filter_a");
+  assert.deepEqual(data.sender.metrics.map((metric) => metric.value), [7]);
+
+  const onCore2 = instances.filter((instance) => instance.core.attributes.id === 2);
+  assert.deepEqual(queuesOf(attachMetricSets(buildEntityGraph(onCore2), sets)), [
+    ["Generation 0", 10],
+    ["Generation 1", 100],
+  ]);
+});
+
+// Scenario: Two instances of one generation overlap on the selected core.
+// Guarantees: Their queues are listed separately with exact values and different labels,
+// while their traffic is added up.
+test("overlapping instances of one generation have separate queues", () => {
+  const instances = instancesOf(
+    instanceEntities({ ...WIRING, run: "aaaaaaaa" }),
+    instanceEntities({ ...WIRING, run: "bbbbbbbb" })
+  );
+  const sets = [
+    ...trafficSets({ run: "aaaaaaaa" }, 3, 10),
+    ...trafficSets({ run: "bbbbbbbb" }, 4, 30),
+  ];
+
+  const graph = attachMetricSets(buildEntityGraph(instances), sets);
+  assert.deepEqual(queuesOf(graph), [
+    ["Generation 0, instance aaaaaaaa", 10],
+    ["Generation 0, instance bbbbbbbb", 30],
+  ]);
+  assert.deepEqual(sentOf(graph), [7]);
+});
+
+// Scenario: A pipeline was deleted and created again. Both have a generation 0 with queued
+// messages and traffic, and the old one is still listed.
+// Guarantees: Their queues are not averaged together and have different labels, while their
+// traffic is added up.
+test("a recreated pipeline has its own queue", () => {
+  const list = [{ uid: "old-aaaaaaaa" }, { uid: "new-bbbbbbbb", core: 3 }];
+  const instances = instancesOf(
+    ...list.map((instance) => instanceEntities({ ...WIRING, ...instance }))
+  );
+  const sets = [...trafficSets(list[0], 3, 10), ...trafficSets(list[1], 4, 30)];
+
+  const graph = attachMetricSets(buildEntityGraph(instances, { aggregate: true }), sets);
+  assert.deepEqual(queuesOf(graph), [
+    ["Generation 0 (pipeline bbbbbbbb)", 30],
+    ["Generation 0 (pipeline aaaaaaaa)", 10],
+  ]);
+  assert.deepEqual(sentOf(graph), [7]);
+});
+
+// Scenario: One core reports its queues, and another still exports a depth and capacity of 0
+// because it has not reported them yet. Then no core has reported.
+// Guarantees: The average covers only the core that reported, and without any the queue is
+// listed without values instead of a depth of 0.
+test("queues that have not been reported yet have no values", () => {
+  const cores = [{ core: 2 }, { core: 3 }];
+  const instances = instancesOf(
+    ...cores.map((instance) => instanceEntities({ ...WIRING, ...instance }))
+  );
+  const unreported = (sets) =>
+    sets.map((set) =>
+      set.name === "channel"
+        ? { ...set, metrics: set.metrics.map((metric) => ({ ...metric, value: 0 })) }
+        : set
+    );
+  const valuesOf = (...sets) =>
+    findEdge(
+      attachMetricSets(buildEntityGraph(instances, { aggregate: true }), sets.flat()),
+      "router",
+      "filter_a"
+    ).data.queues.map((queue) => queue.metrics.map((metric) => [metric.name, metric.value]));
+
+  const [first, second] = cores.map((instance) => trafficSets(instance, 1, 20));
+  assert.deepEqual(valuesOf(first, unreported(second)), [
+    [
+      ["queue.depth", 20],
+      ["capacity", 128],
+    ],
+  ]);
+  assert.deepEqual(valuesOf(unreported(first), unreported(second)), [[]]);
+});
+
+// Scenario: Two pipelines with one generation each are drawn in the connected view, and one
+// of them then gets a second generation.
+// Guarantees: Only the queues of the pipeline with several generations are labelled.
+test("queues are labelled only for a pipeline with several generations", () => {
+  const labels = (...lists) => {
+    const graph = buildEntityGraph(instancesOf(...lists), {
+      scopeByPipeline: true,
+      aggregate: true,
+    });
+    return ["demo|ingest", "demo|other"].map((key) =>
+      graph.edges
+        .find((edge) => edge.data.sender.pipelineKey === key)
+        .data.queues.map((queue) => queue.label)
+    );
+  };
+  const lists = [
+    instanceEntities(WIRING),
+    instanceEntities({ ...WIRING, pipeline: "other", uid: "uid-2" }),
+  ];
+
+  assert.deepEqual(labels(...lists), [[null], [null]]);
+  assert.deepEqual(labels(...lists, instanceEntities({ ...WIRING, generation: 1 })), [
+    ["Generation 0", "Generation 1"],
+    [null],
+  ]);
+});
+
+// Scenario: A node reports a counter and a gauge in two generations, and the rollout changed
+// one of its attributes.
+// Guarantees: The counter is shown once as a sum. The gauge is shown per generation, and
+// the node does not claim to belong to one generation.
+test("node gauges stay separate per generation", () => {
+  const lists = [0, 1].map((generation) => instanceEntities({ ...WIRING, generation }));
+  const sets = [0, 1].map((generation) => {
+    const set = nodeSet("router", "receiver", { generation }, [
+      counter("consumed", 5),
+      gauge("pending", 10 * (generation + 1)),
+    ]);
+    set.attributes["node.urn"] = { String: `urn:v${generation}` };
+    return set;
   });
-  const sets = [queue(0, 100, 100), queue(1, 0, 0)];
 
   for (const aggregate of [false, true]) {
-    const graph = attachMetricSets(buildEntityGraph(instances, { aggregate }), sets);
-    const { metrics } = findEdge(graph, "router", "filter_a").data;
-    const value = (name) => metrics.find((metric) => metric.name === name).value;
-    assert.deepEqual([value("queue.depth"), value("capacity")], [100, 100]);
+    const graph = attachMetricSets(buildEntityGraph(instancesOf(...lists), { aggregate }), sets);
+    const node = graph.nodes.find((item) => item.id === "router");
+    assert.deepEqual(
+      node.metricSets.map((set) => [set.label, set.metrics.map((metric) => metric.value)]),
+      [
+        [undefined, [10]],
+        ["Generation 0", [10]],
+        ["Generation 1", [20]],
+      ]
+    );
+    assert.equal("pipeline_instance.deployment_generation" in node.displayAttrs, false);
+    assert.equal(node.displayAttrs["pipeline.uid"], "uid-1");
   }
 });
 
