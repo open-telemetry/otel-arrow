@@ -187,6 +187,7 @@ mod tests {
     /// Guarantees: Capture preserves duplicates, ignores other routes and rejects invalid requests.
     #[tokio::test]
     async fn capture_keeps_log_multiplicity() -> Result<()> {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
         let server = pipeline_node::services().await;
         let http = reqwest::Client::new();
         let _ = http.get(format!("{}/other", server.uri())).send().await?;
