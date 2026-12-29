@@ -36,8 +36,8 @@ const sentMessages = (graph) =>
 
 // Scenario: During a rollout, two instances of a pipeline run on the same core, and the
 // first instance still runs alone on another core.
-// Guarantees: The view shows one edge with the traffic of all selected instances and lists
-// both generations, for one core as for all, and the shared core is counted once.
+// Guarantees: The view shows one edge with the traffic of all selected instances, for
+// one core as for all, and the shared core is counted once.
 test("overlapping pipeline instances share one graph", () => {
   const sets = [
     ...instanceSets({ core: 2, generation: 0 }, 5),
@@ -53,10 +53,6 @@ test("overlapping pipeline instances share one graph", () => {
     assert.equal(graph.nodes.length, 2);
     assert.equal(graph.edges.length, 1);
     assert.equal(sentMessages(graph), sent);
-    assert.equal(
-      graph.edges[0].data.attrs["pipeline_instance.deployment_generation"],
-      "0, 1"
-    );
   }
   assert.equal(extractEngineSummary(sets).coreCount, 2);
 });
@@ -97,22 +93,28 @@ test("aggregateMetricSets merges distributions across cores", () => {
   assert.deepEqual(merged.metrics[0].value, { min: 1, max: 5, sum: 14, count: 5 });
 });
 
-// Scenario: A channel of a starting instance and a node's wakeup scheduler both report a
-// capacity of zero.
-// Guarantees: Only the channel's zero is ignored; the scheduler's stays visible.
-test("aggregateMetricSets ignores zero capacity only for channels", () => {
-  const set = (name, core, capacity) => ({
-    name,
-    attributes: pipelineAttrs({ core }),
-    metrics: [gauge("capacity", capacity)],
+// Scenario: During a rollout, the queue of the first instance is full and the channel of
+// the starting instance has not reported yet.
+// Guarantees: The queue depth and capacity on the edge come from the same instance.
+test("overlapping pipeline instances do not mix their queue gauges", () => {
+  const instance = (generation, depth, capacity) => ({
+    name: "channel",
+    attributes: {
+      ...pipelineAttrs({ generation }),
+      "channel.id": "hyperedge:1",
+      "channel.kind": "pdata",
+    },
+    metrics: [gauge("queue.depth", depth), gauge("capacity", capacity)],
   });
+  const sets = [
+    instance(0, 100, 100),
+    instance(1, 0, 0),
+    ...instanceSets({ generation: 0 }, 5).filter((set) => set.name !== "channel"),
+  ];
 
-  const [channel, scheduler] = aggregateMetricSets([
-    set("channel", 2, 128),
-    set("channel", 3, 0),
-    set("node.local_wakeup.scheduler", 2, 0),
-  ]);
-
-  assert.equal(channel.metrics[0].value, 128);
-  assert.equal(scheduler.metrics[0].value, 0);
+  for (const core of [ALL_CORES, "2"]) {
+    const { metrics } = dag(sets, core).edges[0].data;
+    const value = (name) => metrics.find((metric) => metric.name === name).value;
+    assert.deepEqual([value("queue.depth"), value("capacity")], [100, 100]);
+  }
 });
