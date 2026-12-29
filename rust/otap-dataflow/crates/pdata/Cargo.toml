@@ -89,6 +89,10 @@ harness = false
 required-features = ["testing"]
 
 [[bench]]
+name = "filter_uint32_ids"
+harness = false
+
+[[bench]]
 name = "fixed_size_binary_dictionary"
 harness = false
 

@@ -7,7 +7,9 @@ use arrow::array::{
     StructArray, UInt16Array, UInt32Array, downcast_dictionary_array,
 };
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::{ArrowPrimitiveType, DataType, UInt8Type, UInt16Type, UInt32Type};
+use arrow::datatypes::{
+    ArrowDictionaryKeyType, ArrowPrimitiveType, DataType, UInt8Type, UInt16Type, UInt32Type,
+};
 use regex::Regex;
 use roaring::RoaringBitmap;
 
@@ -707,12 +709,8 @@ pub fn build_uint16_id_filter(
     }
 }
 
-/// build_uint32_id_filter() takes a id_set of u32 which contains ids we want to remove and the id_column that
-/// the set of id's should map to. The function then iterates through the ids and builds a filter
-/// that matches those ids and inverts it so the returned BooleanArray when applied will remove rows
-/// that contain those ids
-/// This will return an error if the column is not DataType::UInt32, DataType::Dictionary(UInt8, UInt32)
-/// or DataType::Dictionary(UInt16, UInt32)
+/// Builds a selection mask for the given UInt32 IDs. Exclude rules invert the
+/// returned mask at the call site.
 pub fn build_uint32_id_filter(
     id_column: &Arc<dyn Array>,
     id_set: &RoaringBitmap,
@@ -720,6 +718,25 @@ pub fn build_uint32_id_filter(
     if (id_column.len() >= ID_COLUMN_LENGTH_MIN_THRESHOLD)
         && ((id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD)
     {
+        // Above the small-set cap, avoid projecting dictionary keys once per ID.
+        if id_set.len() > ID_SET_MAX_LENGTH_THRESHOLD as u64
+            && let DataType::Dictionary(key, value) = id_column.data_type()
+            && value.as_ref() == &DataType::UInt32
+        {
+            let filter = match key.as_ref() {
+                DataType::UInt8 => id_column
+                    .as_dictionary_opt::<UInt8Type>()
+                    .and_then(|dict| build_uint32_dictionary_id_filter(dict, id_set)),
+                DataType::UInt16 => id_column
+                    .as_dictionary_opt::<UInt16Type>()
+                    .and_then(|dict| build_uint32_dictionary_id_filter(dict, id_set)),
+                _ => None,
+            };
+            if let Some(filter) = filter {
+                return Ok(filter);
+            }
+        }
+
         // Start from all-false, not all-null: under Kleene logic `null OR false`
         // stays null, and exclude rules negate this filter, where `not(null)` is
         // still null and drops the row.
@@ -868,6 +885,29 @@ pub fn build_uint32_id_filter(
             }),
         }
     }
+}
+
+fn build_uint32_dictionary_id_filter<K: ArrowDictionaryKeyType>(
+    dictionary: &DictionaryArray<K>,
+    id_set: &RoaringBitmap,
+) -> Option<BooleanArray> {
+    let values = dictionary.values().as_primitive_opt::<UInt32Type>()?;
+    // A row slice can retain a much larger dictionary. Bound the lookup by
+    // the visible row count as well as the supported key space.
+    if values.len() > dictionary.len().min(usize::from(u16::MAX) + 1) {
+        return None;
+    }
+
+    let selected: Vec<bool> = values
+        .iter()
+        .map(|value| value.is_some_and(|id| id_set.contains(id)))
+        .collect();
+    let mask = BooleanBuffer::collect_bool(dictionary.len(), |row| {
+        // Null keys may have out-of-bounds physical slots. Both kinds of
+        // logical null must be false, not null, so the mask can be inverted.
+        dictionary.key(row).is_some_and(|key| selected[key])
+    });
+    Some(BooleanArray::from(mask))
 }
 
 /// build_id_filter() takes a set of ids either u16 or u32 and maps it it's corresponding method
@@ -1876,8 +1916,11 @@ pub fn filter_otap_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Array, BooleanArray, DictionaryArray, StringArray, StringViewArray};
-    use arrow::datatypes::UInt16Type;
+    use arrow::array::{
+        Array, BooleanArray, DictionaryArray, Int16Array, Int32Array, StringArray, StringViewArray,
+        UInt8Array,
+    };
+    use arrow::datatypes::{Int16Type, UInt16Type};
     use roaring::RoaringBitmap;
     use std::sync::Arc;
 
@@ -1943,6 +1986,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Scenario: Many selected IDs below the repeated-comparison cutoff are
+    /// applied to sliced UInt8 and UInt16 dictionaries, including duplicate IDs,
+    /// a null value physically storing a selected ID, and out-of-range null keys.
+    /// Guarantees: Both duplicate slots match; nulls and misses are false, their
+    /// negation keeps those rows, and a nonempty disjoint ID set selects nothing.
+    #[test]
+    fn test_build_uint32_id_filter_sliced_dictionaries() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let values = UInt32Array::new(
+            vec![999, 2, 2, 2, 400, 999].into(),
+            Some(NullBuffer::from(vec![true, true, true, false, true, true])),
+        );
+        let values: ArrayRef = Arc::new(values.slice(1, 4));
+        let slots: Vec<u8> = [3, 0, 1, 2, u8::MAX]
+            .into_iter()
+            .cycle()
+            .take(len + 1)
+            .collect();
+        let valid = NullBuffer::from(
+            slots
+                .iter()
+                .map(|&slot| slot != u8::MAX)
+                .collect::<Vec<_>>(),
+        );
+        let wide_slots: Vec<u16> = slots.iter().copied().map(u16::from).collect();
+        let narrow = DictionaryArray::<UInt8Type>::new(
+            UInt8Array::new(slots.into(), Some(valid.clone())),
+            values.clone(),
+        );
+        let wide = DictionaryArray::<UInt16Type>::new(
+            UInt16Array::new(wide_slots.into(), Some(valid)),
+            values,
+        );
+        let columns: [ArrayRef; 2] = [Arc::new(narrow.slice(1, len)), Arc::new(wide.slice(1, len))];
+        let selected: RoaringBitmap = (0..64).map(|id| id * 2).collect();
+        let disjoint: RoaringBitmap = (0..64).map(|id| id * 2 + 1).collect();
+        let expected = BooleanArray::from((0..len).map(|i| i % 5 < 2).collect::<Vec<_>>());
+
+        for column in columns {
+            let mask = build_uint32_id_filter(&column, &selected).unwrap();
+            assert_eq!(mask, expected);
+            assert_eq!(mask.null_count(), 0);
+            let inverted = arrow::compute::not(&mask).unwrap();
+            assert_eq!(inverted.null_count(), 0);
+            assert_eq!(inverted.true_count(), len - expected.true_count());
+
+            let mask = build_uint32_id_filter(&column, &disjoint).unwrap();
+            assert_eq!(mask.null_count(), 0);
+            assert_eq!(mask.true_count(), 0);
+        }
+    }
+
+    /// Scenario: A many-ID selection sees dictionaries outside the lookup's
+    /// budget or supported key/value types, including an empty selection.
+    /// Guarantees: Arrow's comparison still handles oversized dictionaries and
+    /// other compatible key types, rejects wrong value types, and is not invoked
+    /// for an empty selection.
+    #[test]
+    fn test_build_uint32_id_filter_dictionary_comparison_fallback() {
+        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD;
+        let ids: RoaringBitmap = (0..64).collect();
+        let oversized =
+            UInt32Array::new(vec![2; len + 1].into(), Some(NullBuffer::new_null(len + 1)));
+        let column: ArrayRef = Arc::new(DictionaryArray::<UInt16Type>::new(
+            UInt16Array::from_value(0, len),
+            Arc::new(oversized),
+        ));
+        let mask = build_uint32_id_filter(&column, &ids).unwrap();
+        assert_eq!(mask.null_count(), 0);
+        assert_eq!(mask.true_count(), 0);
+
+        let signed_keys: ArrayRef = Arc::new(DictionaryArray::<Int16Type>::new(
+            Int16Array::from_value(0, len),
+            Arc::new(UInt32Array::from(vec![7])),
+        ));
+        assert_eq!(
+            build_uint32_id_filter(&signed_keys, &ids)
+                .unwrap()
+                .true_count(),
+            len
+        );
+
+        let wrong_values: ArrayRef = Arc::new(DictionaryArray::<UInt8Type>::new(
+            UInt8Array::from_value(0, len),
+            Arc::new(Int32Array::from(vec![7])),
+        ));
+        assert!(matches!(
+            build_uint32_id_filter(&wrong_values, &ids),
+            Err(Error::ColumnDataTypeMismatch {
+                expect: DataType::UInt32,
+                ..
+            })
+        ));
+        let mask = build_uint32_id_filter(&wrong_values, &RoaringBitmap::new()).unwrap();
+        assert_eq!(mask.null_count(), 0);
+        assert_eq!(mask.true_count(), 0);
     }
 
     /// Scenario: a regex Pattern matched against a Utf8 array containing a null.
