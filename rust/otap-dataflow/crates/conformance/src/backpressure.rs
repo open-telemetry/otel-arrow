@@ -11,7 +11,7 @@ mod tests;
 use crate::{
     pipeline_node::otlp_payload,
     scenario::{
-        Backend, Delivery, Diagnostic,
+        Backend, Delivery, Deployment, Diagnostic,
         Phase::{Recovered, Saturated},
         Pipeline, Rule, Trace, verify_delivery,
     },
@@ -22,7 +22,7 @@ use otel_arrow_dfe_admin_api::telemetry::{
     AttributeValue, MetricValue, MetricsOptions, MetricsResponse,
 };
 use otel_arrow_dfe_conformance_model::Scenario;
-use otel_arrow_dfe_validation::deployment::{Engine, wait_for};
+use otel_arrow_dfe_validation::deployment::wait_for;
 use recipe::Condition;
 use serde_json::json;
 
@@ -271,7 +271,7 @@ fn require(ok: bool, reason: &str) -> Result<()> {
 /// Drive one bounded wave. Polling both futures together ensures that no early
 /// completion, upstream refusal or timeout can be mistaken for throttling.
 pub(super) async fn run(
-    engine: &Engine,
+    deployment: &mut Deployment<'_>,
     scenario: Scenario,
     yaml: &str,
     trace: &mut Trace,
@@ -279,15 +279,15 @@ pub(super) async fn run(
     let recipe = recipe::parse(scenario, yaml, trace)?;
     let healthy = recipe.services.healthy.start(recipe.records).await?;
     let slow = recipe.services.slow.start(recipe.records).await?;
-    let pipeline = Pipeline::start(
-        engine,
-        "pressure",
-        &recipe.pipeline,
-        json!({
-            "healthy":{"url":healthy.url}, "slow":{"url":slow.url}
-        }),
-    )
-    .await?;
+    let pipeline = deployment
+        .start(
+            "pressure",
+            &recipe.pipeline,
+            json!({
+                "healthy":{"url":healthy.url}, "slow":{"url":slow.url}
+            }),
+        )
+        .await?;
     let ids = (0..recipe.records)
         .map(|i| pipeline.marker(i))
         .collect::<Vec<_>>();
@@ -304,7 +304,7 @@ pub(super) async fn run(
             };
             trace.assertion(Saturated,rule,Err::<(),_>(error))?;
         }
-        result = saturated(&pipeline, &slow, &healthy, recipe.condition, trace) => result?,
+        result = saturated(pipeline, &slow, &healthy, recipe.condition, trace) => result?,
     }
     trace.assertion(Saturated, Rule::NoUpstreamNack {}, Ok(()))?;
     trace.assertion(Saturated, Rule::NoPrematureAck {}, Ok(()))?;
@@ -335,7 +335,7 @@ pub(super) async fn run(
     drop(sends);
     let mut last = State::default();
     let drained = wait_for("admission of all logs after release", async || {
-        last = state(&pipeline).await?;
+        last = state(pipeline).await?;
         trace.sample(
             Recovered,
             Diagnostic::QueueDepth {

@@ -12,7 +12,7 @@ use expect::Phases;
 pub use expect::Trace;
 use otel_arrow_dfe_conformance_model::experiment::Status;
 pub use otel_arrow_dfe_conformance_model::experiment::{Delivery, Diagnostic, Phase, Rule};
-pub(crate) use pipeline::{InputViolation, Pipeline};
+pub(crate) use pipeline::{Deployment, InputViolation, Pipeline};
 
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_conformance_model::Scenario;
@@ -31,7 +31,8 @@ pub fn recipe(id: &str) -> Result<&'static str> {
         .with_context(|| format!("missing scenarios/{id}.yaml"))
 }
 
-/// Bound the whole deployment, including service setup, traffic and shutdown.
+/// Bound setup, traffic and pipeline shutdown. Keep the engine owner outside
+/// the timeout so even a cancelled workload gets a bounded process shutdown.
 pub async fn run(
     engine: &Engine,
     id: &str,
@@ -39,15 +40,20 @@ pub async fn run(
     trace: &mut Trace,
 ) -> Result<String> {
     let yaml = recipe(id)?;
+    let mut deployment = Deployment::new(engine);
     let result = tokio::time::timeout(std::time::Duration::from_secs(90), async {
         match scenario {
-            Scenario::FiniteIdDrain => crate::drain::finite_id_drain(engine, yaml, trace).await,
-            Scenario::WireFidelity => crate::wire_fidelity::run(engine, yaml, trace).await,
-            Scenario::RetryRecovery => crate::retry_recovery::run(engine, yaml, trace).await,
+            Scenario::FiniteIdDrain => {
+                crate::drain::finite_id_drain(&mut deployment, yaml, trace).await
+            }
+            Scenario::WireFidelity => crate::wire_fidelity::run(&mut deployment, yaml, trace).await,
+            Scenario::RetryRecovery => {
+                crate::retry_recovery::run(&mut deployment, yaml, trace).await
+            }
             Scenario::BackpressureFanout
             | Scenario::BackpressureContentRouter
             | Scenario::BackpressureTypeRouter => {
-                crate::backpressure::run(engine, scenario, yaml, trace).await
+                crate::backpressure::run(&mut deployment, scenario, yaml, trace).await
             }
             _ => bail!("no YAML runner for {scenario:?}"),
         }
@@ -55,6 +61,7 @@ pub async fn run(
     .await
     .with_context(|| format!("{id} timed out"))
     .and_then(|r| r);
+    let result = deployment.finish(result).await;
     // An interrupted run cannot earn a pass, even if cleanup was the
     // only remaining step. Reserve failure for an observed violation.
     trace.0.verdict = match trace.0.assessed_status() {

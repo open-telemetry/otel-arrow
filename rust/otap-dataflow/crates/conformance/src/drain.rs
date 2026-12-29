@@ -4,13 +4,13 @@
 //! Account for a finite, admitted partial batch after graceful pipeline shutdown.
 
 use crate::scenario::{
-    Delivery, Diagnostic, Experiment,
+    Delivery, Deployment, Diagnostic, Experiment,
     Phase::{AfterShutdown, BeforeShutdown},
-    Pipeline, Rule, Service, Services, Trace, Traffic, verify_delivery,
+    Rule, Service, Services, Trace, Traffic, verify_delivery,
 };
 use anyhow::{Result, ensure};
 use otel_arrow_dfe_admin_api::telemetry::{AttributeValue, MetricValue, MetricsOptions};
-use otel_arrow_dfe_validation::deployment::{Engine, wait_for as until};
+use otel_arrow_dfe_validation::deployment::wait_for as until;
 use serde_json::json;
 use std::time::Instant;
 
@@ -130,17 +130,21 @@ async fn retained_batch(
 }
 
 /// Count every admitted ID after shutdown. A partial batch must remain buffered until then.
-pub async fn finite_id_drain(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+pub async fn finite_id_drain(
+    deployment: &mut Deployment<'_>,
+    yaml: &str,
+    trace: &mut Trace,
+) -> Result<String> {
     let recipe = parse(yaml, trace)?;
     let count = recipe.traffic.records;
     let sink = recipe.services.backend.start(usize::from(count)).await?;
-    let pipeline = Pipeline::start_observed(
-        engine,
-        "drain",
-        &recipe.pipeline,
-        json!({"backend":{"url":sink.url}}),
-    )
-    .await?;
+    let pipeline = deployment
+        .start_observed(
+            "drain",
+            &recipe.pipeline,
+            json!({"backend":{"url":sink.url}}),
+        )
+        .await?;
     let admitted = pipeline.send_ids(count).await?;
     let mut consumed = None;
     let ready = retained_batch(

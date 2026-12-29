@@ -5,9 +5,9 @@
 //! Compare decoded OTLP values, independent of transport batching and map order.
 
 use crate::scenario::{
-    Delivery, Diagnostic, Experiment,
+    Delivery, Deployment, Diagnostic, Experiment,
     Phase::{Delivered, Ready},
-    Pipeline, Rule, Service, Services, Trace, Traffic,
+    Rule, Service, Services, Trace, Traffic,
 };
 use anyhow::{Context, Result, bail, ensure};
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
@@ -19,7 +19,6 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::{
     logs::v1::{LogRecord, ResourceLogs, ScopeLogs},
     resource::v1::Resource,
 };
-use otel_arrow_dfe_validation::deployment::Engine;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -290,18 +289,22 @@ fn compare_fields(
 }
 
 /// Inject one mixed batch and compare the entire captured stream after shutdown.
-pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+pub(super) async fn run(
+    deployment: &mut Deployment<'_>,
+    yaml: &str,
+    trace: &mut Trace,
+) -> Result<String> {
     let recipe = parse(yaml, trace)?;
     let records = recipe.traffic.records;
     let count = records.len();
     let backend = recipe.services.backend.start(count).await?;
-    let pipeline = Pipeline::start(
-        engine,
-        "wire",
-        &recipe.pipeline,
-        json!({"backend":{"url":backend.url}}),
-    )
-    .await;
+    let pipeline = deployment
+        .start(
+            "wire",
+            &recipe.pipeline,
+            json!({"backend":{"url":backend.url}}),
+        )
+        .await;
     trace.condition(Ready, Rule::PipelineReady {}, pipeline.is_ok())?;
     let pipeline = pipeline?;
     let batch = workload(&records, &pipeline.marker(0))?;

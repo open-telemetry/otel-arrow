@@ -46,36 +46,58 @@ pub struct Pipeline {
     observer: Option<Observer>,
 }
 
-impl Pipeline {
+/// Own the process and its files for the whole scenario. Workloads borrow
+/// the pipeline, so early returns cannot bypass engine shutdown.
+pub struct Deployment<'a> {
+    engine: &'a Engine,
+    pipeline: Option<Pipeline>,
+}
+
+impl<'a> Deployment<'a> {
+    pub(super) fn new(engine: &'a Engine) -> Self {
+        Self {
+            engine,
+            pipeline: None,
+        }
+    }
+
+    pub(super) async fn finish(self, result: Result<String>) -> Result<String> {
+        match self.pipeline {
+            Some(pipeline) => pipeline.session.finish_with(result).await,
+            None => result,
+        }
+    }
+
     /// Deploy the selected pipeline by itself on one core.
     pub async fn start(
-        engine: &Engine,
+        &mut self,
         name: &'static str,
         template: &Value,
         services: Value,
-    ) -> Result<Self> {
-        Self::deploy(engine, name, template, services, None).await
+    ) -> Result<&Pipeline> {
+        self.deploy(name, template, services, None).await
     }
 
     /// The unrelated observer must deliver before the workload and again after shutdown.
     pub async fn start_observed(
-        engine: &Engine,
+        &mut self,
         name: &'static str,
         template: &Value,
         services: Value,
-    ) -> Result<Self> {
+    ) -> Result<&Pipeline> {
         let observer = TcpListener::bind(("127.0.0.1", 0))?;
-        Self::deploy(engine, name, template, services, Some(observer)).await
+        self.deploy(name, template, services, Some(observer)).await
     }
 
     /// Reserve all engine-owned sockets together until just before spawning the child.
     async fn deploy(
-        engine: &Engine,
+        &mut self,
         name: &'static str,
         template: &Value,
         services: Value,
         observer: Option<TcpListener>,
-    ) -> Result<Self> {
+    ) -> Result<&Pipeline> {
+        ensure!(self.pipeline.is_none(), "scenario already has a pipeline");
         let dir = tempfile::tempdir()?;
         let admin = TcpListener::bind(("127.0.0.1", 0))?;
         let mut input = fixture_session::ReservedPort::receiver()?;
@@ -136,18 +158,34 @@ impl Pipeline {
         }
         let path = dir.path().join("engine.json");
         fs::write(&path, serde_json::to_vec(&config)?)?;
+        let sender = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         input.release();
         drop((admin, otap, second, observer));
         let session = EngineSession::start(
-            engine,
+            self.engine,
             &path,
             &[],
             format!("http://{admin_address}"),
             &pipelines,
         )
         .await?;
+        let pipeline = self.pipeline.insert(Pipeline {
+            session,
+            name,
+            input: input_address,
+            _input: input,
+            second: second_address,
+            sender,
+            dir,
+            observer: None,
+        });
         wait_for(&format!("{name} pipeline ready"), async || {
-            Ok(session
+            Ok(pipeline
+                .session
                 .client()
                 .pipelines()
                 .readyz("default", name)
@@ -156,32 +194,22 @@ impl Pipeline {
                 == ProbeStatus::Ok)
         })
         .await?;
-        let sender = reqwest::Client::builder()
-            .no_proxy()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let observer = if let Some(port) = observer_port {
-            let witness = Observer::attach(&session, port).await?;
+        if let Some(port) = observer_port {
+            let witness = Observer::attach(&pipeline.session, port).await?;
             witness
-                .verify(&session, dir.path(), &format!("before-{name}"))
+                .verify(
+                    &pipeline.session,
+                    pipeline.dir.path(),
+                    &format!("before-{name}"),
+                )
                 .await?;
-            Some(witness)
-        } else {
-            None
-        };
-        Ok(Self {
-            session,
-            name,
-            input: input_address,
-            _input: input,
-            second: second_address,
-            sender,
-            dir,
-            observer,
-        })
+            pipeline.observer = Some(witness);
+        }
+        Ok(pipeline)
     }
+}
 
+impl Pipeline {
     /// Identify the exact workload even if a previous deployment has left stale data.
     pub fn marker(&self, n: usize) -> String {
         format!(

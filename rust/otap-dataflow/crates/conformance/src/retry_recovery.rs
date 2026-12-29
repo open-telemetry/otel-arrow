@@ -10,9 +10,9 @@ mod tests;
 
 use super::pipeline_node::otlp_payload;
 use super::scenario::{
-    Delivery, Diagnostic,
+    Delivery, Deployment, Diagnostic,
     Phase::{Recovered, Refused},
-    Pipeline, Rule, Trace, verify_delivery,
+    Rule, Trace, verify_delivery,
 };
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_admin_api::telemetry::{
@@ -21,7 +21,7 @@ use otel_arrow_dfe_admin_api::telemetry::{
 use otel_arrow_dfe_pdata::proto::opentelemetry::{
     collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
 };
-use otel_arrow_dfe_validation::deployment::{Engine, EngineSession, wait_for};
+use otel_arrow_dfe_validation::deployment::{EngineSession, wait_for};
 use prost::Message;
 use recipe::Recipe;
 use serde_json::json;
@@ -166,16 +166,20 @@ async fn increases(
 }
 
 /// Run the same bounded experiment in full, component and standalone plans.
-pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Result<String> {
+pub(super) async fn run(
+    deployment: &mut Deployment<'_>,
+    yaml: &str,
+    trace: &mut Trace,
+) -> Result<String> {
     let recipe = Recipe::parse(yaml, trace)?;
     let server = recipe.backend.start(usize::from(recipe.records)).await?;
-    let pipeline = Pipeline::start(
-        engine,
-        "retry",
-        &recipe.pipeline,
-        json!({"backend":{"url":server.url}}),
-    )
-    .await?;
+    let pipeline = deployment
+        .start(
+            "retry",
+            &recipe.pipeline,
+            json!({"backend":{"url":server.url}}),
+        )
+        .await?;
     let before = pipeline
         .session
         .client()
@@ -210,7 +214,6 @@ pub(super) async fn run(engine: &Engine, yaml: &str, trace: &mut Trace) -> Resul
         Err(error) => return Err(error),
     };
     let shutdown = pipeline.shutdown().await;
-    drop(pipeline);
     let attempts: Vec<_> = server
         .attempts()
         .await?
