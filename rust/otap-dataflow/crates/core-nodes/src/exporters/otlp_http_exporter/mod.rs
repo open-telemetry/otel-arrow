@@ -62,7 +62,7 @@ use secrecy::ExposeSecret;
 
 use self::config::Config;
 use self::diagnostics::{NotificationOperation, emit_notification, emit_preparation};
-use self::zstd_encoder::ZstdEncoder;
+use self::zstd_encoder::{CompressionError, ZstdEncoder};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::http::otlp::{
     LOGS_PATH, METRICS_PATH, PROTOBUF_CONTENT_TYPE, RpcStatus, TRACES_PATH,
@@ -502,7 +502,9 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                     compressed_buffer.clear();
                                     encoder.encode(encoded, &mut compressed_buffer)
                                 } else {
-                                    method.encode(encoded, &mut compressed_buffer)
+                                    method
+                                        .encode(encoded, &mut compressed_buffer)
+                                        .map_err(CompressionError::from)
                                 };
                                 (
                                     result.map(|()| Bytes::copy_from_slice(&compressed_buffer)),
@@ -539,10 +541,7 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                     &effect_handler,
                                     &mut self.metrics,
                                     signal_type,
-                                    NackMsg::new_permanent(
-                                        error.to_string(),
-                                        OtapPdata::new(context, payload),
-                                    ),
+                                    compression_nack(error, OtapPdata::new(context, payload)),
                                 )
                                 .await;
                                 continue;
@@ -1140,6 +1139,13 @@ async fn notify_nack_with_diagnostics(
             signal_type,
             NotificationOperation::Nack,
         );
+    }
+}
+
+fn compression_nack(error: CompressionError, pdata: OtapPdata) -> NackMsg<OtapPdata> {
+    match error {
+        CompressionError::ContextAllocation(_) => NackMsg::new(error.to_string(), pdata),
+        CompressionError::Encode(_) => NackMsg::new_permanent(error.to_string(), pdata),
     }
 }
 

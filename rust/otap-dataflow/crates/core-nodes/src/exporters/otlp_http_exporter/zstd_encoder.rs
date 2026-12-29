@@ -12,19 +12,41 @@ const FRAME_PREFIX_LEN: usize = 128 * 1024;
 // Bound the additional workspace retained by each exporter between requests.
 const MAX_RETAINED_CONTEXT: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CompressionError {
+    #[error("cannot allocate zstd context: {0}")]
+    ContextAllocation(#[source] io::Error),
+    #[error(transparent)]
+    Encode(#[from] io::Error),
+}
+
 #[derive(Default)]
 pub(super) struct ZstdEncoder {
     context: Option<CCtx<'static>>,
 }
 
 impl ZstdEncoder {
-    pub(super) fn encode(&mut self, input: &[u8], output: impl Write) -> io::Result<()> {
+    pub(super) fn encode(
+        &mut self,
+        input: &[u8],
+        output: impl Write,
+    ) -> Result<(), CompressionError> {
+        self.encode_with_context_factory(input, output, CCtx::try_create)
+    }
+
+    fn encode_with_context_factory(
+        &mut self,
+        input: &[u8],
+        output: impl Write,
+        create_context: impl FnOnce() -> Option<CCtx<'static>>,
+    ) -> Result<(), CompressionError> {
         // Put the context back only after finishing a frame successfully.
         let mut context = match self.context.take() {
             Some(context) => context,
             None => {
-                let mut context = CCtx::try_create()
-                    .ok_or_else(|| io::Error::other("cannot allocate zstd context"))?;
+                let mut context = create_context().ok_or_else(|| {
+                    CompressionError::ContextAllocation(io::ErrorKind::OutOfMemory.into())
+                })?;
                 // Same level as CompressionMethod::Zstd.
                 _ = context
                     .set_parameter(CParameter::CompressionLevel(3))
@@ -52,9 +74,11 @@ impl ZstdEncoder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{OtapPdata, compression_nack};
     use super::*;
     use bytes::Bytes;
     use otel_arrow_dfe_otap::compression::CompressionMethod;
+    use otel_arrow_dfe_pdata::OtlpProtoBytes;
 
     /// Scenario: Successive HTTP bodies cross the zstd size-pledge boundary while older bodies are retained.
     /// Guarantees: A warmed context produces independent, byte-identical frames without overwriting older bodies.
@@ -95,15 +119,44 @@ mod tests {
         }
     }
 
+    /// Scenario: The first zstd context allocation fails while preparing an HTTP request.
+    /// Guarantees: A retryable NACK returns the unchanged payload, which can be compressed on the next attempt.
+    #[test]
+    fn retries_context_allocation_failure_with_original_payload() {
+        let input = Bytes::from_static(b"\x0a\x00");
+        let pdata = OtapPdata::new_default(OtlpProtoBytes::ExportLogsRequest(input.clone()).into());
+        let mut encoder = ZstdEncoder::default();
+        let mut output = Vec::new();
+        let error = encoder
+            .encode_with_context_factory(&input, &mut output, || None)
+            .unwrap_err();
+        assert!(matches!(
+            &error,
+            CompressionError::ContextAllocation(source) if source.kind() == io::ErrorKind::OutOfMemory
+        ));
+        assert!(output.is_empty());
+
+        let nack = compression_nack(error, pdata);
+        assert!(!nack.permanent);
+        let payload = nack.refused.payload();
+        let refused = payload.encoded_bytes().unwrap();
+        assert_eq!(refused, &input);
+        encoder.encode(refused, &mut output).unwrap();
+        assert_eq!(zstd::stream::decode_all(output.as_slice()).unwrap(), input);
+    }
+
     /// Scenario: A write fails while finishing a frame on a warmed context.
-    /// Guarantees: The error reaches the caller and the next input produces a complete frame without stale data.
+    /// Guarantees: Even an out-of-memory write failure yields a permanent NACK, and a later input starts a fresh frame.
     #[test]
     fn starts_a_fresh_frame_after_write_failure() {
         struct Fail;
 
         impl Write for Fail {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("frame sink failed"))
+                Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "frame sink failed",
+                ))
             }
 
             fn flush(&mut self) -> io::Result<()> {
@@ -114,7 +167,10 @@ mod tests {
         let mut encoder = ZstdEncoder::default();
         encoder.encode(b"first frame", io::sink()).unwrap();
         let error = encoder.encode(b"failed frame", Fail).unwrap_err();
-        assert_eq!(error.to_string(), "frame sink failed");
+        let pdata = OtapPdata::new_default(OtlpProtoBytes::ExportLogsRequest(Bytes::new()).into());
+        let nack = compression_nack(error, pdata);
+        assert!(nack.permanent);
+        assert_eq!(nack.reason, "frame sink failed");
         assert!(encoder.context.is_none());
 
         let mut output = Vec::new();
