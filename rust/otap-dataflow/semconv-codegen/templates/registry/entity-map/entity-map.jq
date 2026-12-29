@@ -11,7 +11,11 @@ def type_summary:
   else {type: "enum", values: [.members[].value]} end;
 # Most uses inherit their native type. Only contextual refinements need
 # a third tuple entry; keep the standalone catalog compact.
-def attribute_refs: map([.key, .requirement_level] +
+# Conditional levels are objects such as {conditionally_required: "<condition>"};
+# render them as one label so the inspector never shows a raw object.
+def requirement_label:
+  if type == "object" then (to_entries[0] | "\(.key): \(.value)") else . end;
+def attribute_refs: map([.key, (.requirement_level | requirement_label)] +
   (if scope.value_type == null then [] else [(scope.value_type | type_summary)] end));
 def signal_refs: map({key: .name, value: ((.attributes // []) | attribute_refs)}) | from_entries;
 
