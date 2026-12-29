@@ -18,6 +18,7 @@ use crate::testing::CtrlMsgCounters;
 use async_trait::async_trait;
 use otel_arrow_dfe_config::ExtensionId;
 use otel_arrow_dfe_config::extension::ExtensionUserConfig;
+use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
 use otel_arrow_dfe_telemetry::entity::RelationshipType;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use serde_json::Value;

@@ -34,6 +34,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata_codec::{
     CodecMetadata, CodecRegistration, CodecRegistry, EncodedPdata, OtapPayload, PdataEncoding,
 };
+use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_wasm_host::WASM_PROCESSOR_URN;

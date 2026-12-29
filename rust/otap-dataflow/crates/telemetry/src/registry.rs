@@ -7,7 +7,8 @@
 use crate::attributes::{AttributeSetHandler, CapturedAttributes, MeasurementAttributeSet};
 use crate::descriptor::{MeasurementAttributeDescriptor, MetricsDescriptor};
 use crate::entity::{
-    Entity, EntityRecord, EntityRegistry, NewEntity, ScopeAttribute, Uid, report_rejections,
+    Entity, EntityAttributeSet, EntityRecord, EntityRegistry, NewEntity, ScopeAttribute, Uid,
+    report_rejections,
 };
 use crate::metrics::{
     MAX_LEFTOVER_BUCKETS, MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch,
@@ -697,7 +698,7 @@ impl TelemetryRegistryHandle {
     where
         for<'a> F: FnMut(
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ),
@@ -764,7 +765,7 @@ impl TelemetryRegistryHandle {
     where
         for<'a> F: FnMut(
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ),

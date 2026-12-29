@@ -62,6 +62,12 @@ pub struct CompactMetricsResponse {
 pub struct MetricSetWithMetadata {
     /// Metric set name.
     pub name: String,
+    /// Type of the entity that the metric set belongs to. Older engines do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    /// The `uid` of that entity in `GET /api/v1/entities`. Older engines do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_uid: Option<String>,
     /// Short description.
     pub brief: String,
     /// Attributes.
@@ -75,6 +81,12 @@ pub struct MetricSetWithMetadata {
 pub struct MetricSet {
     /// Metric set name.
     pub name: String,
+    /// Type of the entity that the metric set belongs to. Older engines do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    /// The `uid` of that entity in `GET /api/v1/entities`. Older engines do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_uid: Option<String>,
     /// Attributes.
     pub attributes: BTreeMap<String, AttributeValue>,
     /// Attributes that identify the metric data point bucket.
@@ -372,6 +384,8 @@ mod tests {
         }));
     }
 
+    /// Scenario: a full metric set is decoded and encoded again.
+    /// Guarantees: every field of the current response is kept.
     #[test]
     fn metrics_verbose_roundtrips_current_wire_shape() {
         assert_roundtrip::<MetricsResponse>(json!({
@@ -379,6 +393,8 @@ mod tests {
             "metric_sets": [
                 {
                     "name": "engine",
+                    "entity_type": "engine",
+                    "entity_uid": "019b0000-0000-7000-8000-000000000000",
                     "brief": "engine",
                     "attributes": {
                         "node.id": { "String": "receiver" }
@@ -402,6 +418,8 @@ mod tests {
         }));
     }
 
+    /// Scenario: a compact metric set is decoded and encoded again.
+    /// Guarantees: every field of the current response is kept.
     #[test]
     fn metrics_compact_roundtrips_current_wire_shape() {
         assert_roundtrip::<CompactMetricsResponse>(json!({
@@ -409,6 +427,8 @@ mod tests {
             "metric_sets": [
                 {
                     "name": "engine",
+                    "entity_type": "engine",
+                    "entity_uid": "019b0000-0000-7000-8000-000000000000",
                     "attributes": {
                         "node.id": { "String": "receiver" }
                     },
@@ -420,6 +440,19 @@ mod tests {
                     }
                 }
             ]
+        }));
+    }
+
+    /// Scenario: an engine that does not know `entity_type` and `entity_uid` returns metric
+    /// sets in both shapes.
+    /// Guarantees: they decode without an entity, and are encoded without the two fields.
+    #[test]
+    fn metric_sets_without_an_entity_roundtrip() {
+        assert_roundtrip::<MetricSetWithMetadata>(json!({
+            "name": "engine", "brief": "", "attributes": {}, "metrics": []
+        }));
+        assert_roundtrip::<MetricSet>(json!({
+            "name": "engine", "attributes": {}, "metrics": {}
         }));
     }
 

@@ -357,6 +357,9 @@ metric set, with short metric names. What changes:
   there.
 - `queue.depth` and `capacity` moved from the metric set `channel.receiver` to
   the new metric set `channel`.
+- In `json` and `json_compact`, each metric set has the new fields `entity_type`
+  and `entity_uid`. They are the `type` and `uid` of its entity in
+  `/api/v1/entities`.
 
 The queue depth of all PData channels, from the JSON format:
 

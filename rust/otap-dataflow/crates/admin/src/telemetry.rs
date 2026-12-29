@@ -26,6 +26,7 @@ use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
 use otel_arrow_dfe_telemetry::descriptor::{
     Instrument, MetricValueType, MetricsDescriptor, MetricsField,
 };
+use otel_arrow_dfe_telemetry::entity::Uid;
 use otel_arrow_dfe_telemetry::event::LogEvent;
 use otel_arrow_dfe_telemetry::instrument::{DistributionValue, Mmsc};
 use otel_arrow_dfe_telemetry::log_tap::{LogQuery, LogQueryResult, RetainedLogEvent};
@@ -102,6 +103,11 @@ struct MetricsWithMetadata {
 struct MetricSetWithMetadata {
     /// Name of the metric set.
     name: String,
+    /// Type of the entity that the metric set belongs to.
+    entity_type: &'static str,
+    /// Uid of the entity. Absent for aggregated groups, which can combine entities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_uid: Option<Uid>,
     /// Brief of the metric set.
     brief: String,
     /// Attributes associated with this metric set.
@@ -263,6 +269,11 @@ struct AllMetrics {
 #[derive(Serialize)]
 struct MetricSet {
     name: String,
+    /// Type of the entity that the metric set belongs to.
+    entity_type: &'static str,
+    /// Uid of the entity. Absent for aggregated groups, which can combine entities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entity_uid: Option<Uid>,
     attributes: HashMap<String, AttributeValue>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     data_point_attributes: HashMap<String, AttributeValue>,
@@ -912,6 +923,8 @@ fn groups_with_metadata(groups: &[AggregateGroup]) -> Vec<MetricSetWithMetadata>
         if !metrics.is_empty() {
             out.push(MetricSetWithMetadata {
                 name: g.name.clone(),
+                entity_type: g.entity_type,
+                entity_uid: None,
                 brief: String::new(),
                 attributes: g.attributes.clone(),
                 metrics,
@@ -932,6 +945,8 @@ fn groups_without_metadata(groups: &[AggregateGroup]) -> Vec<MetricSet> {
             .collect();
         out.push(MetricSet {
             name: g.name.clone(),
+            entity_type: g.entity_type,
+            entity_uid: None,
             attributes: g.attributes.clone(),
             data_point_attributes: HashMap::new(),
             metrics,
@@ -1523,6 +1538,8 @@ fn collect_metrics_snapshot(
 
                 metric_sets.push(MetricSetWithMetadata {
                     name: descriptor.name.to_owned(),
+                    entity_type: attributes.schema_name(),
+                    entity_uid: Some(attributes.uid()),
                     brief: String::new(), // MetricsDescriptor doesn't have description field
                     attributes: attrs_map,
                     metrics,
@@ -1566,6 +1583,8 @@ fn collect_metrics_snapshot_and_reset(
 
                 metric_sets.push(MetricSetWithMetadata {
                     name: descriptor.name.to_owned(),
+                    entity_type: attributes.schema_name(),
+                    entity_uid: Some(attributes.uid()),
                     brief: "".to_owned(),
                     attributes: attrs_map,
                     metrics,
@@ -1604,6 +1623,8 @@ fn collect_compact_snapshot(
 
                 metric_sets.push(MetricSet {
                     name: descriptor.name.to_string(),
+                    entity_type: attributes.schema_name(),
+                    entity_uid: Some(attributes.uid()),
                     attributes: attrs_map,
                     data_point_attributes: data_point_attributes(item_attributes),
                     metrics,
@@ -1641,6 +1662,8 @@ fn collect_compact_snapshot_and_reset(
 
                 metric_sets.push(MetricSet {
                     name: descriptor.name.to_string(),
+                    entity_type: attributes.schema_name(),
+                    entity_uid: Some(attributes.uid()),
                     attributes: attrs_map,
                     data_point_attributes: data_point_attributes(item_attributes),
                     metrics,
@@ -2931,6 +2954,9 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_config::observed_state::ObservedStateSettings;
+    use otel_arrow_dfe_engine::entities::{
+        Core, Engine, NumaNode, Pipeline, PipelineGroup, PipelineInstance, Runtime,
+    };
     use otel_arrow_dfe_engine::memory_limiter::MemoryPressureState;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_state::store::ObservedStateStore;
@@ -3779,7 +3805,8 @@ mod tests {
     /// `json_compact`, `line_protocol`, and `prometheus` formats (with empty `attrs` and
     /// multi-group `attrs`), and clears metrics when `reset=true`.
     /// Guarantees: All four HTTP response formats preserve merged instruments with expected
-    /// headers/payloads, and `reset=true` returns merged values once then drains them.
+    /// headers/payloads, and `reset=true` returns merged values once then drains them. The
+    /// JSON groups have the type of their entities, but no uid.
     #[tokio::test]
     async fn get_metrics_aggregate_handler_covers_all_formats_and_reset() {
         let state = test_app_state();
@@ -3823,6 +3850,8 @@ mod tests {
             serde_json::from_slice(&json_body).expect("json response should deserialize");
         assert_eq!(parsed.metric_sets.len(), 1);
         assert_eq!(parsed.metric_sets[0].name, "channel.sender");
+        assert_eq!(parsed.metric_sets[0].entity_type.as_deref(), Some("test"));
+        assert_eq!(parsed.metric_sets[0].entity_uid, None);
         let json_names: Vec<&str> = parsed.metric_sets[0]
             .metrics
             .iter()
@@ -3847,6 +3876,10 @@ mod tests {
         let compact: api::CompactMetricsResponse =
             serde_json::from_slice(&compact_body).expect("compact response should deserialize");
         assert_eq!(compact.metric_sets.len(), 2);
+        for group in &compact.metric_sets {
+            assert_eq!(group.entity_type.as_deref(), Some("test"));
+            assert_eq!(group.entity_uid, None);
+        }
         let ch1 = compact
             .metric_sets
             .iter()
@@ -5761,6 +5794,80 @@ mod tests {
                     ("memory_usage".to_string(), api::MetricValue::U64(0)),
                 ])
             );
+        }
+    }
+
+    /// Scenario: a pipeline instance and its runtime, which have equal scope attributes, each
+    /// have a metric set, requested in both JSON formats with and without reset.
+    /// Guarantees: each metric set has the type and uid of its own entity right after its
+    /// name, and not among its attributes.
+    #[tokio::test]
+    async fn metrics_handler_json_identifies_the_entity_of_each_metric_set() {
+        for (format, reset) in [
+            (OutputFormat::Json, false),
+            (OutputFormat::Json, true),
+            (OutputFormat::JsonCompact, false),
+            (OutputFormat::JsonCompact, true),
+        ] {
+            let state = test_app_state();
+            let registry = &state.metrics_registry;
+            let engine = registry.register_entity(Engine {}, &[]);
+            let pipeline_group = registry.register_entity(
+                PipelineGroup {
+                    id: "default".into(),
+                    engine,
+                },
+                &[],
+            );
+            let pipeline = registry.register_entity(
+                Pipeline {
+                    id: "main".into(),
+                    pipeline_group,
+                },
+                &[],
+            );
+            let numa_node = registry.register_entity(NumaNode { id: 0 }, &[]);
+            let core = registry.register_entity(Core { id: 0, numa_node }, &[]);
+            let pipeline_instance = registry.register_entity(
+                PipelineInstance {
+                    deployment_generation: 0,
+                    pipeline,
+                    core,
+                },
+                &[],
+            );
+            let runtime = registry.register_entity(Runtime { pipeline_instance }, &[]);
+            let _instance_metrics =
+                registry.register_metric_set_for_entity::<E2eMetricSet>(pipeline_instance);
+            let _runtime_metrics = registry
+                .register_metric_set_for_entity::<SharedScopeSenderMessagesMetrics>(runtime);
+
+            let response = get_metrics(
+                State(state),
+                Query(MetricsQuery {
+                    reset,
+                    format: Some(format),
+                    keep_all_zeroes: true,
+                }),
+            )
+            .await
+            .expect("metrics should render");
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body should be complete");
+            let body = std::str::from_utf8(&body).expect("body should be UTF-8");
+
+            for (name, r#type, key) in [
+                ("http_server", "pipeline_instance", pipeline_instance),
+                ("channel.sender", "runtime", runtime),
+            ] {
+                let expected = format!(
+                    r#"{{"name":"{name}","entity_type":"{type}","entity_uid":"{}","#,
+                    key.uid()
+                );
+                assert!(body.contains(&expected), "no {expected} in {body}");
+            }
+            assert_eq!(body.matches("entity_uid").count(), 2, "{body}");
         }
     }
 

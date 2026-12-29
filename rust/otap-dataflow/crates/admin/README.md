@@ -28,8 +28,10 @@ For the operator guide to live pipeline mutation, see
 ### Telemetry
 
 - `GET /api/v1/telemetry/live-schema`
-- `GET /api/v1/telemetry/metrics`
-- `GET /api/v1/telemetry/metrics/aggregate`
+- `GET /api/v1/telemetry/metrics`: in `json` and `json_compact`, each metric set
+  has the `entity_type` and `entity_uid` of its entity in `/api/v1/entities`.
+- `GET /api/v1/telemetry/metrics/aggregate`: groups only have an `entity_type`,
+  because they can combine several entities.
 - `GET /api/v1/metrics` (alias for `/api/v1/telemetry/metrics`)
 
 ### Health and status

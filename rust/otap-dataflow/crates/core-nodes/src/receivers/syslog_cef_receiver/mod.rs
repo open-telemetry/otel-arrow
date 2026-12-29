@@ -4190,6 +4190,7 @@ mod telemetry_tests {
     use otel_arrow_dfe_engine::testing::{
         setup_test_runtime, test_node, test_pipeline_ctx_with_interests,
     };
+    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use std::collections::BTreeSet;
     use std::time::Instant;
