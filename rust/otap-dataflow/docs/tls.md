@@ -183,17 +183,23 @@ When the certificate is rejected:
 With the option off (the default), a certificate with the date, X.509 version,
 or usage problems above is still used, and the
 `tls.identity.strict_validation_failed` event is logged. A private key that
-does not match is handled as before: clients reject it, and servers handle it
-as described in [Server certificate and key](#server-certificate-and-key).
+does not match is handled as before: servers handle it as described in
+[Server certificate and key](#server-certificate-and-key), and the exporters
+reject it.
+
+The HTTPS proxy, the OAuth2 client auth extension, and the OpAMP controller
+extension did not check their certificate before this option existed. With the
+option off, they still use it, and log the
+`tls.client_identity.validation_failed` event once for each certificate and key
+pair that fails these checks, including a key that does not match.
 
 The option does not change how the other side's certificate is verified. A
 certificate that expires while in use is not removed. Replace certificates
 before they expire.
 
-All servers support this option. Of the clients, the OTLP/gRPC, OTLP/HTTP,
-OTAP, and ClickHouse exporters support it. The HTTPS proxy, the OAuth2 client
-auth extension, the OpAMP controller extension, and the Admin API client ignore
-it.
+All servers and clients in the [Components](#components) table support this
+option, except the Admin API client and `dfctl`. The Admin API client fails
+with an error if the option is `true`. `dfctl` has no flag for it.
 
 ## Reload on Servers
 
