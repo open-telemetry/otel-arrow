@@ -21,10 +21,12 @@ the engine can emit. Select an entity to inspect its attributes and metric sets,
 or search across all entities for a signal. The map describes the registry on
 `main`, not a running pipeline; no engine instance is needed.
 
-[![Dataflow Engine entity types and their relationships](../semconv/entity-signal-graph.svg)][entity-map]
+[![Dataflow Engine entity types and their relationships][entity-map]][entity-map]
 
-For offline use, download [the SVG from this revision](../semconv/entity-signal-graph.svg)
-and open it directly in a browser.
+For offline use, download the published SVG and open it directly in a browser.
+To render the map for a local revision, run `cargo xtask semconv-graph` from
+`rust/otap-dataflow` with Weaver v0.28.0 on your path; pull request CI also
+uploads it as the `semconv-entity-map` artifact.
 
 [entity-map]: https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg
 
