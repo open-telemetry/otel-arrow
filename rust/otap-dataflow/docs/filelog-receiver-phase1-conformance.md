@@ -1590,9 +1590,9 @@ the checkpoint stays at offset 5.
   already-Acked tail (`two`) from surviving source bytes even under
   `checkpoint.sync_interval: 0s`.
 
-### Proposed example 45: Shared checkpoint sync
+### Example 45: Shared checkpoint sync
 
-Use the [shared sync example](filelog-receiver-phase1-spec.md#proposed-shared-checkpoint-sync).
+Use the [shared sync example](filelog-receiver-phase1-spec.md#shared-checkpoint-sync).
 Batches 1, 2 and 4 are acknowledged when the hold ends. Batch 3 is still
 waiting for an Ack.
 

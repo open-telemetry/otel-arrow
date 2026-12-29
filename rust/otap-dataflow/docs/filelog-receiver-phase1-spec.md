@@ -277,7 +277,7 @@ groups:
 | `rotation.on_truncate` | `fail` | `fail` durably quarantines; `read_new` accepts an explicit reported gap and continues at epoch-reset offset zero |
 | `checkpoint.id` | Derived logical receiver key | Optional stable namespace name of 1 to 127 ASCII bytes; set explicitly to preserve continuity across logical-key renames |
 | `checkpoint.sync_interval` | `0s` | Zero syncs every Ack transaction before release; nonzero permits rereading/reframing and, after storage/power failure, possible fail-closed recovery of a damaged unsynced WAL region |
-| `checkpoint.max_sync_hold` (proposed) | `0s` | Maximum intentional wait to [share a checkpoint sync](#proposed-shared-checkpoint-sync). Zero disables sharing. |
+| `checkpoint.max_sync_hold` | `0s` | Maximum intentional wait to [share a checkpoint sync](#shared-checkpoint-sync). Zero disables sharing. |
 | `checkpoint.compact_after_bytes` | `64MiB` | WAL-section byte threshold, excluding the immutable header/snapshot prefix; at least one maximum transaction |
 | `checkpoint.compact_after_transactions` | `10000` | Nonzero transaction threshold |
 | `checkpoint.retention` | `7d` | Continuous runtime-observed absence interval before eligibility; restart or incomplete evidence resets it, zero disables removal, and removal loses durable association |
@@ -2918,8 +2918,8 @@ permits partial release of a batch.
 
 With `checkpoint.sync_interval: 0s`, every Ack transaction must be synced
 to disk before its slot can be reused. By default, the worker syncs each
-eligible batch separately before reading more. The [shared sync proposal](#proposed-shared-checkpoint-sync)
-changes when the worker can read ahead.
+eligible batch separately before reading more. With [shared sync](#shared-checkpoint-sync),
+the worker can read ahead while slots are available.
 
 With a nonzero interval:
 
@@ -2962,10 +2962,9 @@ publication, repair, or cleanup barriers. The
 defines the storage-remediation boundary and the limits of recovery after an
 earlier process's writeback error.
 
-### Proposed: shared checkpoint sync
+### Shared checkpoint sync
 
-[Proposal for #5051](https://github.com/open-telemetry/otel-arrow/issues/5051).
-Disabled by default. Example settings for discussion:
+Shared sync is disabled by default. This example enables it:
 
 ```yaml
 batch:
