@@ -1200,6 +1200,24 @@ pub fn attribute_set(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the struct item
     let mut s = parse_macro_input!(item as ItemStruct);
 
+    let has_group = match &s.fields {
+        Fields::Named(named) => named.named.iter().any(|field| {
+            field
+                .attrs
+                .iter()
+                .any(|a| a.path().is_ident("attribute_group"))
+        }),
+        _ => false,
+    };
+    if has_group && !args.measurement {
+        return syn::Error::new(
+            s.span(),
+            "#[attribute_group] fields are only supported in measurement attribute sets",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     let measurement_impl = if args.measurement {
         match build_measurement_attribute_set_impl_for_fields(&s.ident, &s.fields, s.span()) {
             Ok(measurement_impl) => measurement_impl,
@@ -1218,8 +1236,22 @@ pub fn attribute_set(attr: TokenStream, item: TokenStream) -> TokenStream {
         None => format!("{}.item", to_snake_case(&s.ident.to_string())),
     };
 
-    // All item attribute sets implement AttributeSetHandler so future signal
+    // Item attribute sets implement AttributeSetHandler so future signal
     // emitters can serialize their values without depending on metric buckets.
+    // Group fields render a variable set of keys, which AttributeSetHandler's
+    // fixed field list cannot represent, so sets containing them are
+    // measurement-only and keep their field helper attributes out of the output.
+    if has_group {
+        if let Fields::Named(named) = &mut s.fields {
+            for field in &mut named.named {
+                field.attrs.retain(|attr| {
+                    !attr.path().is_ident("attribute_group")
+                        && !attr.path().is_ident("attribute_key")
+                });
+            }
+        }
+        return quote!( #s #measurement_impl ).into();
+    }
     let derive_attr: Attribute =
         parse_quote!(#[derive(otel_arrow_dfe_telemetry_macros::AttributeSetHandler)]);
     s.attrs.push(derive_attr);
@@ -1248,9 +1280,15 @@ fn build_measurement_attribute_set_impl_for_fields(
         }
     };
 
-    let mut field_idents = Vec::new();
-    let mut field_keys = Vec::new();
-    let mut field_types = Vec::new();
+    let crate_root = telemetry_crate_root();
+    let enum_path = quote!(#crate_root::attributes::AttributeEnum);
+    let group_path = quote!(#crate_root::attributes::AttributeGroupEnum);
+    let descriptor_path = quote!(#crate_root::descriptor::MeasurementAttributeDescriptor);
+
+    let mut cardinalities = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut variant_indices = Vec::new();
+    let mut group_checks = Vec::new();
     let mut seen_keys = HashSet::new();
     for field in fields {
         if field.attrs.iter().any(|a| a.path().is_ident("compose")) {
@@ -1260,60 +1298,136 @@ fn build_measurement_attribute_set_impl_for_fields(
             ));
         }
         let ident = field.ident.clone().expect("named field must have an ident");
+        let ty = &field.ty;
         let mut key_attr: Option<String> = None;
         for attr in &field.attrs {
             if let Some(key) = parse_attribute_field_attr(attr)? {
                 key_attr = Some(key);
             }
         }
-        let key = key_attr.unwrap_or_else(|| ident.to_string().replace('_', "."));
-        if !seen_keys.insert(key.clone()) {
-            return Err(syn::Error::new(
-                field.span(),
-                format!("duplicate measurement attribute key `{key}`"),
-            ));
+        let group = parse_attribute_group_attr(&field.attrs)?;
+        let keys = match &group {
+            Some(_) if key_attr.is_some() => {
+                return Err(syn::Error::new(
+                    field.span(),
+                    "#[attribute_group] fields declare their keys in the group",
+                ));
+            }
+            Some(group) => group.iter().map(|(key, _)| key.clone()).collect(),
+            None => vec![key_attr.unwrap_or_else(|| ident.to_string().replace('_', "."))],
+        };
+        for key in &keys {
+            if !seen_keys.insert(key.clone()) {
+                return Err(syn::Error::new(
+                    field.span(),
+                    format!("duplicate measurement attribute key `{key}`"),
+                ));
+            }
         }
-        field_keys.push(key);
-        field_types.push(field.ty.clone());
-        field_idents.push(ident);
+
+        if let Some(group) = group {
+            let value_types = group.iter().map(|(_, ty)| ty);
+            cardinalities.push(quote!(<#ty as #group_path>::CARDINALITY));
+            descriptors.push(quote! {
+                #descriptor_path::Group {
+                    keys: <#ty as #group_path>::KEYS,
+                    values: <#ty as #group_path>::VALUES,
+                }
+            });
+            variant_indices.push(quote!(#group_path::variant_index(self.#ident)));
+            group_checks.push(quote! {
+                const _: () = assert!(
+                    #crate_root::attributes::is_valid_attribute_group(
+                        <#ty as #group_path>::CARDINALITY,
+                        <#ty as #group_path>::KEYS,
+                        <#ty as #group_path>::VALUES,
+                        &[ #( #keys ),* ],
+                        &[ #( <#value_types as #enum_path>::VARIANTS ),* ],
+                    ),
+                    "attribute group table does not match its #[attribute_group] declaration"
+                );
+            });
+        } else {
+            let key = &keys[0];
+            cardinalities.push(quote!(<#ty as #enum_path>::CARDINALITY));
+            descriptors.push(quote! {
+                #descriptor_path::Enum {
+                    key: #key,
+                    variants: <#ty as #enum_path>::VARIANTS,
+                }
+            });
+            variant_indices.push(quote!(#enum_path::variant_index(self.#ident)));
+        }
     }
 
-    if field_idents.is_empty() {
+    if descriptors.is_empty() {
         return Err(syn::Error::new(
             span,
             "measurement attributes require at least one enum field",
         ));
     }
 
-    let crate_root = telemetry_crate_root();
-
     Ok(quote! {
         impl #crate_root::attributes::MeasurementAttributeSet for #struct_ident {
-            const CARDINALITY: usize = 1usize
-                #( * <#field_types as #crate_root::attributes::AttributeEnum>::CARDINALITY )*;
+            const CARDINALITY: usize = 1usize #( * #cardinalities )*;
 
-            const DESCRIPTORS: &'static [#crate_root::descriptor::MeasurementAttributeDescriptor] = &[
-                #(
-                    #crate_root::descriptor::MeasurementAttributeDescriptor {
-                        key: #field_keys,
-                        variants: <#field_types as #crate_root::attributes::AttributeEnum>::VARIANTS,
-                    },
-                )*
-            ];
+            const DESCRIPTORS: &'static [#descriptor_path] = &[ #( #descriptors, )* ];
 
             fn bucket_index(&self) -> usize {
                 let mut idx = 0usize;
                 let mut stride = 1usize;
                 #(
-                    idx += #crate_root::attributes::AttributeEnum::variant_index(self.#field_idents)
-                        * stride;
-                    stride *= <#field_types as #crate_root::attributes::AttributeEnum>::CARDINALITY;
+                    idx += #variant_indices * stride;
+                    stride *= #cardinalities;
                 )*
                 let _ = stride;
                 idx
             }
         }
+
+        #( #group_checks )*
     })
+}
+
+/// Parses `#[attribute_group(key = EnumType, ...)]` into wire keys and value enums.
+fn parse_attribute_group_attr(
+    attrs: &[Attribute],
+) -> syn::Result<Option<Vec<(String, syn::Type)>>> {
+    let Some(attr) = attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("attribute_group"))
+    else {
+        return Ok(None);
+    };
+    let entries = attr.parse_args_with(
+        syn::punctuated::Punctuated::<AttributeGroupEntry, syn::Token![,]>::parse_terminated,
+    )?;
+    if entries.is_empty() {
+        return Err(syn::Error::new(
+            attr.span(),
+            "#[attribute_group] requires at least one `key = Enum` entry",
+        ));
+    }
+    Ok(Some(
+        entries
+            .into_iter()
+            .map(|entry| (entry.key.to_string().replace('_', "."), entry.ty))
+            .collect(),
+    ))
+}
+
+struct AttributeGroupEntry {
+    key: syn::Ident,
+    ty: syn::Type,
+}
+
+impl syn::parse::Parse for AttributeGroupEntry {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let key = input.parse()?;
+        let _: syn::Token![=] = input.parse()?;
+        let ty = input.parse()?;
+        Ok(Self { key, ty })
+    }
 }
 
 fn parse_metrics_name_attr(attr: &Attribute) -> Option<String> {
@@ -1520,6 +1634,33 @@ mod tests {
             attributes.span(),
         )
         .expect_err("duplicate measurement keys should fail");
+        assert_eq!(
+            error.to_string(),
+            "duplicate measurement attribute key `outcome`"
+        );
+    }
+
+    /// Scenario: a group field renders a key that another measurement field also declares.
+    /// Guarantees: keys rendered by groups participate in duplicate-key rejection.
+    #[test]
+    fn measurement_attribute_set_rejects_duplicate_group_keys() {
+        let attributes: ItemStruct = syn::parse_str(
+            r#"
+            struct Attributes {
+                outcome: Outcome,
+                #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+                status: OutcomeStatus,
+            }
+            "#,
+        )
+        .expect("test attribute set should parse");
+
+        let error = build_measurement_attribute_set_impl_for_fields(
+            &attributes.ident,
+            &attributes.fields,
+            attributes.span(),
+        )
+        .expect_err("duplicate group keys should fail");
         assert_eq!(
             error.to_string(),
             "duplicate measurement attribute key `outcome`"

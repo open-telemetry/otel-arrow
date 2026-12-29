@@ -211,6 +211,36 @@ Measurement buckets are event-driven. A bucket is reported only in intervals
 where the component records through its `with(...)` view. Use a plain or
 registration metric set for continuously sampled gauges and observed values.
 
+### Grouped attributes
+
+When only some value combinations are valid, or a key is absent for some
+values, declare one group field instead of independent enum fields. A group
+implements `AttributeGroupEnum`, whose variants each render zero or more keys,
+so the metric set allocates buckets only for valid combinations. List each
+rendered key and the `AttributeEnum` that owns its values:
+
+```rust
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome, OutcomeStatus};
+
+#[attribute_set(item, measurement)]
+#[derive(Debug, Clone, Copy)]
+pub struct SignalStatusAttributes {
+    pub signal: SignalType,
+    #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+    pub status: OutcomeStatus,
+}
+// OutcomeStatus::Success                 -> outcome="success"
+// OutcomeStatus::from(ErrorType::Timeout) -> outcome="failure", error.type="timeout"
+```
+
+The macro checks the group's keys and values against this declaration at
+compile time, and `cargo xtask semconv-check` reads it to derive registry types.
+Sets with a group field are measurement-only and do not implement
+`AttributeSetHandler`. Grouping changes only bucket storage: each rendered key
+is still exported as its own attribute, so `outcome` and the OpenTelemetry
+[`error.type`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/)
+attribute appear separately on the wire.
+
 ## Combined registration and measurement attributes
 
 A metric set can use fixed context and per-record dimensions together. Supply

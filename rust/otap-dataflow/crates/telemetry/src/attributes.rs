@@ -152,7 +152,7 @@ pub const fn has_item_attribute_key_collision(
             AttributeKeySchema::Key(registration_key) => {
                 let mut measurement_index = 0;
                 while measurement_index < measurement.len() {
-                    if str_eq(registration_key, measurement[measurement_index].key) {
+                    if measurement[measurement_index].renders_key(registration_key) {
                         return true;
                     }
                     measurement_index += 1;
@@ -206,7 +206,105 @@ pub trait AttributeEnum: Copy {
     }
 }
 
-/// A set of [`AttributeEnum`]s whose values vary per recorded measurement.
+/// A closed set of values that each render as zero or more measurement attributes.
+///
+/// Use a group instead of independent [`AttributeEnum`] fields when only some
+/// combinations are valid, for example an outcome paired with an error type that
+/// is absent on success. A measurement metric set then allocates buckets only
+/// for the valid combinations.
+///
+/// Declare a group field in a measurement attribute set with
+/// `#[attribute_group(key = Enum, ...)]`, listing each rendered key and the
+/// [`AttributeEnum`] that owns its values. The declaration is checked against
+/// [`KEYS`](Self::KEYS) and [`VALUES`](Self::VALUES) at compile time.
+pub trait AttributeGroupEnum: Copy {
+    /// Number of variants in the group.
+    const CARDINALITY: usize;
+    /// Keys the group may render, in render order.
+    const KEYS: &'static [&'static str];
+    /// Row-major rendered values: `VALUES[variant * KEYS.len() + key]`.
+    /// `None` omits that key for the variant.
+    const VALUES: &'static [Option<&'static str>];
+    /// Returns the ordinal of this value.
+    fn variant_index(self) -> usize;
+}
+
+/// Checks an [`AttributeGroupEnum`] table against its declared keys and value enums.
+///
+/// Valid tables have one row per variant, render only declared keys and enum
+/// values, and render a distinct attribute set for every variant.
+///
+/// This is public only because generated `#[attribute_set]` code evaluates it
+/// in a compile-time assertion.
+#[doc(hidden)]
+#[must_use]
+pub const fn is_valid_attribute_group(
+    cardinality: usize,
+    keys: &[&str],
+    values: &[Option<&str>],
+    declared_keys: &[&str],
+    declared_variants: &[&[&str]],
+) -> bool {
+    if keys.is_empty()
+        || keys.len() != declared_keys.len()
+        || declared_keys.len() != declared_variants.len()
+        || values.len() != cardinality * keys.len()
+    {
+        return false;
+    }
+    let mut key = 0;
+    while key < keys.len() {
+        if !str_eq(keys[key], declared_keys[key]) {
+            return false;
+        }
+        key += 1;
+    }
+    let mut variant = 0;
+    while variant < cardinality {
+        let mut key = 0;
+        while key < keys.len() {
+            if let Some(value) = values[variant * keys.len() + key] {
+                let allowed = declared_variants[key];
+                let mut found = false;
+                let mut index = 0;
+                while index < allowed.len() {
+                    if str_eq(allowed[index], value) {
+                        found = true;
+                    }
+                    index += 1;
+                }
+                if !found {
+                    return false;
+                }
+            }
+            key += 1;
+        }
+        let mut other = 0;
+        while other < variant {
+            let mut same = true;
+            let mut key = 0;
+            while key < keys.len() {
+                let left = values[variant * keys.len() + key];
+                let right = values[other * keys.len() + key];
+                same &= match (left, right) {
+                    (Some(left), Some(right)) => str_eq(left, right),
+                    (None, None) => true,
+                    _ => false,
+                };
+                key += 1;
+            }
+            if same {
+                return false;
+            }
+            other += 1;
+        }
+        variant += 1;
+    }
+    true
+}
+
+/// A set of [`AttributeEnum`] and [`AttributeGroupEnum`] fields whose values vary
+/// per recorded measurement.
 ///
 /// The set maps to a dense mixed-radix bucket space: the first declared field is
 /// the low-order digit. [`CARDINALITY`](Self::CARDINALITY) is the product of the
@@ -552,12 +650,17 @@ mod tests {
             AttributeKeySchema::Composed(&[AttributeKeySchema::Key("component")]),
         ];
         const MEASUREMENT_WITH_COLLISION: &[MeasurementAttributeDescriptor] =
-            &[MeasurementAttributeDescriptor {
+            &[MeasurementAttributeDescriptor::Enum {
                 key: "component",
                 variants: &["receiver"],
             }];
+        const GROUP_WITH_COLLISION: &[MeasurementAttributeDescriptor] =
+            &[MeasurementAttributeDescriptor::Group {
+                keys: &["outcome", "component"],
+                values: &[Some("success"), None],
+            }];
         const DISJOINT_MEASUREMENT: &[MeasurementAttributeDescriptor] =
-            &[MeasurementAttributeDescriptor {
+            &[MeasurementAttributeDescriptor::Enum {
                 key: "outcome",
                 variants: &["success", "error"],
             }];
@@ -566,9 +669,44 @@ mod tests {
             STATIC,
             MEASUREMENT_WITH_COLLISION
         ));
+        assert!(has_item_attribute_key_collision(
+            STATIC,
+            GROUP_WITH_COLLISION
+        ));
         assert!(!has_item_attribute_key_collision(
             STATIC,
             DISJOINT_MEASUREMENT
+        ));
+    }
+
+    /// Scenario: Attribute group tables are checked against their declared keys and value enums.
+    /// Guarantees: Mismatched keys, row counts, undeclared values, and duplicate rendered rows are rejected.
+    #[test]
+    fn attribute_group_validation_rejects_inconsistent_tables() {
+        const KEYS: &[&str] = &["outcome", "error.type"];
+        const VARIANTS: &[&[&str]] = &[&["success", "failure"], &["timeout"]];
+        let valid = [Some("success"), None, Some("failure"), Some("timeout")];
+        assert!(is_valid_attribute_group(2, KEYS, &valid, KEYS, VARIANTS));
+
+        assert!(!is_valid_attribute_group(
+            2,
+            &["outcome", "error"],
+            &valid,
+            KEYS,
+            VARIANTS
+        ));
+        assert!(!is_valid_attribute_group(3, KEYS, &valid, KEYS, VARIANTS));
+        let undeclared = [Some("success"), None, Some("failure"), Some("unknown")];
+        assert!(!is_valid_attribute_group(
+            2,
+            KEYS,
+            &undeclared,
+            KEYS,
+            VARIANTS
+        ));
+        let duplicate = [Some("success"), None, Some("success"), None];
+        assert!(!is_valid_attribute_group(
+            2, KEYS, &duplicate, KEYS, VARIANTS
         ));
     }
 

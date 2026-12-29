@@ -7,6 +7,9 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: error.type
+    requirement_level:
+      conditionally_required: If the operation failed or was refused and the node classified the error.
   - ref: outcome
     requirement_level: recommended
   entity_associations:

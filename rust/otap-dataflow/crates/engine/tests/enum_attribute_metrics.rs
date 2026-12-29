@@ -17,6 +17,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{metric, number_dat
 use otel_arrow_dfe_telemetry::attributes::{
     AttributeEnum, AttributeSetHandler, MeasurementAttributeSet,
 };
+use otel_arrow_dfe_telemetry::descriptor::MeasurementAttributeDescriptor;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::otlp::MetricsOtlpEncoder;
 use otel_arrow_dfe_telemetry::metrics::{
@@ -257,10 +258,20 @@ fn measurement_attribute_set_descriptors_and_bucketing() {
     assert_eq!(ImplicitMeasurementAttributes::CARDINALITY, 6);
     let descriptors = ImplicitMeasurementAttributes::DESCRIPTORS;
     assert_eq!(descriptors.len(), 2);
-    assert_eq!(descriptors[0].key, "signal");
-    assert_eq!(descriptors[0].variants, &["traces", "metrics", "logs"]);
-    assert_eq!(descriptors[1].key, "outcome");
-    assert_eq!(descriptors[1].variants, &["dropped", "expired"]);
+    assert!(matches!(
+        descriptors[0],
+        MeasurementAttributeDescriptor::Enum {
+            key: "signal",
+            variants: &["traces", "metrics", "logs"],
+        }
+    ));
+    assert!(matches!(
+        descriptors[1],
+        MeasurementAttributeDescriptor::Enum {
+            key: "outcome",
+            variants: &["dropped", "expired"],
+        }
+    ));
 
     // First declared field (signal) is the low-order digit; radix 3 then 2.
     let idx = |signal, outcome| ImplicitMeasurementAttributes { signal, outcome }.bucket_index();

@@ -719,11 +719,23 @@ impl Inventory {
                 definition.composes.push(type_name(&field.ty)?);
                 continue;
             }
+            let field_guards = combined_guards(guards, &field.attrs)?;
+            if let Some(group) = find_attr(&field.attrs, "attribute_group") {
+                for (key, value_type) in parse_attribute_group(group)? {
+                    definition.fields.push(AttributeFieldDefinition {
+                        key,
+                        brief: doc_brief(&field.attrs),
+                        r#type: self.resolve_attribute_type(source, &value_type),
+                        rust_field: ident.clone(),
+                        availability: guard_string(&field_guards),
+                    });
+                }
+                continue;
+            }
             let key = find_attr(&field.attrs, "attribute_key")
                 .map(parse_attribute_key)
                 .transpose()?
                 .unwrap_or_else(|| ident.replace('_', "."));
-            let field_guards = combined_guards(guards, &field.attrs)?;
             definition.fields.push(AttributeFieldDefinition {
                 key,
                 brief: doc_brief(&field.attrs),
@@ -1214,6 +1226,25 @@ fn parse_attribute_key(attr: &Attribute) -> Result<String> {
     parse_string_name_value_attr(attr, "attribute_key")
 }
 
+/// Parses `#[attribute_group(key = EnumType, ...)]` into wire keys and value types.
+fn parse_attribute_group(attr: &Attribute) -> Result<Vec<(String, Type)>> {
+    let mut entries = Vec::new();
+    attr.parse_nested_meta(|meta| {
+        let key = meta
+            .path
+            .get_ident()
+            .ok_or_else(|| meta.error("attribute_group keys must be identifiers"))?
+            .to_string()
+            .replace('_', ".");
+        entries.push((key, meta.value()?.parse()?));
+        Ok(())
+    })?;
+    if entries.is_empty() {
+        bail!("attribute_group requires at least one `key = Enum` entry");
+    }
+    Ok(entries)
+}
+
 fn parse_attribute_value(attr: &Attribute) -> Result<String> {
     parse_string_name_value_attr(attr, "attribute_value")
 }
@@ -1314,9 +1345,14 @@ fn string_array(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+// A leading underscore marks a reserved value such as semconv's `_OTHER`, and
+// keeps its id distinct from an ordinary `other` value on the same key.
 fn enum_member_id(value: &str) -> String {
     let mut id = String::with_capacity(value.len());
-    let mut previous_was_separator = false;
+    if value.starts_with('_') {
+        id.push('_');
+    }
+    let mut previous_was_separator = true;
     for character in value.chars() {
         if character.is_ascii_alphanumeric() {
             id.push(character.to_ascii_lowercase());
@@ -1326,10 +1362,10 @@ fn enum_member_id(value: &str) -> String {
             previous_was_separator = true;
         }
     }
-    while id.ends_with('_') {
+    while id.len() > 1 && id.ends_with('_') {
         id.pop();
     }
-    if id.is_empty() {
+    if id.is_empty() || id == "_" {
         "value".to_owned()
     } else {
         id
@@ -2179,8 +2215,30 @@ struct RegistryAttributeRef {
     r#ref: String,
     #[serde(default)]
     annotations: RegistryAnnotations,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requirement_level_name")]
     requirement_level: Option<String>,
+}
+
+// Weaver writes conditional levels as a one-entry map from the level name to
+// its condition text. Checks compare only the level name.
+fn requirement_level_name<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Level {
+        Name(String),
+        Conditional(BTreeMap<String, String>),
+    }
+    match Option::<Level>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Level::Name(name)) => Ok(Some(name)),
+        Some(Level::Conditional(levels)) if levels.len() == 1 => Ok(levels.into_keys().next()),
+        Some(Level::Conditional(_)) => Err(serde::de::Error::custom(
+            "requirement_level map must contain exactly one level",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3990,6 +4048,57 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Scenario: a measurement attribute set declares a group field rendering `outcome` and an optional reserved `error.type`.
+    /// Guarantees: the inventory expands the group into one attribute per key typed by its value enum, and `_OTHER` keeps an id distinct from `other`.
+    #[test]
+    fn attribute_group_fields_expand_to_each_key() {
+        let mut inventory = Inventory::default();
+        for item in [
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum Outcome { Success }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum ErrorType {
+                    #[attribute_value = "_OTHER"]
+                    Fallback,
+                    Other,
+                }
+            },
+        ] {
+            inventory.scan_attribute_enum(&item, "pkg").unwrap();
+        }
+        let item: ItemStruct = syn::parse_quote! {
+            #[attribute_set(item, measurement)]
+            struct StatusAttributes {
+                #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+                status: OutcomeStatus,
+            }
+        };
+        inventory
+            .scan_attribute_set(&item, "pkg", "pkg", &[])
+            .unwrap();
+
+        let set = inventory.attribute_sets.values().next().unwrap();
+        let fields = set
+            .fields
+            .iter()
+            .map(|field| (field.key.as_str(), &field.r#type))
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].0, "outcome");
+        assert_eq!(fields[1].0, "error.type");
+        let AttributeType::Enum { members } = fields[1].1 else {
+            panic!("error.type must resolve to its value enum");
+        };
+        let ids = members
+            .iter()
+            .map(|member| (member.id.as_str(), member.value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [("_other", "_OTHER"), ("other", "other")]);
     }
 
     /// Scenario: a foreign enum implements AttributeEnum manually with a literal VARIANTS list.

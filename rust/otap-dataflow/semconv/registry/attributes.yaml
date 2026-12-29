@@ -617,6 +617,10 @@ attributes:
 - key: error.type
   type:
     members:
+    - id: _other
+      value: _OTHER
+      brief: The failure does not match any other category.
+      stability: development
     - id: account_routing
       value: account_routing
       brief: The configured account group could not be resolved.
@@ -627,11 +631,15 @@ attributes:
       stability: development
     - id: authorization
       value: authorization
-      brief: The destination denied the authenticated principal.
+      brief: The authenticated caller was not permitted to perform the operation.
       stability: development
     - id: authorization_unavailable
       value: authorization_unavailable
       brief: The authorizer could not reach a decision.
+      stability: development
+    - id: cancelled
+      value: cancelled
+      brief: The operation was abandoned because of cancellation or shutdown.
       stability: development
     - id: client
       value: client
@@ -648,6 +656,10 @@ attributes:
     - id: concurrency_limit
       value: concurrency_limit
       brief: No configured admission or concurrency capacity is available.
+      stability: development
+    - id: configuration
+      value: configuration
+      brief: Node configuration does not allow the operation to proceed.
       stability: development
     - id: context
       value: context
@@ -842,11 +854,15 @@ attributes:
       stability: development
     - id: throttled
       value: throttled
-      brief: Geneva throttled the upload.
+      brief: A rate, concurrency, capacity, or memory limit refused the operation.
       stability: development
     - id: timeout
       value: timeout
       brief: A consumer or broker request deadline expired.
+      stability: development
+    - id: too_large
+      value: too_large
+      brief: The payload exceeded a size limit enforced by the refusing party.
       stability: development
     - id: transport
       value: transport
@@ -858,7 +874,7 @@ attributes:
       stability: development
     - id: unavailable
       value: unavailable
-      brief: The destination or gateway was temporarily unavailable.
+      brief: The destination or a required dependency was temporarily unavailable.
       stability: development
     - id: unconfigured_signal
       value: unconfigured_signal
