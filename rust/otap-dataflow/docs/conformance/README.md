@@ -121,7 +121,12 @@ topic and reaches the file exporter. The probe checks the following observations
 | Charts and tooltips | Each applicable instrument has the expected unit, instrument kind and temporality, and a nonempty brief in the live schema and both metrics responses. The catalog identifies platform-specific instruments. |
 | All-core selector | Two reader instances supply distinct core IDs. Removing the core, thread and NUMA dimensions leaves one series. Worker counts sum to two and the mean of the two 32-slot channel capacities is 32. |
 | Status overlay | A held receiver port must produce a runtime error, 0/1 running cores and a failed ready quorum. The probe also requires a Ready event on the main pipeline and a shutdown request on the observer. |
-| Live logs | A slow WebSocket subscriber falls behind while the fixture generates local audit events. The error supplies the last delivered sequence in `lag_before_seq`. The probe backfills from it, verifies contiguous pages against the retained HTTP logs and recovers the missed events. |
+| Live logs | A slow WebSocket subscriber falls behind while the fixture generates local audit events. The error supplies the last delivered sequence in `lag_before_seq`. The ingest drop counter must stay unchanged. The probe backfills from the cursor, verifies contiguous pages against the retained HTTP logs and recovers the missed events. |
+
+The probe creates a valid pipeline to sample `Pending`. A separate deployment
+starts a receiver on an occupied port. Its admin API stays live while the
+pipeline waits for recovery, so the probe can observe `Unhealthy` and the
+runtime error together. Each deployment must shut down cleanly.
 
 The controller can start the first runtime between two HTTP requests. When
 the probe sees a pipeline with 0/0 cores, both `Accepted` and `Ready` must be

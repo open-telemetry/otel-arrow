@@ -71,9 +71,40 @@ async fn frame(ws: &mut Socket) -> Result<Value> {
     Ok(serde_json::from_str(msg.to_text()?)?)
 }
 
+/// Only the subscriber should lose events. Check ingestion even on a recovery
+/// timeout so an overloaded input channel cannot masquerade as missing lag.
+pub(super) async fn check(http: &Client, base: &Url, events: &Events) -> Result<()> {
+    let url = base.join(&format!("{LOGS}?limit=1"))?;
+    let before = get_json(http, url.clone()).await?;
+    let recovery = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        recover(http, base, events),
+    )
+    .await
+    .context("timed out waiting for lag and recovery")
+    .and_then(|r| r);
+    let after = get_json(http, url).await?;
+    check_ingestion(&before, &after)?;
+    recovery
+}
+
+fn check_ingestion(before: &Value, after: &Value) -> Result<()> {
+    let dropped = |page: &Value| {
+        page["dropped_on_ingest"]
+            .as_u64()
+            .context("missing or invalid dropped_on_ingest")
+    };
+    let (start, end) = (dropped(before)?, dropped(after)?);
+    ensure!(
+        start == end,
+        "dropped_on_ingest changed from {start} to {end} during log resync"
+    );
+    Ok(())
+}
+
 /// Make a slow subscriber miss retained events. Use the reported lag cursor to
 /// retrieve the skipped entries through the same paged backfill the viewer uses.
-pub(super) async fn check(http: &Client, base: &Url, events: &Events) -> Result<()> {
+async fn recover(http: &Client, base: &Url, events: &Events) -> Result<()> {
     // Seed a full 100-entry backfill page before applying socket backpressure.
     emit(http, base, 128).await?;
     otel_arrow_dfe_validation::deployment::wait_for("retained seed page", async || {
@@ -220,6 +251,22 @@ fn recovery_page(
 mod tests {
     use super::*;
     use otel_arrow_dfe_conformance_model::ui::{Inputs, SIGNAL_CATALOG};
+
+    /// Scenario: the tap already lost records before the slow subscriber connected.
+    /// Guarantees: only a stable, readable ingest counter permits a resync pass.
+    #[test]
+    fn resync_requires_lossless_ingestion_during_the_burst() {
+        let before = json!({"dropped_on_ingest": 3});
+        check_ingestion(&before, &before).unwrap();
+        for after in [
+            json!({"dropped_on_ingest": 4}),
+            json!({"dropped_on_ingest": 0}),
+            json!({}),
+        ] {
+            assert!(check_ingestion(&before, &after).is_err());
+        }
+        assert!(check_ingestion(&json!({}), &before).is_err());
+    }
 
     /// Scenario: a backfill page agrees with retention but omits one of the skipped sequence numbers.
     /// Guarantees: both continuity from the lag cursor and a renderable missed fixture event are observed.

@@ -11,7 +11,7 @@ factory-validation:
 embedded-ui:
   scenario: embedded-ui
   contract: The embedded dashboard can fetch its assets and consume the admin data that powers its views.
-  method: The probe fetches dashboard assets and compares their API references and explicit telemetry reads with the endpoints and YAML catalog. It verifies metric metadata, data and control channels, and two-core sums and means on both metrics routes against telemetry-signals.yaml. It requires Ready, Unhealthy, lifecycle events and recovery of missed logs using the WebSocket lag cursor. It validates Pending whenever visible and reports a missed transition as informational. A second engine checks the response when the log tap is disabled.
+  method: The probe fetches dashboard assets and compares their API references and explicit telemetry reads with the endpoints and YAML catalog. It verifies metric metadata, data and control channels, and two-core sums and means on both metrics routes against telemetry-signals.yaml. It requires Ready, Unhealthy, lifecycle events and recovery of missed logs using the WebSocket lag cursor. It validates Pending whenever visible and reports a missed transition as informational. Separate deployments check the disabled log tap and a receiver bind failure. Every deployment must shut down cleanly.
   source: crates/conformance/src/dashboard.rs
   functions: [check, check_disabled_tap]
 reconfiguration-consistency:

@@ -28,7 +28,7 @@ pub(super) fn output_path(dir: &Path, prefix: &str) -> std::path::PathBuf {
     ))
 }
 
-fn pipeline(port: u16, dir: &Path, name: &str) -> Result<Value> {
+pub(super) fn pipeline(port: u16, dir: &Path, name: &str) -> Result<Value> {
     let template = serde_yaml::from_str(include_str!("../fixtures/baseline-pipeline.yaml"))?;
     super::fixtures::rendered(
         &template,
@@ -230,9 +230,8 @@ impl FixtureSession {
 
     /// Await shutdown even after a failed check. Keep the original failure if
     /// shutdown also fails, and never report a clean run if shutdown alone fails.
-    pub(super) async fn finish(self, result: Result<()>) -> Result<()> {
-        let shutdown = self.engine.finish().await.context("finish live deployment");
-        result.and(shutdown)
+    pub(super) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+        self.engine.finish_with(result).await
     }
 
     /// A run-specific suffix prevents a late delivery from matching another fixture.

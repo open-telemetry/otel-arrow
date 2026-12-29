@@ -3,15 +3,18 @@
 
 //! Observe pipeline condition values and their triggering events on the status API.
 use super::{STATUS, get_json, observation, timestamp};
+use crate::fixture_session;
 use anyhow::{Context, Result, ensure};
 use otel_arrow_dfe_admin_api::pipelines::{ErrorEvent, EventType, RequestEvent, SuccessEvent};
 use otel_arrow_dfe_conformance_model::{
     UiSignal,
     ui::{Events, PENDING, PENDING_NOT_OBSERVED, UNHEALTHY, event_pipeline},
 };
+use otel_arrow_dfe_validation::deployment::{Engine, EngineSession, wait_for};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::TcpListener;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -119,27 +122,88 @@ impl Pending {
     }
 }
 
-/// Require the receiver bind failure and validate Pending whenever it is visible.
-/// Shutting down the observer supplies the request event alongside the ready and error events.
+/// A failed live create leaves an unowned runtime error that the controller
+/// returns on exit. A startup pipeline owns its failure and waits for recovery,
+/// so the test can observe the same bind error and still require a clean exit.
+pub(super) async fn unhealthy(
+    engine: &Engine,
+    events: &Events,
+    rows: &mut Vec<UiSignal>,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let occupied = TcpListener::bind(("127.0.0.1", 0))?;
+    let admin = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = admin.local_addr()?;
+    let mut broken =
+        fixture_session::pipeline(occupied.local_addr()?.port(), dir.path(), "broken")?;
+    // Keep the first error visible throughout the bounded status poll.
+    broken["policies"] = json!({"runtime_recovery":{"initial_backoff":"30s","max_backoff":"30s"}});
+    let config = json!({
+        "version":"otel_dataflow/v1",
+        "engine":{"http_admin":{"bind_address":address.to_string()}},
+        "policies":{"resources":{"core_allocation":{"type":"core_count","count":1}}},
+        "groups":{"default":{"pipelines":{"broken":broken}}}
+    });
+    let path = dir.path().join("engine.json");
+    std::fs::write(&path, serde_json::to_vec(&config)?)?;
+    let http = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()?;
+    let url = Url::parse(&format!("http://{address}{STATUS}"))?;
+    drop(admin);
+    let session = EngineSession::start_live(engine, &path, format!("http://{address}")).await?;
+    let kind = &events.kinds["error"];
+    let mut error_seen = false;
+    let result = wait_for(
+        "unhealthy receiver and runtime error in the same snapshot",
+        async || {
+            let status = get_json(&http, url.clone()).await?;
+            let pipeline = &status["pipelines"]["default:broken"];
+            let error = observed_kind(pipeline, kind);
+            error_seen |= error;
+            Ok(error
+                && events
+                    .pipeline_states
+                    .unhealthy
+                    .matches(pipeline, &events.conditions))
+        },
+    )
+    .await;
+    let event = observation(
+        rows,
+        "Status overlay",
+        &format!("default:broken {kind}"),
+        error_seen
+            .then_some(())
+            .context("expected event not observed"),
+    );
+    let state = observation(rows, "Status overlay", UNHEALTHY, result);
+    session.finish_with(event.and(state)).await
+}
+
+/// Validate Pending whenever it is visible during a successful live create.
+/// The observer shutdown supplies the request event alongside main's ready event.
 pub(super) async fn lifecycle(
     http: &Client,
     base: &Url,
-    occupied: u16,
     events: &Events,
     rows: &mut Vec<UiSignal>,
 ) -> Result<()> {
     let config = get_json(http, base.join("/api/v1/config")?).await?;
-    let mut broken = config["groups"]["default"]["pipelines"]["observer"].clone();
-    broken["nodes"]["input"]["config"]["protocol"]["tcp"]["listening_addr"] =
-        json!(format!("127.0.0.1:{occupied}"));
+    let mut candidate = config["groups"]["default"]["pipelines"]["observer"].clone();
+    candidate["nodes"]["input"]["config"]["protocol"]["tcp"]["listening_addr"] =
+        json!("127.0.0.1:0");
+    candidate["nodes"]["out"] = json!({"type":"exporter:noop","config":{}});
     let before = get_json(http, base.join(STATUS)?).await?;
     ensure!(
-        before["pipelines"]["default:broken"].is_null(),
-        "failed receiver fixture already exists"
+        before["pipelines"]["default:candidate"].is_null(),
+        "candidate pipeline already exists"
     );
     let _ = http
-        .put(base.join("/api/v1/groups/default/pipelines/broken?wait=false")?)
-        .json(&json!({"pipeline":broken}))
+        .put(base.join("/api/v1/groups/default/pipelines/candidate?wait=false")?)
+        .json(&json!({"pipeline":candidate}))
         .send()
         .await?
         .error_for_status()?;
@@ -148,7 +212,7 @@ pub(super) async fn lifecycle(
     // Only snapshots taken after shutdown can supply the request event.
     let mut pending = Pending::default();
     let first = get_json(http, base.join(STATUS)?).await?;
-    pending.observe(&first["pipelines"]["default:broken"], events);
+    pending.observe(&first["pipelines"]["default:candidate"], events);
     let _ = http
         .post(base.join("/api/v1/groups/default/pipelines/observer/shutdown")?)
         .json(&json!({}))
@@ -157,16 +221,13 @@ pub(super) async fn lifecycle(
         .error_for_status()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut missing_events = events.kinds.clone();
-    let mut unhealthy = false;
+    // The independent unhealthy deployment owns the runtime error event.
+    let _ = missing_events.remove("error");
     loop {
         let status = get_json(http, base.join(STATUS)?).await?;
-        let broken = &status["pipelines"]["default:broken"];
-        pending.observe(broken, events);
-        unhealthy |= events
-            .pipeline_states
-            .unhealthy
-            .matches(broken, &events.conditions)
-            && observed_kind(broken, &events.kinds["error"]);
+        let candidate = &status["pipelines"]["default:candidate"];
+        pending.observe(candidate, events);
+        let running = candidate["runningCores"] == 1;
         missing_events.retain(|key, kind| {
             let Some(pipeline) = event_pipeline(key) else {
                 return true;
@@ -181,7 +242,11 @@ pub(super) async fn lifecycle(
             }
             !observed
         });
-        if (missing_events.is_empty() && unhealthy) || Instant::now() >= deadline {
+        if missing_events.is_empty() && running {
+            break;
+        }
+        if Instant::now() >= deadline {
+            ensure!(running, "candidate never reached running state");
             break;
         }
         sleep(Duration::from_millis(50)).await;
@@ -196,16 +261,7 @@ pub(super) async fn lifecycle(
             result: "expected event not observed".into(),
         });
     }
-    let pending_state = pending.report(rows);
-    observation(
-        rows,
-        "Status overlay",
-        UNHEALTHY,
-        unhealthy.then_some(()).context(
-            "expected unhealthy conditions and receiver runtime error not observed together",
-        ),
-    )?;
-    pending_state?;
+    pending.report(rows)?;
     ensure!(
         missing_events.is_empty(),
         "expected event not observed: {missing_events:?}"

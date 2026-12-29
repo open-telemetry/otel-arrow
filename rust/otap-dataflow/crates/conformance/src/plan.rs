@@ -168,14 +168,7 @@ impl<'a> ExecutionPlan<'a> {
                     }
                     continue; // A failed add leaves no observation for the change-stage no-op.
                 }
-                Scenario::EmbeddedUi => timeout(
-                    // Two launches plus metrics, log recovery and lifecycle deadlines.
-                    Duration::from_secs(75),
-                    dashboard::run(engine, &mut observed.ui_signals),
-                )
-                .await
-                .context("embedded UI scenario timed out")
-                .and_then(|r| r),
+                Scenario::EmbeddedUi => dashboard::run(engine, &mut observed.ui_signals).await,
                 Scenario::ReconfigurationConsistency => timeout(
                     Duration::from_secs(45),
                     reconfiguration::run(engine, reconfiguration::reconfiguration_consistency),

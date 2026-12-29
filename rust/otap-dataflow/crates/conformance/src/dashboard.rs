@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
@@ -36,16 +36,20 @@ const STREAM: &str = "/api/v1/telemetry/logs/stream";
 const QUERY: &str = "format=json&reset=false&keep_all_zeroes=true";
 
 /// Start with log tapping disabled to check its diagnostic and discover available cores.
-/// Then run the dashboard workload with detailed metrics and log tapping enabled.
+/// Run the dashboard workload with detailed metrics and log tapping enabled.
+/// Isolate the deliberately unhealthy receiver in its own deployment.
 pub async fn run(engine: &Engine, rows: &mut Vec<UiSignal>) -> Result<()> {
+    let inputs = Inputs::parse(SIGNAL_CATALOG)?;
+    // Leave bounded engine shutdown outside each probe timeout.
+    let deadline = Instant::now() + Duration::from_secs(75);
     let server = pipeline_node::services().await;
+    let without_tap = FixtureSession::start(engine, None, &server, |config, _| {
+        config["engine"]["telemetry"] = json!({"logs":{"tap":{"enabled":false}}});
+    })
+    .await?;
     // Discover actual core IDs from the candidate, including non-contiguous
     // cpusets in containers. Reuse these two cores for all dashboard pipelines.
-    let cores = {
-        let without_tap = FixtureSession::start(engine, None, &server, |config, _| {
-            config["engine"]["telemetry"] = json!({"logs":{"tap":{"enabled":false}}});
-        })
-        .await?;
+    let result = timeout_at(deadline, async {
         check_disabled_tap(without_tap.engine.admin_url()).await?;
         let status = without_tap.engine.client().engine().status().await?;
         let core = |name: &str| -> Result<usize> {
@@ -60,27 +64,44 @@ pub async fn run(engine: &Engine, rows: &mut Vec<UiSignal>) -> Result<()> {
             cores[0] != cores[1],
             "dashboard deployment requires two visible engine cores"
         );
-        cores
-    };
+        Ok(cores)
+    })
+    .await
+    .context("disabled log tap probe timed out")
+    .and_then(|r| r);
+    let cores = without_tap.finish(result).await?;
     let session =
         FixtureSession::start(engine, None, &server, |config, _| configure(config, cores)).await?;
-    check(
-        session.engine.admin_url(),
-        session.add_listener.port,
-        session.probe(session.input, "main", "dashboard-traffic", None),
-        rows,
+    let result = timeout_at(
+        deadline,
+        check(
+            session.engine.admin_url(),
+            &inputs,
+            session.probe(session.input, "main", "dashboard-traffic", None),
+            rows,
+        ),
     )
     .await
+    .context("embedded UI scenario timed out")
+    .and_then(|r| r);
+    let dashboard = session.finish(result).await;
+    let unhealthy = status::unhealthy(engine, &inputs.events, rows).await;
+    dashboard.and(unhealthy)
 }
 
 /// Publish from `main` to a topic consumed by a two-core reader. Its file output
 /// confirms delivery and its two instances supply samples for the all-core selector.
 fn configure(config: &mut Value, cores: [usize; 2]) {
-    // Retain the complete resync burst even when the tap consumer is delayed.
+    // Admin logs use ITS. Size its input queue independently of observed state
+    // so a slow WebSocket reader exercises broadcast lag after log ingestion.
     config["engine"]["observed_state"] = json!({"reporting_channel_size":2048,
         "engine_events":{"blocking_timeout":{"secs":0,"nanos":1000000},"console_fallback":true},
         "logging_events":{"blocking_timeout":null,"console_fallback":false}});
-    config["engine"]["telemetry"] = json!({"reporting_interval":"200ms","logs":{"level":"info","providers":{"admin":"its"},"tap":{"enabled":true,"max_entries":2048,"max_bytes":8388608}}});
+    config["engine"]["telemetry"] = json!({
+        "reporting_interval":"200ms", "reporting_channel_size":2048,
+        "logs":{"level":"info","providers":{"admin":"its"},
+            "tap":{"enabled":true,"max_entries":2048,"max_bytes":8388608}}
+    });
     config["engine"]["observability"]["pipeline"] = json!({
         "nodes": {
             "telemetry":{"type":"receiver:internal_telemetry","config":{"signals":["logs"]}},
@@ -108,7 +129,7 @@ fn configure(config: &mut Value, cores: [usize; 2]) {
 /// and logs, collecting independent failures so each affected view can be reported.
 async fn check(
     root: &str,
-    occupied_port: u16,
+    inputs: &Inputs,
     workload: impl Future<Output = Result<()>>,
     rows: &mut Vec<UiSignal>,
 ) -> Result<()> {
@@ -117,15 +138,14 @@ async fn check(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let base = Url::parse(root)?;
-    let inputs = Inputs::parse(SIGNAL_CATALOG)?;
-    let readers = assets(&http, &base, &inputs)
+    let readers = assets(&http, &base, inputs)
         .await
         .context("dashboard assets and API references")?;
     let reader_check = observation(
         rows,
         "Dashboard modules",
         READER_CHECK,
-        readers.finish(&inputs),
+        readers.finish(inputs),
     );
     for path in [LIVE, READY] {
         let response = http.get(base.join(path)?).send().await?;
@@ -136,9 +156,9 @@ async fn check(
         );
     }
     let metrics = async {
-        let baseline = samples(&http, &base, &inputs, None, rows).await?;
+        let baseline = samples(&http, &base, inputs, None, rows).await?;
         workload.await.context("marked traffic delivery")?;
-        let _ = samples(&http, &base, &inputs, Some(&baseline), rows).await?;
+        let _ = samples(&http, &base, inputs, Some(&baseline), rows).await?;
         Ok(())
     }
     .await;
@@ -166,15 +186,9 @@ async fn check(
         "log stream and retained event fields",
         logs,
     );
-    let resync = tokio::time::timeout(
-        Duration::from_secs(12),
-        resync::check(&http, &base, &inputs.events),
-    )
-    .await
-    .context("timed out waiting for lag and recovery")
-    .and_then(|r| r);
+    let resync = resync::check(&http, &base, &inputs.events).await;
     let resync = observation(rows, "Live logs", &inputs.events.resync_signal(), resync);
-    let lifecycle = status::lifecycle(&http, &base, occupied_port, &inputs.events, rows).await;
+    let lifecycle = status::lifecycle(&http, &base, &inputs.events, rows).await;
     let failures: Vec<_> = [reader_check, metrics, status, logs, resync, lifecycle]
         .into_iter()
         .filter_map(Result::err)

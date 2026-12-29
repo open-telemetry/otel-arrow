@@ -46,6 +46,14 @@ impl EngineSession {
         self.process.finish().await
     }
 
+    /// Always finish the deployment, preserving the scenario's error if both
+    /// failed. A successful observation still requires a clean engine exit.
+    pub async fn finish_with<T>(self, result: Result<T>) -> Result<T> {
+        let shutdown = self.finish().await.context("finish live deployment");
+        let value = result?;
+        shutdown.map(|()| value)
+    }
+
     /// Start the candidate and wait for admin readiness and the requested running core counts.
     pub async fn start(
         engine: &Engine,
@@ -54,14 +62,38 @@ impl EngineSession {
         admin_url: String,
         pipelines: &[(&str, &str, usize)],
     ) -> Result<Self> {
+        Self::launch(engine, config, env, admin_url, Some(pipelines)).await
+    }
+
+    /// Wait for the admin liveness probe only. Use this for negative scenarios
+    /// where an intentionally unhealthy pipeline prevents global readiness.
+    pub async fn start_live(engine: &Engine, config: &Path, admin_url: String) -> Result<Self> {
+        Self::launch(engine, config, &[], admin_url, None).await
+    }
+
+    async fn launch(
+        engine: &Engine,
+        config: &Path,
+        env: &[(&str, String)],
+        admin_url: String,
+        pipelines: Option<&[(&str, &str, usize)]>,
+    ) -> Result<Self> {
         let client = AdminClient::builder()
             .http(HttpAdminClientSettings::new(AdminEndpoint::from_url(
                 &admin_url,
             )?))
             .build()?;
         let mut process = engine.start(config, env)?;
-        wait_for("engine and pipelines to become ready", async || {
+        let label = if pipelines.is_some() {
+            "engine and pipelines to become ready"
+        } else {
+            "engine liveness"
+        };
+        let startup = wait_for(label, async || {
             process.check()?;
+            let Some(pipelines) = pipelines else {
+                return Ok(matches!(client.engine().livez().await, Ok(probe) if probe.status == ProbeStatus::Ok));
+            };
             if !matches!(client.engine().readyz().await, Ok(probe) if probe.status == ProbeStatus::Ok) {
                 return Ok(false);
             }
@@ -71,12 +103,16 @@ impl EngineSession {
                 }
             }
             Ok(true)
-        }).await?;
-        Ok(Self {
+        }).await;
+        let session = Self {
             process,
             client,
             admin_url,
-        })
+        };
+        if let Err(error) = startup {
+            return session.finish_with(Err(error)).await;
+        }
+        Ok(session)
     }
 
     /// Use the typed admin endpoints of this candidate.
