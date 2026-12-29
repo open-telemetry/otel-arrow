@@ -1288,10 +1288,14 @@ async fn fail_stream_open_pdata(
         Ok(FirstPdataOutcome::ReportedDirectly) => true,
     };
 
+    // Close after awaiting `first_pdata_outcome_rx` and drain with `recv()` so
+    // any already-acquired reserve permit is collected and no new correlations
+    // can be accepted while `send_failed_updates` awaits channel capacity.
     // Complete all drained attempts before awaiting any channel send so
     // backpressure on `pdata_metrics_tx` cannot inflate `exporter.attempted.duration`.
     let mut updates = Vec::new();
-    while let Ok(correlated) = correlation_rx.try_recv() {
+    correlation_rx.close();
+    while let Some(correlated) = correlation_rx.recv().await {
         updates.push(into_failed_update(
             correlated.pdata,
             correlated.attempt,
@@ -2922,6 +2926,71 @@ mod tests {
             PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Encoding, true) => {}
             _ => panic!("expected pre-completed encoding failure to be preserved"),
         }
+    }
+
+    /// Scenario: `create_req_stream` has already acquired a correlation channel
+    /// permit when `fail_stream_open_pdata` begins draining after settling the
+    /// first pdata outcome.
+    /// Guarantees: `fail_stream_open_pdata` closes `correlation_rx` so no new
+    /// correlations are accepted while awaiting `pdata_metrics_tx`, and still
+    /// drains and reports the already-reserved permit as failed.
+    #[tokio::test]
+    async fn test_fail_stream_open_pdata_closes_channel_and_drains_reserved_permit() {
+        use super::{
+            CorrelatedPdata, FirstPdataOutcome, OtapExporterErrorType, PDataMetricsUpdate,
+            fail_stream_open_pdata,
+        };
+        use parking_lot::Mutex;
+
+        let (correlation_tx, mut correlation_rx) = tokio::sync::mpsc::channel(2);
+        let (metrics_tx, mut metrics_rx) = tokio::sync::mpsc::channel(4);
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        outcome_tx.send(FirstPdataOutcome::Correlated).unwrap();
+
+        let permit = correlation_tx.reserve().await.unwrap();
+        let log_message = create_otap_batch(LOG_BATCH_ID, ArrowPayloadType::Logs);
+        let correlated_pdata = OtapPdata::new_default(log_message.into());
+        let fallback_pdata = correlated_pdata.clone();
+        let attempt_slot = Mutex::new(None);
+        let attempt = test_attempt(SignalType::Logs);
+
+        tokio::join!(
+            fail_stream_open_pdata(
+                &metrics_tx,
+                &mut correlation_rx,
+                fallback_pdata,
+                &attempt_slot,
+                outcome_rx,
+                OtapExporterErrorType::Shutdown,
+            ),
+            async {
+                tokio::task::yield_now().await;
+                assert!(
+                    correlation_tx.is_closed(),
+                    "correlation_rx must be closed before draining finishes"
+                );
+                permit.send(CorrelatedPdata {
+                    batch_id: 2,
+                    pdata: correlated_pdata,
+                    attempt,
+                });
+            }
+        );
+
+        let update = timeout(Duration::from_secs(1), metrics_rx.recv())
+            .await
+            .expect("timed out waiting for Failed")
+            .expect("metrics channel closed");
+        match update {
+            PDataMetricsUpdate::Failed(_, _, OtapExporterErrorType::Shutdown, false) => {}
+            _ => panic!("expected the reserved-permit pdata to be reported as failed"),
+        }
+        assert!(
+            timeout(Duration::from_millis(50), metrics_rx.recv())
+                .await
+                .is_err(),
+            "fail_stream_open_pdata must report the reserved permit exactly once"
+        );
     }
 
     /// A stream-creation failure may leave the OTAP exporter in reconnect backoff.
