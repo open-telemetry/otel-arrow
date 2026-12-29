@@ -818,12 +818,9 @@ pub fn build_uint32_id_filter(
 
                     let mut id_filter = BooleanBuilder::with_capacity(uint32_id_dict_array.len());
                     for key in uint32_id_dict_array.keys() {
-                        if let Some(k) = key {
-                            id_filter
-                                .append_value(id_set.contains(uint32_id_array.value(k as usize)));
-                        } else {
-                            id_filter.append_value(false);
-                        }
+                        id_filter.append_value(key.map(usize::from).is_some_and(|k| {
+                            uint32_id_array.is_valid(k) && id_set.contains(uint32_id_array.value(k))
+                        }));
                     }
 
                     Ok(id_filter.finish())
@@ -853,12 +850,9 @@ pub fn build_uint32_id_filter(
 
                     let mut id_filter = BooleanBuilder::with_capacity(uint32_id_dict_array.len());
                     for key in uint32_id_dict_array.keys() {
-                        if let Some(k) = key {
-                            id_filter
-                                .append_value(id_set.contains(uint32_id_array.value(k as usize)));
-                        } else {
-                            id_filter.append_value(false);
-                        }
+                        id_filter.append_value(key.map(usize::from).is_some_and(|k| {
+                            uint32_id_array.is_valid(k) && id_set.contains(uint32_id_array.value(k))
+                        }));
                     }
 
                     Ok(id_filter.finish())
@@ -1108,7 +1102,9 @@ fn get_ids(id_column: &Arc<dyn Array>, filter: &BooleanArray) -> Result<IdSet> {
                         .keys()
                         .into_iter()
                         .flatten()
-                        .map(|k| filtered_ids_value.value(k as usize))
+                        .map(usize::from)
+                        .filter(|&k| filtered_ids_value.is_valid(k))
+                        .map(|k| filtered_ids_value.value(k))
                         .collect(),
                 ))
             }
@@ -1117,7 +1113,7 @@ fn get_ids(id_column: &Arc<dyn Array>, filter: &BooleanArray) -> Result<IdSet> {
                     .as_any()
                     .downcast_ref::<DictionaryArray<UInt16Type>>()
                     .expect(
-                        "Data type is dictionary with key type uint8, so we can safely downcast",
+                        "Data type is dictionary with key type uint16, so we can safely downcast",
                     );
 
                 let filtered_ids_value = filtered_ids_dictionary
@@ -1131,7 +1127,9 @@ fn get_ids(id_column: &Arc<dyn Array>, filter: &BooleanArray) -> Result<IdSet> {
                         .keys()
                         .into_iter()
                         .flatten()
-                        .map(|k| filtered_ids_value.value(k as usize))
+                        .map(usize::from)
+                        .filter(|&k| filtered_ids_value.is_valid(k))
+                        .map(|k| filtered_ids_value.value(k))
                         .collect(),
                 ))
             }
@@ -1988,16 +1986,16 @@ mod tests {
         }
     }
 
-    /// Scenario: Many selected IDs below the repeated-comparison cutoff are
-    /// applied to sliced UInt8 and UInt16 dictionaries, including duplicate IDs,
-    /// a null value physically storing a selected ID, and out-of-range null keys.
-    /// Guarantees: Both duplicate slots match; nulls and misses are false, their
-    /// negation keeps those rows, and a nonempty disjoint ID set selects nothing.
+    /// Scenario: Selections on either side of the cutoff operate on sliced UInt8
+    /// and UInt16 dictionaries with duplicates, a null slot storing a selected
+    /// ID, and out-of-range null keys. ID collection sees these same rows.
+    /// Guarantees: Both mask paths select the same valid IDs, inversion keeps
+    /// nulls and misses, and ID collection ignores nulls even on selected rows.
     #[test]
     fn test_build_uint32_id_filter_sliced_dictionaries() {
-        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD + 100;
+        let len = 8_000;
         let values = UInt32Array::new(
-            vec![999, 2, 2, 2, 400, 999].into(),
+            vec![999, 2, 2, 17, 900, 999].into(),
             Some(NullBuffer::from(vec![true, true, true, false, true, true])),
         );
         let values: ArrayRef = Arc::new(values.slice(1, 4));
@@ -2022,21 +2020,29 @@ mod tests {
             values,
         );
         let columns: [ArrayRef; 2] = [Arc::new(narrow.slice(1, len)), Arc::new(wide.slice(1, len))];
-        let selected: RoaringBitmap = (0..64).map(|id| id * 2).collect();
-        let disjoint: RoaringBitmap = (0..64).map(|id| id * 2 + 1).collect();
+        let disjoint: RoaringBitmap = (1_000..1_399).collect();
         let expected = BooleanArray::from((0..len).map(|i| i % 5 < 2).collect::<Vec<_>>());
 
         for column in columns {
-            let mask = build_uint32_id_filter(&column, &selected).unwrap();
-            assert_eq!(mask, expected);
-            assert_eq!(mask.null_count(), 0);
-            let inverted = arrow::compute::not(&mask).unwrap();
-            assert_eq!(inverted.null_count(), 0);
-            assert_eq!(inverted.true_count(), len - expected.true_count());
+            for count in [399, 401] {
+                let ids = (0..count).collect();
+                let mask = build_uint32_id_filter(&column, &ids).unwrap();
+                assert_eq!(mask, expected, "{count} selected IDs");
+                assert_eq!(mask.null_count(), 0);
+                let inverted = arrow::compute::not(&mask).unwrap();
+                assert_eq!(inverted.null_count(), 0);
+                assert_eq!(inverted.true_count(), len - expected.true_count());
+            }
 
             let mask = build_uint32_id_filter(&column, &disjoint).unwrap();
             assert_eq!(mask.null_count(), 0);
             assert_eq!(mask.true_count(), 0);
+
+            let collect_mask = BooleanArray::from((0..len).map(|i| i % 5 != 4).collect::<Vec<_>>());
+            let IdSet::U32(collected) = get_ids(&column, &collect_mask).unwrap() else {
+                panic!("UInt32 dictionary must yield UInt32 IDs");
+            };
+            assert_eq!(collected, RoaringBitmap::from_iter([2]));
         }
     }
 
