@@ -847,25 +847,23 @@ pub(crate) fn validate_client_keys_match(
     validate_certified_key_match(
         &certified_key,
         provider,
-        "client",
-        false,
-        strict_identity_validation,
+        IdentityRole::Client,
+        IdentityValidation::from_strict(strict_identity_validation),
     )
 }
 
 /// Checks that the leaf certificate and signing key match.
 ///
-/// With `tolerate_legacy_leaf`, X.509 v1/v2 leaves that WebPKI cannot parse are
-/// still checked against their independently parsed public key. With
-/// `require_confirmed_match`, a check that cannot reach a result is an error
-/// instead of being skipped.
+/// `validation` decides whether legacy X.509 v1/v2 leaves are still checked against their
+/// independently parsed public key, and whether a check that cannot reach a result is an
+/// error (see [`IdentityValidation`]).
 fn validate_certified_key_match(
     certified_key: &CertifiedKey,
     provider: &rustls::crypto::CryptoProvider,
-    context: &str,
-    tolerate_legacy_leaf: bool,
-    require_confirmed_match: bool,
+    role: IdentityRole,
+    validation: IdentityValidation,
 ) -> Result<(), io::Error> {
+    let context = role.name();
     let leaf = certified_key
         .cert
         .first()
@@ -877,7 +875,9 @@ fn validate_certified_key_match(
         }
         Err(RustlsError::InconsistentKeys(InconsistentKeys::Unknown)) => {}
         Err(error) => {
-            let Some(leaf_spki) = legacy_leaf_public_key(leaf, tolerate_legacy_leaf) else {
+            let Some(leaf_spki) =
+                legacy_leaf_public_key(leaf, validation.tolerates_legacy_leaf(role))
+            else {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, error));
             };
             if certified_key
@@ -891,14 +891,7 @@ fn validate_certified_key_match(
         }
     }
 
-    validate_key_with_probe(
-        leaf,
-        certified_key.key.as_ref(),
-        provider,
-        context,
-        tolerate_legacy_leaf,
-        require_confirmed_match,
-    )
+    validate_key_with_probe(leaf, certified_key.key.as_ref(), provider, role, validation)
 }
 
 /// Returns the public key of an X.509 v1/v2 leaf when legacy leaves are tolerated.
@@ -921,10 +914,48 @@ fn legacy_leaf_public_key<'a>(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdentityRole {
     Client,
     Server,
+}
+
+impl IdentityRole {
+    fn name(self) -> &'static str {
+        match self {
+            IdentityRole::Client => "client",
+            IdentityRole::Server => "server",
+        }
+    }
+}
+
+/// How strictly a local TLS identity is validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityValidation {
+    /// Keeps the acceptance from before strict validation existed: key-match checks that
+    /// cannot reach a result are skipped, and servers keep legacy X.509 v1/v2 leaves.
+    Default,
+    /// `strict_identity_validation`: a key match must be confirmed.
+    Strict,
+}
+
+impl IdentityValidation {
+    fn from_strict(strict_identity_validation: bool) -> Self {
+        if strict_identity_validation {
+            Self::Strict
+        } else {
+            Self::Default
+        }
+    }
+
+    /// Servers accepted legacy X.509 v1/v2 leaves before key matching was added.
+    fn tolerates_legacy_leaf(self, role: IdentityRole) -> bool {
+        self == Self::Default && role == IdentityRole::Server
+    }
+
+    fn requires_confirmed_match(self) -> bool {
+        self == Self::Strict
+    }
 }
 
 fn validate_identity_leaf(
@@ -932,10 +963,7 @@ fn validate_identity_leaf(
     role: IdentityRole,
     now: UnixTime,
 ) -> Result<(), io::Error> {
-    let context = match role {
-        IdentityRole::Client => "client",
-        IdentityRole::Server => "server",
-    };
+    let context = role.name();
     let invalid = |reason| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1054,7 +1082,7 @@ fn collect_pem_certificate_chain(
         Err(error) => otel_warn!(
             "tls.identity.strict_validation_failed",
             error = ?error,
-            message = "Accepting a local TLS identity that strict_identity_validation would reject because the option is disabled"
+            message = "Local certificate failed strict validation, continuing with default validation"
         ),
         Ok(()) => {}
     }
@@ -1084,10 +1112,11 @@ fn validate_key_with_probe(
     leaf: &CertificateDer<'_>,
     signing_key: &dyn SigningKey,
     provider: &rustls::crypto::CryptoProvider,
-    context: &str,
-    tolerate_legacy_leaf: bool,
-    require_confirmed_match: bool,
+    role: IdentityRole,
+    validation: IdentityValidation,
 ) -> Result<(), io::Error> {
+    let context = role.name();
+    let require_confirmed_match = validation.requires_confirmed_match();
     let algorithms = &provider.signature_verification_algorithms;
     let Some(signer) = signing_key.choose_scheme(&algorithms.supported_schemes()) else {
         if require_confirmed_match {
@@ -1114,7 +1143,7 @@ fn validate_key_with_probe(
     let verifier = match webpki::EndEntityCert::try_from(leaf) {
         Ok(cert) => ProbeVerifier::EndEntity(Box::new(cert)),
         Err(error) => {
-            legacy_spki = legacy_leaf_public_key(leaf, tolerate_legacy_leaf);
+            legacy_spki = legacy_leaf_public_key(leaf, validation.tolerates_legacy_leaf(role));
             let raw_key = legacy_spki
                 .as_ref()
                 .and_then(|spki| webpki::RawPublicKeyEntity::try_from(spki).ok());
@@ -2230,13 +2259,11 @@ fn parse_server_identity(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     let certified_key = CertifiedKey::new(certs, signing_key);
-    // File-backed servers accepted legacy leaves before key matching was added.
     if let Err(error) = validate_certified_key_match(
         &certified_key,
         provider,
-        "server",
-        !strict_identity_validation,
-        strict_identity_validation,
+        IdentityRole::Server,
+        IdentityValidation::from_strict(strict_identity_validation),
     ) {
         // Default mode keeps the original acceptance, except that a reload never replaces
         // the active identity with a pair proven not to match (`key_mismatch_error`).
@@ -2408,28 +2435,33 @@ pub async fn build_reloadable_server_config(
     {
         // PEM-based: static
         if config.config.strict_identity_validation {
-            // `with_single_cert` accepts a pair whose provider cannot compare public keys.
-            let _certified_key = parse_server_identity(
+            // `with_single_cert` accepts a pair whose provider cannot compare public keys, so
+            // strict mode installs the identity it has already validated.
+            let certified_key = parse_server_identity(
                 cert_pem.as_bytes(),
                 key_pem.as_bytes(),
                 "server certificate",
                 true,
                 IdentityLoad::Startup,
             )?;
+            builder.with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+                certified_key,
+            )))
+        } else {
+            let certs = collect_pem_certificate_chain(
+                cert_pem.as_bytes(),
+                "server certificate",
+                IdentityRole::Server,
+                false,
+            )?;
+
+            let key = PrivateKeyDer::from_pem_reader(&mut io::BufReader::new(key_pem.as_bytes()))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+            builder
+                .with_single_cert(certs, key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         }
-        let certs = collect_pem_certificate_chain(
-            cert_pem.as_bytes(),
-            "server certificate",
-            IdentityRole::Server,
-            config.config.strict_identity_validation,
-        )?;
-
-        let key = PrivateKeyDer::from_pem_reader(&mut io::BufReader::new(key_pem.as_bytes()))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-        builder
-            .with_single_cert(certs, key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4919,20 +4951,24 @@ mod tests {
             .load_private_key(key)
             .expect("private key must load");
 
-        for tolerate_legacy_leaf in [false, true] {
+        for role in [IdentityRole::Client, IdentityRole::Server] {
             validate_key_with_probe(
                 &cert,
                 signing_key.as_ref(),
                 provider,
-                "client",
-                tolerate_legacy_leaf,
-                false,
+                role,
+                IdentityValidation::Default,
             )
             .expect("inconclusive WebPKI parsing must preserve prior behavior");
         }
-        let error =
-            validate_key_with_probe(&cert, signing_key.as_ref(), provider, "client", false, true)
-                .expect_err("strict validation must not accept an inconclusive check");
+        let error = validate_key_with_probe(
+            &cert,
+            signing_key.as_ref(),
+            provider,
+            IdentityRole::Client,
+            IdentityValidation::Strict,
+        )
+        .expect_err("strict validation must not accept an inconclusive check");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -4958,13 +4994,17 @@ mod tests {
         let cert = CertificateDer::from_pem_slice(legacy.cert_pem.as_bytes()).expect("Legacy DER");
         let (matching, mismatched) = (load_key(&legacy), load_key(&other));
 
-        validate_key_with_probe(&cert, matching.as_ref(), provider, "server", true, false)
+        let (server, client, default) = (
+            IdentityRole::Server,
+            IdentityRole::Client,
+            IdentityValidation::Default,
+        );
+        validate_key_with_probe(&cert, matching.as_ref(), provider, server, default)
             .expect("A matching legacy key must be accepted");
-        let error =
-            validate_key_with_probe(&cert, mismatched.as_ref(), provider, "server", true, false)
-                .expect_err("A mismatched legacy key must be rejected");
+        let error = validate_key_with_probe(&cert, mismatched.as_ref(), provider, server, default)
+            .expect_err("A mismatched legacy key must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        validate_key_with_probe(&cert, mismatched.as_ref(), provider, "client", false, false)
+        validate_key_with_probe(&cert, mismatched.as_ref(), provider, client, default)
             .expect("An untolerated legacy leaf must keep the inconclusive-parse behavior");
     }
 
