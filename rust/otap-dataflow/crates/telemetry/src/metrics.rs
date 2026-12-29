@@ -1257,7 +1257,7 @@ impl MetricSetRegistry {
     ) where
         for<'a> F: FnMut(
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ),
@@ -1290,7 +1290,7 @@ impl MetricSetRegistry {
         for<'a> F: FnMut(
             &mut S,
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ) -> Result<(), E>,
@@ -1338,7 +1338,7 @@ impl MetricSetRegistry {
     ) where
         for<'a> F: FnMut(
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ),
@@ -1364,7 +1364,7 @@ impl MetricSetRegistry {
     where
         for<'a> F: FnMut(
             &'static MetricsDescriptor,
-            &'a dyn AttributeSetHandler,
+            &'a EntityAttributeSet,
             &'a [(&'a str, &'a str)],
             MetricsIterator<'a>,
         ) -> Result<(), E>,

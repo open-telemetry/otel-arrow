@@ -1520,7 +1520,7 @@ mod tests {
                 ENTITY_SLOTS.with_borrow_mut(|slots| slots.insert(())),
                 Uid::NIL,
             ),
-            attributes: Arc::new(EntityAttributeSet::new(descriptor, values.into())),
+            attributes: Arc::new(EntityAttributeSet::new(Uid::NIL, descriptor, values.into())),
         }
     }
 

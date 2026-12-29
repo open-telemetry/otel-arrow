@@ -183,6 +183,8 @@ fn filter_compact_metric_set(
     }
     Some(telemetry::MetricSet {
         name: metric_set.name.clone(),
+        entity_type: metric_set.entity_type.clone(),
+        entity_uid: metric_set.entity_uid.clone(),
         attributes: metric_set.attributes.clone(),
         data_point_attributes: metric_set.data_point_attributes.clone(),
         metrics,
@@ -208,6 +210,8 @@ fn filter_full_metric_set(
     }
     Some(telemetry::MetricSetWithMetadata {
         name: metric_set.name.clone(),
+        entity_type: metric_set.entity_type.clone(),
+        entity_uid: metric_set.entity_uid.clone(),
         brief: metric_set.brief.clone(),
         attributes: metric_set.attributes.clone(),
         metrics,

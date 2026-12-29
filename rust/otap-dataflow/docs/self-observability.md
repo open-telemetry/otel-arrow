@@ -92,6 +92,19 @@ it behind an authenticated reverse proxy. See the
 | `/metrics`, `/telemetry/metrics` | `keep_all_zeroes` | `true`, `false` | `false` | Retains all-zero metric sets in `json` and `json_compact` outputs. Ignored by `prometheus` and `line_protocol`. |
 | `/telemetry/metrics/aggregate` | `attrs` | Comma-separated entity attribute keys | empty | Groups by the listed entity attribute keys, such as `pipeline.id,node.id`. Wildcards like `*` and datapoint attributes like `signal` are not supported. When omitted, each metric set collapses into one group. |
 
+### Entities in the JSON formats
+
+In `json` and `json_compact`, each metric set names the entity that it belongs
+to:
+
+- `entity_type`: the `type` of the entity in `/api/v1/entities`.
+- `entity_uid`: the `uid` of the entity in `/api/v1/entities`. Groups of
+  `/telemetry/metrics/aggregate` do not have it, because they can combine
+  several entities.
+
+The uid tells entities with equal attributes apart, such as a pipeline instance
+and its Tokio runtime.
+
 ### Scraping with Prometheus
 
 ```yaml

@@ -278,6 +278,7 @@ mod tests {
         test_pipeline_ctx_with_interests_and_duration_distribution,
     };
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
+    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 

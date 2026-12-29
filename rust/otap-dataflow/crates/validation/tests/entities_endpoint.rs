@@ -9,6 +9,7 @@ use otel_arrow_dfe_admin_api::operations::OperationOptions;
 use otel_arrow_dfe_admin_api::pipelines::{
     PipelineRolloutState, ReconfigureOutcome, ReconfigureRequest,
 };
+use otel_arrow_dfe_admin_api::telemetry::{AttributeValue, MetricsOptions};
 use otel_arrow_dfe_admin_api::{AdminClient, AdminEndpoint, HttpAdminClientSettings};
 use otel_arrow_dfe_config::engine::OtelDataflowSpec;
 use otel_arrow_dfe_config::error::Error as ConfigError;
@@ -22,7 +23,7 @@ use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::{OTAP_EXPORTER_FACTORIES, OTAP_PIPELINE_FACTORY};
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
@@ -130,12 +131,81 @@ async fn wait_for_generations(client: &AdminClient, expected: &[u64]) -> String 
     }
 }
 
+/// Waits until the instance of the `main` pipeline and its runtime report metric sets, which
+/// happens after the pipeline is ready.
+async fn wait_for_main_metric_sets(client: &AdminClient) {
+    let options = MetricsOptions {
+        reset: false,
+        keep_all_zeroes: true,
+    };
+    let main = AttributeValue::String("main".into());
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let metrics = client.telemetry().metrics_compact(&options).await;
+        let sets = metrics.expect("metrics").metric_sets;
+        let reported = |expected| {
+            sets.iter().any(|set| {
+                set.entity_type.as_deref() == Some(expected)
+                    && set.attributes.get("pipeline.id") == Some(&main)
+            })
+        };
+        if reported("pipeline_instance") && reported("runtime") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no metric sets of main: {sets:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Checks that the metric sets in both JSON formats name listed entities. No entity may be
+/// removed meanwhile.
+async fn assert_metric_sets_name_listed_entities(client: &AdminClient) {
+    wait_for_main_metric_sets(client).await;
+    for reset in [false, true] {
+        let options = MetricsOptions {
+            reset,
+            keep_all_zeroes: true,
+        };
+        let telemetry = client.telemetry();
+        let full = telemetry.metrics(&options).await.expect("metrics");
+        let compact = telemetry.metrics_compact(&options).await.expect("metrics");
+        // Listed last, so that entities registered in between are included.
+        let entities: HashMap<_, _> = client
+            .engine()
+            .entities()
+            .await
+            .expect("entities")
+            .into_iter()
+            .map(|entity| (entity.uid, entity.r#type))
+            .collect();
+
+        let full = full
+            .metric_sets
+            .into_iter()
+            .map(|set| (set.name, set.entity_type, set.entity_uid));
+        let compact = compact
+            .metric_sets
+            .into_iter()
+            .map(|set| (set.name, set.entity_type, set.entity_uid));
+        for sets in [full.collect::<Vec<_>>(), compact.collect()] {
+            for (name, r#type, uid) in &sets {
+                let uid = uid.as_ref().expect("metric set should have a uid");
+                assert!(r#type.is_some(), "{name} has no entity type");
+                assert_eq!(entities.get(uid), r#type.as_ref(), "entity of {name}");
+            }
+        }
+    }
+}
+
 /// Scenario: a rollout is held while the instance of the new generation starts, and is then
 /// rolled back because that instance fails.
 /// Guarantees: the client can list the entities before, during and after the rollout, and the
 /// target of every relationship is always listed. During the rollout, the instances of both
 /// generations are part of one unchanged pipeline entity, and the failed one is not listed
-/// afterwards.
+/// afterwards. Before the rollout, every metric set names a listed entity of the same type.
 #[tokio::test]
 async fn lists_consistent_entities_during_a_rollout() {
     let admin_listener = TcpListener::bind("127.0.0.1:0").expect("bind admin listener");
@@ -173,6 +243,7 @@ async fn lists_consistent_entities_during_a_rollout() {
     }
 
     let before = wait_for_generations(&client, &[0]).await;
+    assert_metric_sets_name_listed_entities(&client).await;
     let request: ReconfigureRequest =
         serde_json::from_value(json!({"pipeline": pipeline("urn:test:exporter:gated")}))
             .expect("request should be valid");
