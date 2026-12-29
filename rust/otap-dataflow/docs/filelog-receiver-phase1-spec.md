@@ -222,6 +222,7 @@ groups:
               checkpoint:
                 id: app-logs
                 sync_interval: 0s
+                max_sync_hold: 0s
                 compact_after_bytes: 64MiB
                 compact_after_transactions: 10000
                 retention: 7d
@@ -277,7 +278,7 @@ groups:
 | `rotation.on_truncate` | `fail` | `fail` durably quarantines; `read_new` accepts an explicit reported gap and continues at epoch-reset offset zero |
 | `checkpoint.id` | Derived logical receiver key | Optional stable namespace name of 1 to 127 ASCII bytes; set explicitly to preserve continuity across logical-key renames |
 | `checkpoint.sync_interval` | `0s` | Zero syncs every Ack transaction before release; nonzero permits rereading/reframing and, after storage/power failure, possible fail-closed recovery of a damaged unsynced WAL region |
-| `checkpoint.max_sync_hold` | `0s` | Maximum intentional wait to [share a checkpoint sync](#shared-checkpoint-sync). Zero disables sharing. |
+| `checkpoint.max_sync_hold` | `0s` | Maximum intentional wait to [share a checkpoint sync](#shared-checkpoint-sync), capped by `batch.max_flush_period`. Zero disables sharing. |
 | `checkpoint.compact_after_bytes` | `64MiB` | WAL-section byte threshold, excluding the immutable header/snapshot prefix; at least one maximum transaction |
 | `checkpoint.compact_after_transactions` | `10000` | Nonzero transaction threshold |
 | `checkpoint.retention` | `7d` | Continuous runtime-observed absence interval before eligibility; restart or incomplete evidence resets it, zero disables removal, and removal loses durable association |
@@ -510,9 +511,10 @@ The following relationships are enforced:
     `u64` milliseconds, and is strictly less than `rotation.rotate_wait`.
 30. `ignore_older_than` is zero or representable as positive `i128`
     nanoseconds.
-31. `checkpoint.sync_interval` is zero or resolves exactly to a positive
-    duration representable by the runtime clock; every nonzero next-sync
-    deadline is representable with checked arithmetic.
+31. `checkpoint.sync_interval` and `checkpoint.max_sync_hold` are each zero
+    or resolve exactly to a positive duration representable by the runtime
+    clock. Check deadline arithmetic for overflow. A positive hold requires
+    `checkpoint.sync_interval: 0s` and `batch.max_in_flight > 1`.
 32. `checkpoint.retention` is zero or representable as positive `u64`
     nanoseconds; retention-age subtraction and comparison use checked
     arithmetic.
@@ -2951,8 +2953,8 @@ duplicates or reframing. It is not the only permitted crash consequence: storage
 zeroed, reordered, or corrupt bytes before a later surviving transaction. Such
 non-tail damage follows D16 and requires the supported namespace
 inspection/backup/reset procedure; it is never softened into automatic prefix
-recovery. Operators requiring the strongest available checkpoint crash
-durability keep the default `sync_interval: 0s`.
+recovery. To avoid intentionally delaying checkpoint syncs, keep both
+`checkpoint.sync_interval` and `checkpoint.max_sync_hold` at `0s`.
 
 A failed required synchronization is terminal, with either interval. Preserve
 retained work and fail the receiver; never release a batch based on a later
@@ -2974,30 +2976,31 @@ checkpoint:
   max_sync_hold: 50ms
 ```
 
-Reject a positive `max_sync_hold` unless `sync_interval: 0s` and
-`batch.max_in_flight > 1`. The existing window limits the group size.
+Unlike a nonzero `sync_interval`, a hold never allows slot reuse before
+the checkpoint is durable.
 
-1. When the oldest batch is acknowledged, the worker may keep reading into
-   free slots while it produces records. The wait ends at the earlier of
-   `max_sync_hold` and `batch.max_flush_period`, measured from the first
-   decision to hold. Later Acks cannot extend it. This limits intentional
-   waiting only, excluding disk I/O.
-2. End the hold sooner if the window fills, a turn produces no records,
-   memory pressure pauses reads, a retry or drain starts, or registration
-   or a file state change needs the pending progress. Never sleep past the
-   hold deadline.
-3. Select consecutive acknowledged batches from the oldest slot, stopping
-   at the first gap. Freeze this group before writing. Apply steps 1-6
-   under [Ack](#ack) to each batch in order, checking cancellation between
-   batches. Pause source reads while writing the group.
-4. Sync once, then release slots in order. If resolving a pending
-   write syncs only part of the group, release only the covered batches.
+1. Once the oldest batch is authorized, the worker may keep reading into
+   free slots. The first decision to hold starts a fixed deadline using
+   the shorter of `max_sync_hold` and `batch.max_flush_period`. Later Acks
+   never extend it. This bounds intentional waiting, excluding disk I/O.
+2. End the hold when the window fills, no source work can proceed, memory
+   pressure pauses reads, a retry or drain starts, or registration or a
+   file state change needs pending progress. The worker may sync earlier.
+   Never wait solely for more Acks or sleep past the deadline.
+3. Starting at the oldest slot, group consecutive authorized batches.
+   Stop at the first gap. Retry exhaustion under `drop_and_continue`
+   authorizes that batch and ends any hold. Freeze the group before writing.
+   Pause source reads and apply steps 1-6 under [Ack](#ack) to each batch
+   in order, checking cancellation between batches.
+4. Share one sync where possible. Compaction and pending-write recovery
+   still require their own syncs. Release slots in order only as their
+   transactions become durable, even across checkpoint generations.
    A failed sync stops the receiver without releasing affected slots.
 
 Sharing can delay slot reuse. A crash can replay even the oldest acknowledged
-batch while it waits. Several transactions may be unsynced at once. Existing
-recovery rules still apply: a torn final frame can be discarded, but a
-corrupt complete frame blocks recovery.
+batch while it waits. The window bounds the number of batches held for sync.
+Several transactions may be unsynced at once. A torn final frame can be
+discarded, but a corrupt complete frame still blocks recovery.
 
 ### Delivery retry
 

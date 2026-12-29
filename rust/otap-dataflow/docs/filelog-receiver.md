@@ -640,8 +640,10 @@ during the flush. Larger batches also reduce sync frequency, but can delay
 delivery at low log rates and increase the amount retried.
 
 Grouping only batches already acknowledged avoids intentional delay.
-With a fast exporter, the worker may have only one ready batch before it needs to
-read again. A short hold lets the worker use free slots to collect more.
+With a fast exporter, the worker may have only one ready batch before it
+needs to read again. A short hold lets it use free slots to collect more.
+Multiple in-flight batches can increase memory use and allow downstream
+delivery out of order, even within one file.
 
 [disk-test]: https://github.com/open-telemetry/otel-arrow/issues/5220#issuecomment-7883742829
 [shared-sync]: filelog-receiver-phase1-spec.md#shared-checkpoint-sync
