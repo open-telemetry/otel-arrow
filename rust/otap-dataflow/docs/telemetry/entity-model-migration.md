@@ -10,8 +10,6 @@ metric names. Old names are not exported in parallel.
 For all metrics and their attributes, see
 [Self-observability](../self-observability.md#metrics-reference).
 
-The metrics of flows and pipeline extensions still use the old attributes.
-
 ## Renamed metrics
 
 All other metric names stay the same.
@@ -39,10 +37,14 @@ therefore lose the prefix.
 
 | Metrics | Attribute before | Attribute after | Label before | Label after |
 | --- | --- | --- | --- | --- |
-| All of pipeline instances, Tokio runtimes, nodes, and channels | `pipeline.group.id` | `pipeline_group.id` | `otel_scope_pipeline_group_id` | Unchanged |
-| All of pipeline instances, Tokio runtimes, nodes, and channels | `numa.node.id` | `numa_node.id` | `otel_scope_numa_node_id` | Unchanged |
-| All of pipeline instances, Tokio runtimes, nodes, and channels | `deployment.generation` | `pipeline_instance.deployment_generation` | `otel_scope_deployment_generation` | `otel_scope_pipeline_instance_deployment_generation` |
+| All in a pipeline | `pipeline.group.id` | `pipeline_group.id` | `otel_scope_pipeline_group_id` | Unchanged |
+| All in a pipeline | `numa.node.id` | `numa_node.id` | `otel_scope_numa_node_id` | Unchanged |
+| All in a pipeline | `deployment.generation` | `pipeline_instance.deployment_generation` | `otel_scope_deployment_generation` | `otel_scope_pipeline_instance_deployment_generation` |
 | All of a node | `node.type` | `node.kind` | `otel_scope_node_type` | `otel_scope_node_kind` |
+| `flow.*` | `flow.node.start` | `flow.start_node` | `otel_scope_flow_node_start` | `otel_scope_flow_start_node` |
+| `flow.*` | `flow.node.end` | `flow.end_node` | `otel_scope_flow_node_end` | `otel_scope_flow_end_node` |
+| `extension.*` | `extension.id` | `pipeline_extension.id` | `otel_scope_extension_id` | `otel_scope_pipeline_extension_id` |
+| `extension.*` | `extension.variant` | `pipeline_extension.variant` | `otel_scope_extension_variant` | `otel_scope_pipeline_extension_variant` |
 | `controller.monitor.*` | `extension.id` | `controller_extension.id` | `otel_scope_extension_id` | `otel_scope_controller_extension_id` |
 
 ### Attributes that moved to the data points
@@ -52,6 +54,7 @@ therefore lose the prefix.
 | `channel.sender.*` and `channel.receiver.messages` of PData channels | `node.id` | `node.id` | `otel_scope_node_id` | `node_id` |
 | `channel.sender.*` and `channel.receiver.messages` of PData channels | `node.port` | `port.id` | `otel_scope_node_port` | `port_id` |
 | `node.output.*`, and `node.completion.*` of receivers | `node.port` | `port.id` | `otel_scope_node_port` | `port_id` |
+| `flow.dropped.*` | `flow.node.decision` | `node.id` | `otel_scope_flow_node_decision` | `node_id` |
 | `channel.*` of extension control channels | `extension.id` | `pipeline_extension.id` | `otel_scope_extension_id` | `pipeline_extension_id` |
 | `channel.*` of extension control channels | `extension.variant` | `pipeline_extension.variant` | `otel_scope_extension_variant` | `pipeline_extension_variant` |
 | `receiver.topic.*`, `receiver.received.*`, `receiver.processing.*`, `exporter.topic.*`, and `exporter.attempted.*` of topic nodes | `topic` | `topic` | `otel_scope_topic` | `topic` |
@@ -69,7 +72,8 @@ One data point attribute was renamed: `destination` on
 | `channel.queue.depth`, `channel.capacity`, and all metrics of node control channels | `node.id`, `node.port` | `otel_scope_node_id`, `otel_scope_node_port` |
 | `node.input.*`, `node.output.*`, `node.completion.*` | `channel.id`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl` | `otel_scope_channel_id`, `otel_scope_channel_kind`, `otel_scope_channel_mode`, `otel_scope_channel_type`, `otel_scope_channel_impl` |
 | `node.input.*`, and `node.completion.*` of processors and exporters | `node.port` | `otel_scope_node_port` |
-| `channel.*` of extension control channels | `scope.kind` | `otel_scope_scope_kind` |
+| `flow.input.*`, `flow.output.*`, `flow.compute.*` | `flow.node.decision`, which was always empty | `otel_scope_flow_node_decision` |
+| `extension.*`, and `channel.*` of extension control channels | `scope.kind` | `otel_scope_scope_kind` |
 
 The control channel of a node still names it: its `channel.id` is
 `node:<node>:control`.
@@ -78,7 +82,7 @@ The control channel of a node still names it: its `channel.id` is
 
 | Metrics | Attribute | Label |
 | --- | --- | --- |
-| All of pipeline instances, Tokio runtimes, nodes, and channels | `pipeline.uid` on the scope | `otel_scope_pipeline_uid` |
+| All in a pipeline | `pipeline.uid` on the scope | `otel_scope_pipeline_uid` |
 | `channel.*` of extension control channels | `channel.kind` (`control`) and `channel.type` (`mpsc`) on the scope | `otel_scope_channel_kind`, `otel_scope_channel_type` |
 
 The engine generates `pipeline.uid`. It changes when the engine starts and when
@@ -133,9 +137,8 @@ keep their structure. What changes:
   the new metric set `channel`.
 
 The `attrs` parameter of `/api/v1/telemetry/metrics/aggregate` needs the new
-keys, such as `attrs=pipeline_group.id`. Metrics that still use the old
-attributes need the old keys. It only matches scope attributes. Keys that moved
-to the data points, such as `topic`, no longer split its results.
+keys, such as `attrs=pipeline_group.id`. It only matches scope attributes. Keys
+that moved to the data points, such as `topic`, no longer split its results.
 
 In `/api/v1/telemetry/logs` and `/api/v1/telemetry/logs/stream`, the
 `attributes` of each entry in `contexts` changed as described in [Logs](#logs).
