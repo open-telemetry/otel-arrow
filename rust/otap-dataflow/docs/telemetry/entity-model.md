@@ -86,7 +86,7 @@ The OTAP pipeline execution engine running in the process.
 
 Attributes:
 
-- `numa.node.id`: NUMA node identifier.
+- `numa_node.id`: NUMA node identifier.
 - `core.id`: Core CPU identifier.
 - `thread.id`: Thread identifier.
 
@@ -96,8 +96,14 @@ A data processing pipeline running within the OTAP Execution Engine.
 
 Attributes:
 
-- `pipeline.group.id`: Pipeline group unique identifier.
+- `pipeline_group.id`: Pipeline group unique identifier.
 - `pipeline.id`: Pipeline unique identifier.
+- `pipeline.uid`: Generated when the pipeline is created.
+- `pipeline_instance.deployment_generation`: Deployment generation of the running
+  instance.
+
+Node, channel, flow, and pipeline extension signals still use `numa.node.id`,
+`pipeline.group.id`, and `deployment.generation`, and have no `pipeline.uid`.
 
 ### Node
 
@@ -167,10 +173,10 @@ and may change on restart or reconfiguration.
   change if the host is renamed.
 - `container.id`: Stable for the container lifetime.
 - `process.pid`, `process.creation.time`: Stable for the process lifetime.
-- `numa.node.id`, `core.id`: Stable for a host boot; may change with CPU or NUMA
+- `numa_node.id`, `core.id`: Stable for a host boot; may change with CPU or NUMA
   reconfiguration.
 - `thread.id`: Stable for the thread lifetime; may be reused after thread exit.
-- `pipeline.group.id`, `pipeline.id`, `node.id`: Stable across configuration
+- `pipeline_group.id`, `pipeline.id`, `node.id`: Stable across configuration
   reloads; intended to remain consistent for the same logical pipeline graph.
 - `channel.id`: Stable across configuration reloads while its owner or complete
   PData hyperedge signature remains unchanged.

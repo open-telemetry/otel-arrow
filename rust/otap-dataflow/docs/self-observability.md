@@ -224,6 +224,9 @@ Configure processor range `flow_metrics` under
   `zero_count`, `relative_error`, and estimated `p50`, `p90`, and `p99`
   quantiles. Raw histogram bucket counts are emitted only through OTLP export.
 
+See the [migration guide](telemetry/entity-model-migration.md) for the names and
+attributes that earlier versions used.
+
 ### Entity attribute sets
 
 `pipeline_instance` owns `pipeline`, `pipeline.completion`, and

@@ -14,7 +14,9 @@ This documentation applies to all telemetry produced by the OTAP dataflow engine
 
 For an operator-facing guide covering the embedded debugging UI, admin HTTP
 endpoints, Prometheus scraping, and the engine and runtime metrics reference,
-see [Self-observability](../self-observability.md).
+see [Self-observability](../self-observability.md). To update dashboards, alerts,
+and views from an earlier version, see
+[Migrating to entity scopes](entity-model-migration.md).
 
 ## Normative language
 
