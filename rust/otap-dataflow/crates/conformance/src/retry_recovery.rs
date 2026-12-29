@@ -194,13 +194,7 @@ async fn increases(
 pub(super) async fn run(engine: &Engine) -> Result<String> {
     let recipe = Recipe::parse(recipe::YAML).context("retry-recovery.yaml")?;
     let (server, attempts) = backend(&recipe).await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(45),
-        deploy(engine, &recipe, &server, &attempts),
-    )
-    .await
-    .context("retry recovery timed out")
-    .and_then(|result| result);
+    let result = deploy(engine, &recipe, &server, &attempts).await;
     let attempts = attempts.lock().expect("capture lock");
     let (ids, evidence) = result.with_context(|| {
         let actual: Vec<_> = attempts.iter().map(|a| a.status).collect();
@@ -229,6 +223,7 @@ async fn deploy(
     server: &MockServer,
     attempts: &Mutex<Vec<Attempt>>,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let dir = tempfile::tempdir()?;
     let admin = TcpListener::bind(("127.0.0.1", 0))?;
     let mut input = crate::fixture_session::ReservedPort::receiver()?;
@@ -261,38 +256,44 @@ async fn deploy(
         &[("default", "retry", 1)],
     )
     .await?;
-    let client = session.client();
-    wait_for("retry pipeline ready", async || {
-        Ok(client.pipelines().readyz("default", "retry").await?.status == ProbeStatus::Ok)
+    let result = tokio::time::timeout_at(deadline, async {
+        let client = session.client();
+        wait_for("retry pipeline ready", async || {
+            Ok(client.pipelines().readyz("default", "retry").await?.status == ProbeStatus::Ok)
+        })
+        .await?;
+        let before = client
+            .telemetry()
+            .metrics(&MetricsOptions::default())
+            .await?;
+        let run_id = dir
+            .path()
+            .file_name()
+            .context("missing run ID")?
+            .to_string_lossy();
+        let ids = send_logs(input_address, recipe, attempts, &run_id).await?;
+        let evidence = increases(&session, &before, recipe).await?;
+        let shutdown = client
+            .pipelines()
+            .shutdown(
+                "default",
+                "retry",
+                &OperationOptions {
+                    wait: true,
+                    timeout_secs: 15,
+                },
+            )
+            .await?;
+        ensure!(
+            matches!(shutdown, ShutdownOutcome::Completed(_)),
+            "retry shutdown: {shutdown:?}"
+        );
+        Ok((ids, evidence))
     })
-    .await?;
-    let before = client
-        .telemetry()
-        .metrics(&MetricsOptions::default())
-        .await?;
-    let run_id = dir
-        .path()
-        .file_name()
-        .context("missing run ID")?
-        .to_string_lossy();
-    let ids = send_logs(input_address, recipe, attempts, &run_id).await?;
-    let evidence = increases(&session, &before, recipe).await?;
-    let shutdown = client
-        .pipelines()
-        .shutdown(
-            "default",
-            "retry",
-            &OperationOptions {
-                wait: true,
-                timeout_secs: 15,
-            },
-        )
-        .await?;
-    ensure!(
-        matches!(shutdown, ShutdownOutcome::Completed(_)),
-        "retry shutdown: {shutdown:?}"
-    );
-    Ok((ids, evidence))
+    .await
+    .context("retry recovery timed out")
+    .and_then(|r| r);
+    session.finish_with(result).await
 }
 
 /// Send each ID exactly once. The next log waits for this log's downstream acknowledgement.
