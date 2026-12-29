@@ -28,6 +28,7 @@ use otel_arrow_contrib_data_engine_expressions::{
 };
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::pdata_context::NodeBindings;
+use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::metrics::MetricType;
 use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 use regex::Regex;
@@ -48,7 +49,7 @@ use crate::pipeline::expr::{
 };
 use crate::pipeline::functions::compare::CompareFunc;
 use crate::pipeline::functions::expr_fn::contains;
-use crate::pipeline::functions::is_type::IsTypeFunc;
+use crate::pipeline::functions::is_type::{IsTypeFunc, anyvalue_subtype_for};
 use crate::pipeline::functions::regex_match::RegexMatchFunc;
 use crate::pipeline::functions::{arity_range, regexp_substr, substring};
 use crate::pipeline::planner::{AttributesIdentifier, ColumnAccessor, RecordType};
@@ -1225,9 +1226,11 @@ impl<'a> ExprPlanner<'a> {
 
         let requires_dict_downcast = left.requires_dict_downcast || right.requires_dict_downcast;
 
-        if self.record_type.is_attribute() {
-            resolve_attr_value_column_in_planned_ops(&mut left, &mut right);
-        }
+        let attr_type = if self.record_type.is_attribute() {
+            resolve_attr_value_column_in_planned_ops(&mut left, &mut right)
+        } else {
+            None
+        };
         let mut expr = self.build_binary_expr(left, operator, right, requires_dict_downcast)?;
         if !either_side_literal || is_case_insensitive_equals {
             // When both sides of the comparison are not literals, we want to use a special
@@ -1241,6 +1244,22 @@ impl<'a> ExprPlanner<'a> {
             // is why it is also used for that purpose regardless of whether either side is a
             // literal.
             expr = self.compare_using_udf(operator, expr, case_sensitive);
+
+            // The comparison treats two nulls as equal. An unused slot in a typed
+            // column (e.g. "str" for an integer) is not a null attribute.
+            if operator == Operator::Eq
+                && !either_side_literal
+                && let Some(attr_type) = attr_type
+            {
+                let compatible = col(consts::ATTRIBUTE_TYPE)
+                    .eq(lit(attr_type as u8))
+                    .or(col(consts::ATTRIBUTE_TYPE).eq(lit(AttributeValueType::Empty as u8)));
+                let type_check = ScopedExpr::Eval {
+                    scope: DataScope::Record(self.record_scope()),
+                    eval: LeafEval::new_df_expr(compatible, false)?,
+                };
+                expr = ScopedExpr::BitmapAnd(Box::new(type_check), Box::new(expr));
+            }
         }
 
         Ok(expr)
@@ -1841,9 +1860,6 @@ impl<'a> ExprPlanner<'a> {
                     value_type,
                     ValueType::Array | ValueType::Map | ValueType::Null
                 ) {
-                    use crate::pipeline::functions::is_type::IsTypeFunc;
-                    use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
-
                     if !matches!(
                         expr_source.expr_type,
                         ExprLogicalType::AnyValue | ExprLogicalType::AnyValueNumeric
@@ -2445,20 +2461,21 @@ fn is_attr_value_column(planned: &PlannedOp) -> bool {
 /// to the concrete typed attribute column (`str`, `int`, `double`, `bool`) based on the
 /// type of the other operand. For example, `value > 10` becomes `int > 10`.
 ///
-/// This replaces the `AttrValueColumnSelectionOptimizer` from the old filter planning path.
-fn resolve_attr_value_column_in_planned_ops(left: &mut PlannedOp, right: &mut PlannedOp) {
-    if is_attr_value_column(left)
-        && let Some(col_name) = get_literal_any_val_field(right)
-    {
-        rewrite_attr_value_column(left, col_name);
-        return;
-    }
-
-    if is_attr_value_column(right)
-        && let Some(col_name) = get_literal_any_val_field(left)
-    {
-        rewrite_attr_value_column(right, col_name);
-    }
+/// Return the selected type so null-aware equality can exclude incompatible rows.
+fn resolve_attr_value_column_in_planned_ops(
+    left: &mut PlannedOp,
+    right: &mut PlannedOp,
+) -> Option<AttributeValueType> {
+    let (value, other) = if is_attr_value_column(left) {
+        (left, right)
+    } else if is_attr_value_column(right) {
+        (right, left)
+    } else {
+        return None;
+    };
+    let column = attr_value_column_for_expr_type(&other.expr_type)?;
+    rewrite_attr_value_column(value, column);
+    anyvalue_subtype_for(&other.expr_type)
 }
 
 /// Rewrite a `PlannedOp`'s expression from `col("value")` to `col(field_name)` (e.g.,

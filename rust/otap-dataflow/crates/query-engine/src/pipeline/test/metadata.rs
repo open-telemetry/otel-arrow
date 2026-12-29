@@ -1312,7 +1312,16 @@ async fn execute_on_given_log_attrs(
     attributes: Vec<KeyValue>,
     with_header: bool,
 ) -> Vec<KeyValue> {
-    let context = HeaderContext::text("foo", ContextEntryTake::First);
+    execute_on_log_attrs_with_header(query, attributes, with_header, ContextEntryTake::First).await
+}
+
+async fn execute_on_log_attrs_with_header(
+    query: &str,
+    attributes: Vec<KeyValue>,
+    with_header: bool,
+    take: ContextEntryTake,
+) -> Vec<KeyValue> {
+    let context = HeaderContext::text("foo", take);
     let pipeline_options = PipelineOptions {
         node_bindings: context.node_bindings(),
         ..Default::default()
@@ -1360,28 +1369,117 @@ async fn test_filter_nested_attrs_by_transport_header() {
 /// Guarantees: a missing header keeps both attributes, while a present one keeps only key "a".
 #[tokio::test]
 async fn test_nested_attrs_optional_header_value() {
-    let context = HeaderContext::text("foo", ContextEntryTake::All);
-    let options = PipelineOptions {
-        node_bindings: context.node_bindings(),
-        ..Default::default()
-    };
     let a = KeyValue::new("a", AnyValue::new_string("1"));
     let b = KeyValue::new("b", AnyValue::new_string("2"));
-    let input = create_single_row_log_batch(vec![a.clone(), b.clone()]);
+    let attrs = vec![a.clone(), b];
     let query = r#"signals | apply attributes {
         where transport_header_string_value("foo") == null or key == "a"
     }"#;
-    for (metadata, expected) in [
-        (context.without_header(), vec![a.clone(), b]),
-        (context.with_text(&["bar"]), vec![a]),
+    for (with_header, expected) in [(false, attrs.clone()), (true, vec![a])] {
+        let result = execute_on_log_attrs_with_header(
+            query,
+            attrs.clone(),
+            with_header,
+            ContextEntryTake::All,
+        )
+        .await;
+        assert_eq!(result, expected);
+    }
+}
+
+/// Scenario: a string header is compared to string, integer and null attributes.
+/// Guarantees: a missing header matches only the null attribute, in either operand order.
+#[tokio::test]
+async fn test_nested_attrs_missing_header_mixed_values() {
+    let number = KeyValue::new("n", AnyValue::new_int(5));
+    let string = KeyValue::new("s", AnyValue::new_string("bar"));
+    let null = KeyValue::new("z", AnyValue::default());
+    let attrs = vec![number.clone(), string.clone(), null.clone()];
+    for predicate in [
+        r#"value == transport_header_string_value("foo")"#,
+        r#"transport_header_string_value("foo") == value"#,
     ] {
-        let result = execute_pipeline(query, options.clone(), input.clone(), metadata).await;
-        let OtlpProtoMessage::Logs(logs) = otap_to_otlp(&result) else {
-            panic!("wrong signal type")
-        };
-        let records = &logs.resource_logs[0].scope_logs[0].log_records;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].attributes, expected);
+        let query = format!("signals | apply attributes {{ where {predicate} }}");
+        for (with_header, expected) in [(false, &null), (true, &string)] {
+            let result = execute_on_log_attrs_with_header(
+                &query,
+                attrs.clone(),
+                with_header,
+                ContextEntryTake::All,
+            )
+            .await;
+            assert_eq!(
+                result,
+                vec![expected.clone()],
+                "{query}, with_header={with_header}"
+            );
+        }
+        let query = format!("signals | apply attributes {{ where not({predicate}) }}");
+        let result =
+            execute_on_log_attrs_with_header(&query, attrs.clone(), false, ContextEntryTake::All)
+                .await;
+        assert_eq!(result, vec![number.clone(), string.clone()], "{query}");
+    }
+}
+
+/// Scenario: the batch has no string column, with or without a default empty string.
+/// Guarantees: a missing header matches neither the integer nor the empty string, and
+/// another OR operand can still match the integer.
+#[tokio::test]
+async fn test_nested_attrs_missing_header_absent_string_column() {
+    let number = KeyValue::new("n", AnyValue::new_int(5));
+    let empty = KeyValue::new("s", AnyValue::new_string(""));
+    let query =
+        r#"signals | apply attributes { where value == transport_header_string_value("foo") }"#;
+    let or_query = r#"signals | apply attributes {
+        where value == transport_header_string_value("foo") or key == "n"
+    }"#;
+    for attrs in [vec![number.clone()], vec![number.clone(), empty.clone()]] {
+        let result =
+            execute_on_log_attrs_with_header(query, attrs.clone(), false, ContextEntryTake::All)
+                .await;
+        assert!(result.is_empty(), "{result:?}");
+        let result =
+            execute_on_log_attrs_with_header(or_query, attrs, false, ContextEntryTake::All).await;
+        assert_eq!(result, vec![number.clone()]);
+    }
+
+    // Restoring the omitted empty string must leave an actual null untouched.
+    let null = KeyValue::new("z", AnyValue::default());
+    let attrs = vec![empty, number, null.clone()];
+    let result = execute_on_log_attrs_with_header(query, attrs, false, ContextEntryTake::All).await;
+    assert_eq!(result, vec![null]);
+}
+
+/// Scenario: an attribute assignment casts an OR that short-circuits for a present header.
+/// Guarantees: the cast produces strings on both paths and only null matches a missing header.
+#[tokio::test]
+async fn test_nested_attrs_missing_header_assignment() {
+    let query = r#"signals | apply attributes {
+        set value = (transport_header_string_value("foo") == "bar"
+            or value == transport_header_string_value("foo")) as String
+    }"#;
+    let attrs = vec![
+        KeyValue::new("n", AnyValue::new_int(5)),
+        KeyValue::new("s", AnyValue::new_string("other")),
+        KeyValue::new("z", AnyValue::default()),
+    ];
+    for (with_header, expected) in [(true, "true"), (false, "false")] {
+        let result = execute_on_log_attrs_with_header(
+            query,
+            attrs.clone(),
+            with_header,
+            ContextEntryTake::All,
+        )
+        .await;
+        assert_eq!(
+            result,
+            vec![
+                KeyValue::new("n", AnyValue::new_string(expected)),
+                KeyValue::new("s", AnyValue::new_string(expected)),
+                KeyValue::new("z", AnyValue::new_string("true")),
+            ]
+        );
     }
 }
 

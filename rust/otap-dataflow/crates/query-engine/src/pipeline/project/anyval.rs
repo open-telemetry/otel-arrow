@@ -808,9 +808,8 @@ impl Projection {
     /// indicates a value should be read from this type's value column.
     ///
     /// The projection may also reference a virtual column called "value", in which case the value
-    /// column to use must be inferred from the type column. For this reason, if there are
-    /// heterogeneous types present in the passed columns, we produce an error (although in the
-    /// future, we may employ a partitioned execution strategy to handle this).
+    /// column to use must be inferred from the type column. Only this case requires all
+    /// rows to have the same type.
     ///
     /// Because at least one single row is needed to make this type determination, this function
     /// currently does not accept empty batches and will produce an error if one is passed.
@@ -826,7 +825,7 @@ impl Projection {
                     name: consts::ATTRIBUTE_TYPE.into(),
                 })?;
 
-        let type_column = &projection_cols.columns[type_col_index];
+        let type_column = Arc::clone(&projection_cols.columns[type_col_index]);
         let type_column = type_column
             .as_any()
             .downcast_ref::<UInt8Array>()
@@ -887,10 +886,9 @@ impl Projection {
             }
         }
 
-        // get the name of the column containing the actual values identified by the type column.
-        // this is named "physical_..." to distinguish it from the virtual "values" column which
-        // might also be found in the projection
+        // Only a virtual "value" reference needs a single type for the batch.
         let physical_values_column_name = match input_attr_type {
+            _ if !references_value_column => None,
             AttributeValueType::Bool => Some(consts::ATTRIBUTE_BOOL),
             AttributeValueType::Double => Some(consts::ATTRIBUTE_DOUBLE),
             AttributeValueType::Int => Some(consts::ATTRIBUTE_INT),
@@ -906,19 +904,25 @@ impl Projection {
             }
         };
 
+        // OTAP can omit an all-default column even in a mixed batch. Restore
+        // defaults only for rows of the requested type, regardless of row order.
         let num_rows = projection_cols.num_rows;
-
-        // insert default placeholder column for column values only if projection references it
-        if let Some(values_column_name) = physical_values_column_name {
-            let existing_col = projection_cols.find(values_column_name);
-            let projection_references_values_col = self.references_column(values_column_name);
-
-            if projection_references_values_col && existing_col.is_none() {
-                let values_col = default_attrs_values_column(input_attr_type, num_rows);
-                projection_cols.append_column(
-                    Field::new(values_column_name, values_col.data_type().clone(), true),
-                    values_col,
-                );
+        for attr_type in [
+            AttributeValueType::Str,
+            AttributeValueType::Int,
+            AttributeValueType::Double,
+            AttributeValueType::Bool,
+        ] {
+            let name = any_value_type_to_column_name(attr_type)?;
+            if !self.references_column(name) || projection_cols.find(name).is_some() {
+                continue;
+            }
+            let other_types = neq(type_column, &UInt8Array::new_scalar(attr_type as u8))?;
+            if other_types.has_false() {
+                let defaults = default_attrs_values_column(attr_type, num_rows);
+                let values = arrow::compute::nullif(&defaults, &other_types)?;
+                projection_cols
+                    .append_column(Field::new(name, values.data_type().clone(), true), values);
             }
         }
 
