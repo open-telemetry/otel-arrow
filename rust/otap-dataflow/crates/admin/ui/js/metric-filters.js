@@ -1,6 +1,7 @@
 // Metric-set filtering and aggregation for selector-scoped views.
 // Handles per-core collapse and metric aggregation semantics.
 import {
+  dataPointKey,
   getPipelineSelectionKeyFromAttrs,
   normalizeAttributes,
 } from "./pipeline-utils.js";
@@ -31,6 +32,19 @@ function getAggregationMode(metric) {
   return "avg";
 }
 
+// Percentiles in `details` cannot be merged and are left out.
+function mergeDistributions(a, b) {
+  if (!b?.count) return a;
+  if (!a?.count) return b;
+  return {
+    min: Math.min(a.min, b.min),
+    max: Math.max(a.max, b.max),
+    sum: a.sum + b.sum,
+    count: a.count + b.count,
+  };
+}
+
+// Data points stay separate, because one set can report several ports, topics or signals.
 export function aggregateMetricSets(metricSets) {
   const groups = new Map();
   metricSets.forEach((set) => {
@@ -56,16 +70,19 @@ export function aggregateMetricSets(metricSets) {
     (set.metrics || []).forEach((metric) => {
       const metricName = metric.name;
       if (!metricName) return;
-      const existing = group.metrics.get(metricName);
+      const metricKey = `${metricName}::${dataPointKey(metric.attributes)}`;
+      const existing = group.metrics.get(metricKey);
       if (typeof metric.value !== "number" || !Number.isFinite(metric.value)) {
         if (!existing) {
-          group.metrics.set(metricName, {
+          group.metrics.set(metricKey, {
             metric: { ...metric },
             sum: 0,
             count: 0,
             mode: getAggregationMode(metric),
             hasNumeric: false,
           });
+        } else {
+          existing.metric.value = mergeDistributions(existing.metric.value, metric.value);
         }
         return;
       }
@@ -83,7 +100,7 @@ export function aggregateMetricSets(metricSets) {
       entry.count += 1;
       entry.mode = mode;
       entry.hasNumeric = true;
-      group.metrics.set(metricName, entry);
+      group.metrics.set(metricKey, entry);
     });
   });
 

@@ -213,6 +213,7 @@ pub(super) fn metric_set_label(metric_set: &telemetry::MetricSet) -> String {
         .attributes
         .iter()
         .filter(|(key, _)| ENTITY_ID_ATTRIBUTES.contains(&key.as_str()))
+        .chain(&metric_set.data_point_attributes)
         .map(|(key, value)| format!("{}={}", terminal_safe(key), attribute_value_string(value)))
         .collect::<Vec<_>>()
         .join(" ");

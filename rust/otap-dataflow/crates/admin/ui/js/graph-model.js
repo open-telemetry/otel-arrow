@@ -188,9 +188,11 @@ export function buildGraph(
     if (node.attrs["node.id"]) {
       node.displayAttrs["node.id"] = node.displayAttrs["node.id"] || node.attrs["node.id"];
     }
-    if (node.attrs["node.type"]) {
-      node.displayAttrs["node.type"] =
-        node.displayAttrs["node.type"] || node.attrs["node.type"];
+    // Channel metric sets name the kind of a node `node.type`.
+    const kind = node.attrs["node.kind"] || node.attrs["node.type"];
+    if (kind) {
+      node.attrs["node.kind"] = kind;
+      node.displayAttrs["node.kind"] = kind;
     }
     if (node.attrs["node.urn"]) {
       node.displayAttrs["node.urn"] = node.displayAttrs["node.urn"] || node.attrs["node.urn"];

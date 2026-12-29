@@ -187,6 +187,14 @@ _ID_ATTRS = (
 )
 
 
+def _metric_key(name, attrs):
+    """Metric name plus data point attributes, e.g. ``messages{port.id=default}``."""
+    if not attrs:
+        return name
+    labels = ",".join(f"{k}={attr_val(attrs, k)}" for k in sorted(attrs))
+    return f"{name}{{{labels}}}"
+
+
 def _gkey(ms):
     """Group key = (metric_set name, attributes other than the core's as tuple).
 
@@ -205,8 +213,8 @@ def parse(data):
     """Parse the JSON response into groups keyed by :func:`_gkey`.
 
     Returns ``OrderedDict[key] -> {name, attrs, cores, meta}`` where
-    *cores* maps ``core_id -> {metric_name: value}`` and *meta* maps
-    ``metric_name -> {instrument, unit}``.
+    *cores* maps ``core_id -> {metric_key: value}`` and *meta* maps
+    ``metric_key -> {instrument, unit}``, see :func:`_metric_key`.
     """
     groups = OrderedDict()
     for ms in data.get("metric_sets", []):
@@ -227,20 +235,22 @@ def parse(data):
         vals = {}
         if isinstance(raw, list):  # format=json (with metadata)
             for m in raw:
-                mn = m.get("name", "")
+                mn = _metric_key(m.get("name", ""), m.get("attributes"))
                 vals[mn] = m.get("value", 0)
                 g["meta"][mn] = dict(
                     instrument=m.get("instrument", ""),
                     unit=m.get("unit", ""),
                 )
         elif isinstance(raw, dict):  # format=json_compact
-            for mn, v in raw.items():
+            for name, v in raw.items():
+                mn = _metric_key(name, ms.get("data_point_attributes"))
                 vals[mn] = (
                     v.get("value", v) if isinstance(v, dict) and "value" in v else v
                 )
 
         ck = int(core) if core is not None else None
-        g["cores"][ck] = vals
+        # A set is reported once per combination of data point attributes.
+        g["cores"].setdefault(ck, {}).update(vals)
     return groups
 
 
@@ -457,7 +467,7 @@ def main():
         default="",
         help=(
             "comma-separated substrings; only metric sets whose name "
-            "or attributes match are shown (applied after --kind)"
+            "or attributes (including those of data points) match are shown (applied after --kind)"
         ),
     )
     ap.add_argument(
@@ -531,6 +541,7 @@ def main():
                     if any(
                         f in g["name"].lower()
                         or any(f in str(av).lower() for av in g["attrs"].values())
+                        or any(f in mn.lower() for c in g["cores"].values() for mn in c)
                         for f in filters
                     )
                 )

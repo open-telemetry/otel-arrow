@@ -487,7 +487,7 @@ export function createSelectionDetailsController({
     }
     clearChannelChart();
     destroyNodeCharts();
-    const type = node.attrs["node.type"] || "node";
+    const type = node.attrs["node.kind"] || "node";
     edgeDetailMeta.textContent = `${node.displayId || node.id} (${type})`;
 
     const summary = buildNodeSummary(node.id);

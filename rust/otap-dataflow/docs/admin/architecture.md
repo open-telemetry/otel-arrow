@@ -195,7 +195,7 @@ Process:
 
 ### Layout and readability rules (`layoutGraph`)
 
-- classify nodes into receiver/processor/exporter lanes using `node.type`
+- classify nodes into receiver/processor/exporter lanes using `node.kind`
 - compute processor columns from processor->processor topological levels
 - rank nodes by traffic for ordering
 - size nodes from port count and label width
