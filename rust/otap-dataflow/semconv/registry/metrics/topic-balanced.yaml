@@ -1,0 +1,32 @@
+file_format: definition/2
+metrics:
+- name: topic.balanced.capacity
+  brief: Effective limit on buffered messages for this consumer group.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.topic.balanced.group
+      metric_set: topic.balanced
+- name: topic.balanced.queue.depth
+  brief: Messages currently buffered in the shared consumer-group queue.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.topic.balanced.group
+      metric_set: topic.balanced

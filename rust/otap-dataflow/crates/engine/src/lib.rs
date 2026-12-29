@@ -109,6 +109,7 @@ pub mod state_dir;
 pub mod terminal_state;
 pub mod testing;
 pub mod topic;
+pub mod topic_metrics;
 pub mod topology;
 pub mod wiring_contract;
 pub mod work_coordinator;
@@ -999,6 +1000,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 .collect(),
         );
         pipeline_ctx.set_node_names(node_names);
+        pipeline_ctx.set_runtime_metrics(telemetry_policy.runtime_metrics);
 
         // -- Extension instantiation + capability registry build -------------
         //

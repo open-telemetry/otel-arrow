@@ -9,8 +9,9 @@ use crate::error::Error;
 use crate::topic::backend::TopicState;
 use crate::topic::subscription::Subscription;
 use crate::topic::types::{
-    PublishOutcome, SubscriberOptions, SubscriptionMode, TopicPublishOutcomeConfig,
-    TrackedPublishPermit, TrackedPublishReceipt, TrackedTryPublishOutcome,
+    PublishOutcome, SubscriberOptions, SubscriptionMode, TopicMetricsSnapshot,
+    TopicPublishOutcomeConfig, TrackedPublishPermit, TrackedPublishReceipt,
+    TrackedTryPublishOutcome,
 };
 use otel_arrow_dfe_config::TopicName;
 use otel_arrow_dfe_config::topic::TopicBroadcastOnLagPolicy;
@@ -140,6 +141,12 @@ impl<T: Send + Sync + 'static> TopicHandle<T> {
     #[must_use]
     pub fn broadcast_on_lag_policy(&self) -> TopicBroadcastOnLagPolicy {
         self.inner.broadcast_on_lag_policy()
+    }
+
+    /// Snapshot current occupancy and capacity metrics for this topic, if exposed by the backend.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> Option<TopicMetricsSnapshot> {
+        self.inner.metrics_snapshot()
     }
 
     #[cfg(test)]

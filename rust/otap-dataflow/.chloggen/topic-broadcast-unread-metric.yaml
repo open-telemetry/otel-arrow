@@ -1,0 +1,6 @@
+change_type: enhancement
+component: observability
+note: Add topic runtime metric snapshots and per-subscriber broadcast unread gauge.
+issues: [4976]
+subtext: |
+  Adds `TopicHandle::metrics_snapshot()`, `Subscription::broadcast_unread_messages()`, and `topic.broadcast.subscriber.unread.messages` on `topic_receiver` with matching Weaver v2 definitions.

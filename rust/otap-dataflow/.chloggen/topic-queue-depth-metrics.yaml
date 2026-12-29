@@ -1,0 +1,6 @@
+change_type: enhancement
+component: observability
+note: Expose topic balanced queue depth/capacity and broadcast retention/capacity gauges in controller.
+issues: [4976]
+subtext: |
+  Adds `TopicMetricsMonitor` wired into the controller metrics loop to report `topic.balanced.queue.depth`, `topic.balanced.capacity`, `topic.broadcast.retained.messages`, and `topic.broadcast.capacity` with `{message}` units and matching Weaver v2 definitions.

@@ -28,7 +28,8 @@ pub use otel_arrow_dfe_config::{SubscriptionGroupName, TopicName};
 pub use subscription::{Delivery, RecvDelivery, Subscription};
 pub use topic_set::TopicSet;
 pub use types::{
-    AckFromResult, BroadcastSubscriberId, Envelope, PublishOutcome, RecvItem, SubscriberOptions,
-    SubscriptionMode, TopicOptions, TopicPublishOutcomeConfig, TrackedPublishOutcome,
+    AckFromResult, BalancedGroupMetricsSnapshot, BroadcastRingMetricsSnapshot,
+    BroadcastSubscriberId, Envelope, PublishOutcome, RecvItem, SubscriberOptions, SubscriptionMode,
+    TopicMetricsSnapshot, TopicOptions, TopicPublishOutcomeConfig, TrackedPublishOutcome,
     TrackedPublishPermit, TrackedPublishReceipt, TrackedPublishTracker, TrackedTryPublishOutcome,
 };

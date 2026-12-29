@@ -1,0 +1,32 @@
+file_format: definition/2
+metrics:
+- name: topic.broadcast.capacity
+  brief: Actual ring size after power-of-two alignment.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.topic
+      metric_set: topic.broadcast
+- name: topic.broadcast.retained.messages
+  brief: Occupied ring slots, including already-consumed messages.
+  instrument: gauge
+  unit: '{message}'
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    code_generation:
+      metric_value_type: int
+    otap_dataflow:
+      scope_entities:
+      - otap.topic
+      metric_set: topic.broadcast
