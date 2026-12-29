@@ -23,7 +23,7 @@ provider's in-memory cache and returns right away.
 > Until a provider is available, a pipeline that uses this processor fails to
 > build because the `metadata_lookup` binding cannot be resolved.
 
-See the [design document](../../../../../docs/resource-enricher-processor.md)
+See the [design document](./design.md)
 for the full design.
 
 ## Configuration

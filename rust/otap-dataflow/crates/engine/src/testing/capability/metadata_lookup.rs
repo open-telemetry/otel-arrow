@@ -19,7 +19,7 @@
 //!
 //! It allocates an owned key on every lookup. A real provider should avoid
 //! that (see the "How the borrowed lookup stays allocation-free" section of
-//! `docs/resource-enricher-processor.md`).
+//! `crates/contrib-nodes/src/processors/resource_enricher_processor/design.md`).
 
 use crate::capability::SharedInstanceFactory;
 use crate::capability::metadata::metadata_lookup::{

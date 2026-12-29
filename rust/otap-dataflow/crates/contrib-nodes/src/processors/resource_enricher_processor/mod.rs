@@ -13,7 +13,7 @@
 //! extension owns discovery and caching and is bound under
 //! `capabilities: { metadata_lookup: <extension id> }`.
 //!
-//! See `docs/resource-enricher-processor.md` for the design.
+//! See `design.md` in this directory for the design.
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = RESOURCE_ENRICHER_PROCESSOR_URN,
