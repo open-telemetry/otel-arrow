@@ -257,7 +257,7 @@ metrics.
 
 | Metric | Node expectation |
 | --- | --- |
-| `receiver.received.messages` | Record one classified external message when receiver-local handling reaches its terminal local outcome. |
+| `receiver.received.messages` | Record one external message when receiver-local handling reaches its terminal local outcome, including refusals and failures before its signal is known. |
 | `receiver.received.payload.size` | Record the encoded application payload bytes observed at the receiver boundary. |
 | `receiver.processing.duration` | Measure one receiver-local message-processing or collection operation, ending before batching or downstream handoff. |
 | `receiver.pulled.attempts` | Record one accepted collection attempt when it reaches its terminal local outcome. |
@@ -388,8 +388,8 @@ Use `receiver.received` for independently classifiable external messages.
 
 | Metric | Kind | Unit | Attributes |
 | --- | --- | --- | --- |
-| `receiver.received.messages` | Counter | `{message}` | `signal`, `outcome`, `error.type` (conditional) |
-| `receiver.received.payload.size` | Counter | `By` | `signal`, `outcome`, `error.type` (conditional) |
+| `receiver.received.messages` | Counter | `{message}` | `signal` (conditional), `outcome`, `error.type` (conditional) |
+| `receiver.received.payload.size` | Counter | `By` | `signal` (conditional), `outcome`, `error.type` (conditional) |
 | `receiver.processing.duration` | Distribution | `s` | `error.type` (conditional) |
 
 Payload size counts encoded application bytes observed before decoding.
@@ -403,9 +403,11 @@ Payload size counts encoded application bytes observed before decoding.
 | `refused` | Validation, policy, admission, or capacity explicitly rejected the message. |
 
 For request protocols, classify by protocol semantics, not status-code class
-alone. Failures before signal classification contribute duration, with
-`error.type` when classified through `processing.unclassified_error`, but no
-`receiver.received` counters; retain node-specific error diagnostics.
+alone. Refusals and failures before signal classification, such as admission,
+authentication, or undecodable requests, record `receiver.received` and
+duration without `signal`; classify them through
+`processing.unclassified_error` to add `error.type`. Per-receiver rejection
+metrics are therefore unnecessary.
 
 ##### Ingress population and timing
 

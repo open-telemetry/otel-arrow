@@ -18,4 +18,4 @@ issues: [5289]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Applies to `exporter.attempted.*`, `receiver.received.*`, `receiver.pulled.attempts`, and `receiver.processing.duration`. Each category has a fixed outcome. Nodes adopt it individually; unadopted nodes report no `error.type`."
+subtext: "Applies to `exporter.attempted.*`, `receiver.received.*`, `receiver.pulled.attempts`, and `receiver.processing.duration`. Each category has a fixed outcome. `receiver.received.*` now also counts work refused before its signal is known, without `signal`."

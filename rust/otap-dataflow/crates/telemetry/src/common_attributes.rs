@@ -301,12 +301,49 @@ impl AttributeGroupEnum for Option<ErrorType> {
     }
 }
 
+const OPTIONAL_SIGNAL_CARDINALITY: usize = 1 + <SignalType as AttributeEnum>::CARDINALITY;
+
+const OPTIONAL_SIGNAL_VALUES: [Option<&str>; OPTIONAL_SIGNAL_CARDINALITY] = {
+    let mut values = [None; OPTIONAL_SIGNAL_CARDINALITY];
+    let mut index = 0;
+    while index < <SignalType as AttributeEnum>::CARDINALITY {
+        values[1 + index] = Some(<SignalType as AttributeEnum>::VARIANTS[index]);
+        index += 1;
+    }
+    values
+};
+
+/// `signal` that is absent for `None`, such as work refused before the
+/// receiver identified its signal.
+impl AttributeGroupEnum for Option<SignalType> {
+    const CARDINALITY: usize = OPTIONAL_SIGNAL_CARDINALITY;
+    const KEYS: &'static [&'static str] = &["signal"];
+    const VALUES: &'static [Option<&'static str>] = &OPTIONAL_SIGNAL_VALUES;
+
+    fn variant_index(self) -> usize {
+        self.map_or(0, |signal| 1 + AttributeEnum::variant_index(signal))
+    }
+}
+
 /// Signal, outcome, and optional error type shared by pipeline component metrics.
 #[attribute_set(item, measurement)]
 #[derive(Debug, Clone, Copy)]
 pub struct SignalStatusAttributes {
     /// Pipeline signal associated with the metric recording.
     pub signal: SignalType,
+    /// Terminal outcome and, when classified, the error type of a failed or refused operation.
+    #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+    pub status: OutcomeStatus,
+}
+
+/// Optional signal, outcome, and optional error type for pipeline component
+/// metrics that also record work refused or failed before its signal is known.
+#[attribute_set(item, measurement)]
+#[derive(Debug, Clone, Copy)]
+pub struct OptionalSignalStatusAttributes {
+    /// Pipeline signal, when the component identified it.
+    #[attribute_group(signal = SignalType)]
+    pub signal: Option<SignalType>,
     /// Terminal outcome and, when classified, the error type of a failed or refused operation.
     #[attribute_group(outcome = Outcome, error_type = ErrorType)]
     pub status: OutcomeStatus,

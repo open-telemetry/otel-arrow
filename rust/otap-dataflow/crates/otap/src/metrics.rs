@@ -18,8 +18,8 @@ use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_telemetry::common_attributes::{
-    ErrorType, ErrorTypeAttributes, OutcomeStatus, SignalAttributes, SignalOutcomeAttributes,
-    SignalStatusAttributes, StatusAttributes,
+    ErrorType, ErrorTypeAttributes, OptionalSignalStatusAttributes, OutcomeStatus,
+    SignalAttributes, SignalOutcomeAttributes, SignalStatusAttributes, StatusAttributes,
 };
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, HistogramNormal, Mmsc};
@@ -269,30 +269,30 @@ impl ReceiverPullCancellation {
     }
 }
 
-/// Receiver-local handling of classified messages received at the external boundary.
+/// Receiver-local handling of messages received at the external boundary.
 #[metric_set(
     name = "receiver.received",
-    measurement_attributes = SignalStatusAttributes
+    measurement_attributes = OptionalSignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ReceiverReceivedMetrics {
-    /// Number of classified external messages whose receiver-local handling terminated.
+    /// Number of external messages whose receiver-local handling terminated.
     #[metric(unit = "{message}")]
     messages: Counter<u64>,
 }
 
 impl ReceiverReceivedMetrics {
-    /// Records one classified external message when receiver-local handling terminates.
+    /// Records one external message when receiver-local handling terminates.
     #[inline]
     pub fn record(&mut self) {
         self.messages.inc();
     }
 }
 
-/// Optional payload-size accounting for classified receiver messages.
+/// Optional payload-size accounting for received messages.
 #[metric_set(
     name = "receiver.received",
-    measurement_attributes = SignalStatusAttributes
+    measurement_attributes = OptionalSignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ReceiverReceivedPayloadMetrics {
@@ -533,11 +533,8 @@ impl ReceiverMetrics {
                 .expect("duration collection requires a registered receiver duration metric")
                 .record(duration, completed.status.error_type());
         }
-        let Some(signal) = completed.signal else {
-            return completed.result;
-        };
-        let attributes = SignalStatusAttributes {
-            signal,
+        let attributes = OptionalSignalStatusAttributes {
+            signal: completed.signal,
             status: completed.status,
         };
         if self.interests.contains(Interests::NODE_OUTPUT_METRICS) {
@@ -615,9 +612,10 @@ impl ReceiverProcessing {
 
     /// Classifies an error that occurred before signal classification.
     ///
-    /// Records enabled processing duration with `error.type`, but no
-    /// signal-attributed received counters. Use this, for example, when a
-    /// request cannot be decoded far enough to identify its signal.
+    /// Records `receiver.received.*` without a `signal` attribute, plus enabled
+    /// processing duration. Use this, for example, when a request is refused
+    /// by admission or authentication, or cannot be decoded far enough to
+    /// identify its signal.
     pub fn unclassified_error<E>(&self, error_type: ErrorType, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: None,
@@ -638,8 +636,7 @@ impl ReceiverProcessing {
     /// `Ok((signal, value))` records success. Return errors through
     /// [`Self::error`], [`Self::failed`], or [`Self::refused`] after signal
     /// classification. Errors without a signal, from [`Self::unclassified_error`]
-    /// or a plain `Err(error)`, still record enabled processing duration, but
-    /// emit no signal-attributed received counters.
+    /// or a plain `Err(error)`, record `receiver.received.*` without `signal`.
     #[must_use = "the completed receiver processing observation must be recorded"]
     pub fn run<T, E>(
         mut self,
@@ -1515,8 +1512,8 @@ mod tests {
     fn external_boundary_metric_descriptors_are_stable() {
         let mut received = new_received_metrics();
         received
-            .with(SignalStatusAttributes {
-                signal: SignalType::Metrics,
+            .with(OptionalSignalStatusAttributes {
+                signal: Some(SignalType::Metrics),
                 status: OutcomeStatus::Success,
             })
             .record();
@@ -1558,8 +1555,8 @@ mod tests {
 
         let mut received_payload = new_received_payload_metrics();
         received_payload
-            .with(SignalStatusAttributes {
-                signal: SignalType::Metrics,
+            .with(OptionalSignalStatusAttributes {
+                signal: Some(SignalType::Metrics),
                 status: OutcomeStatus::Success,
             })
             .record(64);
@@ -2002,7 +1999,8 @@ mod tests {
     }
 
     /// Scenario: Receiver processing fails before the message signal can be classified.
-    /// Guarantees: The original error and an unattributed duration are preserved without inventing received counters.
+    /// Guarantees: The original error is preserved, receiver.received counts one
+    /// failure without signal or error.type, and duration stays unattributed.
     #[test]
     fn receiver_helper_allows_failure_before_signal_classification() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
@@ -2013,13 +2011,27 @@ mod tests {
             .run(|_| Err::<(SignalType, ()), ErrorWithOutcome<_>>("invalid envelope".into()));
         assert_eq!(metrics.record(completed), Err("invalid envelope"));
         let snapshots = metrics.terminal_snapshots();
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.descriptor().name, "receiver.processing");
-        assert_eq!(snapshot.measurement_attribute_value("signal"), None);
-        assert_eq!(snapshot.measurement_attribute_value("outcome"), None);
-        assert_eq!(snapshot.measurement_attribute_value("error.type"), None);
-        let [MetricValue::Distribution(duration)] = snapshot.get_metrics() else {
+        assert_eq!(snapshots.len(), 2);
+
+        let received = snapshots
+            .iter()
+            .find(|snapshot| snapshot.descriptor().name == "receiver.received")
+            .expect("received snapshot");
+        assert_eq!(received.measurement_attribute_value("signal"), None);
+        assert_eq!(
+            received.measurement_attribute_value("outcome"),
+            Some("failure")
+        );
+        assert_eq!(received.measurement_attribute_value("error.type"), None);
+
+        let processing = snapshots
+            .iter()
+            .find(|snapshot| snapshot.descriptor().name == "receiver.processing")
+            .expect("processing snapshot");
+        assert_eq!(processing.measurement_attribute_value("signal"), None);
+        assert_eq!(processing.measurement_attribute_value("outcome"), None);
+        assert_eq!(processing.measurement_attribute_value("error.type"), None);
+        let [MetricValue::Distribution(duration)] = processing.get_metrics() else {
             panic!("expected unclassified processing duration");
         };
         assert_eq!(duration.summary().0, 1);
@@ -2361,7 +2373,7 @@ mod tests {
     }
 
     /// Scenario: A receiver classifies one message as refused with an error type and rejects another before signal classification.
-    /// Guarantees: The classified message records receiver.received and duration with error.type; the unclassified one records only duration with error.type.
+    /// Guarantees: Both record receiver.received and duration with error.type; only the classified one carries a signal.
     #[test]
     fn receiver_helper_records_classified_and_unclassified_error_types() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
@@ -2383,18 +2395,24 @@ mod tests {
         assert_eq!(metrics.record(completed), Err("undecodable"));
 
         let snapshots = metrics.terminal_snapshots();
-        let received: Vec<_> = snapshots
+        let mut received: Vec<_> = snapshots
             .iter()
             .filter(|snapshot| snapshot.descriptor().name == "receiver.received")
+            .map(|snapshot| {
+                (
+                    snapshot.measurement_attribute_value("signal"),
+                    snapshot.measurement_attribute_value("outcome"),
+                    snapshot.measurement_attribute_value("error.type"),
+                )
+            })
             .collect();
-        assert_eq!(received.len(), 1);
+        received.sort();
         assert_eq!(
-            received[0].measurement_attribute_value("signal"),
-            Some("traces")
-        );
-        assert_eq!(
-            outcome_error_types(&snapshots, "receiver.received"),
-            [(Some("refused"), Some("too_large"))]
+            received,
+            [
+                (None, Some("refused"), Some("rejected")),
+                (Some("traces"), Some("refused"), Some("too_large")),
+            ]
         );
         assert_eq!(
             outcome_error_types(&snapshots, "receiver.processing"),
