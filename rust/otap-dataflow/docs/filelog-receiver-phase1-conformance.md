@@ -1590,6 +1590,21 @@ the checkpoint stays at offset 5.
   already-Acked tail (`two`) from surviving source bytes even under
   `checkpoint.sync_interval: 0s`.
 
+### Proposed example 45: Shared checkpoint sync
+
+Use the [shared sync example](filelog-receiver-phase1-spec.md#proposed-shared-checkpoint-sync).
+Batches 1, 2 and 4 are acknowledged when the hold ends. Batch 3 is still
+waiting for an Ack.
+
+- Write separate transactions for 1 and 2. Sync once before releasing
+  either slot. Batch 4 waits for batch 3.
+- If reading stops or registration needs an empty window, end the hold
+  immediately. An Ack for batch 3 after writing starts cannot join the group.
+- If the sync fails, stop without releasing either slot.
+- After a crash before sync, recovery may find no new progress, batch 1
+  alone, or both 1 and 2. Preserve earlier durable progress. Never skip
+  batch 3. A corrupt complete frame still blocks recovery.
+
 ## Follow-up qualification: framing-profile migration
 
 These cases qualify the separately reviewed

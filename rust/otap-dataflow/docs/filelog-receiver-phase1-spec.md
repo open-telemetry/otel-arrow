@@ -277,6 +277,7 @@ groups:
 | `rotation.on_truncate` | `fail` | `fail` durably quarantines; `read_new` accepts an explicit reported gap and continues at epoch-reset offset zero |
 | `checkpoint.id` | Derived logical receiver key | Optional stable namespace name of 1 to 127 ASCII bytes; set explicitly to preserve continuity across logical-key renames |
 | `checkpoint.sync_interval` | `0s` | Zero syncs every Ack transaction before release; nonzero permits rereading/reframing and, after storage/power failure, possible fail-closed recovery of a damaged unsynced WAL region |
+| `checkpoint.max_sync_hold` (proposed) | `0s` | Maximum intentional wait to [share a checkpoint sync](#proposed-shared-checkpoint-sync). Zero disables sharing. |
 | `checkpoint.compact_after_bytes` | `64MiB` | WAL-section byte threshold, excluding the immutable header/snapshot prefix; at least one maximum transaction |
 | `checkpoint.compact_after_transactions` | `10000` | Nonzero transaction threshold |
 | `checkpoint.retention` | `7d` | Continuous runtime-observed absence interval before eligibility; restart or incomplete evidence resets it, zero disables removal, and removal loses durable association |
@@ -2889,7 +2890,8 @@ progress delta or unresolved-delta vetoes, or resume source reading.
 
 Checkpointing advances strictly in window order from the contiguous authorized
 prefix at the head of the window, checking cooperative cancellation between
-consecutive head applications. For the head authorized batch, the worker:
+consecutive head applications. Unless shared sync is enabled, the worker
+handles each authorized head batch as follows:
 
 1. Validates every delta against current `file_id`, expected offset, and file epoch.
 2. Validates the entire transaction operation count and encoded-size bound.
@@ -2910,13 +2912,14 @@ consecutive head applications. For the head authorized batch, the worker:
 No retained batch is released and no source scheduling resumes past a full or
 retrying window if preflight, WAL append, or logical application fails. With a
 zero sync interval, sync failure also blocks release. Store failure never
-permits partial release.
+permits partial release of a batch.
 
 ### Sync interval
 
-With `checkpoint.sync_interval: 0s`, every Ack transaction is appended, applied, and
-filesystem-synced before the batch is released. Source scheduling resumes only after
-that sync succeeds.
+With `checkpoint.sync_interval: 0s`, every Ack transaction must be synced
+to disk before its slot can be reused. By default, the worker syncs each
+eligible batch separately before reading more. The [shared sync proposal](#proposed-shared-checkpoint-sync)
+changes when the worker can read ahead.
 
 With a nonzero interval:
 
@@ -2958,6 +2961,44 @@ publication, repair, or cleanup barriers. The
 [format failure contract](filelog-checkpoint-format.md#wal-append-failure-and-repair)
 defines the storage-remediation boundary and the limits of recovery after an
 earlier process's writeback error.
+
+### Proposed: shared checkpoint sync
+
+[Proposal for #5051](https://github.com/open-telemetry/otel-arrow/issues/5051).
+Disabled by default. Example settings for discussion:
+
+```yaml
+batch:
+  max_in_flight: 8
+checkpoint:
+  sync_interval: 0s
+  max_sync_hold: 50ms
+```
+
+Reject a positive `max_sync_hold` unless `sync_interval: 0s` and
+`batch.max_in_flight > 1`. The existing window limits the group size.
+
+1. When the oldest batch is acknowledged, the worker may keep reading into
+   free slots while it produces records. The wait ends at the earlier of
+   `max_sync_hold` and `batch.max_flush_period`, measured from the first
+   decision to hold. Later Acks cannot extend it. This limits intentional
+   waiting only, excluding disk I/O.
+2. End the hold sooner if the window fills, a turn produces no records,
+   memory pressure pauses reads, a retry or drain starts, or registration
+   or a file state change needs the pending progress. Never sleep past the
+   hold deadline.
+3. Select consecutive acknowledged batches from the oldest slot, stopping
+   at the first gap. Freeze this group before writing. Apply steps 1-6
+   under [Ack](#ack) to each batch in order, checking cancellation between
+   batches. Pause source reads while writing the group.
+4. Sync once, then release slots in order. If resolving a pending
+   write syncs only part of the group, release only the covered batches.
+   A failed sync stops the receiver without releasing affected slots.
+
+Sharing can delay slot reuse. A crash can replay even the oldest acknowledged
+batch while it waits. Several transactions may be unsynced at once. Existing
+recovery rules still apply: a torn final frame can be discarded, but a
+corrupt complete frame blocks recovery.
 
 ### Delivery retry
 
