@@ -170,6 +170,10 @@ where
         }
     }
 
+    pub(super) fn field_ranges(&self) -> &T {
+        &self.state.field_ranges
+    }
+
     /// Advances the parser to the specified scalar field and returns its value as a byte slice,
     /// if found. Parsing proceeds from the current position in the buffer.
     #[inline]

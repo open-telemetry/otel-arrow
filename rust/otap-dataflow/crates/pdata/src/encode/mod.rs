@@ -14,7 +14,7 @@ pub use error::{Error, Result};
 use crate::{
     encode::record::{
         attributes::{AttributesRecordBatchBuilder, AttributesRecordBatchBuilderConstructorHelper},
-        logs::LogsRecordBatchBuilder,
+        logs::{LogsRecordBatchBuilder, ScopeBuilder},
         metrics::{
             BucketsRecordBatchBuilder, ExemplarsRecordBatchBuilder,
             ExponentialHistogramDataPointsRecordBatchBuilder,
@@ -69,8 +69,7 @@ where
     #[allow(clippy::explicit_counter_loop)]
     for resource_spans in traces_view.resources() {
         let resource_start = curr_span_id;
-        let resource = resource_spans.resource();
-        if let Some(resource) = &resource {
+        if let Some(resource) = resource_spans.resource() {
             for kv in resource.attributes() {
                 resource_attrs.append_parent_id(&curr_resource_id);
                 append_attribute_value(&mut resource_attrs, &kv)?;
@@ -79,14 +78,6 @@ where
 
         for scope_spans in resource_spans.scopes() {
             let scope_start = curr_span_id;
-            let scope = scope_spans.scope();
-            if let Some(scope) = &scope {
-                for kv in scope.attributes() {
-                    scope_attrs.append_parent_id(&curr_scope_id);
-                    append_attribute_value(&mut scope_attrs, &kv)?;
-                }
-            }
-
             for span in scope_spans.spans() {
                 spans.append_id(Some(curr_span_id));
 
@@ -160,16 +151,22 @@ where
             let count = usize::from(curr_span_id - scope_start);
             spans.append_schema_url_n(scope_spans.schema_url(), count);
             spans.scope.append_id_n(curr_scope_id, count);
-            spans
-                .scope
-                .append_name_n(scope.as_ref().and_then(|s| s.name()), count);
-            spans
-                .scope
-                .append_version_n(scope.as_ref().and_then(|s| s.version()), count);
-            spans.scope.append_dropped_attributes_count_n(
-                scope.map_or(0, |s| s.dropped_attributes_count()),
-                count,
-            );
+            if let Some(scope) = scope_spans.scope() {
+                for kv in scope.attributes() {
+                    scope_attrs.append_parent_id(&curr_scope_id);
+                    append_attribute_value(&mut scope_attrs, &kv)?;
+                }
+            }
+            if scope_spans.scope_changes_on_span_replay() {
+                // The raw iterator can update the cached scope when it looks ahead. Reproduce
+                // the row-by-row lookups only when the wire contains repeated scope metadata.
+                for _ in scope_spans.spans() {
+                    append_trace_scope_metadata(&mut spans.scope, scope_spans.scope(), 1);
+                }
+            } else {
+                // Reading attributes can advance a raw scope's own scalar caches.
+                append_trace_scope_metadata(&mut spans.scope, scope_spans.scope(), count);
+            }
 
             curr_scope_id = curr_scope_id
                 .checked_add(1)
@@ -182,7 +179,9 @@ where
             .resource
             .append_schema_url_n(resource_spans.schema_url(), count);
         spans.resource.append_dropped_attributes_count_n(
-            resource.map_or(0, |r| r.dropped_attributes_count()),
+            resource_spans
+                .resource()
+                .map_or(0, |r| r.dropped_attributes_count()),
             count,
         );
 
@@ -217,6 +216,19 @@ where
     }
 
     Ok(otap_batch)
+}
+
+fn append_trace_scope_metadata(
+    builder: &mut ScopeBuilder,
+    scope: Option<impl InstrumentationScopeView>,
+    count: usize,
+) {
+    builder.append_name_n(scope.as_ref().and_then(|s| s.name()), count);
+    builder.append_version_n(scope.as_ref().and_then(|s| s.version()), count);
+    builder.append_dropped_attributes_count_n(
+        scope.map_or(0, |s| s.dropped_attributes_count()),
+        count,
+    );
 }
 
 /// traverse the log structure within the LogDataView and produces an `OtapArrowRecords' for the log data
@@ -5234,6 +5246,152 @@ mod test {
         let bytes = traces.encode_to_vec();
         let batch = encode_spans_otap_batch(&RawTraceData::new(&bytes)).expect("encode spans");
         assert_equivalent(&[traces.into()], &[decode_traces(batch).into()]);
+    }
+
+    /// Scenario: Separate wire occurrences supply the resource attributes and dropped count, and
+    /// the final scope occurrence precedes all spans.
+    /// Guarantees: Conversion agrees with Prost merging for this layout, retaining the early
+    /// resource attributes and the later resource count and scope metadata.
+    #[test]
+    fn trace_repeated_metadata_matches_prost() {
+        use prost::encoding::{bytes, message};
+
+        let mut scope_spans = Vec::new();
+        message::encode(
+            1,
+            &InstrumentationScope::build().name("early").finish(),
+            &mut scope_spans,
+        );
+        message::encode(
+            1,
+            &InstrumentationScope::build()
+                .name("late")
+                .version("v2")
+                .attributes(vec![KeyValue::new("scope", AnyValue::new_int(1))])
+                .dropped_attributes_count(3u32)
+                .finish(),
+            &mut scope_spans,
+        );
+        message::encode(2, &Span::build().name("span").finish(), &mut scope_spans);
+
+        let mut resource_spans = Vec::new();
+        message::encode(
+            1,
+            &Resource::build()
+                .attributes(vec![KeyValue::new("resource", AnyValue::new_int(2))])
+                .finish(),
+            &mut resource_spans,
+        );
+        bytes::encode(2, &scope_spans, &mut resource_spans);
+        message::encode(
+            1,
+            &Resource::build().dropped_attributes_count(7u32).finish(),
+            &mut resource_spans,
+        );
+
+        let mut wire = Vec::new();
+        bytes::encode(1, &resource_spans, &mut wire);
+        let prost = TracesData::decode(wire.as_slice()).unwrap();
+        let expected = encode_spans_otap_batch(&prost).unwrap();
+        let actual = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
+        for payload in [
+            ArrowPayloadType::Spans,
+            ArrowPayloadType::ResourceAttrs,
+            ArrowPayloadType::ScopeAttrs,
+        ] {
+            assert_eq!(actual.get(payload).unwrap(), expected.get(payload).unwrap());
+        }
+    }
+
+    /// Scenario: Raw trace scopes contain duplicate metadata between or after spans.
+    /// Guarantees: Span rows preserve the legacy raw-view lookup order, including the last cached
+    /// occurrence for rows that precede any update in the second traversal.
+    #[test]
+    fn trace_repeated_scope_preserves_row_metadata() {
+        use prost::encoding::{bytes, message};
+
+        for (between, trailing, expected_names) in
+            [(Some("B"), "C", ["B", "C"]), (None, "B", ["B", "B"])]
+        {
+            let mut scope_spans = Vec::new();
+            let encode_scope = |name, buf: &mut Vec<u8>| {
+                message::encode(1, &InstrumentationScope::build().name(name).finish(), buf);
+            };
+            encode_scope("A", &mut scope_spans);
+            message::encode(2, &Span::build().name("one").finish(), &mut scope_spans);
+            if let Some(name) = between {
+                encode_scope(name, &mut scope_spans);
+            }
+            message::encode(2, &Span::build().name("two").finish(), &mut scope_spans);
+            encode_scope(trailing, &mut scope_spans);
+
+            let mut resource_spans = Vec::new();
+            bytes::encode(2, &scope_spans, &mut resource_spans);
+            let mut wire = Vec::new();
+            bytes::encode(1, &resource_spans, &mut wire);
+            let batch = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
+            let spans = batch.get(ArrowPayloadType::Spans).unwrap();
+            let scopes = spans
+                .column_by_name(consts::SCOPE)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let names =
+                StringArrayAccessor::try_new(scopes.column_by_name(consts::NAME).unwrap()).unwrap();
+            assert_eq!([names.str_at(0), names.str_at(1)], expected_names.map(Some));
+        }
+    }
+
+    /// Scenario: A single raw scope has duplicate scalar fields on either side of an attribute.
+    /// Guarantees: Reading scope attributes does not change which scalar occurrence span rows use.
+    #[test]
+    fn trace_repeated_scope_scalars_preserve_fresh_lookup() {
+        use prost::encoding::{bytes, message};
+
+        let mut scope = InstrumentationScope::build()
+            .name("first")
+            .version("v1")
+            .dropped_attributes_count(3u32)
+            .finish()
+            .encode_to_vec();
+        message::encode(3, &KeyValue::new("scope", AnyValue::new_int(1)), &mut scope);
+        InstrumentationScope::build()
+            .name("last")
+            .version("v2")
+            .dropped_attributes_count(7u32)
+            .finish()
+            .encode(&mut scope)
+            .unwrap();
+
+        let mut scope_spans = Vec::new();
+        bytes::encode(1, &scope, &mut scope_spans);
+        message::encode(2, &Span::build().name("span").finish(), &mut scope_spans);
+        let mut resource_spans = Vec::new();
+        bytes::encode(2, &scope_spans, &mut resource_spans);
+        let mut wire = Vec::new();
+        bytes::encode(1, &resource_spans, &mut wire);
+
+        let batch = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
+        let spans = batch.get(ArrowPayloadType::Spans).unwrap();
+        let scopes = spans
+            .column_by_name(consts::SCOPE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        for (column, expected) in [(consts::NAME, "first"), (consts::VERSION, "v1")] {
+            let values =
+                StringArrayAccessor::try_new(scopes.column_by_name(column).unwrap()).unwrap();
+            assert_eq!(values.str_at(0), Some(expected));
+        }
+        let counts = scopes
+            .column_by_name(consts::DROPPED_ATTRIBUTES_COUNT)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        assert_eq!(counts.values(), &[3]);
     }
 
     /// I'm a small helper function for examining differences between expected and under-test
