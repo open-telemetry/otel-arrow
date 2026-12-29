@@ -196,13 +196,12 @@ pub(super) fn event_message(event: &NormalizedEvent) -> String {
 const ENTITY_ID_ATTRIBUTES: &[&str] = &[
     "pipeline.id",
     "core.id",
-    "deployment.generation",
     "pipeline_instance.deployment_generation",
     "node.id",
     "channel.id",
     "flow.id",
-    "extension.id",
-    "extension.variant",
+    "pipeline_extension.id",
+    "pipeline_extension.variant",
     "controller_extension.id",
 ];
 

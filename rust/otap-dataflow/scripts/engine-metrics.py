@@ -175,14 +175,14 @@ def fetch(url):
 
 
 # Attributes that differ between the cores of one pipeline instance.
-_CORE_ATTRS = ("core.id", "numa_node.id", "numa.node.id")
+_CORE_ATTRS = ("core.id", "numa_node.id")
 
 # Attributes that name the entity of a metric set in its section header.
 _ID_ATTRS = (
     "node.id",
     "channel.id",
     "flow.id",
-    "extension.id",
+    "pipeline_extension.id",
     "controller_extension.id",
 )
 
