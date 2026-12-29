@@ -47,8 +47,9 @@ export function createPipelineChartsController({
     const nowMs = ts.getTime();
     const cutoff = nowMs - maxWindowMs;
     const entry = pipelineSeries.get(metricKey) || { points: [] };
+    // Every redraw records the last sample again.
+    entry.points = entry.points.filter((point) => point.ts >= cutoff && point.ts !== nowMs);
     entry.points.push({ ts: nowMs, value });
-    entry.points = entry.points.filter((point) => point.ts >= cutoff);
     pipelineSeries.set(metricKey, entry);
   }
 

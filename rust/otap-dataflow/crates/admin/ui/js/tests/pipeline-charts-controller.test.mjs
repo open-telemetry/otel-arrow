@@ -70,3 +70,19 @@ test('pipeline charts controller records metrics and applies formatted values', 
     globalThis.window = previousWindow;
   }
 });
+
+// Scenario: The cards are redrawn for the same sample, and then a new sample arrives.
+// Guarantees: The history has one point per sample, with the last value recorded for it.
+test('pipeline charts controller records one point per sample', () => {
+  const pipelineSeries = new Map();
+  const controller = createPipelineChartsController({ pipelineSeries, maxWindowMs: 60_000 });
+
+  controller.recordMetric('uptime', 1, new Date(1_000));
+  controller.recordMetric('uptime', 2, new Date(1_000));
+  controller.recordMetric('uptime', 3, new Date(3_000));
+
+  assert.deepEqual(pipelineSeries.get('uptime').points, [
+    { ts: 1_000, value: 2 },
+    { ts: 3_000, value: 3 },
+  ]);
+});

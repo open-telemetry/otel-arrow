@@ -12,6 +12,11 @@ export function pipelineAttrs({ core = 2, generation = 0, uid = "uid-1", pipelin
   };
 }
 
+// `run` tells apart instances that share the pipeline, core and generation.
+export function instanceUid({ core = 2, generation = 0, uid = "uid-1", run = 0 } = {}) {
+  return [uid, core, generation, run].join("/");
+}
+
 export function counter(name, value, attributes = {}) {
   return {
     name,
@@ -31,6 +36,8 @@ export function gauge(name, value, attributes = {}) {
 export function nodeSet(id, kind, instance, metrics = []) {
   return {
     name: "node.input",
+    entity_type: "node",
+    entity_uid: `${instanceUid(instance)}/node/${id}`,
     attributes: {
       ...pipelineAttrs(instance),
       "node.id": text(id),
@@ -51,10 +58,15 @@ export function channelSets({ id, kind = "pdata", senders, receivers, depth = 0,
     "channel.type": text("mpsc"),
     "channel.impl": text("internal"),
   };
+  const entity = {
+    entity_type: "channel",
+    entity_uid: `${instanceUid(instance)}/channel/${id}`,
+  };
   const endpoint = ([node, port]) => ({ "node.id": node, "port.id": port });
   return [
     ...senders.map((sender) => ({
       name: "channel.sender",
+      ...entity,
       attributes,
       metrics: [
         counter("messages", sender[2], {
@@ -66,11 +78,13 @@ export function channelSets({ id, kind = "pdata", senders, receivers, depth = 0,
     })),
     ...receivers.map((receiver) => ({
       name: "channel.receiver",
+      ...entity,
       attributes,
       metrics: [counter("messages", receiver[2], { ...endpoint(receiver), signal: "logs" })],
     })),
     {
       name: "channel",
+      ...entity,
       attributes,
       metrics: [gauge("queue.depth", depth), gauge("capacity", 128)],
     },
@@ -99,19 +113,26 @@ function controlSets(id, messages, pointAttrs, instance) {
     "channel.type": text("mpsc"),
     "channel.impl": text("tokio"),
   };
+  const entity = {
+    entity_type: "channel",
+    entity_uid: `${instanceUid(instance)}/channel/${id}`,
+  };
   return [
     {
       name: "channel.sender",
+      ...entity,
       attributes,
       metrics: [counter("messages", messages, { ...pointAttrs, outcome: "success" })],
     },
     {
       name: "channel.receiver",
+      ...entity,
       attributes,
       metrics: [counter("messages", messages, pointAttrs)],
     },
     {
       name: "channel",
+      ...entity,
       attributes,
       metrics: [gauge("queue.depth", 0, pointAttrs), gauge("capacity", 256, pointAttrs)],
     },
