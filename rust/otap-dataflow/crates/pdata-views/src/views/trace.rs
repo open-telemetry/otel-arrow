@@ -97,12 +97,6 @@ pub trait ScopeSpansView {
     /// Iterator yielding `Span`s
     fn spans(&self) -> Self::SpanIter<'_>;
 
-    /// After traversing `spans`, whether another traversal may change the value returned by
-    /// `scope()` as the iterator advances. Stable and already-merged views return `false`.
-    fn scope_changes_on_span_replay(&self) -> bool {
-        false
-    }
-
     /// The schema URL. This schema URL applies to all spans returned by the `spans` iterator.
     /// This method returns `None` if the schema URL is not known.
     fn schema_url(&self) -> Option<Str<'_>>;

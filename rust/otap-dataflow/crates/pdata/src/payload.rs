@@ -8,7 +8,9 @@
 //! data model crate.
 
 use crate::TryFromWithOptions;
-use crate::encode::{encode_logs_otap_batch, encode_metrics_otap_batch, encode_spans_otap_batch};
+use crate::encode::{
+    encode_logs_otap_batch, encode_metrics_otap_batch, encode_raw_spans_otap_batch,
+};
 use crate::error::Error;
 use crate::otap::{OtapArrowRecords, OtapBatchStore};
 use crate::otlp::logs::LogsProtoBytesEncoder;
@@ -376,7 +378,7 @@ impl TryFromWithOptions<OtlpProtoBytes> for OtapArrowRecords {
                 encode_logs_otap_batch(&RawLogsData::new(bytes.as_ref()))
             }
             OtlpProtoBytes::ExportTracesRequest(bytes) => {
-                encode_spans_otap_batch(&RawTraceData::new(bytes.as_ref()))
+                encode_raw_spans_otap_batch(&RawTraceData::new(bytes.as_ref()))
             }
             OtlpProtoBytes::ExportMetricsRequest(bytes) => {
                 encode_metrics_otap_batch(&RawMetricsData::new(bytes.as_ref()))

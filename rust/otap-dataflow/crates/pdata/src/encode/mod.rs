@@ -26,6 +26,7 @@ use crate::{
     otap::{Logs, Metrics, OtapArrowRecords, Traces},
     otlp::attributes::parent_id::ParentId,
     proto::opentelemetry::arrow::v1::ArrowPayloadType,
+    views::otlp::bytes::traces::{RawScopeSpans, RawTraceData},
 };
 use otel_arrow_dfe_pdata_views::views::common::{
     AnyValueView, AttributeView, InstrumentationScopeView, ValueType,
@@ -50,6 +51,53 @@ pub fn encode_spans_otap_batch<T>(traces_view: &T) -> Result<OtapArrowRecords>
 where
     T: TracesView,
 {
+    encode_spans_with_scope_replay::<_, ReplayScopes>(traces_view)
+}
+
+pub(crate) fn encode_raw_spans_otap_batch(
+    traces_view: &RawTraceData<'_>,
+) -> Result<OtapArrowRecords> {
+    encode_spans_with_scope_replay::<_, ReplayRepeatedRawScopes>(traces_view)
+}
+
+type TraceScope<'res, 'scp, T> =
+    <<T as TracesView>::ResourceSpans<'res> as ResourceSpansView>::ScopeSpans<'scp>;
+
+trait ScopeReplay<T: TracesView> {
+    fn needed<'res, 'scp>(scope: &TraceScope<'res, 'scp, T>) -> bool
+    where
+        T: 'res,
+        T::ResourceSpans<'res>: 'scp;
+}
+
+struct ReplayScopes;
+
+impl<T: TracesView> ScopeReplay<T> for ReplayScopes {
+    fn needed<'res, 'scp>(_scope: &TraceScope<'res, 'scp, T>) -> bool
+    where
+        T: 'res,
+        T::ResourceSpans<'res>: 'scp,
+    {
+        // Arbitrary views can update scope metadata as their span iterators advance.
+        true
+    }
+}
+
+struct ReplayRepeatedRawScopes;
+
+impl<'a> ScopeReplay<RawTraceData<'a>> for ReplayRepeatedRawScopes {
+    fn needed<'res, 'scp>(scope: &RawScopeSpans<'scp>) -> bool
+    where
+        RawTraceData<'a>: 'res,
+        <RawTraceData<'a> as TracesView>::ResourceSpans<'res>: 'scp,
+    {
+        scope.has_repeated_scope()
+    }
+}
+
+fn encode_spans_with_scope_replay<T: TracesView, Replay: ScopeReplay<T>>(
+    traces_view: &T,
+) -> Result<OtapArrowRecords> {
     let mut resource_attrs = AttributesRecordBatchBuilder::<u16>::new();
     let mut scope_attrs = AttributesRecordBatchBuilder::<u16>::new();
     let mut span_attrs = AttributesRecordBatchBuilder::<u16>::new();
@@ -157,9 +205,9 @@ where
                     append_attribute_value(&mut scope_attrs, &kv)?;
                 }
             }
-            if scope_spans.scope_changes_on_span_replay() {
+            if Replay::needed(&scope_spans) {
                 // The raw iterator can update the cached scope when it looks ahead. Reproduce
-                // the row-by-row lookups only when the wire contains repeated scope metadata.
+                // the row-by-row lookups when the metadata can change during traversal.
                 for _ in scope_spans.spans() {
                     append_trace_scope_metadata(&mut spans.scope, scope_spans.scope(), 1);
                 }
@@ -5243,9 +5291,11 @@ mod test {
             )],
         ));
 
-        let bytes = traces.encode_to_vec();
-        let batch = encode_spans_otap_batch(&RawTraceData::new(&bytes)).expect("encode spans");
-        assert_equivalent(&[traces.into()], &[decode_traces(batch).into()]);
+        let wire = traces.encode_to_vec();
+        let expected = [traces.into()];
+        for batch in encode_trace_bytes(wire) {
+            assert_equivalent(&expected, &[decode_traces(batch).into()]);
+        }
     }
 
     /// Scenario: Separate wire occurrences supply the resource attributes and dropped count, and
@@ -5293,13 +5343,14 @@ mod test {
         bytes::encode(1, &resource_spans, &mut wire);
         let prost = TracesData::decode(wire.as_slice()).unwrap();
         let expected = encode_spans_otap_batch(&prost).unwrap();
-        let actual = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
-        for payload in [
-            ArrowPayloadType::Spans,
-            ArrowPayloadType::ResourceAttrs,
-            ArrowPayloadType::ScopeAttrs,
-        ] {
-            assert_eq!(actual.get(payload).unwrap(), expected.get(payload).unwrap());
+        for actual in encode_trace_bytes(wire) {
+            for payload in [
+                ArrowPayloadType::Spans,
+                ArrowPayloadType::ResourceAttrs,
+                ArrowPayloadType::ScopeAttrs,
+            ] {
+                assert_eq!(actual.get(payload).unwrap(), expected.get(payload).unwrap());
+            }
         }
     }
 
@@ -5329,17 +5380,13 @@ mod test {
             bytes::encode(2, &scope_spans, &mut resource_spans);
             let mut wire = Vec::new();
             bytes::encode(1, &resource_spans, &mut wire);
-            let batch = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
-            let spans = batch.get(ArrowPayloadType::Spans).unwrap();
-            let scopes = spans
-                .column_by_name(consts::SCOPE)
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .unwrap();
-            let names =
-                StringArrayAccessor::try_new(scopes.column_by_name(consts::NAME).unwrap()).unwrap();
-            assert_eq!([names.str_at(0), names.str_at(1)], expected_names.map(Some));
+            for batch in encode_trace_bytes(wire) {
+                let scopes = trace_scope_column(&batch);
+                let names =
+                    StringArrayAccessor::try_new(scopes.column_by_name(consts::NAME).unwrap())
+                        .unwrap();
+                assert_eq!([names.str_at(0), names.str_at(1)], expected_names.map(Some));
+            }
         }
     }
 
@@ -5372,26 +5419,43 @@ mod test {
         let mut wire = Vec::new();
         bytes::encode(1, &resource_spans, &mut wire);
 
-        let batch = encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap();
-        let spans = batch.get(ArrowPayloadType::Spans).unwrap();
-        let scopes = spans
+        for batch in encode_trace_bytes(wire) {
+            let scopes = trace_scope_column(&batch);
+            for (column, expected) in [(consts::NAME, "first"), (consts::VERSION, "v1")] {
+                let values =
+                    StringArrayAccessor::try_new(scopes.column_by_name(column).unwrap()).unwrap();
+                assert_eq!(values.str_at(0), Some(expected));
+            }
+            let counts = scopes
+                .column_by_name(consts::DROPPED_ATTRIBUTES_COUNT)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            assert_eq!(counts.values(), &[3]);
+        }
+    }
+
+    fn encode_trace_bytes(wire: Vec<u8>) -> [OtapArrowRecords; 2] {
+        use crate::{OtlpProtoBytes, TryIntoWithOptions};
+
+        [
+            encode_spans_otap_batch(&RawTraceData::new(&wire)).unwrap(),
+            OtlpProtoBytes::ExportTracesRequest(wire.into())
+                .try_into_with_default()
+                .unwrap(),
+        ]
+    }
+
+    fn trace_scope_column(batch: &OtapArrowRecords) -> &StructArray {
+        batch
+            .get(ArrowPayloadType::Spans)
+            .unwrap()
             .column_by_name(consts::SCOPE)
             .unwrap()
             .as_any()
-            .downcast_ref::<StructArray>()
-            .unwrap();
-        for (column, expected) in [(consts::NAME, "first"), (consts::VERSION, "v1")] {
-            let values =
-                StringArrayAccessor::try_new(scopes.column_by_name(column).unwrap()).unwrap();
-            assert_eq!(values.str_at(0), Some(expected));
-        }
-        let counts = scopes
-            .column_by_name(consts::DROPPED_ATTRIBUTES_COUNT)
+            .downcast_ref()
             .unwrap()
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap();
-        assert_eq!(counts.values(), &[3]);
     }
 
     /// I'm a small helper function for examining differences between expected and under-test

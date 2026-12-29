@@ -117,6 +117,12 @@ pub struct RawScopeSpans<'a> {
     byte_parser: ProtoBytesParser<'a, ScopeSpansFieldRanges>,
 }
 
+impl RawScopeSpans<'_> {
+    pub(crate) fn has_repeated_scope(&self) -> bool {
+        self.byte_parser.field_ranges().has_repeated_scope.get()
+    }
+}
+
 /// Known field offsets within byte buffer for fields in `ScopeSpans` message
 pub struct ScopeSpansFieldRanges {
     scope: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
@@ -630,11 +636,6 @@ impl ScopeSpansView for RawScopeSpans<'_> {
                 wire_types::LEN,
             ),
         }
-    }
-
-    #[inline]
-    fn scope_changes_on_span_replay(&self) -> bool {
-        self.byte_parser.field_ranges().has_repeated_scope.get()
     }
 }
 
