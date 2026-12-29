@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import {
   getEngineCounts,
   getEntityInstance,
+  getGenerationKey,
   getPipelineCoreIds,
   getPipelineEntries,
+  getPipelineGenerations,
   getScopeAttributes,
   hasUnknownEntities,
   parseEntities,
@@ -142,4 +144,54 @@ test("metric sets of unknown entities are reported and skipped", () => {
   assert.equal(hasUnknownEntities(model, all), true);
   assert.deepEqual(selectMetricSets(model, all, instances), [known[0]]);
   assert.deepEqual(selectListedMetricSets(model, all), known.slice(0, 2));
+});
+
+// Scenario: Two generations share a core, and one of them also runs on two others.
+// Guarantees: Each generation is listed once in numeric order with its own cores, and
+// selecting it leaves out the instances and cores of the other.
+test("getPipelineGenerations lists the cores of each generation", () => {
+  const model = parse(
+    instanceEntities({ core: 10, generation: 10 }),
+    instanceEntities({ core: 3, generation: 9 }),
+    instanceEntities({ core: 10, generation: 9 }),
+    instanceEntities({ core: 2, generation: 9 }),
+    instanceEntities({ core: 2, generation: 9, run: 1 }),
+    instanceEntities({ core: 4, pipeline: "other", uid: "uid-2" })
+  );
+  const generations = getPipelineGenerations(model, INGEST);
+
+  assert.deepEqual(
+    generations.map((generation) => [generation.label, generation.coreIds]),
+    [
+      ["Generation 9", ["2", "3", "10"]],
+      ["Generation 10", ["10"]],
+    ]
+  );
+  const generationKey = generations[1].key;
+  assert.deepEqual(getPipelineCoreIds(model, INGEST, generationKey), ["10"]);
+  assert.equal(selectInstances(model, { pipelineKeys: [INGEST], generationKey }).length, 1);
+});
+
+// Scenario: A pipeline was deleted and created again, and both have a generation 0.
+// Guarantees: The two generations are separate entries with different labels, and selecting
+// one leaves out the other.
+test("generations of a recreated pipeline are not mixed", () => {
+  const model = parse(
+    instanceEntities({ core: 2, uid: "old-aaaaaaaa" }),
+    instanceEntities({ core: 3, uid: "new-bbbbbbbb" })
+  );
+  const generations = getPipelineGenerations(model, INGEST);
+
+  assert.deepEqual(
+    generations.map((generation) => [generation.label, generation.coreIds]),
+    [
+      ["Generation 0 (pipeline bbbbbbbb)", ["3"]],
+      ["Generation 0 (pipeline aaaaaaaa)", ["2"]],
+    ]
+  );
+  const selected = selectInstances(model, {
+    pipelineKeys: [INGEST],
+    generationKey: generations[0].key,
+  });
+  assert.deepEqual(selected.map(getGenerationKey), [generations[0].key]);
 });

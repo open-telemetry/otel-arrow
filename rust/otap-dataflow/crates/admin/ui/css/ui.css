@@ -1128,6 +1128,12 @@
       text-align: left;
     }
 
+    .channel-queue-label {
+      margin-top: 12px;
+      font-size: 0.7rem;
+      font-weight: 600;
+    }
+
     .channel-capacity {
       margin-top: 8px;
       font-size: 0.7rem;

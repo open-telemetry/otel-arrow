@@ -175,6 +175,71 @@ export function getEntityInstance(record) {
   return current;
 }
 
+// Identifies a generation of one pipeline. A pipeline that was deleted and created again
+// starts over with its generation numbers, but has another uid.
+export function getGenerationKey(instance) {
+  return `${instance.parent.uid}/${instance.attributes.deployment_generation}`;
+}
+
+const compareValues = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+// The end of a uid is random, while its start is a timestamp.
+const shortUid = (uid) => uid.slice(-8);
+
+// Generations of the given instances, sorted by pipeline and number, with their cores in
+// numeric order. The label names the pipeline uid only if it is needed to tell apart the
+// generations of a pipeline that was deleted and created again.
+export function getGenerations(instances) {
+  const generations = new Map();
+  const uidsByPipelineKey = new Map();
+  for (const instance of instances) {
+    const pipeline = instance.parent;
+    if (!uidsByPipelineKey.has(pipeline.key)) uidsByPipelineKey.set(pipeline.key, new Set());
+    uidsByPipelineKey.get(pipeline.key).add(pipeline.uid);
+    const key = getGenerationKey(instance);
+    if (!generations.has(key)) {
+      const number = instance.attributes.deployment_generation;
+      generations.set(key, { key, number, pipeline, instances: [] });
+    }
+    generations.get(key).instances.push(instance);
+  }
+  return Array.from(generations.values())
+    .sort(
+      (a, b) =>
+        compareValues(a.pipeline.key, b.pipeline.key) ||
+        compareValues(a.pipeline.uid, b.pipeline.uid) ||
+        Number(a.number) - Number(b.number)
+    )
+    .map(({ key, number, pipeline, instances: members }) => {
+      const recreated = uidsByPipelineKey.get(pipeline.key).size > 1;
+      return {
+        key,
+        pipelineKey: pipeline.key,
+        label: `Generation ${number}${recreated ? ` (pipeline ${shortUid(pipeline.uid)})` : ""}`,
+        coreIds: listCoreIds(members),
+        instances: members.sort((a, b) => compareValues(a.uid, b.uid)),
+      };
+    });
+}
+
+// Groups of instances whose gauges are shown as one value: with `aggregate` each
+// generation, otherwise each instance, since several instances of a generation can overlap
+// on a core. `label` is null if the pipeline has only one group.
+export function getGaugeGroups(instances, { aggregate = false } = {}) {
+  const groups = getGenerations(instances).flatMap((generation) => {
+    const { pipelineKey, label, instances: members } = generation;
+    if (aggregate || members.length === 1) return [{ pipelineKey, label, instances: members }];
+    return members.map((instance) => ({
+      pipelineKey,
+      label: `${label}, instance ${shortUid(instance.uid)}`,
+      instances: [instance],
+    }));
+  });
+  return groups.map((group) => {
+    const single = groups.filter((item) => item.pipelineKey === group.pipelineKey).length === 1;
+    return { label: single ? null : group.label, instances: group.instances };
+  });
+}
+
 // Attributes of a record and everything it is part of or runs on, named and formatted
 // like the attributes of its metric sets.
 export function getScopeAttributes(record) {
@@ -204,26 +269,35 @@ export function getPipelineEntries(model) {
   );
 }
 
-// Instances of the given pipelines, on one core or on all.
+// Instances of the given pipelines, of one generation or of all, on one core or on all.
 export function selectInstances(
   model,
-  { pipelineKeys, selectedCoreId = null, coreAllId = "__all__" }
+  { pipelineKeys, generationKey = null, selectedCoreId = null, coreAllId = "__all__" }
 ) {
   const keys = new Set(pipelineKeys);
   const anyCore = !selectedCoreId || selectedCoreId === coreAllId;
   return model.instances.filter(
     (instance) =>
       keys.has(instance.parent.key) &&
+      (!generationKey || getGenerationKey(instance) === generationKey) &&
       (anyCore || getInstanceCoreId(instance) === selectedCoreId)
   );
 }
 
-// Core selector entries of a pipeline, in numeric order.
-export function getPipelineCoreIds(model, pipelineKey) {
-  const instances = selectInstances(model, { pipelineKeys: [pipelineKey] });
+function listCoreIds(instances) {
   return Array.from(new Set(instances.map(getInstanceCoreId))).sort(
     (a, b) => Number(a) - Number(b)
   );
+}
+
+// Core selector entries of a pipeline or of one of its generations, in numeric order.
+export function getPipelineCoreIds(model, pipelineKey, generationKey = null) {
+  return listCoreIds(selectInstances(model, { pipelineKeys: [pipelineKey], generationKey }));
+}
+
+// Generation selector entries of a pipeline.
+export function getPipelineGenerations(model, pipelineKey) {
+  return getGenerations(selectInstances(model, { pipelineKeys: [pipelineKey] }));
 }
 
 // Counts for the engine cards. Pipelines are counted by id, whatever their group. A core

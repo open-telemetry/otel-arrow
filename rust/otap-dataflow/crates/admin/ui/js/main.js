@@ -28,6 +28,8 @@
     averageCoreUsage,
     buildCoreUsage,
     refreshPipelineSelectorStatusDecorations as refreshPipelineSelectorDecorations,
+    renderGenerationSelector,
+    setOpenDropdown,
     renderCoreOverlay as renderCoreOverlayUi,
     updateCoreSelectionDisplay as updateCoreSelectionDisplayUi,
     updatePipelineSelectionDisplay as updatePipelineSelectionDisplayUi,
@@ -265,11 +267,17 @@
   const pipelineSelectValue = document.getElementById("pipeline-select-value");
   const pipelineOverlay = document.getElementById("pipeline-overlay");
   const pipelineSelect = document.getElementById("pipeline-select");
+  const generationSelector = document.getElementById("generation-selector");
+  const generationSelectBtn = document.getElementById("generation-select-btn");
+  const generationSelectValue = document.getElementById("generation-select-value");
+  const generationOverlay = document.getElementById("generation-overlay");
   const coreSelector = document.getElementById("core-selector");
   const coreSelectBtn = document.getElementById("core-select-btn");
   const coreSelectValue = document.getElementById("core-select-value");
   const coreSelectSwatch = document.getElementById("core-select-swatch");
   const coreOverlay = document.getElementById("core-overlay");
+  const generationDropdown = { button: generationSelectBtn, overlay: generationOverlay };
+  const coreDropdown = { button: coreSelectBtn, overlay: coreOverlay };
   const zeroToggle = document.getElementById("toggle-zero");
 
   const zoomOutBtn = document.getElementById("zoom-out");
@@ -378,6 +386,8 @@
   let selectedEdgeData = null;
   let lastSampleSeconds = null;
   let selectedPipelineKey = null;
+  // Null means all generations.
+  let selectedGenerationKey = null;
   let selectedCoreId = null;
   let lastEntityModel = buildEntityModel([]);
   let lastMetricSets = [];
@@ -556,6 +566,7 @@
     }
     selectedPipelineKey = pipelineKey;
     ensureRecentStatusSnapshot();
+    selectedGenerationKey = null;
     selectedCoreId = null;
     dagInteractionController?.resetZoomOverride();
     resetVisualizationStateForFilterChange();
@@ -1696,13 +1707,26 @@
     const selection = resolveSelection(
       lastEntityModel,
       interPipelineTopology,
-      { pipelineKey: selectedPipelineKey, coreId: selectedCoreId },
+      {
+        pipelineKey: selectedPipelineKey,
+        generationKey: selectedGenerationKey,
+        coreId: selectedCoreId,
+      },
       CORE_ALL
     );
     selectedPipelineKey = selection.pipelineKey;
+    selectedGenerationKey = selection.generationKey;
     selectedCoreId = selection.coreId;
-    // Another pipeline or core can have the same node and channel ids.
+    // Another pipeline, generation or core can have the same node and channel ids.
     if (selection.changed) resetVisualizationStateForFilterChange();
+    renderGenerationSelector({
+      generationSelector,
+      generationSelectBtn,
+      generationSelectValue,
+      generationOverlay,
+      generations: selection.generations,
+      selectedGenerationKey,
+    });
     const sortedPipelineEntries = selection.pipelineEntries;
 
     if (!sortedPipelineEntries.length) {
@@ -1723,7 +1747,7 @@
       }
       coreSelectBtn.disabled = true;
       coreSelectBtn.classList.add("opacity-50", "cursor-not-allowed");
-      coreOverlay.classList.add("hidden");
+      setOpenDropdown([coreDropdown]);
       coreOverlay.innerHTML = "";
       syncInterPipelineTopologyState();
       return;
@@ -1770,6 +1794,7 @@
     const coreIds = selection.coreIds;
     const pipelineInstances = selectInstances(lastEntityModel, {
       pipelineKeys: [selectedPipelineKey],
+      generationKey: selectedGenerationKey,
     });
     const usageMap = buildCoreUsage(
       selectMetricSets(lastEntityModel, metricSets, pipelineInstances)
@@ -1940,6 +1965,7 @@
       const allCores = selectedCoreId === CORE_ALL;
       const selectedInstances = selectInstances(lastEntityModel, {
         pipelineKeys: [selectedPipelineKey],
+        generationKey: selectedGenerationKey,
         selectedCoreId,
         coreAllId: CORE_ALL,
       });
@@ -3471,10 +3497,32 @@
     navigateToPipeline(pipelineSelect.value || null);
   });
 
+  function toggleDropdown({ overlay }) {
+    const open = overlay.classList.contains("hidden");
+    setOpenDropdown([generationDropdown, coreDropdown], open ? overlay : null);
+  }
+
+  generationSelectBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleDropdown(generationDropdown);
+  });
+
+  generationOverlay.addEventListener("click", (event) => {
+    const btn = event.target.closest(".pipeline-overlay-option");
+    if (!btn) return;
+    setOpenDropdown([generationDropdown]);
+    const generationKey = btn.dataset.generationKey || null;
+    if (generationKey === selectedGenerationKey) return;
+    selectedGenerationKey = generationKey;
+    resetVisualizationStateForFilterChange();
+    updateFilterSelectors(lastMetricSets);
+    applyFilteredView(lastMetricSets, false);
+  });
+
   coreSelectBtn.addEventListener("click", (event) => {
     event.stopPropagation();
     if (coreSelectBtn.disabled) return;
-    coreOverlay.classList.toggle("hidden");
+    toggleDropdown(coreDropdown);
   });
 
   coreOverlay.addEventListener("click", (event) => {
@@ -3483,14 +3531,17 @@
     selectedCoreId = btn.dataset.coreId || null;
     updateCoreSelectionDisplay();
     resetVisualizationStateForFilterChange();
-    coreOverlay.classList.add("hidden");
+    setOpenDropdown([coreDropdown]);
     updateFilterSelectors(lastMetricSets);
     applyFilteredView(lastMetricSets, false);
   });
 
   document.addEventListener("click", (event) => {
+    if (!generationSelector.contains(event.target)) {
+      setOpenDropdown([generationDropdown]);
+    }
     if (!coreSelector.contains(event.target)) {
-      coreOverlay.classList.add("hidden");
+      setOpenDropdown([coreDropdown]);
     }
     if (pipelineSelector && !pipelineSelector.contains(event.target)) {
       closePipelineOverlay();
@@ -3502,6 +3553,7 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      setOpenDropdown([generationDropdown, coreDropdown]);
       if (pipelineOverlay && !pipelineOverlay.classList.contains("hidden")) {
         closePipelineOverlay();
       }

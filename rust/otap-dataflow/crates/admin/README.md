@@ -83,7 +83,8 @@ For the operator guide to live pipeline mutation, see
 - `ui/js/pipeline-utils.js`: attribute normalization and pipeline/core selectors.
 - `ui/js/engine-metrics.js`: engine card aggregation logic.
 - `ui/js/pipeline-metrics.js`: pipeline card aggregation logic.
-- `ui/js/selection-model.js`: selected pipeline and core, checked against entities.
+- `ui/js/selection-model.js`: selected pipeline, generation and core, checked against
+  entities.
 - `ui/js/control-utils.js`, `ui/js/inter-pipeline-topology.js`: shared UI helpers.
 - `ui/js/dom-safety.js`: escaping helpers for HTML, attributes, and selector values.
 - `ui/vendor/*`: vendored browser runtime dependencies.

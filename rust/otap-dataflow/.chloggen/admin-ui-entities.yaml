@@ -8,7 +8,7 @@ change_type: enhancement
 component: engine
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "The admin UI shows all pipelines, cores, nodes and channels of the engine, also those that have not reported metrics yet."
+note: "The admin UI shows all pipelines, cores, nodes and channels of the engine, also before they report metrics, and can show one generation of a pipeline."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [4798]
@@ -19,5 +19,6 @@ issues: [4798]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  It reads them from /api/v1/entities and shows an error if that request fails. When several instances of a
-  pipeline run on one core, for example during a rollout, each keeps its own traffic and node charts add it up.
+  It reads them from /api/v1/entities and shows an error if that request fails. While a pipeline has several
+  generations, for example during a rollout, a Generation selector is shown. By default traffic is added up over
+  all generations, and queues are shown for each one.

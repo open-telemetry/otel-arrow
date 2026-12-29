@@ -25,6 +25,11 @@ function getAggregationMode(metric) {
   return "avg";
 }
 
+// Whether a metric is a level, which must not be added up, instead of traffic.
+export function isGaugeMetric(metric) {
+  return typeof metric.value === "number" && getAggregationMode(metric) === "avg";
+}
+
 // Percentiles in `details` cannot be merged and are left out.
 function mergeDistributions(a, b) {
   if (!b?.count) return a;

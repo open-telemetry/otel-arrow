@@ -11,6 +11,26 @@ function findMetric(metrics, name) {
   return metrics.find((metric) => metric.name === name) || null;
 }
 
+// Gauges of a queue, the share of it that is used, and the color for that share. The
+// share is null if the depth or capacity is unknown.
+export function summarizeQueue(metrics) {
+  const capacity = findMetric(metrics, "capacity");
+  const depth = findMetric(metrics, "queue.depth");
+  const ratio =
+    Number.isFinite(capacity?.value) && capacity.value > 0 && Number.isFinite(depth?.value)
+      ? Math.min(Math.max(depth.value / capacity.value, 0), 1)
+      : null;
+  const color =
+    ratio == null
+      ? "rgba(148,163,184,0.5)"
+      : ratio >= 0.8
+        ? "rgba(248,113,113,0.9)"
+        : ratio >= 0.5
+          ? "rgba(251,191,36,0.9)"
+          : "rgba(52,211,153,0.9)";
+  return { capacity, depth, ratio, color };
+}
+
 function buildChannelLegendRows(point) {
   if (!point) return [];
   return [
@@ -302,6 +322,36 @@ export function createSelectionDetailsController({
     destroyNodeCharts();
   }
 
+  // Capacity and depth of one queue of a channel, below its label if there are several.
+  function renderQueue(queue) {
+    const { capacity, depth, ratio, color } = summarizeQueue(queue.metrics);
+    const formatGauge = (metric) =>
+      escapeHtml(metric ? formatValueWithUnit(metric.value, metric.unit) : "n/a");
+    const safeCapacity = formatGauge(capacity);
+    const usage =
+      ratio == null
+        ? "n/a"
+        : `${Math.round(ratio * 100)}% (${formatGauge(depth)} / ${safeCapacity})`;
+    const label = queue.label
+      ? `<div class="channel-queue-label">${escapeHtml(queue.label)}</div>`
+      : "";
+    return `
+          ${label}
+          <div class="channel-capacity">
+            <span>Capacity</span>
+            <span class="font-mono">${safeCapacity}</span>
+          </div>
+          <div class="channel-util">
+            <div class="flex items-center justify-between">
+              <span>Queue utilization</span>
+              <span class="font-mono">${usage}</span>
+            </div>
+            <div class="channel-util-bar">
+              <div class="channel-util-fill" style="width:${ratio == null ? 0 : ratio * 100}%; background:${color};"></div>
+            </div>
+          </div>`;
+  }
+
   function renderEdgeDetails(edge) {
     if (!edge) {
       renderSelectionNone();
@@ -325,38 +375,6 @@ export function createSelectionDetailsController({
         ([key]) => key !== "channel.type" && key !== "channel.mode" && key !== "channel.impl"
       )
     );
-
-    const capacityMetric = findMetric(channel.metrics, "capacity");
-    const capacityValue = capacityMetric
-      ? formatValueWithUnit(capacityMetric.value, capacityMetric.unit)
-      : "n/a";
-
-    const queueDepthMetric = findMetric(channel.metrics, "queue.depth");
-    const queueDepthValue = queueDepthMetric
-      ? formatValueWithUnit(queueDepthMetric.value, queueDepthMetric.unit)
-      : "n/a";
-
-    const capacityNumber =
-      capacityMetric && typeof capacityMetric.value === "number"
-        ? capacityMetric.value
-        : null;
-    const queueDepthNumber =
-      queueDepthMetric && typeof queueDepthMetric.value === "number"
-        ? queueDepthMetric.value
-        : null;
-    const queueRatio =
-      Number.isFinite(capacityNumber) && capacityNumber > 0 && Number.isFinite(queueDepthNumber)
-        ? Math.min(Math.max(queueDepthNumber / capacityNumber, 0), 1)
-        : null;
-    const queuePercent = queueRatio == null ? "n/a" : `${Math.round(queueRatio * 100)}%`;
-    const queueColor =
-      queueRatio == null
-        ? "rgba(148,163,184,0.5)"
-        : queueRatio >= 0.8
-          ? "rgba(248,113,113,0.9)"
-          : queueRatio >= 0.5
-            ? "rgba(251,191,36,0.9)"
-            : "rgba(52,211,153,0.9)";
 
     const senderMetrics = summarizeChannelSenderMetrics(channel.sender?.metrics || []);
     const receiverMetrics = summarizeChannelReceiverMetrics(channel.receiver?.metrics || []);
@@ -401,9 +419,6 @@ export function createSelectionDetailsController({
     const safeSendRate = escapeHtml(formatRateWithUnit(sendRate, "message"));
     const safeSendErrRate = escapeHtml(formatRateWithUnit(sendErrRate, "failure"));
     const safeChannelTitle = escapeHtml(channelTitle);
-    const safeCapacityValue = escapeHtml(capacityValue);
-    const safeQueuePercent = escapeHtml(queuePercent);
-    const safeQueueDepthValue = escapeHtml(queueDepthValue);
     const safeTargetDisplayId = escapeHtml(targetDisplayId);
     const safeReceiverType = escapeHtml(getNodeKind(edge.target) || "node");
     const safeRecvRate = escapeHtml(formatRateWithUnit(recvRate, "message"));
@@ -420,19 +435,7 @@ export function createSelectionDetailsController({
         <div class="channel-mid">
           <div class="channel-mid-title">${safeChannelTitle}</div>
           <div class="channel-mid-body">${renderAttributes(channelAttrsFiltered)}</div>
-          <div class="channel-capacity">
-            <span>Capacity</span>
-            <span class="font-mono">${safeCapacityValue}</span>
-          </div>
-          <div class="channel-util">
-            <div class="flex items-center justify-between">
-              <span>Queue utilization</span>
-              <span class="font-mono">${safeQueuePercent}${queuePercent !== "n/a" ? ` (${safeQueueDepthValue} / ${safeCapacityValue})` : ""}</span>
-            </div>
-            <div class="channel-util-bar">
-              <div class="channel-util-fill" style="width:${queueRatio == null ? 0 : queueRatio * 100}%; background:${queueColor};"></div>
-            </div>
-          </div>
+          ${(channel.queues || []).map(renderQueue).join("")}
         </div>
         <div class="channel-end channel-end-right">
           <div class="channel-end-label">Receiver</div>
@@ -505,7 +508,7 @@ export function createSelectionDetailsController({
       .map(
         (set) => `
           <div class="mt-4">
-            <div class="text-xs uppercase tracking-wide text-slate-400">${escapeHtml(set.name)}</div>
+            <div class="text-xs uppercase tracking-wide text-slate-400">${escapeHtml(set.label ? `${set.name} - ${set.label}` : set.name)}</div>
             <div class="mt-2 text-xs">${renderNodeMetricTable(set.metrics, node.id, set.name)}</div>
           </div>`
       )
