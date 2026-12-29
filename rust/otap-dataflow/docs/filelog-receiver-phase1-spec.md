@@ -2953,8 +2953,9 @@ duplicates or reframing. It is not the only permitted crash consequence: storage
 zeroed, reordered, or corrupt bytes before a later surviving transaction. Such
 non-tail damage follows D16 and requires the supported namespace
 inspection/backup/reset procedure; it is never softened into automatic prefix
-recovery. To avoid intentionally delaying checkpoint syncs, keep both
-`checkpoint.sync_interval` and `checkpoint.max_sync_hold` at `0s`.
+recovery. To minimize additional crash replay and exposure to unsynced WAL
+damage, keep both `checkpoint.sync_interval` and `checkpoint.max_sync_hold`
+at `0s`.
 
 A failed required synchronization is terminal, with either interval. Preserve
 retained work and fail the receiver; never release a batch based on a later
@@ -2986,6 +2987,7 @@ the checkpoint is durable.
 2. End the hold when the window fills, no source work can proceed, memory
    pressure pauses reads, a retry or drain starts, or registration or a
    file state change needs pending progress. The worker may sync earlier.
+   Do not start a new hold while any of these conditions remains true.
    Never wait solely for more Acks or sleep past the deadline.
 3. Starting at the oldest slot, group consecutive authorized batches.
    Stop at the first gap. Retry exhaustion under `drop_and_continue`
