@@ -93,12 +93,22 @@ async fn retained_batch(
 /// Check graceful shutdown with a batch too small to flush on its own. Require
 /// every admitted ID to reach the OTLP sink exactly once and the observer to keep serving.
 pub async fn finite_id_drain(engine: &Engine) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
     let sink = pipeline_node::services().await;
     let mut session = FixtureSession::start(engine, None, &sink, |config, _| {
         config["engine"]["telemetry"] = json!({"reporting_interval":"100ms"});
         config["policies"]["telemetry"] = json!({"runtime_metrics":"detailed"});
     })
     .await?;
+    let result = tokio::time::timeout_at(deadline, exercise(&mut session, &sink))
+        .await
+        .context("finite-ID drain timed out")
+        .and_then(|r| r);
+    session.finish(result).await
+}
+
+/// Keep the observer serving until the main pipeline's drain has been verified.
+async fn exercise(session: &mut FixtureSession, sink: &MockServer) -> Result<()> {
     // Replace main so the observer and the workload fit on a two-core host.
     let port = session.add_listener.port;
     let dir = session.directory.path();
@@ -134,7 +144,7 @@ pub async fn finite_id_drain(engine: &Engine) -> Result<()> {
 
     retained_batch(&session.engine, "main", admitted.len() as u64).await?;
     ensure!(
-        captured_ids(&sink).await?.is_empty(),
+        captured_ids(sink).await?.is_empty(),
         "partial batch escaped before shutdown"
     );
     let shutdown = session
@@ -154,7 +164,7 @@ pub async fn finite_id_drain(engine: &Engine) -> Result<()> {
         matches!(shutdown, ShutdownOutcome::Completed(_)),
         "drain did not complete: {shutdown:?}"
     );
-    verify_delivery(admitted, captured_ids(&sink).await?)?;
+    verify_delivery(admitted, captured_ids(sink).await?)?;
     session.observer("after-finite-id-drain").await
 }
 

@@ -175,12 +175,7 @@ impl<'a> ExecutionPlan<'a> {
                         result => result.map(|_| ()),
                     }
                 }
-                Scenario::FiniteIdDrain => {
-                    timeout(Duration::from_secs(45), drain::finite_id_drain(engine))
-                        .await
-                        .context("finite-ID drain timed out")
-                        .and_then(|r| r)
-                }
+                Scenario::FiniteIdDrain => drain::finite_id_drain(engine).await,
                 Scenario::EmbeddedUi => dashboard::run(engine, &mut observed.ui_signals).await,
                 Scenario::ReconfigurationConsistency => timeout(
                     Duration::from_secs(45),
