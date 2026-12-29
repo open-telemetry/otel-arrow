@@ -38,7 +38,7 @@ new_key_type! {
 /// A `Copy` handle to a registered entity: its place in the registry and its uid.
 ///
 /// A handle does not keep the entity registered. It stops resolving once the entity
-/// is removed, and never resolves to another entity of the same registry.
+/// is removed, and never resolves to another entity, even in another registry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EntityKey {
     slot: EntitySlot,

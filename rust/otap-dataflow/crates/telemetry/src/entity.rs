@@ -226,11 +226,15 @@ impl EntityRegistry {
     }
 
     fn entry(&self, key: EntityKey) -> Option<&EntityEntry> {
-        self.entities.get(key.slot())
+        self.entities
+            .get(key.slot())
+            .filter(|entry| entry.uid() == key.uid())
     }
 
     fn entry_mut(&mut self, key: EntityKey) -> Option<&mut EntityEntry> {
-        self.entities.get_mut(key.slot())
+        self.entities
+            .get_mut(key.slot())
+            .filter(|entry| entry.uid() == key.uid())
     }
 
     /// Adds a reference to a registered entity. Returns false if the key was not

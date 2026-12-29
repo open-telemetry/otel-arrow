@@ -679,6 +679,30 @@ fn stale_key_does_not_resolve_to_a_new_entity() {
     assert!(!is_registered(&registry, EntityKey::default()));
 }
 
+/// Scenario: the handle of an entity is used with another registry, in which an entity has
+/// the same place.
+/// Guarantees: the handle does not resolve to that entity, cannot release it, and cannot be
+/// the target of a relationship.
+#[test]
+fn key_of_another_registry_does_not_resolve() {
+    let registry = TelemetryRegistryHandle::new();
+    let own = registry.register_typed_entity(NumaNode { id: 0 }, &[]);
+    let foreign = TelemetryRegistryHandle::new().register_typed_entity(NumaNode { id: 0 }, &[]);
+    assert_eq!(own.slot(), foreign.slot());
+
+    assert!(!is_registered(&registry, foreign));
+    assert!(registry.typed_entity(foreign).is_none());
+    assert!(!registry.unregister_entity(foreign));
+    let core = Core {
+        id: 3,
+        numa_node: foreign,
+    };
+    let (core, errors) = lenient(&registry, core, &[]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(relationships(&registry, core).is_empty());
+    assert_eq!(refs(&registry, own), 1);
+}
+
 /// Scenario: a relationship refers to an entity that was removed.
 /// Guarantees: it panics with debug assertions and leaves nothing registered.
 /// Otherwise the error is logged, the relationship is dropped, the others are kept,
