@@ -370,17 +370,18 @@ export function createSelectionDetailsController({
     const edgeRates = getLastEdgeRates().get(edge.id);
     const lastSampleSeconds = getLastSampleSeconds();
 
-    const sendRate =
-      seriesPoint?.sendRate ??
-      edgeRates?.sendRate ??
-      calcRate(senderMetrics.send, lastSampleSeconds);
-    const recvRate =
-      seriesPoint?.recvRate ??
-      edgeRates?.recvRate ??
-      calcRate(receiverMetrics.recv, lastSampleSeconds);
+    // A point without rates is a poll without values, so older rates must not fill it.
+    const sendRate = seriesPoint
+      ? seriesPoint.sendRate
+      : edgeRates?.sendRate ?? calcRate(senderMetrics.send, lastSampleSeconds);
+    const recvRate = seriesPoint
+      ? seriesPoint.recvRate
+      : edgeRates?.recvRate ?? calcRate(receiverMetrics.recv, lastSampleSeconds);
     const sendErrRate =
       seriesPoint
-        ? (seriesPoint.sendErrorFullRate || 0) + (seriesPoint.sendErrorClosedRate || 0)
+        ? seriesPoint.sendErrorFullRate == null
+          ? null
+          : seriesPoint.sendErrorFullRate + seriesPoint.sendErrorClosedRate
         : edgeRates?.sendErrorRate ??
           calcRate(
             senderMetrics.sendErrorFull + senderMetrics.sendErrorClosed,

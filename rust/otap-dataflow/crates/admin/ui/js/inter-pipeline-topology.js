@@ -1,5 +1,6 @@
 // Inter-pipeline topic topology derivation and query helpers.
 // Builds deterministic upstream/downstream relationships for selectors and DAG scope.
+import { selectMetricSets } from "./entity-model.js";
 import {
   getPipelineGroupId,
   getPipelineId,
@@ -142,13 +143,14 @@ export function createEmptyInterPipelineTopology() {
 }
 
 // Build directed inter-pipeline links by joining topic exporters and receivers on (process, topic).
-export function buildInterPipelineTopology(metricSets) {
+// Only the metric sets of listed instances count.
+export function buildInterPipelineTopology(model, metricSets) {
   const pipelinesByKey = new Map();
   const exportersByJoinKey = new Map();
   const receiversByJoinKey = new Map();
   const endpointIds = new Set();
 
-  for (const set of metricSets || []) {
+  for (const set of selectMetricSets(model, metricSets, model.instances)) {
     if (set.name !== "exporter.topic" && set.name !== "receiver.topic") {
       continue;
     }

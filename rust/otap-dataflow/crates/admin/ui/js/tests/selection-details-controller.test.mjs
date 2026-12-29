@@ -105,3 +105,53 @@ test('renderSelectionNone resets detail panel and clears chart', () => {
     globalThis.document = previousDocument;
   }
 });
+
+// Scenario: A channel stops reporting, so its newest point has no rates, while the rates of
+// the previous frame are still cached.
+// Guarantees: The edge details show no rate instead of the cached one.
+test('renderEdgeDetails does not fill a poll without values with older rates', () => {
+  const previousDocument = globalThis.document;
+  globalThis.document = { getElementById: () => null };
+  const edgeDetailBody = { innerHTML: '' };
+  const noRates = {
+    ts: 2000,
+    sendRate: null,
+    recvRate: null,
+    sendErrorFullRate: null,
+    sendErrorClosedRate: null,
+  };
+  const formatRateWithUnit = (rate) => (rate == null ? 'n/a' : `rate=${rate}`);
+  const controller = createSelectionDetailsController({
+    selectionTitle: { textContent: '' },
+    edgeDetailMeta: { textContent: '' },
+    edgeDetailBody,
+    getChannelPoint: () => noRates,
+    getDisplayTimeMs: () => 2000,
+    formatRateWithUnit,
+    formatWindowLabel: () => '5m',
+    formatValueWithUnit: () => 'n/a',
+    renderAttributes: () => '',
+    renderMetricTable: () => '',
+    calcRate: () => 100,
+    escapeHtml: (value) => String(value),
+    destroyNodeCharts: () => {},
+    getLastSampleSeconds: () => 1,
+    getLastEdgeRates: () => new Map([['e', { sendRate: 100, recvRate: 100, sendErrorRate: 100 }]]),
+    getNodeKind: () => 'processor',
+  });
+
+  try {
+    controller.renderEdgeDetails({
+      id: 'e',
+      channelId: 'ch',
+      source: 'a',
+      target: 'b',
+      data: { id: 'ch', kind: 'pdata', attrs: {}, metrics: [] },
+    });
+  } finally {
+    globalThis.document = previousDocument;
+  }
+
+  assert.match(edgeDetailBody.innerHTML, /n\/a/);
+  assert.doesNotMatch(edgeDetailBody.innerHTML, /rate=/);
+});

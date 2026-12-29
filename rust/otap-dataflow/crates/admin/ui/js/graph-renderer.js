@@ -53,97 +53,29 @@ function buildRenderedStructureSignature(
   return `${nodes.length}:${edges.length}:${visibleControlEdges.length}:${hash.toString(16)}`;
 }
 
-function syncSelectionDetails({
+// Show the details of the selected edge or node, which must be in the graph.
+// Returns the current data of the selected edge.
+function renderSelectionDetails({
   nodes,
   edges,
   controlEdges,
-  showControlChannels,
   selectedEdgeId,
-  selectedEdgeData,
   selectedNodeId,
-  selectedNodeData,
   renderEdgeDetails,
   renderNodeDetails,
   renderSelectionNone,
 }) {
-  let nextSelectedEdgeId = selectedEdgeId;
-  let nextSelectedEdgeData = selectedEdgeData;
-  let nextSelectedNodeId = selectedNodeId;
-  let nextSelectedNodeData = selectedNodeData;
-
-  if (nextSelectedEdgeId) {
-    const selectedEdge =
-      edges.find((edge) => edge.id === nextSelectedEdgeId) ||
-      (showControlChannels
-        ? controlEdges.find((edge) => edge.id === nextSelectedEdgeId)
-        : null);
-    if (selectedEdge) {
-      nextSelectedEdgeData = selectedEdge;
-      renderEdgeDetails(selectedEdge);
-      return {
-        selectedEdgeId: nextSelectedEdgeId,
-        selectedEdgeData: nextSelectedEdgeData,
-        selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
-      };
-    }
-    if (nextSelectedEdgeData && nextSelectedEdgeData.id === nextSelectedEdgeId) {
-      renderEdgeDetails(nextSelectedEdgeData);
-      return {
-        selectedEdgeId: nextSelectedEdgeId,
-        selectedEdgeData: nextSelectedEdgeData,
-        selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
-      };
-    }
-    nextSelectedEdgeId = null;
-    nextSelectedEdgeData = null;
-    renderSelectionNone();
-    return {
-      selectedEdgeId: nextSelectedEdgeId,
-      selectedEdgeData: nextSelectedEdgeData,
-      selectedNodeId: nextSelectedNodeId,
-      selectedNodeData: nextSelectedNodeData,
-    };
+  if (selectedEdgeId) {
+    const edge = [...edges, ...controlEdges].find((item) => item.id === selectedEdgeId);
+    renderEdgeDetails(edge);
+    return edge;
   }
-  if (nextSelectedNodeId) {
-    const selectedNode = nodes.find((node) => node.id === nextSelectedNodeId);
-    if (selectedNode) {
-      nextSelectedNodeData = selectedNode;
-      renderNodeDetails(selectedNode);
-      return {
-        selectedEdgeId: nextSelectedEdgeId,
-        selectedEdgeData: nextSelectedEdgeData,
-        selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
-      };
-    }
-    if (nextSelectedNodeData && nextSelectedNodeData.id === nextSelectedNodeId) {
-      renderNodeDetails(nextSelectedNodeData);
-      return {
-        selectedEdgeId: nextSelectedEdgeId,
-        selectedEdgeData: nextSelectedEdgeData,
-        selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
-      };
-    }
-    nextSelectedNodeId = null;
-    nextSelectedNodeData = null;
+  if (selectedNodeId) {
+    renderNodeDetails(nodes.find((node) => node.id === selectedNodeId));
+  } else {
     renderSelectionNone();
-    return {
-      selectedEdgeId: nextSelectedEdgeId,
-      selectedEdgeData: nextSelectedEdgeData,
-      selectedNodeId: nextSelectedNodeId,
-      selectedNodeData: nextSelectedNodeData,
-    };
   }
-  renderSelectionNone();
-  return {
-    selectedEdgeId: nextSelectedEdgeId,
-    selectedEdgeData: nextSelectedEdgeData,
-    selectedNodeId: nextSelectedNodeId,
-    selectedNodeData: nextSelectedNodeData,
-  };
+  return null;
 }
 
 export function renderGraphFrame({
@@ -158,7 +90,6 @@ export function renderGraphFrame({
   selectedEdgeId,
   selectedEdgeData,
   selectedNodeId,
-  selectedNodeData,
   lastRenderedStructureSignature,
   getDisplayTimeMs,
   computeEdgeRates,
@@ -198,7 +129,6 @@ export function renderGraphFrame({
   let nextSelectedEdgeId = selectedEdgeId;
   let nextSelectedEdgeData = selectedEdgeData;
   let nextSelectedNodeId = selectedNodeId;
-  let nextSelectedNodeData = selectedNodeData;
   let nextStructureSignature = lastRenderedStructureSignature;
   let nextLastRenderedNodes = [];
   let nextLastRenderedEdges = [];
@@ -253,20 +183,16 @@ export function renderGraphFrame({
       edges = edges.filter(
         (edge) => activeNodeIds.has(edge.source) && activeNodeIds.has(edge.target)
       );
-      if (nextSelectedNodeId && !nodes.find((node) => node.id === nextSelectedNodeId)) {
-        nextSelectedNodeId = null;
-        nextSelectedNodeData = null;
-      }
     }
 
     if (dagSearchQuery) {
       const searchResult = filterGraphByQuery(nodes, edges, dagSearchQuery);
       nodes = searchResult.nodes;
       edges = searchResult.edges;
-      if (nextSelectedNodeId && !nodes.find((node) => node.id === nextSelectedNodeId)) {
-        nextSelectedNodeId = null;
-        nextSelectedNodeData = null;
-      }
+    }
+
+    if (nextSelectedNodeId && !nodes.some((node) => node.id === nextSelectedNodeId)) {
+      nextSelectedNodeId = null;
     }
 
     const dataEdgeIds = new Set(edges.map((edge) => edge.id));
@@ -323,15 +249,7 @@ export function renderGraphFrame({
     nextLastRenderedSampleSeconds = sampleSeconds;
     nextLastGraph = dataGraphResolved;
 
-    dagEmpty.classList.toggle("hidden", edges.length > 0);
-    if (!edges.length) {
-      nextSelectedEdgeId = null;
-      nextSelectedEdgeData = null;
-    }
-    if (!nodes.length) {
-      nextSelectedNodeId = null;
-      nextSelectedNodeData = null;
-    }
+    dagEmpty.classList.toggle("hidden", nodes.length > 0);
 
     const hasRenderedDagDom =
       dagNodes.childElementCount > 0 ||
@@ -340,28 +258,20 @@ export function renderGraphFrame({
     if (structureSignature === nextStructureSignature && hasRenderedDagDom) {
       renderMode = "reuse";
       updateTopologyForHover(displayTimeMs);
-      const synced = syncSelectionDetails({
+      nextSelectedEdgeData = renderSelectionDetails({
         nodes,
         edges,
         controlEdges,
-        showControlChannels,
         selectedEdgeId: nextSelectedEdgeId,
-        selectedEdgeData: nextSelectedEdgeData,
         selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
         renderEdgeDetails,
         renderNodeDetails,
         renderSelectionNone,
       });
-      nextSelectedEdgeId = synced.selectedEdgeId;
-      nextSelectedEdgeData = synced.selectedEdgeData;
-      nextSelectedNodeId = synced.selectedNodeId;
-      nextSelectedNodeData = synced.selectedNodeData;
       return {
         selectedEdgeId: nextSelectedEdgeId,
         selectedEdgeData: nextSelectedEdgeData,
         selectedNodeId: nextSelectedNodeId,
-        selectedNodeData: nextSelectedNodeData,
         lastRenderedStructureSignature: nextStructureSignature,
         lastRenderedNodes: nextLastRenderedNodes,
         lastRenderedEdges: nextLastRenderedEdges,
@@ -411,7 +321,8 @@ export function renderGraphFrame({
     ensureDagEdgeDefs();
 
     const nodeMap = new Map(nodes.map((node) => [node.id, node]));
-    const focusSets = buildFocusSets(edges);
+    const focusSets =
+      nextSelectedNodeId || nextSelectedEdgeId ? buildFocusSets(edges) : null;
     const columnWidth = layout.columnWidth ?? NODE_WIDTH;
     const nodeTraffic = new Map(nodes.map((node) => [node.id, 0]));
     const nodeErrors = new Map(nodes.map((node) => [node.id, 0]));
@@ -500,23 +411,16 @@ export function renderGraphFrame({
       renderPipelineDagNavigation(nodeMap, pipelineNavAnchors, pipelineNavLayout);
     }
 
-    const synced = syncSelectionDetails({
+    nextSelectedEdgeData = renderSelectionDetails({
       nodes,
       edges,
       controlEdges,
-      showControlChannels,
       selectedEdgeId: nextSelectedEdgeId,
-      selectedEdgeData: nextSelectedEdgeData,
       selectedNodeId: nextSelectedNodeId,
-      selectedNodeData: nextSelectedNodeData,
       renderEdgeDetails,
       renderNodeDetails,
       renderSelectionNone,
     });
-    nextSelectedEdgeId = synced.selectedEdgeId;
-    nextSelectedEdgeData = synced.selectedEdgeData;
-    nextSelectedNodeId = synced.selectedNodeId;
-    nextSelectedNodeData = synced.selectedNodeData;
   } finally {
     perfEnd("renderGraph", perfMs, {
       mode: renderMode,
@@ -530,7 +434,6 @@ export function renderGraphFrame({
     selectedEdgeId: nextSelectedEdgeId,
     selectedEdgeData: nextSelectedEdgeData,
     selectedNodeId: nextSelectedNodeId,
-    selectedNodeData: nextSelectedNodeData,
     lastRenderedStructureSignature: nextStructureSignature,
     lastRenderedNodes: nextLastRenderedNodes,
     lastRenderedEdges: nextLastRenderedEdges,
