@@ -215,6 +215,7 @@ mod tests {
     /// Guarantees: capture precedes release and retains only the first unexpected body.
     #[tokio::test]
     async fn holds_ack_and_bounds_overflow() -> Result<()> {
+        otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
         let server = Service::Hold.start(1).await?;
         let client = reqwest::Client::new();
         let request = |body| {
