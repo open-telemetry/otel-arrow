@@ -557,6 +557,34 @@ fn build_yaml_diff_marks_line_changes() {
     assert!(diff.contains("+ b: 3"));
 }
 
+/// Scenario: a channel metric set has more attributes than a table cell can show.
+/// Guarantees: the label keeps those that identify the pipeline, the core, the
+/// instance, the channel and the node of the data point.
+#[test]
+fn metric_set_label_shows_identifying_attributes() {
+    let metric_set: telemetry::MetricSet = serde_json::from_value(serde_json::json!({
+        "name": "channel.sender",
+        "attributes": {
+            "channel.id": { "String": "hyperedge:1" },
+            "channel.impl": { "String": "internal" },
+            "channel.kind": { "String": "pdata" },
+            "core.id": { "UInt": 2 },
+            "pipeline.id": { "String": "ingest" },
+            "pipeline.uid": { "String": "uid-1" },
+            "pipeline_instance.deployment_generation": { "UInt": 1 }
+        },
+        "data_point_attributes": { "node.id": { "String": "gen" } },
+        "metrics": { "messages": 1 }
+    }))
+    .expect("metric set");
+
+    assert_eq!(
+        metric_set_label(&metric_set),
+        "channel.sender [channel.id=hyperedge:1 core.id=2 pipeline.id=ingest \
+         pipeline_instance.deployment_generation=1 node.id=gen]"
+    );
+}
+
 /// Scenario: a group has two pipelines that report the same metric set on the same core
 /// and in the same generation.
 /// Guarantees: each row names its pipeline, so the two rows can be told apart.

@@ -199,7 +199,6 @@ const ENTITY_ID_ATTRIBUTES: &[&str] = &[
     "deployment.generation",
     "pipeline_instance.deployment_generation",
     "node.id",
-    "node.port",
     "channel.id",
     "flow.id",
     "extension.id",

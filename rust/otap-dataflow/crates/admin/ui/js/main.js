@@ -38,6 +38,7 @@
   import {
     computeEdgeRates as computeEdgeRatesFromSeries,
     getChannelPoint as getChannelPointFromSeries,
+    getNodeEndpointEdges,
     getPointAtTime as getPointAtTimeFromSeries,
     getSeriesWindow as getSeriesWindowFromRange,
     summarizeChannelReceiverMetrics,
@@ -2787,22 +2788,20 @@
   }
 
   function buildNodeSummary(nodeId) {
-    const edges = lastGraph?.edges || [];
+    const { outgoing, incoming } = getNodeEndpointEdges(lastGraph?.edges, nodeId);
     if (lastEdgeRates && lastEdgeRates.size) {
       let inRate = 0;
       let outRate = 0;
       let errorRate = 0;
-      edges.forEach((edge) => {
+      outgoing.forEach((edge) => {
         const rates = lastEdgeRates.get(edge.id);
-        if (!rates) return;
-        if (edge.source === nodeId) {
-          outRate += rates.sendRate || 0;
-          errorRate += rates.sendErrorRate || 0;
-        }
-        if (edge.target === nodeId) {
-          inRate += rates.recvRate || 0;
-          errorRate += rates.recvErrorRate || 0;
-        }
+        outRate += rates?.sendRate || 0;
+        errorRate += rates?.sendErrorRate || 0;
+      });
+      incoming.forEach((edge) => {
+        const rates = lastEdgeRates.get(edge.id);
+        inRate += rates?.recvRate || 0;
+        errorRate += rates?.recvErrorRate || 0;
       });
       return {
         inRate,
@@ -2816,20 +2815,13 @@
     let inCount = 0;
     let outCount = 0;
     let outErrors = 0;
-    edges.forEach((edge) => {
-      if (edge.source === nodeId) {
-        const senderMetrics = summarizeChannelSenderMetrics(
-          edge.data.sender?.metrics || []
-        );
-        outCount += senderMetrics.send;
-        outErrors += senderMetrics.sendErrorFull + senderMetrics.sendErrorClosed;
-      }
-      if (edge.target === nodeId) {
-        const receiverMetrics = summarizeChannelReceiverMetrics(
-          edge.data.receiver?.metrics || []
-        );
-        inCount += receiverMetrics.recv;
-      }
+    outgoing.forEach((edge) => {
+      const senderMetrics = summarizeChannelSenderMetrics(edge.data.sender?.metrics || []);
+      outCount += senderMetrics.send;
+      outErrors += senderMetrics.sendErrorFull + senderMetrics.sendErrorClosed;
+    });
+    incoming.forEach((edge) => {
+      inCount += summarizeChannelReceiverMetrics(edge.data.receiver?.metrics || []).recv;
     });
     return {
       inRate: calcRate(inCount, lastSampleSeconds),
@@ -2838,6 +2830,11 @@
       inCount,
       outCount,
     };
+  }
+
+  function getNodeKind(nodeId) {
+    const node = (lastDataGraph?.nodes || []).find((item) => item.id === nodeId);
+    return node?.attrs?.["node.kind"] || "";
   }
 
   function calcRate(deltaValue, sampleSeconds) {
@@ -3192,6 +3189,7 @@
     renderNodeMetricTable,
     calcRate,
     buildNodeSummary,
+    getNodeKind,
     escapeHtml,
     setGlobalHover,
     destroyNodeCharts,
