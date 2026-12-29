@@ -3642,7 +3642,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3956,7 +3956,7 @@ checksum = "7faf4684e58845f735514afb09ff7404ab7c26faf9f4d84dbc783a691256ee07"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5769,7 +5769,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6221,9 +6221,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f95e1a9107878bef32cfbe2e5e084584db832c9616df9981adc4673f9fb1c853"
+checksum = "80838aff27ae31537a5f7ace71cb4e1e775b204e47ecedda689430cf71064a7e"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -6233,9 +6233,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "703ee17477c86501627e83492895c06ab6fc2c55a319bb2fbc582ccae739ba67"
+checksum = "ea04e294f96ee1e769da75b406c09876fa8d1308b92783ec41de0f0ad0bff3b5"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -6270,15 +6270,16 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5e9a9aa533b2f4106ac1ac45e168bb452325eb9e918d57335444f60bef34ffc"
+checksum = "219eef5af57a0a471a9d9ceb284210ecf6ad22136f65c6c856d28aeff8b57b84"
 dependencies = [
  "derive_more",
  "form_urlencoded",
  "http",
  "jiff 0.2.46",
  "k8s-openapi",
+ "percent-encoding",
  "schemars 1.2.3",
  "serde",
  "serde-value",
@@ -6288,9 +6289,9 @@ dependencies = [
 
 [[package]]
 name = "kube-derive"
-version = "5.2.0"
+version = "5.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cedc991dbe7757a646098dead35e070e13ce66e2996b02162ac7f97eb97f4d6e"
+checksum = "7e69d550b771dde254bc203cf5292fd0193f00abb4c325b37230d317b21a53af"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
@@ -7688,6 +7689,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "otel-arrow-dfe-conformance"
+version = "0.71.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "include_dir",
+ "minijinja",
+ "otel-arrow-dfe-admin-api",
+ "otel-arrow-dfe-conformance-model",
+ "otel-arrow-dfe-contrib-extensions",
+ "otel-arrow-dfe-contrib-nodes",
+ "otel-arrow-dfe-otap",
+ "otel-arrow-dfe-pdata",
+ "otel-arrow-dfe-test-tls-certs",
+ "otel-arrow-dfe-validation",
+ "otel-arrow-dfe-wasm-host",
+ "parquet",
+ "prost 0.14.6",
+ "rdkafka",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "wat",
+ "wiremock",
+]
+
+[[package]]
+name = "otel-arrow-dfe-conformance-model"
+version = "0.71.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "otel-arrow-dfe-contrib-extensions"
 version = "0.71.0"
 dependencies = [
@@ -8502,11 +8546,13 @@ dependencies = [
 name = "otel-arrow-dfe-validation"
 version = "0.71.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "bytes",
  "humantime-serde",
  "linkme",
  "minijinja",
+ "nix 0.32.0",
  "otel-arrow-dfe-admin-api",
  "otel-arrow-dfe-config",
  "otel-arrow-dfe-contrib-extensions",
@@ -9543,7 +9589,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10133,7 +10179,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10216,7 +10262,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -11208,7 +11254,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12931,7 +12977,7 @@ dependencies = [
 [[package]]
 name = "weaver_common"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "flate2",
  "gix",
@@ -12952,19 +12998,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "weaver_diff"
-version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
-dependencies = [
- "serde_json",
- "similar",
- "walkdir",
-]
-
-[[package]]
 name = "weaver_forge"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "convert_case 0.12.0",
  "globset",
@@ -12989,7 +13025,6 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
  "weaver_common",
- "weaver_diff",
  "weaver_resolved_schema",
  "weaver_resolver",
  "weaver_semconv",
@@ -12998,7 +13033,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolved_schema"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "log",
  "schemars 1.2.3",
@@ -13012,7 +13047,7 @@ dependencies = [
 [[package]]
 name = "weaver_resolver"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "globset",
  "itertools 0.15.0",
@@ -13020,14 +13055,12 @@ dependencies = [
  "lru",
  "miette",
  "rayon",
- "semver",
  "serde",
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
  "walkdir",
  "weaver_common",
- "weaver_diff",
  "weaver_resolved_schema",
  "weaver_semconv",
 ]
@@ -13035,7 +13068,7 @@ dependencies = [
 [[package]]
 name = "weaver_semconv"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "glob",
  "globset",
@@ -13051,7 +13084,6 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
- "ureq",
  "url",
  "weaver_common",
 ]
@@ -13059,7 +13091,7 @@ dependencies = [
 [[package]]
 name = "weaver_version"
 version = "0.30.0"
-source = "git+https://github.com/open-telemetry/weaver.git?rev=60806a54d217815a692616703117ac491dda83c0#60806a54d217815a692616703117ac491dda83c0"
+source = "git+https://github.com/open-telemetry/weaver.git?rev=525b019115b132e98b513b0b37ecb7296bbd645e#525b019115b132e98b513b0b37ecb7296bbd645e"
 dependencies = [
  "schemars 1.2.3",
  "semver",
@@ -13214,7 +13246,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13486,7 +13518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -13706,7 +13738,9 @@ version = "0.71.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "minijinja",
  "otel-arrow-dfe-component-inventory-syntax",
+ "otel-arrow-dfe-conformance-model",
  "otel-arrow-dfe-pdata-otlp-model",
  "proc-macro2",
  "prost-build 0.14.6",
@@ -13717,8 +13751,10 @@ dependencies = [
  "serde_yaml",
  "sha2 0.11.1",
  "syn 2.0.119",
+ "tempfile",
  "toml",
  "tonic-prost-build",
+ "url",
 ]
 
 [[package]]
