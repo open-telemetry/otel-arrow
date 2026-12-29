@@ -31,6 +31,7 @@ otel-arrow-dfe-telemetry-macros = { workspace = true }
 
 arrow = { workspace = true }
 prometheus-expfmt = { workspace = true, optional = true }
+prometheus-scrape-manager = { workspace = true, optional = true }
 async-trait.workspace = true
 base64.workspace = true
 blake3.workspace = true
@@ -123,7 +124,7 @@ topic = []
 host-metrics = []
 experimental-filelog = []
 journald = []
-prometheus = ["dep:prometheus-expfmt"]
+prometheus = ["dep:prometheus-expfmt", "dep:prometheus-scrape-manager"]
 syslog-cef = ["otel-arrow-dfe-pdata-codec/syslog-cef", "dep:socket2"]
 
 # Processors.

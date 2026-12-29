@@ -100,9 +100,12 @@ arrow-array = { version = "59.3" }
 arrow-cast = { version = "59.3" }
 arrow-ord = { version = "59.3" }
 arrow-select = { version = "59.3" }
-# prometheus-expfmt 0.3.0 pins Arrow 59 (prometheus/scrape.rs#112) and exposes
-# arrow_array::RecordBatch in its public API; align versions when upgrading Arrow.
+# prometheus-expfmt and prometheus-scrape-manager 0.3.0 pin Arrow 59
+# (prometheus/scrape.rs#112) and expose arrow_array::RecordBatch in their public
+# APIs; align versions when upgrading Arrow. Keep default-features off on
+# prometheus-scrape-manager so it stays crypto-provider neutral (no aws-lc-rs).
 prometheus-expfmt = { version = "0.3.0", default-features = false, features = ["arrow"] }
+prometheus-scrape-manager = { version = "0.3.0", default-features = false, features = ["arrow"] }
 wasmtime = { version = "48.0.11", default-features = false, features = ["runtime", "component-model", "component-model-async", "cranelift", "std"] }
 wasmtime-wasi = { version = "48.0.11", default-features = false, features = ["p3"] }
 wat = "1.262.0"

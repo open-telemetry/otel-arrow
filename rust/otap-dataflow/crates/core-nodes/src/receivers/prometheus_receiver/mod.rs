@@ -1,12 +1,11 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prometheus scrape receiver backed by `prometheus_expfmt::arrow::ArrowDecoder`.
+//! Prometheus scrape receiver backed by `prometheus_scrape_manager::scrape::ScrapeManager`.
 //!
 //! Scrapes configured HTTP `/metrics` endpoints (static URLs and optional headless DNS service
-//! endpoints) in a one-core source pipeline and decodes Prometheus text (`0.0.4` / `1.0.0`),
-//! OpenMetrics (`1.0.0` / `2.0.0`), and Prometheus protobuf payloads directly into OTAP Arrow
-//! record batches on the core's local runtime without intermediate protobuf materialization.
+//! endpoints) in a one-core source pipeline using bounded body/decoder pools and cooperative
+//! decoding into OTAP Arrow record batches without intermediate protobuf materialization.
 
 otel_arrow_dfe_telemetry::otel_component_scope!(
     urn = PROMETHEUS_RECEIVER_URN,
@@ -37,18 +36,25 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry_macros::metric_set;
-use prometheus_expfmt::arrow::{ArrowDecoder, DecodeOptions, OtapMetricRecords};
+use prometheus_expfmt::arrow::OtapMetricRecords;
 use prometheus_expfmt::format::{
     DEFAULT_SCRAPE_PROTOCOLS, EscapingScheme, ResolvedScrapeFormat, ScrapeFormatWarning,
     ScrapeProtocol, accept_header, resolve_scrape_format,
 };
+use prometheus_scrape_manager::scrape::{
+    ArrowScrapeSink, BodyBufferPool, FetchedScrape, SchedulingMode, ScrapeConfig, ScrapeControl,
+    ScrapeError, ScrapeManager, ScrapeReport, ScrapeTarget, TargetFetcher,
+    format_scrape_timeout_seconds,
+};
 use reqwest::Url;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant as StdInstant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use tokio::net::lookup_host;
 use tokio::time::{Instant, sleep_until};
 
@@ -91,7 +97,7 @@ pub struct PrometheusReceiverMetrics {
 // https://github.com/prometheus/scrape.rs/issues/36 lands.
 /// Discovers and resolves configured static and DNS scrape target URLs.
 ///
-/// Kept separate from [`TargetScraper`] so future shared work coordination can supply per-core
+/// Kept separate from [`ScrapeManager`] so future shared work coordination can supply per-core
 /// receiver instances with assigned targets while reusing the local scrape and decode path.
 struct TargetDiscovery {
     static_urls: Vec<Url>,
@@ -228,9 +234,21 @@ impl PrometheusReceiver {
     }
 }
 
-fn elapsed_nanos(start: StdInstant) -> f64 {
-    start.elapsed().as_secs_f64() * 1e9
+#[derive(Default)]
+struct ScrapeAttemptState {
+    fetch_logged_error: bool,
+    admitted: bool,
+    send_failed: bool,
 }
+
+struct SharedReceiverState {
+    metrics: Option<MetricSet<PrometheusReceiverMetrics>>,
+    attempts: HashMap<Url, ScrapeAttemptState>,
+    admitted_scrapes: usize,
+    drain_deadline: Option<StdInstant>,
+}
+
+const SCRAPE_TIMEOUT_HEADER: &str = "X-Prometheus-Scrape-Timeout-Seconds";
 
 fn current_timestamp_ms() -> i64 {
     SystemTime::now()
@@ -537,102 +555,149 @@ fn override_time_unix_nano(
     })
 }
 
-/// Local HTTP scraper and `ArrowDecoder` state for assigned targets.
-struct TargetScraper {
-    client: reqwest::Client,
-    job_name: String,
-    accept_header: String,
-    honor_timestamps: bool,
-    max_data_points_per_batch: usize,
-    start_timestamp_ns: i64,
-    decoder: ArrowDecoder,
+fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> ScrapeError {
+    if err.is_timeout() {
+        ScrapeError::TimedOut { timeout }
+    } else {
+        ScrapeError::from(err)
+    }
 }
 
-impl TargetScraper {
-    fn new(config: &Config, receiver_id: NodeId) -> Result<Self, Error> {
+/// Local HTTP [`TargetFetcher`] reusing `prometheus-scrape-manager`'s [`BodyBufferPool`] while
+/// preserving `prometheus-expfmt` format negotiation, OpenMetrics 2.0 support, fallback warnings,
+/// and typed semconv error events.
+// TODO(bwplotka): Replace with `prometheus_scrape_manager::scrape::ReqwestFetcher` once
+// https://github.com/prometheus/scrape.rs/pull/124 (plus an OpenMetrics 2.0 toggle) ships in a
+// published `prometheus-scrape-manager` release.
+struct OtelTargetFetcher {
+    client: reqwest::Client,
+    accept_header: HeaderValue,
+    timeout_header: HeaderValue,
+    scrape_timeout: Duration,
+    max_body_bytes: usize,
+    state: Rc<RefCell<SharedReceiverState>>,
+}
+
+impl OtelTargetFetcher {
+    fn new(
+        config: &Config,
+        scrape_config: &ScrapeConfig,
+        state: Rc<RefCell<SharedReceiverState>>,
+        receiver_id: &NodeId,
+    ) -> Result<Self, Error> {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+        let config_err = |msg: String| Error::ReceiverError {
+            receiver: receiver_id.clone(),
+            kind: ReceiverErrorKind::Configuration,
+            error: msg,
+            source_detail: String::new(),
+        };
         let client = reqwest::Client::builder()
-            .timeout(config.scrape_timeout)
             .build()
-            .map_err(|err| Error::ReceiverError {
-                receiver: receiver_id,
-                kind: ReceiverErrorKind::Configuration,
-                error: format!("failed to build HTTP scrape client: {err}"),
-                source_detail: String::new(),
-            })?;
-        // Subtract 1s from scraper creation time so the first scrape at `initial_delay = 0s`
-        // strictly satisfies `start_time_unix_nano < time_unix_nano` on cumulative metrics.
-        let start_timestamp_ns = current_timestamp_ms()
-            .saturating_sub(1_000)
-            .saturating_mul(1_000_000);
+            .map_err(|err| config_err(format!("failed to build HTTP scrape client: {err}")))?;
+        let accept_header = HeaderValue::from_str(&build_accept_header(config.enable_open_metrics))
+            .map_err(|err| config_err(format!("invalid Accept header: {err}")))?;
+        let timeout_header =
+            HeaderValue::from_str(&format_scrape_timeout_seconds(config.scrape_timeout))
+                .map_err(|err| config_err(format!("invalid scrape timeout header: {err}")))?;
         Ok(Self {
             client,
-            job_name: config.job_name.clone(),
-            accept_header: build_accept_header(config.enable_open_metrics),
-            honor_timestamps: config.honor_timestamps,
-            max_data_points_per_batch: config.max_data_points_per_batch,
-            start_timestamp_ns,
-            decoder: ArrowDecoder::new(),
+            accept_header,
+            timeout_header,
+            scrape_timeout: config.scrape_timeout,
+            max_body_bytes: scrape_config.max_body_bytes,
+            state,
         })
     }
 
-    async fn scrape_target(
-        &mut self,
-        target_url: &Url,
-        ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
-        effect_handler: &local::EffectHandler<OtapPdata>,
-        metrics: &mut Option<MetricSet<PrometheusReceiverMetrics>>,
-    ) -> ControlFlow<Result<TerminalState, Error>> {
-        let started = StdInstant::now();
-        if let Some(metrics) = metrics.as_mut() {
-            metrics.scrapes_started.add(1);
+    fn record_fetch_error(&self, target_url: &Url) {
+        let mut state = self.state.borrow_mut();
+        let _ = state.attempts.insert(
+            target_url.clone(),
+            ScrapeAttemptState {
+                fetch_logged_error: true,
+                admitted: false,
+                send_failed: false,
+            },
+        );
+    }
+
+    fn fail_http_error(&self, target_url: &Url, target_id: &str, err: ScrapeError) -> ScrapeError {
+        self.record_fetch_error(target_url);
+        otel_warn!(
+            "prometheus_receiver.http_error",
+            target = target_id,
+            error = err.to_string(),
+            message = "HTTP scrape request failed"
+        );
+        err
+    }
+
+    fn fail_body_error(&self, target_url: &Url, target_id: &str, err: ScrapeError) -> ScrapeError {
+        self.record_fetch_error(target_url);
+        otel_warn!(
+            "prometheus_receiver.body_error",
+            target = target_id,
+            error = err.to_string(),
+            message = "failed to read scrape response body"
+        );
+        err
+    }
+}
+
+impl TargetFetcher for OtelTargetFetcher {
+    async fn fetch(
+        &self,
+        target: &ScrapeTarget,
+        pool: &BodyBufferPool,
+    ) -> Result<FetchedScrape, ScrapeError> {
+        let target_url = target.url();
+        let target_id = target_instance_id(target_url);
+        let started = Instant::now();
+        let scrape_timestamp_ms = current_timestamp_ms();
+        let timeout = self.scrape_timeout;
+
+        {
+            let mut state = self.state.borrow_mut();
+            if let Some(metrics) = state.metrics.as_mut() {
+                metrics.scrapes_started.add(1);
+            }
+            let _ = state
+                .attempts
+                .insert(target_url.clone(), ScrapeAttemptState::default());
         }
 
-        // TODO(bwplotka): Delegate single-target HTTP fetch, compression negotiation, and scrape
-        // headers to scrape.rs once https://github.com/prometheus/scrape.rs/issues/36 lands.
-        let send_res = match poll_with_control(
-            self.client
-                .get(target_url.clone())
-                .header(ACCEPT, self.accept_header.as_str())
-                .send(),
-            ctrl_msg_recv,
-            effect_handler,
-            metrics,
-        )
-        .await
-        {
-            ControlFlow::Continue(res) => res,
-            ControlFlow::Break(exit) => return ControlFlow::Break(exit),
-        };
-        let response = match send_res {
-            Ok(resp) => resp,
-            Err(err) => {
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics.scrapes_failed.add(1);
-                    metrics.scrape_duration_ns.record(elapsed_nanos(started));
-                }
-                otel_warn!(
-                    "prometheus_receiver.http_error",
-                    target = target_url.as_str(),
-                    error = err.to_string(),
-                    message = "HTTP scrape request failed"
-                );
-                return ControlFlow::Continue(());
+        let req = self
+            .client
+            .get(target_url.clone())
+            .header(ACCEPT, self.accept_header.clone())
+            .header(SCRAPE_TIMEOUT_HEADER, self.timeout_header.clone());
+
+        let mut response = match tokio::time::timeout(timeout, req.send()).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                let err = map_reqwest_error(err, timeout);
+                return Err(self.fail_http_error(target_url, target_id.as_str(), err));
+            }
+            Err(_) => {
+                return Err(self.fail_http_error(
+                    target_url,
+                    target_id.as_str(),
+                    ScrapeError::TimedOut { timeout },
+                ));
             }
         };
 
         if !response.status().is_success() {
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.scrapes_failed.add(1);
-                metrics.scrape_duration_ns.record(elapsed_nanos(started));
-            }
+            let status = response.status().as_u16();
+            self.record_fetch_error(target_url);
             otel_warn!(
                 "prometheus_receiver.bad_status",
-                target = target_url.as_str(),
-                status = response.status().as_u16(),
+                target = target_id.as_str(),
+                status = status,
                 message = "target returned non-2xx HTTP status"
             );
-            return ControlFlow::Continue(());
+            return Err(ScrapeError::UnexpectedStatus { status });
         }
 
         let resolved = resolve_response_format(
@@ -644,160 +709,206 @@ impl TargetScraper {
         if let Some(warning) = resolved.warning {
             otel_warn!(
                 "prometheus_receiver.content_type_fallback",
-                target = target_instance_id(target_url),
+                target = target_id.as_str(),
                 warning = scrape_format_warning_category(&warning),
                 message = "falling back to Prometheus text 0.0.4 after Content-Type warning"
             );
         }
-        let format = resolved.format;
 
-        let body_res =
-            match poll_with_control(response.bytes(), ctrl_msg_recv, effect_handler, metrics).await
+        let header_elapsed = started.elapsed();
+        let remaining = timeout.saturating_sub(header_elapsed);
+        if remaining.is_zero() {
+            return Err(self.fail_body_error(
+                target_url,
+                target_id.as_str(),
+                ScrapeError::TimedOut { timeout },
+            ));
+        }
+
+        let cap_hint = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(256 * 1024);
+        // Acquire the pooled buffer outside `scrape_timeout` so pool backpressure does not time
+        // out healthy HTTP targets.
+        let mut body = pool.acquire(cap_hint).await;
+        let body_started = Instant::now();
+        let max_body_bytes = self.max_body_bytes;
+
+        let read_res = tokio::time::timeout(remaining, async {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|err| map_reqwest_error(err, timeout))?
             {
-                ControlFlow::Continue(res) => res,
-                ControlFlow::Break(exit) => return ControlFlow::Break(exit),
-            };
-        let body = match body_res {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics.scrapes_failed.add(1);
-                    metrics.scrape_duration_ns.record(elapsed_nanos(started));
+                if max_body_bytes > 0 && body.len().saturating_add(chunk.len()) > max_body_bytes {
+                    return Err(ScrapeError::BodyTooLarge {
+                        limit_bytes: max_body_bytes,
+                    });
                 }
+                body.extend_from_slice(&chunk);
+            }
+            Ok::<(), ScrapeError>(())
+        })
+        .await;
+
+        let err = match read_res {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(ScrapeError::TimedOut { timeout }),
+        };
+        if let Some(err) = err {
+            return Err(self.fail_body_error(target_url, target_id.as_str(), err));
+        }
+
+        let wire_bytes = body.len();
+        Ok(FetchedScrape {
+            body,
+            format: resolved.format,
+            scrape_timestamp_ms,
+            fetch_duration: header_elapsed.saturating_add(body_started.elapsed()),
+            wire_bytes,
+        })
+    }
+}
+
+struct ReceiverSink<'a> {
+    job_name: String,
+    honor_timestamps: bool,
+    start_timestamp_ns: i64,
+    effect_handler: &'a local::EffectHandler<OtapPdata>,
+    state: Rc<RefCell<SharedReceiverState>>,
+}
+
+impl ArrowScrapeSink for ReceiverSink<'_> {
+    async fn on_batch(
+        &self,
+        target: &ScrapeTarget,
+        scrape_timestamp_ms: i64,
+        records: OtapMetricRecords,
+    ) -> ControlFlow<()> {
+        let target_url = target.url();
+        {
+            let mut state = self.state.borrow_mut();
+            let draining = state.drain_deadline.is_some();
+            let attempt = state.attempts.entry(target_url.clone()).or_default();
+            if attempt.send_failed || (draining && !attempt.admitted) {
+                return ControlFlow::Continue(());
+            }
+            if !attempt.admitted {
+                attempt.admitted = true;
+                state.admitted_scrapes += 1;
+            }
+            if let Some(metrics) = state.metrics.as_mut() {
+                metrics
+                    .data_points_decoded
+                    .add(records.num_data_points() as u64);
+            }
+        }
+
+        let resource_transform = build_target_resource_transform(&self.job_name, target_url);
+        let otap = match records_to_otap_with_resource(
+            &records,
+            self.honor_timestamps,
+            scrape_timestamp_ms,
+            Some(self.start_timestamp_ns),
+            Some(&resource_transform),
+        ) {
+            Ok(otap) => otap,
+            Err(err) => {
+                let mut state = self.state.borrow_mut();
+                if let Some(metrics) = state.metrics.as_mut() {
+                    metrics.send_failures.add(1);
+                }
+                state
+                    .attempts
+                    .entry(target_url.clone())
+                    .or_default()
+                    .send_failed = true;
                 otel_warn!(
-                    "prometheus_receiver.body_error",
-                    target = target_url.as_str(),
+                    "prometheus_receiver.otap_conversion_error",
                     error = err.to_string(),
-                    message = "failed to read scrape response body"
+                    message = "failed to convert decoded Arrow batch into OtapArrowRecords"
                 );
                 return ControlFlow::Continue(());
             }
         };
 
-        let scrape_timestamp_ms = current_timestamp_ms();
-        let decode_opts = DecodeOptions::new()
-            .with_timestamp_ms(scrape_timestamp_ms)
-            .with_max_data_points_per_batch(self.max_data_points_per_batch);
-        let resource_transform = build_target_resource_transform(&self.job_name, target_url);
+        let pdata = OtapPdata::new(Context::default(), otap.into());
+        let send_result = match self.effect_handler.try_send_message_with_source_node(pdata) {
+            Ok(()) => Ok(()),
+            Err(TypedError::ChannelSendError(SendError::Full(pdata))) => {
+                // Downstream consumers run on the same single-threaded `LocalSet`, so awaiting
+                // capacity lets them poll while the outer `tokio::select!` continues servicing
+                // control messages and enforcing any active drain deadline.
+                self.effect_handler
+                    .send_message_with_source_node(pdata)
+                    .await
+            }
+            Err(other) => Err(other),
+        };
 
-        let mut scrape_ok = true;
-        let mut drain_deadline: Option<StdInstant> = None;
-
-        // TODO(bwplotka): Switch to cooperative incremental decoding so large payloads yield to
-        // the local runtime once https://github.com/prometheus/scrape.rs/issues/27 lands.
-        if self.max_data_points_per_batch == 0 {
-            match self.decoder.decode(body.as_ref(), &format, &decode_opts) {
-                Ok(records) => {
-                    if let Some(metrics) = metrics.as_mut() {
-                        metrics
-                            .data_points_decoded
-                            .add(records.num_data_points() as u64);
-                    }
-                    if !records.is_empty() {
-                        match send_decoded_records(
-                            &records,
-                            self.honor_timestamps,
-                            scrape_timestamp_ms,
-                            Some(self.start_timestamp_ns),
-                            Some(&resource_transform),
-                            &mut drain_deadline,
-                            ctrl_msg_recv,
-                            effect_handler,
-                            metrics,
-                        )
-                        .await
-                        {
-                            SendOutcome::Sent => {}
-                            SendOutcome::Failed => {
-                                scrape_ok = false;
-                            }
-                            SendOutcome::DrainTimedOut(deadline) => {
-                                scrape_ok = false;
-                                drain_deadline = Some(deadline);
-                            }
-                            SendOutcome::Exit(exit) => return ControlFlow::Break(exit),
-                        }
-                    }
-                }
-                Err(err) => {
-                    scrape_ok = false;
-                    otel_warn!(
-                        "prometheus_receiver.decode_error",
-                        target = target_url.as_str(),
-                        error = err.to_string(),
-                        message = "failed to decode exposition payload"
-                    );
+        let mut state = self.state.borrow_mut();
+        match send_result {
+            Ok(()) => {
+                if let Some(metrics) = state.metrics.as_mut() {
+                    metrics.batches_sent.add(1);
                 }
             }
-        } else {
-            for chunk_res in self
-                .decoder
-                .decode_stream(body.as_ref(), &format, &decode_opts)
-            {
-                match chunk_res {
-                    Ok(records) => {
-                        if let Some(metrics) = metrics.as_mut() {
-                            metrics
-                                .data_points_decoded
-                                .add(records.num_data_points() as u64);
-                        }
-                        if !records.is_empty() {
-                            match send_decoded_records(
-                                &records,
-                                self.honor_timestamps,
-                                scrape_timestamp_ms,
-                                Some(self.start_timestamp_ns),
-                                Some(&resource_transform),
-                                &mut drain_deadline,
-                                ctrl_msg_recv,
-                                effect_handler,
-                                metrics,
-                            )
-                            .await
-                            {
-                                SendOutcome::Sent => {}
-                                SendOutcome::Failed => {
-                                    scrape_ok = false;
-                                    break;
-                                }
-                                SendOutcome::DrainTimedOut(deadline) => {
-                                    scrape_ok = false;
-                                    drain_deadline = Some(deadline);
-                                    break;
-                                }
-                                SendOutcome::Exit(exit) => return ControlFlow::Break(exit),
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        scrape_ok = false;
-                        otel_warn!(
-                            "prometheus_receiver.decode_error",
-                            target = target_url.as_str(),
-                            error = err.to_string(),
-                            message = "failed to decode streaming exposition chunk"
-                        );
-                        break;
-                    }
+            Err(err) => {
+                if let Some(metrics) = state.metrics.as_mut() {
+                    metrics.send_failures.add(1);
                 }
+                state
+                    .attempts
+                    .entry(target_url.clone())
+                    .or_default()
+                    .send_failed = true;
+                otel_warn!(
+                    "prometheus_receiver.send_error",
+                    error = err.to_string(),
+                    message = "failed to send scraped metrics batch downstream"
+                );
             }
         }
+        ControlFlow::Continue(())
+    }
 
-        if let Some(metrics) = metrics.as_mut() {
-            if scrape_ok {
+    async fn on_scrape_complete(
+        &self,
+        target: &ScrapeTarget,
+        report: ScrapeReport,
+    ) -> ControlFlow<()> {
+        let mut state = self.state.borrow_mut();
+        let attempt = state.attempts.remove(target.url()).unwrap_or_default();
+        if attempt.admitted {
+            state.admitted_scrapes = state.admitted_scrapes.saturating_sub(1);
+        }
+        if !report.up && !attempt.fetch_logged_error {
+            let target_id = target_instance_id(target.url());
+            otel_warn!(
+                "prometheus_receiver.decode_error",
+                target = target_id.as_str(),
+                error = report.error.unwrap_or_default(),
+                message = "failed to decode exposition payload"
+            );
+        }
+        if let Some(metrics) = state.metrics.as_mut() {
+            if report.up && !attempt.send_failed {
                 metrics.scrapes_completed.add(1);
             } else {
                 metrics.scrapes_failed.add(1);
             }
-            metrics.scrape_duration_ns.record(elapsed_nanos(started));
+            metrics
+                .scrape_duration_ns
+                .record(report.duration.as_secs_f64() * 1e9);
         }
-        if let Some(deadline) = drain_deadline {
-            if let Err(err) = effect_handler.notify_receiver_drained().await {
-                return ControlFlow::Break(Err(err));
-            }
-            return ControlFlow::Break(Ok(terminal_state(deadline, metrics)));
+        if state.drain_deadline.is_some() && state.admitted_scrapes == 0 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-        ControlFlow::Continue(())
     }
 }
 
@@ -871,173 +982,184 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
             mut metrics,
         } = *self;
 
-        let mut scraper = TargetScraper::new(&config, effect_handler.receiver_id())?;
-        let mut next_due = Instant::now() + config.initial_delay;
+        let receiver_id = effect_handler.receiver_id();
+        let has_dns = !discovery.dns_sd_targets.is_empty();
+        // When `dns_sd_targets` are configured, wait `initial_delay` before running the first
+        // lookup and then hand `Duration::ZERO` to `ScrapeManager` so the first scrape starts
+        // immediately after resolution.
+        let (initial_targets, manager_initial_delay) = if has_dns {
+            if !config.initial_delay.is_zero()
+                && let ControlFlow::Break(exit) = poll_with_control(
+                    sleep_until(Instant::now() + config.initial_delay),
+                    &mut ctrl_msg_recv,
+                    &effect_handler,
+                    &mut metrics,
+                )
+                .await
+            {
+                return exit;
+            }
+            let urls = match poll_with_control(
+                discovery.resolve_targets(),
+                &mut ctrl_msg_recv,
+                &effect_handler,
+                &mut metrics,
+            )
+            .await
+            {
+                ControlFlow::Continue(urls) => urls,
+                ControlFlow::Break(exit) => return exit,
+            };
+            (
+                urls.into_iter().map(ScrapeTarget::new).collect(),
+                Duration::ZERO,
+            )
+        } else {
+            (
+                discovery
+                    .static_urls
+                    .iter()
+                    .cloned()
+                    .map(ScrapeTarget::new)
+                    .collect(),
+                config.initial_delay,
+            )
+        };
 
-        loop {
+        // Keep sequential cycle-tick cadence as the default to preserve immediate scrapes at
+        // `initial_delay` and backwards-compatible receiver behavior until concurrency options are
+        // exposed in `Config`.
+        let scrape_config = ScrapeConfig::new(config.job_name.clone())
+            .with_scrape_interval(config.scrape_interval)
+            .with_scrape_timeout(config.scrape_timeout)
+            .with_initial_delay(manager_initial_delay)
+            .with_scheduling(SchedulingMode::sequential())
+            .with_enable_open_metrics(config.enable_open_metrics)
+            .with_max_data_points_per_batch(config.max_data_points_per_batch);
+
+        let state = Rc::new(RefCell::new(SharedReceiverState {
+            metrics,
+            attempts: HashMap::new(),
+            admitted_scrapes: 0,
+            drain_deadline: None,
+        }));
+        let fetcher =
+            OtelTargetFetcher::new(&config, &scrape_config, Rc::clone(&state), &receiver_id)?;
+        let manager =
+            ScrapeManager::new(scrape_config, fetcher).map_err(|err| Error::ReceiverError {
+                receiver: receiver_id,
+                kind: ReceiverErrorKind::Configuration,
+                error: err.to_string(),
+                source_detail: String::new(),
+            })?;
+
+        // Subtract 1s from scraper creation time so the first scrape at `initial_delay = 0s`
+        // strictly satisfies `start_time_unix_nano < time_unix_nano` on cumulative metrics.
+        let start_timestamp_ns = current_timestamp_ms()
+            .saturating_sub(1_000)
+            .saturating_mul(1_000_000);
+        let sink = ReceiverSink {
+            job_name: config.job_name,
+            honor_timestamps: config.honor_timestamps,
+            start_timestamp_ns,
+            effect_handler: &effect_handler,
+            state: Rc::clone(&state),
+        };
+        let (scrape_ctrl, scrape_ctrl_rx) = ScrapeControl::channel();
+        let scrape_interval = config.scrape_interval;
+
+        let mut run_fut = Box::pin(manager.run_arrow(initial_targets, scrape_ctrl_rx, &sink));
+        let mut dns_done = !has_dns;
+        let mut dns_fut = Box::pin(async {
+            let mut next_refresh = Instant::now() + scrape_interval;
+            loop {
+                sleep_until(next_refresh).await;
+                let now = Instant::now();
+                let elapsed = now.saturating_duration_since(next_refresh);
+                let missed = elapsed.as_nanos() / scrape_interval.as_nanos() + 1;
+                next_refresh +=
+                    scrape_interval.saturating_mul(u32::try_from(missed).unwrap_or(u32::MAX));
+                if next_refresh <= now {
+                    next_refresh = now + scrape_interval;
+                }
+                let updated: Vec<ScrapeTarget> = discovery
+                    .resolve_targets()
+                    .await
+                    .into_iter()
+                    .map(ScrapeTarget::new)
+                    .collect();
+                if !scrape_ctrl.update_targets(updated) {
+                    break;
+                }
+            }
+        });
+
+        let exit_result = loop {
+            let active_drain = state.borrow().drain_deadline;
             tokio::select! {
                 biased;
 
+                () = async {
+                    if let Some(deadline) = active_drain {
+                        sleep_until(Instant::from_std(deadline)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if active_drain.is_some() => {
+                    break Ok((active_drain.expect("active_drain checked Some"), true));
+                }
+
                 msg = ctrl_msg_recv.recv() => {
-                    if let ControlFlow::Break(exit) =
-                        handle_control_msg(msg, &effect_handler, &mut metrics).await
-                    {
-                        return exit;
-                    }
-                }
-
-                _ = sleep_until(next_due) => {
-                    let now = Instant::now();
-                    let elapsed = now.saturating_duration_since(next_due);
-                    let missed_ticks = elapsed.as_nanos() / config.scrape_interval.as_nanos() + 1;
-                    let advance = config
-                        .scrape_interval
-                        .saturating_mul(u32::try_from(missed_ticks).unwrap_or(u32::MAX));
-                    next_due += advance;
-                    if next_due <= now {
-                        next_due = now + config.scrape_interval;
-                    }
-
-                    let targets = match poll_with_control(
-                        discovery.resolve_targets(),
-                        &mut ctrl_msg_recv,
-                        &effect_handler,
-                        &mut metrics,
-                    )
-                    .await
-                    {
-                        ControlFlow::Continue(targets) => targets,
-                        ControlFlow::Break(exit) => return exit,
-                    };
-                    for target_url in &targets {
-                        if let ControlFlow::Break(exit) = scraper
-                            .scrape_target(
-                                target_url,
-                                &mut ctrl_msg_recv,
-                                &effect_handler,
-                                &mut metrics,
-                            )
-                            .await
-                        {
-                            return exit;
-                        }
-                        tokio::task::consume_budget().await;
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum SendOutcome {
-    Sent,
-    Failed,
-    DrainTimedOut(StdInstant),
-    Exit(Result<TerminalState, Error>),
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_decoded_records(
-    records: &OtapMetricRecords,
-    honor_timestamps: bool,
-    scrape_timestamp_ms: i64,
-    default_start_timestamp_ns: Option<i64>,
-    resource_transform: Option<&AttributesTransform>,
-    drain_deadline: &mut Option<StdInstant>,
-    ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
-    effect_handler: &local::EffectHandler<OtapPdata>,
-    metrics: &mut Option<MetricSet<PrometheusReceiverMetrics>>,
-) -> SendOutcome {
-    if let Some(deadline) = *drain_deadline
-        && StdInstant::now() >= deadline
-    {
-        return SendOutcome::DrainTimedOut(deadline);
-    }
-    let otap = match records_to_otap_with_resource(
-        records,
-        honor_timestamps,
-        scrape_timestamp_ms,
-        default_start_timestamp_ns,
-        resource_transform,
-    ) {
-        Ok(otap) => otap,
-        Err(err) => {
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.send_failures.add(1);
-            }
-            otel_warn!(
-                "prometheus_receiver.otap_conversion_error",
-                error = err.to_string(),
-                message = "failed to convert decoded Arrow batch into OtapArrowRecords"
-            );
-            return SendOutcome::Failed;
-        }
-    };
-    let pdata = OtapPdata::new(Context::default(), otap.into());
-    let send_result = match effect_handler.try_send_message_with_source_node(pdata) {
-        Ok(()) => Ok(()),
-        Err(TypedError::ChannelSendError(SendError::Full(pdata))) => {
-            // NOTE: Downstream consumers run on the same single-threaded LocalSet, so when the
-            // channel fills during multi-chunk decoding we must await capacity to let them poll
-            // while still servicing control messages and respecting any active drain deadline.
-            let mut send = Box::pin(effect_handler.send_message_with_source_node(pdata));
-            loop {
-                tokio::select! {
-                    biased;
-
-                    _ = async {
-                        if let Some(deadline) = *drain_deadline {
-                            sleep_until(Instant::from_std(deadline)).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    }, if drain_deadline.is_some() => {
-                        let deadline = drain_deadline.expect("drain_deadline checked Some");
-                        return SendOutcome::DrainTimedOut(deadline);
-                    }
-
-                    msg = ctrl_msg_recv.recv() => {
-                        match msg {
-                            Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
-                                otel_info!("prometheus_receiver.drain_ingress");
-                                *drain_deadline = Some(
-                                    drain_deadline.map_or(deadline, |prev| prev.min(deadline)),
-                                );
-                            }
-                            other => {
-                                if let ControlFlow::Break(exit) =
-                                    handle_control_msg(other, effect_handler, metrics).await
-                                {
-                                    return SendOutcome::Exit(exit);
-                                }
+                    match msg {
+                        Ok(NodeControlMsg::CollectTelemetry { mut metrics_reporter }) => {
+                            let mut st = state.borrow_mut();
+                            if let Some(metrics) = st.metrics.as_mut() {
+                                let _ = metrics_reporter.report(metrics);
                             }
                         }
+                        Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
+                            otel_info!("prometheus_receiver.drain_ingress");
+                            let mut st = state.borrow_mut();
+                            let effective = st
+                                .drain_deadline
+                                .map_or(deadline, |prev| prev.min(deadline));
+                            st.drain_deadline = Some(effective);
+                            if st.admitted_scrapes == 0 {
+                                break Ok((effective, true));
+                            }
+                        }
+                        Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
+                            otel_info!("prometheus_receiver.shutdown");
+                            break Ok((deadline, false));
+                        }
+                        Err(err) => break Err(Error::ChannelRecvError(err)),
+                        Ok(_) => {}
                     }
+                }
 
-                    result = send.as_mut() => break result,
+                () = dns_fut.as_mut(), if !dns_done => {
+                    dns_done = true;
+                }
+
+                () = run_fut.as_mut() => {
+                    let drain = state.borrow().drain_deadline;
+                    break Ok((drain.unwrap_or_else(StdInstant::now), drain.is_some()));
                 }
             }
-        }
-        Err(other) => Err(other),
-    };
+        };
 
-    match send_result {
-        Ok(()) => {
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.batches_sent.add(1);
+        drop(run_fut);
+        drop(dns_fut);
+        drop(sink);
+
+        match exit_result {
+            Ok((deadline, notify_drained)) => {
+                if notify_drained {
+                    effect_handler.notify_receiver_drained().await?;
+                }
+                Ok(terminal_state(deadline, &state.borrow().metrics))
             }
-            SendOutcome::Sent
-        }
-        Err(err) => {
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.send_failures.add(1);
-            }
-            otel_warn!(
-                "prometheus_receiver.send_error",
-                error = err.to_string(),
-                message = "failed to send scraped metrics batch downstream"
-            );
-            SendOutcome::Failed
+            Err(err) => Err(err),
         }
     }
 }
@@ -1054,6 +1176,7 @@ mod tests {
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
     use otel_arrow_dfe_pdata::testing::round_trip::otap_to_otlp;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+    use prometheus_expfmt::arrow::{ArrowDecoder, DecodeOptions};
     use prometheus_expfmt::format::Format;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -2009,5 +2132,246 @@ mod tests {
         }
         assert!(saw_sum, "expected decoded Sum metric");
         assert!(saw_exp_hist, "expected decoded ExponentialHistogram metric");
+    }
+
+    /// Scenario: `PrometheusReceiver` scrapes an HTTP target returning OpenMetrics 2.0 via
+    /// `ScrapeManager` and `OtelTargetFetcher`.
+    /// Guarantees: the outgoing request carries `X-Prometheus-Scrape-Timeout-Seconds` and the
+    /// OpenMetrics 2.0 payload decodes end-to-end instead of falling back to text `0.0.4`.
+    #[test]
+    fn scrapes_openmetrics_2_0_and_sends_timeout_header_over_http() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = concat!(
+                "# TYPE om2_requests counter\n",
+                "om2_requests 9 st@1700000000\n",
+                "# EOF\n",
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+            let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/openmetrics-text; version=2.0.0; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_millis(5_500),
+                initial_delay: Duration::ZERO,
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                runtime_ctrl_rx: _runtime_ctrl_rx,
+            } = build_test_harness(4);
+
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            let raw_req = tokio::time::timeout(Duration::from_secs(2), req_rx)
+                .await
+                .expect("request arrives")
+                .expect("request channel open");
+            assert!(
+                raw_req
+                    .to_ascii_lowercase()
+                    .contains("x-prometheus-scrape-timeout-seconds: 5.5\r\n"),
+                "missing scrape timeout header in request:\n{raw_req}"
+            );
+
+            let mut pdata = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("OpenMetrics 2.0 batch arrives")
+                .expect("downstream channel open");
+            assert_eq!(pdata.num_items(), 1);
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(1),
+                    reason: "done".to_owned(),
+                })
+                .expect("send shutdown");
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver stops")
+                .expect("task joins")
+                .expect("clean exit");
+            let _ = server.await;
+        });
+    }
+
+    /// Scenario: `OtelTargetFetcher` receives a response body exceeding `max_body_bytes`.
+    /// Guarantees: it returns `ScrapeError::BodyTooLarge` and records `fetch_logged_error`.
+    #[test]
+    fn fetcher_rejects_oversized_response_body() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = "metric_name 12345678901234567890\n";
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let config = Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            };
+            let scrape_config = ScrapeConfig::new("test").with_max_body_bytes(16);
+            let state = Rc::new(RefCell::new(SharedReceiverState {
+                metrics: None,
+                attempts: HashMap::new(),
+                admitted_scrapes: 0,
+                drain_deadline: None,
+            }));
+            let node_id = NodeId {
+                index: 0,
+                name: "prometheus".into(),
+            };
+            let fetcher = OtelTargetFetcher::new(&config, &scrape_config, Rc::clone(&state), &node_id)
+                .expect("fetcher builds");
+            let pool = BodyBufferPool::new(std::num::NonZeroUsize::MIN, 1024);
+            let target =
+                ScrapeTarget::parse(&format!("http://{addr}/metrics")).expect("valid target");
+
+            let err = fetcher
+                .fetch(&target, &pool)
+                .await
+                .expect_err("oversized body must fail");
+            assert!(
+                matches!(err, ScrapeError::BodyTooLarge { limit_bytes: 16 }),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                state
+                    .borrow()
+                    .attempts
+                    .get(target.url())
+                    .is_some_and(|a| a.fetch_logged_error)
+            );
+            let _ = server.await;
+        });
+    }
+
+    /// Scenario: `DrainIngress` arrives while blocked on a full downstream channel that never
+    /// drains, and a separate receiver uses `dns_sd_targets` with a non-zero `initial_delay`.
+    /// Guarantees: the blocked receiver exits when the drain deadline expires and notifies
+    /// `ReceiverDrained`, while the `dns_sd_targets` receiver scrapes after `initial_delay`.
+    #[test]
+    fn exits_on_drain_deadline_and_scrapes_dns_sd_targets_after_initial_delay() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = concat!(
+                "# TYPE drain_metric_0 counter\ndrain_metric_0 1\n",
+                "# TYPE drain_metric_1 counter\ndrain_metric_1 2\n",
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                initial_delay: Duration::from_millis(20),
+                max_data_points_per_batch: 1,
+                dns_sd_targets: vec![addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                mut runtime_ctrl_rx,
+            } = build_test_harness(1);
+
+            let started = StdInstant::now();
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while out_rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                tokio::task::yield_now().await;
+            })
+            .await
+            .expect("first chunk fills downstream channel");
+            assert!(started.elapsed() >= Duration::from_millis(15));
+
+            ctrl_tx
+                .send(NodeControlMsg::DrainIngress {
+                    deadline: StdInstant::now() + Duration::from_millis(50),
+                    reason: "deadline expiry".to_owned(),
+                })
+                .expect("send drain ingress");
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver exits at drain deadline")
+                .expect("task joins")
+                .expect("clean exit on drain timeout");
+
+            let ctrl_event = tokio::time::timeout(Duration::from_secs(1), runtime_ctrl_rx.recv())
+                .await
+                .expect("runtime control message arrives")
+                .expect("runtime control channel open");
+            assert!(matches!(
+                ctrl_event,
+                RuntimeControlMsg::ReceiverDrained { .. }
+            ));
+            let _ = server.await;
+        });
     }
 }
