@@ -66,43 +66,21 @@ where
     let mut events = EventsRecordBatchBuilder::new();
     let mut links = LinksRecordBatchBuilder::new();
 
-    let mut total_span_count = 0;
-
-    // First, we traverse the view collecting the trace data into our RecordBatch builders.
-
     #[allow(clippy::explicit_counter_loop)]
     for resource_spans in traces_view.resources() {
-        if let Some(resource) = resource_spans.resource() {
+        let resource_start = curr_span_id;
+        let resource = resource_spans.resource();
+        if let Some(resource) = &resource {
             for kv in resource.attributes() {
                 resource_attrs.append_parent_id(&curr_resource_id);
                 append_attribute_value(&mut resource_attrs, &kv)?;
             }
         }
 
-        // Hoist Resource id, schema_url and dropped_attributes_count handling out of the loop over
-        // scope_spans.
-        {
-            let span_count: usize = resource_spans
-                .scopes()
-                .map(|scope| scope.spans().count())
-                .sum();
-            let resource_schema_url = resource_spans.schema_url();
-            let resource_dropped_attributes_count = resource_spans
-                .resource()
-                .map(|r| r.dropped_attributes_count())
-                .unwrap_or(0);
-            let resource = &mut spans.resource;
-            resource.append_id_n(curr_resource_id, span_count);
-            resource.append_schema_url_n(resource_schema_url, span_count);
-            resource
-                .append_dropped_attributes_count_n(resource_dropped_attributes_count, span_count);
-        }
-
         for scope_spans in resource_spans.scopes() {
-            let span_count = scope_spans.spans().count();
-            total_span_count += span_count;
-            spans.append_schema_url_n(scope_spans.schema_url(), span_count);
-            if let Some(scope) = scope_spans.scope() {
+            let scope_start = curr_span_id;
+            let scope = scope_spans.scope();
+            if let Some(scope) = &scope {
                 for kv in scope.attributes() {
                     scope_attrs.append_parent_id(&curr_scope_id);
                     append_attribute_value(&mut scope_attrs, &kv)?;
@@ -110,20 +88,6 @@ where
             }
 
             for span in scope_spans.spans() {
-                // set the scope
-                spans.scope.append_id(Some(curr_scope_id));
-                if let Some(scope) = scope_spans.scope() {
-                    spans.scope.append_name(scope.name());
-                    spans.scope.append_version(scope.version());
-                    spans
-                        .scope
-                        .append_dropped_attributes_count(scope.dropped_attributes_count());
-                } else {
-                    spans.scope.append_name(None);
-                    spans.scope.append_version(None);
-                    spans.scope.append_dropped_attributes_count(0);
-                }
-
                 spans.append_id(Some(curr_span_id));
 
                 for kv in span.attributes() {
@@ -131,10 +95,9 @@ where
                     append_attribute_value(&mut span_attrs, &kv)?;
                 }
 
-                spans.append_start_time_unix_nano(
-                    span.start_time_unix_nano().map(|v| v as i64).unwrap_or(0),
-                );
-                let duration = match (span.start_time_unix_nano(), span.end_time_unix_nano()) {
+                let start_time = span.start_time_unix_nano();
+                spans.append_start_time_unix_nano(start_time.unwrap_or(0) as i64);
+                let duration = match (start_time, span.end_time_unix_nano()) {
                     (Some(start), Some(end)) => Some((end as i64) - (start as i64)),
                     _ => None,
                 };
@@ -168,10 +131,7 @@ where
                     events.append_name(event.name().unwrap_or_default());
                     events.append_dropped_attributes_count(Some(event.dropped_attributes_count()));
 
-                    for kv in event.attributes() {
-                        event_attrs.append_parent_id(&curr_event_id);
-                        append_attribute_value(&mut event_attrs, &kv)?;
-                    }
+                    append_child_attributes(&mut event_attrs, curr_event_id, event.attributes())?;
 
                     curr_event_id = curr_event_id
                         .checked_add(1)
@@ -187,10 +147,7 @@ where
                     links.append_dropped_attributes_count(Some(link.dropped_attributes_count()));
                     links.append_flags(link.flags());
 
-                    for kv in link.attributes() {
-                        link_attrs.append_parent_id(&curr_link_id);
-                        append_attribute_value(&mut link_attrs, &kv)?;
-                    }
+                    append_child_attributes(&mut link_attrs, curr_link_id, link.attributes())?;
 
                     curr_link_id = curr_link_id.checked_add(1).ok_or(Error::U32OverflowError)?;
                 }
@@ -198,10 +155,36 @@ where
                 curr_span_id = curr_span_id.checked_add(1).ok_or(Error::U16OverflowError)?;
             }
 
+            // Span IDs advance once per row. Use the completed run length rather than
+            // walking the protobuf spans again just to size the metadata columns.
+            let count = usize::from(curr_span_id - scope_start);
+            spans.append_schema_url_n(scope_spans.schema_url(), count);
+            spans.scope.append_id_n(curr_scope_id, count);
+            spans
+                .scope
+                .append_name_n(scope.as_ref().and_then(|s| s.name()), count);
+            spans
+                .scope
+                .append_version_n(scope.as_ref().and_then(|s| s.version()), count);
+            spans.scope.append_dropped_attributes_count_n(
+                scope.map_or(0, |s| s.dropped_attributes_count()),
+                count,
+            );
+
             curr_scope_id = curr_scope_id
                 .checked_add(1)
                 .ok_or(Error::U16OverflowError)?;
         }
+
+        let count = usize::from(curr_span_id - resource_start);
+        spans.resource.append_id_n(curr_resource_id, count);
+        spans
+            .resource
+            .append_schema_url_n(resource_spans.schema_url(), count);
+        spans.resource.append_dropped_attributes_count_n(
+            resource.map_or(0, |r| r.dropped_attributes_count()),
+            count,
+        );
 
         curr_resource_id = curr_resource_id
             .checked_add(1)
@@ -210,7 +193,7 @@ where
 
     // If there are no spans, return empty batch (all None record batches).
     // See: https://github.com/open-telemetry/opentelemetry-proto/issues/598
-    if total_span_count == 0 {
+    if curr_span_id == 0 {
         return Ok(OtapArrowRecords::Traces(Traces::default()));
     }
 
@@ -594,6 +577,22 @@ where
     Ok(())
 }
 
+// Child attributes have dictionary-encoded u32 parents. Resolve the parent once
+// per data point, exemplar, event or link, without a second pass over its attributes.
+fn append_child_attributes(
+    attrs: &mut AttributesRecordBatchBuilder<u32>,
+    parent_id: u32,
+    values: impl Iterator<Item = impl AttributeView>,
+) -> Result<()> {
+    let mut count = 0;
+    for kv in values {
+        append_attribute_value(attrs, &kv)?;
+        count += 1;
+    }
+    attrs.append_parent_id_n(&parent_id, count);
+    Ok(())
+}
+
 /// A helper function to centralize handling `Exemplar` data since we use it in several places.
 fn append_exemplar<View>(
     exemplar: &mut ExemplarsRecordBatchBuilder,
@@ -620,10 +619,7 @@ where
     exemplar.append_span_id(exemplar_view.span_id().unwrap_or(&[0; 8]))?;
     exemplar.append_trace_id(exemplar_view.trace_id().unwrap_or(&[0; 16]))?;
 
-    for kv in exemplar_view.filtered_attributes() {
-        attrs.append_parent_id(curr_id);
-        append_attribute_value(attrs, &kv)?;
-    }
+    append_child_attributes(attrs, *curr_id, exemplar_view.filtered_attributes())?;
 
     *curr_id = curr_id.checked_add(1).ok_or(Error::U32OverflowError)?;
     Ok(())
@@ -662,10 +658,7 @@ where
     ndp.append_int_value(integer);
     ndp.append_flags(ndp_view.flags().into_inner());
 
-    for kv in ndp_view.attributes() {
-        attrs.append_parent_id(curr_ndp_id);
-        append_attribute_value(attrs, &kv)?;
-    }
+    append_child_attributes(attrs, *curr_ndp_id, ndp_view.attributes())?;
 
     *curr_ndp_id = curr_ndp_id.checked_add(1).ok_or(Error::U32OverflowError)?;
     Ok(())
@@ -833,10 +826,11 @@ where
                         }
                     } else if let Some(histogram) = data.as_histogram() {
                         for hdp_view in histogram.data_points() {
-                            for kv in hdp_view.attributes() {
-                                hdp_attrs.append_parent_id(&curr_hdp_id);
-                                append_attribute_value(&mut hdp_attrs, &kv)?;
-                            }
+                            append_child_attributes(
+                                &mut hdp_attrs,
+                                curr_hdp_id,
+                                hdp_view.attributes(),
+                            )?;
 
                             for exemplar in hdp_view.exemplars() {
                                 append_exemplar(
@@ -865,10 +859,11 @@ where
                         }
                     } else if let Some(exponential_histogram) = data.as_exponential_histogram() {
                         for ehdp_view in exponential_histogram.data_points() {
-                            for kv in ehdp_view.attributes() {
-                                ehdp_attrs.append_parent_id(&curr_ehdp_id);
-                                append_attribute_value(&mut ehdp_attrs, &kv)?;
-                            }
+                            append_child_attributes(
+                                &mut ehdp_attrs,
+                                curr_ehdp_id,
+                                ehdp_view.attributes(),
+                            )?;
                             ehdp.append_id(curr_ehdp_id);
                             ehdp.append_parent_id(curr_metric_id);
                             ehdp.append_start_time_unix_nano(
@@ -901,10 +896,11 @@ where
                         }
                     } else if let Some(summary_view) = data.as_summary() {
                         for sdp_view in summary_view.data_points() {
-                            for kv in sdp_view.attributes() {
-                                summary_attrs.append_parent_id(&curr_summary_id);
-                                append_attribute_value(&mut summary_attrs, &kv)?;
-                            }
+                            append_child_attributes(
+                                &mut summary_attrs,
+                                curr_summary_id,
+                                sdp_view.attributes(),
+                            )?;
 
                             summary.append_id(curr_summary_id);
                             summary.append_parent_id(curr_metric_id);
@@ -3505,6 +3501,31 @@ mod test {
         );
     }
 
+    /// Scenario: Data points with varying attribute counts widen the parent dictionary past u8.
+    /// Guarantees: Empty runs do not shift attributes to adjacent points, including after widening.
+    #[test]
+    fn datapoint_attribute_runs_preserve_parents() {
+        use crate::proto::opentelemetry::metrics::v1::{Gauge, Metric, NumberDataPoint};
+        use crate::testing::round_trip::{test_metrics_round_trip, to_metrics_data};
+
+        let points: Vec<_> = (0..400i64)
+            .map(|i| {
+                let attrs: Vec<_> = (0..i % 4)
+                    .map(|j| KeyValue::new(format!("key{j}"), AnyValue::new_int(i)))
+                    .collect();
+                NumberDataPoint::build()
+                    .value_int(i)
+                    .attributes(attrs)
+                    .finish()
+            })
+            .collect();
+        let metric = Metric::build()
+            .name("requests")
+            .data_gauge(Gauge::new(points))
+            .finish();
+        test_metrics_round_trip(to_metrics_data(vec![metric]));
+    }
+
     #[test]
     fn test_metrics_all_fields_proto_struct() {
         let metrics_view = _generate_metrics_data_all_fields();
@@ -5180,6 +5201,39 @@ mod test {
         let mut traces_data_bytes = vec![];
         traces_data.encode(&mut traces_data_bytes).unwrap();
         _test_traces_data_all_fields(&RawTraceData::new(&traces_data_bytes));
+    }
+
+    /// Scenario: Serialized traces have empty groups, missing scope metadata and unequal span runs.
+    /// Guarantees: Each span retains its resource, scope, schema URLs and dropped counts.
+    #[test]
+    fn trace_metadata_runs_preserve_scope_and_resource() {
+        use crate::testing::equiv::assert_equivalent;
+        use crate::testing::round_trip::decode_traces;
+
+        let mut traces = crate::testing::fixtures::traces_with_full_resource_and_scope();
+        let first = &mut traces.resource_spans[0];
+        first.schema_url = "resource-schema".into();
+        first.resource.as_mut().unwrap().dropped_attributes_count = 7;
+        let named = &mut first.scope_spans[0];
+        named.schema_url = "scope-schema".into();
+        named.scope.as_mut().unwrap().dropped_attributes_count = 13;
+        first.scope_spans.push(ScopeSpans::default());
+        first.scope_spans.push(ScopeSpans {
+            spans: vec![Span::build().name("no-scope").finish()],
+            ..Default::default()
+        });
+        traces.resource_spans.push(ResourceSpans::default());
+        traces.resource_spans.push(ResourceSpans::new(
+            Resource::default(),
+            vec![ScopeSpans::new(
+                InstrumentationScope::build().name("next").finish(),
+                vec![Span::build().name("last").finish()],
+            )],
+        ));
+
+        let bytes = traces.encode_to_vec();
+        let batch = encode_spans_otap_batch(&RawTraceData::new(&bytes)).expect("encode spans");
+        assert_equivalent(&[traces.into()], &[decode_traces(batch).into()]);
     }
 
     /// I'm a small helper function for examining differences between expected and under-test

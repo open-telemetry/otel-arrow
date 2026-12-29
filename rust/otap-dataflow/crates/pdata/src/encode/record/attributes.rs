@@ -63,6 +63,14 @@ where
         self.parent_id.append_value(val);
     }
 
+    pub(crate) fn append_parent_id_n(
+        &mut self,
+        val: &<<T as ParentId>::ArrayType as ArrowPrimitiveType>::Native,
+        n: usize,
+    ) {
+        self.parent_id.append_value_n(val, n);
+    }
+
     /// Append the attribute key to the builder for this array
     pub fn append_key(&mut self, val: &[u8]) {
         self.keys.append_slice(val);
