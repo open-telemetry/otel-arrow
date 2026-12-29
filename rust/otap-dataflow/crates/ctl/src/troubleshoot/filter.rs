@@ -122,7 +122,11 @@ fn log_matches(entry: &telemetry::LogEntry, filters: &LogFilters) -> bool {
     if !context_attr_matches(
         &entry.contexts,
         &filters.pipeline_group_id,
-        &["pipeline.group.id", "pipeline_group_id"],
+        &[
+            "pipeline_group.id",
+            "pipeline.group.id",
+            "pipeline_group_id",
+        ],
     ) {
         return false;
     }
@@ -223,7 +227,11 @@ fn metric_set_matches(
     if !attribute_matches(
         attributes,
         &filters.pipeline_group_id,
-        &["pipeline.group.id", "pipeline_group_id"],
+        &[
+            "pipeline_group.id",
+            "pipeline.group.id",
+            "pipeline_group_id",
+        ],
     ) {
         return false;
     }

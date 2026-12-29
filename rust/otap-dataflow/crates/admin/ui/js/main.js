@@ -372,8 +372,6 @@
   // Runtime state: selection, filtering, history caches, chart instances, and layout/zoom.
   let layoutSize = { width: 0, height: 0 };
   let lastSampleTs = null;
-  let pipelinePrev = null;
-  let tokioPrev = null;
   let selectedEdgeId = null;
   let selectedNodeId = null;
   let selectedEdgeData = null;
@@ -429,7 +427,6 @@
     clientDeltaPrevBySeries: new Map(),
   };
   let statusSnapshot = null;
-  let controlPlanePrev = null;
   let pipelineOptionLabelByKey = new Map();
   const CORE_ALL = "__all__";
   let windowMinutes = 5;
@@ -1405,7 +1402,6 @@
     selectedNodeId = null;
     selectedEdgeData = null;
     selectedNodeData = null;
-    controlPlanePrev = null;
     nodeSeries.clear();
     channelSeries.clear();
     pipelineChartsController?.clearSeries();
@@ -2109,7 +2105,7 @@
       memoryUsageBytes: 0,
       uptimeSeconds: null,
       deltas: {},
-      cumulative: {},
+      counters: {},
     };
 
     pipelineSets.forEach((set) => {
@@ -2151,8 +2147,8 @@
           metric.name === "page.faults.minor" ||
           metric.name === "page.faults.major"
         ) {
-          summary.cumulative[metric.name] =
-            (summary.cumulative[metric.name] || 0) + metric.value;
+          summary.counters[metric.name] =
+            (summary.counters[metric.name] || 0) + metric.value;
         }
       });
     });
@@ -2167,7 +2163,7 @@
       workerCount: 0,
       activeTasks: 0,
       globalQueue: 0,
-      cumulative: {},
+      counters: {},
     };
 
     runtimeSets.forEach((set) => {
@@ -2192,8 +2188,8 @@
           metric.name === "worker.park.count" ||
           metric.name === "worker.park.unpark.count"
         ) {
-          summary.cumulative[metric.name] =
-            (summary.cumulative[metric.name] || 0) + metric.value;
+          summary.counters[metric.name] =
+            (summary.counters[metric.name] || 0) + metric.value;
         }
       });
     });
@@ -2300,7 +2296,6 @@
       setText(controlNackDeliveredRateEl, "n/a");
       setText(controlAckDroppedEl, "n/a");
       setText(controlNackDroppedEl, "n/a");
-      controlPlanePrev = null;
       return;
     }
 
@@ -2341,48 +2336,14 @@
       Math.round(completionCounters["nack.dropped_no_interest"] || 0).toString()
     );
 
-    const previousRuntime = controlPlanePrev?.runtimeCounters || null;
-    const previousCompletion = controlPlanePrev?.completionCounters || null;
-    const timerTickRate = calcCumulativeRate(
-      runtimeCounters["timer_tick.sent"],
-      previousRuntime ? previousRuntime["timer_tick.sent"] : null,
-      sampleSeconds
-    );
-    const collectTelemetryRate = calcCumulativeRate(
-      runtimeCounters["collect_telemetry.sent"],
-      previousRuntime ? previousRuntime["collect_telemetry.sent"] : null,
-      sampleSeconds
-    );
-    const deliverAckRate = calcCumulativeRate(
-      completionCounters["deliver_ack.received"],
-      previousCompletion ? previousCompletion["deliver_ack.received"] : null,
-      sampleSeconds
-    );
-    const deliverNackRate = calcCumulativeRate(
-      completionCounters["deliver_nack.received"],
-      previousCompletion ? previousCompletion["deliver_nack.received"] : null,
-      sampleSeconds
-    );
-    const ackAttemptRate = calcCumulativeRate(
-      completionCounters["ack.attempted"],
-      previousCompletion ? previousCompletion["ack.attempted"] : null,
-      sampleSeconds
-    );
-    const nackAttemptRate = calcCumulativeRate(
-      completionCounters["nack.attempted"],
-      previousCompletion ? previousCompletion["nack.attempted"] : null,
-      sampleSeconds
-    );
-    const ackDeliveredRate = calcCumulativeRate(
-      completionCounters["ack.delivered"],
-      previousCompletion ? previousCompletion["ack.delivered"] : null,
-      sampleSeconds
-    );
-    const nackDeliveredRate = calcCumulativeRate(
-      completionCounters["nack.delivered"],
-      previousCompletion ? previousCompletion["nack.delivered"] : null,
-      sampleSeconds
-    );
+    const timerTickRate = calcRate(runtimeCounters["timer_tick.sent"], sampleSeconds);
+    const collectTelemetryRate = calcRate(runtimeCounters["collect_telemetry.sent"], sampleSeconds);
+    const deliverAckRate = calcRate(completionCounters["deliver_ack.received"], sampleSeconds);
+    const deliverNackRate = calcRate(completionCounters["deliver_nack.received"], sampleSeconds);
+    const ackAttemptRate = calcRate(completionCounters["ack.attempted"], sampleSeconds);
+    const nackAttemptRate = calcRate(completionCounters["nack.attempted"], sampleSeconds);
+    const ackDeliveredRate = calcRate(completionCounters["ack.delivered"], sampleSeconds);
+    const nackDeliveredRate = calcRate(completionCounters["nack.delivered"], sampleSeconds);
 
     setText(controlTimerTickRateEl, formatRate(timerTickRate));
     setText(controlCollectTelemetryRateEl, formatRate(collectTelemetryRate));
@@ -2392,11 +2353,6 @@
     setText(controlNackAttemptRateEl, formatRate(nackAttemptRate));
     setText(controlAckDeliveredRateEl, formatRate(ackDeliveredRate));
     setText(controlNackDeliveredRateEl, formatRate(nackDeliveredRate));
-
-    controlPlanePrev = {
-      runtimeCounters: { ...runtimeCounters },
-      completionCounters: { ...completionCounters },
-    };
 
     const timestamp = ts || lastSampleTs;
     recordPipelineMetric("control.drain.active", drainActive, timestamp);
@@ -2518,7 +2474,6 @@
       pipeCtxInvolRateEl.textContent = "n/a";
       pipeFaultMinorRateEl.textContent = "n/a";
       pipeFaultMajorRateEl.textContent = "n/a";
-      pipelinePrev = null;
       return;
     }
 
@@ -2551,35 +2506,16 @@
     pipeNetAllocRateEl.textContent =
       netRate == null ? "n/a" : (netRate / (1024 * 1024)).toFixed(2);
 
-    const prevCounters = pipelinePrev ? pipelinePrev.counters : null;
-    const currentCounters = summary.cumulative || {};
-    const ctxVolRate = calcCumulativeRate(
-      currentCounters["context.switches.voluntary"],
-      prevCounters ? prevCounters["context.switches.voluntary"] : null,
-      sampleSeconds
-    );
-    const ctxInvolRate = calcCumulativeRate(
-      currentCounters["context.switches.involuntary"],
-      prevCounters ? prevCounters["context.switches.involuntary"] : null,
-      sampleSeconds
-    );
-    const pfMinorRate = calcCumulativeRate(
-      currentCounters["page.faults.minor"],
-      prevCounters ? prevCounters["page.faults.minor"] : null,
-      sampleSeconds
-    );
-    const pfMajorRate = calcCumulativeRate(
-      currentCounters["page.faults.major"],
-      prevCounters ? prevCounters["page.faults.major"] : null,
-      sampleSeconds
-    );
+    const currentCounters = summary.counters || {};
+    const ctxVolRate = calcRate(currentCounters["context.switches.voluntary"], sampleSeconds);
+    const ctxInvolRate = calcRate(currentCounters["context.switches.involuntary"], sampleSeconds);
+    const pfMinorRate = calcRate(currentCounters["page.faults.minor"], sampleSeconds);
+    const pfMajorRate = calcRate(currentCounters["page.faults.major"], sampleSeconds);
 
     pipeCtxVolRateEl.textContent = ctxVolRate == null ? "n/a" : ctxVolRate.toFixed(1);
     pipeCtxInvolRateEl.textContent = ctxInvolRate == null ? "n/a" : ctxInvolRate.toFixed(1);
     pipeFaultMinorRateEl.textContent = pfMinorRate == null ? "n/a" : pfMinorRate.toFixed(1);
     pipeFaultMajorRateEl.textContent = pfMajorRate == null ? "n/a" : pfMajorRate.toFixed(3);
-
-    pipelinePrev = { counters: { ...currentCounters } };
 
     const timestamp = ts || lastSampleTs;
     recordPipelineMetric("cpu.utilization", cpuUtilPercent, timestamp);
@@ -2620,7 +2556,6 @@
       tokioQueueSizeEl.textContent = "n/a";
       tokioParkRateEl.textContent = "n/a";
       tokioUnparkRateEl.textContent = "n/a";
-      tokioPrev = null;
       return;
     }
 
@@ -2632,29 +2567,14 @@
     tokioQueueSizeEl.textContent =
       Number.isFinite(summary.globalQueue) ? summary.globalQueue.toFixed(0) : "n/a";
 
-    const prevCounters = tokioPrev ? tokioPrev.counters : null;
-    const currentCounters = summary.cumulative || {};
-    const busyRate = calcCumulativeRate(
-      currentCounters["worker.busy.time"],
-      prevCounters ? prevCounters["worker.busy.time"] : null,
-      sampleSeconds
-    );
-    const parkRate = calcCumulativeRate(
-      currentCounters["worker.park.count"],
-      prevCounters ? prevCounters["worker.park.count"] : null,
-      sampleSeconds
-    );
-    const unparkRate = calcCumulativeRate(
-      currentCounters["worker.park.unpark.count"],
-      prevCounters ? prevCounters["worker.park.unpark.count"] : null,
-      sampleSeconds
-    );
+    const currentCounters = summary.counters || {};
+    const busyRate = calcRate(currentCounters["worker.busy.time"], sampleSeconds);
+    const parkRate = calcRate(currentCounters["worker.park.count"], sampleSeconds);
+    const unparkRate = calcRate(currentCounters["worker.park.unpark.count"], sampleSeconds);
 
     tokioBusyRateEl.textContent = busyRate == null ? "n/a" : busyRate.toFixed(3);
     tokioParkRateEl.textContent = parkRate == null ? "n/a" : parkRate.toFixed(1);
     tokioUnparkRateEl.textContent = unparkRate == null ? "n/a" : unparkRate.toFixed(1);
-
-    tokioPrev = { counters: { ...currentCounters } };
   }
 
   // --- DAG layout and topology rendering ---
@@ -2924,14 +2844,6 @@
     if (!Number.isFinite(sampleSeconds) || sampleSeconds <= 0) return null;
     if (!Number.isFinite(deltaValue)) return null;
     return deltaValue / sampleSeconds;
-  }
-
-  function calcCumulativeRate(currentValue, prevValue, sampleSeconds) {
-    if (!Number.isFinite(sampleSeconds) || sampleSeconds <= 0) return null;
-    if (!Number.isFinite(currentValue) || !Number.isFinite(prevValue)) return null;
-    const delta = currentValue - prevValue;
-    if (!Number.isFinite(delta) || delta < 0) return null;
-    return delta / sampleSeconds;
   }
 
   function formatDurationSeconds(totalSeconds) {

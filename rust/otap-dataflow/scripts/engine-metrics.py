@@ -174,16 +174,29 @@ def fetch(url):
 # --- parse & group --------------------------------------------------
 
 
-def _gkey(ms):
-    """Group key = (metric_set name, non-core-id attributes as tuple).
+# Attributes that differ between the cores of one pipeline instance.
+_CORE_ATTRS = ("core.id", "numa_node.id", "numa.node.id")
 
-    Metric-set instances that differ only in ``core.id`` are collapsed
+# Attributes that name the entity of a metric set in its section header.
+_ID_ATTRS = (
+    "node.id",
+    "channel.id",
+    "flow.id",
+    "extension.id",
+    "controller_extension.id",
+)
+
+
+def _gkey(ms):
+    """Group key = (metric_set name, attributes other than the core's as tuple).
+
+    Metric-set instances that differ only in their core are collapsed
     into the same group so we can show per-core breakdown.
     """
     name = ms.get("name", "")
     attrs = ms.get("attributes", {})
     extras = tuple(
-        sorted((k, str(attr_val(attrs, k))) for k in attrs if k != "core.id")
+        sorted((k, str(attr_val(attrs, k))) for k in attrs if k not in _CORE_ATTRS)
     )
     return (name, extras)
 
@@ -205,7 +218,7 @@ def parse(data):
         if key not in groups:
             groups[key] = dict(
                 name=ms.get("name", ""),
-                attrs={k: attr_val(attrs, k) for k in attrs if k != "core.id"},
+                attrs={k: attr_val(attrs, k) for k in attrs if k not in _CORE_ATTRS},
                 cores={},
                 meta={},
             )
@@ -339,9 +352,14 @@ def _print_section(grp, prev, key, show_pc):
     real_cores = sorted(c for c in cores if c is not None)
     nc = len(real_cores)
 
-    # -- header -- show node.id (or metric-set name) plus core count
-    node_id = attrs.get("node.id", "")
-    hdr = f"{name}  [{node_id}]" if node_id else name
+    # -- header -- show the entity's id (or metric-set name) plus core count
+    entity_id = next((attrs[k] for k in _ID_ATTRS if attrs.get(k)), "")
+    hdr = f"{name}  [{entity_id}]" if entity_id else name
+    generation = attrs.get("pipeline_instance.deployment_generation") or attrs.get(
+        "deployment.generation"
+    )
+    if generation:
+        hdr += f"  (generation {generation})"
     if nc > 1:
         hdr += f"  ({nc} cores)"
     print(f"  {hdr}")
@@ -373,7 +391,7 @@ def _print_section(grp, prev, key, show_pc):
         col = f"    {n1}: {v1}"
         if i + 1 < len(entries):
             n2, v2 = entries[i + 1]
-            print(f"{col:<48}{n2}: {v2}")
+            print(f"{col:<47} {n2}: {v2}")
             i += 2
         else:
             print(col)
@@ -419,7 +437,7 @@ def main():
     ap.add_argument(
         "-u",
         "--url",
-        default="http://127.0.0.1:8080/metrics?reset=false&format=json",
+        default="http://127.0.0.1:8080/api/v1/telemetry/metrics?reset=false&format=json",
         help="metrics endpoint URL",
     )
     ap.add_argument(

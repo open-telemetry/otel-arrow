@@ -113,7 +113,8 @@ Filter changes reset dependent visualization state through
 
 ### Derived and chart state
 
-- previous counters for rate derivation: `pipelinePrev`, `tokioPrev`
+- previous counter value per series for delta derivation:
+  `clientDeltaPrevBySeries`
 - hold-last engine values: `lastEngineCpuUtilPercent`,
   `lastEngineMemoryRssMiB`, `lastEngineUptimeSeconds`
 - bounded in-memory series: `pipelineSeries`, `channelSeries`, `nodeSeries`
@@ -131,7 +132,7 @@ Series are trimmed to `MAX_WINDOW_MS`.
 - core selector fallback (`resolveSelectedCoreId`, default `__all__`)
 
 Pipeline selector UI keeps hierarchy readability using optgroups by
-`pipeline.group.id`.
+`pipeline_group.id`.
 
 ## Metric derivation and card updates
 
@@ -154,8 +155,17 @@ Rules:
 `main.js` derives:
 
 - direct averages/sums for gauge-like fields
-- rates from delta counters using current sample interval
-- rates from cumulative counters using previous snapshot state
+- rates from the per-poll deltas of `deriveClientDeltas()`, using the current
+  sample interval
+
+Deltas are taken per series before metric sets are added up. A pipeline instance
+with its own generation or core has its own series, so its start or stop does not
+change the rates of the others.
+
+After a rollback or a quick resize down and up, two instances can report the same
+series for a short time. Their values are added up before the delta is taken. When
+one of them ends, the sum drops. This counts as a reset: the series shows no
+traffic for that poll and continues from the new value.
 
 Derived values are also recorded into `pipelineSeries` for chart rendering and
 freeze/scrub playback.

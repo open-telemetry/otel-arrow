@@ -192,12 +192,27 @@ pub(super) fn event_message(event: &NormalizedEvent) -> String {
     parts.join(" - ")
 }
 
+/// Attributes that tell apart the entities of one pipeline group.
+const ENTITY_ID_ATTRIBUTES: &[&str] = &[
+    "pipeline.id",
+    "core.id",
+    "deployment.generation",
+    "pipeline_instance.deployment_generation",
+    "node.id",
+    "node.port",
+    "channel.id",
+    "flow.id",
+    "extension.id",
+    "extension.variant",
+    "controller_extension.id",
+];
+
 /// Render a metric set name with a small attribute preview for disambiguation.
 pub(super) fn metric_set_label(metric_set: &telemetry::MetricSet) -> String {
     let attrs = metric_set
         .attributes
         .iter()
-        .take(3)
+        .filter(|(key, _)| ENTITY_ID_ATTRIBUTES.contains(&key.as_str()))
         .map(|(key, value)| format!("{}={}", terminal_safe(key), attribute_value_string(value)))
         .collect::<Vec<_>>()
         .join(" ");

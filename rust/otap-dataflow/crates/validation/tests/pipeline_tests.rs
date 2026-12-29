@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 use weaver_common::vdir::VirtualDirectoryPath;
 
 /// Scenario: a minimal pipeline is built, run, and shut down gracefully.
-/// Guarantees: pipeline, node, channel, and metric entities are unregistered after shutdown.
+/// Guarantees: after shutdown only the engine, NUMA node and core of the controller remain, and
+/// they are unregistered with the last controller context.
 #[test]
 fn test_telemetry_registries_cleanup() {
     let pipeline_group_id: PipelineGroupId = "test-group".into();
@@ -48,7 +49,6 @@ fn test_telemetry_registries_cleanup() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -134,6 +134,8 @@ fn test_telemetry_registries_cleanup() {
     );
 
     assert_eq!(registry.metric_set_count(), 0);
+    assert_eq!(registry.entity_count(), CONTROLLER_ENTITIES);
+    drop(controller_ctx);
     assert_eq!(registry.entity_count(), 0);
 }
 
@@ -152,7 +154,6 @@ fn test_pipeline_fan_in_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -196,7 +197,6 @@ fn test_pipeline_mixed_receivers_shared_channel_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    // Pipeline + nodes + control channels (one per node) + pdata channels (sender+receiver per edge).
     let expected_entities = expected_entity_count(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
@@ -316,12 +316,23 @@ fn otlp_receiver_config_value() -> serde_json::Value {
     })
 }
 
+/// The engine, NUMA node and core that the controller context owns.
+const CONTROLLER_ENTITIES: usize = 3;
+
+/// The entities of the controller and of one instance of the pipeline.
 fn expected_entity_count(config: &PipelineConfig) -> usize {
     let node_count = config.node_iter().count();
     let (sender_count, receiver_count) = expected_channel_counts(config);
 
-    // Pipeline + nodes + control channels + pdata senders + pdata receivers.
-    1 + node_count + node_count + sender_count + receiver_count
+    // Pipeline group, pipeline, pipeline instance and runtime.
+    let pipeline_entities = 4;
+    // One control channel per node.
+    CONTROLLER_ENTITIES
+        + pipeline_entities
+        + node_count
+        + node_count
+        + sender_count
+        + receiver_count
 }
 
 fn expected_channel_counts(config: &PipelineConfig) -> (usize, usize) {

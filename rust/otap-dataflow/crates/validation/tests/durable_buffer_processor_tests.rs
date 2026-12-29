@@ -570,6 +570,12 @@ where
         0,
         "metric sets should be cleaned up"
     );
+    assert_eq!(
+        registry.entity_count(),
+        3,
+        "only the engine, NUMA node and core of the controller should remain"
+    );
+    drop(controller_ctx);
     assert_eq!(registry.entity_count(), 0, "entities should be cleaned up");
 
     // Drain the metrics receiver and aggregate all snapshots.
