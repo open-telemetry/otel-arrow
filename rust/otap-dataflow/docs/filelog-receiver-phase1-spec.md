@@ -2986,16 +2986,19 @@ the checkpoint is durable.
    never extend it. This bounds intentional waiting, excluding disk I/O.
 2. End the hold when the window fills, no source work can proceed, memory
    pressure pauses reads, a retry or drain starts, or registration or a
-   file state change needs pending progress. The worker may sync earlier.
-   Do not start a new hold while any of these conditions remains true.
-   Never wait solely for more Acks or sleep past the deadline.
+   file state change needs pending progress. With future WorkCoordinator
+   integration, cooperative revocation ends the hold immediately.
+   Do not start another hold while any of these conditions applies.
+   The worker may sync earlier. Never wait solely for more Acks or sleep
+   past the deadline.
 3. Starting at the oldest slot, group consecutive authorized batches.
    Stop at the first gap. Retry exhaustion under `drop_and_continue`
    authorizes that batch and ends any hold. Freeze the group before writing.
    Pause source reads and apply steps 1-6 under [Ack](#ack) to each batch
    in order, checking cancellation between batches.
-4. Share one sync where possible. Compaction and pending-write recovery
-   still require their own syncs. Release slots in order only as their
+4. Share one sync for ordinary progress where possible. Compaction,
+   pending-write recovery and rotation finalization keep their existing
+   sync requirements. Release slots in order only as their
    transactions become durable, even across checkpoint generations.
    A failed sync stops the receiver without releasing affected slots.
 

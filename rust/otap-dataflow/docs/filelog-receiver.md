@@ -645,6 +645,11 @@ needs to read again. A short hold lets it use free slots to collect more.
 Multiple in-flight batches can increase memory use and allow downstream
 delivery out of order, even within one file.
 
+For future [WorkCoordinator](../rfcs/0009-work-coordinator.md) integration,
+keep the sync policy independent of the Phase 1 worker so a `ProgressWriter`
+can apply it. Cooperative revocation stops new work. Release ownership only
+after outstanding work settles and required syncs succeed.
+
 [disk-test]: https://github.com/open-telemetry/otel-arrow/issues/5220#issuecomment-7883742829
 [shared-sync]: filelog-receiver-phase1-spec.md#shared-checkpoint-sync
 

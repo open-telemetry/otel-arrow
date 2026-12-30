@@ -1597,8 +1597,9 @@ Use the [shared sync example](filelog-receiver-phase1-spec.md#shared-checkpoint-
 Batches 1, 2 and 4 are acknowledged when the hold ends. Batch 3 is still
 waiting for an Ack.
 
-- Write separate transactions for 1 and 2. Without compaction or recovery,
-  sync once before releasing either slot. Batch 4 waits for batch 3.
+- For ordinary progress, write separate transactions for 1 and 2 and sync
+  once before releasing either slot. Batch 4 waits for batch 3. Compaction,
+  recovery and rotation finalization keep their existing sync requirements.
 - If reading stops or registration needs an empty window, end the hold
   immediately. An Ack for batch 3 after writing starts cannot join the group.
 - If the sync fails, stop without releasing either slot.
@@ -1613,8 +1614,9 @@ Additional cases:
   deadline is 20 ms from the first hold decision.
 - If compaction makes batch 1 durable before batch 2 is appended, batch 2
   still needs a successful sync in the new generation before release.
-- If batch 3 exhausts its retries under `drop_and_continue`, record the
-  loss and end the hold. Batch 4 can then commit in order after batch 3.
+- With `retry.max_attempts: 1` and `on_retry_exhaustion: drop_and_continue`,
+  a first-attempt Nack for batch 3 during the hold exhausts its budget.
+  End the hold, record the loss and commit batch 3 before batch 4.
 
 ## Follow-up qualification: framing-profile migration
 
