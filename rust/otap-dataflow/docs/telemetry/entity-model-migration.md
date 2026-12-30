@@ -440,6 +440,7 @@ The export no longer adds up metric sets with equal attributes:
 - Two entities with equal attributes are exported as two scopes with equal names
   and attributes. This happens for a short time when a new pipeline instance
   replaces one with the same deployment generation on the same core, such as
-  after a rollback or a quick resize down and up. It lasts until the last export
-  of the old instance, or for about
-  `engine.telemetry.metric_unregister_grace_period`.
+  after a rollback or a quick resize down and up. It lasts until the first
+  export that starts after
+  `engine.telemetry.metric_unregister_grace_period` is over. This time always
+  applies, also without an internal telemetry receiver.
