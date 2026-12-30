@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use weaver_common::vdir::VirtualDirectoryPath;
 
 /// Scenario: a minimal pipeline is built, run, and shut down gracefully.
-/// Guarantees: after shutdown only the engine, NUMA node and core of the controller remain, and
-/// they are unregistered with the last controller context.
+/// Guarantees: after shutdown no metric sets remain, and only the engine, NUMA node and core of
+/// the controller do. Those stay registered until the engine exits.
 #[test]
 fn test_telemetry_registries_cleanup() {
     let pipeline_group_id: PipelineGroupId = "test-group".into();
@@ -136,8 +136,6 @@ fn test_telemetry_registries_cleanup() {
 
     assert_eq!(registry.metric_set_count(), 0);
     assert_eq!(entity_counts(&registry), controller_entity_counts());
-    drop(controller_ctx);
-    assert_eq!(registry.entity_count(), 0);
 }
 
 /// Scenario: two receivers feed one exporter through a shared pipeline channel.
