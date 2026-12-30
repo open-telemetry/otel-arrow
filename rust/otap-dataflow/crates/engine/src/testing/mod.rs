@@ -309,7 +309,8 @@ pub fn test_extension_ctx() -> (ExtensionContext, TelemetryRegistryHandle) {
         1,
         0,
     );
-    // The instance stays registered for as long as the registry exists.
+    // Keeps the instance registered. This also keeps the registry in memory until the test
+    // process exits, so tests must not rely on it being freed earlier.
     std::mem::forget(register_test_instance(&mut context));
     (context.extension_context(), registry)
 }
