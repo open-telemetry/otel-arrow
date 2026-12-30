@@ -103,6 +103,7 @@ pub struct SignalOutcomeAttributes {
 /// downstream pipeline, or an admission or validation policy. `failure`
 /// categories mean the operation failed without such a decision.
 ///
+/// Each category should point to a distinct investigation or remediation.
 /// Nodes map their own failure reasons onto these categories and keep finer
 /// detail in node-specific telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeEnum)]
@@ -111,14 +112,14 @@ pub enum ErrorType {
     Authentication,
     /// The authenticated caller was not permitted to perform the operation.
     Authorization,
-    /// A rate, concurrency, capacity, or memory limit refused the operation.
-    Throttled,
+    /// A rate, concurrency, memory, queue, or capacity limit refused the operation.
+    ResourceExhausted,
     /// The operation was refused as invalid or unacceptable.
     Rejected,
-    /// The payload exceeded a size limit enforced by the refusing party.
-    TooLarge,
-    /// This node could not encode, convert, or decode data it owns.
+    /// This node could not encode or convert data for output.
     Encoding,
+    /// This node could not parse, deserialize, or decompress data.
+    Decoding,
     /// The operation exceeded its deadline.
     Timeout,
     /// The destination or a required dependency was temporarily unavailable.
@@ -129,10 +130,10 @@ pub enum ErrorType {
     ServerError,
     /// Node configuration does not allow the operation to proceed.
     Configuration,
+    /// A local file, storage, or stream read or write failed.
+    Io,
     /// An unexpected node-local condition failed the operation.
     Internal,
-    /// The operation was abandoned because of cancellation or shutdown.
-    Cancelled,
     /// The failure does not match any other category.
     #[attribute_value = "_OTHER"]
     Other,
@@ -143,17 +144,17 @@ impl ErrorType {
     pub const ALL: [Self; 14] = [
         Self::Authentication,
         Self::Authorization,
-        Self::Throttled,
+        Self::ResourceExhausted,
         Self::Rejected,
-        Self::TooLarge,
         Self::Encoding,
+        Self::Decoding,
         Self::Timeout,
         Self::Unavailable,
         Self::Transport,
         Self::ServerError,
         Self::Configuration,
+        Self::Io,
         Self::Internal,
-        Self::Cancelled,
         Self::Other,
     ];
 
@@ -163,17 +164,17 @@ impl ErrorType {
         match self {
             Self::Authentication
             | Self::Authorization
-            | Self::Throttled
-            | Self::Rejected
-            | Self::TooLarge => Outcome::Refused,
+            | Self::ResourceExhausted
+            | Self::Rejected => Outcome::Refused,
             Self::Encoding
+            | Self::Decoding
             | Self::Timeout
             | Self::Unavailable
             | Self::Transport
             | Self::ServerError
             | Self::Configuration
+            | Self::Io
             | Self::Internal
-            | Self::Cancelled
             | Self::Other => Outcome::Failure,
         }
     }

@@ -259,7 +259,7 @@ impl ReceiverPullCancellation {
     }
 
     /// Ends accounting with a shared error type, such as
-    /// [`ErrorType::Timeout`] or [`ErrorType::Cancelled`].
+    /// [`ErrorType::Timeout`].
     ///
     /// Repeated cancellation and late results are ignored.
     pub fn cancel_with(&self, error_type: ErrorType) {
@@ -2341,7 +2341,11 @@ mod tests {
     async fn exporter_helper_records_error_type_on_every_instrument() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
         let mut metrics = ExporterMetrics::register(&pipeline_ctx);
-        for error_type in [None, Some(ErrorType::Throttled), Some(ErrorType::Timeout)] {
+        for error_type in [
+            None,
+            Some(ErrorType::ResourceExhausted),
+            Some(ErrorType::Timeout),
+        ] {
             let completed = metrics
                 .attempt(SignalType::Logs)
                 .run(async |attempt| {
@@ -2361,7 +2365,7 @@ mod tests {
         let mut expected = Vec::new();
         for rendered in [
             (Some("failure"), Some("timeout")),
-            (Some("refused"), Some("throttled")),
+            (Some("refused"), Some("resource_exhausted")),
             (Some("success"), None),
         ] {
             expected.extend([rendered; 4]);
@@ -2382,14 +2386,14 @@ mod tests {
         let completed = metrics.processing().run(|processing| {
             Err::<(SignalType, ()), _>(processing.error(
                 SignalType::Traces,
-                ErrorType::TooLarge,
+                ErrorType::ResourceExhausted,
                 "too large",
             ))
         });
         assert_eq!(metrics.record(completed), Err("too large"));
         let completed = metrics.processing().run(|processing| {
             Err::<(SignalType, ()), _>(
-                processing.unclassified_error(ErrorType::Rejected, "undecodable"),
+                processing.unclassified_error(ErrorType::Decoding, "undecodable"),
             )
         });
         assert_eq!(metrics.record(completed), Err("undecodable"));
@@ -2410,13 +2414,13 @@ mod tests {
         assert_eq!(
             received,
             [
-                (None, Some("refused"), Some("rejected")),
-                (Some("traces"), Some("refused"), Some("too_large")),
+                (None, Some("failure"), Some("decoding")),
+                (Some("traces"), Some("refused"), Some("resource_exhausted")),
             ]
         );
         assert_eq!(
             outcome_error_types(&snapshots, "receiver.processing"),
-            [(None, Some("rejected")), (None, Some("too_large"))]
+            [(None, Some("decoding")), (None, Some("resource_exhausted"))]
         );
     }
 
@@ -2432,7 +2436,7 @@ mod tests {
         let cancelled = metrics.processing();
         cancelled
             .cancellation_handle()
-            .cancel_with(ErrorType::Cancelled);
+            .cancel_with(ErrorType::Timeout);
         drop(cancelled);
         drop(metrics.processing());
 
@@ -2441,7 +2445,7 @@ mod tests {
             outcome_error_types(&snapshots, "receiver.pulled"),
             [
                 (Some("failure"), None),
-                (Some("failure"), Some("cancelled")),
+                (Some("failure"), Some("timeout")),
                 (Some("refused"), Some("authorization")),
             ]
         );
@@ -2450,7 +2454,7 @@ mod tests {
             [
                 (None, None),
                 (None, Some("authorization")),
-                (None, Some("cancelled")),
+                (None, Some("timeout")),
             ]
         );
     }

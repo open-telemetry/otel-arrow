@@ -286,23 +286,26 @@ problems local to the node.
 | --- | --- | --- |
 | `refused` | `authentication` | Missing, unusable, or rejected credentials. |
 | `refused` | `authorization` | The authenticated caller is not permitted. |
-| `refused` | `throttled` | A rate, concurrency, capacity, or memory limit refused the work. |
-| `refused` | `rejected` | The work was refused as invalid or unacceptable, including malformed input received from a client. |
-| `refused` | `too_large` | The refusing party enforced a size limit. |
-| `failure` | `encoding` | The node could not encode, convert, or decode data it owns. |
+| `refused` | `resource_exhausted` | A rate, concurrency, memory, queue, or capacity limit refused the work. |
+| `refused` | `rejected` | The work was refused as invalid or unacceptable, such as a decoded request that fails validation or a size limit. |
+| `failure` | `encoding` | The node could not encode or convert data for output. |
+| `failure` | `decoding` | The node could not parse, deserialize, or decompress data. |
 | `failure` | `timeout` | The operation exceeded its deadline. |
 | `failure` | `unavailable` | The destination or a required dependency was temporarily unavailable. |
 | `failure` | `transport` | Connection, name resolution, or TLS transport failed. |
 | `failure` | `server_error` | The destination reported a server-side failure. |
 | `failure` | `configuration` | Node configuration does not allow the operation, such as an unsupported signal. |
+| `failure` | `io` | A local file, storage, or stream read or write failed. |
 | `failure` | `internal` | An unexpected node-local condition. |
-| `failure` | `cancelled` | Work was abandoned because of cancellation or shutdown. |
 | `failure` | `_OTHER` | Anything else. |
 
 Map each node-specific failure reason to one category by who said no, not by
 the transport status alone. For example, an exporter that exceeds a URL length
-it built itself records `encoding`, not `rejected`. Keep finer reasons in
-node-specific diagnostics. Retryability is a separate concern and is not
+it built itself records `encoding`, not `rejected`. A receiver records a request
+it cannot parse, deserialize, or decompress as `decoding`, and one that decodes
+but fails validation as `rejected`. Each category should point to a distinct
+investigation or remediation; keep finer reasons in node-specific
+diagnostics. Retryability is a separate concern and is not
 encoded in `error.type`.
 
 ### Choose the boundary from the work being measured
@@ -427,7 +430,7 @@ let completed = self.metrics.boundary.processing().run(|processing| {
     processing.set_payload_size_with(|| request.encoded_len());
     let decoded = self
         .decode(request)
-        .map_err(|error| processing.unclassified_error(ErrorType::Rejected, error))?;
+        .map_err(|error| processing.unclassified_error(ErrorType::Decoding, error))?;
     let signal = decoded.signal_type();
     match self.process(decoded) {
         Ok(value) => Ok((signal, value)), // success

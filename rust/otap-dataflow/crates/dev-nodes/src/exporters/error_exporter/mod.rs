@@ -56,7 +56,7 @@ struct ErrorExporterConfig {
     pub error_type: Option<ErrorType>,
 }
 
-/// Parses an `error.type` value using its wire form, such as `throttled` or `_OTHER`.
+/// Parses an `error.type` value using its wire form, such as `resource_exhausted` or `_OTHER`.
 fn deserialize_error_type<'de, D>(deserializer: D) -> Result<Option<ErrorType>, D::Error>
 where
     D: Deserializer<'de>,
@@ -258,10 +258,10 @@ mod tests {
     fn config_parses_error_type_wire_values() {
         let parse = |config| serde_json::from_value::<ErrorExporterConfig>(config);
         assert_eq!(
-            parse(json!({"message": "m", "error_type": "too_large"}))
+            parse(json!({"message": "m", "error_type": "resource_exhausted"}))
                 .expect("valid error type")
                 .error_type,
-            Some(ErrorType::TooLarge)
+            Some(ErrorType::ResourceExhausted)
         );
         assert_eq!(
             parse(json!({"message": "m", "error_type": "_OTHER"}))
@@ -275,9 +275,13 @@ mod tests {
                 .error_type,
             None
         );
-        let error = parse(json!({"message": "m", "error_type": "TooLarge"}))
+        let error = parse(json!({"message": "m", "error_type": "ResourceExhausted"}))
             .expect_err("unknown error type");
-        assert!(error.to_string().contains("unknown error_type `TooLarge`"));
+        assert!(
+            error
+                .to_string()
+                .contains("unknown error_type `ResourceExhausted`")
+        );
     }
 
     /// Scenario: rejected messages are recorded with a refused category, a
@@ -286,12 +290,12 @@ mod tests {
     /// with its fixed outcome, and omits `error.type` when unclassified.
     #[test]
     fn rejections_record_configured_error_type() {
-        let mut throttled = new_exporter(Some(ErrorType::Throttled));
-        throttled.record_rejection(SignalType::Logs);
-        throttled.record_rejection(SignalType::Logs);
+        let mut exhausted = new_exporter(Some(ErrorType::ResourceExhausted));
+        exhausted.record_rejection(SignalType::Logs);
+        exhausted.record_rejection(SignalType::Logs);
         assert_eq!(
-            attempted(&mut throttled),
-            vec![("refused", Some("throttled"), 2)]
+            attempted(&mut exhausted),
+            vec![("refused", Some("resource_exhausted"), 2)]
         );
 
         let mut timeout = new_exporter(Some(ErrorType::Timeout));

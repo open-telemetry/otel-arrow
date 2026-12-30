@@ -33,15 +33,15 @@ config:
   # Error message used in every NACK (required).
   message: "forced exporter failure"
   # Shared error.type recorded for every rejected attempt (optional).
-  # One of the shared error types, such as throttled, timeout, or _OTHER.
+  # One of the shared error types, such as resource_exhausted, timeout, or _OTHER.
   # When omitted, attempts record outcome=failure without error.type.
-  error_type: throttled
+  error_type: resource_exhausted
 ```
 
 `error_type` takes the wire values listed in
 [Error types](../../../../../docs/telemetry/metrics-guide.md#error-types).
 The configured category also selects the recorded outcome: for example,
-`throttled` records `refused` and `timeout` records `failure`.
+`resource_exhausted` records `refused` and `timeout` records `failure`.
 
 ## Telemetry
 

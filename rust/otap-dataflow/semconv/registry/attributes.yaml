@@ -637,10 +637,6 @@ attributes:
       value: authorization_unavailable
       brief: The authorizer could not reach a decision.
       stability: development
-    - id: cancelled
-      value: cancelled
-      brief: The operation was abandoned because of cancellation or shutdown.
-      stability: development
     - id: client
       value: client
       brief: Geneva rejected the upload with a non-throttling client error.
@@ -676,6 +672,10 @@ attributes:
     - id: corrupt_journal
       value: corrupt_journal
       brief: Corrupt journal.
+      stability: development
+    - id: decoding
+      value: decoding
+      brief: This node could not parse, deserialize, or decompress data.
       stability: development
     - id: encoding
       value: encoding
@@ -718,6 +718,10 @@ attributes:
     - id: invalid_topic
       value: invalid_topic
       brief: A dynamic topic supplied by a transport header was invalid.
+      stability: development
+    - id: io
+      value: io
+      brief: A local file, storage, or stream read or write failed.
       stability: development
     - id: io_failure
       value: io_failure
@@ -809,6 +813,10 @@ attributes:
       value: rejected
       brief: The destination permanently rejected the batch.
       stability: development
+    - id: resource_exhausted
+      value: resource_exhausted
+      brief: A rate, concurrency, memory, queue, or capacity limit refused the operation.
+      stability: development
     - id: response_decode
       value: response_decode
       brief: The successful response body was not valid OTLP protobuf.
@@ -854,15 +862,11 @@ attributes:
       stability: development
     - id: throttled
       value: throttled
-      brief: A rate, concurrency, capacity, or memory limit refused the operation.
+      brief: Geneva throttled the upload.
       stability: development
     - id: timeout
       value: timeout
       brief: A consumer or broker request deadline expired.
-      stability: development
-    - id: too_large
-      value: too_large
-      brief: The payload exceeded a size limit enforced by the refusing party.
       stability: development
     - id: transport
       value: transport
