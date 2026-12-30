@@ -1469,6 +1469,31 @@ events:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
         - all (feature = "etw" , target_os = "windows")
+- name: geneva.exporter.error
+  brief: The geneva.exporter.error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: permanent
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
+        availability:
+        - feature = "geneva"
 - name: geneva.exporter.export_error
   brief: First failed Geneva upload or periodic summary of further upload failures.
   stability: development
@@ -1733,31 +1758,6 @@ events:
         - microsoft.exporter.geneva
         severity_levels:
         - info
-        sources:
-        - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
-        availability:
-        - feature = "geneva"
-- name: geneva_exporter.error
-  brief: The geneva_exporter.error internal telemetry event occurred.
-  stability: development
-  requirement_level: recommended
-  attributes:
-  - ref: error
-    requirement_level: required
-  - ref: permanent
-    requirement_level: required
-  entity_associations:
-  - otap.engine
-  annotations:
-    otap_dataflow:
-      scope_entities:
-      - otap.node
-      - otap.node.custom
-      wire:
-        scope_names:
-        - microsoft.exporter.geneva
-        severity_levels:
-        - debug
         sources:
         - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
         availability:

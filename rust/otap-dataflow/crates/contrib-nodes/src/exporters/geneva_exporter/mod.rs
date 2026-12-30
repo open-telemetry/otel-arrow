@@ -1976,7 +1976,7 @@ impl Exporter<OtapPdata> for GenevaExporter {
                                     .await;
                             }
                             otel_debug!(
-                                "geneva_exporter.error",
+                                "geneva.exporter.error",
                                 error = error.message(),
                                 permanent = error.is_permanent(),
                                 message = "Failed to export to Geneva"

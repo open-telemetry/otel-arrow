@@ -371,7 +371,7 @@ silently disables OBO. If you wrote `obo.events.audit` instead of
 | `geneva.exporter.export_recovered` | `info` | Confirmed recovery after 30 failure-free seconds and a fresh successful upload. |
 | `geneva.exporter.preparation_error` | `warn` | Independently bounded decoding, conversion, and encoding failures. |
 | `geneva.exporter.notification_error` | `warn` | Independently bounded Ack/Nack notification failures. |
-| `geneva_exporter.error` | `debug` | Per-payload export failure detail (superseded at `warn` by `geneva.exporter.export_error`). |
+| `geneva.exporter.error` | `debug` | Per-payload export failure detail (superseded at `warn` by `geneva.exporter.export_error`). |
 
 ### Bounded failure diagnostics
 
