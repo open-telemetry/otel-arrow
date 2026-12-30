@@ -11,7 +11,7 @@ use otel_arrow_dfe_admin_api::pipelines::{ReconfigureOutcome, ReconfigureRequest
 use otel_arrow_dfe_admin_api::{AdminClient, AdminEndpoint, HttpAdminClientSettings};
 use otel_arrow_dfe_config::engine::OtelDataflowSpec;
 use otel_arrow_dfe_config::validation::no_config;
-use otel_arrow_dfe_controller::Controller;
+use otel_arrow_dfe_controller::{Controller, ControllerRunOptions};
 use otel_arrow_dfe_core_nodes as _;
 use otel_arrow_dfe_engine::control::{AckMsg, NodeControlMsg};
 use otel_arrow_dfe_engine::error::Error as EngineError;
@@ -32,9 +32,9 @@ use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
 use otel_arrow_dfe_telemetry::metrics::MetricSetRegistrar as _;
 use otel_arrow_dfe_telemetry_macros::metric_set;
-use otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port;
 use prost::Message as _;
 use serde_json::{Value, json};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -248,11 +248,11 @@ fn recorded() -> i64 {
 /// the entities of the running instance are left.
 #[tokio::test]
 async fn exports_everything_that_replaced_instances_recorded() {
-    let admin_port = pick_unused_loopback_tcp_port();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").expect("bind admin listener");
+    let admin_port = admin_listener.local_addr().expect("admin address").port();
     let spec = json!({
         "version": "otel_dataflow/v1",
         "engine": {
-            "http_admin": {"bind_address": format!("127.0.0.1:{admin_port}")},
             "telemetry": {
                 "reporting_interval": "20ms",
                 "logs": {"providers": {
@@ -276,7 +276,13 @@ async fn exports_everything_that_replaced_instances_recorded() {
     let spec = OtelDataflowSpec::from_yaml(&spec.to_string()).expect("config should be valid");
     let engine = std::thread::spawn(move || {
         Controller::new(&OTAP_PIPELINE_FACTORY)
-            .run_till_shutdown(spec)
+            .run_till_shutdown_with_options(
+                spec,
+                ControllerRunOptions {
+                    admin_listener: Some(admin_listener),
+                    ..Default::default()
+                },
+            )
             .map_err(|error| error.to_string())
     });
     let endpoint =
