@@ -29,14 +29,12 @@ use rustls_native_certs::load_native_certs;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -190,6 +188,27 @@ pub struct ProxyConfig {
     /// This setting is ignored for `http://` proxy URLs.
     #[serde(default)]
     pub tls: Option<TlsClientConfig>,
+
+    /// The last strict `tls` client identity accepted for this configuration. Runtime state,
+    /// not configuration.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub accepted_identity: AcceptedProxyIdentity,
+}
+
+/// The last strict proxy.tls client identity accepted by one exporter.
+///
+/// Clones of a [`ProxyConfig`] share it, so reconnects and channel pool rebuilds of the same
+/// exporter reuse it. It is dropped with the exporter's configuration, so a new exporter
+/// validates its identity again and no private key outlives the exporter.
+#[derive(Clone, Default)]
+#[doc(hidden)]
+pub struct AcceptedProxyIdentity(Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>);
+
+impl std::fmt::Debug for AcceptedProxyIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcceptedProxyIdentity")
+    }
 }
 
 impl ProxyConfig {
@@ -217,6 +236,7 @@ impl ProxyConfig {
                 .ok()
                 .filter(|s| !s.is_empty()),
             tls: None,
+            accepted_identity: AcceptedProxyIdentity::default(),
         }
     }
 
@@ -231,6 +251,7 @@ impl ProxyConfig {
             all_proxy: self.all_proxy.or(env_config.all_proxy),
             no_proxy: self.no_proxy.or(env_config.no_proxy),
             tls: self.tls,
+            accepted_identity: self.accepted_identity,
         }
     }
 }
@@ -282,7 +303,7 @@ impl ProxyConfig {
         if parse_proxy_url(proxy_url)?.scheme != ProxyScheme::Https {
             return Ok(());
         }
-        let _identity = load_proxy_client_identity(tls).await?;
+        let _identity = load_proxy_client_identity(tls, &self.accepted_identity).await?;
         Ok(())
     }
 
@@ -578,6 +599,7 @@ async fn load_proxy_system_root_certs() -> Result<Vec<CertificateDer<'static>>, 
 /// Reads and checks the proxy.tls client identity, if one is configured.
 async fn load_proxy_client_identity(
     cfg: &TlsClientConfig,
+    accepted: &AcceptedProxyIdentity,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProxyError> {
     let cert_configured = cfg.config.cert_file.is_some()
         || cfg
@@ -623,11 +645,7 @@ async fn load_proxy_client_identity(
     };
 
     if cfg.config.strict_identity_validation {
-        let source = (
-            identity_source(cfg.config.cert_file.as_ref(), &cert_pem),
-            identity_source(cfg.config.key_file.as_ref(), &key_pem),
-        );
-        return accept_strict_proxy_identity(source, cert_pem, key_pem).map(Some);
+        return accept_strict_proxy_identity(accepted, cert_pem, key_pem).map(Some);
     }
 
     crate::tls_utils::check_local_client_identity(&cert_pem, &key_pem, false).map_err(|e| {
@@ -637,36 +655,19 @@ async fn load_proxy_client_identity(
     Ok(Some((cert_pem, key_pem)))
 }
 
-/// Where a proxy.tls client certificate or key comes from. Inline PEM is keyed by its hash.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum IdentitySource {
-    File(PathBuf),
-    Inline([u8; 32]),
-}
-
-fn identity_source(file: Option<&PathBuf>, pem: &[u8]) -> IdentitySource {
-    match file {
-        Some(path) => IdentitySource::File(path.clone()),
-        None => IdentitySource::Inline(Sha256::digest(pem).into()),
-    }
-}
-
 /// Returns the strict proxy.tls client identity to use for a new connection.
 ///
-/// The last accepted identity for each configured source is kept for the process, so
-/// reconnects and channel pool rebuilds reuse it without checking it again. Only changed
-/// material is validated. A replacement that fails validation is not used, and the last
-/// accepted identity stays in use; without one, the failure is returned.
+/// The exporter's last accepted identity is reused without checking it again, so reconnects
+/// and channel pool rebuilds keep working after it expires. Only changed material is
+/// validated. A replacement that fails validation is not used, and the last accepted
+/// identity stays in use; without one, the failure is returned.
 fn accept_strict_proxy_identity(
-    source: (IdentitySource, IdentitySource),
+    accepted: &AcceptedProxyIdentity,
     cert_pem: Vec<u8>,
     key_pem: Vec<u8>,
 ) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
-    type Accepted = HashMap<(IdentitySource, IdentitySource), (Vec<u8>, Vec<u8>)>;
-    static ACCEPTED: LazyLock<Mutex<Accepted>> = LazyLock::new(Mutex::default);
-
-    let mut accepted = ACCEPTED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(previous) = accepted.get(&source)
+    let mut accepted = accepted.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(previous) = accepted.as_ref()
         && previous.0 == cert_pem
         && previous.1 == key_pem
     {
@@ -674,10 +675,10 @@ fn accept_strict_proxy_identity(
     }
     match crate::tls_utils::check_local_client_identity(&cert_pem, &key_pem, true) {
         Ok(()) => {
-            let _previous = accepted.insert(source, (cert_pem.clone(), key_pem.clone()));
+            *accepted = Some((cert_pem.clone(), key_pem.clone()));
             Ok((cert_pem, key_pem))
         }
-        Err(error) => match accepted.get(&source) {
+        Err(error) => match accepted.as_ref() {
             Some(previous) => {
                 otel_warn!(
                     "otap_grpc_exporter.proxy.tls.identity_update_rejected",
@@ -696,6 +697,7 @@ fn accept_strict_proxy_identity(
 async fn build_proxy_tls_connector(
     proxy_host: &str,
     tls: Option<&TlsClientConfig>,
+    accepted: &AcceptedProxyIdentity,
 ) -> Result<(TlsConnector, ServerName<'static>), ProxyError> {
     if let Some(cfg) = tls {
         if cfg.insecure.unwrap_or(false) {
@@ -776,7 +778,7 @@ async fn build_proxy_tls_connector(
 
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
     let client_config = match tls {
-        Some(cfg) => match load_proxy_client_identity(cfg).await? {
+        Some(cfg) => match load_proxy_client_identity(cfg, accepted).await? {
             Some((cert_pem, key_pem)) => {
                 let cert_chain: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
                     .collect::<Result<Vec<_>, _>>()
@@ -806,10 +808,7 @@ async fn build_proxy_tls_connector(
     };
 
     let server_name = tls_server_name_for_proxy(proxy_host, tls)?;
-    Ok((
-        TlsConnector::from(std::sync::Arc::new(client_config)),
-        server_name,
-    ))
+    Ok((TlsConnector::from(Arc::new(client_config)), server_name))
 }
 
 /// Establishes an HTTP CONNECT tunnel through a proxy.
@@ -1052,9 +1051,12 @@ pub(crate) async fn connect_tcp_stream_with_proxy_config(
                 http_connect_tunnel_on_stream(stream, host, port, proxy_auth.as_deref()).await?
             }
             ProxyScheme::Https => {
-                let (connector, server_name) =
-                    build_proxy_tls_connector(proxy_host.as_str(), proxy_config.tls.as_ref())
-                        .await?;
+                let (connector, server_name) = build_proxy_tls_connector(
+                    proxy_host.as_str(),
+                    proxy_config.tls.as_ref(),
+                    &proxy_config.accepted_identity,
+                )
+                .await?;
                 let tls_stream = connector
                     .connect(server_name, stream)
                     .await
@@ -1113,20 +1115,26 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                build_proxy_tls_connector("localhost", Some(&config))
-                    .await
-                    .is_err(),
+                build_proxy_tls_connector(
+                    "localhost",
+                    Some(&config),
+                    &AcceptedProxyIdentity::default()
+                )
+                .await
+                .is_err(),
                 strict
             );
         }
     }
 
     /// Scenario: a strict file-backed proxy.tls client identity is first invalid, then valid,
-    /// then replaced by a pair that fails validation, then by a valid pair.
-    /// Guarantees: an identity that was never accepted is rejected, and new connections keep
-    /// the last accepted identity until a valid replacement arrives.
+    /// then replaced by a pair that fails validation, then by a valid pair. A second exporter
+    /// starts with the same file paths while the files are invalid.
+    /// Guarantees: one exporter keeps its last accepted identity across clones of its config
+    /// (reconnects and channel pool rebuilds) until a valid replacement arrives. A new exporter
+    /// does not reuse it, and an identity that was never accepted is rejected.
     #[tokio::test]
-    async fn strict_proxy_identity_keeps_last_accepted_identity() {
+    async fn strict_proxy_identity_is_kept_per_exporter() {
         use otel_arrow_dfe_test_tls_certs::generate_self_signed_cert;
 
         crate::crypto::ensure_crypto_provider();
@@ -1135,43 +1143,64 @@ mod tests {
         let key_path = directory.path().join("proxy-client.key");
         let first = generate_self_signed_cert("first", Some("first"), false);
         let second = generate_self_signed_cert("second", Some("second"), false);
-        let config = TlsClientConfig {
-            config: otel_arrow_dfe_config::tls::TlsConfig {
-                cert_file: Some(cert_path.clone()),
-                key_file: Some(key_path.clone()),
-                strict_identity_validation: true,
+        let new_exporter_config = || ProxyConfig {
+            https_proxy: Some("https://127.0.0.1:9".into()),
+            no_proxy: Some(String::new()),
+            tls: Some(TlsClientConfig {
+                config: otel_arrow_dfe_config::tls::TlsConfig {
+                    cert_file: Some(cert_path.clone()),
+                    key_file: Some(key_path.clone()),
+                    strict_identity_validation: true,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         };
         let install = |cert: &str, key: &str| {
             std::fs::write(&cert_path, cert).expect("Write proxy client certificate");
             std::fs::write(&key_path, key).expect("Write proxy client key");
         };
-        let load = || async {
-            load_proxy_client_identity(&config)
+        let identity = |proxy: ProxyConfig| async move {
+            let tls = proxy.tls.clone().expect("proxy.tls is configured");
+            load_proxy_client_identity(&tls, &proxy.accepted_identity)
                 .await
                 .map(|identity| identity.expect("Identity is configured"))
         };
+        let exporter = new_exporter_config();
 
         install(&first.cert_pem, &second.key_pem);
         assert!(
-            load().await.is_err(),
+            identity(exporter.clone()).await.is_err(),
             "An identity never accepted must be rejected"
         );
 
         install(&first.cert_pem, &first.key_pem);
-        let accepted = load().await.expect("A valid identity is accepted");
+        let accepted = identity(exporter.clone())
+            .await
+            .expect("A valid identity is accepted");
         assert_eq!(accepted.0, first.cert_pem.as_bytes());
 
         install(&second.cert_pem, &first.key_pem);
-        let retained = load()
+        let retained = identity(exporter.clone().merge_with_env())
             .await
-            .expect("The last accepted identity stays in use");
+            .expect("The exporter keeps its last accepted identity");
         assert_eq!(retained, accepted);
+        let target: Uri = "https://collector.invalid:4317"
+            .parse()
+            .expect("Target URI");
+        assert!(
+            new_exporter_config()
+                .check_strict_client_identity(&target)
+                .await
+                .is_err(),
+            "A new exporter must not reuse another exporter's accepted identity"
+        );
 
         install(&second.cert_pem, &second.key_pem);
-        let replaced = load().await.expect("A valid replacement is accepted");
+        let replaced = identity(exporter)
+            .await
+            .expect("A valid replacement is accepted");
         assert_eq!(replaced.0, second.cert_pem.as_bytes());
     }
 
@@ -1423,7 +1452,13 @@ mod tests {
             insecure: Some(true),
             ..TlsClientConfig::default()
         };
-        let err = match build_proxy_tls_connector("proxy.example.com", Some(&tls)).await {
+        let err = match build_proxy_tls_connector(
+            "proxy.example.com",
+            Some(&tls),
+            &AcceptedProxyIdentity::default(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected proxy TLS config validation error"),
             Err(err) => err,
         };
@@ -1439,7 +1474,13 @@ mod tests {
             insecure_skip_verify: Some(true),
             ..TlsClientConfig::default()
         };
-        let err = match build_proxy_tls_connector("proxy.example.com", Some(&tls)).await {
+        let err = match build_proxy_tls_connector(
+            "proxy.example.com",
+            Some(&tls),
+            &AcceptedProxyIdentity::default(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected proxy TLS config validation error"),
             Err(err) => err,
         };
@@ -1455,7 +1496,13 @@ mod tests {
             include_system_ca_certs_pool: Some(false),
             ..TlsClientConfig::default()
         };
-        let err = match build_proxy_tls_connector("proxy.example.com", Some(&tls)).await {
+        let err = match build_proxy_tls_connector(
+            "proxy.example.com",
+            Some(&tls),
+            &AcceptedProxyIdentity::default(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected trust store validation error"),
             Err(err) => err,
         };
@@ -1476,7 +1523,13 @@ mod tests {
             include_system_ca_certs_pool: Some(false),
             ..TlsClientConfig::default()
         };
-        let err = match build_proxy_tls_connector("proxy.example.com", Some(&tls)).await {
+        let err = match build_proxy_tls_connector(
+            "proxy.example.com",
+            Some(&tls),
+            &AcceptedProxyIdentity::default(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected proxy TLS config file read error"),
             Err(err) => err,
         };
@@ -1506,7 +1559,13 @@ mod tests {
             include_system_ca_certs_pool: Some(false),
             ..TlsClientConfig::default()
         };
-        let err = match build_proxy_tls_connector("proxy.example.com", Some(&tls)).await {
+        let err = match build_proxy_tls_connector(
+            "proxy.example.com",
+            Some(&tls),
+            &AcceptedProxyIdentity::default(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected partial mTLS validation error"),
             Err(err) => err,
         };
