@@ -99,7 +99,6 @@ impl ExtensionLifecycle {
             let control_sender = ext_wrapper.extension_control_sender();
             let shutdown_channel = ext_wrapper.take_shutdown_sender();
             let readiness_probe = ext_wrapper.take_readiness_probe();
-            let telemetry_guard = ext_wrapper.take_telemetry_guard();
             monitor.register(ext_ctx, key.clone(), entity_key, control_sender.as_ref());
             if let Some(channel) = shutdown_channel {
                 shutdown_channels.push((key.clone(), channel));
@@ -142,7 +141,6 @@ impl ExtensionLifecycle {
                         Err(e)
                     }
                 };
-                drop(telemetry_guard);
                 drop(control_sender);
                 (task_key, res)
             };
@@ -589,7 +587,6 @@ mod tests {
     fn drain_until_deadline_is_bounded_for_stuck_extension() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
             let key = ExtensionKey::new("stuck".into(), ExtensionVariant::Local);
             let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
                 FuturesUnordered::new();
@@ -615,7 +612,7 @@ mod tests {
                 phase: LifecyclePhase::ShuttingDown {
                     deadline: injected_deadline,
                 },
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -660,11 +657,8 @@ mod tests {
             let (key, channel, _shutdown_rx) = make_shutdown_channel("stuck");
             let entity_key =
                 ext_ctx.register_extension_entity("stuck".into(), ExtensionVariant::Local);
-            let mut monitor = ExtensionMetricsMonitor::new(
-                ext_ctx.clone(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-            );
+            let mut monitor =
+                ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
             monitor.register(&ext_ctx, key.clone(), entity_key, None);
 
             let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
@@ -750,7 +744,6 @@ mod tests {
                 ext_ctx.register_extension_entity("boom".into(), ExtensionVariant::Local);
 
             let mut monitor = ExtensionMetricsMonitor::new(
-                ext_ctx.clone(),
                 Duration::from_millis(50),
                 Duration::from_millis(50),
             );
@@ -830,8 +823,6 @@ mod tests {
     fn initiate_shutdown_is_single_shot() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-
             let (key_a, channel_a, mut rx_a) = make_shutdown_channel("a");
             let (key_b, channel_b, mut rx_b) = make_shutdown_channel("b");
 
@@ -841,7 +832,7 @@ mod tests {
                 shutdown_channels: vec![(key_a, channel_a), (key_b, channel_b)],
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx: mpsc::unbounded_channel().1,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -928,11 +919,8 @@ mod tests {
             let active_entity =
                 ext_ctx.register_extension_entity("active_ext".into(), ExtensionVariant::Local);
 
-            let monitor = ExtensionMetricsMonitor::new(
-                ext_ctx.clone(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-            );
+            let monitor =
+                ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
 
             let (tx, _rx) = flume::bounded(1);
             let reporter = MetricsReporter::new(tx);
@@ -968,9 +956,6 @@ mod tests {
     fn initiate_shutdown_in_one_scope_does_not_reach_another_scope() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ctx_a, _reg_a) = crate::testing::test_extension_host_ctx();
-            let (ctx_b, _reg_b) = crate::testing::test_extension_host_ctx();
-
             let (key_a, channel_a, mut rx_a) = make_shutdown_channel("a");
             let (key_b, channel_b, mut rx_b) = make_shutdown_channel("b");
 
@@ -980,7 +965,7 @@ mod tests {
                 shutdown_channels: vec![(key_a, channel_a)],
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ctx_a),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx: mpsc::unbounded_channel().1,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -991,7 +976,7 @@ mod tests {
                 shutdown_channels: vec![(key_b, channel_b)],
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ctx_b),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx: mpsc::unbounded_channel().1,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -1028,16 +1013,10 @@ mod tests {
             let (ctx_a, _reg_a) = crate::testing::test_extension_host_ctx();
             let (ctx_b, _reg_b) = crate::testing::test_extension_host_ctx();
 
-            let mut monitor_a = ExtensionMetricsMonitor::new(
-                ctx_a.clone(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-            );
-            let mut monitor_b = ExtensionMetricsMonitor::new(
-                ctx_b.clone(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-            );
+            let mut monitor_a =
+                ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
+            let mut monitor_b =
+                ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
 
             let (tx_a, rx_a) = mpsc::Channel::new(8);
             let (tx_b, rx_b) = mpsc::Channel::new(8);
@@ -1080,7 +1059,6 @@ mod tests {
     fn completed_extensions_are_pruned_from_shutdown_channels() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
 
             let (key_a, channel_a, _rx_a) = make_shutdown_channel("a");
             let (key_b, channel_b, _rx_b) = make_shutdown_channel("b");
@@ -1102,7 +1080,7 @@ mod tests {
                 shutdown_channels: vec![(key_a.clone(), channel_a), (key_b.clone(), channel_b)],
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -1143,8 +1121,6 @@ mod tests {
     fn initiate_shutdown_skips_already_completed_extension() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-
             let (key_a, channel_a, mut rx_a) = make_shutdown_channel("a");
             let (key_b, channel_b, mut rx_b) = make_shutdown_channel("b");
 
@@ -1165,7 +1141,7 @@ mod tests {
                 shutdown_channels: vec![(key_a.clone(), channel_a), (key_b.clone(), channel_b)],
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts: HashSet::new(),
                 extension_readiness_probes: Vec::new(),
@@ -1191,8 +1167,6 @@ mod tests {
     fn wait_all_spawned_returns_after_extensions_signal_spawned() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-
             let (started_tx, started_rx) = mpsc::unbounded_channel::<ExtensionKey>();
             let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
                 FuturesUnordered::new();
@@ -1220,7 +1194,7 @@ mod tests {
                 shutdown_channels: Vec::new(),
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts,
 
@@ -1247,7 +1221,6 @@ mod tests {
         // tasks against an already-dead extension.
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
 
             let (started_tx, started_rx) = mpsc::unbounded_channel::<ExtensionKey>();
             let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
@@ -1297,7 +1270,7 @@ mod tests {
                 shutdown_channels: Vec::new(),
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts,
 
@@ -1322,8 +1295,6 @@ mod tests {
     fn wait_all_spawned_surfaces_panic_before_signal() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-
             let (_started_tx, started_rx) = mpsc::unbounded_channel::<ExtensionKey>();
             let futures: FuturesUnordered<JoinHandle<(ExtensionKey, Result<(), Error>)>> =
                 FuturesUnordered::new();
@@ -1344,7 +1315,7 @@ mod tests {
                 shutdown_channels: Vec::new(),
                 _passive: Vec::new(),
                 phase: LifecyclePhase::Running,
-                monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+                monitor: ExtensionMetricsMonitor::disabled(),
                 started_rx,
                 pending_starts: HashSet::from([key]),
 
@@ -1368,7 +1339,6 @@ mod tests {
         });
     }
 
-    use crate::channel_metrics::ChannelMetricsRegistry;
     use crate::extension::ExtensionWrapper;
 
     #[derive(Clone)]
@@ -1434,7 +1404,7 @@ mod tests {
             let entity_key = ext_ctx
                 .register_extension_entity("disabled-monitor".into(), ExtensionVariant::Local);
 
-            let monitor = ExtensionMetricsMonitor::disabled(ext_ctx.clone());
+            let monitor = ExtensionMetricsMonitor::disabled();
             let (tx, _rx) = flume::bounded(1);
             let reporter = MetricsReporter::new(tx);
 
@@ -1527,7 +1497,7 @@ mod tests {
                 MetricsReporter::new(tx),
                 TerminalMetricsDeadline::default(),
                 &ext_ctx,
-                ExtensionMetricsMonitor::disabled(ext_ctx.clone()),
+                ExtensionMetricsMonitor::disabled(),
             );
             tokio::time::timeout(Duration::from_secs(5), lifecycle.wait_all_spawned())
                 .await
@@ -1541,91 +1511,11 @@ mod tests {
         });
     }
 
-    /// Scenario: an active extension owns a telemetry registration.
-    /// Guarantees: the registration remains alive for the extension's complete execution lifetime.
-    #[test]
-    fn extension_telemetry_guard_held_for_full_extension_lifetime() {
-        let rt = crate::testing::setup_test_runtime();
-        rt.block_on(async {
-            let (ext_ctx, registry) = crate::testing::test_extension_host_ctx();
-
-            let observed_close = std::rc::Rc::new(std::cell::Cell::new(false));
-            let observed_shutdown = std::rc::Rc::new(std::cell::Cell::new(false));
-            let ext = std::rc::Rc::new(ShutdownAwaitExt {
-                observed_close: observed_close.clone(),
-                observed_shutdown: observed_shutdown.clone(),
-            });
-
-            let cfg = crate::config::ExtensionConfig::new("guarded");
-            let user = std::sync::Arc::new(otel_arrow_dfe_config::extension::ExtensionUserConfig::new(
-                "urn:otap:extension:test".into(),
-                serde_json::Value::Null,
-            ));
-            let mut bundle = ExtensionWrapper::builder("guarded".into(), user, &cfg)
-                .active()
-                .local(ext)
-                .build()
-                .unwrap();
-
-            let mut channel_metrics = ChannelMetricsRegistry::default();
-            let (wrapper, entity_key) = bundle.take_local().unwrap().wire_telemetry(
-                &mut crate::context::ExtensionContext::new(ext_ctx.clone(), "guarded".into()),
-                &mut channel_metrics,
-                false,
-            );
-
-            assert!(
-                registry.visit_entity(entity_key, |_| ()).is_some(),
-                "baseline: entity must be registered before spawn"
-            );
-
-            let monitor = ExtensionMetricsMonitor::disabled(ext_ctx.clone());
-            let (tx, _rx) = flume::bounded(1);
-            let reporter = MetricsReporter::new(tx);
-
-            let mut lifecycle = ExtensionLifecycle::spawn(
-                vec![(wrapper, entity_key)],
-                &rt,
-                reporter,
-                TerminalMetricsDeadline::default(),
-                &ext_ctx,
-                monitor,
-            );
-
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                lifecycle.wait_all_spawned(),
-            )
-            .await
-            .expect("spawn barrier must not hang")
-            .expect("spawn barrier must succeed");
-
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            assert!(
-                registry.visit_entity(entity_key, |_| ()).is_some(),
-                "entity must remain registered for the entire duration of the extension's start().await",
-            );
-
-            lifecycle.initiate_shutdown(Some("test"));
-            lifecycle.drain_until_deadline().await;
-
-            assert!(observed_shutdown.get(), "extension must have observed Shutdown");
-            assert!(!observed_close.get(), "extension control channel must not have closed early");
-
-            drop(lifecycle);
-
-            assert!(
-                registry.visit_entity(entity_key, |_| ()).is_none(),
-                "EntityTelemetryGuard must unregister the entity after start() returns",
-            );
-        });
-    }
-
     // wait_all_ready tests: exercise the readiness gate in isolation
     // (no ExtensionWrapper). Probes are injected directly into an
     // otherwise empty lifecycle.
 
-    fn empty_lifecycle(ext_ctx: ExtensionHostContext) -> ExtensionLifecycle {
+    fn empty_lifecycle() -> ExtensionLifecycle {
         let (_started_tx, started_rx) = mpsc::unbounded_channel::<ExtensionKey>();
         ExtensionLifecycle {
             futures: FuturesUnordered::new(),
@@ -1633,7 +1523,7 @@ mod tests {
             shutdown_channels: Vec::new(),
             _passive: Vec::new(),
             phase: LifecyclePhase::Running,
-            monitor: ExtensionMetricsMonitor::disabled(ext_ctx),
+            monitor: ExtensionMetricsMonitor::disabled(),
             started_rx,
             pending_starts: HashSet::new(),
             extension_readiness_probes: Vec::new(),
@@ -1646,8 +1536,7 @@ mod tests {
     fn wait_all_ready_is_zero_cost_noop_when_no_extension_opted_in() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let outcome =
                 tokio::time::timeout(Duration::from_millis(50), lifecycle.wait_all_ready()).await;
@@ -1661,8 +1550,7 @@ mod tests {
     fn wait_all_ready_resolves_when_signaller_fires() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let (sig, probe) = crate::extension::ReadinessSignaller::pair(Duration::from_secs(60));
             lifecycle.extension_readiness_probes.push((
@@ -1688,8 +1576,7 @@ mod tests {
     fn wait_all_ready_surfaces_signaller_dropped_with_named_extension() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let (sig, probe) = crate::extension::ReadinessSignaller::pair(Duration::from_secs(60));
             lifecycle.extension_readiness_probes.push((
@@ -1716,8 +1603,7 @@ mod tests {
     fn wait_all_ready_surfaces_timeout_with_named_extension() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let probe_timeout = Duration::from_millis(40);
             let (sig, probe) = crate::extension::ReadinessSignaller::pair(probe_timeout);
@@ -1760,8 +1646,7 @@ mod tests {
         let _clock_guard = clock.install();
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             // Far beyond what a wall-clock test could wait for: only the
             // simulated clock can reach this deadline.
@@ -1816,8 +1701,7 @@ mod tests {
             // longest timeout.
             tokio::time::pause();
 
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             // Three fast extensions that signal immediately, plus a laggard
             // with the longest timeout that never signals. The gate must wait
@@ -1879,8 +1763,7 @@ mod tests {
             // can use a tight margin even with a far longer probe present.
             tokio::time::pause();
 
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             // One extension times out quickly; another has a much longer
             // timeout. Neither signals. The gate must fail as soon as the
@@ -1933,8 +1816,7 @@ mod tests {
     fn wait_all_ready_surfaces_extension_task_failure_while_probe_pending() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let (sig, probe) = crate::extension::ReadinessSignaller::pair(Duration::from_secs(60));
             lifecycle.extension_readiness_probes.push((
@@ -1971,8 +1853,7 @@ mod tests {
     fn wait_all_ready_is_idempotent_after_drain() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let (sig, probe) = crate::extension::ReadinessSignaller::pair(Duration::from_secs(60));
             lifecycle.extension_readiness_probes.push((
@@ -1998,8 +1879,7 @@ mod tests {
     fn wait_all_ready_partial_signal_in_dual_variant_lifecycle_names_laggard() {
         let rt = crate::testing::setup_test_runtime();
         rt.block_on(async {
-            let (ext_ctx, _registry) = crate::testing::test_extension_host_ctx();
-            let mut lifecycle = empty_lifecycle(ext_ctx);
+            let mut lifecycle = empty_lifecycle();
 
             let shared_timeout = Duration::from_secs(60);
             let (shared_sig, shared_probe) =

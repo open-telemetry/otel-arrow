@@ -16,7 +16,7 @@ use crate::context::PipelineContext;
 use crate::control::{
     Controllable, NodeControlMsg, PipelineCompletionMsgSender, RuntimeCtrlMsgSender,
 };
-use crate::entity_context::NodeTelemetryGuard;
+use crate::entity_context::NodeTelemetryHandle;
 use crate::error::{Error, ExporterErrorKind};
 use crate::local::exporter as local;
 use crate::local::message::{LocalReceiver, LocalSender};
@@ -55,7 +55,7 @@ pub enum ExporterWrapper<PData> {
         /// Receiver for PData messages.
         pdata_receiver: Option<Receiver<PData>>,
         /// Telemetry guard for node lifecycle cleanup.
-        telemetry: Option<NodeTelemetryGuard>,
+        telemetry: Option<NodeTelemetryHandle>,
         /// Shared compiler-owned runtime bindings, when constructed by the pipeline factory.
         node_bindings: Option<Arc<NodeBindings>>,
     },
@@ -76,7 +76,7 @@ pub enum ExporterWrapper<PData> {
         /// Receiver for PData messages.
         pdata_receiver: Option<SharedReceiver<PData>>,
         /// Telemetry guard for node lifecycle cleanup.
-        telemetry: Option<NodeTelemetryGuard>,
+        telemetry: Option<NodeTelemetryHandle>,
         /// Shared compiler-owned runtime bindings, when constructed by the pipeline factory.
         node_bindings: Option<Arc<NodeBindings>>,
     },
@@ -150,7 +150,7 @@ impl<PData> ExporterWrapper<PData> {
         }
     }
 
-    pub(crate) fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self {
+    pub(crate) fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self {
         match self {
             ExporterWrapper::Local {
                 node_id,
@@ -171,7 +171,7 @@ impl<PData> ExporterWrapper<PData> {
                 control_receiver,
                 pdata_receiver,
                 node_bindings,
-                telemetry: Some(guard),
+                telemetry: Some(handle),
             },
             ExporterWrapper::Shared {
                 node_id,
@@ -192,12 +192,12 @@ impl<PData> ExporterWrapper<PData> {
                 control_receiver,
                 pdata_receiver,
                 node_bindings,
-                telemetry: Some(guard),
+                telemetry: Some(handle),
             },
         }
     }
 
-    pub(crate) const fn take_telemetry_guard(&mut self) -> Option<NodeTelemetryGuard> {
+    pub(crate) const fn take_telemetry(&mut self) -> Option<NodeTelemetryHandle> {
         match self {
             ExporterWrapper::Local { telemetry, .. } => telemetry.take(),
             ExporterWrapper::Shared { telemetry, .. } => telemetry.take(),

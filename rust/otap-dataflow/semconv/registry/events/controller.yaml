@@ -300,27 +300,6 @@ events:
         sources:
         - crates/controller/src/controller_monitor.rs
         availability: []
-- name: controller.monitor.unregister_failed
-  brief: The controller.monitor.unregister_failed internal telemetry event occurred.
-  stability: development
-  requirement_level: recommended
-  attributes:
-  - ref: extension_id
-    requirement_level: required
-  entity_associations:
-  - otap.engine
-  annotations:
-    otap_dataflow:
-      scope_entities:
-      - otap.controller_extension
-      wire:
-        scope_names:
-        - otel.extension.controller_monitor
-        severity_levels:
-        - warn
-        sources:
-        - crates/controller/src/controller_monitor.rs
-        availability: []
 - name: controller.numa_topology.detected
   brief: Emitted by OTAP Dataflow as `controller.numa_topology.detected`.
   stability: development

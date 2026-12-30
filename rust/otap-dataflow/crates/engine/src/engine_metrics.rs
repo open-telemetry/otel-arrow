@@ -208,7 +208,6 @@ pub struct EngineMetricsMonitor {
     /// Process-wide console output totals at the start of this run or monitor.
     console_baseline: ServiceStats,
     reporter: MetricsReporter,
-    registry: TelemetryRegistryHandle,
     /// Wall-clock anchor for the current measurement interval.
     wall_start: Instant,
     /// Process-wide CPU time anchor for the current measurement interval.
@@ -270,7 +269,6 @@ impl EngineMetricsMonitor {
             console_output,
             console_baseline,
             reporter,
-            registry,
             wall_start: Instant::now(),
             cpu_start: ProcessTime::now(),
             num_cores,
@@ -381,18 +379,6 @@ impl EngineMetricsMonitor {
 impl EngineMetricsMonitor {
     fn process_metrics(&self) -> &MetricSet<EngineMetrics> {
         self.metrics.as_ref().expect("process metrics are enabled")
-    }
-}
-
-impl Drop for EngineMetricsMonitor {
-    fn drop(&mut self) {
-        let process_key = self.metrics.as_ref().map(MetricSet::metric_set_key);
-        for key in process_key
-            .into_iter()
-            .chain([self.console_output.metric_set_key()])
-        {
-            let _ = self.registry.unregister_metric_set(key);
-        }
     }
 }
 
@@ -862,8 +848,5 @@ mod tests {
             names.contains(&"engine.console_output"),
             "missing console output set: {names:?}"
         );
-
-        drop(monitor);
-        assert_eq!(registry.metric_set_count(), registered_before);
     }
 }

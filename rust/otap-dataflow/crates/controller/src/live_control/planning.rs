@@ -1193,7 +1193,7 @@ impl<
         };
         let entity = match (&current_deployment, planned_group_entity) {
             (Some(current), _) => Some(Arc::clone(&current.entity)),
-            (None, Some(group)) => Some(PipelineEntityOwner::register(
+            (None, Some(group)) => Some(register_pipeline_entity(
                 &self.controller_context,
                 Arc::clone(group),
                 &pipeline_id,
@@ -1490,7 +1490,7 @@ impl<
             // A worker can record its terminal exit under this mutex just
             // before its failure callback runs. Do not commit in that gap.
             if matches!(plan.action, RolloutAction::Create) {
-                let planned_group = plan.target_deployment.entity.group.key();
+                let planned_group = plan.target_deployment.group_entity().key();
                 if let Some(group) = state.group_entities.get(&plan.pipeline_group_id)
                     && group.key() != planned_group
                 {
@@ -1524,7 +1524,7 @@ impl<
             let _ = state
                 .group_entities
                 .entry(plan.pipeline_group_id.clone())
-                .or_insert_with(|| Arc::clone(&plan.target_deployment.entity.group));
+                .or_insert_with(|| Arc::clone(plan.target_deployment.group_entity()));
             _ = state
                 .logical_pipelines
                 .insert(plan.pipeline_key.clone(), plan.target_deployment.clone());

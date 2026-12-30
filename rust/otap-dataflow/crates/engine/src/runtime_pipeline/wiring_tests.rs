@@ -42,7 +42,7 @@ use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
 use otel_arrow_dfe_telemetry::entity::EntityRecord;
 use otel_arrow_dfe_telemetry::instrument::Counter;
-use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetExport, MetricValue};
+use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetExport};
 use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::{InternalTelemetrySystem, LogContext};
 use otel_arrow_dfe_telemetry_macros::metric_set;
@@ -363,7 +363,7 @@ static FACTORY: PipelineFactory<TestData> =
 struct Fixture {
     context: PipelineContext,
     registry: TelemetryRegistryHandle,
-    _instance: InstanceOwner,
+    instance: InstanceOwner,
 }
 
 impl Fixture {
@@ -373,8 +373,21 @@ impl Fixture {
         Self {
             context,
             registry,
-            _instance: instance,
+            instance,
         }
+    }
+
+    /// Drops the instance, and checks that only the entities of the engine are left.
+    fn assert_released_with_the_instance(self) {
+        drop(self.instance);
+        for entity in self.registry.entities() {
+            assert!(
+                ["engine", "numa_node", "core"].contains(&entity.entity_type()),
+                "{} is left",
+                entity.entity_type()
+            );
+        }
+        assert_eq!(self.registry.metric_set_count(), 0);
     }
 
     /// Builds receivers `r1` and `r2`, and exporters `e1` and `e2`.
@@ -416,14 +429,13 @@ impl Fixture {
         )
     }
 
-    /// Returns the registered ports and pdata channels of a type.
-    fn wired(&self, pipeline: &RuntimePipeline<TestData>, r#type: &str) -> Vec<Arc<EntityRecord>> {
-        let wiring = pipeline.wiring.as_ref().expect("the pipeline is wired");
-        wiring
-            .entities
-            .iter()
-            .map(|key| self.registry.entity(*key).expect("registered"))
+    /// Returns the registered entities of a type. Of the channels, only those for pdata.
+    fn wired(&self, r#type: &str) -> Vec<Arc<EntityRecord>> {
+        self.registry
+            .entities()
+            .into_iter()
             .filter(|entity| entity.entity_type() == r#type)
+            .filter(|entity| r#type != "channel" || text(entity, "kind") == "pdata")
             .collect()
     }
 
@@ -569,14 +581,13 @@ fn message_counts(fixture: &Fixture, pipeline: &RuntimePipeline<TestData>) -> Ve
 /// Checks a channel with two sources and `destinations`, for both kinds of endpoints.
 fn check_channel(exporter: &str, destinations: &[&str], expected: [&str; 3]) {
     let fixture = Fixture::new();
-    let entities = fixture.registry.entity_count();
     let connections = format!(
         "  - {{ from: [r1, r2], to: [{}] }}",
         destinations.join(", ")
     );
     let mut pipeline = fixture.build(exporter, &connections, MetricLevel::Basic);
 
-    let channels = fixture.wired(&pipeline, "channel");
+    let channels = fixture.wired("channel");
     assert_eq!(channels.len(), 1);
     let channel = &channels[0];
     assert_eq!(
@@ -590,7 +601,7 @@ fn check_channel(exporter: &str, destinations: &[&str], expected: [&str; 3]) {
         .collect();
     assert_eq!(fixture.destinations(channel), inputs);
 
-    let ports = fixture.wired(&pipeline, "port");
+    let ports = fixture.wired("port");
     assert_eq!(ports.len(), 2 + destinations.len());
     let outputs: BTreeSet<_> = ports
         .iter()
@@ -605,8 +616,25 @@ fn check_channel(exporter: &str, destinations: &[&str], expected: [&str; 3]) {
 
     // Two sets per source, one per destination, and one for the queue. Every node has
     // a control channel, with a queue of its own.
-    let wiring = pipeline.wiring.as_ref().expect("wired");
-    assert_eq!(wiring.metric_sets.len(), 4 + destinations.len() + 1);
+    let mut metric_sets = BTreeSet::new();
+    fixture.registry.visit_current_metrics_with_item_attrs(
+        |descriptor, scope, attributes, _| {
+            let is_pdata = scope
+                .iter_attributes()
+                .any(|(key, value)| key == "channel.kind" && value.to_string_value() == "pdata");
+            if is_pdata {
+                let endpoint: Vec<_> = attributes
+                    .iter()
+                    .filter(|(key, _)| ["node.id", "port.id"].contains(key))
+                    .map(|(_, value)| (*value).to_owned())
+                    .collect();
+                // The counters of messages and failures are two sets with one name.
+                let _ = metric_sets.insert((descriptor.name, descriptor.metrics[0].name, endpoint));
+            }
+        },
+        true,
+    );
+    assert_eq!(metric_sets.len(), 4 + destinations.len() + 1);
     assert_eq!(queue_snapshots(&pipeline).len(), ports.len() + 1);
 
     // Every port gets a different number of messages, so that swapped labels are noticed.
@@ -621,15 +649,14 @@ fn check_channel(exporter: &str, destinations: &[&str], expected: [&str; 3]) {
     send(&pipeline, "r2");
     send(&pipeline, "r2");
     // The queue is still reported after its receivers are gone.
-    let wired = pipeline.wiring.as_ref().expect("wired").metric_sets.clone();
-    let depth = |pipeline: &RuntimePipeline<TestData>| {
-        let queue = queue_snapshots(pipeline)
-            .into_iter()
-            .find(|snapshot| wired.contains(&snapshot.key()))
-            .expect("the queue is reported");
-        queue.get_metrics()[0].clone()
+    // The control channels are empty.
+    let depth = |pipeline: &RuntimePipeline<TestData>| -> u64 {
+        queue_snapshots(pipeline)
+            .iter()
+            .map(|snapshot| snapshot.get_metrics()[0].to_u64_lossy())
+            .sum()
     };
-    assert_eq!(depth(&pipeline), MetricValue::U64(2));
+    assert_eq!(depth(&pipeline), 2);
     assert_eq!(received(&mut pipeline, last), 2);
     let count = |endpoint: &str, count| (endpoint.to_owned(), count);
     let mut counts = if destinations.len() == 1 {
@@ -644,17 +671,16 @@ fn check_channel(exporter: &str, destinations: &[&str], expected: [&str; 3]) {
     counts.push(count("channel.sender r2:default", 2));
     assert_eq!(message_counts(&fixture, &pipeline), counts);
     pipeline.exporters.clear();
-    assert_eq!(depth(&pipeline), MetricValue::U64(0));
+    assert_eq!(depth(&pipeline), 0);
 
     drop(pipeline);
-    assert_eq!(fixture.registry.entity_count(), entities);
-    assert_eq!(fixture.registry.metric_set_count(), 0);
+    fixture.assert_released_with_the_instance();
 }
 
 /// Scenario: two receivers send to one or two exporters, which are local or shared.
 /// Guarantees: every queue is one channel entity with one queue metric set, connected ports
 /// are registered once and refer to the channel, each endpoint counts its own messages under
-/// its own `node.id` and `port.id`, and dropping the pipeline releases all.
+/// its own `node.id` and `port.id`, and dropping the instance releases all.
 #[test]
 fn each_queue_is_one_channel_between_its_ports() {
     check_channel(LOCAL_EXPORTER, &["e1"], ["local", "mpsc", "internal"]);
@@ -671,8 +697,8 @@ fn ports_and_channels_do_not_depend_on_channel_metrics() {
     let connections = "  - { from: [r1, r2], to: [e1, e2] }";
     let mut pipeline = fixture.build(LOCAL_EXPORTER, connections, MetricLevel::None);
 
-    assert_eq!(fixture.wired(&pipeline, "channel").len(), 1);
-    assert_eq!(fixture.wired(&pipeline, "port").len(), 4);
+    assert_eq!(fixture.wired("channel").len(), 1);
+    assert_eq!(fixture.wired("port").len(), 4);
     assert!(pipeline.channel_metrics.is_empty());
     assert_eq!(fixture.registry.metric_set_count(), 0);
     sender(&pipeline, "r1")
@@ -691,7 +717,7 @@ fn two_channels_into_one_node_share_its_input_port() {
     let connections = "  - { from: r1, to: e1 }\n  - { from: r2, to: [e1, e2] }";
     let mut pipeline = fixture.build(LOCAL_EXPORTER, connections, MetricLevel::Basic);
 
-    let channels = fixture.wired(&pipeline, "channel");
+    let channels = fixture.wired("channel");
     assert_eq!(channels.len(), 2);
     assert_eq!(fixture.destinations(&channels[0]), names(["e1:input"]));
     assert_eq!(
@@ -699,7 +725,7 @@ fn two_channels_into_one_node_share_its_input_port() {
         names(["e1:input", "e2:input"])
     );
     let inputs: Vec<_> = fixture
-        .wired(&pipeline, "port")
+        .wired("port")
         .iter()
         .map(|port| fixture.port_name(port))
         .filter(|name| name == "e1:input")
@@ -722,11 +748,11 @@ fn an_output_port_refers_to_the_channel_of_its_last_connection() {
     let connections = "  - { from: r1, to: e1 }\n  - { from: r1, to: e2 }";
     let mut pipeline = fixture.build(LOCAL_EXPORTER, connections, MetricLevel::Basic);
 
-    let channels = fixture.wired(&pipeline, "channel");
+    let channels = fixture.wired("channel");
     assert_eq!(channels.len(), 2);
     assert_eq!(fixture.destinations(&channels[1]), names(["e2:input"]));
     let outputs: Vec<_> = fixture
-        .wired(&pipeline, "port")
+        .wired("port")
         .into_iter()
         .filter(|port| fixture.port_name(port) == "r1:default")
         .collect();
@@ -742,14 +768,14 @@ fn an_output_port_refers_to_the_channel_of_its_last_connection() {
 
 /// Scenario: the first of two edges can be wired. The second one fails, either before its
 /// channel is created or when its sender is handed to a node that cannot send.
-/// Guarantees: the error is returned, and no port, channel or metric set is left behind.
+/// Guarantees: the error is returned, and no port, channel or metric set is left behind once
+/// the instance is dropped.
 #[test]
 fn a_failure_halfway_through_wiring_leaves_nothing_registered() {
     for fails_when_applied in [false, true] {
         let fixture = Fixture::new();
         let connections = "  - { from: r1, to: e1 }\n  - { from: r1, to: e2 }";
         let mut pipeline = fixture.build(LOCAL_EXPORTER, connections, MetricLevel::Basic);
-        drop(pipeline.wiring.take());
 
         let mut build_state = BuildState::new();
         let node = |index: usize, name: &str| NodeId {
@@ -777,8 +803,6 @@ fn a_failure_halfway_through_wiring_leaves_nothing_registered() {
                 .register_node(node_type, id, telemetry)
                 .expect("the name is unique");
         }
-        let entities = fixture.registry.entity_count();
-        let metric_sets = fixture.registry.metric_set_count();
 
         let edges = [node(r1, "r1"), node(broken, "r2")]
             .map(|node_id| HyperEdgeRuntime {
@@ -802,8 +826,7 @@ fn a_failure_halfway_through_wiring_leaves_nothing_registered() {
         assert!(matches!(result, Err(Error::UnknownNode { .. })));
         // The channel of the first edge was registered and has metrics.
         assert!(!build_state.channel_metrics.into_handles().is_empty());
-        assert_eq!(fixture.registry.entity_count(), entities);
-        assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+        fixture.assert_released_with_the_instance();
     }
 }
 
@@ -836,8 +859,6 @@ fn run(build: impl FnOnce(&Fixture) -> RuntimePipeline<TestData>) -> (bool, Vec<
             .block_on(collection)
     });
     let events = ObservedStateStore::new(&ObservedStateSettings::default(), registry.clone());
-    let entities = registry.entity_count();
-    let metric_sets = registry.metric_set_count();
 
     let pipeline = build(&fixture);
     let (runtime_tx, runtime_rx) = runtime_ctrl_msg_channel(8);
@@ -866,10 +887,8 @@ fn run(build: impl FnOnce(&Fixture) -> RuntimePipeline<TestData>) -> (bool, Vec<
         .expect("the collector does not panic")
         .expect("the collector stops");
 
-    // Unregistered metric sets stay until their last values are exported.
     let exported = registry.drain_metric_export_batch().metric_sets;
-    assert_eq!(registry.entity_count(), entities);
-    assert_eq!(registry.metric_set_count(), metric_sets);
+    fixture.assert_released_with_the_instance();
     (result.is_ok(), exported)
 }
 
@@ -1001,11 +1020,11 @@ fn extension_metric_owners(registry: &TelemetryRegistryHandle) -> Vec<String> {
 
 /// Scenario: an extension with two variants has the name of a node. The nodes use none, one or
 /// both of its variants.
-/// Guarantees: each used variant is one extension entity, distinct from the node, with a control
-/// channel and its own metric set. Nothing that the factory registered for a pruned variant is
-/// left.
+/// Guarantees: only the used variants are kept, each as one extension entity that is distinct
+/// from the node and has a metric set and a control channel. The entities and metric sets that
+/// the factory registered for the others are gone once the pipeline is built.
 #[test]
-fn only_used_extension_variants_are_registered() {
+fn only_used_extension_variants_stay_registered() {
     let mut without_extensions = None;
     for (claims, used) in [
         (["", ""], &[][..]),
@@ -1014,10 +1033,6 @@ fn only_used_extension_variants_are_registered() {
         (["local", "shared"], &["local", "shared"][..]),
     ] {
         let fixture = Fixture::new();
-        let before = (
-            fixture.registry.entity_count(),
-            fixture.registry.metric_set_count(),
-        );
         let pipeline = fixture.build_config(extension_config(claims), TelemetryPolicy::default());
 
         let mut variants = Vec::new();
@@ -1028,21 +1043,36 @@ fn only_used_extension_variants_are_registered() {
             variants.push(text(&extension, "variant"));
         }
         assert_eq!(variants, used);
-
         assert_eq!(extension_metric_owners(&fixture.registry), used);
+        assert_eq!(fixture.wired("pipeline_extension").len(), used.len());
 
-        // Each variant adds itself and its control channel.
+        // Each used variant adds its entity and its control channel.
         let entities = fixture.registry.entity_count();
         let base = *without_extensions.get_or_insert(entities);
         assert_eq!(entities, base + 2 * used.len());
 
         drop(pipeline);
-        let after = (
-            fixture.registry.entity_count(),
-            fixture.registry.metric_set_count(),
-        );
-        assert_eq!(after, before);
+        fixture.assert_released_with_the_instance();
     }
+}
+
+/// Scenario: a pipeline defines an extension with two variants, but no node binds to it.
+/// Guarantees: neither its entities nor its metric sets are left once the pipeline is built.
+#[test]
+fn an_unbound_extension_does_not_stay_registered() {
+    let fixture = Fixture::new();
+    let yaml = extension_yaml(["", ""]).replace("    capabilities: { no_op_stateless: r1 }\n", "");
+    assert!(!yaml.contains("capabilities"));
+    let config =
+        PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
+    let pipeline = fixture.build_config(config, TelemetryPolicy::default());
+
+    assert!(pipeline.extensions.is_empty());
+    assert!(fixture.wired("pipeline_extension").is_empty());
+    assert!(extension_metric_owners(&fixture.registry).is_empty());
+
+    drop(pipeline);
+    fixture.assert_released_with_the_instance();
 }
 
 /// Scenario: a factory registers metrics for two variants, but builds only the shared one.
@@ -1051,9 +1081,6 @@ fn only_used_extension_variants_are_registered() {
 #[test]
 fn telemetry_of_a_variant_that_is_not_built_is_rejected() {
     let fixture = Fixture::new();
-    let entities = fixture.registry.entity_count();
-    let metric_sets = fixture.registry.metric_set_count();
-
     let yaml = extension_yaml(["shared", ""]).replace(EXTENSION, SHARED_EXTENSION);
     let config =
         PipelineConfig::from_yaml("group".into(), "pipeline".into(), &yaml).expect("valid config");
@@ -1067,8 +1094,7 @@ fn telemetry_of_a_variant_that_is_not_built_is_rejected() {
         message.contains("extension 'r1': local telemetry"),
         "{message}"
     );
-    assert_eq!(fixture.registry.entity_count(), entities);
-    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+    fixture.assert_released_with_the_instance();
 }
 
 /// Scenario: the factory of an extension fails after it registered metrics for both variants.
@@ -1076,9 +1102,6 @@ fn telemetry_of_a_variant_that_is_not_built_is_rejected() {
 #[test]
 fn a_failed_create_releases_the_extension() {
     let fixture = Fixture::new();
-    let entities = fixture.registry.entity_count();
-    let metric_sets = fixture.registry.metric_set_count();
-
     let yaml =
         extension_yaml(["local", "shared"]).replacen("config: null", "config: { fails: true }", 1);
     let config =
@@ -1088,8 +1111,7 @@ fn a_failed_create_releases_the_extension() {
     };
 
     assert!(error.to_string().contains("test failure"), "{error}");
-    assert_eq!(fixture.registry.entity_count(), entities);
-    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+    fixture.assert_released_with_the_instance();
 }
 
 /// Scenario: the factory of a node fails after the extensions were created.
@@ -1097,35 +1119,31 @@ fn a_failed_create_releases_the_extension() {
 #[test]
 fn a_failed_node_releases_the_extensions() {
     let fixture = Fixture::new();
-    let entities = fixture.registry.entity_count();
-    let metric_sets = fixture.registry.metric_set_count();
-
     let config = extension_config(["local", "fail"]);
     let Err(error) = fixture.try_build(config, TelemetryPolicy::default()) else {
         panic!("the receiver fails");
     };
 
     assert!(error.to_string().contains("receiver failure"), "{error}");
-    assert_eq!(fixture.registry.entity_count(), entities);
-    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+    fixture.assert_released_with_the_instance();
 }
 
-/// Scenario: a build fails after the extensions were registered.
+/// Scenario: a build fails after the extensions were registered and the unused variants, if
+/// any, were removed.
 /// Guarantees: their entities, control channels and metric sets are released.
 #[test]
 fn a_failed_build_releases_its_extensions() {
-    let fixture = Fixture::new();
-    let entities = fixture.registry.entity_count();
-    let metric_sets = fixture.registry.metric_set_count();
+    for claims in [["local", "shared"], ["local", ""], ["", ""]] {
+        let fixture = Fixture::new();
+        // An exporter cannot send. Without validation, this is noticed when the nodes are
+        // connected.
+        let yaml = extension_yaml(claims) + "  - { from: e1, to: e1 }\n";
+        let config = serde_yaml::from_str(&yaml).expect("valid YAML");
+        let result = fixture.try_build(config, TelemetryPolicy::default());
 
-    // An exporter cannot send. Without validation, this is noticed when the nodes are connected.
-    let yaml = extension_yaml(["local", "shared"]) + "  - { from: e1, to: e1 }\n";
-    let config = serde_yaml::from_str(&yaml).expect("valid YAML");
-    let result = fixture.try_build(config, TelemetryPolicy::default());
-
-    assert!(matches!(result, Err(Error::UnknownNode { .. })));
-    assert_eq!(fixture.registry.entity_count(), entities);
-    assert_eq!(fixture.registry.metric_set_count(), metric_sets);
+        assert!(matches!(result, Err(Error::UnknownNode { .. })));
+        fixture.assert_released_with_the_instance();
+    }
 }
 
 /// Scenario: a pipeline runs both variants of an extension until its input ends. Their last

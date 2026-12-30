@@ -111,7 +111,7 @@ impl MetricSetRegistry {
     ) -> Vec<String> {
         let attributes = sorted(registration_attributes);
         let registered: Vec<StreamName<'_>> = self
-            .active_by_entity
+            .by_entity
             .get(&entity_key)
             .into_iter()
             .flatten()

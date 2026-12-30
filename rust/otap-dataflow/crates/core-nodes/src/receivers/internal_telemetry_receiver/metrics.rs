@@ -8,6 +8,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ConfigAttributeValue;
 use otel_arrow_dfe_engine::entities::ENTITY_TYPES;
+use otel_arrow_dfe_engine::entity_delete_queue::EntityDeleteQueue;
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata};
@@ -21,6 +22,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
@@ -140,6 +142,7 @@ type PendingExport = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 /// Internal metrics exporter.
 pub(super) struct MetricExporter {
     registry: TelemetryRegistryHandle,
+    delete_queue: Arc<EntityDeleteQueue>,
     encoder: Option<Rc<MetricsOtlpEncoder>>,
 }
 
@@ -148,6 +151,7 @@ impl MetricExportState {
     pub(super) fn new(
         interval: Duration,
         registry: TelemetryRegistryHandle,
+        delete_queue: Arc<EntityDeleteQueue>,
         encoder: Option<MetricsOtlpEncoder>,
     ) -> Self {
         let mut interval = interval_at(Instant::now() + interval, interval);
@@ -156,6 +160,7 @@ impl MetricExportState {
             interval,
             exporter: MetricExporter {
                 registry,
+                delete_queue,
                 encoder: encoder.map(Rc::new),
             },
             pending_export: None,
@@ -198,9 +203,16 @@ impl MetricExporter {
     fn begin_export(&self, effect_handler: &local::EffectHandler<OtapPdata>) -> PendingExport {
         let effect_handler = effect_handler.clone();
         let registry = self.registry.clone();
+        let delete_queue = Arc::clone(&self.delete_queue);
         let encoder = self.encoder.clone();
         Box::pin(async move {
-            Self::process_batch(&effect_handler, &registry, encoder.as_deref()).await
+            Self::process_batch(
+                &effect_handler,
+                &registry,
+                &delete_queue,
+                encoder.as_deref(),
+            )
+            .await
         })
     }
 
@@ -212,7 +224,12 @@ impl MetricExporter {
     ) -> Result<(), Error> {
         tokio::time::timeout_at(
             Instant::from_std(deadline),
-            Self::process_batch(effect_handler, &self.registry, self.encoder.as_deref()),
+            Self::process_batch(
+                effect_handler,
+                &self.registry,
+                &self.delete_queue,
+                self.encoder.as_deref(),
+            ),
         )
         .await
         .map_err(|_| Error::InternalError {
@@ -226,11 +243,19 @@ impl MetricExporter {
     /// only after downstream delivery. Without an encoder, the export-only
     /// accumulator is committed immediately without conversion or emission. The
     /// independent admin accumulator is unaffected in both cases.
+    ///
+    /// Queued entities whose grace period is over are deleted as soon as the batch has
+    /// their final values. If the export fails after that, the registry keeps those values
+    /// for the next one.
     pub(super) async fn process_batch(
         effect_handler: &local::EffectHandler<OtapPdata>,
         registry: &TelemetryRegistryHandle,
+        delete_queue: &EntityDeleteQueue,
         encoder: Option<&MetricsOtlpEncoder>,
     ) -> Result<(), Error> {
+        // The final metrics of these entities were reported before they were queued, so the
+        // flush brings all of them into the batch.
+        let ready = delete_queue.ready();
         registry
             .flush_pending_metrics()
             .await
@@ -238,6 +263,7 @@ impl MetricExporter {
                 message: format!("failed to flush internal metrics collector: {error}"),
             })?;
         let export = registry.begin_metric_export_batch();
+        delete_queue.delete(ready);
         let Some(encoder) = encoder else {
             let _ = export.commit();
             return Ok(());

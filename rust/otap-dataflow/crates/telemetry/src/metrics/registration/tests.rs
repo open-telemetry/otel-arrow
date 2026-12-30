@@ -12,7 +12,6 @@ use crate::testing::capture_errors;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, entity, metric_set};
 use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Duration;
 
 #[entity(type = "core")]
 struct Core {
@@ -147,7 +146,6 @@ impl Fixture {
             },
             &[],
         );
-        assert!(registry.unregister_entity(core));
         Self { registry, node }
     }
 
@@ -183,18 +181,11 @@ impl Fixture {
         );
         assert_eq!(registry.metric_set_count(), sets);
 
-        let (key, errors) = capture_errors("registry.metric_set.invalid", || {
+        let (_, errors) = capture_errors("registry.metric_set.invalid", || {
             register(registry, *node, false)
         });
         assert_eq!(errors, [error]);
         assert_eq!(registry.metric_set_count(), sets + 1);
-
-        // The panic must not have leaked a reference on the entity.
-        assert!(registry.unregister_metric_set(key));
-        if sets == 0 {
-            assert!(registry.unregister_entity(*node));
-            assert_eq!(registry.entity_count(), 0);
-        }
     }
 }
 
@@ -366,36 +357,6 @@ fn distinguishable_sets_are_not_duplicates() {
     let other = Fixture::with_registry(fixture.registry.clone());
     let _other = other.register::<Input>(none());
     assert_eq!(fixture.registry.metric_set_count(), 5);
-}
-
-/// Scenario: a metric set is unregistered and registered again, when it is removed at
-/// once, when it waits for an export, and when it is in its grace period.
-/// Guarantees: the old set does not make the new one a duplicate, but the new one still
-/// makes a third one a duplicate.
-#[test]
-fn unregistered_set_is_not_a_duplicate() {
-    for (grace, exporting, retained) in [
-        (Duration::ZERO, false, 0),
-        (Duration::ZERO, true, 1),
-        (Duration::from_secs(3600), false, 1),
-    ] {
-        let fixture = Fixture::with_registry(TelemetryRegistryHandle::with_unregister_grace(grace));
-        let registry = &fixture.registry;
-        let old = fixture.register::<InputBytes>(none()).metric_set_key();
-        registry.accumulate_metric_set_snapshot(old, 0, &[MetricValue::U64(1)]);
-        let export = exporting.then(|| registry.begin_metric_export_batch());
-        assert!(registry.unregister_metric_set(old));
-        assert_eq!(registry.metric_set_count(), retained);
-
-        let _new = fixture.register::<InputBytes>(none());
-        drop(export.map(|export| export.commit()));
-        fixture.assert_rejected(
-            "node.input",
-            "the entity already has the metrics [\"node.input.bytes\"] with the same \
-             registration attributes",
-            plain::<InputBytes>(none()),
-        );
-    }
 }
 
 /// Scenario: a duplicate is registered through the public method.

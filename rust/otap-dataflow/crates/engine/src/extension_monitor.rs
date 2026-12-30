@@ -14,7 +14,7 @@ use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge};
 use otel_arrow_dfe_telemetry::metrics::MetricSet;
 use otel_arrow_dfe_telemetry::otel_warn;
-use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
+use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use std::future;
@@ -101,22 +101,9 @@ struct ExtensionMonitorEntry {
     state: ExtensionRuntimeState,
     lifecycle_metrics: MetricSet<ExtensionLifecycleMetrics>,
     control_sender: Option<ExtensionControlSender>,
-    registry: TelemetryRegistryHandle,
-}
-
-impl Drop for ExtensionMonitorEntry {
-    // TODO(engine-telemetry-teardown): same drain-then-unregister race exists
-    // in EngineMetricsMonitor / PipelineMetricsMonitor / PipelineCtrl /
-    // ControlPlaneMetricsMonitor / EntityContext -- needs a cross-cutting fix.
-    fn drop(&mut self) {
-        let _ = self
-            .registry
-            .unregister_metric_set(self.lifecycle_metrics.metric_set_key());
-    }
 }
 
 pub(crate) struct ExtensionMetricsMonitor {
-    registry: TelemetryRegistryHandle,
     entries: Vec<ExtensionMonitorEntry>,
     interval: Option<Interval>,
     collect_telemetry_interval: Duration,
@@ -124,17 +111,10 @@ pub(crate) struct ExtensionMetricsMonitor {
 }
 
 impl ExtensionMetricsMonitor {
-    pub(crate) fn new(
-        host_ctx: ExtensionHostContext,
-        tick_interval: Duration,
-        collect_telemetry_interval: Duration,
-    ) -> Self {
-        let registry = host_ctx.metrics_registry();
-
+    pub(crate) fn new(tick_interval: Duration, collect_telemetry_interval: Duration) -> Self {
         let interval = clock::interval(tick_interval);
 
         Self {
-            registry,
             entries: Vec::new(),
             interval: Some(interval),
             collect_telemetry_interval,
@@ -143,9 +123,8 @@ impl ExtensionMetricsMonitor {
     }
 
     /// No-op monitor used when extension telemetry is disabled via policy.
-    pub(crate) fn disabled(host_ctx: ExtensionHostContext) -> Self {
+    pub(crate) fn disabled() -> Self {
         Self {
-            registry: host_ctx.metrics_registry(),
             entries: Vec::new(),
             interval: None,
             collect_telemetry_interval: Duration::from_secs(u64::MAX / 2),
@@ -171,7 +150,6 @@ impl ExtensionMetricsMonitor {
             state: ExtensionRuntimeState::Spawned,
             lifecycle_metrics,
             control_sender: control_sender.cloned(),
-            registry: self.registry.clone(),
         };
         entry.lifecycle_metrics.spawned.add(1);
         entry
@@ -393,11 +371,8 @@ mod tests {
 
     fn fresh_monitor() -> (ExtensionMetricsMonitor, ExtensionHostContext) {
         let (ctx, _registry) = crate::testing::test_extension_host_ctx();
-        let monitor = ExtensionMetricsMonitor::new(
-            ctx.clone(),
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        );
+        let monitor =
+            ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
         (monitor, ctx)
     }
 
@@ -632,7 +607,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_monitor_is_inert() {
         let (ctx, _registry) = crate::testing::test_extension_host_ctx();
-        let mut monitor = ExtensionMetricsMonitor::disabled(ctx.clone());
+        let mut monitor = ExtensionMetricsMonitor::disabled();
         let ent = ctx.register_extension_entity("ext1".into(), ExtensionVariant::Local);
         let key = ExtensionKey::local("ext1");
         monitor.register(&ctx, key.clone(), ent, None);
@@ -643,25 +618,6 @@ mod tests {
         });
         assert!(monitor.entries.is_empty());
         assert!(monitor.interval.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn dropping_monitor_unregisters_metric_sets() {
-        let (ctx, registry) = crate::testing::test_extension_host_ctx();
-        let before = registry.metric_set_count();
-        {
-            let mut monitor = ExtensionMetricsMonitor::new(
-                ctx.clone(),
-                Duration::from_millis(50),
-                Duration::from_millis(50),
-            );
-            for name in ["a", "b"] {
-                let ent = ctx.register_extension_entity(name.into(), ExtensionVariant::Local);
-                monitor.register(&ctx, ExtensionKey::local(name), ent, None);
-            }
-            assert_eq!(registry.metric_set_count(), before + 2);
-        }
-        assert_eq!(registry.metric_set_count(), before);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -769,8 +725,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn mark_stragglers_as_timeout_is_inert_when_disabled() {
-        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
-        let mut monitor = ExtensionMetricsMonitor::disabled(ctx.clone());
+        let mut monitor = ExtensionMetricsMonitor::disabled();
         monitor.mark_stragglers_as_timeout();
         assert!(monitor.entries.is_empty());
     }
@@ -846,11 +801,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn maybe_collect_telemetry_respects_interval_gating() {
         let (ctx, _registry) = crate::testing::test_extension_host_ctx();
-        let mut monitor = ExtensionMetricsMonitor::new(
-            ctx.clone(),
-            Duration::from_millis(50),
-            Duration::from_secs(60),
-        );
+        let mut monitor =
+            ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_secs(60));
         let (tx, rx) = mpsc::Channel::new(8);
         let sender = ExtensionControlSender {
             sender: Sender::new_local_mpsc_sender(tx),
@@ -913,11 +865,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn collect_telemetry_try_send_failure_does_not_skew_state_or_counters() {
         let (ctx, _registry) = crate::testing::test_extension_host_ctx();
-        let mut monitor = ExtensionMetricsMonitor::new(
-            ctx.clone(),
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        );
+        let mut monitor =
+            ExtensionMetricsMonitor::new(Duration::from_millis(50), Duration::from_millis(50));
 
         // Pre-fill the capacity-1 channel so the CollectTelemetry try_send fails.
         let (tx, rx) = mpsc::Channel::new(1);
@@ -979,7 +928,6 @@ mod tests {
     async fn state_gauge_stays_asserted_across_multiple_ticks() {
         let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::new(
-            ctx.clone(),
             Duration::from_millis(50),
             Duration::from_secs(60), // wide so CollectTelemetry stays gated
         );

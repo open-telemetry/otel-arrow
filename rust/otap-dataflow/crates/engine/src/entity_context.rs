@@ -4,14 +4,13 @@
 //! Thread/task-local storage for entity keys used by our internal telemetry instrumentation
 //! to associate metrics and events with the correct pipeline instance, node or extension entity.
 
-use crate::context::EntityMetricSetRegistrar;
-use crate::entities::{InstanceOwner, Port};
+use crate::entities::InstanceOwner;
 use otel_arrow_dfe_config::PortName;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
     MetricSetRegistrar, RegistrationMetricSetHandler,
 };
-use otel_arrow_dfe_telemetry::registry::{EntityKey, MetricSetKey, TelemetryRegistryHandle};
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::future::Future;
@@ -155,224 +154,40 @@ pub(crate) fn with_node_telemetry_handle<T>(
     })
 }
 
-/// Scope-agnostic per-entity telemetry bookkeeping: the registered
-/// `EntityKey`, metric sets tied to it, and extra entities whose lifetime is
-/// bound to it. Usable for any registered entity (pipeline, node, extension,
-/// channel, ...) -- the kind is determined by which attribute set was used to
-/// mint the `EntityKey`.
-#[derive(Clone)]
-pub(crate) struct EntityTelemetryHandle {
-    registry: TelemetryRegistryHandle,
-    state: Rc<RefCell<EntityTelemetryState>>,
-}
-
-impl Debug for EntityTelemetryHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EntityTelemetryHandle")
-            .field("entity_key", &self.state.borrow().entity_key)
-            .finish()
-    }
-}
-
-struct EntityTelemetryState {
-    entity_key: EntityKey,
-    metric_keys: Vec<MetricSetKey>,
-    extra_entity_keys: Vec<EntityKey>,
-    cleaned: bool,
-}
-
-impl EntityTelemetryHandle {
-    pub(crate) fn new(registry: TelemetryRegistryHandle, entity_key: EntityKey) -> Self {
-        Self {
-            registry,
-            state: Rc::new(RefCell::new(EntityTelemetryState {
-                entity_key,
-                metric_keys: Vec::new(),
-                extra_entity_keys: Vec::new(),
-                cleaned: false,
-            })),
-        }
-    }
-
-    pub(crate) fn entity_key(&self) -> EntityKey {
-        self.state.borrow().entity_key
-    }
-
-    pub(crate) fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
-        &self,
-    ) -> MetricSet<T> {
-        let entity_key = self.state.borrow().entity_key;
-        self.register_metric_set_for_entity::<T>(entity_key)
-    }
-
-    /// Registers a metric set for an arbitrary entity key and tracks the resulting
-    /// metric-set key on this handle so it is unregistered as part of cleanup.
-    ///
-    /// Used when an extension or other host attaches metrics to a child entity
-    /// (e.g. a control channel) whose lifecycle is tied to this handle.
-    pub(crate) fn register_metric_set_for_entity<
-        T: MetricSetHandler + Default + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-    ) -> MetricSet<T> {
-        let metrics = self
-            .registry
-            .register_metric_set_for_entity::<T>(entity_key);
-        self.track_metric_set(metrics.metric_set_key());
-        metrics
-    }
-
-    /// Registers a metric set with registration attributes for an arbitrary entity and tracks it for cleanup.
-    pub(crate) fn register_registration_metric_set_for_entity<
-        T: RegistrationMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-        registration_attrs: &T::RegistrationAttributes,
-    ) -> MetricSet<T> {
-        let metrics = self
-            .registry
-            .register_metric_set_with_registration_attributes_for_entity::<T>(
-                entity_key,
-                registration_attrs,
-            );
-        self.track_metric_set(metrics.metric_set_key());
-        metrics
-    }
-
-    /// Registers a measurement metric set for an arbitrary entity and tracks it for cleanup.
-    pub(crate) fn register_measurement_metric_set_for_entity<
-        T: MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-    ) -> MeasurementMetricSet<T> {
-        let metrics = self
-            .registry
-            .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key);
-        self.track_metric_set(metrics.metric_set_key());
-        metrics
-    }
-
-    /// Registers a metric set with registration and measurement attributes for an
-    /// arbitrary entity and tracks it for cleanup.
-    pub(crate) fn register_registration_and_measurement_metric_set_for_entity<
-        T: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        entity_key: EntityKey,
-        registration_attrs: &T::RegistrationAttributes,
-    ) -> MeasurementMetricSet<T> {
-        let metrics = self
-            .registry
-            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<T>(
-                entity_key,
-                registration_attrs,
-            );
-        self.track_metric_set(metrics.metric_set_key());
-        metrics
-    }
-
-    /// Returns a registrar for metric sets of another entity that are released with this handle.
-    pub(crate) const fn metric_set_registrar_for_entity(
-        &self,
-        entity_key: EntityKey,
-    ) -> EntityMetricSetRegistrar<'_> {
-        EntityMetricSetRegistrar::tracked(&self.registry, entity_key, self)
-    }
-
-    pub(crate) fn track_metric_set(&self, metrics_key: MetricSetKey) {
-        self.state.borrow_mut().metric_keys.push(metrics_key);
-    }
-
-    pub(crate) fn track_entity(&self, entity_key: EntityKey) {
-        self.state.borrow_mut().extra_entity_keys.push(entity_key);
-    }
-
-    /// Returns the entities that are released with this handle, besides its own.
-    #[cfg(test)]
-    pub(crate) fn extra_entities(&self) -> Vec<EntityKey> {
-        self.state.borrow().extra_entity_keys.clone()
-    }
-
-    /// Unregister tracked metric sets, extra entities, and the entity itself.
-    /// Idempotent.
-    pub(crate) fn cleanup(&self) {
-        let mut state = self.state.borrow_mut();
-        if state.cleaned {
-            return;
-        }
-        state.cleaned = true;
-        let metric_keys = std::mem::take(&mut state.metric_keys);
-        let extra_entity_keys = std::mem::take(&mut state.extra_entity_keys);
-        let entity_key = state.entity_key;
-        drop(state);
-
-        for key in metric_keys {
-            let _ = self.registry.unregister_metric_set(key);
-        }
-        for key in extra_entity_keys {
-            let _ = self.registry.unregister_entity(key);
-        }
-        let _ = self.registry.unregister_entity(entity_key);
-    }
-}
-
-/// RAII guard that cleans up an `EntityTelemetryHandle` on drop. Scope-agnostic.
-#[doc(hidden)]
-#[derive(Debug)]
-pub struct EntityTelemetryGuard {
-    handle: EntityTelemetryHandle,
-}
-
-impl EntityTelemetryGuard {
-    pub(crate) const fn new(handle: EntityTelemetryHandle) -> Self {
-        Self { handle }
-    }
-
-    pub(crate) const fn handle(&self) -> &EntityTelemetryHandle {
-        &self.handle
-    }
-}
-
-impl Drop for EntityTelemetryGuard {
-    fn drop(&mut self) {
-        self.handle.cleanup();
-    }
-}
-
-/// Owning telemetry handle for a single extension variant instance.
+/// Telemetry handle for a single extension variant instance.
 ///
-/// Metric sets registered through this handle belong to the extension's entity. They are
-/// released together with it, on a failed build or after the extension has stopped and
-/// its final metrics were handed over.
+/// Metric sets registered through this handle belong to the extension's entity, and are
+/// removed together with it.
 #[derive(Debug)]
 pub struct ExtensionTelemetryHandle {
-    guard: EntityTelemetryGuard,
+    registry: TelemetryRegistryHandle,
+    entity_key: EntityKey,
 }
 
 impl ExtensionTelemetryHandle {
-    pub(crate) const fn new(guard: EntityTelemetryGuard) -> Self {
-        Self { guard }
+    pub(crate) const fn new(registry: TelemetryRegistryHandle, entity_key: EntityKey) -> Self {
+        Self {
+            registry,
+            entity_key,
+        }
     }
 
-    /// Returns the entity key owned by this extension telemetry handle.
+    /// Returns the entity key of the extension.
     #[must_use]
-    pub fn entity_key(&self) -> EntityKey {
-        self.guard.handle().entity_key()
+    pub const fn entity_key(&self) -> EntityKey {
+        self.entity_key
     }
 
-    /// Registers a metric set on this extension entity and tracks it for cleanup.
+    /// Registers a metric set on this extension entity.
     #[must_use]
     pub fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<T> {
-        self.guard.handle().register_metric_set::<T>()
+        self.registry
+            .register_metric_set_for_entity::<T>(self.entity_key)
     }
 
-    /// Registers a registration-attributed metric set on this extension entity
-    /// and tracks it for cleanup.
+    /// Registers a registration-attributed metric set on this extension entity.
     #[must_use]
     pub fn register_registration_metric_set<
         T: RegistrationMetricSetHandler + Debug + Send + Sync,
@@ -380,25 +195,24 @@ impl ExtensionTelemetryHandle {
         &self,
         registration_attrs: &T::RegistrationAttributes,
     ) -> MetricSet<T> {
-        let handle = self.guard.handle();
-        handle.register_registration_metric_set_for_entity::<T>(
-            handle.entity_key(),
-            registration_attrs,
-        )
+        self.registry
+            .register_metric_set_with_registration_attributes_for_entity::<T>(
+                self.entity_key,
+                registration_attrs,
+            )
     }
 
-    /// Registers a measurement metric set on this extension entity and tracks it
-    /// for cleanup.
+    /// Registers a measurement metric set on this extension entity.
     #[must_use]
     pub fn register_measurement_metric_set<T: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<T> {
-        let handle = self.guard.handle();
-        handle.register_measurement_metric_set_for_entity::<T>(handle.entity_key())
+        self.registry
+            .register_metric_set_with_measurement_attributes_for_entity::<T>(self.entity_key)
     }
 
     /// Registers a metric set with registration and measurement attributes on
-    /// this extension entity and tracks it for cleanup.
+    /// this extension entity.
     #[must_use]
     pub fn register_registration_and_measurement_metric_set<
         T: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
@@ -406,15 +220,11 @@ impl ExtensionTelemetryHandle {
         &self,
         registration_attrs: &T::RegistrationAttributes,
     ) -> MeasurementMetricSet<T> {
-        let handle = self.guard.handle();
-        handle.register_registration_and_measurement_metric_set_for_entity::<T>(
-            handle.entity_key(),
-            registration_attrs,
-        )
-    }
-
-    pub(crate) fn into_guard(self) -> EntityTelemetryGuard {
-        self.guard
+        self.registry
+            .register_metric_set_with_registration_and_measurement_attributes_for_entity::<T>(
+                self.entity_key,
+                registration_attrs,
+            )
     }
 }
 
@@ -451,25 +261,26 @@ impl MetricSetRegistrar for ExtensionTelemetryHandle {
     }
 }
 
-/// The connected ports of a node. Their entities belong to the [`WiringOwner`].
+/// The connected ports of a node.
 #[derive(Default)]
 struct NodePorts {
     has_input: bool,
     outputs: Vec<PortName>,
 }
 
-/// Handle for per-node telemetry state: entity + metrics (via the embedded
-/// `EntityTelemetryHandle`) plus the connected ports of the node.
+/// Handle for per-node telemetry state: the entity and the connected ports of the node.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct NodeTelemetryHandle {
-    entity: EntityTelemetryHandle,
+pub struct NodeTelemetryHandle {
+    registry: TelemetryRegistryHandle,
+    entity_key: EntityKey,
     ports: Rc<RefCell<NodePorts>>,
 }
 
 impl Debug for NodeTelemetryHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeTelemetryHandle")
-            .field("entity_key", &self.entity.entity_key())
+            .field("entity_key", &self.entity_key)
             .finish()
     }
 }
@@ -477,28 +288,21 @@ impl Debug for NodeTelemetryHandle {
 impl NodeTelemetryHandle {
     pub(crate) fn new(registry: TelemetryRegistryHandle, entity_key: EntityKey) -> Self {
         Self {
-            entity: EntityTelemetryHandle::new(registry, entity_key),
+            registry,
+            entity_key,
             ports: Rc::new(RefCell::new(NodePorts::default())),
         }
     }
 
     pub(crate) fn entity_key(&self) -> EntityKey {
-        self.entity.entity_key()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn entity_handle(&self) -> EntityTelemetryHandle {
-        self.entity.clone()
+        self.entity_key
     }
 
     pub(crate) fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<T> {
-        self.entity.register_metric_set::<T>()
-    }
-
-    pub(crate) fn track_metric_set(&self, metrics_key: MetricSetKey) {
-        self.entity.track_metric_set(metrics_key);
+        self.registry
+            .register_metric_set_for_entity::<T>(self.entity_key)
     }
 
     /// Marks the input of the node as connected, by however many channels.
@@ -517,100 +321,6 @@ impl NodeTelemetryHandle {
 
     pub(crate) fn connected_outputs(&self) -> Vec<PortName> {
         self.ports.borrow().outputs.clone()
-    }
-
-    /// Releases an entity, such as the control channel, together with the node.
-    pub(crate) fn track_entity(&self, entity_key: EntityKey) {
-        self.entity.track_entity(entity_key);
-    }
-
-    /// Unregisters everything that belongs to the node. Idempotent.
-    pub(crate) fn cleanup(&self) {
-        self.entity.cleanup();
-    }
-}
-
-#[doc(hidden)]
-pub struct NodeTelemetryGuard {
-    handle: NodeTelemetryHandle,
-}
-
-impl NodeTelemetryGuard {
-    pub(crate) const fn new(handle: NodeTelemetryHandle) -> Self {
-        Self { handle }
-    }
-
-    pub(crate) fn entity_key(&self) -> EntityKey {
-        self.handle.entity_key()
-    }
-
-    pub(crate) fn handle(&self) -> NodeTelemetryHandle {
-        self.handle.clone()
-    }
-}
-
-impl Drop for NodeTelemetryGuard {
-    fn drop(&mut self) {
-        self.handle.cleanup();
-    }
-}
-
-/// Owns the ports and pdata channels of a pipeline instance, and the metric sets of these
-/// channels, and releases them on drop.
-///
-/// The build owns it until the wiring is complete and then hands it to the runtime pipeline.
-/// Pdata channels connect several nodes, so no single node can own them.
-pub(crate) struct WiringOwner {
-    registry: TelemetryRegistryHandle,
-    pub(crate) entities: Vec<EntityKey>,
-    pub(crate) metric_sets: Vec<MetricSetKey>,
-}
-
-impl WiringOwner {
-    pub(crate) const fn new(registry: TelemetryRegistryHandle) -> Self {
-        Self {
-            registry,
-            entities: Vec::new(),
-            metric_sets: Vec::new(),
-        }
-    }
-
-    /// Registers a port entity. Only output ports have a channel.
-    pub(crate) fn register_port(
-        &mut self,
-        id: &str,
-        node: EntityKey,
-        channel: Option<EntityKey>,
-    ) -> EntityKey {
-        let key = self.registry.register_entity(
-            Port {
-                id: id.to_owned(),
-                node,
-                channel,
-            },
-            &[],
-        );
-        self.track_entity(key);
-        key
-    }
-
-    pub(crate) fn track_entity(&mut self, entity_key: EntityKey) {
-        self.entities.push(entity_key);
-    }
-
-    pub(crate) fn track_metric_set(&mut self, metrics_key: MetricSetKey) {
-        self.metric_sets.push(metrics_key);
-    }
-}
-
-impl Drop for WiringOwner {
-    fn drop(&mut self) {
-        for key in self.metric_sets.drain(..) {
-            let _ = self.registry.unregister_metric_set(key);
-        }
-        for key in self.entities.drain(..) {
-            let _ = self.registry.unregister_entity(key);
-        }
     }
 }
 
@@ -711,7 +421,8 @@ mod tests {
         assert_eq!(result, 42);
     }
 
-    /// Scenario: A pipeline with node and channel telemetry finishes and drops every guard.
+    /// Scenario: A pipeline instance with node and channel telemetry is dropped while its metrics
+    /// monitor still exists.
     /// Guarantees: All entities and metric sets of the instance, including measurement sets, are
     /// removed. Only the entities that the controller holds are left.
     #[test]
@@ -742,11 +453,6 @@ mod tests {
 
         let source_entity_key = source_ctx.register_node_entity();
         let dest_entity_key = dest_ctx.register_node_entity();
-        let source_handle =
-            NodeTelemetryHandle::new(source_ctx.metrics_registry(), source_entity_key);
-        let dest_handle = NodeTelemetryHandle::new(dest_ctx.metrics_registry(), dest_entity_key);
-        let source_guard = NodeTelemetryGuard::new(source_handle.clone());
-        let dest_guard = NodeTelemetryGuard::new(dest_handle.clone());
 
         let channel = |id: &str, kind, destinations| {
             pipeline_ctx.register_channel_entity(
@@ -758,95 +464,30 @@ mod tests {
                 destinations,
             )
         };
-        source_handle.track_entity(channel(
+        let _ = channel(
             "node:source:control",
             ChannelKind::Control,
             vec![source_entity_key],
-        ));
-        let mut wiring = WiringOwner::new(registry.clone());
-        let input = wiring.register_port("input", dest_entity_key, None);
+        );
+        let input = pipeline_ctx.register_port_entity("input", dest_entity_key, None);
         let pdata = channel("pdata", ChannelKind::Pdata, vec![input]);
-        wiring.track_entity(pdata);
-        let _ = wiring.register_port("out", source_entity_key, Some(pdata));
-        let queue = pipeline_ctx.register_metric_set_for_entity::<ChannelQueueMetrics>(pdata);
-        wiring.track_metric_set(queue.metric_set_key());
-        let _ = source_handle
-            .entity_handle()
-            .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(source_entity_key);
-        let _ = dest_handle
-            .entity_handle()
-            .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(dest_entity_key);
+        let _ = pipeline_ctx.register_port_entity("out", source_entity_key, Some(pdata));
+        let _ = pipeline_ctx.register_metric_set_for_entity::<ChannelQueueMetrics>(pdata);
+        for node in [source_entity_key, dest_entity_key] {
+            let _ = registry
+                .register_metric_set_with_measurement_attributes_for_entity::<ChannelSenderMetrics>(
+                    node,
+                );
+        }
 
         // Group, pipeline, instance and runtime, two nodes, two ports and two channels.
         assert_eq!(registry.entity_count(), controller_entities + 10);
         assert_eq!(registry.metric_set_count(), 5);
 
-        drop(wiring);
-        drop(dest_guard);
-        drop(source_guard);
-        drop(_pipeline_metrics);
+        // The components keep their metric sets, which does not keep the entities.
         drop(instance);
 
         assert_eq!(registry.metric_set_count(), 0);
         assert_eq!(registry.entity_count(), controller_entities);
-    }
-
-    /// Scenario: Multiple owners request cleanup through the same node telemetry handle.
-    /// Guarantees: Repeated cleanup is a no-op and never unregisters a reused entity key.
-    #[test]
-    fn entity_telemetry_handle_cleanup_is_idempotent() {
-        // Handle state is `Rc<RefCell<...>>` so multiple paths can call
-        // `cleanup`. Second call must be a no-op; otherwise we'd
-        // double-unregister an entity whose key may have been reissued.
-        let registry = TelemetryRegistryHandle::new();
-        let controller_ctx = ControllerContext::new(registry.clone());
-        let mut pipeline_ctx =
-            controller_ctx.pipeline_context_with("group".into(), "pipe".into(), 0, 1, 0);
-        let _instance = crate::testing::register_test_instance(&mut pipeline_ctx);
-        let ext_ctx = pipeline_ctx.extension_host_context();
-
-        let baseline_entities = registry.entity_count();
-        let baseline_metric_sets = registry.metric_set_count();
-
-        let entity_key = ext_ctx.register_extension_entity(
-            "idem".into(),
-            crate::extension::wrapper::ExtensionVariant::Local,
-        );
-        let handle = EntityTelemetryHandle::new(ext_ctx.metrics_registry(), entity_key);
-
-        let extra_entity = ext_ctx.register_control_channel_entity(
-            "idem",
-            entity_key,
-            ChannelMode::Local,
-            ChannelImplementation::Internal,
-        );
-        handle.track_entity(extra_entity);
-        let _metrics =
-            handle.register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(entity_key);
-
-        assert_eq!(registry.entity_count(), baseline_entities + 2);
-        assert_eq!(registry.metric_set_count(), baseline_metric_sets + 1);
-
-        let clone = handle.clone();
-        clone.cleanup();
-        assert_eq!(registry.entity_count(), baseline_entities);
-        assert_eq!(registry.metric_set_count(), baseline_metric_sets);
-
-        // Re-register to expose any latent double-unregister.
-        let resurrected = ext_ctx.register_extension_entity(
-            "resurrected".into(),
-            crate::extension::wrapper::ExtensionVariant::Local,
-        );
-        assert_eq!(registry.entity_count(), baseline_entities + 1);
-
-        let guard = EntityTelemetryGuard::new(handle);
-        drop(guard);
-        assert_eq!(
-            registry.entity_count(),
-            baseline_entities + 1,
-            "second cleanup must not unregister the resurrected entity"
-        );
-
-        let _ = registry.unregister_entity(resurrected);
     }
 }

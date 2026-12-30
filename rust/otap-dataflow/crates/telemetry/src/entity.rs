@@ -20,6 +20,7 @@ use crate::attributes::{AttributeSetHandler, AttributeValue};
 use crate::descriptor::AttributesDescriptor;
 use crate::registry::{EntityKey, EntitySlot};
 use slotmap::SlotMap;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -38,18 +39,15 @@ pub struct EntityRegistry {
     scope_descriptors: typed::ScopeDescriptors,
 }
 
-struct EntityEntry {
+pub(crate) struct EntityEntry {
     /// Shared scope attributes of this entity.
     attrs: Arc<EntityAttributeSet>,
-    /// Number of references held on this entity by its owner, by metric sets, and by
-    /// the entities related to it. The entity is removed with the last one, which is
-    /// needed for live reconfiguration without registry leaks.
-    refs: usize,
     record: Arc<EntityRecord>,
     /// Every entity on the scope of this one, each after the entities it is related to,
     /// so this one is last. Entities related to this one add these to their own scope.
     projected: Vec<Arc<EntityRecord>>,
-    owner_released: bool,
+    /// The entities that are `part_of` this one.
+    children: Vec<EntityKey>,
 }
 
 impl AttributeSetHandler for EntityAttributeSet {
@@ -98,62 +96,61 @@ impl EntityRegistry {
             .filter(|entry| entry.record.key() == key)
     }
 
-    /// Adds a reference to a registered entity. Returns false if the key was not
-    /// found. Each reference must be returned with [`Self::release`].
-    #[must_use]
-    pub fn retain(&mut self, entity_key: EntityKey) -> bool {
-        if let Some(entry) = self.entry_mut(entity_key) {
-            entry.refs = entry.refs.saturating_add(1);
-            true
-        } else {
-            false
+    /// Returns `root` and its `part_of` descendants, each after its parent. Empty if the
+    /// root is not registered.
+    pub(crate) fn tree(&self, root: EntityKey) -> Vec<EntityKey> {
+        let mut tree = Vec::new();
+        let mut pending = vec![root];
+        while let Some(key) = pending.pop() {
+            if let Some(entry) = self.entry(key) {
+                tree.push(key);
+                pending.extend(&entry.children);
+            }
         }
+        tree
     }
 
-    /// Releases a reference taken with [`Self::retain`]. Returns true if the key was
-    /// found.
-    ///
-    /// Removing an entity releases its references on its relationship targets, which
-    /// may remove them in turn. This is a loop, so a long chain cannot overflow the
-    /// stack.
-    #[must_use]
-    pub fn release(&mut self, entity_key: EntityKey) -> bool {
-        let found = self.entry(entity_key).is_some();
-        let mut pending = vec![entity_key];
-        while let Some(key) = pending.pop() {
-            let Some(entry) = self.entry_mut(key) else {
-                continue;
-            };
-            if entry.refs > 1 {
-                entry.refs -= 1;
-                continue;
-            }
-            let entry = self.entities.remove(key.slot()).expect("entry exists");
-            pending.extend(
+    /// Returns an entity outside `tree` that refers to an entity in it, with the
+    /// relationship. This looks at every entity.
+    pub(crate) fn reference_into(
+        &self,
+        tree: &[EntityKey],
+    ) -> Option<(Arc<EntityRecord>, Relationship)> {
+        let tree: HashSet<EntityKey> = tree.iter().copied().collect();
+        self.entities
+            .values()
+            .filter(|entry| !tree.contains(&entry.record.key()))
+            .find_map(|entry| {
                 entry
                     .record
                     .relationships()
                     .iter()
-                    .map(|relationship| relationship.target),
-            );
-        }
-        found
+                    .find(|relationship| tree.contains(&relationship.target))
+                    .map(|relationship| (Arc::clone(&entry.record), *relationship))
+            })
     }
 
-    /// Releases the owner reference. Returns true if this call released it.
-    ///
-    /// An entity has one owner, so only the first call for its key releases anything:
-    /// [`EntityKey`] is `Copy`, and a second release would take the reference of
-    /// another holder.
-    #[must_use]
-    pub fn unregister(&mut self, entity_key: EntityKey) -> bool {
-        let Some(entry) = self.entry_mut(entity_key) else {
-            return false;
-        };
-        if std::mem::replace(&mut entry.owner_released, true) {
-            return false;
+    /// Removes the entities of a [`Self::tree`] and returns them, so that the caller can
+    /// free them without the registry lock.
+    pub(crate) fn remove_tree(&mut self, tree: &[EntityKey]) -> Vec<EntityEntry> {
+        if let Some(root) = tree.first() {
+            self.unlink(*root);
         }
-        self.release(entity_key)
+        tree.iter()
+            .filter_map(|key| self.entities.remove(key.slot()))
+            .collect()
+    }
+
+    /// Removes an entity from the children of its parent.
+    fn unlink(&mut self, key: EntityKey) {
+        let Some(record) = self.get_record(key) else {
+            return;
+        };
+        for parent in record.parents() {
+            if let Some(parent) = self.entry_mut(parent) {
+                parent.children.retain(|child| *child != key);
+            }
+        }
     }
 
     /// Returns the total number of registered entities.

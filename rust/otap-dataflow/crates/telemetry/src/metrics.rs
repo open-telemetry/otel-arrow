@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The default per-set cardinality budget used by the compile-time check emitted
 /// by the `#[metric_set]` macro.
@@ -656,19 +656,6 @@ pub struct MetricsEntry {
     /// Whether a producer snapshot has updated each admin bucket.
     pub(crate) admin_observed: Vec<bool>,
 
-    /// Whether the producer has gone away while a final export or the
-    /// unregister grace period is still pending.
-    pending_unregister: bool,
-
-    /// Earliest time a pending unregister may complete (set with `pending_unregister`).
-    unregister_deadline: Option<Instant>,
-
-    /// Whether an export took this pending unregister, so it waits until its
-    /// unexported values are exported even when no collector is configured. Set
-    /// when the set is deferred with an export already in flight, or when an
-    /// export picks up a set that is already pending unregister.
-    final_export_required: bool,
-
     /// Number of item buckets (1 for plain and registration-only sets, the
     /// [`MeasurementAttributeSet::CARDINALITY`] for measurement sets).
     pub bucket_count: usize,
@@ -692,9 +679,6 @@ impl Debug for MetricsEntry {
             .field("export_dirty", &self.export_dirty)
             .field("export_in_flight", &self.export_in_flight)
             .field("admin_observed", &self.admin_observed)
-            .field("pending_unregister", &self.pending_unregister)
-            .field("unregister_deadline", &self.unregister_deadline)
-            .field("final_export_required", &self.final_export_required)
             .field("bucket_count", &self.bucket_count)
             .finish()
     }
@@ -728,26 +712,10 @@ impl MetricsEntry {
             export_dirty: vec![false; bucket_count],
             export_in_flight: vec![false; bucket_count],
             admin_observed: vec![false; bucket_count],
-            pending_unregister: false,
-            unregister_deadline: None,
-            final_export_required: false,
             bucket_count,
             measurement_attributes,
             registration_attributes,
         }
-    }
-
-    /// Whether a pending unregister can complete: the grace period has elapsed,
-    /// no export owns this entry's values, and (when an exporter exists or an
-    /// export took this unregister) its final values have been exported.
-    fn unregister_ready(&self, now: Instant, has_metric_exporter: bool) -> bool {
-        let export_dirty = self.export_dirty.iter().any(|dirty| *dirty);
-        self.pending_unregister
-            && self
-                .unregister_deadline
-                .is_some_and(|deadline| deadline <= now)
-            && !((has_metric_exporter || self.final_export_required) && export_dirty)
-            && !self.export_in_flight.iter().any(|in_flight| *in_flight)
     }
 }
 
@@ -848,32 +816,22 @@ impl<'a> ExactSizeIterator for MetricsIterator<'a> {}
 /// Note: This marker trait does not change behavior. It only encodes the guarantee.
 impl<'a> core::iter::FusedIterator for MetricsIterator<'a> {}
 
+/// The most entries kept in [`MetricSetRegistry::leftovers`]. Each is one exported bucket,
+/// so a metric set with measurement attributes can have several.
+pub(crate) const MAX_LEFTOVER_BUCKETS: usize = 10_000;
+
 /// A metrics registry that maintains aggregated metrics for different entity keys.
 #[derive(Default)]
 pub struct MetricSetRegistry {
     pub(crate) metrics: SlotMap<MetricSetKey, MetricsEntry>,
-    /// The metric sets of each entity that are not unregistered. A set leaves
-    /// this index when it is unregistered, even if it waits for its last export, so
-    /// that the export path does not have to maintain it.
-    active_by_entity: HashMap<EntityKey, Vec<MetricSetKey>>,
-    /// How long an unregistered metric set stays readable before removal. Fixed
-    /// at construction so queued grace deadlines stay in a single, stable order.
-    unregister_grace: Duration,
-    /// Metric sets retained for the grace period, in deadline order. Deadlines
-    /// are `unregister time + unregister_grace` with a fixed grace, so pushing
-    /// to the back keeps the queue sorted. Keys may be stale: an entry can be
-    /// removed by the export path before its deadline is popped.
-    pending_unregisters: VecDeque<(Instant, MetricSetKey)>,
-    /// Whether something drains the export accumulator: an ITS collector is
-    /// configured or an export has started. Only then does an unregistered
-    /// metric set wait for its dirty values to be exported; otherwise nothing
-    /// would ever clear them and the entry would never be removed.
-    has_metric_exporter: bool,
-}
-
-pub(crate) enum MetricSetUnregister {
-    Removed(EntityKey),
-    Deferred,
+    /// The metric sets of each entity.
+    by_entity: HashMap<EntityKey, Vec<MetricSetKey>>,
+    /// Buckets of metric sets that were removed before their export failed, oldest first.
+    /// Only the next export sees them. The keys in their checkpoints no longer resolve, so
+    /// commit and rollback cannot confuse them with a registered metric set.
+    leftovers: VecDeque<(MetricSetExport, MetricExportCheckpoint)>,
+    /// How many leftovers exceeded the limit since an export last succeeded.
+    pub(crate) lost_leftovers: usize,
 }
 
 impl Debug for MetricSetRegistry {
@@ -885,43 +843,25 @@ impl Debug for MetricSetRegistry {
 }
 
 impl MetricSetRegistry {
-    /// Creates a registry with a fixed unregister grace period. `Duration::ZERO`
-    /// disables grace retention and matches [`Self::default`].
-    pub(crate) fn with_unregister_grace(grace: Duration) -> Self {
-        Self {
-            unregister_grace: grace,
-            ..Default::default()
-        }
-    }
-
-    /// Returns the configured unregister grace period (`Duration::ZERO` when
-    /// grace retention is disabled).
-    pub(crate) fn unregister_grace(&self) -> Duration {
-        self.unregister_grace
-    }
-
-    pub(crate) fn set_has_metric_exporter(&mut self) {
-        self.has_metric_exporter = true;
-    }
-
     fn insert(&mut self, entry: MetricsEntry) -> MetricSetKey {
         let entity_key = entry.entity_key;
         let metrics_key = self.metrics.insert(entry);
-        self.active_by_entity
+        self.by_entity
             .entry(entity_key)
             .or_default()
             .push(metrics_key);
         metrics_key
     }
 
-    /// Removes a metric set that is being unregistered from the index of its entity.
-    fn deactivate(&mut self, metrics_key: MetricSetKey, entity_key: EntityKey) {
-        if let Some(active) = self.active_by_entity.get_mut(&entity_key) {
-            active.retain(|key| *key != metrics_key);
-            if active.is_empty() {
-                let _ = self.active_by_entity.remove(&entity_key);
-            }
-        }
+    /// Removes the metric sets of the given entities and returns them, so that the
+    /// caller can free them without the registry lock.
+    pub(crate) fn remove_all_of(&mut self, entities: &[EntityKey]) -> Vec<MetricsEntry> {
+        entities
+            .iter()
+            .filter_map(|entity_key| self.by_entity.remove(entity_key))
+            .flatten()
+            .filter_map(|metrics_key| self.metrics.remove(metrics_key))
+            .collect()
     }
 
     /// Registers a metric set carrying registration-time item attributes captured
@@ -1047,89 +987,6 @@ impl MetricSetRegistry {
             });
     }
 
-    pub(crate) fn unregister(
-        &mut self,
-        metrics_key: MetricSetKey,
-        now: Instant,
-    ) -> Option<MetricSetUnregister> {
-        let grace = self.unregister_grace;
-        let entry = self.metrics.get_mut(metrics_key)?;
-        if entry.pending_unregister {
-            // Already unregistered and retained; a repeated call must not
-            // extend the grace period.
-            return Some(MetricSetUnregister::Deferred);
-        }
-        let entity_key = entry.entity_key;
-        self.deactivate(metrics_key, entity_key);
-        let entry = self.metrics.get_mut(metrics_key)?;
-        let export_in_flight = entry.export_in_flight.iter().any(|in_flight| *in_flight);
-        let export_dirty = entry.export_dirty.iter().any(|dirty| *dirty);
-        if !grace.is_zero() || export_in_flight || (self.has_metric_exporter && export_dirty) {
-            let deadline = now + grace;
-            entry.pending_unregister = true;
-            entry.unregister_deadline = Some(deadline);
-            // An in-flight export owns this entry's values, so even without a
-            // collector the unregister must wait until they are exported.
-            entry.final_export_required = export_in_flight;
-            if !grace.is_zero() {
-                // Without a grace period the export path completes the
-                // unregister; only grace deadlines need a timed sweep.
-                debug_assert!(
-                    self.pending_unregisters
-                        .back()
-                        .is_none_or(|(last, _)| *last <= deadline),
-                    "unregister deadlines must be queued in non-decreasing order"
-                );
-                self.pending_unregisters.push_back((deadline, metrics_key));
-            }
-            return Some(MetricSetUnregister::Deferred);
-        }
-        self.metrics
-            .remove(metrics_key)
-            .map(|entry| MetricSetUnregister::Removed(entry.entity_key))
-    }
-
-    /// Returns the earliest grace deadline still queued, if any.
-    pub(crate) fn next_unregister_deadline(&self) -> Option<Instant> {
-        self.pending_unregisters
-            .front()
-            .map(|(deadline, _)| *deadline)
-    }
-
-    /// Removes metric sets whose grace deadline is at or before `now`, releasing
-    /// their entities, and returns the next queued deadline.
-    ///
-    /// An expired entry that still has values to export stays pending; the
-    /// export commit that drains it completes the unregister.
-    pub(crate) fn reap_expired_unregisters(
-        &mut self,
-        entities: &mut EntityRegistry,
-        now: Instant,
-    ) -> Option<Instant> {
-        if self.unregister_grace.is_zero() {
-            // Without a grace period nothing is ever queued for a timed sweep;
-            // the export path completes deferred unregisters instead.
-            return None;
-        }
-        while let Some(&(deadline, metrics_key)) = self.pending_unregisters.front() {
-            if deadline > now {
-                break;
-            }
-            let _ = self.pending_unregisters.pop_front();
-            let Some(entry) = self.metrics.get(metrics_key) else {
-                // Already removed by the export path.
-                continue;
-            };
-            if !entry.unregister_ready(now, self.has_metric_exporter) {
-                continue;
-            }
-            let entity_key = entry.entity_key;
-            let _ = self.metrics.remove(metrics_key);
-            let _ = entities.release(entity_key);
-        }
-        self.next_unregister_deadline()
-    }
-
     /// Returns the total number of registered metrics sets.
     pub(crate) fn len(&self) -> usize {
         self.metrics.len()
@@ -1140,7 +997,7 @@ impl MetricSetRegistry {
     /// `(MetricsField, value)`, then resets the visited bucket to zero.
     pub(crate) fn visit_and_reset_with_item_attrs<F>(
         &mut self,
-        entities: &mut EntityRegistry,
+        entities: &EntityRegistry,
         mut f: F,
         keep_all_zeroes: bool,
     ) where
@@ -1151,10 +1008,7 @@ impl MetricSetRegistry {
             MetricsIterator<'a>,
         ),
     {
-        let now = Instant::now();
-        let has_metric_exporter = self.has_metric_exporter;
-        let mut completed_unregisters = Vec::new();
-        for (metrics_key, entry) in &mut self.metrics {
+        for entry in self.metrics.values_mut() {
             let Some(attrs) = entities.get(entry.entity_key) else {
                 continue;
             };
@@ -1187,13 +1041,6 @@ impl MetricSetRegistry {
                     entry.export_dirty[bucket] = false;
                 }
             }
-            if entry.unregister_ready(now, has_metric_exporter) {
-                completed_unregisters.push((metrics_key, entry.entity_key));
-            }
-        }
-        for (metrics_key, entity_key) in completed_unregisters {
-            let _ = self.metrics.remove(metrics_key);
-            let _ = entities.release(entity_key);
         }
     }
 
@@ -1201,11 +1048,11 @@ impl MetricSetRegistry {
     #[cfg(test)]
     pub(crate) fn drain_export_batch(
         &mut self,
-        entities: &mut EntityRegistry,
+        entities: &EntityRegistry,
         requested_time_unix_nano: u64,
     ) -> MetricExportBatch {
         let (batch, checkpoints) = self.begin_export_batch(entities, requested_time_unix_nano);
-        self.commit_export_batch(entities, &checkpoints);
+        self.commit_export_batch(&checkpoints);
         batch
     }
 
@@ -1216,6 +1063,9 @@ impl MetricSetRegistry {
     /// cumulative sums retain their current values. The returned checkpoints
     /// must be passed with the batch to either [`Self::commit_export_batch`] or
     /// [`Self::rollback_export_batch`].
+    ///
+    /// The batch starts with all leftovers. They keep the start of their window and get
+    /// the collection time of this batch, which is never before any start.
     pub(crate) fn begin_export_batch(
         &mut self,
         entities: &EntityRegistry,
@@ -1232,8 +1082,15 @@ impl MetricSetRegistry {
                         time.max(*start)
                     })
             });
-        let mut metric_sets = Vec::new();
-        let mut checkpoints = Vec::new();
+        let time_unix_nano = self
+            .leftovers
+            .iter()
+            .fold(time_unix_nano, |time, (metric_set, _)| {
+                time.max(metric_set.delta_start_time_unix_nano)
+                    .max(metric_set.cumulative_start_time_unix_nano)
+            });
+        let (mut metric_sets, mut checkpoints): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.leftovers).into_iter().unzip();
 
         for (metrics_key, entry) in &mut self.metrics {
             let attributes = entities.get_shared(entry.entity_key);
@@ -1282,12 +1139,6 @@ impl MetricSetRegistry {
                     entry.export_dirty[bucket] = false;
                     entry.export_in_flight[bucket] = true;
                     exported_now = true;
-                    // This export now owns the values of a set already pending
-                    // unregister, so completing the unregister must wait for the
-                    // export to commit even when no collector is configured.
-                    if entry.pending_unregister {
-                        entry.final_export_required = true;
-                    }
                 }
 
                 // Empty collection intervals still delimit the next delta window.
@@ -1308,13 +1159,8 @@ impl MetricSetRegistry {
 
     /// Commits an export after downstream delivery succeeds.
     ///
-    /// This releases the in-flight entries and completes deferred
-    /// unregistration unless a newer snapshot arrived during delivery.
-    pub(crate) fn commit_export_batch(
-        &mut self,
-        entities: &mut EntityRegistry,
-        checkpoints: &[MetricExportCheckpoint],
-    ) {
+    /// This releases the in-flight entries.
+    pub(crate) fn commit_export_batch(&mut self, checkpoints: &[MetricExportCheckpoint]) {
         for checkpoint in checkpoints {
             let Some(entry) = self.metrics.get_mut(checkpoint.metric_set_key) else {
                 continue;
@@ -1322,25 +1168,6 @@ impl MetricSetRegistry {
             if let Some(in_flight) = entry.export_in_flight.get_mut(checkpoint.bucket) {
                 *in_flight = false;
             }
-        }
-        self.remove_ready_unregisters(entities, Instant::now());
-    }
-
-    /// Completes pending unregisters that an export just made ready.
-    fn remove_ready_unregisters(&mut self, entities: &mut EntityRegistry, now: Instant) {
-        let has_metric_exporter = self.has_metric_exporter;
-        let completed_unregisters = self
-            .metrics
-            .iter()
-            .filter_map(|(metrics_key, entry)| {
-                entry
-                    .unregister_ready(now, has_metric_exporter)
-                    .then_some((metrics_key, entry.entity_key))
-            })
-            .collect::<Vec<_>>();
-        for (metrics_key, entity_key) in completed_unregisters {
-            let _ = self.metrics.remove(metrics_key);
-            let _ = entities.release(entity_key);
         }
     }
 
@@ -1388,6 +1215,31 @@ impl MetricSetRegistry {
             entry.export_dirty[checkpoint.bucket] = true;
             entry.export_in_flight[checkpoint.bucket] = false;
         }
+    }
+
+    /// Keeps the buckets of a rolled back batch whose metric sets are no longer registered
+    /// for the next export. Returns the oldest ones that exceed `max`, which are lost.
+    ///
+    /// Call it under the same lock as [`Self::rollback_export_batch`], which restores the
+    /// metric sets that are still registered.
+    pub(crate) fn keep_leftovers(
+        &mut self,
+        batch: MetricExportBatch,
+        checkpoints: Vec<MetricExportCheckpoint>,
+        max: usize,
+    ) -> Vec<(MetricSetExport, MetricExportCheckpoint)> {
+        let mut leftovers: VecDeque<_> = batch
+            .metric_sets
+            .into_iter()
+            .zip(checkpoints)
+            .filter(|(_, checkpoint)| !self.metrics.contains_key(checkpoint.metric_set_key))
+            .collect();
+        leftovers.append(&mut self.leftovers);
+        let excess = leftovers.len().saturating_sub(max);
+        let dropped: Vec<_> = leftovers.drain(..excess).collect();
+        self.lost_leftovers += excess;
+        self.leftovers = leftovers;
+        dropped
     }
 
     /// Visits the admin accumulator and resets it without consuming export data.
@@ -1903,20 +1755,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unregister() {
-        let mut entities = EntityRegistry::default();
-        let entity_key = register_entity(&mut entities, "test_value");
-        let mut metrics = MetricSetRegistry::default();
-
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
-        let metrics_key = metric_set.key;
-
-        assert!(metrics.unregister(metrics_key, Instant::now()).is_some());
-        assert_eq!(metrics.len(), 0);
-        assert!(metrics.unregister(metrics_key, Instant::now()).is_none());
-    }
-
-    #[test]
     fn test_multiple_registrations() {
         let mut entities = EntityRegistry::default();
         let entity_key1 = register_entity(&mut entities, "value1");
@@ -1947,7 +1785,7 @@ mod tests {
 
         let mut accumulated_values = Vec::new();
         metrics.visit_and_reset_with_item_attrs(
-            &mut entities,
+            &entities,
             |_desc, _attrs, _dp, iter| {
                 for (_field, value) in iter {
                     accumulated_values.push(value.clone());
@@ -1998,7 +1836,7 @@ mod tests {
 
         let mut accumulated_values = Vec::new();
         metrics.visit_and_reset_with_item_attrs(
-            &mut entities,
+            &entities,
             |_desc, _attrs, _dp, iter| {
                 for (_field, value) in iter {
                     accumulated_values.push(value.clone());
@@ -2047,7 +1885,7 @@ mod tests {
         let mut collected_values = Vec::new();
 
         metrics.visit_and_reset_with_item_attrs(
-            &mut entities,
+            &entities,
             |desc, _attrs, _dp, iter| {
                 visit_count += 1;
                 assert_eq!(desc.name, "test_metrics");
@@ -2072,7 +1910,7 @@ mod tests {
         collected_values.clear();
 
         metrics.visit_and_reset_with_item_attrs(
-            &mut entities,
+            &entities,
             |_desc, _attrs, _dp, _iter| {
                 visit_count += 1;
             },
@@ -2107,7 +1945,7 @@ mod tests {
         );
 
         let first_time = registered_at + 10;
-        let first_batch = metrics.drain_export_batch(&mut entities, first_time);
+        let first_batch = metrics.drain_export_batch(&entities, first_time);
         assert_eq!(first_batch.time_unix_nano, first_time);
         assert_eq!(first_batch.metric_sets.len(), 1);
         let first_set = &first_batch.metric_sets[0];
@@ -2137,7 +1975,7 @@ mod tests {
 
         // An empty collection still advances the start of the next delta window.
         let empty_time = first_time + 10;
-        let empty_batch = metrics.drain_export_batch(&mut entities, empty_time);
+        let empty_batch = metrics.drain_export_batch(&entities, empty_time);
         assert!(empty_batch.is_empty());
         assert_eq!(empty_batch.time_unix_nano, empty_time);
 
@@ -2152,7 +1990,7 @@ mod tests {
             ],
         );
         let second_time = empty_time + 10;
-        let second_batch = metrics.drain_export_batch(&mut entities, second_time);
+        let second_batch = metrics.drain_export_batch(&entities, second_time);
         let second_set = &second_batch.metric_sets[0];
         assert_eq!(
             second_set.values,
@@ -2177,7 +2015,7 @@ mod tests {
                 MetricValue::U64(0),
             ],
         );
-        let zero_batch = metrics.drain_export_batch(&mut entities, second_time + 10);
+        let zero_batch = metrics.drain_export_batch(&entities, second_time + 10);
         assert_eq!(zero_batch.metric_sets.len(), 1);
         assert_eq!(
             zero_batch.metric_sets[0].values,
@@ -2304,7 +2142,7 @@ mod tests {
             MetricValue::U64(3),
         ];
         metrics.accumulate_snapshot(metrics_key, 0, &first_values);
-        let _ = metrics.drain_export_batch(&mut entities, u64::MAX);
+        let _ = metrics.drain_export_batch(&entities, u64::MAX);
 
         let mut admin_values = Vec::new();
         metrics.visit_admin_metrics_and_reset(
@@ -2325,7 +2163,7 @@ mod tests {
         metrics.accumulate_snapshot(metrics_key, 0, &second_values);
         metrics.visit_admin_metrics_and_reset(&entities, |_, _, _, _| {}, false);
 
-        let export_batch = metrics.drain_export_batch(&mut entities, u64::MAX);
+        let export_batch = metrics.drain_export_batch(&entities, u64::MAX);
         assert_eq!(export_batch.metric_sets.len(), 1);
         assert_eq!(export_batch.metric_sets[0].values, second_values);
 
@@ -2829,20 +2667,20 @@ mod tests {
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(metrics_key, 0, &[histogram_value(&[1.0, 2.0, 4.0])]);
-        let first = metrics.drain_export_batch(&mut entities, 100);
+        let first = metrics.drain_export_batch(&entities, 100);
         assert_eq!(first.metric_sets.len(), 1);
         assert_eq!(count_of(&first.metric_sets[0].values[0]), 3);
 
         // A second cycle with a single new observation must report only that
         // observation, not the three already exported.
         metrics.accumulate_snapshot(metrics_key, 0, &[histogram_value(&[8.0])]);
-        let second = metrics.drain_export_batch(&mut entities, 200);
+        let second = metrics.drain_export_batch(&entities, 200);
         assert_eq!(second.metric_sets.len(), 1);
         assert_eq!(count_of(&second.metric_sets[0].values[0]), 1);
 
         // A third cycle with no observations at all must report nothing
         // outstanding.
-        let third = metrics.drain_export_batch(&mut entities, 300);
+        let third = metrics.drain_export_batch(&entities, 300);
         let outstanding: u64 = third
             .metric_sets
             .iter()

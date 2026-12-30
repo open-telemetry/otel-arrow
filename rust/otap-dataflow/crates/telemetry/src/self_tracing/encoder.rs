@@ -1105,7 +1105,7 @@ mod tests {
     fn encode_export_logs_request_with_unregistered_entity() {
         let registry = TelemetryRegistryHandle::new();
         let entity_key = register_pipeline(&registry, "removed", 1);
-        assert!(registry.unregister_entity(entity_key));
+        registry.unregister_tree(entity_key);
         let mut scope_cache = ScopeToBytesMap::new(registry);
         let record = __log_record_impl!(Level::INFO, "test.unregistered.entity")
             .into_record(LogContext::from_buf([entity_key]));
