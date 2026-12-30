@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798590558881,
+  "lastUpdate": 1798592740432,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -119793,6 +119793,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 112.96,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "103065484+ayoubkdib@users.noreply.github.com",
+            "name": "ayoubkdib",
+            "username": "ayoubkdib"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2081d434aa004e677372fd0cd4445e311651c109",
+          "message": "feat(otap): add opt-in strict local TLS identity validation (#5199)\n\n# Change summary\n\n**Depends on #5198.** Only the last commit is new in this PR.\n\nAdds `tls.strict_identity_validation` (default `false`) for receivers\nand exporters. When `true`, the local leaf certificate is validated on\nload and reload, and the identity is rejected if it:\n\n- is outside its validity dates (expired or not yet valid);\n- has a Key Usage extension without `digitalSignature`;\n- has an Extended Key Usage extension without the role's purpose (server\nor client authentication);\n- is X.509 v1/v2 (these cannot carry usage extensions);\n- has a private key that does not match the certificate. This now also\napplies to inline PEM identities and the tonic server path, including\nwhen the crypto provider cannot compare public keys directly.\n\nMissing usage extensions remain unrestricted. Peer certificate\nverification is unchanged, and an active identity is not shut down when\nit expires.\n\n**Default behavior is unchanged.** With the option off, these identities\nare still accepted, and `tls.identity.strict_validation_failed` is\nlogged as a warning.\n\n```yaml\ntls:\n  cert_file: /certs/server.crt\n  key_file: /certs/server.key\n  strict_identity_validation: true\n```\n\nHonored by receivers (tonic and rustls servers) and exporter client TLS,\nincluding client TLS hot reload. OpAMP, OAuth2 token clients, HTTPS\nproxy TLS, and the admin HTTP client are handled in the next PR.\nDocumentation: `docs/otlp-receiver.md` (\"Local TLS Identity\nValidation\").\n\n> **Note:** If this merges before the next PR, those remaining clients\nignore the option until it lands. Turning the option on before the next\nPR merges is not recommended; it would enforce validation for receivers\nand exporters only. Check for `tls.identity.strict_validation_failed`\nwarnings before turning it on.\n\n## Related issue\n\n* Related to #4165.\n\n## Validation\n\n- `cargo fmt --check`; clippy `-D warnings` (default and\n`crypto-openssl`); `cargo xtask semconv-check`;\n`entity-signal-graph.svg` matches `cargo xtask semconv-graph`.\n`otel-arrow-dfe-otap` tests pass with each crypto provider (ring,\nOpenSSL, AWS-LC, SymCrypt): 469 each.\nadmin-api/contrib-extensions/controller (OpenSSL): 532. config: 448.\n- New tests: strict rejection of expired, not-yet-valid, wrong-KU,\nwrong-EKU, malformed-usage, legacy, and mismatched identities on every\nserver path; recovery after a corrected rotation; default-mode\nacceptance of the same identities; real TLS handshakes for client and\nserver identities.\n\n## User-facing changes\n\n- New optional `strict_identity_validation` field in TLS configuration\n(default `false`; omitted from serialized output when `false`).\n- New warning event `tls.identity.strict_validation_failed` in default\nmode.\n- Changelog: `.chloggen/tls-strict-identity-validation.yaml`.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Pritish Nahar <pritishnahar@gmail.com>\nCopilot-Session: 2630596a-c125-4697-ba20-b7e5805f590b",
+          "timestamp": "2026-12-30T00:18:09Z",
+          "tree_id": "c8b1bdde153f0fd62c77ebad20b865ce77a5f74f",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/2081d434aa004e677372fd0cd4445e311651c109"
+        },
+        "date": 1798592716737,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.83,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.87,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.8,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 113.03,
             "unit": "MB"
           }
         ]
