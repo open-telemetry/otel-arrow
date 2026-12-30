@@ -392,11 +392,13 @@ async fn attach_api_security_headers(mut response: Response) -> Response {
     response
 }
 
-/// Run the admin HTTP server on `bind_address` until shutdown is requested.
+/// Run the admin HTTP server until shutdown is requested.
 ///
-/// This always binds; the caller decides whether the admin server should run.
+/// Serves on `listener` if there is one, and otherwise binds `bind_address`. The caller decides
+/// whether the admin server should run.
 pub async fn run(
     bind_address: String,
+    listener: Option<std::net::TcpListener>,
     observed_store: ObservedStateHandle,
     controller: Arc<dyn ControlPlane>,
     metrics_registry: TelemetryRegistryHandle,
@@ -434,6 +436,40 @@ pub async fn run(
         .layer(ServiceBuilder::new())
         .with_state(app_state);
 
+    let (listener, addr) = match listener {
+        Some(listener) => use_listener(listener).map_err(|e| Error::BindFailed {
+            addr: bind_address,
+            details: e.to_string(),
+        })?,
+        None => bind(bind_address).await?,
+    };
+
+    let addr_str = addr.to_string();
+    otel_info!(
+        "endpoint.start",
+        bind_address = addr_str.as_str(),
+        message = "Admin HTTP server listening"
+    );
+
+    // Start serving requests, with graceful shutdown on signal.
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+        })
+        .await
+        .map_err(|e| Error::ServerError {
+            addr: addr.to_string(),
+            details: format!("{e}"),
+        })
+}
+
+fn use_listener(listener: std::net::TcpListener) -> std::io::Result<(TcpListener, SocketAddr)> {
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    Ok((TcpListener::from_std(listener)?, addr))
+}
+
+async fn bind(bind_address: String) -> Result<(TcpListener, SocketAddr), Error> {
     // Parse the configured bind address.
     let addr = bind_address.parse::<SocketAddr>().map_err(|e| {
         let details = format!("{e}");
@@ -465,23 +501,7 @@ pub async fn run(
         }
     })?;
 
-    let addr_str = addr.to_string();
-    otel_info!(
-        "endpoint.start",
-        bind_address = addr_str.as_str(),
-        message = "Admin HTTP server listening"
-    );
-
-    // Start serving requests, with graceful shutdown on signal.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            cancel.cancelled().await;
-        })
-        .await
-        .map_err(|e| Error::ServerError {
-            addr: addr.to_string(),
-            details: format!("{e}"),
-        })
+    Ok((listener, addr))
 }
 
 #[cfg(test)]

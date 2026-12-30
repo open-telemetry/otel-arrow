@@ -326,7 +326,7 @@ impl ControllerExtensionRegistry {
 }
 
 /// Optional runtime integrations used when starting the controller.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct ControllerRunOptions {
     /// Controller extension factories available to configured controller extensions.
     pub extensions: ControllerExtensionRegistry,
@@ -337,6 +337,9 @@ pub struct ControllerRunOptions {
     /// Defaults to `false` so embedding hosts retain signal ownership. Standalone
     /// binaries that own the process can opt in explicitly.
     pub handle_os_signals: bool,
+    /// An already bound listener for the admin server, used instead of the configured
+    /// `bind_address`. Lets a host pick a free port without another process taking it first.
+    pub admin_listener: Option<std::net::TcpListener>,
     #[cfg(test)]
     fail_final_console_metrics: bool,
 }
@@ -2089,12 +2092,14 @@ impl<
             // Snapshot the resolved resource map (config + auto-detected) for the admin
             // endpoint's target_info, mirroring the native ITS OTLP resource.
             let admin_resource = engine.telemetry.resource.clone();
+            let admin_listener = options.admin_listener;
             Some(spawn_thread_local_task(
                 "http-admin",
                 admin_tracing_setup,
                 move |cancellation_token| {
                     otel_arrow_dfe_admin::run(
                         admin_settings.bind_address,
+                        admin_listener,
                         obs_state_handle,
                         admin_control_plane,
                         telemetry_registry,

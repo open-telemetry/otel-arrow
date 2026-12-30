@@ -13,17 +13,17 @@ use otel_arrow_dfe_admin_api::{AdminClient, AdminEndpoint, HttpAdminClientSettin
 use otel_arrow_dfe_config::engine::OtelDataflowSpec;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::validation::no_config;
-use otel_arrow_dfe_controller::Controller;
+use otel_arrow_dfe_controller::{Controller, ControllerRunOptions};
 use otel_arrow_dfe_core_nodes as _;
 use otel_arrow_dfe_dev_nodes as _;
 use otel_arrow_dfe_engine::ExporterFactory;
 use otel_arrow_dfe_engine::wiring_contract::WiringContract;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::{OTAP_EXPORTER_FACTORIES, OTAP_PIPELINE_FACTORY};
-use otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -138,16 +138,22 @@ async fn wait_for_generations(client: &AdminClient, expected: &[u64]) -> String 
 /// afterwards.
 #[tokio::test]
 async fn lists_consistent_entities_during_a_rollout() {
-    let admin_port = pick_unused_loopback_tcp_port();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").expect("bind admin listener");
+    let admin_port = admin_listener.local_addr().expect("admin address").port();
     let spec = json!({
         "version": "otel_dataflow/v1",
-        "engine": {"http_admin": {"bind_address": format!("127.0.0.1:{admin_port}")}},
         "groups": {"default": {"pipelines": {"main": pipeline("exporter:noop")}}},
     });
     let spec = OtelDataflowSpec::from_yaml(&spec.to_string()).expect("config should be valid");
     let engine = std::thread::spawn(move || {
         Controller::new(&OTAP_PIPELINE_FACTORY)
-            .run_till_shutdown(spec)
+            .run_till_shutdown_with_options(
+                spec,
+                ControllerRunOptions {
+                    admin_listener: Some(admin_listener),
+                    ..Default::default()
+                },
+            )
             .map_err(|error| error.to_string())
     });
     let endpoint =

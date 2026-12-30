@@ -10,7 +10,7 @@ use otel_arrow_dfe_admin_api::operations::OperationOptions;
 use otel_arrow_dfe_admin_api::{AdminClient, AdminEndpoint, HttpAdminClientSettings};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::engine::OtelDataflowSpec;
-use otel_arrow_dfe_controller::Controller;
+use otel_arrow_dfe_controller::{Controller, ControllerRunOptions};
 use otel_arrow_dfe_core_nodes as _;
 use otel_arrow_dfe_dev_nodes as _;
 use otel_arrow_dfe_engine::control::{AckMsg, NodeControlMsg};
@@ -25,11 +25,10 @@ use otel_arrow_dfe_otap::{OTAP_EXPORTER_FACTORIES, OTAP_PIPELINE_FACTORY};
 use otel_arrow_dfe_pdata::proto::opentelemetry::collector::logs::v1::ExportLogsServiceRequest;
 use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{KeyValue, any_value};
-use otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port;
 use parking_lot::Mutex;
 use prost::Message as _;
 use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -79,39 +78,37 @@ static FORWARD_EXPORTER: ExporterFactory<OtapPdata> = ExporterFactory {
     validate_config: otel_arrow_dfe_config::validation::no_config,
 };
 
-fn config(admin_port: u16) -> OtelDataflowSpec {
-    OtelDataflowSpec::from_yaml(&format!(
+fn config() -> OtelDataflowSpec {
+    OtelDataflowSpec::from_yaml(
         r#"
 version: otel_dataflow/v1
 policies:
   resources:
-    core_allocation: {{type: core_count, count: 1}}
+    core_allocation: {type: core_count, count: 1}
 engine:
-  http_admin:
-    bind_address: "127.0.0.1:{admin_port}"
   controller:
     extensions:
       monitor:
         type: urn:otel:extension:controller_monitor
-        config: {{interval: 100ms, log_snapshots: true}}
+        config: {interval: 100ms, log_snapshots: true}
   telemetry:
     reporting_interval: 100ms
     resource:
       engine.uid: configured
       engine_uid: configured_label
     logs:
-      providers: {{global: its, engine: its, internal: noop, admin: its}}
+      providers: {global: its, engine: its, internal: noop, admin: its}
   observability:
     pipeline:
       nodes:
         telemetry:
           type: receiver:internal_telemetry
-          config: {{}}
+          config: {}
         forward:
           type: urn:test:exporter:forward
-          config: {{}}
+          config: {}
       connections:
-        - {{from: telemetry, to: forward}}
+        - {from: telemetry, to: forward}
 groups:
   default:
     pipelines:
@@ -121,14 +118,14 @@ groups:
             type: receiver:traffic_generator
             config:
               data_source: synthetic
-              traffic_config: {{signals_per_second: 1, log_weight: 100}}
+              traffic_config: {signals_per_second: 1, log_weight: 100}
           sink:
             type: exporter:noop
-            config: {{}}
+            config: {}
         connections:
-          - {{from: source, to: sink}}
-"#
-    ))
+          - {from: source, to: sink}
+"#,
+    )
     .expect("config should be valid")
 }
 
@@ -168,11 +165,18 @@ fn target_info(admin_port: u16) -> String {
 fn telemetry_identifies_the_engine_and_the_logging_extension() {
     let (sender, receiver) = channel();
     *SENDER.lock() = Some(sender);
-    let admin_port = pick_unused_loopback_tcp_port();
-    let spec = config(admin_port);
+    let admin_listener = TcpListener::bind("127.0.0.1:0").expect("bind admin listener");
+    let admin_port = admin_listener.local_addr().expect("admin address").port();
+    let spec = config();
     let engine = std::thread::spawn(move || {
         let result = Controller::new(&OTAP_PIPELINE_FACTORY)
-            .run_till_shutdown(spec)
+            .run_till_shutdown_with_options(
+                spec,
+                ControllerRunOptions {
+                    admin_listener: Some(admin_listener),
+                    ..Default::default()
+                },
+            )
             .map_err(|error| error.to_string());
         if let Err(error) = &result {
             eprintln!("engine failed: {error}");
