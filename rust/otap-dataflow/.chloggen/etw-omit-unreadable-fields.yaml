@@ -1,0 +1,7 @@
+change_type: bug_fix
+component: pipeline
+note: >-
+  ETW receiver no longer emits empty values for event fields it cannot read, such as an empty string for a number.
+issues: [5169]
+subtext: >-
+  Such a field and the fields after it in the same event are now omitted. This affects events with a SID, an array or variable-length binary data, for example TCP connect events from Microsoft-Windows-TCPIP.

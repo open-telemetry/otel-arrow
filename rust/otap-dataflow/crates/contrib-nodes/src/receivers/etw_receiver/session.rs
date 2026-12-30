@@ -47,17 +47,20 @@
 //! sent across the channel alongside the event header metadata.
 //!
 //! EventSource in-band manifest chunk events are schema metadata: they are
-//! consumed by the decoder, counted in `receiver.etw.decode.manifest.events`,
+//! consumed by the decoder, counted in `receiver.etw.decode.manifest.chunks`,
 //! and never forwarded as log records.  Because decoding happens here on the
 //! single `ProcessTrace` thread before the per-core fan-out, the manifest
 //! state is shared by every core.
 //!
 //! ## Lifecycle
 //!
-//! The session lives until the process exits.  Dropping individual receivers
-//! only closes their channel; the `ProcessTrace` thread continues delivering
-//! events to the remaining senders.  When **all** senders have been dropped
-//! (i.e. no receivers remain) the callback becomes a no-op.
+//! The receiver never stops its session.  The session thread runs until the
+//! process exits, and Windows keeps the session running after that, until the
+//! next start with the same `session_name` replaces it or the machine restarts.
+//! Dropping individual receivers only closes their channel; the `ProcessTrace`
+//! thread continues delivering events to the remaining senders.  When **all**
+//! senders have been dropped (i.e. no receivers remain) the callback becomes a
+//! no-op.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -183,7 +186,7 @@ pub enum EtwAttributeValue {
     /// text for it on the `ProcessTrace` thread.
     Guid(CanonicalGuid),
     /// Genuinely unsupported / opaque field bytes.  The encoder renders these
-    /// as a hex string.  Empty for zero-length or undecodable fields.
+    /// as a hex string.  Empty for zero-length fields.
     Bytes(Vec<u8>),
 }
 
@@ -1041,6 +1044,12 @@ fn decode_utf16le(data: &[u8]) -> String {
 /// 16-byte GUID fields allocate nothing; string and bytes fields allocate only
 /// their owned value.
 ///
+/// Stops at the first field that cannot be read, because the fields after it
+/// cannot be located either: a SID, an array or variable-length binary data
+/// that `one_collect` cannot size, or a fixed-size field past the end of a
+/// short payload. This avoids emitting, for example, an empty string for a
+/// number. Empty strings and zero-length `byte[]` values are kept.
+///
 /// # Safety
 ///
 /// Called during the `ProcessTrace` callback while the `EVENT_RECORD` (and its
@@ -1054,6 +1063,11 @@ fn extract_decoded_fields(
 ) -> Vec<DecodedField> {
     format
         .fields_with_data(event_data)
+        // A readable `Static` field always has bytes. Strings and
+        // length-prefixed arrays, which can be empty, use other locations.
+        .take_while(|(field, bytes)| {
+            field.location != one_collect::event::LocationType::Static || !bytes.is_empty()
+        })
         .map(|(field, bytes)| DecodedField {
             name: field.name.clone(),
             value: interpret_field_value(&field.type_name, bytes),
@@ -1090,9 +1104,9 @@ pub(super) struct SessionWideMetrics {
     /// Events whose TDH decode failed (`receiver.etw.decode.errors`).
     pub decode_failed: AtomicU64,
     /// EventSource in-band manifest chunk events consumed as schema metadata
-    /// and therefore *not* forwarded (`receiver.etw.decode.manifest.events`).
+    /// and therefore *not* forwarded (`receiver.etw.decode.manifest.chunks`).
     /// Not part of `total`.
-    pub manifest_events: AtomicU64,
+    pub manifest_chunks: AtomicU64,
     /// Kernel-side ETW events lost (buffer overrun) before `one_collect` ever
     /// saw them, from `TraceStats::events_lost`. A background poller converts
     /// the cumulative session counter into per-interval deltas and
@@ -1461,22 +1475,6 @@ fn spawn_etw_session(
                     let event_id = anc.id();
                     let opcode = anc.op_code();
                     let version = anc.version();
-                    let source_container_id = if tracking {
-                        match source_container_id(&anc) {
-                            Ok(id) => id,
-                            Err(error) => {
-                                otel_debug!(
-                                    "etw.event.container_metadata_invalid",
-                                    provider = %CanonicalGuid::from(anc.provider()),
-                                    event_id = event_id,
-                                    error = error,
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
 
                     // All EVENT_RECORD-derived fields are read in a single
                     // `if let Some(record)` below; `anc.record()` returns the
@@ -1521,7 +1519,7 @@ fn spawn_etw_session(
                             // An EventSource manifest chunk is schema metadata,
                             // not a log record or a decode failure.
                             Err(TdhDecodeError::InbandManifest) => {
-                                let _ = telemetry.manifest_events.fetch_add(1, Ordering::Relaxed);
+                                let _ = telemetry.manifest_chunks.fetch_add(1, Ordering::Relaxed);
                                 return Ok(());
                             }
                             Err(e) => {
@@ -1544,6 +1542,24 @@ fn spawn_etw_session(
                             }
                         }
                     }
+
+                    // Read after decoding, so manifest chunks skip the allocation.
+                    let source_container_id = if tracking {
+                        match source_container_id(&anc) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                otel_debug!(
+                                    "etw.event.container_metadata_invalid",
+                                    provider = %CanonicalGuid::from(anc.provider()),
+                                    event_id = event_id,
+                                    error = error,
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
 
                     // Build EtwEventData with all available metadata.
                     // Convert QPC ticks to Unix epoch nanoseconds.
@@ -1685,11 +1701,11 @@ fn spawn_etw_session(
                 }
             };
 
-            // `parse_until` blocks on `ProcessTrace`, which also triggers the
-            // started_callback where we signal readiness. We never signal stop,
-            // so the session runs until the process exits.
-            // TODO: Surface startup failures via a oneshot readiness channel
-            // once the one-collect API stabilizes (TDH decoding work).
+            // `parse_until` runs the started callback, which signals readiness,
+            // and blocks on `ProcessTrace`. We never signal stop, so it returns
+            // only on failure.
+            // TODO: Return the startup error to the caller. It is only logged
+            // today, and the caller just sees the readiness channel close.
             let result = session.parse_until(&session_name, || false);
 
             // Session ended: stop the poller and join it so the thread is torn
@@ -3129,6 +3145,121 @@ mod tests {
             EtwAttributeValue::Bytes(vec![0xAA, 0xBB, 0xCC])
         );
         assert_eq!(fields[2].value, EtwAttributeValue::Int(9));
+    }
+
+    /// Builds a schema from `(name, type_name, location, offset, size)` rows.
+    fn schema(
+        rows: &[(&str, &str, one_collect::event::LocationType, usize, usize)],
+    ) -> one_collect::event::EventFormat {
+        use one_collect::event::{EventField, EventFormat};
+
+        let mut format = EventFormat::new();
+        for (name, type_name, location, offset, size) in rows {
+            format.add_field(EventField::new(
+                (*name).to_string(),
+                (*type_name).to_string(),
+                *location,
+                *offset,
+                *size,
+            ));
+        }
+        format
+    }
+
+    /// Scenario: An EventSource event has an empty string, a zero-length
+    /// `byte[]`, a field one_collect does not support, then a number and a
+    /// string. one_collect gives the last three size-0 `Static` slots.
+    /// Guarantees: The unsupported field and both fields after it are omitted
+    /// rather than emitted as empty values, while the fields before it,
+    /// including the two empty ones, are kept.
+    #[test]
+    fn extract_omits_unsupported_field_and_fields_after_it() {
+        use one_collect::event::LocationType;
+
+        let format = schema(&[
+            ("before", "s32", LocationType::Static, 0, 4),
+            (
+                "empty_text",
+                "wstring",
+                LocationType::StaticUTF16String,
+                4,
+                0,
+            ),
+            (
+                "empty_blob",
+                "binary",
+                LocationType::StaticLenPrefix32Array,
+                0,
+                0,
+            ),
+            ("items", "unsupported", LocationType::Static, 0, 0),
+            ("after", "u32", LocationType::Static, 0, 0),
+            ("tail", "wstring", LocationType::Static, 0, 0),
+        ]);
+        let mut data = 7i32.to_le_bytes().to_vec();
+        data.extend_from_slice(&[0, 0]); // empty_text: terminator only
+        data.extend_from_slice(&0u32.to_le_bytes()); // empty_blob: length prefix
+        data.extend_from_slice(&[0xAA; 12]); // items
+        data.extend_from_slice(&42u32.to_le_bytes()); // after
+
+        let fields = extract_decoded_fields(&format, &data);
+
+        let values: Vec<_> = fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
+        assert_eq!(
+            values,
+            [
+                ("before", &EtwAttributeValue::Int(7)),
+                ("empty_text", &EtwAttributeValue::Str(String::new())),
+                ("empty_blob", &EtwAttributeValue::Bytes(Vec::new())),
+            ]
+        );
+    }
+
+    /// Scenario: An event from a provider registered with Windows has
+    /// variable-length binary data followed by a number and a string.
+    /// one_collect gives the binary field a size-0 `Static` slot but leaves the
+    /// layout of the later fields unchanged.
+    /// Guarantees: The later fields are omitted along with the binary field,
+    /// even though nothing in their own layout marks them as unreadable.
+    #[test]
+    fn extract_omits_fields_after_variable_length_binary() {
+        use one_collect::event::LocationType;
+
+        let format = schema(&[
+            ("AddressLength", "u32", LocationType::Static, 0, 4),
+            ("Address", "binary", LocationType::Static, 4, 0),
+            ("Status", "u32", LocationType::Static, 0, 4),
+            ("Message", "wstring", LocationType::StaticUTF16String, 0, 0),
+        ]);
+        let mut data = 4u32.to_le_bytes().to_vec();
+        data.extend_from_slice(&[127, 0, 0, 1]); // Address
+        data.extend_from_slice(&5u32.to_le_bytes()); // Status
+        data.extend("ok\0".encode_utf16().flat_map(u16::to_le_bytes)); // Message
+
+        let fields = extract_decoded_fields(&format, &data);
+
+        let values: Vec<_> = fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
+        assert_eq!(values, [("AddressLength", &EtwAttributeValue::Int(4))]);
+    }
+
+    /// Scenario: A payload ends before a fixed-size number that is followed by
+    /// a string.
+    /// Guarantees: Both fields are omitted rather than emitted as empty
+    /// strings, and the field that was present is kept.
+    #[test]
+    fn extract_omits_fields_past_the_end_of_a_short_payload() {
+        use one_collect::event::LocationType;
+
+        let format = schema(&[
+            ("before", "u32", LocationType::Static, 0, 4),
+            ("after", "u32", LocationType::Static, 4, 4),
+            ("tail", "wstring", LocationType::StaticUTF16String, 8, 0),
+        ]);
+
+        let fields = extract_decoded_fields(&format, &7u32.to_le_bytes());
+
+        let values: Vec<_> = fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
+        assert_eq!(values, [("before", &EtwAttributeValue::Int(7))]);
     }
 
     // -- Trace-stats poller edge cases --------------

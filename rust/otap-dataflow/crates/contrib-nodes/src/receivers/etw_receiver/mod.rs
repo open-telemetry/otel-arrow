@@ -659,7 +659,7 @@ struct EventCountsDelta {
     total: u64,
     dropped_slow_worker: u64,
     invalid: u64,
-    manifest_events: u64,
+    manifest_chunks: u64,
     kernel_events_lost: u64,
     kernel_real_time_buffers_lost: u64,
     kernel_log_buffers_lost: u64,
@@ -676,7 +676,7 @@ impl EventCountsDelta {
         self.total == 0
             && self.dropped_slow_worker == 0
             && self.invalid == 0
-            && self.manifest_events == 0
+            && self.manifest_chunks == 0
             && self.kernel_events_lost == 0
             && self.kernel_real_time_buffers_lost == 0
             && self.kernel_log_buffers_lost == 0
@@ -702,8 +702,8 @@ impl EventCountsDelta {
         if self.invalid > 0 {
             metrics.decode.errors.add(self.invalid);
         }
-        if self.manifest_events > 0 {
-            metrics.decode.manifest_events.add(self.manifest_events);
+        if self.manifest_chunks > 0 {
+            metrics.decode.manifest_chunks.add(self.manifest_chunks);
         }
         if self.kernel_events_lost > 0 {
             metrics.session.events_lost.add(self.kernel_events_lost);
@@ -756,7 +756,7 @@ fn take_event_counts(telemetry: &session::SessionWideMetrics) -> EventCountsDelt
         total: telemetry.total.swap(0, Ordering::Relaxed),
         dropped_slow_worker: claim_if_nonzero(&telemetry.dropped_slow_worker),
         invalid: claim_if_nonzero(&telemetry.decode_failed),
-        manifest_events: claim_if_nonzero(&telemetry.manifest_events),
+        manifest_chunks: claim_if_nonzero(&telemetry.manifest_chunks),
         kernel_events_lost: claim_if_nonzero(&telemetry.kernel_events_lost),
         kernel_real_time_buffers_lost: claim_if_nonzero(&telemetry.kernel_real_time_buffers_lost),
         kernel_log_buffers_lost: claim_if_nonzero(&telemetry.kernel_log_buffers_lost),
@@ -1488,25 +1488,25 @@ mod tests {
     fn take_event_counts_claims_manifest_counters_outside_ingress() {
         let telemetry = SessionWideMetrics::default();
         let _ = telemetry.total.fetch_add(4, Ordering::Relaxed);
-        let _ = telemetry.manifest_events.fetch_add(6, Ordering::Relaxed);
+        let _ = telemetry.manifest_chunks.fetch_add(6, Ordering::Relaxed);
 
         let deltas = take_event_counts(&telemetry);
         assert_eq!(
             deltas,
             EventCountsDelta {
                 total: 4,
-                manifest_events: 6,
+                manifest_chunks: 6,
                 ..Default::default()
             }
         );
-        assert_eq!(telemetry.manifest_events.load(Ordering::Relaxed), 0);
+        assert_eq!(telemetry.manifest_chunks.load(Ordering::Relaxed), 0);
         assert!(take_event_counts(&telemetry).is_empty());
 
         let mut metrics = EtwReceiverMetrics::new_test();
         deltas.apply(&mut metrics);
         assert_eq!(metrics.events.received.get(), 4);
         assert_eq!(metrics.decode.errors.get(), 0);
-        assert_eq!(metrics.decode.manifest_events.get(), 6);
+        assert_eq!(metrics.decode.manifest_chunks.get(), 6);
     }
 
     /// Scenario: Claiming kernel trace stats updates event loss and buffer metrics.

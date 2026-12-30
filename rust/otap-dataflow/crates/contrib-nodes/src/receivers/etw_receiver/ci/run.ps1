@@ -87,8 +87,8 @@ function Wait-DockerEngine([TimeSpan] $Timeout) {
 
 Start-DockerService
 
-# Each ETW end-to-end test must run in its own process: `one_collect` uses a
-# fixed ETW session GUID, and a receiver session lives until its process exits.
+# Run each ETW end-to-end test in its own process: the receiver's session
+# threads live until the process exits.
 $tests = @(
     "receivers::etw_receiver::windows_e2e_tests::etw_receiver_decodes_tracelogging_events_end_to_end",
     "receivers::etw_receiver::windows_e2e_tests::etw_receiver_decodes_eventsource_inband_manifest_end_to_end",

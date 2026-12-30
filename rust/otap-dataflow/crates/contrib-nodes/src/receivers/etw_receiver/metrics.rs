@@ -21,7 +21,7 @@
 //! * `receiver.etw.events.received`: Ingress denominator, counted in the ETW event callback before channel enqueue.
 //! * `receiver.etw.events.forwarded`: Events handed off to the next pipeline stage in batches.
 //! * `receiver.etw.decode.errors`: TDH decoding failures. Events that fail decoding are still forwarded with empty fields where possible.
-//! * `receiver.etw.decode.manifest.events`: EventSource manifest chunks seen, including rejected chunks. They are never forwarded or counted in `events.received` or `decode.errors`.
+//! * `receiver.etw.decode.manifest.chunks`: EventSource manifest chunks seen, including rejected chunks. They are never forwarded or counted in `events.received` or `decode.errors`.
 //! * `receiver.etw.session.events.lost`: Kernel buffer overrun before the receiver saw the events.
 //! * `receiver.etw.session.buffers.written`: Kernel buffers written by the session.
 //! * `receiver.etw.session.buffers.lost`: Kernel buffers lost, split by `delivery="real_time"` vs `delivery="log_file"`.
@@ -68,8 +68,8 @@ pub(super) struct EtwDecodeMetrics {
 
     /// EventSource manifest chunks seen, including rejected chunks.
     /// Chunks are never forwarded or counted in `events.received` or `decode.errors`.
-    #[metric(unit = "{event}")]
-    pub(super) manifest_events: Counter<u64>,
+    #[metric(unit = "{chunk}")]
+    pub(super) manifest_chunks: Counter<u64>,
 }
 
 /// Reason an ETW event was dropped.
@@ -598,7 +598,7 @@ mod tests {
             },
             KeyedObservation {
                 scope: "receiver.etw.decode",
-                instrument: "manifest.events",
+                instrument: "manifest.chunks",
                 attr: None,
                 value: 0,
             },

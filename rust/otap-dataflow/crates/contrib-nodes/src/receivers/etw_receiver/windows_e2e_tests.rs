@@ -17,9 +17,13 @@
 //! decoding, and that host events never carry `etw.container.id`.
 //!
 //! The tests are `#[ignore]` because they require Administrator privileges
-//! and create a real-time ETW kernel session. `one_collect` uses a fixed ETW
-//! session GUID and a receiver session lives until its process exits, so run
-//! each test in its own process. Run one locally from an elevated PowerShell:
+//! and create a real-time ETW kernel session. Each test names its session
+//! after its process ID and stops only that session when it ends, so separate
+//! runs can share a machine. A run that is killed leaves its session running
+//! until `logman stop <session name> -ets` or a reboot.
+//!
+//! Prefer one test per process, as CI does: the receiver's session threads
+//! live until the process exits. Run one locally from an elevated PowerShell:
 //!
 //! ```pwsh
 //! cargo test -p otel-arrow-dfe-contrib-nodes --features etw `
@@ -72,10 +76,9 @@ const MY_GUID_NAME: &str = "OtapEtwE2E.NestedGuid";
 #[test]
 #[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
 fn etw_receiver_decodes_tracelogging_events_end_to_end() {
-    // Without Administrator rights, `StartTraceA` fails with
-    // ERROR_ACCESS_DENIED on a detached thread -- `subscribe()` still
-    // returns Ok and the only symptom is that `provider.enabled(..)`
-    // never flips true, looking like a generic timeout.
+    // Without Administrator rights the session cannot start, and the receiver
+    // only reports that its startup signal failed. Check first so the reason
+    // is clear.
     assert!(
         is_process_elevated(),
         "ETW receiver e2e test requires Administrator privileges. \
@@ -90,17 +93,9 @@ fn etw_receiver_decodes_tracelogging_events_end_to_end() {
     let dynamic_provider_name = format!("OtapEtwE2E.Dyn.{pid}");
     let guid_dynamic_provider_name = format!("OtapEtwE2E.GuidDyn.{pid}");
     let session_name = format!("OtapEtwE2E-{pid}");
-
-    // Stop every leftover `OtapEtwE2E-*` session on the box.  We can't
-    // narrow this to our own per-PID `session_name`: `EtwSession::new()`
-    // in `one_collect` uses a fixed internal session GUID, so any
-    // session created by a previous run of this test -- regardless of
-    // its name -- occupies that GUID and makes `StartTraceW` fail with
-    // `ERROR_ALREADY_EXISTS` (183).  The same constraint means two
-    // copies of this test physically cannot run concurrently on the
-    // same machine, so the broad cleanup never disrupts a peer that
-    // would otherwise have succeeded.
-    cleanup_stale_otap_etw_sessions();
+    let _session_cleanup = SessionCleanup {
+        name: session_name.clone(),
+    };
 
     // Subscribe to all providers in a single session. Use default
     // batching so we exercise the production flush path; a single event
@@ -150,52 +145,21 @@ fn producer_scenario(
 ) -> impl FnOnce(
     otel_arrow_dfe_engine::testing::receiver::TestContext<OtapPdata>,
 ) -> Pin<Box<dyn Future<Output = ()>>> {
-    use futures::FutureExt;
-    use std::panic::AssertUnwindSafe;
-
     move |ctx| {
-        Box::pin(async move {
-            // Catch panics so we can always send `Shutdown` afterwards.
-            // Without this, a failed assertion would leave the receiver
-            // running (its `parse_until` callback never stops on its own)
-            // and `TestRuntime::run_validation` would hang forever
-            // instead of surfacing the panic.
-            let outcome = AssertUnwindSafe(run_producer_body(
-                &dynamic_provider_name,
-                &guid_dynamic_provider_name,
-            ))
-            .catch_unwind()
-            .await;
+        Box::pin(run_then_shutdown(ctx, async move {
+            run_producer_body(&dynamic_provider_name, &guid_dynamic_provider_name).await;
+        }))
+    }
+}
 
-            // Best-effort cleanup of the static provider: `run_producer_body`
-            // only unregisters on the happy path, so a panic before that
-            // point would otherwise leak the provider registration for the
-            // remainder of the test binary and interfere with any later
-            // tests in the same process.  `unregister()` is idempotent at
-            // the Win32 level, so calling it again on the happy path is a
-            // harmless no-op.
-            let _ = STATIC_PROVIDER.unregister();
+/// Unregisters the static provider when dropped, including during unwinding,
+/// so a failed test cannot leak the registration to later tests in the same
+/// process.
+struct UnregisterStaticProvider;
 
-            // `DrainIngress` first so the receiver flushes any in-flight
-            // ETW events from its MPSC channel and the pending Arrow
-            // batch downstream -- this is what the engine sends in
-            // production before `Shutdown`.  A bare `Shutdown` would
-            // cause the receiver to drop events that arrived but had
-            // not yet been timer-flushed.  Ignore send errors (the
-            // control channel may already be closed).
-            let drain_deadline = Instant::now() + Duration::from_secs(5);
-            let _ = ctx
-                .send_control_msg(NodeControlMsg::DrainIngress {
-                    deadline: drain_deadline,
-                    reason: "Test drain".to_owned(),
-                })
-                .await;
-            let _ = ctx.send_shutdown(Instant::now(), "Test").await;
-
-            if let Err(panic) = outcome {
-                std::panic::resume_unwind(panic);
-            }
-        })
+impl Drop for UnregisterStaticProvider {
+    fn drop(&mut self) {
+        let _ = STATIC_PROVIDER.unregister();
     }
 }
 
@@ -223,11 +187,12 @@ async fn run_producer_body(dynamic_provider_name: &str, guid_dynamic_provider_na
 
     // -- Static provider (`tracelogging`) --------------------------------
     // SAFETY: this is an EXE-style test binary; process exit triggers
-    // `unregister` for any provider still registered.  We also call
-    // `unregister()` at the end of this function on the happy path.
+    // `unregister` for any provider still registered.  `_unregister` below
+    // does so earlier, when this function returns or unwinds.
     #[allow(unsafe_code)]
     let r = unsafe { STATIC_PROVIDER.register() };
     assert_eq!(r, 0, "static Provider::register returned errno {r}");
+    let _unregister = UnregisterStaticProvider;
 
     // Wait for all providers to be enabled by the kernel session. 10s
     // is generous; in practice this flips within a few hundred ms on a
@@ -259,8 +224,6 @@ async fn run_producer_body(dynamic_provider_name: &str, guid_dynamic_provider_na
     // ~1s), not synchronously with `EventBuilder::write`.  5s is
     // conservative.
     time::sleep(Duration::from_secs(5)).await;
-
-    let _ = STATIC_PROVIDER.unregister();
 }
 
 async fn wait_until_enabled(mut check: impl FnMut() -> bool, provider_name: &str) {
@@ -270,16 +233,11 @@ async fn wait_until_enabled(mut check: impl FnMut() -> bool, provider_name: &str
         }
         time::sleep(Duration::from_millis(50)).await;
     }
-    // Snapshot of running ETW sessions tells us whether the kernel
-    // session started and whether a stale one is blocking us.
     print_running_etw_sessions();
     panic!(
-        "ETW provider {provider_name} was not enabled within 10s. Common causes:\n\
-         - the test is not running with Administrator privileges \
-         (StartTraceA / EnableTraceEx2 require elevation);\n\
-         - a stale ETW session is blocking the new one. Check the \
-         `logman query -ets` output above and stop any leftover \
-         `OtapEtwE2E-*` session via `logman stop <name> -ets`."
+        "ETW provider {provider_name} was not enabled within 10s. Another \
+         process may have stopped this test's session: check whether its \
+         `OtapEtwE2E-*` name is in the `logman query -ets` output above."
     );
 }
 
@@ -1270,9 +1228,9 @@ pub(super) fn is_process_elevated() -> bool {
 }
 
 /// Print the list of running ETW sessions to stderr so test failures
-/// can show whether a stale or duplicate `OtapEtwE2E-*` session is
-/// blocking the receiver.  Best-effort: if `logman` is missing or
-/// fails, log a short notice and return.
+/// can show whether the test's own `OtapEtwE2E-*` session is still
+/// running.  Best-effort: if `logman` is missing or fails, log a short
+/// notice and return.
 #[allow(clippy::print_stderr)]
 pub(super) fn print_running_etw_sessions() {
     eprintln!("=== Active ETW sessions (logman query -ets) ===");
@@ -1295,54 +1253,48 @@ pub(super) fn print_running_etw_sessions() {
     eprintln!("=== end of sessions ===");
 }
 
-/// Stop every `OtapEtwE2E-*` ETW session left behind by a previous
-/// run that died without unregistering.  ETW real-time sessions
-/// persist across process exits -- Windows only cleans them up on
-/// reboot or via an explicit `ControlTrace(STOP)` call.
-///
-/// We have to be broad rather than per-PID: `EtwSession::new()` in
-/// `one_collect` uses a fixed internal session GUID, so any leftover
-/// `OtapEtwE2E-*` session -- regardless of the PID suffix in its name
-/// -- occupies that GUID and makes `StartTraceW` fail with
-/// `ERROR_ALREADY_EXISTS` (183).  The same constraint means two copies
-/// of this test physically cannot run concurrently on the same
-/// machine, so this sweep never disrupts a peer that would otherwise
-/// have succeeded.
-#[allow(clippy::print_stderr)]
-pub(super) fn cleanup_stale_otap_etw_sessions() {
-    let output = match std::process::Command::new("logman")
-        .args(["query", "-ets"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("failed to invoke `logman query -ets`: {e}");
-            return;
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        // `logman query -ets` prints `<name>  <type>  <status>` per
-        // session; the name is the first whitespace-delimited token.
-        let Some(name) = line.split_whitespace().next() else {
-            continue;
+/// Stops a test's own ETW session when dropped, including during unwinding.
+/// The receiver never stops its session and Windows keeps it running after the
+/// process exits, so without this even a passing run would leave one behind.
+/// Leftovers add up: at most eight sessions can enable the same provider.
+pub(super) struct SessionCleanup {
+    pub(super) name: String,
+}
+
+impl Drop for SessionCleanup {
+    /// Calls `ControlTraceW` because `logman stop` can fail while other
+    /// sessions on the machine are starting or stopping.
+    #[allow(unsafe_code, clippy::print_stderr)]
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Diagnostics::Etw::{
+            CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
         };
-        if !name.starts_with("OtapEtwE2E-") {
-            continue;
+
+        /// `ControlTraceW` writes the session name back after the properties.
+        #[repr(C)]
+        struct Properties {
+            header: EVENT_TRACE_PROPERTIES,
+            session_name: [u16; 1024],
         }
-        match std::process::Command::new("logman")
-            .args(["stop", name, "-ets"])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                eprintln!("cleaned up stale ETW session {name}");
-            }
-            Ok(_) => {
-                // Session disappeared between query and stop -- fine.
-            }
-            Err(e) => {
-                eprintln!("failed to invoke `logman stop {name}`: {e}");
-            }
+
+        let name: Vec<u16> = self.name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: both fields are plain C data, valid when zeroed.
+        let mut properties: Properties = unsafe { std::mem::zeroed() };
+        properties.header.Wnode.BufferSize = size_of::<Properties>() as u32;
+        properties.header.LoggerNameOffset = std::mem::offset_of!(Properties, session_name) as u32;
+        // SAFETY: `name` is NUL-terminated, and `BufferSize` covers all of
+        // `properties`, which outlives the call.
+        let status = unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                name.as_ptr(),
+                std::ptr::from_mut(&mut properties).cast(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        if status != 0 {
+            let error = std::io::Error::from_raw_os_error(status as i32);
+            eprintln!("failed to stop ETW session {}: {error}", self.name);
         }
     }
 }
@@ -1356,12 +1308,15 @@ pub(super) fn cleanup_stale_otap_etw_sessions() {
 
 const ES_SCALARS_EVENT: &str = "EsScalars";
 const ES_BLOB_EVENT: &str = "EsBlob";
-const ES_PING_EVENT: &str = "EsPing";
+/// Declared with a `task` that differs from its `symbol`, so the test can tell
+/// which of the two names the event.
+const ES_START_EVENT: &str = "RequestStart";
+const ES_START_TASK: &str = "Request";
 const ES_MIXED_TL_EVENT: &str = "EsMixedTl";
 const ES_EXPECTED_EVENTS: [&str; 4] = [
     ES_SCALARS_EVENT,
     ES_BLOB_EVENT,
-    ES_PING_EVENT,
+    ES_START_EVENT,
     ES_MIXED_TL_EVENT,
 ];
 /// `EVENT_DESCRIPTOR.Id` of EventSource manifest chunk events.
@@ -1375,12 +1330,12 @@ const ES_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// provider that is not registered with the OS receives the in-band
 /// manifest, its payload events, and a self-describing (TraceLogging) event
 /// under the same provider GUID.
-/// Guarantees: Payload events are decoded from the in-band manifest (event
-/// name from `symbol`, typed attributes including `byte[]`), the provider
-/// name comes from each event's metadata (distinct manifest and TraceLogging
-/// names under one GUID), the TraceLogging event still decodes, every
-/// manifest chunk is counted and none is forwarded, and no event reports a
-/// decode error.
+/// Guarantees: Payload events decode from the in-band manifest, named by
+/// `symbol` rather than `task`, with typed attributes including `byte[]`. The
+/// provider name comes from each event, so the manifest and TraceLogging names
+/// can differ under one GUID. `received` and `forwarded` count only the
+/// expected events; manifest chunks are counted separately and never forwarded.
+/// No event reports a decode error.
 #[test]
 #[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
 fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
@@ -1394,7 +1349,9 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
     // Distinct from the TraceLogging test's session name: sessions live in a
     // process-global registry until the process exits.
     let session_name = format!("OtapEtwE2E-ES-{pid}");
-    cleanup_stale_otap_etw_sessions();
+    let _session_cleanup = SessionCleanup {
+        name: session_name.clone(),
+    };
 
     // GUID-only and unregistered: the provider name can only come from the
     // in-band manifest.
@@ -1438,40 +1395,57 @@ fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
         .run_validation_concurrent(eventsource_validation(provider_name, seen_tx));
 
     // Counters reset on every report, so sum all the snapshots.
-    let snapshots: Vec<_> = reports
-        .try_iter()
-        .filter(|snapshot| snapshot.descriptor().name == "receiver.etw.decode")
-        .collect();
-    assert!(!snapshots.is_empty(), "missing ETW decode metrics");
-    let total = |name: &str| {
-        snapshots
+    let snapshots: Vec<_> = reports.try_iter().collect();
+    let total = |set: &str, name: &str| {
+        let values: Vec<u64> = snapshots
             .iter()
+            .filter(|snapshot| snapshot.descriptor().name == set)
             .map(|snapshot| {
                 let index = snapshot
                     .descriptor()
                     .metrics
                     .iter()
                     .position(|field| field.name == name)
-                    .unwrap_or_else(|| panic!("missing decode counter {name}"));
+                    .unwrap_or_else(|| panic!("missing counter {set}.{name}"));
                 let MetricValue::U64(value) = snapshot.get_metrics()[index] else {
-                    panic!("expected unsigned decode counter {name}");
+                    panic!("expected unsigned counter {set}.{name}");
                 };
                 value
             })
-            .sum::<u64>()
+            .collect();
+        assert!(!values.is_empty(), "no {set} metrics were reported");
+        values.into_iter().sum::<u64>()
     };
+    let expected_events = ES_EXPECTED_EVENTS.len() as u64;
     assert_eq!(
-        total("manifest.events"),
+        total("receiver.etw.events", "received"),
+        expected_events,
+        "manifest chunks must not count as received events"
+    );
+    assert_eq!(
+        total("receiver.etw.events", "forwarded"),
+        expected_events,
+        "every received event must be forwarded"
+    );
+    assert_eq!(
+        total("receiver.etw.decode", "manifest.chunks"),
         manifest_chunks,
         "every manifest chunk must be counted as metadata"
     );
-    assert_eq!(total("errors"), 0, "unexpected ETW decode failures");
+    assert_eq!(
+        total("receiver.etw.decode", "errors"),
+        0,
+        "unexpected ETW decode failures"
+    );
 }
 
 /// Runs `body`, then always sends `DrainIngress` + `Shutdown` (re-raising a
 /// panic from `body` afterwards) so a failed assertion cannot leave the
-/// receiver running and hang validation.
-async fn run_then_shutdown(
+/// receiver running and hang validation. `DrainIngress` goes first, as in
+/// production: a bare `Shutdown` would drop events that arrived but had not
+/// been flushed yet. Send errors are ignored because the control channel may
+/// already be closed.
+pub(super) async fn run_then_shutdown(
     ctx: otel_arrow_dfe_engine::testing::receiver::TestContext<OtapPdata>,
     body: impl Future<Output = ()>,
 ) {
@@ -1493,7 +1467,7 @@ async fn run_then_shutdown(
     }
 }
 
-/// A manifest in the exact shape `EventSource`'s `ManifestBuilder` emits:
+/// A manifest in the shape `EventSource`'s `ManifestBuilder` emits:
 /// `symbol` names, a parameterless event without `template`, and `byte[]`
 /// as a `<name>Size` u32 followed by `win:Binary length="<name>Size"`.
 fn eventsource_manifest(provider_name: &str, provider_guid: &str) -> String {
@@ -1505,12 +1479,12 @@ fn eventsource_manifest(provider_name: &str, provider_guid: &str) -> String {
  <tasks>
   <task name="{ES_SCALARS_EVENT}" value="65533"/>
   <task name="{ES_BLOB_EVENT}" value="65532"/>
-  <task name="{ES_PING_EVENT}" value="65531"/>
+  <task name="{ES_START_TASK}" value="65531"/>
  </tasks>
  <events>
   <event value="1" version="0" level="win:Informational" symbol="{ES_SCALARS_EVENT}" task="{ES_SCALARS_EVENT}" template="{ES_SCALARS_EVENT}Args"/>
   <event value="2" version="0" level="win:Informational" symbol="{ES_BLOB_EVENT}" task="{ES_BLOB_EVENT}" template="{ES_BLOB_EVENT}Args"/>
-  <event value="3" version="0" level="win:Informational" symbol="{ES_PING_EVENT}" task="{ES_PING_EVENT}"/>
+  <event value="3" version="0" level="win:Informational" symbol="{ES_START_EVENT}" task="{ES_START_TASK}"/>
  </events>
  <templates>
   <template tid="{ES_SCALARS_EVENT}Args">
@@ -1736,7 +1710,7 @@ fn eventsource_validation(
             // learned from the manifest), and typed attributes.
             let check_inband = |event: &str, event_id: i64| {
                 let (records, row) = locate_event(&batches, event, our_pid);
-                let attrs = collect_attributes(
+                let mut attrs = collect_attributes(
                     records.get(ArrowPayloadType::LogAttrs).expect("LogAttrs"),
                     u16_column(
                         records.get(ArrowPayloadType::Logs).expect("Logs"),
@@ -1751,7 +1725,8 @@ fn eventsource_validation(
                     "etw.provider.name",
                     &format!("{provider_name}.Manifest"),
                 );
-                collect_user_attrs(records, row)
+                attrs.retain(|(k, _)| !k.starts_with("etw."));
+                attrs
             };
 
             let attrs = check_inband(ES_SCALARS_EVENT, 1);
@@ -1772,7 +1747,7 @@ fn eventsource_validation(
                 "the byte[] length field is folded into `data`"
             );
 
-            let attrs = check_inband(ES_PING_EVENT, 3);
+            let attrs = check_inband(ES_START_EVENT, 3);
             assert!(
                 attrs.is_empty(),
                 "parameterless event has no attributes: {attrs:?}"
@@ -1780,7 +1755,6 @@ fn eventsource_validation(
 
             // Mixed mode: the self-describing event under the same GUID.
             let (records, row) = locate_event(&batches, ES_MIXED_TL_EVENT, our_pid);
-            assert_attr_int(&collect_user_attrs(records, row), "Value", 4242);
             let attrs = collect_attributes(
                 records.get(ArrowPayloadType::LogAttrs).expect("LogAttrs"),
                 u16_column(
@@ -1789,6 +1763,7 @@ fn eventsource_validation(
                 )[row]
                     .expect("log id"),
             );
+            assert_attr_int(&attrs, "Value", 4242);
             assert_attr_str(&attrs, "etw.provider.name", &provider_name);
 
             // Manifest chunks are metadata and must never be forwarded.
