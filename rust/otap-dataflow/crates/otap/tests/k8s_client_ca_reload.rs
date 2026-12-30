@@ -166,6 +166,7 @@ async fn build_acceptor(
             key_file: Some(key_file),
             cert_pem: None,
             key_pem: None,
+            strict_identity_validation: false,
             reload_interval: None,
         },
         client_ca_file: Some(ca_path.to_path_buf()),

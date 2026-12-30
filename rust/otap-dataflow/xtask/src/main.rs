@@ -21,6 +21,7 @@ use std::thread;
 use std::time::Instant;
 
 mod component_inventory;
+mod conformance;
 mod crates_publish;
 mod diagnostics;
 mod genproto;
@@ -74,6 +75,7 @@ fn main() -> anyhow::Result<()> {
                 ensure_no_extra_args("structure-check", &args.collect::<Vec<_>>())?;
                 structure_check::run()
             }
+            "conformance" => conformance::run(&args.collect::<Vec<_>>()),
             "component-inventory" => component_inventory::run(&args.collect::<Vec<_>>()),
             "crates-publish" => crates_publish::run(&args.collect::<Vec<_>>()),
             "update-semconv" => update_semconv::run(&args.collect::<Vec<_>>()),
@@ -105,6 +107,7 @@ Tasks:
   - semconv-inventory: Print the discovered production Rust telemetry inventory as JSON.
   - semconv-graph [output.svg]: Generate the interactive SVG with Weaver v0.28.0 (requires weaver on PATH).
   - compile-proto: Compile the protobufs files
+  - conformance [--component FULL_URN | --base REF]: Observe operator contracts on deployed pipelines and report preflight results and coverage gaps. See conformance --help.
   - component-inventory [--check <baseline>] [--update-baseline] [--format <table|json|yaml>]: Manage and verify the component inventory baseline.
   - crates-publish <plan|check|preflight VERSION [FORECAST_PATH]|publish VERSION>: Plan, validate, preflight, or publish crates.io packages.
   - update-semconv [--version <vX.Y.Z>]: Refresh the vendored semantic conventions registry in vendor/semconv from upstream (requires git and network access). Defaults to re-syncing the tag recorded in vendor/semconv/VERSION.
