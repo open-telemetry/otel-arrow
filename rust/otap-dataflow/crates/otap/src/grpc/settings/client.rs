@@ -629,6 +629,18 @@ impl GrpcClientSettings {
         })
     }
 
+    /// Rejects an invalid strict HTTPS proxy client identity before a lazy channel is created.
+    async fn check_strict_proxy_identity(
+        &self,
+        proxy: &ProxyConfig,
+    ) -> Result<(), GrpcEndpointError> {
+        // `build_endpoint` has already rejected an endpoint that does not parse.
+        if let Ok(uri) = self.grpc_endpoint.trim().parse::<http::Uri>() {
+            proxy.check_strict_client_identity(&uri).await?;
+        }
+        Ok(())
+    }
+
     async fn prepare_connection(
         &self,
         timeout_override: Option<Duration>,
@@ -638,6 +650,7 @@ impl GrpcClientSettings {
             endpoint = endpoint.timeout(timeout);
         }
         let proxy = Arc::new(self.effective_proxy_config());
+        self.check_strict_proxy_identity(&proxy).await?;
         Ok((endpoint, proxy))
     }
 
@@ -651,6 +664,7 @@ impl GrpcClientSettings {
             endpoint = endpoint.timeout(timeout);
         }
         let proxy = Arc::new(self.effective_proxy_config());
+        self.check_strict_proxy_identity(&proxy).await?;
         Ok((endpoint, proxy))
     }
 
@@ -1939,5 +1953,43 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    /// Scenario: a lazy gRPC channel goes through an HTTPS proxy whose proxy.tls client
+    /// identity pairs a certificate with an unrelated key.
+    /// Guarantees: strict validation rejects the identity when the channel is created, without
+    /// connecting; default mode still creates the channel.
+    #[tokio::test]
+    async fn lazy_channel_checks_strict_proxy_identity_without_connecting() {
+        crate::crypto::ensure_crypto_provider();
+        let identity = tls_certs::generate_self_signed_cert("client", Some("client"), false);
+        let other = tls_certs::generate_self_signed_cert("other", Some("other"), false);
+        for strict in [false, true] {
+            let settings = GrpcClientSettings {
+                grpc_endpoint: "http://collector.invalid:4317".into(),
+                proxy: Some(ProxyConfig {
+                    http_proxy: Some("https://127.0.0.1:9".into()),
+                    no_proxy: Some(String::new()),
+                    tls: Some(TlsClientConfig {
+                        config: TlsConfig {
+                            cert_pem: Some(identity.cert_pem.clone()),
+                            key_pem: Some(other.key_pem.clone()),
+                            strict_identity_validation: strict,
+                            ..TlsConfig::default()
+                        },
+                        ..TlsClientConfig::default()
+                    }),
+                    ..ProxyConfig::default()
+                }),
+                ..GrpcClientSettings::default()
+            };
+            let result = settings.connect_channel_lazy(None).await;
+            assert_eq!(
+                result.is_err(),
+                strict,
+                "strict={strict}: {:?}",
+                result.err()
+            );
+        }
     }
 }

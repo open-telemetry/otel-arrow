@@ -259,6 +259,30 @@ impl<T: AsyncRead + AsyncWrite + ?Sized> AsyncReadWrite for T {}
 pub(crate) type ProxyTcpStream = Box<dyn AsyncReadWrite + Send + Unpin>;
 
 impl ProxyConfig {
+    /// With `proxy.tls.strict_identity_validation`, checks the client identity for the HTTPS
+    /// proxy that would carry `target_uri`, without connecting. Lazy channels then reject an
+    /// invalid identity when they are created, instead of on their first connection.
+    pub(crate) async fn check_strict_client_identity(
+        &self,
+        target_uri: &Uri,
+    ) -> Result<(), ProxyError> {
+        let Some(tls) = self
+            .tls
+            .as_ref()
+            .filter(|tls| tls.config.strict_identity_validation)
+        else {
+            return Ok(());
+        };
+        let Some(proxy_url) = self.get_proxy_for_uri(target_uri) else {
+            return Ok(());
+        };
+        if parse_proxy_url(proxy_url)?.scheme != ProxyScheme::Https {
+            return Ok(());
+        }
+        let _identity = load_proxy_client_identity(tls).await?;
+        Ok(())
+    }
+
     /// Returns the proxy URL for a given target URI, or None if no proxy should be used.
     #[must_use]
     pub(crate) fn get_proxy_for_uri(&self, uri: &Uri) -> Option<&str> {
@@ -548,6 +572,65 @@ async fn load_proxy_system_root_certs() -> Result<Vec<CertificateDer<'static>>, 
     Ok(roots.clone())
 }
 
+/// Reads and checks the proxy.tls client identity, if one is configured.
+async fn load_proxy_client_identity(
+    cfg: &TlsClientConfig,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProxyError> {
+    let cert_configured = cfg.config.cert_file.is_some()
+        || cfg
+            .config
+            .cert_pem
+            .as_ref()
+            .is_some_and(|pem| !pem.trim().is_empty());
+    let key_configured = cfg.config.key_file.is_some()
+        || cfg
+            .config
+            .key_pem
+            .as_ref()
+            .is_some_and(|pem| !pem.trim().is_empty());
+
+    if !cert_configured && !key_configured {
+        return Ok(None);
+    }
+    if !(cert_configured && key_configured) {
+        return Err(ProxyError::InvalidProxyUrl(
+            "proxy.tls mTLS is partially configured: both certificate and key must be provided"
+                .to_string(),
+        ));
+    }
+
+    let cert_pem = match (&cfg.config.cert_file, &cfg.config.cert_pem) {
+        (Some(path), _) => read_proxy_tls_file(path.as_path(), "cert_file").await?,
+        (None, Some(pem)) => pem.as_bytes().to_vec(),
+        (None, None) => {
+            return Err(ProxyError::InvalidProxyUrl(
+                "proxy.tls certificate is required for mTLS but missing".to_string(),
+            ));
+        }
+    };
+
+    let key_pem = match (&cfg.config.key_file, &cfg.config.key_pem) {
+        (Some(path), _) => read_proxy_tls_file(path.as_path(), "key_file").await?,
+        (None, Some(pem)) => pem.as_bytes().to_vec(),
+        (None, None) => {
+            return Err(ProxyError::InvalidProxyUrl(
+                "proxy.tls key is required for mTLS but missing".to_string(),
+            ));
+        }
+    };
+
+    crate::tls_utils::check_local_client_identity(
+        &cert_pem,
+        &key_pem,
+        cfg.config.strict_identity_validation,
+    )
+    .map_err(|e| {
+        ProxyError::InvalidProxyUrl(format!("invalid local proxy.tls client identity: {e}"))
+    })?;
+
+    Ok(Some((cert_pem, key_pem)))
+}
+
 async fn build_proxy_tls_connector(
     proxy_host: &str,
     tls: Option<&TlsClientConfig>,
@@ -630,83 +713,34 @@ async fn build_proxy_tls_connector(
     }
 
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
-    let client_config = if let Some(cfg) = tls {
-        let cert_configured = cfg.config.cert_file.is_some()
-            || cfg
-                .config
-                .cert_pem
-                .as_ref()
-                .is_some_and(|pem| !pem.trim().is_empty());
-        let key_configured = cfg.config.key_file.is_some()
-            || cfg
-                .config
-                .key_pem
-                .as_ref()
-                .is_some_and(|pem| !pem.trim().is_empty());
+    let client_config = match tls {
+        Some(cfg) => match load_proxy_client_identity(cfg).await? {
+            Some((cert_pem, key_pem)) => {
+                let cert_chain: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        ProxyError::InvalidProxyUrl(format!(
+                            "failed to parse proxy.tls client certificate PEM: {e}"
+                        ))
+                    })?;
+                let private_key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
+                    .map_err(|e| {
+                        ProxyError::InvalidProxyUrl(format!(
+                            "failed to parse proxy.tls client key PEM: {e}"
+                        ))
+                    })?;
 
-        if cert_configured || key_configured {
-            if !(cert_configured && key_configured) {
-                return Err(ProxyError::InvalidProxyUrl(
-                    "proxy.tls mTLS is partially configured: both certificate and key must be provided"
-                        .to_string(),
-                ));
+                builder
+                    .with_client_auth_cert(cert_chain, private_key)
+                    .map_err(|e| {
+                        ProxyError::InvalidProxyUrl(format!(
+                            "failed to configure proxy.tls client certificate authentication: {e}"
+                        ))
+                    })?
             }
-
-            let cert_pem = match (&cfg.config.cert_file, &cfg.config.cert_pem) {
-                (Some(path), _) => read_proxy_tls_file(path.as_path(), "cert_file").await?,
-                (None, Some(pem)) => pem.as_bytes().to_vec(),
-                (None, None) => {
-                    return Err(ProxyError::InvalidProxyUrl(
-                        "proxy.tls certificate is required for mTLS but missing".to_string(),
-                    ));
-                }
-            };
-
-            let key_pem = match (&cfg.config.key_file, &cfg.config.key_pem) {
-                (Some(path), _) => read_proxy_tls_file(path.as_path(), "key_file").await?,
-                (None, Some(pem)) => pem.as_bytes().to_vec(),
-                (None, None) => {
-                    return Err(ProxyError::InvalidProxyUrl(
-                        "proxy.tls key is required for mTLS but missing".to_string(),
-                    ));
-                }
-            };
-
-            crate::tls_utils::check_local_client_identity(
-                &cert_pem,
-                &key_pem,
-                cfg.config.strict_identity_validation,
-            )
-            .map_err(|e| {
-                ProxyError::InvalidProxyUrl(format!("invalid local proxy.tls client identity: {e}"))
-            })?;
-
-            let cert_chain: Vec<_> = CertificateDer::pem_slice_iter(&cert_pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| {
-                    ProxyError::InvalidProxyUrl(format!(
-                        "failed to parse proxy.tls client certificate PEM: {e}"
-                    ))
-                })?;
-            let private_key =
-                rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
-                    ProxyError::InvalidProxyUrl(format!(
-                        "failed to parse proxy.tls client key PEM: {e}"
-                    ))
-                })?;
-
-            builder
-                .with_client_auth_cert(cert_chain, private_key)
-                .map_err(|e| {
-                    ProxyError::InvalidProxyUrl(format!(
-                        "failed to configure proxy.tls client certificate authentication: {e}"
-                    ))
-                })?
-        } else {
-            builder.with_no_client_auth()
-        }
-    } else {
-        builder.with_no_client_auth()
+            None => builder.with_no_client_auth(),
+        },
+        None => builder.with_no_client_auth(),
     };
 
     let server_name = tls_server_name_for_proxy(proxy_host, tls)?;

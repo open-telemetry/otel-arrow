@@ -852,14 +852,16 @@ pub(crate) fn validate_client_keys_match(
     )
 }
 
-/// Bounds the default-mode client identity fingerprints remembered per process.
-const MAX_CHECKED_CLIENT_IDENTITIES: usize = 32;
+/// Bounds the default-mode client identity fingerprints remembered per process. A pair that
+/// drops out of this least-recently-used set is checked, and reported, again.
+const MAX_CHECKED_CLIENT_IDENTITIES: usize = 256;
 
 /// Checks a client identity for transports that previously loaded it without local validation.
 ///
 /// With `strict_identity_validation`, any certificate, usage, or key-match failure is
-/// returned. Otherwise the identity is always accepted, and a failure is logged as a warning. Default
-/// mode checks each distinct certificate/key pair once per process, so builders that run per
+/// returned. Otherwise the identity is always accepted, and a failure is logged as a warning.
+/// Default mode reports each distinct certificate/key pair once while it stays among the
+/// [`MAX_CHECKED_CLIENT_IDENTITIES`] most recently used pairs, so builders that run per
 /// connection do not repeat the work or the warning.
 pub fn check_local_client_identity(
     cert_pem: &[u8],
@@ -869,7 +871,19 @@ pub fn check_local_client_identity(
     if strict_identity_validation {
         return validate_client_keys_match(cert_pem, key_pem, true);
     }
+    if let Some(error) = unreported_client_identity_problem(cert_pem, key_pem) {
+        otel_warn!(
+            "tls.client_identity.validation_failed",
+            error = ?error,
+            message = "Accepting a TLS client certificate/key pair that failed local validation because strict_identity_validation is disabled; handshakes may fail"
+        );
+    }
+    Ok(())
+}
 
+/// Returns why strict validation would reject a client identity, unless the same pair was
+/// already checked among the most recently used pairs.
+fn unreported_client_identity_problem(cert_pem: &[u8], key_pem: &[u8]) -> Option<io::Error> {
     static CHECKED: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
     let mut hasher = Sha256::new();
     hasher.update((cert_pem.len() as u64).to_le_bytes());
@@ -880,8 +894,11 @@ pub fn check_local_client_identity(
         let mut checked = CHECKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if checked.contains(&fingerprint) {
-            return Ok(());
+        if let Some(position) = checked.iter().position(|seen| *seen == fingerprint) {
+            // Pairs still in use move to the most recent end, so they are not evicted.
+            let seen = checked.remove(position);
+            checked.push(seen);
+            return None;
         }
         if checked.len() == MAX_CHECKED_CLIENT_IDENTITIES {
             let _oldest = checked.remove(0);
@@ -889,14 +906,8 @@ pub fn check_local_client_identity(
         checked.push(fingerprint);
     }
 
-    if let Err(error) = validate_client_keys_match(cert_pem, key_pem, false) {
-        otel_warn!(
-            "tls.client_identity.validation_failed",
-            error = ?error,
-            message = "Accepting a TLS client certificate/key pair that failed local validation because strict_identity_validation is disabled; handshakes may fail"
-        );
-    }
-    Ok(())
+    // Run the strict checks so the warning covers date and usage failures too.
+    validate_client_keys_match(cert_pem, key_pem, true).err()
 }
 
 /// Checks that the leaf certificate and signing key match.
@@ -4984,6 +4995,54 @@ mod tests {
             check_local_client_identity(cert.cert_pem.as_bytes(), other.key_pem.as_bytes(), true)
                 .expect_err("Strict mode must reject a mismatched pair");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Scenario: default mode checks a matching client identity whose certificate has expired.
+    /// Guarantees: the warning covers date failures, not only key mismatches, and is reported
+    /// once for the pair.
+    #[test]
+    fn default_client_identity_check_reports_date_failures_once() {
+        crate::crypto::ensure_crypto_provider();
+        let (_, expired) = invalid_identity_cases()
+            .into_iter()
+            .find(|(case, _)| *case == "expired")
+            .expect("Expired identity case");
+        let (cert, key) = (expired.cert_pem.as_bytes(), expired.key_pem.as_bytes());
+
+        let problem = unreported_client_identity_problem(cert, key)
+            .expect("An expired identity must be reported in default mode");
+        assert!(problem.to_string().contains("expired"), "{problem}");
+        assert!(unreported_client_identity_problem(cert, key).is_none());
+        check_local_client_identity(cert, key, false)
+            .expect("Default mode must accept the expired identity");
+    }
+
+    /// Scenario: more client identities than the old 32-entry limit are used in a cycle.
+    /// Guarantees: each pair is reported once, not again on every reconnect.
+    #[test]
+    fn default_client_identity_check_does_not_repeat_cycling_pairs() {
+        crate::crypto::ensure_crypto_provider();
+        let identities: Vec<_> = (0..41)
+            .map(|index| {
+                let name = format!("cycling-client-{index}");
+                tls_certs::generate_self_signed_cert(&name, Some(&name), false)
+            })
+            .collect();
+        // Each certificate is paired with the next identity's key, so every pair fails.
+        let pairs: Vec<_> = identities
+            .windows(2)
+            .map(|pair| (pair[0].cert_pem.as_bytes(), pair[1].key_pem.as_bytes()))
+            .collect();
+
+        for (cert, key) in &pairs {
+            assert!(unreported_client_identity_problem(cert, key).is_some());
+        }
+        for (cert, key) in &pairs {
+            assert!(
+                unreported_client_identity_problem(cert, key).is_none(),
+                "A pair in use must not be reported again"
+            );
+        }
     }
 
     /// Scenario: probe a matching cert/key pair whose unknown critical extension
