@@ -571,7 +571,7 @@ where
         "metric sets should be cleaned up"
     );
     let mut remaining: Vec<_> = registry
-        .typed_entities()
+        .entities()
         .iter()
         .map(|entity| entity.entity_type())
         .collect();

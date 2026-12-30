@@ -53,8 +53,8 @@ pub fn new_test_auth_extension_metrics(
     registry: &TelemetryRegistryHandle,
     extension_type: &'static str,
 ) -> AuthExtensionMetrics {
-    registry.register_metric_set_with_registration_and_measurement_attributes::<AuthExtensionAcquisitionMetrics>(
-        otel_arrow_dfe_telemetry::testing::EmptyAttributes(),
+    registry.register_metric_set_with_registration_and_measurement_attributes_for_entity::<AuthExtensionAcquisitionMetrics>(
+        otel_arrow_dfe_telemetry::testing::register_test_entity(registry, &[]),
         &AuthExtensionRegistrationAttributes {
             extension_type: Cow::Borrowed(extension_type),
         },
@@ -118,7 +118,7 @@ pub fn assert_factory_registers_extension_auth_metrics(
     assert_eq!(entity, registered);
     assert_eq!(
         registry
-            .typed_entity(entity)
+            .entity(entity)
             .expect("the extension is registered")
             .entity_type(),
         "pipeline_extension"

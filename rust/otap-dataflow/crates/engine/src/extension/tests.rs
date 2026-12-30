@@ -696,7 +696,7 @@ fn test_register_extension_entity_unregister_roundtrip() {
     let before = registry.entity_count();
     let key = ctx.register_extension_entity("ext1".into(), ExtensionVariant::Local);
     assert_eq!(registry.entity_count(), before + 1);
-    let entity = registry.typed_entity(key).expect("entity should exist");
+    let entity = registry.entity(key).expect("entity should exist");
     assert_eq!(entity.entity_type(), "pipeline_extension");
     assert!(registry.unregister_entity(key));
     assert_eq!(registry.entity_count(), before);
@@ -747,7 +747,7 @@ fn a_variant_has_one_entity_however_often_it_is_asked_for() {
     let [channel] = guard.handle().extra_entities()[..] else {
         panic!("one control channel");
     };
-    let channel = registry.typed_entity(channel).expect("registered");
+    let channel = registry.entity(channel).expect("registered");
     let id = channel.attributes().find(|(key, _)| *key == "id");
     assert_eq!(
         id.expect("the channel has an id").1.to_string_value(),
@@ -888,7 +888,7 @@ fn extension_control_channels_are_identified_by_the_extension() {
         let [channel] = channels[..] else {
             panic!("one control channel per variant");
         };
-        let channel = registry.typed_entity(channel).expect("registered");
+        let channel = registry.entity(channel).expect("registered");
         let destinations: Vec<_> = channel
             .relationships()
             .iter()

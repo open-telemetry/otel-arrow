@@ -321,7 +321,7 @@ fn otlp_receiver_config_value() -> serde_json::Value {
 /// The number of registered entities of each type.
 fn entity_counts(registry: &TelemetryRegistryHandle) -> BTreeMap<&'static str, usize> {
     let mut counts = BTreeMap::new();
-    for entity in registry.typed_entities() {
+    for entity in registry.entities() {
         *counts.entry(entity.entity_type()).or_default() += 1;
     }
     counts

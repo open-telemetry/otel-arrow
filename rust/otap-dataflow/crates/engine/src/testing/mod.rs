@@ -58,7 +58,7 @@ pub(crate) fn register_test_flow(
     context: &mut PipelineContext,
 ) -> otel_arrow_dfe_telemetry::registry::EntityKey {
     let instance = register_test_instance(context);
-    context.metrics_registry().register_typed_entity(
+    context.metrics_registry().register_entity(
         Flow {
             id: "test_flow".into(),
             start_node: "start".into(),

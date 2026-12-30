@@ -26,13 +26,6 @@ struct Node {
     core: EntityKey,
 }
 
-#[attribute_set(scope, name = "old.node")]
-#[derive(Debug, Clone, Hash)]
-struct OldNode {
-    #[attribute_key = "node.id"]
-    id: String,
-}
-
 #[attribute_set(item, registration)]
 #[derive(Debug)]
 struct Port {
@@ -146,8 +139,8 @@ impl Fixture {
     }
 
     fn with_registry(registry: TelemetryRegistryHandle) -> Self {
-        let core = registry.register_typed_entity(Core { id: 3 }, &[]);
-        let node = registry.register_typed_entity(
+        let core = registry.register_entity(Core { id: 3 }, &[]);
+        let node = registry.register_entity(
             Node {
                 id: "n".into(),
                 core,
@@ -403,20 +396,6 @@ fn unregistered_set_is_not_a_duplicate() {
             plain::<InputBytes>(none()),
         );
     }
-}
-
-/// Scenario: duplicate metric sets and a colliding key are registered on an entity from a
-/// de-duplicated attribute set.
-/// Guarantees: they are accepted, as before typed entities existed.
-#[test]
-fn deduplicated_entities_have_no_rules() {
-    let registry = TelemetryRegistryHandle::new();
-    let node = registry.register_entity(OldNode { id: "n".into() });
-    for _ in 0..2 {
-        let _ = plain::<Input>(none())(&registry, node, true);
-        let _ = measured::<MeasuredNodeMetrics>(none())(&registry, node, true);
-    }
-    assert_eq!(registry.metric_set_count(), 4);
 }
 
 /// Scenario: a duplicate is registered through the public method.

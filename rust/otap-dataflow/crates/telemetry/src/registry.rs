@@ -7,8 +7,7 @@
 use crate::attributes::{AttributeSetHandler, CapturedAttributes, MeasurementAttributeSet};
 use crate::descriptor::{MeasurementAttributeDescriptor, MetricsDescriptor};
 use crate::entity::{
-    Entity, EntityRecord, EntityRegistry, NewEntity, RegisterOutcome, ScopeAttribute, Uid,
-    report_rejections,
+    Entity, EntityRecord, EntityRegistry, NewEntity, ScopeAttribute, Uid, report_rejections,
 };
 use crate::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch, MetricExportCheckpoint,
@@ -39,9 +38,7 @@ new_key_type! {
 /// A `Copy` handle to a registered entity: its place in the registry and its uid.
 ///
 /// A handle does not keep the entity registered. It stops resolving once the entity
-/// is removed, and never resolves to another entity in the same registry. A handle to
-/// a typed entity does not resolve in another registry either. Handles of untyped
-/// entities have a nil uid, so another registry cannot tell them apart from its own.
+/// is removed, and never resolves to another entity, even in another registry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EntityKey {
     slot: EntitySlot,
@@ -57,18 +54,10 @@ impl EntityKey {
         self.slot
     }
 
-    /// Returns the uid of a typed entity.
-    ///
-    /// Entities registered from a de-duplicated attribute set have no uid of their
-    /// own and return the nil UUID.
+    /// Returns the uid of the entity.
     #[must_use]
     pub const fn uid(self) -> Uid {
         self.uid
-    }
-
-    /// Returns false for an entity registered from a de-duplicated attribute set.
-    pub(crate) fn is_typed(self) -> bool {
-        self.uid != Uid::NIL
     }
 
     /// Returns the registry index and version as one integer, which is unique among
@@ -224,27 +213,7 @@ impl TelemetryRegistryHandle {
         }
     }
 
-    /// Registers (or reuses) an entity for the provided attribute set.
-    /// Logs the entity definition when a new entity is created.
-    pub fn register_entity(
-        &self,
-        attrs: impl AttributeSetHandler + Send + Sync + 'static,
-    ) -> EntityKey {
-        let schema = attrs.schema_name();
-        let definition = attrs.attributes_to_string();
-        let outcome = self.registry.lock().entities.register(attrs);
-        if let RegisterOutcome::Created(_) = outcome {
-            // Log the entity definition.
-            //
-            // TODO(#1907): This could benefit from logging a human-readable form
-            // of the entity that we refer to later in the logs, instead of logging
-            // every key/value in every line of console_async output.
-            otel_debug!("registry.define_entity", schema, definition);
-        }
-        outcome.key()
-    }
-
-    /// Registers a new typed entity and returns its handle.
+    /// Registers a new entity and returns its handle.
     ///
     /// Every call creates a distinct entity with a fresh uid, whatever its
     /// attributes. The caller owns the entity and releases it with
@@ -265,24 +234,24 @@ impl TelemetryRegistryHandle {
     /// or if an `extra_scope` key repeats another scope attribute. Without them, an
     /// error is logged and the entity is registered without the offending part. A
     /// target with an undeclared type is kept, because it exists.
-    pub fn register_typed_entity<E: Entity>(
+    pub fn register_entity<E: Entity>(
         &self,
         entity: E,
         extra_scope: &[ScopeAttribute],
     ) -> EntityKey {
-        self.register_typed_entity_with(entity, extra_scope, cfg!(debug_assertions))
+        self.register_entity_with(entity, extra_scope, cfg!(debug_assertions))
     }
 
-    /// Registers a typed entity. An invalid registration panics if `strict`, and is
+    /// Registers an entity. An invalid registration panics if `strict`, and is
     /// logged otherwise. Tests use this to cover the behavior of release builds.
-    pub(crate) fn register_typed_entity_with<E: Entity>(
+    pub(crate) fn register_entity_with<E: Entity>(
         &self,
         entity: E,
         extra_scope: &[ScopeAttribute],
         strict: bool,
     ) -> EntityKey {
         let entity = NewEntity::new(&entity, extra_scope);
-        let registered = self.registry.lock().entities.register_typed(entity);
+        let registered = self.registry.lock().entities.register(entity);
         if strict && !registered.rejections.is_empty() {
             // The caller never receives the key, so nothing else could release it.
             let _ = self.unregister_entity(registered.key);
@@ -297,21 +266,21 @@ impl TelemetryRegistryHandle {
         registered.key
     }
 
-    /// Returns the type, attributes and relationships of a registered typed entity.
+    /// Returns the type, attributes and relationships of a registered entity.
     ///
     /// The registry lock is held for one lookup.
     #[must_use]
-    pub fn typed_entity(&self, entity_key: EntityKey) -> Option<Arc<EntityRecord>> {
-        self.registry.lock().entities.typed_record(entity_key)
+    pub fn entity(&self, entity_key: EntityKey) -> Option<Arc<EntityRecord>> {
+        self.registry.lock().entities.get_record(entity_key)
     }
 
-    /// Returns every registered typed entity, in no particular order.
+    /// Returns every registered entity, in no particular order.
     ///
     /// The result is consistent: the target of every relationship is in it too. The
     /// registry lock is held while one pointer per entity is copied.
     #[must_use]
-    pub fn typed_entities(&self) -> Vec<Arc<EntityRecord>> {
-        self.registry.lock().entities.typed_records()
+    pub fn entities(&self) -> Vec<Arc<EntityRecord>> {
+        self.registry.lock().entities.records()
     }
 
     /// Releases the caller's ownership of an entity. Returns true if this call
@@ -321,8 +290,7 @@ impl TelemetryRegistryHandle {
     /// relationship targets in turn. The registry lock is held during that, for a time
     /// proportional to the number of entities removed and their relationships.
     ///
-    /// Repeated calls for a typed entity do nothing. An entity from
-    /// [`Self::register_entity`] is released once per registration instead.
+    /// Repeated calls for one entity do nothing.
     #[must_use]
     pub fn unregister_entity(&self, entity_key: EntityKey) -> bool {
         self.registry.lock().entities.unregister(entity_key)
@@ -341,19 +309,6 @@ impl TelemetryRegistryHandle {
     {
         let reg = self.registry.lock();
         reg.entities.get(key).map(|attrs| f(attrs))
-    }
-
-    fn register_metric_set_for_new_entity<A, R>(
-        &self,
-        scope_attrs: A,
-        register: impl FnOnce(&mut MetricSetRegistry, EntityKey) -> R,
-    ) -> R
-    where
-        A: AttributeSetHandler + Send + Sync + 'static,
-    {
-        let mut registry = self.registry.lock();
-        let entity_key = registry.entities.register(scope_attrs).key();
-        register(&mut registry.metrics, entity_key)
     }
 
     /// Registers a metric set on an entity after checking it. An invalid registration
@@ -395,13 +350,13 @@ impl TelemetryRegistryHandle {
     /// from several attribute sets. Used by registrars.
     ///
     /// The registry lock is held while the metric set is compared with the scope and
-    /// the other metric sets of a typed entity. Logging happens after it.
+    /// the other metric sets of the entity. Logging happens after it.
     ///
     /// # Panics
     ///
-    /// With debug assertions, panics if the entity is typed and a data point attribute
-    /// key has more than one source or repeats a scope attribute, or if the entity
-    /// already has a metric with the same full name and registration attributes.
+    /// With debug assertions, panics if a data point attribute key has more than one
+    /// source or repeats a scope attribute, or if the entity already has a metric with
+    /// the same full name and registration attributes.
     /// Without them, an error is logged and the metric set is registered unchanged.
     #[must_use]
     #[doc(hidden)]
@@ -428,7 +383,7 @@ impl TelemetryRegistryHandle {
             &[],
             attributes,
             strict,
-            MetricSetRegistry::register_with_registration_attributes::<M>,
+            MetricSetRegistry::register::<M>,
         )
     }
 
@@ -461,20 +416,8 @@ impl TelemetryRegistryHandle {
             M::MeasurementAttributes::DESCRIPTORS,
             attributes,
             strict,
-            MetricSetRegistry::register_with_registration_and_measurement_attributes::<M>,
+            MetricSetRegistry::register_with_measurement_attributes::<M>,
         )
-    }
-
-    /// Registers a metric set type with the given scope attributes and returns a `MetricSet`
-    /// instance that can be used to report metrics for that type.
-    pub fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
-        &self,
-        attrs: impl AttributeSetHandler + Send + Sync + 'static,
-    ) -> MetricSet<T> {
-        // TODO: Note this code path is not logged the way entity registration
-        // does for referring to in console logs. Will be needed to print metrics
-        // to the console.
-        self.register_metric_set_for_new_entity(attrs, MetricSetRegistry::register::<T>)
     }
 
     /// Registers a metric set type for an existing entity key.
@@ -491,22 +434,6 @@ impl TelemetryRegistryHandle {
     /// This is public only so engine contexts and generated metric-set `register(...)`
     /// methods (e.g. `MyMetrics::register`) can select an entity scope. Component code
     /// must use the generated `MyMetrics::register(...)` method.
-    #[doc(hidden)]
-    pub fn register_metric_set_with_registration_attributes<
-        M: RegistrationMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        scope_attrs: impl AttributeSetHandler + Send + Sync + 'static,
-        registration_attrs: &M::RegistrationAttributes,
-    ) -> MetricSet<M> {
-        let CapturedAttributes(registration_attributes) =
-            CapturedAttributes::new().with(registration_attrs);
-        self.register_metric_set_for_new_entity(scope_attrs, |metrics, entity_key| {
-            metrics.register_with_registration_attributes(entity_key, registration_attributes)
-        })
-    }
-
-    /// Internal registrar operation for an existing entity key.
     #[must_use]
     #[doc(hidden)]
     pub fn register_metric_set_with_registration_attributes_for_entity<
@@ -522,19 +449,6 @@ impl TelemetryRegistryHandle {
         )
     }
 
-    /// Internal registrar operation for a measurement metric set.
-    #[doc(hidden)]
-    pub fn register_metric_set_with_measurement_attributes<
-        M: MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        scope_attrs: impl AttributeSetHandler + Send + Sync + 'static,
-    ) -> MeasurementMetricSet<M> {
-        self.register_metric_set_for_new_entity(scope_attrs, |metrics, entity_key| {
-            metrics.register_with_measurement_attributes::<M>(entity_key)
-        })
-    }
-
     /// Internal registrar operation for a measurement metric set on an existing entity.
     #[must_use]
     #[doc(hidden)]
@@ -548,26 +462,6 @@ impl TelemetryRegistryHandle {
             entity_key,
             CapturedAttributes::new(),
         )
-    }
-
-    /// Internal registrar operation for registration and measurement attributes.
-    #[must_use]
-    #[doc(hidden)]
-    pub fn register_metric_set_with_registration_and_measurement_attributes<
-        M: RegistrationMetricSetHandler + MeasurementMetricSetHandler + Debug + Send + Sync,
-    >(
-        &self,
-        scope_attrs: impl AttributeSetHandler + Send + Sync + 'static,
-        registration_attrs: &M::RegistrationAttributes,
-    ) -> MeasurementMetricSet<M> {
-        let CapturedAttributes(registration_attributes) =
-            CapturedAttributes::new().with(registration_attrs);
-        self.register_metric_set_for_new_entity(scope_attrs, |metrics, entity_key| {
-            metrics.register_with_registration_and_measurement_attributes::<M>(
-                entity_key,
-                registration_attributes,
-            )
-        })
     }
 
     /// Internal registrar operation for combined attributes on an existing entity.
@@ -942,6 +836,7 @@ mod tests {
         AttributeField, AttributeValueType, AttributesDescriptor, Instrument,
         MeasurementAttributeDescriptor, MetricValueType, MetricsField, Temporality,
     };
+    use crate::testing::{register_test_entity, register_test_metric_set};
     use std::fmt::Debug;
 
     // Mock implementations for testing
@@ -1053,8 +948,7 @@ mod tests {
     }
 
     impl AttributeSetKeySchema for MockAttributeSet {
-        const KEY_SCHEMA: &'static [crate::attributes::AttributeKeySchema] =
-            &[crate::attributes::AttributeKeySchema::Key("test_key")];
+        const KEY_SCHEMA: &'static [&'static str] = &["test_key"];
     }
 
     impl RegistrationMetricSetHandler for MockMetricSet {
@@ -1063,6 +957,13 @@ mod tests {
 
     impl MeasurementMetricSetHandler for MockMetricSet {
         type MeasurementAttributes = MockMeasurementAttributes;
+    }
+
+    fn register_metric_set(
+        registry: &TelemetryRegistryHandle,
+        value: &str,
+    ) -> MetricSet<MockMetricSet> {
+        register_test_metric_set(registry, &[("test_key", value)])
     }
 
     #[test]
@@ -1077,8 +978,7 @@ mod tests {
         let telemetry_registry = TelemetryRegistryHandle::new();
         let telemetry_registry_clone = telemetry_registry.clone();
 
-        let attrs = MockAttributeSet::new("test_value".to_string());
-        let _metric_set: MetricSet<MockMetricSet> = telemetry_registry.register_metric_set(attrs);
+        let _metric_set = register_metric_set(&telemetry_registry, "test_value");
 
         assert_eq!(telemetry_registry.metric_set_count(), 1);
         assert_eq!(telemetry_registry_clone.metric_set_count(), 1);
@@ -1096,8 +996,7 @@ mod tests {
             .lock()
             .metrics
             .set_has_metric_exporter();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("final".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "final");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1128,8 +1027,7 @@ mod tests {
     #[test]
     fn test_dirty_unregistration_does_not_leak_without_its_export() {
         let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("final".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "final");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1157,8 +1055,7 @@ mod tests {
     fn test_unregistration_grace_keeps_final_values_scrapeable() {
         let telemetry_registry =
             TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(3600));
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("grace".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "grace");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1183,8 +1080,7 @@ mod tests {
     fn test_unregistration_grace_accepts_late_snapshots() {
         let telemetry_registry =
             TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(3600));
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("late".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "late");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1212,8 +1108,7 @@ mod tests {
     fn test_unregistration_grace_expires() {
         let grace = Duration::from_secs(30);
         let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("expired".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "expired");
         let metrics_key = metric_set.metric_set_key();
         telemetry_registry.accumulate_metric_set_snapshot(
             metrics_key,
@@ -1251,10 +1146,8 @@ mod tests {
     fn test_unregistration_grace_sweeps_in_deadline_order() {
         let grace = Duration::from_secs(30);
         let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let first: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("first".to_owned()));
-        let second: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("second".to_owned()));
+        let first = register_metric_set(&telemetry_registry, "first");
+        let second = register_metric_set(&telemetry_registry, "second");
 
         let start = Instant::now();
         let later = start + Duration::from_secs(10);
@@ -1288,8 +1181,7 @@ mod tests {
             .lock()
             .metrics
             .set_has_metric_exporter();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("dirty".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "dirty");
         let metrics_key = metric_set.metric_set_key();
         telemetry_registry.accumulate_metric_set_snapshot(
             metrics_key,
@@ -1329,8 +1221,7 @@ mod tests {
             .lock()
             .metrics
             .set_has_metric_exporter();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("stale".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "stale");
         let metrics_key = metric_set.metric_set_key();
         telemetry_registry.accumulate_metric_set_snapshot(
             metrics_key,
@@ -1364,10 +1255,8 @@ mod tests {
         let telemetry_registry =
             TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(30));
         let notify = telemetry_registry.unregister_notify();
-        let first: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("first".to_owned()));
-        let second: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("second".to_owned()));
+        let first = register_metric_set(&telemetry_registry, "first");
+        let second = register_metric_set(&telemetry_registry, "second");
 
         assert!(telemetry_registry.unregister_metric_set(first.metric_set_key()));
         assert!(telemetry_registry.unregister_metric_set(second.metric_set_key()));
@@ -1395,8 +1284,7 @@ mod tests {
             .lock()
             .metrics
             .set_has_metric_exporter();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("its".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "its");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1437,8 +1325,7 @@ mod tests {
     #[test]
     fn test_direct_export_commit_keeps_snapshot_reported_during_export() {
         let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("direct".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "direct");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1481,8 +1368,7 @@ mod tests {
     #[test]
     fn test_direct_export_does_not_retain_later_dirty_unregistration() {
         let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("standalone".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "standalone");
         let metrics_key = metric_set.metric_set_key();
 
         // A one-off export of the set's values completes first; it must not
@@ -1517,8 +1403,7 @@ mod tests {
     fn test_unregistration_grace_export_during_grace_keeps_late_snapshot() {
         let grace = Duration::from_secs(30);
         let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("grace".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "grace");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1568,37 +1453,30 @@ mod tests {
         assert_eq!(telemetry_registry.entity_count(), 0);
     }
 
+    /// Scenario: metric sets with registration attributes, with and without measurement
+    /// attributes, are registered on two entities.
+    /// Guarantees: each metric set belongs to the entity it was registered on.
     #[test]
     fn test_registration_attribute_metric_set_routes() {
         let registry = TelemetryRegistryHandle::new();
         let registration_attributes = MockAttributeSet::new("registration".to_string());
+        let plain_entity = register_test_entity(&registry, &[]);
+        let combined_entity = register_test_entity(&registry, &[]);
 
-        let registered: MetricSet<MockMetricSet> = registry
-            .register_metric_set_with_registration_attributes(
-                MockAttributeSet::new("new-entity".to_string()),
-                &registration_attributes,
-            );
-        let entity = registry.register_entity(MockAttributeSet::new("existing-entity".to_string()));
-        let existing: MetricSet<MockMetricSet> = registry
+        let plain: MetricSet<MockMetricSet> = registry
             .register_metric_set_with_registration_attributes_for_entity(
-                entity,
+                plain_entity,
                 &registration_attributes,
             );
         let combined: MeasurementMetricSet<MockMetricSet> = registry
-            .register_metric_set_with_registration_and_measurement_attributes(
-                MockAttributeSet::new("combined-entity".to_string()),
-                &registration_attributes,
-            );
-        let combined_existing: MeasurementMetricSet<MockMetricSet> = registry
             .register_metric_set_with_registration_and_measurement_attributes_for_entity(
-                entity,
+                combined_entity,
                 &registration_attributes,
             );
 
-        assert_ne!(registered.entity_key(), existing.entity_key());
-        assert_eq!(existing.entity_key(), entity);
-        assert_ne!(combined.entity_key(), combined_existing.entity_key());
-        assert_eq!(combined_existing.entity_key(), entity);
+        assert_eq!(plain.entity_key(), plain_entity);
+        assert_eq!(combined.entity_key(), combined_entity);
+        assert_ne!(plain.entity_key(), combined.entity_key());
     }
 
     #[test]
@@ -1611,9 +1489,8 @@ mod tests {
         for i in 0u64..5 {
             let telemetry_registry_clone = telemetry_registry.clone();
             let thread_handle = thread::spawn(move || {
-                let attrs = MockAttributeSet::new(format!("value_{i}"));
-                let metric_set: MetricSet<MockMetricSet> =
-                    telemetry_registry_clone.register_metric_set(attrs);
+                let metric_set =
+                    register_metric_set(&telemetry_registry_clone, &format!("value_{i}"));
                 let metrics_key = metric_set.key;
 
                 telemetry_registry_clone.accumulate_metric_set_snapshot(
@@ -1638,8 +1515,7 @@ mod tests {
         use std::thread;
 
         let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("test_value".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "test_value");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1686,8 +1562,7 @@ mod tests {
     #[test]
     fn test_dropped_export_restores_values_and_defers_unregistration() {
         let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set: MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("retry".to_owned()));
+        let metric_set = register_metric_set(&telemetry_registry, "retry");
         let metrics_key = metric_set.metric_set_key();
 
         telemetry_registry.accumulate_metric_set_snapshot(
@@ -1732,7 +1607,7 @@ mod tests {
         let registry = TelemetryRegistryHandle::new();
         let sets: Vec<MetricSet<MockMetricSet>> = ["first", "second", "third"]
             .into_iter()
-            .map(|name| registry.register_metric_set(MockAttributeSet::new(name.to_owned())))
+            .map(|name| register_metric_set(&registry, name))
             .collect();
         for (idx, set) in sets.iter().enumerate() {
             let base = (idx as u64 + 1) * 10;
@@ -1799,10 +1674,8 @@ mod tests {
         use std::thread;
 
         let registry = TelemetryRegistryHandle::new();
-        let first: MetricSet<MockMetricSet> =
-            registry.register_metric_set(MockAttributeSet::new("first".to_owned()));
-        let second: MetricSet<MockMetricSet> =
-            registry.register_metric_set(MockAttributeSet::new("second".to_owned()));
+        let first = register_metric_set(&registry, "first");
+        let second = register_metric_set(&registry, "second");
         let second_key = second.metric_set_key();
 
         // Only `first` is active initially; `second` is registered but idle.
@@ -1877,10 +1750,8 @@ mod tests {
     #[test]
     fn test_try_collect_admin_metrics_and_reset_preserves_state_on_finalize_error() {
         let registry = TelemetryRegistryHandle::new();
-        let ms1: MetricSet<MockMetricSet> =
-            registry.register_metric_set(MockAttributeSet::new("a".to_owned()));
-        let ms2: MetricSet<MockMetricSet> =
-            registry.register_metric_set(MockAttributeSet::new("b".to_owned()));
+        let ms1 = register_metric_set(&registry, "a");
+        let ms2 = register_metric_set(&registry, "b");
 
         registry.accumulate_metric_set_snapshot(
             ms1.metric_set_key(),

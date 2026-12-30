@@ -1,9 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Typed entities: their declaration, relationships, and projection onto scopes.
+//! Entity types and records: their declaration, relationships, and projection onto scopes.
 
-use super::{EntityAttributeSet, EntityEntry, EntityKind, EntityRegistry};
+use super::{EntityAttributeSet, EntityEntry, EntityRegistry};
 use crate::attributes::AttributeValue;
 use crate::descriptor::{AttributeField, AttributesDescriptor};
 use crate::otel_error;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub struct Uid(Uuid);
 
 impl Uid {
-    /// Used where there is no typed entity.
+    /// The uid of the null [`EntityKey`].
     pub(crate) const NIL: Self = Self(Uuid::nil());
 
     /// `Uuid::now_v7` takes a process-wide lock inside the `uuid` crate, so call this
@@ -217,27 +217,7 @@ impl EntityRecord {
     }
 }
 
-/// The part of a registry entry that only typed entities have.
-pub(super) struct TypedEntity {
-    record: Arc<EntityRecord>,
-    /// Every entity on the scope of this one, each after the entities it is related to,
-    /// so this one is last. Entities related to this one add these to their own scope.
-    projected: Vec<Arc<EntityRecord>>,
-    owner_released: bool,
-}
-
-impl TypedEntity {
-    pub(super) fn record(&self) -> &EntityRecord {
-        &self.record
-    }
-
-    /// Returns true the first time it is called.
-    pub(super) const fn take_owner_reference(&mut self) -> bool {
-        !std::mem::replace(&mut self.owner_released, true)
-    }
-}
-
-/// Descriptors of the scopes of typed entities, by entity type and fields.
+/// Descriptors of the scopes of entities, by entity type and fields.
 ///
 /// The fields of a scope depend on the relationships of the entity, so they are only
 /// known at registration. [`AttributesDescriptor`] is `'static`, so each distinct one
@@ -273,7 +253,7 @@ impl ScopeDescriptors {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EntityRejection {
     /// The relationship is dropped.
-    #[error("the `{relationship}` target {target} is not a registered typed entity")]
+    #[error("the `{relationship}` target {target} is not a registered entity")]
     UnregisteredTarget {
         relationship: RelationshipType,
         target: Uid,
@@ -353,7 +333,7 @@ impl NewEntity {
     }
 }
 
-/// The result of registering a typed entity.
+/// The result of registering an entity.
 pub(crate) struct RegisteredEntity {
     pub(crate) key: EntityKey,
     pub(crate) scope: Arc<EntityAttributeSet>,
@@ -361,29 +341,24 @@ pub(crate) struct RegisteredEntity {
 }
 
 impl EntityRegistry {
-    fn typed(&self, key: EntityKey) -> Option<&TypedEntity> {
-        self.entry(key).and_then(EntityEntry::typed)
+    pub(crate) fn get_record(&self, key: EntityKey) -> Option<Arc<EntityRecord>> {
+        self.entry(key).map(|entry| Arc::clone(&entry.record))
     }
 
-    pub(crate) fn typed_record(&self, key: EntityKey) -> Option<Arc<EntityRecord>> {
-        self.typed(key).map(|typed| Arc::clone(&typed.record))
-    }
-
-    pub(crate) fn typed_records(&self) -> Vec<Arc<EntityRecord>> {
+    pub(crate) fn records(&self) -> Vec<Arc<EntityRecord>> {
         let mut records = Vec::with_capacity(self.len());
         records.extend(
             self.entities
                 .values()
-                .filter_map(EntityEntry::typed)
-                .map(|typed| Arc::clone(&typed.record)),
+                .map(|entry| Arc::clone(&entry.record)),
         );
         records
     }
 
-    /// Registers a new typed entity, leaving out the parts that are invalid.
+    /// Registers a new entity, leaving out the parts that are invalid.
     ///
     /// The caller decides how to report the rejections, see [`report_rejections`].
-    pub(crate) fn register_typed(&mut self, entity: NewEntity) -> RegisteredEntity {
+    pub(crate) fn register(&mut self, entity: NewEntity) -> RegisteredEntity {
         let NewEntity {
             uid,
             descriptor,
@@ -394,7 +369,7 @@ impl EntityRegistry {
         let mut rejections = Vec::new();
 
         relationships.retain(|relationship| {
-            let Some(target) = self.typed(relationship.target) else {
+            let Some(target) = self.entry(relationship.target) else {
                 rejections.push(EntityRejection::UnregisteredTarget {
                     relationship: relationship.r#type,
                     target: relationship.target.uid(),
@@ -426,7 +401,6 @@ impl EntityRegistry {
         let Self {
             entities,
             scope_descriptors,
-            ..
         } = self;
         let mut scope = None;
         let slot = entities.insert_with_key(|slot| {
@@ -455,7 +429,7 @@ impl EntityRegistry {
                 });
                 scope_values.push(value);
             }
-            let attrs = Arc::new(EntityAttributeSet::from_parts(
+            let attrs = Arc::new(EntityAttributeSet::new(
                 scope_descriptors.get_or_create(descriptor.r#type, fields),
                 scope_values.into(),
             ));
@@ -464,11 +438,9 @@ impl EntityRegistry {
                 attrs,
                 // The reference of the owner.
                 refs: 1,
-                kind: EntityKind::Typed(Box::new(TypedEntity {
-                    record,
-                    projected,
-                    owner_released: false,
-                })),
+                record,
+                projected,
+                owner_released: false,
             }
         });
 
@@ -495,7 +467,7 @@ impl EntityRegistry {
         let targets = relationships
             .iter()
             .filter(|relationship| relationship.r#type.is_projected())
-            .filter_map(|relationship| self.typed(relationship.target))
+            .filter_map(|relationship| self.entry(relationship.target))
             .filter(|target| !target.record.descriptor.resource);
 
         for target in targets {

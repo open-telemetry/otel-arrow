@@ -107,7 +107,7 @@ events:
   - ref: schema
     requirement_level: required
   - ref: uid
-    requirement_level: recommended
+    requirement_level: required
   entity_associations:
   - otap.engine
   annotations:

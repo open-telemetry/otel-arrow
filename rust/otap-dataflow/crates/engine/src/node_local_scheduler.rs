@@ -847,7 +847,7 @@ mod tests {
     fn scheduler_metrics_count_wakeup_lifecycle() {
         let registry = otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle::default();
         let metrics: MetricSet<NodeLocalWakeupSchedulerMetrics> =
-            registry.register_metric_set(otel_arrow_dfe_telemetry::testing::EmptyAttributes());
+            otel_arrow_dfe_telemetry::testing::register_test_metric_set(&registry, &[]);
         let mut scheduler = NodeLocalScheduler::<i32>::new_with_metrics(1, 1, Some(metrics));
         let now = Instant::now();
         let later = now + Duration::from_secs(1);

@@ -338,7 +338,7 @@ mod tests {
     use otel_arrow_dfe_telemetry::instrument::Counter;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
-    use otel_arrow_dfe_telemetry::testing::EmptyAttributes;
+    use otel_arrow_dfe_telemetry::testing::register_test_metric_set;
     use otel_arrow_dfe_telemetry::{
         __log_record_impl, InternalTelemetrySettings, InternalTelemetrySystem, Level, LogContext,
     };
@@ -441,10 +441,7 @@ mod tests {
         let [scope_metrics] = resource_metrics.scope_metrics.as_slice() else {
             panic!("expected one scope metrics message")
         };
-        assert_eq!(
-            scope_metrics.scope.as_ref().expect("scope").name,
-            "empty_metrics"
-        );
+        assert_eq!(scope_metrics.scope.as_ref().expect("scope").name, "test");
         let [metric] = scope_metrics.metrics.as_slice() else {
             panic!("expected one metric")
         };
@@ -937,7 +934,7 @@ mod tests {
         runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
-                registry.register_metric_set(EmptyAttributes());
+                register_test_metric_set(&registry, &[]);
             registry.accumulate_metric_set_snapshot(
                 metric_set.metric_set_key(),
                 0,
@@ -981,7 +978,7 @@ mod tests {
         runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
-                registry.register_metric_set(EmptyAttributes());
+                register_test_metric_set(&registry, &[]);
             registry.accumulate_metric_set_snapshot(
                 metric_set.metric_set_key(),
                 0,
@@ -1031,7 +1028,7 @@ mod tests {
         runtime.block_on(async move {
             let registry = TelemetryRegistryHandle::new();
             let metric_set: otel_arrow_dfe_telemetry::metrics::MetricSet<TestMetrics> =
-                registry.register_metric_set(EmptyAttributes());
+                register_test_metric_set(&registry, &[]);
             registry.accumulate_metric_set_snapshot(
                 metric_set.metric_set_key(),
                 0,
@@ -1251,7 +1248,7 @@ mod tests {
                 None,
             )
             .expect("ITS telemetry system should start");
-            let mut metric_set = registry.register_metric_set::<TestMetrics>(EmptyAttributes());
+            let mut metric_set = register_test_metric_set::<TestMetrics>(&registry, &[]);
             let mut reporter = telemetry.reporter();
             let collector = telemetry.collector();
 

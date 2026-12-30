@@ -351,7 +351,7 @@ pub(crate) struct PipelineFlowMetricState {
     pub decision_candidates: HashMap<usize, DecisionCandidate>,
     /// Owns the flow entities with their metric sets, including those that
     /// [`DecisionCandidate::register`] adds, and releases them on drop.
-    pub flows: Vec<EntityTelemetryGuard>,
+    pub _flows: Vec<EntityTelemetryGuard>,
 }
 
 /// A node that may record `dropped.items` for a flow.
@@ -632,7 +632,7 @@ pub(crate) fn build_flow_metric_state(
         }
 
         let registry = pipeline_context.metrics_registry();
-        let entity_key = registry.register_typed_entity(
+        let entity_key = registry.register_entity(
             Flow {
                 id: flow_config.id.clone(),
                 start_node: flow_config.bounds.start_node.clone(),
@@ -744,7 +744,7 @@ pub(crate) fn build_flow_metric_state(
         end_nodes,
         start_nodes,
         decision_candidates,
-        flows,
+        _flows: flows,
     })
 }
 
@@ -869,7 +869,7 @@ impl PipelineFlowMetricState {
             end_nodes: HashMap::new(),
             start_nodes: HashMap::new(),
             decision_candidates: HashMap::new(),
-            flows: Vec::new(),
+            _flows: Vec::new(),
         }
     }
 
@@ -1000,7 +1000,7 @@ mod tests {
             end_nodes: HashMap::from([(2, 0)]),
             start_nodes: HashMap::from([(0, 0)]),
             decision_candidates: HashMap::new(),
-            flows: Vec::new(),
+            _flows: Vec::new(),
         }
     }
 
@@ -1916,9 +1916,9 @@ mod tests {
         }
 
         assert_eq!(registry.entity_count(), entities + flows.len());
-        for (guard, (id, start, end, purpose)) in state.flows.iter().zip(flows) {
+        for (guard, (id, start, end, purpose)) in state._flows.iter().zip(flows) {
             let flow = registry
-                .typed_entity(guard.handle().entity_key())
+                .entity(guard.handle().entity_key())
                 .expect("the flow is registered");
             assert_eq!(flow.entity_type(), "flow");
             assert_eq!(

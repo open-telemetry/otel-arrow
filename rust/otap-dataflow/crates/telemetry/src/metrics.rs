@@ -701,38 +701,11 @@ impl Debug for MetricsEntry {
 }
 
 impl MetricsEntry {
-    /// Creates a new plain metrics entry (single bucket, no per-item attributes).
-    #[must_use]
-    pub fn new(
-        metrics_descriptor: &'static MetricsDescriptor,
-        metric_values: Vec<MetricValue>,
-        entity_key: EntityKey,
-    ) -> Self {
-        let registered_at_unix_nano = unix_time_nanos();
-        Self {
-            metrics_descriptor,
-            admin_metric_values: metric_values.clone(),
-            metric_values,
-            entity_key,
-            registered_at_unix_nano,
-            delta_start_time_unix_nano: vec![registered_at_unix_nano],
-            export_dirty: vec![false],
-            export_in_flight: vec![false],
-            admin_observed: vec![false],
-            pending_unregister: false,
-            unregister_deadline: None,
-            final_export_required: false,
-            bucket_count: 1,
-            measurement_attributes: &[],
-            registration_attributes: Vec::new(),
-        }
-    }
-
     /// Creates a metrics entry with registration-time attributes and `bucket_count` measurement
     /// buckets. The value vector is pre-sized to `bucket_count * fields` zeroed
     /// slots.
     #[must_use]
-    pub fn new_with_item_attributes(
+    pub fn new(
         metrics_descriptor: &'static MetricsDescriptor,
         zeroed_bucket: &[MetricValue],
         entity_key: EntityKey,
@@ -879,7 +852,7 @@ impl<'a> core::iter::FusedIterator for MetricsIterator<'a> {}
 #[derive(Default)]
 pub struct MetricSetRegistry {
     pub(crate) metrics: SlotMap<MetricSetKey, MetricsEntry>,
-    /// The metric sets of each typed entity that are not unregistered. A set leaves
+    /// The metric sets of each entity that are not unregistered. A set leaves
     /// this index when it is unregistered, even if it waits for its last export, so
     /// that the export path does not have to maintain it.
     active_by_entity: HashMap<EntityKey, Vec<MetricSetKey>>,
@@ -934,12 +907,10 @@ impl MetricSetRegistry {
     fn insert(&mut self, entry: MetricsEntry) -> MetricSetKey {
         let entity_key = entry.entity_key;
         let metrics_key = self.metrics.insert(entry);
-        if entity_key.is_typed() {
-            self.active_by_entity
-                .entry(entity_key)
-                .or_default()
-                .push(metrics_key);
-        }
+        self.active_by_entity
+            .entry(entity_key)
+            .or_default()
+            .push(metrics_key);
         metrics_key
     }
 
@@ -953,33 +924,9 @@ impl MetricSetRegistry {
         }
     }
 
-    /// Registers a metric set type for the given entity and returns a `MetricSet`
-    /// instance that can be used to report metrics for that type.
-    pub(crate) fn register<T: MetricSetHandler + Default + Debug + Send + Sync>(
-        &mut self,
-        entity_key: EntityKey,
-    ) -> MetricSet<T> {
-        let metrics = T::default();
-        let descriptor = metrics.descriptor();
-
-        let metrics_key = self.insert(MetricsEntry::new(
-            descriptor,
-            metrics.snapshot_values(),
-            entity_key,
-        ));
-
-        MetricSet {
-            key: metrics_key,
-            entity_key,
-            metrics,
-        }
-    }
-
     /// Registers a metric set carrying registration-time item attributes captured
     /// once at registration.
-    pub(crate) fn register_with_registration_attributes<
-        T: MetricSetHandler + Default + Debug + Send + Sync,
-    >(
+    pub(crate) fn register<T: MetricSetHandler + Default + Debug + Send + Sync>(
         &mut self,
         entity_key: EntityKey,
         registration_attributes: Vec<(String, String)>,
@@ -987,7 +934,7 @@ impl MetricSetRegistry {
         let metrics = T::default();
         let descriptor = metrics.descriptor();
 
-        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
+        let metrics_key = self.insert(MetricsEntry::new(
             descriptor,
             &metrics.snapshot_values(),
             entity_key,
@@ -1003,32 +950,9 @@ impl MetricSetRegistry {
         }
     }
 
-    /// Registers a measurement metric set with one bucket per attribute combination.
-    pub(crate) fn register_with_measurement_attributes<M>(
-        &mut self,
-        entity_key: EntityKey,
-    ) -> MeasurementMetricSet<M>
-    where
-        M: MeasurementMetricSetHandler + Debug + Send + Sync,
-    {
-        let zeroed_bucket = M::default().snapshot_values();
-        let descriptor = M::default().descriptor();
-
-        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
-            descriptor,
-            &zeroed_bucket,
-            entity_key,
-            M::MeasurementAttributes::CARDINALITY,
-            M::MeasurementAttributes::DESCRIPTORS,
-            Vec::new(),
-        ));
-
-        MeasurementMetricSet::new(metrics_key, entity_key)
-    }
-
     /// Registers a metric set with registration-time attributes and one bucket per measurement
     /// attribute combination.
-    pub(crate) fn register_with_registration_and_measurement_attributes<M>(
+    pub(crate) fn register_with_measurement_attributes<M>(
         &mut self,
         entity_key: EntityKey,
         registration_attributes: Vec<(String, String)>,
@@ -1039,7 +963,7 @@ impl MetricSetRegistry {
         let zeroed_bucket = M::default().snapshot_values();
         let descriptor = M::default().descriptor();
 
-        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
+        let metrics_key = self.insert(MetricsEntry::new(
             descriptor,
             &zeroed_bucket,
             entity_key,
@@ -1693,12 +1617,12 @@ mod tests {
     }
 
     use super::*;
-    use crate::attributes::{AttributeSetHandler, AttributeValue};
+    use crate::attributes::AttributeValue;
     use crate::descriptor::{
-        AttributeField, AttributeValueType, AttributesDescriptor, Instrument,
-        MeasurementAttributeDescriptor, MetricValueType, MetricsField, Temporality,
+        Instrument, MeasurementAttributeDescriptor, MetricValueType, MetricsField, Temporality,
     };
-    use crate::entity::EntityRegistry;
+    use crate::entity::{EntityRegistry, NewEntity, ScopeAttribute};
+    use crate::testing::TestEntity;
     use std::fmt::Debug;
 
     #[derive(Debug)]
@@ -1747,15 +1671,6 @@ mod tests {
             key: "outcome",
             variants: &["accepted", "rejected"],
         }];
-
-    static MOCK_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-        name: "test_attributes",
-        fields: &[AttributeField {
-            key: "test_key",
-            r#type: AttributeValueType::String,
-            brief: "Test attribute",
-        }],
-    };
 
     impl MetricSetHandler for MockMetricSet {
         fn descriptor(&self) -> &'static MetricsDescriptor {
@@ -1880,34 +1795,15 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct MockAttributeSet {
-        values: Vec<AttributeValue>,
-    }
-
-    impl MockAttributeSet {
-        fn new(value: String) -> Self {
-            Self {
-                values: vec![AttributeValue::String(value)],
-            }
-        }
-    }
-
-    impl AttributeSetHandler for MockAttributeSet {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            &MOCK_ATTRIBUTES_DESCRIPTOR
-        }
-
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.values)
-        }
-    }
-
     fn register_entity(registry: &mut EntityRegistry, value: &str) -> EntityKey {
-        // Note: tests do not distinguish outcomes, so this returns just the key().
+        let scope = [ScopeAttribute {
+            key: "test_key",
+            brief: "Test attribute",
+            value: AttributeValue::String(value.to_owned()),
+        }];
         registry
-            .register(MockAttributeSet::new(value.to_string()))
-            .key()
+            .register(NewEntity::new(&TestEntity {}, &scope))
+            .key
     }
 
     #[test]
@@ -1916,7 +1812,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         assert_eq!(metric_set.entity_key(), entity_key);
         assert_eq!(metrics.len(), 1);
     }
@@ -1927,7 +1823,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let snapshot = metric_set.snapshot();
 
         assert_eq!(snapshot.descriptor().name, "test_metrics");
@@ -1940,7 +1836,7 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "value");
         let mut registry = MetricSetRegistry::default();
-        let mut metrics: MetricSet<MockMetricSet> = registry.register(entity_key);
+        let mut metrics: MetricSet<MockMetricSet> = registry.register(entity_key, Vec::new());
         metrics.values[0] = MetricValue::U64(7);
 
         let snapshots = metrics.terminal_snapshots();
@@ -1957,7 +1853,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "value");
         let mut registry = MetricSetRegistry::default();
         let mut metrics: MeasurementMetricSet<MockMetricSet> =
-            registry.register_with_measurement_attributes(entity_key);
+            registry.register_with_measurement_attributes(entity_key, Vec::new());
 
         assert_eq!(
             metrics.get(MockMeasurementAttributes::First).values[0],
@@ -1988,7 +1884,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "value");
         let mut registry = MetricSetRegistry::default();
         let mut metrics: MeasurementMetricSet<MockMetricSet> =
-            registry.register_with_measurement_attributes(entity_key);
+            registry.register_with_measurement_attributes(entity_key, Vec::new());
 
         metrics.with(MockMeasurementAttributes::Second).values[0] = MetricValue::U64(7);
 
@@ -2012,7 +1908,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         assert!(metrics.unregister(metrics_key, Instant::now()).is_some());
@@ -2027,8 +1923,8 @@ mod tests {
         let entity_key2 = register_entity(&mut entities, "value2");
         let mut metrics = MetricSetRegistry::default();
 
-        let _metric_set1: MetricSet<MockMetricSet> = metrics.register(entity_key1);
-        let _metric_set2: MetricSet<MockMetricSet> = metrics.register(entity_key2);
+        let _metric_set1: MetricSet<MockMetricSet> = metrics.register(entity_key1, Vec::new());
+        let _metric_set2: MetricSet<MockMetricSet> = metrics.register(entity_key2, Vec::new());
 
         assert_eq!(metrics.len(), 2);
     }
@@ -2039,7 +1935,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(
@@ -2086,7 +1982,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(
@@ -2125,7 +2021,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(metrics_key, 0, &[MetricValue::U64(u64::MAX)]);
@@ -2138,7 +2034,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(
@@ -2191,7 +2087,7 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
-        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
         let registered_at = metrics
             .metrics
@@ -2299,7 +2195,7 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
-        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
         let original_start = metrics
             .metrics
@@ -2350,16 +2246,14 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "bucketed");
         let mut metrics = MetricSetRegistry::default();
-        let metrics_key = metrics
-            .metrics
-            .insert(MetricsEntry::new_with_item_attributes(
-                &MOCK_METRICS_DESCRIPTOR,
-                &[MetricValue::U64(0), MetricValue::U64(0)],
-                entity_key,
-                2,
-                &MOCK_MEASUREMENT_ATTRIBUTES,
-                Vec::new(),
-            ));
+        let metrics_key = metrics.metrics.insert(MetricsEntry::new(
+            &MOCK_METRICS_DESCRIPTOR,
+            &[MetricValue::U64(0), MetricValue::U64(0)],
+            entity_key,
+            2,
+            &MOCK_MEASUREMENT_ATTRIBUTES,
+            Vec::new(),
+        ));
 
         metrics.accumulate_snapshot(metrics_key, 0, &[MetricValue::U64(3), MetricValue::U64(5)]);
         metrics.accumulate_snapshot(metrics_key, 1, &[MetricValue::U64(7), MetricValue::U64(11)]);
@@ -2400,7 +2294,7 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
-        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMixedMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         let first_values = [
@@ -2586,7 +2480,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockGaugeMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockGaugeMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(metrics_key, 0, &[MetricValue::U64(5), MetricValue::U64(10)]);
@@ -2651,7 +2545,8 @@ mod tests {
         let entity_key = register_entity(&mut entities, "attr");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockCumulativeCounterMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockCumulativeCounterMetricSet> =
+            metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(metrics_key, 0, &[MetricValue::U64(10)]);
@@ -2848,7 +2743,7 @@ mod tests {
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
 
-        let metric_set: MetricSet<MockMmscMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockMmscMetricSet> = metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         // First snapshot: min=2, max=8, sum=15, count=3
@@ -2929,7 +2824,8 @@ mod tests {
         let mut entities = EntityRegistry::default();
         let entity_key = register_entity(&mut entities, "test_value");
         let mut metrics = MetricSetRegistry::default();
-        let metric_set: MetricSet<MockHistogramMetricSet> = metrics.register(entity_key);
+        let metric_set: MetricSet<MockHistogramMetricSet> =
+            metrics.register(entity_key, Vec::new());
         let metrics_key = metric_set.key;
 
         metrics.accumulate_snapshot(metrics_key, 0, &[histogram_value(&[1.0, 2.0, 4.0])]);

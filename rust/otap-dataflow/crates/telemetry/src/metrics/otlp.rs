@@ -1235,13 +1235,11 @@ mod tests {
     }
 
     use super::*;
-    use crate::attributes::AttributeSetHandler;
     use crate::descriptor::{
         AttributeField, AttributeValueType, AttributesDescriptor, MetricValueType,
         MetricsDescriptor,
     };
-    use crate::entity::Uid;
-    use crate::entity::{EntityAttributeSet, EntityRegistry};
+    use crate::entity::{EntityAttributeSet, Uid};
     use crate::registry::EntitySlot;
     use otel_arrow_dfe_pdata::OtapArrowRecords;
     use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -1500,22 +1498,6 @@ mod tests {
         ],
     };
 
-    #[derive(Debug)]
-    struct TestAttributeSet {
-        descriptor: &'static AttributesDescriptor,
-        values: Vec<AttributeValue>,
-    }
-
-    impl AttributeSetHandler for TestAttributeSet {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            self.descriptor
-        }
-
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.values)
-        }
-    }
-
     /// An entity of a test batch.
     #[derive(Clone)]
     struct TestEntity {
@@ -1533,16 +1515,12 @@ mod tests {
         descriptor: &'static AttributesDescriptor,
         values: Vec<AttributeValue>,
     ) -> TestEntity {
-        let mut entities = EntityRegistry::default();
-        let key = entities
-            .register(TestAttributeSet { descriptor, values })
-            .key();
         TestEntity {
             key: EntityKey::new(
                 ENTITY_SLOTS.with_borrow_mut(|slots| slots.insert(())),
                 Uid::NIL,
             ),
-            attributes: entities.get_shared(key).expect("registered entity"),
+            attributes: Arc::new(EntityAttributeSet::new(descriptor, values.into())),
         }
     }
 

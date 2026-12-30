@@ -189,7 +189,7 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
             .then(|| flow.decision_candidates.get(&node.index))
             .flatten()
             .map(|candidate| candidate.register(&node.name));
-        let flows = std::mem::take(&mut flow.flows);
+        let flows = std::mem::take(&mut flow._flows);
         let completion_tx = completion.clone();
         let runner = async move {
             let (runtime_tx, _runtime_rx) = runtime_ctrl_msg_channel(8);

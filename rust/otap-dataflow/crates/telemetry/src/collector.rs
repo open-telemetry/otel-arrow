@@ -297,15 +297,14 @@ mod tests {
     use otel_arrow_dfe_config::settings::telemetry::logs::LogsConfig;
 
     use super::*;
-    use crate::attributes::{AttributeSetHandler, AttributeValue};
     use crate::descriptor::{
-        AttributeField, AttributeValueType, AttributesDescriptor, Instrument, MetricValueType,
-        MetricsDescriptor, MetricsField, Temporality,
+        Instrument, MetricValueType, MetricsDescriptor, MetricsField, Temporality,
     };
-    use crate::metrics::MetricSetHandler;
     use crate::metrics::MetricSetSnapshot;
     use crate::metrics::MetricValue;
+    use crate::metrics::{MetricSet, MetricSetHandler};
     use crate::registry::MetricSetKey;
+    use crate::testing::register_test_metric_set;
     use std::collections::HashMap;
     use std::fmt::Debug;
     use std::time::Duration;
@@ -353,15 +352,6 @@ mod tests {
         ],
     };
 
-    static MOCK_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-        name: "test_attributes",
-        fields: &[AttributeField {
-            key: "test_key",
-            r#type: AttributeValueType::String,
-            brief: "Test attribute",
-        }],
-    };
-
     impl MetricSetHandler for MockMetricSet {
         fn descriptor(&self) -> &'static MetricsDescriptor {
             &MOCK_METRICS_DESCRIPTOR
@@ -374,37 +364,6 @@ mod tests {
         }
         fn needs_flush(&self) -> bool {
             self.values.iter().any(|v| !v.is_zero())
-        }
-    }
-
-    #[derive(Debug)]
-    struct MockAttributeSet {
-        _value: String,
-        attribute_values: Vec<AttributeValue>,
-    }
-
-    impl MockAttributeSet {
-        fn new(value: impl Into<String>) -> Self {
-            let v = value.into();
-            Self {
-                _value: v.clone(),
-                attribute_values: vec![AttributeValue::String(v)],
-            }
-        }
-    }
-
-    impl AttributeSetHandler for MockAttributeSet {
-        fn descriptor(&self) -> &'static AttributesDescriptor {
-            &MOCK_ATTRIBUTES_DESCRIPTOR
-        }
-        fn iter_attributes<'a>(&'a self) -> crate::attributes::AttributeIterator<'a> {
-            crate::attributes::AttributeIterator::new(
-                MOCK_ATTRIBUTES_DESCRIPTOR.fields,
-                &self.attribute_values,
-            )
-        }
-        fn attribute_values(&self) -> std::borrow::Cow<'_, [AttributeValue]> {
-            std::borrow::Cow::Borrowed(&self.attribute_values)
         }
     }
 
@@ -430,6 +389,13 @@ mod tests {
             bucket: 0,
             metrics: values,
         }
+    }
+
+    fn register_metric_set(
+        registry: &TelemetryRegistryHandle,
+        value: &str,
+    ) -> MetricSet<MockMetricSet> {
+        register_test_metric_set(registry, &[("test_key", value)])
     }
 
     fn create_test_registry() -> TelemetryRegistryHandle {
@@ -468,8 +434,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(Arc::new(collector).run(cancel.clone()));
 
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         assert!(
             telemetry_registry
                 .unregister_metric_set_at(metric_set.key, tokio::time::Instant::now().into_std(),)
@@ -500,8 +465,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(collector.clone().run(cancel.clone()));
-        let first: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("first"));
+        let first = register_metric_set(&telemetry_registry, "first");
         assert!(
             telemetry_registry
                 .unregister_metric_set_at(first.key, tokio::time::Instant::now().into_std())
@@ -514,8 +478,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let handle = tokio::spawn(collector.run(cancel.clone()));
         // The queue is not empty, so this unregister does not notify the collector.
-        let second: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("second"));
+        let second = register_metric_set(&telemetry_registry, "second");
         assert!(
             telemetry_registry
                 .unregister_metric_set_at(second.key, tokio::time::Instant::now().into_std())
@@ -540,8 +503,7 @@ mod tests {
         let telemetry_registry = create_test_registry();
 
         // Register a metric set to get a valid key
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
 
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
@@ -593,8 +555,7 @@ mod tests {
     async fn test_visit_then_reset_via_registry_api() {
         let config = create_test_config(10);
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
 
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
@@ -643,8 +604,7 @@ mod tests {
     async fn test_flush_barrier_aggregates_queued_snapshots() {
         let config = create_test_config(10);
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
         let cancel = CancellationToken::new();
@@ -718,8 +678,7 @@ mod tests {
     async fn test_collect_pending_supports_nonblocking_manual_drain_mode() {
         let config = create_test_config(10);
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
 
@@ -762,8 +721,7 @@ mod tests {
         let mut config = create_test_config(10);
         config.reporting_channel_size = 1;
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
         let collector = Arc::new(collector);
@@ -865,8 +823,7 @@ mod tests {
     async fn test_cancellation_aggregates_snapshots_already_in_the_channel() {
         let config = create_test_config(10);
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
         let cancel = CancellationToken::new();
@@ -898,8 +855,7 @@ mod tests {
         let mut config = create_test_config(10);
         config.reporting_channel_size = 1;
         let telemetry_registry = create_test_registry();
-        let metric_set: crate::metrics::MetricSet<MockMetricSet> =
-            telemetry_registry.register_metric_set(MockAttributeSet::new("attr"));
+        let metric_set = register_metric_set(&telemetry_registry, "attr");
         let key = metric_set.key;
         let (collector, reporter) = InternalCollector::new(&config, telemetry_registry.clone());
         let collector = Arc::new(collector);
