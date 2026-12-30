@@ -43,6 +43,22 @@ export function getChannelPoint({
   return getPointAtTimeFn(points, targetTs) || points[points.length - 1];
 }
 
+// Add a point and drop those before `cutoff`. A series without values in a poll gets a
+// point of nulls, which is a gap in its chart, and is removed once only gaps are left.
+function appendPoint(seriesByKey, key, point, cutoff) {
+  const points = [...(seriesByKey.get(key)?.points || []), point].filter(
+    (item) => item.ts >= cutoff
+  );
+  const hasValue = points.some((item) =>
+    Object.entries(item).some(([name, value]) => name !== "ts" && value != null)
+  );
+  if (hasValue) {
+    seriesByKey.set(key, { points });
+  } else {
+    seriesByKey.delete(key);
+  }
+}
+
 export function updateNodeSeries({
   metricSets,
   sampleSeconds,
@@ -65,22 +81,36 @@ export function updateNodeSeries({
     const cutoff = nowMs - maxWindowMs;
     const scopeByPipeline = dagScope?.scopeByPipeline === true;
 
+    // Several instances of a pipeline can report the same node.
+    const totalsByNode = new Map();
     (metricSets || []).forEach((set) => {
       const attrs = normalizeAttributes(set.attributes || {});
       const nodeId = resolveScopedNodeId(attrs, scopeByPipeline);
       if (!nodeId) return;
-      const entry = nodeSeries.get(nodeId) || { metrics: new Map() };
+      if (!totalsByNode.has(nodeId)) totalsByNode.set(nodeId, new Map());
+      const totals = totalsByNode.get(nodeId);
       (set.metrics || []).forEach((metric) => {
         if (!shouldShowNodeRate(metric)) return;
         if (!Number.isFinite(metric.value)) return;
-        const rate = metric.value / sampleSeconds;
         const metricKey = buildNodeMetricKey(set.name, metric);
-        const series = entry.metrics.get(metricKey) || { points: [] };
-        series.points.push({ ts: nowMs, value: rate });
-        series.points = series.points.filter((point) => point.ts >= cutoff);
-        entry.metrics.set(metricKey, series);
+        totals.set(metricKey, (totals.get(metricKey) || 0) + metric.value);
+      });
+    });
+
+    totalsByNode.forEach((totals, nodeId) => {
+      const entry = nodeSeries.get(nodeId) || { metrics: new Map() };
+      totals.forEach((total, metricKey) => {
+        appendPoint(entry.metrics, metricKey, { ts: nowMs, value: total / sampleSeconds }, cutoff);
       });
       nodeSeries.set(nodeId, entry);
+    });
+    nodeSeries.forEach((entry, nodeId) => {
+      const totals = totalsByNode.get(nodeId);
+      for (const metricKey of [...entry.metrics.keys()]) {
+        if (totals?.has(metricKey)) continue;
+        appendPoint(entry.metrics, metricKey, { ts: nowMs, value: null }, cutoff);
+      }
+      if (!entry.metrics.size) nodeSeries.delete(nodeId);
     });
   } finally {
     if (typeof perfEnd === "function") {
@@ -213,17 +243,28 @@ export function updateChannelSeries({
       const recvRate = counts.recv / sampleSeconds;
       const sendErrorFullRate = counts.sendErrorFull / sampleSeconds;
       const sendErrorClosedRate = counts.sendErrorClosed / sampleSeconds;
-      const series = channelSeries.get(channelId) || { points: [] };
-      series.points.push({
-        ts: nowMs,
-        sendRate,
-        recvRate,
-        sendErrorFullRate,
-        sendErrorClosedRate,
-      });
-      series.points = series.points.filter((point) => point.ts >= cutoff);
-      channelSeries.set(channelId, series);
+      appendPoint(
+        channelSeries,
+        channelId,
+        { ts: nowMs, sendRate, recvRate, sendErrorFullRate, sendErrorClosedRate },
+        cutoff
+      );
     });
+    for (const channelId of [...channelSeries.keys()]) {
+      if (perChannel.has(channelId)) continue;
+      appendPoint(
+        channelSeries,
+        channelId,
+        {
+          ts: nowMs,
+          sendRate: null,
+          recvRate: null,
+          sendErrorFullRate: null,
+          sendErrorClosedRate: null,
+        },
+        cutoff
+      );
+    }
   } finally {
     if (typeof perfEnd === "function") {
       perfEnd("updateChannelSeries", perfMs, { sets: metricSets?.length || 0 });
@@ -289,8 +330,8 @@ export function computeEdgeRates({
         sampleSeconds
       ) ?? 0;
 
-    const sendRate = point?.sendRate ?? fallbackSendRate;
-    const recvRate = point?.recvRate ?? fallbackRecvRate;
+    const sendRate = point ? (point.sendRate ?? 0) : fallbackSendRate;
+    const recvRate = point ? (point.recvRate ?? 0) : fallbackRecvRate;
     const sendErrorRate =
       point == null
         ? fallbackSendErrRate

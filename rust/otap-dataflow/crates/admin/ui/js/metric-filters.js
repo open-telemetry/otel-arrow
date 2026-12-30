@@ -1,14 +1,7 @@
-// Metric-set filtering and aggregation for selector-scoped views.
+// Metric-set aggregation for selector-scoped views.
 // Handles per-core collapse and metric aggregation semantics.
-import {
-  dataPointKey,
-  getPipelineSelectionKeyFromAttrs,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
+import { dataPointKey, normalizeAttributes } from "./pipeline-utils.js";
 
-// Filter and aggregate metric sets for selector-scoped views.
-// When "all cores" is selected, aggregation removes per-core/thread dimensions
-// so cards/charts represent pipeline-level values.
 export function isDeltaCounterMetric(metric) {
   if (!metric) return false;
   if (String(metric.temporality || "").toLowerCase() === "delta") return true;
@@ -32,6 +25,11 @@ function getAggregationMode(metric) {
   return "avg";
 }
 
+// Whether a metric is a level, which must not be added up, instead of traffic.
+export function isGaugeMetric(metric) {
+  return typeof metric.value === "number" && getAggregationMode(metric) === "avg";
+}
+
 // Percentiles in `details` cannot be merged and are left out.
 function mergeDistributions(a, b) {
   if (!b?.count) return a;
@@ -44,6 +42,7 @@ function mergeDistributions(a, b) {
   };
 }
 
+// Merge the sets of several cores, so cards and charts show pipeline-level values.
 // Data points stay separate, because one set can report several ports, topics or signals.
 export function aggregateMetricSets(metricSets) {
   const groups = new Map();
@@ -121,47 +120,4 @@ export function aggregateMetricSets(metricSets) {
     });
   });
   return aggregated;
-}
-
-export function filterMetricSets(
-  metricSets,
-  { selectedPipelineKey = null, selectedCoreId = null, coreAllId = "__all__" } = {}
-) {
-  const filtered = metricSets.filter((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-    const coreId = attrs["core.id"];
-    if (selectedPipelineKey && pipelineKey !== selectedPipelineKey) {
-      return false;
-    }
-    if (selectedCoreId && selectedCoreId !== coreAllId && coreId !== selectedCoreId) {
-      return false;
-    }
-    return true;
-  });
-  if (selectedCoreId === coreAllId) {
-    return aggregateMetricSets(filtered);
-  }
-  return filtered;
-}
-
-export function getDagMetricSets(
-  metricSets,
-  dagScope,
-  { selectedPipelineKey = null, selectedCoreId = null, coreAllId = "__all__" } = {}
-) {
-  if (dagScope.mode !== "connected" || !(dagScope.pipelineKeys instanceof Set)) {
-    return filterMetricSets(metricSets, {
-      selectedPipelineKey,
-      selectedCoreId,
-      coreAllId,
-    });
-  }
-
-  const scoped = metricSets.filter((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const pipelineKey = getPipelineSelectionKeyFromAttrs(attrs);
-    return pipelineKey && dagScope.pipelineKeys.has(pipelineKey);
-  });
-  return aggregateMetricSets(scoped);
 }

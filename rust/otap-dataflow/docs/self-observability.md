@@ -38,17 +38,19 @@ When `engine.http_admin` is set, the admin server serves the browser UI at
 - The UI polls `/api/v1/telemetry/metrics?format=json&reset=false` every 2
   seconds without resetting counters. You can toggle `keep_all_zeroes`, pause
   polling to freeze the time window, and scrub across buffered samples.
+- In each poll, the UI also reads `/api/v1/entities`. Entities tell which pipelines,
+  cores, nodes and channels exist. Metrics only give their values.
 - Engine summary cards read `memory.rss`, `memory.commit`, and `cpu.utilization`
   from the `engine` metric set, derive displayed uptime from the maximum
-  observed `pipeline.uptime`, and count active pipeline groups, pipelines, and
-  worker cores from observed metric-set attributes.
+  observed `pipeline.uptime`, and count pipeline groups, pipelines, and worker
+  cores from the entities.
 - Pipeline and runtime cards read per-core memory, CPU, context switches, and
   Tokio thread statistics from the `pipeline` and `tokio.runtime` metric sets.
   Scope selectors filter by pipeline group, pipeline, and worker core ID, or
   aggregate across all cores when set to `ALL`.
-- The DAG topology view renders live edges from the `channel`, `channel.sender`,
-  and `channel.receiver` metric sets, showing PData throughput, queue depth,
-  capacity, and send errors.
+- The DAG topology view renders nodes and edges from the entities and their
+  relationships. The `channel`, `channel.sender`, and `channel.receiver` metric
+  sets give PData throughput, queue depth, capacity, and send errors.
 - The log viewer queries `GET /api/v1/telemetry/logs` and streams events over
   `GET /api/v1/telemetry/logs/stream` when `engine.telemetry.logs.tap.enabled`
   is `true`.
@@ -91,6 +93,19 @@ it behind an authenticated reverse proxy. See the
 | `/metrics`, `/telemetry/metrics`, `/telemetry/metrics/aggregate` | `reset` | `true`, `false` | `false` | Resets the shared admin accumulator for synchronous counters and distributions after reading, which affects all admin clients including Prometheus scrapers and the browser UI. Keep `false` for scraping and UI polling. |
 | `/metrics`, `/telemetry/metrics` | `keep_all_zeroes` | `true`, `false` | `false` | Retains all-zero metric sets in `json` and `json_compact` outputs. Ignored by `prometheus` and `line_protocol`. |
 | `/telemetry/metrics/aggregate` | `attrs` | Comma-separated entity attribute keys | empty | Groups by the listed entity attribute keys, such as `pipeline.id,node.id`. Wildcards like `*` and datapoint attributes like `signal` are not supported. When omitted, each metric set collapses into one group. |
+
+### Entities in the JSON formats
+
+In `json` and `json_compact`, each metric set names the entity that it belongs
+to:
+
+- `entity_type`: the `type` of the entity in `/api/v1/entities`.
+- `entity_uid`: the `uid` of the entity in `/api/v1/entities`. Groups of
+  `/telemetry/metrics/aggregate` do not have it, because they can combine
+  several entities.
+
+The uid tells entities with equal attributes apart, such as a pipeline instance
+and its Tokio runtime.
 
 ### Scraping with Prometheus
 

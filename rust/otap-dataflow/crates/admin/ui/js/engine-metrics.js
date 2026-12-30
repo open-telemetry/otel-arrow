@@ -1,26 +1,11 @@
 // Engine-level metrics summarization for top cards.
 // Converts raw metric sets into stable aggregate values used by the UI.
-import {
-  getPipelineGroupId,
-  getPipelineId,
-  getPipelineSelectionKeyFromAttrs,
-  normalizeAttributes,
-} from "./pipeline-utils.js";
 
-// Aggregate engine-level signals and infer group/pipeline cardinality from attributes.
+// Aggregate engine-level signals.
 export function extractEngineSummary(metricSets, options = {}) {
   const skipAllZeroSnapshots = options.skipAllZeroSnapshots ?? true;
   const engineSets = metricSets.filter((ms) => ms.name === "engine");
   const pipelineSets = metricSets.filter((ms) => ms.name === "pipeline");
-  const groupIds = new Set();
-  const pipelineIds = new Set();
-  // Two instances of a pipeline overlap on a core during a rollout.
-  const pipelineCores = new Set(
-    pipelineSets.map((set) => {
-      const attrs = normalizeAttributes(set.attributes || {});
-      return `${getPipelineSelectionKeyFromAttrs(attrs)}::${attrs["core.id"]}`;
-    })
-  );
   const summary = {
     count: 0,
     cpuUtilSum: 0,
@@ -29,21 +14,8 @@ export function extractEngineSummary(metricSets, options = {}) {
     memoryRssCount: 0,
     memoryCommitBytesSum: 0,
     memoryCommitCount: 0,
-    groupCount: 0,
-    pipelineCount: 0,
-    coreCount: pipelineCores.size,
     uptimeSeconds: null,
   };
-
-  metricSets.forEach((set) => {
-    const attrs = normalizeAttributes(set.attributes || {});
-    const groupId = getPipelineGroupId(attrs) || null;
-    const pipelineId = getPipelineId(attrs) || null;
-    if (groupId) groupIds.add(groupId);
-    if (pipelineId) pipelineIds.add(pipelineId);
-  });
-  summary.groupCount = groupIds.size;
-  summary.pipelineCount = pipelineIds.size;
 
   pipelineSets.forEach((set) => {
     (set.metrics || []).forEach((metric) => {
@@ -117,9 +89,6 @@ export function deriveEngineCardValues(summary, previous = {}, options = {}) {
 
   if (!summary) {
     return {
-      groupCount: 0,
-      pipelineCount: 0,
-      coreCount: 0,
       cpuUtilPercent: Number.isFinite(lastCpuUtilPercent) ? lastCpuUtilPercent : null,
       memoryRssMiB: Number.isFinite(lastMemoryRssMiB) ? lastMemoryRssMiB : null,
       memoryCommitMiB: Number.isFinite(lastMemoryCommitMiB) ? lastMemoryCommitMiB : null,
@@ -185,9 +154,6 @@ export function deriveEngineCardValues(summary, previous = {}, options = {}) {
   }
 
   return {
-    groupCount: summary.groupCount || 0,
-    pipelineCount: summary.pipelineCount || 0,
-    coreCount: summary.coreCount || 0,
     cpuUtilPercent,
     memoryRssMiB,
     memoryCommitMiB,

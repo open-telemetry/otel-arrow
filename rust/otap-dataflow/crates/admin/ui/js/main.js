@@ -1,5 +1,5 @@
   // Main single-page controller:
-  // - polls metrics snapshots
+  // - polls entities, which tell what exists, and metrics snapshots, which give values
   // - derives card/chart data
   // - builds and renders topology
   // - wires all user interactions
@@ -12,25 +12,29 @@
   import {
     dataPointKey,
     formatPipelineGroupLabel,
-    getPipelineGroupId,
-    getPipelineId,
-    getPipelineSelectionKeyFromAttrs,
-    makePipelineSelectionKey,
     normalizeAttributes,
-    resolveSelectedCoreId,
   } from "./pipeline-utils.js";
+  import { attachMetricSets, buildEntityGraph } from "./entity-graph.js";
+  import {
+    buildEntityModel,
+    getEngineCounts,
+    selectInstances,
+    selectListedMetricSets,
+    selectMetricSets,
+  } from "./entity-model.js";
   import { deriveEngineCardValues, extractEngineSummary } from "./engine-metrics.js";
   import { escapeAttr, escapeHtml } from "./dom-safety.js";
   import {
     averageCoreUsage,
     buildCoreUsage,
     refreshPipelineSelectorStatusDecorations as refreshPipelineSelectorDecorations,
+    renderGenerationSelector,
+    setOpenDropdown,
     renderCoreOverlay as renderCoreOverlayUi,
     updateCoreSelectionDisplay as updateCoreSelectionDisplayUi,
     updatePipelineSelectionDisplay as updatePipelineSelectionDisplayUi,
   } from "./selectors-ui.js";
   import {
-    buildGraph,
     buildScopedMetricId,
     resolveScopedChannelId,
     resolveScopedNodeId,
@@ -54,11 +58,9 @@
     layoutGraph as computeLayoutGraph,
   } from "./graph-layout.js";
   import { renderGraphFrame } from "./graph-renderer.js";
-  import {
-    filterMetricSets as filterMetricSetsBySelection,
-    getDagMetricSets as getDagMetricSetsBySelection,
-    isDeltaCounterMetric,
-  } from "./metric-filters.js";
+  import { extractPipelineSummary } from "./pipeline-metrics.js";
+  import { resolveSelection } from "./selection-model.js";
+  import { aggregateMetricSets, isDeltaCounterMetric } from "./metric-filters.js";
   import {
     runHealthPoll,
     runMetricsPoll,
@@ -69,7 +71,6 @@
   import {
     buildInterPipelineTopology,
     createEmptyInterPipelineTopology,
-    findMostCentralPipelineKey,
     getPipelineInterconnect,
     getTransitivelyConnectedPipelineKeys,
   } from "./inter-pipeline-topology.js";
@@ -266,11 +267,17 @@
   const pipelineSelectValue = document.getElementById("pipeline-select-value");
   const pipelineOverlay = document.getElementById("pipeline-overlay");
   const pipelineSelect = document.getElementById("pipeline-select");
+  const generationSelector = document.getElementById("generation-selector");
+  const generationSelectBtn = document.getElementById("generation-select-btn");
+  const generationSelectValue = document.getElementById("generation-select-value");
+  const generationOverlay = document.getElementById("generation-overlay");
   const coreSelector = document.getElementById("core-selector");
   const coreSelectBtn = document.getElementById("core-select-btn");
   const coreSelectValue = document.getElementById("core-select-value");
   const coreSelectSwatch = document.getElementById("core-select-swatch");
   const coreOverlay = document.getElementById("core-overlay");
+  const generationDropdown = { button: generationSelectBtn, overlay: generationOverlay };
+  const coreDropdown = { button: coreSelectBtn, overlay: coreOverlay };
   const zeroToggle = document.getElementById("toggle-zero");
 
   const zoomOutBtn = document.getElementById("zoom-out");
@@ -377,10 +384,12 @@
   let selectedEdgeId = null;
   let selectedNodeId = null;
   let selectedEdgeData = null;
-  let selectedNodeData = null;
   let lastSampleSeconds = null;
   let selectedPipelineKey = null;
+  // Null means all generations.
+  let selectedGenerationKey = null;
   let selectedCoreId = null;
+  let lastEntityModel = buildEntityModel([]);
   let lastMetricSets = [];
   let interPipelineTopology = createEmptyInterPipelineTopology();
   // Derived inter-pipeline state for the currently selected pipeline (future side-panel usage).
@@ -557,6 +566,7 @@
     }
     selectedPipelineKey = pipelineKey;
     ensureRecentStatusSnapshot();
+    selectedGenerationKey = null;
     selectedCoreId = null;
     dagInteractionController?.resetZoomOverride();
     resetVisualizationStateForFilterChange();
@@ -1061,7 +1071,7 @@
   }
 
   function updateInterPipelineTopologyState(metricSets) {
-    interPipelineTopology = buildInterPipelineTopology(metricSets);
+    interPipelineTopology = buildInterPipelineTopology(lastEntityModel, metricSets);
     syncInterPipelineTopologyState();
   }
 
@@ -1403,7 +1413,6 @@
     selectedEdgeId = null;
     selectedNodeId = null;
     selectedEdgeData = null;
-    selectedNodeData = null;
     nodeSeries.clear();
     channelSeries.clear();
     pipelineChartsController?.clearSeries();
@@ -1695,35 +1704,35 @@
   }
 
   function updateFilterSelectors(metricSets) {
-    const pipelineEntries = new Map();
-    metricSets.forEach((set) => {
-      const attrs = normalizeAttributes(set.attributes || {});
-      const pipelineId = getPipelineId(attrs);
-      if (!pipelineId) return;
-      const groupId = getPipelineGroupId(attrs);
-      const key = makePipelineSelectionKey(groupId, pipelineId);
-      if (!pipelineEntries.has(key)) {
-        pipelineEntries.set(key, { key, groupId, pipelineId });
-      }
+    const selection = resolveSelection(
+      lastEntityModel,
+      interPipelineTopology,
+      {
+        pipelineKey: selectedPipelineKey,
+        generationKey: selectedGenerationKey,
+        coreId: selectedCoreId,
+      },
+      CORE_ALL
+    );
+    selectedPipelineKey = selection.pipelineKey;
+    selectedGenerationKey = selection.generationKey;
+    selectedCoreId = selection.coreId;
+    // Another pipeline, generation or core can have the same node and channel ids.
+    if (selection.changed) resetVisualizationStateForFilterChange();
+    renderGenerationSelector({
+      generationSelector,
+      generationSelectBtn,
+      generationSelectValue,
+      generationOverlay,
+      generations: selection.generations,
+      selectedGenerationKey,
     });
-    const sortedPipelineEntries = Array.from(pipelineEntries.values()).sort((a, b) => {
-      const groupCmp = (a.groupId || "").localeCompare(b.groupId || "", undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
-      if (groupCmp !== 0) return groupCmp;
-      return (a.pipelineId || "").localeCompare(b.pipelineId || "", undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
-    });
+    const sortedPipelineEntries = selection.pipelineEntries;
 
     if (!sortedPipelineEntries.length) {
       pipelineSelect.innerHTML = '<option value="">n/a</option>';
       pipelineSelect.disabled = true;
       pipelineOptionLabelByKey = new Map();
-      selectedPipelineKey = null;
-      selectedCoreId = null;
       lastCoreUsageAvg = null;
       lastCoreIds = [];
       updateCoreSelectionDisplay();
@@ -1738,18 +1747,10 @@
       }
       coreSelectBtn.disabled = true;
       coreSelectBtn.classList.add("opacity-50", "cursor-not-allowed");
-      coreOverlay.classList.add("hidden");
+      setOpenDropdown([coreDropdown]);
       coreOverlay.innerHTML = "";
       syncInterPipelineTopologyState();
       return;
-    }
-
-    const validPipelineKeys = new Set(sortedPipelineEntries.map((entry) => entry.key));
-    if (!selectedPipelineKey || !validPipelineKeys.has(selectedPipelineKey)) {
-      const orderedKeys = sortedPipelineEntries.map((entry) => entry.key);
-      selectedPipelineKey =
-        findMostCentralPipelineKey(interPipelineTopology, orderedKeys) ||
-        sortedPipelineEntries[0].key;
     }
 
     const groupedPipelines = new Map();
@@ -1790,22 +1791,19 @@
     }
     refreshPipelineSelectorStatusDecorations();
 
-    const pipelineFiltered = metricSets
-      .map((set) => ({ set, attrs: normalizeAttributes(set.attributes || {}) }))
-      .filter(
-        (entry) =>
-          getPipelineSelectionKeyFromAttrs(entry.attrs) === selectedPipelineKey
-      );
-    const coreIds = Array.from(
-      new Set(pipelineFiltered.map((entry) => entry.attrs["core.id"]).filter((id) => id))
-    ).sort((a, b) => Number(a) - Number(b));
-    const usageMap = buildCoreUsage(pipelineFiltered.map((entry) => entry.set));
+    const coreIds = selection.coreIds;
+    const pipelineInstances = selectInstances(lastEntityModel, {
+      pipelineKeys: [selectedPipelineKey],
+      generationKey: selectedGenerationKey,
+    });
+    const usageMap = buildCoreUsage(
+      selectMetricSets(lastEntityModel, metricSets, pipelineInstances)
+    );
     lastCoreUsage = usageMap;
     lastCoreUsageAvg = averageCoreUsage(usageMap);
     lastCoreIds = coreIds;
 
     if (!coreIds.length) {
-      selectedCoreId = null;
       lastCoreUsageAvg = null;
       lastCoreIds = [];
       updateCoreSelectionDisplay();
@@ -1824,8 +1822,6 @@
       return;
     }
 
-    selectedCoreId = resolveSelectedCoreId(selectedCoreId, coreIds, CORE_ALL);
-
     updateCoreSelectionDisplay();
     coreSelectBtn.disabled = coreIds.length === 0;
     coreSelectBtn.classList.toggle("opacity-50", coreIds.length === 0);
@@ -1840,30 +1836,6 @@
     });
     syncInterPipelineTopologyState();
     ensureRecentStatusSnapshot();
-  }
-
-  function filterMetricSets(metricSets) {
-    return filterMetricSetsBySelection(metricSets, {
-      selectedPipelineKey,
-      selectedCoreId,
-      coreAllId: CORE_ALL,
-    });
-  }
-
-  function selectMetricSetsWithoutAggregation(metricSets) {
-    return filterMetricSetsBySelection(metricSets, {
-      selectedPipelineKey,
-      selectedCoreId: selectedCoreId === CORE_ALL ? null : selectedCoreId,
-      coreAllId: CORE_ALL,
-    });
-  }
-
-  function getDagMetricSets(metricSets, dagScope) {
-    return getDagMetricSetsBySelection(metricSets, dagScope, {
-      selectedPipelineKey,
-      selectedCoreId,
-      coreAllId: CORE_ALL,
-    });
   }
 
   function filterZeroMetrics(metrics) {
@@ -1990,20 +1962,45 @@
     const perfMs = perfStart();
     try {
       const dagScope = getDagRenderScope();
-      const panelMetricSets = filterMetricSets(metricSets);
-      const selectedMetricSets = selectMetricSetsWithoutAggregation(metricSets);
-      const dagMetricSets = getDagMetricSets(metricSets, dagScope);
+      const allCores = selectedCoreId === CORE_ALL;
+      const selectedInstances = selectInstances(lastEntityModel, {
+        pipelineKeys: [selectedPipelineKey],
+        generationKey: selectedGenerationKey,
+        selectedCoreId,
+        coreAllId: CORE_ALL,
+      });
+      const selectedMetricSets = selectMetricSets(
+        lastEntityModel,
+        metricSets,
+        selectedInstances
+      );
+      const panelMetricSets = allCores
+        ? aggregateMetricSets(selectedMetricSets)
+        : selectedMetricSets;
+
+      const connected = dagScope.mode === DAG_SCOPE_CONNECTED;
+      const dagInstances = connected
+        ? selectInstances(lastEntityModel, { pipelineKeys: dagScope.pipelineKeys })
+        : selectedInstances;
       if (updateSeries) {
+        const dagMetricSets = connected
+          ? selectMetricSets(lastEntityModel, metricSets, dagInstances)
+          : selectedMetricSets;
         updateNodeSeries(dagMetricSets, lastSampleSeconds, lastSampleTs, dagScope);
         updateChannelSeries(dagMetricSets, lastSampleSeconds, lastSampleTs, dagScope);
       }
-      const dataGraph = buildGraph(dagMetricSets, lastSampleSeconds, ["pdata"], dagScope);
-      const controlGraph = buildGraph(
-        dagMetricSets,
-        lastSampleSeconds,
-        ["control"],
-        dagScope
-      );
+      const buildDagGraph = (channelKind) =>
+        attachMetricSets(
+          buildEntityGraph(dagInstances, {
+            channelKind,
+            scopeByPipeline: dagScope.scopeByPipeline,
+            aggregate: connected || allCores,
+            sampleSeconds: lastSampleSeconds,
+          }),
+          metricSets
+        );
+      const dataGraph = buildDagGraph("pdata");
+      const controlGraph = buildDagGraph("control");
       lastDataGraph = dataGraph;
       lastControlGraph = controlGraph;
       renderGraph(dataGraph, controlGraph);
@@ -2012,20 +2009,26 @@
           selectedEdgeData.channelId || selectedEdgeData.data?.id || selectedEdgeData.id
         );
       }
-      const engineSummary = extractEngineSummary(metricSets, {
-        skipAllZeroSnapshots: SKIP_ENGINE_ALL_ZERO_SNAPSHOTS,
-      });
-      updateEngineCards(engineSummary, lastSampleTs);
-      const pipelineSummary = extractPipelineSummary(panelMetricSets);
+      const engineSummary = extractEngineSummary(
+        selectListedMetricSets(lastEntityModel, metricSets),
+        { skipAllZeroSnapshots: SKIP_ENGINE_ALL_ZERO_SNAPSHOTS }
+      );
+      updateEngineCards(engineSummary, getEngineCounts(lastEntityModel), lastSampleTs);
+      const pipelineSummary = extractPipelineSummary(selectedInstances, selectedMetricSets);
       updatePipelineCards(pipelineSummary, lastSampleSeconds, lastSampleTs);
       const controlPlaneSummary = extractControlPlaneSummary(selectedMetricSets);
-      updateControlPlaneCards(controlPlaneSummary, lastSampleSeconds, lastSampleTs);
+      updateControlPlaneCards(
+        controlPlaneSummary,
+        selectedInstances.length,
+        lastSampleSeconds,
+        lastSampleTs
+      );
       renderControlPlaneEventsPanel();
       if (showPipelineCharts) {
         updatePipelineCharts();
       }
       const tokioSummary = extractTokioSummary(panelMetricSets);
-      updateTokioCards(tokioSummary, lastSampleSeconds);
+      updateTokioCards(tokioSummary, selectedInstances.length, lastSampleSeconds);
     } finally {
       perfEnd("applyFilteredView", perfMs, {
         series: updateSeries ? 1 : 0,
@@ -2055,7 +2058,6 @@
     selectedEdgeId = null;
     selectedNodeId = null;
     selectedEdgeData = null;
-    selectedNodeData = null;
     clearDagSelectionClasses();
     renderSelectionNone();
   }
@@ -2065,7 +2067,6 @@
     if (!edge) return;
     clearDagSelectionClasses();
     selectedNodeId = null;
-    selectedNodeData = null;
     selectedEdgeId = edge.id;
     selectedEdgeData = edge;
 
@@ -2090,7 +2091,6 @@
     selectedEdgeId = null;
     selectedEdgeData = null;
     selectedNodeId = node.id;
-    selectedNodeData = node;
     const nodeEl = dagNodeElements.get(node.id);
     if (nodeEl) {
       nodeEl.classList.add("dag-node-selected");
@@ -2099,65 +2099,6 @@
   }
 
   // --- Summary extraction and card updates ---
-  function extractPipelineSummary(metricSets) {
-    const pipelineSets = metricSets.filter((ms) => ms.name === "pipeline");
-    const summary = {
-      count: pipelineSets.length,
-      cpuUtilSum: 0,
-      memoryUsageBytes: 0,
-      uptimeSeconds: null,
-      deltas: {},
-      counters: {},
-    };
-
-    pipelineSets.forEach((set) => {
-      (set.metrics || []).forEach((metric) => {
-        if (typeof metric.value !== "number" || !Number.isFinite(metric.value)) {
-          return;
-        }
-
-        if (metric.name === "cpu.utilization") {
-          summary.cpuUtilSum += metric.value;
-          return;
-        }
-        if (metric.name === "memory.usage") {
-          summary.memoryUsageBytes += metric.value;
-          return;
-        }
-        if (metric.name === "uptime") {
-          summary.uptimeSeconds =
-            summary.uptimeSeconds == null
-              ? metric.value
-              : Math.max(summary.uptimeSeconds, metric.value);
-          return;
-        }
-
-        const isDeltaCounter =
-          metric.instrument === "delta_counter" ||
-          (typeof metric.instrument === "string" && metric.instrument.includes("delta")) ||
-          (typeof metric.name === "string" && metric.name.endsWith(".delta")) ||
-          metric.name === "cpu.time";
-
-        if (isDeltaCounter) {
-          summary.deltas[metric.name] = (summary.deltas[metric.name] || 0) + metric.value;
-          return;
-        }
-
-        if (
-          metric.name === "context.switches.voluntary" ||
-          metric.name === "context.switches.involuntary" ||
-          metric.name === "page.faults.minor" ||
-          metric.name === "page.faults.major"
-        ) {
-          summary.counters[metric.name] =
-            (summary.counters[metric.name] || 0) + metric.value;
-        }
-      });
-    });
-
-    return summary;
-  }
-
   function extractTokioSummary(metricSets) {
     const runtimeSets = metricSets.filter((ms) => ms.name === "tokio.runtime");
     const summary = {
@@ -2263,14 +2204,10 @@
       }
     });
 
-    summary.instanceCount = Math.max(
-      summary.runtimeInstances,
-      summary.completionInstances
-    );
     return summary;
   }
 
-  function updateControlPlaneCards(summary, sampleSeconds, ts) {
+  function updateControlPlaneCards(summary, instanceCount, sampleSeconds, ts) {
     const setText = (el, value) => {
       if (el) {
         el.textContent = value;
@@ -2283,7 +2220,7 @@
     ) {
       setText(controlDrainStateEl, "n/a");
       setText(controlDrainPendingReceiversEl, "n/a");
-      setText(controlDrainInstanceCountEl, "0");
+      setText(controlDrainInstanceCountEl, String(instanceCount));
       setText(controlDrainDeadlineForcedEl, "n/a");
       setText(controlRuntimePendingSendsEl, "n/a");
       setText(controlCompletionPendingSendsEl, "n/a");
@@ -2311,14 +2248,9 @@
     const completionPendingSends = completionGauges["pending_sends.buffered"] || 0;
     const timersActive = runtimeGauges["timers.active"] || 0;
 
-    setText(
-      controlDrainStateEl,
-      summary.instanceCount > 0
-        ? `${Math.round(drainActive)}/${summary.instanceCount}`
-        : String(Math.round(drainActive))
-    );
+    setText(controlDrainStateEl, `${Math.round(drainActive)}/${instanceCount}`);
     setText(controlDrainPendingReceiversEl, Math.round(pendingReceivers).toString());
-    setText(controlDrainInstanceCountEl, String(summary.instanceCount || 0));
+    setText(controlDrainInstanceCountEl, String(instanceCount));
     setText(
       controlDrainDeadlineForcedEl,
       Math.round(runtimeCounters["shutdown.deadline_forced"] || 0).toString()
@@ -2409,7 +2341,7 @@
     }
   }
 
-  function updateEngineCards(summary, ts) {
+  function updateEngineCards(summary, counts, ts) {
     const values = deriveEngineCardValues(
       summary,
       {
@@ -2424,9 +2356,9 @@
     lastEngineMemoryRssMiB = values.lastMemoryRssMiB;
     lastEngineMemoryCommitMiB = values.lastMemoryCommitMiB;
     lastEngineUptimeSeconds = values.lastUptimeSeconds;
-    engineGroupCountEl.textContent = String(values.groupCount);
-    enginePipelineCountEl.textContent = String(values.pipelineCount);
-    engineCoreCountEl.textContent = String(values.coreCount);
+    engineGroupCountEl.textContent = String(counts.groupCount);
+    enginePipelineCountEl.textContent = String(counts.pipelineCount);
+    engineCoreCountEl.textContent = String(counts.coreCount);
     engineCpuUtilEl.textContent =
       values.cpuUtilPercent == null ? "n/a" : `${values.cpuUtilPercent.toFixed(1)}%`;
     engineMemoryRssEl.textContent =
@@ -2440,9 +2372,7 @@
     engineUptimeEl.textContent = formatDurationSeconds(values.uptimeSeconds);
 
     const timestamp = ts || lastSampleTs;
-    if (Number.isFinite(values.coreCount)) {
-      recordPipelineMetric("engine.core.count", values.coreCount, timestamp);
-    }
+    recordPipelineMetric("engine.core.count", counts.coreCount, timestamp);
     if (Number.isFinite(values.currentCpuUtilPercent)) {
       recordPipelineMetric("engine.cpu.utilization", values.currentCpuUtilPercent, timestamp);
     }
@@ -2462,8 +2392,8 @@
   }
 
   function updatePipelineCards(summary, sampleSeconds, ts) {
-    if (!summary || summary.count === 0) {
-      pipeInstancesEl.textContent = "0";
+    pipeInstancesEl.textContent = String(summary.instanceCount);
+    if (summary.setCount === 0) {
       pipeCpuUtilEl.textContent = "n/a";
       pipeCpuCoresEl.textContent = "n/a";
       pipeCpuTimeEl.textContent = "n/a";
@@ -2479,13 +2409,12 @@
       return;
     }
 
-    const avgCpuUtil = summary.count ? summary.cpuUtilSum / summary.count : 0;
+    const avgCpuUtil = summary.cpuUtilSum / summary.cpuUtilCount;
     const cpuUtilPercent = avgCpuUtil * 100;
     pipeCpuUtilEl.textContent =
       Number.isFinite(cpuUtilPercent) ? cpuUtilPercent.toFixed(1) : "n/a";
-    pipeInstancesEl.textContent = String(summary.count || 0);
     pipeCpuCoresEl.textContent =
-      Number.isFinite(summary.cpuUtilSum) ? summary.cpuUtilSum.toFixed(3) : "n/a";
+      summary.cpuUtilCount > 0 ? summary.cpuUtilSum.toFixed(3) : "n/a";
     pipeUptimeEl.textContent = formatDurationSeconds(summary.uptimeSeconds);
 
     const memMiB =
@@ -2549,11 +2478,11 @@
     }
   }
 
-  function updateTokioCards(summary, sampleSeconds) {
+  function updateTokioCards(summary, instanceCount, sampleSeconds) {
     if (!summary || summary.count === 0) {
       tokioWorkerCountEl.textContent = "n/a";
       tokioBusyRateEl.textContent = "n/a";
-      tokioInstanceCountEl.textContent = "0";
+      tokioInstanceCountEl.textContent = String(instanceCount);
       tokioActiveTasksEl.textContent = "n/a";
       tokioQueueSizeEl.textContent = "n/a";
       tokioParkRateEl.textContent = "n/a";
@@ -2561,7 +2490,7 @@
       return;
     }
 
-    tokioInstanceCountEl.textContent = String(summary.count || 0);
+    tokioInstanceCountEl.textContent = String(instanceCount);
     tokioWorkerCountEl.textContent =
       Number.isFinite(summary.workerCount) ? summary.workerCount.toFixed(0) : "n/a";
     tokioActiveTasksEl.textContent =
@@ -3568,10 +3497,32 @@
     navigateToPipeline(pipelineSelect.value || null);
   });
 
+  function toggleDropdown({ overlay }) {
+    const open = overlay.classList.contains("hidden");
+    setOpenDropdown([generationDropdown, coreDropdown], open ? overlay : null);
+  }
+
+  generationSelectBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleDropdown(generationDropdown);
+  });
+
+  generationOverlay.addEventListener("click", (event) => {
+    const btn = event.target.closest(".pipeline-overlay-option");
+    if (!btn) return;
+    setOpenDropdown([generationDropdown]);
+    const generationKey = btn.dataset.generationKey || null;
+    if (generationKey === selectedGenerationKey) return;
+    selectedGenerationKey = generationKey;
+    resetVisualizationStateForFilterChange();
+    updateFilterSelectors(lastMetricSets);
+    applyFilteredView(lastMetricSets, false);
+  });
+
   coreSelectBtn.addEventListener("click", (event) => {
     event.stopPropagation();
     if (coreSelectBtn.disabled) return;
-    coreOverlay.classList.toggle("hidden");
+    toggleDropdown(coreDropdown);
   });
 
   coreOverlay.addEventListener("click", (event) => {
@@ -3580,14 +3531,17 @@
     selectedCoreId = btn.dataset.coreId || null;
     updateCoreSelectionDisplay();
     resetVisualizationStateForFilterChange();
-    coreOverlay.classList.add("hidden");
+    setOpenDropdown([coreDropdown]);
     updateFilterSelectors(lastMetricSets);
     applyFilteredView(lastMetricSets, false);
   });
 
   document.addEventListener("click", (event) => {
+    if (!generationSelector.contains(event.target)) {
+      setOpenDropdown([generationDropdown]);
+    }
     if (!coreSelector.contains(event.target)) {
-      coreOverlay.classList.add("hidden");
+      setOpenDropdown([coreDropdown]);
     }
     if (pipelineSelector && !pipelineSelector.contains(event.target)) {
       closePipelineOverlay();
@@ -3599,6 +3553,7 @@
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      setOpenDropdown([generationDropdown, coreDropdown]);
       if (pipelineOverlay && !pipelineOverlay.classList.contains("hidden")) {
         closePipelineOverlay();
       }
@@ -3983,7 +3938,6 @@
       selectedEdgeId,
       selectedEdgeData,
       selectedNodeId,
-      selectedNodeData,
       lastRenderedStructureSignature,
       getDisplayTimeMs,
       computeEdgeRates,
@@ -4024,7 +3978,6 @@
     selectedEdgeId = result.selectedEdgeId;
     selectedEdgeData = result.selectedEdgeData;
     selectedNodeId = result.selectedNodeId;
-    selectedNodeData = result.selectedNodeData;
     lastRenderedStructureSignature = result.lastRenderedStructureSignature;
     lastRenderedNodes = result.lastRenderedNodes;
     lastRenderedEdges = result.lastRenderedEdges;
@@ -4107,14 +4060,21 @@
       onDisconnected: () => setConnected(false),
       onHideError: hideError,
       onShowError: showError,
-      onSampleAccepted: ({ ts, sampleSeconds, metricSets }) => {
+      onSampleAccepted: ({ ts, sampleSeconds, entityModel, metricSets }) => {
         lastSampleTs = ts;
         lastSampleSeconds = sampleSeconds;
         lastUpdateEl.textContent = ts.toLocaleTimeString();
+        lastEntityModel = entityModel;
         lastMetricSets = metricSets;
         updateInterPipelineTopologyState(metricSets);
         updateFilterSelectors(metricSets);
         applyFilteredView(metricSets, true);
+      },
+      onSampleIgnored: ({ entityModel }) => {
+        lastEntityModel = entityModel;
+        updateInterPipelineTopologyState(lastMetricSets);
+        updateFilterSelectors(lastMetricSets);
+        applyFilteredView(lastMetricSets, false);
       },
       scheduleNext: scheduleNextFetch,
     });

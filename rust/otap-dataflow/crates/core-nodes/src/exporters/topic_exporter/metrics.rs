@@ -162,6 +162,7 @@ mod tests {
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests;
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
+    use otel_arrow_dfe_telemetry::attributes::AttributeSetHandler;
 
     fn metric_value(
         snapshots: &[MetricSetSnapshot],

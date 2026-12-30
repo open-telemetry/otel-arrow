@@ -114,13 +114,16 @@ fn log_filter_matches_context_attributes_and_contains() {
 /// Scenario: compact metrics are filtered by metric-set identity, metric name,
 /// and scoped attributes.
 /// Guarantees: unrelated metrics are pruned while matching scoped metrics stay
-/// available to downstream diagnosis and rendering code.
+/// available to downstream diagnosis and rendering code, with the type and uid of
+/// their entity.
 #[test]
 fn metrics_filters_prune_sets_and_metric_names() {
     let response = otel_arrow_dfe_admin_api::telemetry::CompactMetricsResponse {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         metric_sets: vec![otel_arrow_dfe_admin_api::telemetry::MetricSet {
             name: "engine.pipeline".to_string(),
+            entity_type: Some("node".to_string()),
+            entity_uid: Some("uid-1".to_string()),
             attributes: BTreeMap::from([
                 (
                     "pipeline_group.id".to_string(),
@@ -171,6 +174,8 @@ fn metrics_filters_prune_sets_and_metric_names() {
     );
 
     assert_eq!(filtered.metric_sets.len(), 1);
+    assert_eq!(filtered.metric_sets[0].entity_type.as_deref(), Some("node"));
+    assert_eq!(filtered.metric_sets[0].entity_uid.as_deref(), Some("uid-1"));
     assert_eq!(filtered.metric_sets[0].metrics.len(), 1);
     assert_eq!(
         filtered.metric_sets[0].data_point_attributes,
@@ -188,8 +193,8 @@ fn metrics_filters_prune_sets_and_metric_names() {
 
 /// Scenario: full metrics hold a channel set whose points name two nodes, and the
 /// set of an extension that has the same name as one of them.
-/// Guarantees: the node filter keeps only the points of that node, and does not
-/// return the extension.
+/// Guarantees: the node filter keeps only the points of that node, along with the type and
+/// uid of the entity of their set, and does not return the extension.
 #[test]
 fn metrics_node_filter_matches_data_points() {
     let point = |node: &str, value: u64| {
@@ -208,6 +213,8 @@ fn metrics_node_filter_matches_data_points() {
             "metric_sets": [
                 {
                     "name": "channel.sender",
+                    "entity_type": "channel",
+                    "entity_uid": "uid-1",
                     "brief": "",
                     "attributes": { "channel.id": { "String": "gen:default" } },
                     "metrics": [point("auth", 3), point("filter", 4)]
@@ -232,6 +239,11 @@ fn metrics_node_filter_matches_data_points() {
 
     assert_eq!(filtered.metric_sets.len(), 1);
     assert_eq!(filtered.metric_sets[0].name, "channel.sender");
+    assert_eq!(
+        filtered.metric_sets[0].entity_type.as_deref(),
+        Some("channel")
+    );
+    assert_eq!(filtered.metric_sets[0].entity_uid.as_deref(), Some("uid-1"));
     assert_eq!(filtered.metric_sets[0].metrics.len(), 1);
     assert_eq!(
         filtered.metric_sets[0].metrics[0].value,
@@ -337,6 +349,8 @@ fn diagnosis_surfaces_drain_deadline_and_drop_signatures() {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             metric_sets: vec![otel_arrow_dfe_admin_api::telemetry::MetricSet {
                 name: "engine.pipeline".to_string(),
+                entity_type: None,
+                entity_uid: None,
                 attributes: BTreeMap::new(),
                 data_point_attributes: BTreeMap::new(),
                 metrics: BTreeMap::from([(

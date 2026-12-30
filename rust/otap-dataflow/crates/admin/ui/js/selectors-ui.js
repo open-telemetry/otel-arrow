@@ -1,10 +1,10 @@
-// Pipeline/core selector rendering helpers.
+// Pipeline/generation/core selector rendering helpers.
 // Keeps selector/overlay/status icon rendering logic isolated from app state
 // management while enforcing DOM escaping for dynamic values.
 import { escapeAttr, escapeHtml } from "./dom-safety.js";
 import { normalizeAttributes } from "./pipeline-utils.js";
 
-// UI rendering helpers for pipeline/core selectors and status badges.
+// UI rendering helpers for pipeline/generation/core selectors and status badges.
 // Encapsulates DOM generation and escaping while caller-owned state drives
 // selected values and status lookups.
 
@@ -345,4 +345,66 @@ export function updateCoreSelectionDisplay({
   const usage = lastCoreUsage.get(selectedCoreId);
   const color = usageToColor(usage);
   coreSelectSwatch.style.background = color;
+}
+
+// Open the dropdown with the given overlay and close the others, or close all without one.
+export function setOpenDropdown(dropdowns, openOverlay = null) {
+  dropdowns.forEach(({ button, overlay }) => {
+    const open = overlay === openOverlay;
+    overlay.classList.toggle("hidden", !open);
+    button.setAttribute("aria-expanded", String(open));
+  });
+}
+
+// Core ids in numeric order as text, with runs of three or more shortened: "0-3, 8".
+export function formatCoreRanges(coreIds) {
+  const runs = [];
+  for (const id of coreIds) {
+    const run = runs[runs.length - 1];
+    if (run && Number(id) === Number(run[run.length - 1]) + 1) run.push(id);
+    else runs.push([id]);
+  }
+  return runs
+    .map((run) => (run.length > 2 ? `${run[0]}-${run[run.length - 1]}` : run.join(", ")))
+    .join(", ");
+}
+
+// Show the generation selector only if there is a choice. A null `selectedGenerationKey`
+// means all generations.
+export function renderGenerationSelector({
+  generationSelector,
+  generationSelectBtn,
+  generationSelectValue,
+  generationOverlay,
+  generations,
+  selectedGenerationKey,
+}) {
+  const visible = generations.length > 1;
+  generationSelector.classList.toggle("hidden", !visible);
+  if (!visible) {
+    setOpenDropdown([{ button: generationSelectBtn, overlay: generationOverlay }]);
+    generationOverlay.innerHTML = "";
+    return;
+  }
+  const allLabel = `All generations (${generations.length})`;
+  const selected = generations.find((generation) => generation.key === selectedGenerationKey);
+  generationSelectValue.textContent = selected ? selected.label : allLabel;
+  const options = [
+    { key: "", label: allLabel },
+    ...generations.map(({ key, label, coreIds }) => ({
+      key,
+      label: `${label} - ${coreIds.length === 1 ? "core" : "cores"} ${formatCoreRanges(coreIds)}`,
+    })),
+  ];
+  generationOverlay.innerHTML = options
+    .map(({ key, label }) => {
+      const selectedClass =
+        key === (selected?.key || "") ? "pipeline-overlay-option-selected" : "";
+      return `
+        <button type="button" class="pipeline-overlay-option ${selectedClass}" data-generation-key="${escapeAttr(key)}" title="${escapeAttr(label)}">
+          <span class="pipeline-overlay-option-label">${escapeHtml(label)}</span>
+        </button>
+      `;
+    })
+    .join("");
 }

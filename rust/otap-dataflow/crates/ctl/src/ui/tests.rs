@@ -631,6 +631,8 @@ fn extract_engine_vitals_maps_cpu_rss_and_pressure() {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         metric_sets: vec![telemetry::MetricSet {
             name: "engine".to_string(),
+            entity_type: None,
+            entity_uid: None,
             attributes: BTreeMap::new(),
             data_point_attributes: BTreeMap::new(),
             metrics: BTreeMap::from([
@@ -687,6 +689,8 @@ fn extract_engine_vitals_accepts_legacy_underscore_names() {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         metric_sets: vec![telemetry::MetricSet {
             name: "engine".to_string(),
+            entity_type: None,
+            entity_uid: None,
             attributes: BTreeMap::new(),
             data_point_attributes: BTreeMap::new(),
             metrics: BTreeMap::from([

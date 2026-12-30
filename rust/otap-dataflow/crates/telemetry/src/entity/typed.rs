@@ -450,6 +450,7 @@ impl EntityRegistry {
                 scope_values.push(value);
             }
             let attrs = Arc::new(EntityAttributeSet::new(
+                uid,
                 scope_descriptors.get_or_create(descriptor.r#type, fields),
                 scope_values.into(),
             ));

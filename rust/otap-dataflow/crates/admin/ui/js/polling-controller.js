@@ -1,8 +1,11 @@
 // Polling loop primitives for metrics, health probes, and runtime status.
 // Enforces single in-flight requests per endpoint family and callback-driven
 // state updates.
+import { hasUnknownEntities, parseEntities } from "./entity-model.js";
 import { fetchMetricsFromCandidates } from "./metrics-api.js";
+import { dataPointKey } from "./pipeline-utils.js";
 
+const ENTITIES_URL = "/api/v1/entities";
 const DELTA_STATE_RETENTION_MS = 30 * 60 * 1000;
 const CHANNEL_SENDER_DELTA_METRICS = new Set([
   "messages",
@@ -40,31 +43,8 @@ function nowMs() {
     : Date.now();
 }
 
-function normalizeAttributes(attrs) {
-  const out = {};
-  if (!attrs || typeof attrs !== "object") return out;
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value == null) continue;
-    if (typeof value === "object") {
-      const entry = Object.entries(value)[0];
-      if (entry) {
-        out[key] = String(entry[1]);
-      }
-      continue;
-    }
-    out[key] = String(value);
-  }
-  return out;
-}
-
-function buildMetricSeriesKey(setName, attrs, metricName, dataPointAttrs) {
-  const attrEntries = Object.entries({
-    ...normalizeAttributes(attrs || {}),
-    ...normalizeAttributes(dataPointAttrs || {}),
-  }).sort(([a], [b]) =>
-    a.localeCompare(b)
-  );
-  return `${String(setName || "")}::${metricName}::${JSON.stringify(attrEntries)}`;
+function buildMetricSeriesKey(set, metric) {
+  return `${set.entity_uid}::${set.name}::${metric.name}::${dataPointKey(metric.attributes)}`;
 }
 
 function shouldDeriveClientDelta(setName, metricName, metric) {
@@ -99,15 +79,15 @@ export function deriveClientDeltas(metricSets, state, nowTsMs) {
 
   const prevBySeries = state.clientDeltaPrevBySeries;
 
-  // Two instances of a pipeline can report the same series for a short time, so
-  // each series is the sum of its reports.
+  // An entity can have several metric sets of one name. If they report the same series,
+  // it is the sum of its reports.
   const totals = new Map();
   const seriesKeys = new Map();
   for (const set of metricSets || []) {
     const setName = String(set?.name || "");
     for (const metric of set?.metrics || []) {
       if (!metric?.name || !shouldDeriveClientDelta(setName, metric.name, metric)) continue;
-      const key = buildMetricSeriesKey(setName, set.attributes, metric.name, metric.attributes);
+      const key = buildMetricSeriesKey(set, metric);
       seriesKeys.set(metric, key);
       totals.set(key, (totals.get(key) || 0) + metric.value);
     }
@@ -116,7 +96,7 @@ export function deriveClientDeltas(metricSets, state, nowTsMs) {
   const deltas = new Map();
   for (const [key, value] of totals) {
     const rawDelta = value - prevBySeries.get(key)?.value;
-    // The sum drops when a counter restarts or one of two instances ends.
+    // The sum drops when a counter restarts or one of the reporting sets ends.
     deltas.set(key, rawDelta > 0 ? rawDelta : 0);
     prevBySeries.set(key, { value, tsMs: nowTsMs });
   }
@@ -165,6 +145,20 @@ async function fetchMetricsSnapshot(state, metricsUrlCandidates, signal) {
   return data;
 }
 
+async function fetchEntityModel(signal) {
+  try {
+    const response = await fetch(ENTITIES_URL, { cache: "no-store", signal });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+    return parseEntities(await response.text());
+  } catch (err) {
+    throw new Error(`${ENTITIES_URL}: ${err?.message || String(err)}`);
+  }
+}
+
+// One poll reads the entities and the metrics. Either failing fails the poll. A metrics
+// snapshot with an unusable timestamp is ignored, but the entities still apply.
 export async function runMetricsPoll({
   state,
   metricsUrlCandidates,
@@ -174,6 +168,7 @@ export async function runMetricsPoll({
   onHideError,
   onShowError,
   onSampleAccepted,
+  onSampleIgnored,
   scheduleNext,
 }) {
   if (state.fetchInFlight) return;
@@ -182,7 +177,14 @@ export async function runMetricsPoll({
   const controller = new AbortController();
   state.activeFetchController = controller;
   try {
-    const data = await fetchMetricsSnapshot(state, metricsUrlCandidates, controller.signal);
+    const [data, firstModel] = await Promise.all([
+      fetchMetricsSnapshot(state, metricsUrlCandidates, controller.signal),
+      fetchEntityModel(controller.signal),
+    ]);
+    // The metrics can be newer than the entities.
+    const entityModel = hasUnknownEntities(firstModel, data.metric_sets)
+      ? await fetchEntityModel(controller.signal)
+      : firstModel;
     if (requestId < state.latestAppliedFetchRequestId) {
       return;
     }
@@ -193,6 +195,7 @@ export async function runMetricsPoll({
     const ts = parseSnapshotTimestamp(data.timestamp);
     if (!ts) {
       onShowError("Received metrics snapshot with invalid timestamp; sample ignored.");
+      onSampleIgnored({ entityModel });
       return;
     }
 
@@ -200,6 +203,7 @@ export async function runMetricsPoll({
     const prevTs = getLastSampleTs();
     const prevTsMs = prevTs ? prevTs.getTime() : null;
     if (prevTsMs != null && tsMs <= prevTsMs) {
+      onSampleIgnored({ entityModel });
       return;
     }
 
@@ -208,12 +212,15 @@ export async function runMetricsPoll({
     onSampleAccepted({
       ts,
       sampleSeconds,
+      entityModel,
       metricSets,
     });
   } catch (error) {
     if (error?.name === "AbortError") {
       return;
     }
+    // The other request can still be running.
+    controller.abort();
     onDisconnected();
     onShowError(error?.message || "Failed to load metrics.");
   } finally {

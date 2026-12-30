@@ -28,8 +28,10 @@ For the operator guide to live pipeline mutation, see
 ### Telemetry
 
 - `GET /api/v1/telemetry/live-schema`
-- `GET /api/v1/telemetry/metrics`
-- `GET /api/v1/telemetry/metrics/aggregate`
+- `GET /api/v1/telemetry/metrics`: in `json` and `json_compact`, each metric set
+  has the `entity_type` and `entity_uid` of its entity in `/api/v1/entities`.
+- `GET /api/v1/telemetry/metrics/aggregate`: groups only have an `entity_type`,
+  because they can combine several entities.
 - `GET /api/v1/metrics` (alias for `/api/v1/telemetry/metrics`)
 
 ### Health and status
@@ -76,8 +78,13 @@ For the operator guide to live pipeline mutation, see
 - `ui/css/ui.css`, `ui/styles.css`: styles.
 - `ui/js/main.js`: orchestration, polling, rendering, interactions.
 - `ui/js/metrics-api.js`: endpoint candidate strategy and fetch fallback.
+- `ui/js/entity-model.js`: entity parsing, selector entries, counts and selection.
+- `ui/js/entity-graph.js`: graph from entities, with metric values joined by uid.
 - `ui/js/pipeline-utils.js`: attribute normalization and pipeline/core selectors.
 - `ui/js/engine-metrics.js`: engine card aggregation logic.
+- `ui/js/pipeline-metrics.js`: pipeline card aggregation logic.
+- `ui/js/selection-model.js`: selected pipeline, generation and core, checked against
+  entities.
 - `ui/js/control-utils.js`, `ui/js/inter-pipeline-topology.js`: shared UI helpers.
 - `ui/js/dom-safety.js`: escaping helpers for HTML, attributes, and selector values.
 - `ui/vendor/*`: vendored browser runtime dependencies.
@@ -89,6 +96,8 @@ Assets are embedded in the binary via `include_dir` and served by
 
 - UI polling cadence is 2 seconds.
 - UI metrics polling uses same-origin `/api/v1/telemetry/metrics` then `/api/v1/metrics`.
+- Each metrics poll also reads `/api/v1/entities`, the only source of which pipelines,
+  cores, nodes and channels exist. If that request fails, the UI shows an error.
 - Supported optional query param: `keep_all_zeroes=true|false`.
 
 For operational semantics, metric-name contracts, graph rules, and testing

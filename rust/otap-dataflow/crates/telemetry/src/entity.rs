@@ -24,9 +24,10 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-/// The scope attributes of an entity.
+/// The scope attributes of an entity. The schema name is the entity type.
 #[derive(Debug, Clone)]
 pub struct EntityAttributeSet {
+    uid: Uid,
     descriptor: &'static AttributesDescriptor,
     values: Arc<[AttributeValue]>,
 }
@@ -62,6 +63,7 @@ impl AttributeSetHandler for EntityAttributeSet {
 
 impl EntityAttributeSet {
     pub(crate) fn new(
+        uid: Uid,
         descriptor: &'static AttributesDescriptor,
         values: Arc<[AttributeValue]>,
     ) -> Self {
@@ -71,7 +73,17 @@ impl EntityAttributeSet {
             "descriptor.fields and attribute values length must match"
         );
 
-        Self { descriptor, values }
+        Self {
+            uid,
+            descriptor,
+            values,
+        }
+    }
+
+    /// Returns the uid of the entity.
+    #[must_use]
+    pub const fn uid(&self) -> Uid {
+        self.uid
     }
 }
 

@@ -941,7 +941,7 @@ mod tests {
     use super::*;
     use crate::entities::InstanceOwner;
     use crate::testing::{register_test_flow, register_test_instance, test_pipeline_ctx};
-    use otel_arrow_dfe_telemetry::attributes::AttributeValue;
+    use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
     use otel_arrow_dfe_telemetry::descriptor::Instrument;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
