@@ -825,6 +825,7 @@ fn run(build: impl FnOnce(&Fixture) -> RuntimePipeline<TestData>) -> (bool, Vec<
     .expect("telemetry initializes");
     let reporter = telemetry.reporter();
     let stop = CancellationToken::new();
+    let _stop_on_panic = stop.clone().drop_guard();
     // The collector counts as running from here on, before its thread polls it.
     let collection = telemetry.collector().run(stop.clone());
     let collector = thread::spawn(move || {
