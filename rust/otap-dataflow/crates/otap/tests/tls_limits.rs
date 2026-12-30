@@ -32,6 +32,7 @@ mod tests {
                 key_file: Some(key_path),
                 cert_pem: None,
                 key_pem: None,
+                strict_identity_validation: false,
                 reload_interval: None,
             },
             client_ca_file: None,
