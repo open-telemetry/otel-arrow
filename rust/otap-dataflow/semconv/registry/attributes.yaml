@@ -627,7 +627,7 @@ attributes:
       stability: development
     - id: authentication
       value: authentication
-      brief: Authentication credentials were absent, unusable, or rejected.
+      brief: Credentials were missing, unusable, or rejected.
       stability: development
     - id: authorization
       value: authorization
@@ -679,7 +679,7 @@ attributes:
       stability: development
     - id: encoding
       value: encoding
-      brief: An OTAP Arrow payload could not be encoded as OTLP protobuf.
+      brief: This node could not encode or convert data for output.
       stability: development
     - id: formatting
       value: formatting
@@ -706,6 +706,7 @@ attributes:
       stability: development
     - id: internal
       value: internal
+      brief: An unexpected node-local condition failed the operation.
       stability: development
     - id: invalid_attribute_type
       value: invalid_attribute_type
@@ -811,7 +812,7 @@ attributes:
       stability: development
     - id: rejected
       value: rejected
-      brief: The destination permanently rejected the batch.
+      brief: The operation was refused as invalid or unacceptable.
       stability: development
     - id: resource_exhausted
       value: resource_exhausted
@@ -866,11 +867,11 @@ attributes:
       stability: development
     - id: timeout
       value: timeout
-      brief: A consumer or broker request deadline expired.
+      brief: The operation exceeded its deadline.
       stability: development
     - id: transport
       value: transport
-      brief: Broker connectivity, name resolution, or network transport failed.
+      brief: Network connection, name resolution, or TLS transport failed.
       stability: development
     - id: transport_decoding
       value: transport_decoding

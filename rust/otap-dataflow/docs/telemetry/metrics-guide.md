@@ -414,9 +414,9 @@ metrics are therefore unnecessary.
 
 ##### Ingress population and timing
 
-Record one terminal outcome per classified external message, before downstream
-handoff. Measure the documented local processing boundary in seconds, excluding
-batch buildup and channel wait. With asynchronous batching, record success when
+Record one terminal outcome per external message, before downstream handoff.
+Measure the documented local processing boundary in seconds, excluding batch
+buildup and channel wait. With asynchronous batching, record success when
 the message enters the node-owned batch, not when it flushes. Later handoff
 failures remain node-specific diagnostics.
 
@@ -490,9 +490,9 @@ accept bounded slot --> dispatch/read/query --> validate/convert/encode
 
 Acceptance reserves a bounded slot before attempt-owned setup or source work.
 Record exactly one terminal outcome, including during controlled drain:
-over the lifecycle, `accepted = success + failure + in_flight`, not necessarily
-within one reporting interval. Pre-acceptance waits, skips, and worker-start
-errors are outside this population.
+over the lifecycle, `accepted = success + failure + refused + in_flight`, not
+necessarily within one reporting interval. Pre-acceptance waits, skips, and
+worker-start errors are outside this population.
 
 Measure with a monotonic clock, ending at local readiness or the
 failure/timeout/cancellation decision. Exclude scheduling delay, batching,

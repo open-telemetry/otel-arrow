@@ -106,6 +106,9 @@ struct Inventory {
     /// `AttributeGroupEnum` type name -> rendered keys and their value enum type names.
     #[serde(skip)]
     attribute_groups: BTreeMap<String, Vec<(String, String)>>,
+    /// `AttributeGroupEnum` type name -> package that declares it.
+    #[serde(skip)]
+    attribute_group_packages: BTreeMap<String, String>,
     #[serde(skip)]
     constants: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
@@ -423,7 +426,7 @@ impl Inventory {
         match item {
             Item::Enum(item_enum) => {
                 self.scan_attribute_enum(item_enum, package)?;
-                self.scan_attribute_group_enum(item_enum)
+                self.scan_attribute_group_enum(item_enum, package)
             }
             Item::Impl(item_impl) => self.scan_attribute_enum_impl(item_impl, package),
             _ => Ok(()),
@@ -466,7 +469,7 @@ impl Inventory {
         self.insert_attribute_enum(package, item.ident.to_string(), members)
     }
 
-    fn scan_attribute_group_enum(&mut self, item: &ItemEnum) -> Result<()> {
+    fn scan_attribute_group_enum(&mut self, item: &ItemEnum, package: &str) -> Result<()> {
         if !derives_trait(&item.attrs, "AttributeGroupEnum")? {
             return Ok(());
         }
@@ -486,6 +489,9 @@ impl Inventory {
         {
             bail!("AttributeGroupEnum {rust_type} is declared with conflicting keys");
         }
+        let _ = self
+            .attribute_group_packages
+            .insert(rust_type.clone(), package.to_owned());
         let _ = self.attribute_groups.insert(rust_type, keys);
         Ok(())
     }
@@ -3161,7 +3167,45 @@ fn expected_attributes(inventory: &Inventory) -> BTreeMap<String, AttributeType>
                 .or_insert(observation);
         }
     }
+    apply_attribute_group_briefs(inventory, &mut expected);
     expected
+}
+
+/// Uses the value-enum briefs of attribute groups for the keys they render.
+///
+/// An `AttributeGroupEnum` defines a shared contract (for example the
+/// cross-node `error.type` taxonomy). Node-specific enums may declare the
+/// same value on that key with narrower wording; without this step the
+/// merged registry member would keep whichever brief sorts first.
+fn apply_attribute_group_briefs(
+    inventory: &Inventory,
+    attributes: &mut BTreeMap<String, AttributeType>,
+) {
+    for (group, keys) in &inventory.attribute_groups {
+        let package = inventory
+            .attribute_group_packages
+            .get(group)
+            .map_or("", String::as_str);
+        for (key, value_type) in keys {
+            let AttributeType::Enum { members: shared } =
+                inventory.resolve_attribute_type_name(package, value_type)
+            else {
+                continue;
+            };
+            let Some(AttributeType::Enum { members }) = attributes.get_mut(key) else {
+                continue;
+            };
+            for member in members.iter_mut() {
+                if let Some(brief) = shared
+                    .iter()
+                    .find(|shared| shared.value == member.value)
+                    .and_then(|shared| shared.brief.as_ref())
+                {
+                    member.brief = Some(brief.clone());
+                }
+            }
+        }
+    }
 }
 
 fn merge_attribute_type(
@@ -4139,7 +4183,7 @@ mod tests {
                 Success,
             }
         };
-        inventory.scan_attribute_group_enum(&group).unwrap();
+        inventory.scan_attribute_group_enum(&group, "pkg").unwrap();
         let item: ItemStruct = syn::parse_quote! {
             #[attribute_set(item, measurement)]
             struct StatusAttributes {
@@ -4171,6 +4215,90 @@ mod tests {
             .map(|member| (member.id.as_str(), member.value.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(ids, [("_other", "_OTHER"), ("other", "other")]);
+    }
+
+    /// Scenario: a node-specific enum and the shared value enum of an attribute group both declare `timeout` on `error.type`, the node enum's brief sorts first, and another package declares an unrelated enum with the same name as the shared one.
+    /// Guarantees: the expected registry type uses the brief from the group's own package's value enum for shared values and keeps node-only values and their briefs.
+    #[test]
+    fn attribute_group_value_briefs_take_precedence() {
+        let mut inventory = Inventory::default();
+        for item in [
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum Outcome { Failure }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum ErrorType {
+                    /// The operation exceeded its deadline.
+                    Timeout,
+                }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum NodeErrorType {
+                    /// A broker request deadline expired.
+                    Timeout,
+                    /// The broker queue was full.
+                    QueueFull,
+                }
+            },
+        ] {
+            inventory.scan_attribute_enum(&item, "pkg").unwrap();
+        }
+        let unrelated: ItemEnum = syn::parse_quote! {
+            #[derive(AttributeEnum)]
+            enum ErrorType {
+                /// An unrelated processor error.
+                Timeout,
+            }
+        };
+        inventory.scan_attribute_enum(&unrelated, "other").unwrap();
+        let group: ItemEnum = syn::parse_quote! {
+            #[derive(AttributeGroupEnum)]
+            #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+            enum OutcomeStatus {
+                #[attributes(outcome = "failure", error_type = "timeout")]
+                Timeout,
+            }
+        };
+        inventory.scan_attribute_group_enum(&group, "pkg").unwrap();
+        for item in [
+            syn::parse_quote! {
+                #[attribute_set(item, measurement)]
+                struct SharedAttributes {
+                    #[flatten]
+                    status: OutcomeStatus,
+                }
+            },
+            syn::parse_quote! {
+                #[attribute_set(item, measurement)]
+                struct NodeAttributes {
+                    #[attribute_key = "error.type"]
+                    error_type: NodeErrorType,
+                }
+            },
+        ] {
+            let item: ItemStruct = item;
+            inventory
+                .scan_attribute_set(&item, "pkg", "pkg", &[])
+                .unwrap();
+        }
+
+        let AttributeType::Enum { members } = &expected_attributes(&inventory)["error.type"] else {
+            panic!("error.type must stay an enum");
+        };
+        let briefs = members
+            .iter()
+            .map(|member| (member.value.as_str(), member.brief.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            briefs,
+            [
+                ("queue_full", Some("The broker queue was full.")),
+                ("timeout", Some("The operation exceeded its deadline.")),
+            ]
+        );
     }
 
     /// Scenario: a foreign enum implements AttributeEnum manually with a literal VARIANTS list.
