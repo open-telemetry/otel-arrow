@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798660478883,
+  "lastUpdate": 1798661794747,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -120225,6 +120225,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-arm64-binary-size",
             "value": 113.03,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lalit_fin@yahoo.com",
+            "name": "Lalit Kumar Bhasin",
+            "username": "lalitb"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "cd0961ce09ddfaead0275eba6406aa4cd86a74bf",
+          "message": "docs(filelog): define opt-in shared checkpoint synchronization (#5293)\n\nBy default, Filelog syncs checkpoint progress after each acknowledged\nbatch. The same worker reads files and writes checkpoints, so a slow\nsync delays reading.\n\nThis docs-only PR defines how several batches can share a disk sync.\nEach batch keeps its own checkpoint transaction. Filelog releases each\nslot only after its progress is durable. Sharing is off by default.\n\nRelated to #5051 and #5220.\n\n<details>\n<summary>Prototype performance results</summary>\n\nWe compared the current behavior with an experimental implementation on\nLinux using two CPUs, 512-byte log lines, a local counting exporter and\nstrict checkpoint synchronization. The prototype used a maximum sync\nhold of 50 ms.\n\n### Backlog throughput\n\nFive-run medians for a cached 4 GiB file.\n\n| Records per batch | In-flight batches | Current | Shared sync |\nSpeedup |\n| ---: | ---: | ---: | ---: | ---: |\n| 1,024 | 16 | 269K/s | 1.54M/s | 5.7x |\n| 4,096 | 8 | 820K/s | 1.98M/s | 2.4x |\n\nWith sharing disabled, throughput stayed close to baseline. CPU time per\nrecord was about 1–2% higher in most configurations.\n\n### Live ingestion latency\n\nAt 50,000 records/sec, the log files and checkpoints shared one storage\ndevice. Both builds used a 4,096-record batch limit, eight in-flight\nslots and a 25 ms EOF reprobe interval.\n\n| Active files | Current P99 | Shared sync P99 |\n| ---: | ---: | ---: |\n| 1 | 2,435 ms | 363 ms |\n| 10 | 2,028 ms | 311 ms |\n| 100 | 1,646 ms | 505 ms |\n\nMedians of five runs per build. P99 measures delivery to the local\nexporter. Sharing can delay when acknowledged progress reaches disk, so\na crash may replay more records.\n\n</details>\n\n<details>\n<summary>Design considerations and alternatives</summary>\n\nThe in-flight window limits how many batches can share a sync.\n`checkpoint.max_sync_hold` limits how long Filelog may intentionally\nwait while it continues reading. Reading still pauses during the sync.\n\nLarger delivery batches also reduce sync frequency, but increase message\nsizes and can delay delivery at lower rates.\n\nIn a separate backlog test with 4,096 records per batch and eight slots,\ngrouping only batches already acknowledged delivered 792K records/sec,\nclose to the 812K baseline. Letting the worker keep reading for up to 50\nms before syncing reached 1.92M records/sec.\n\n</details>\n\n<details>\n<summary>How other systems save progress and share disk writes</summary>\n\n**OpenTelemetry Go Collector (Filelog).** With persistent storage\nenabled, the receiver can [process several groups of files in one\npoll][go-poll] before saving their positions. Enabling\n[`file_storage.fsync`][go-storage] forces a sync on each storage write.\nA single save can cover many batches sent downstream.\n\n**Fluentd (`in_tail`).** After the [input handler][fluent-input] accepts\na group of lines, Fluentd [updates the file offset][fluent-pos] in\n`pos_file`. It does not force an `fsync` for each update. A saved read\nposition alone does not confirm that the destination stored the logs.\n\n**PostgreSQL.** [Group commit][pg-group] lets several transactions share\none flush of the write-ahead log (WAL). This can happen without any\nadded delay. When enough transactions are active, an optional\n[`commit_delay`][pg-delay] gives more transactions time to join the\nflush. The default delay is zero.\n\n**OTAP Filelog.** Like PostgreSQL, Filelog can keep transactions\nseparate while sharing a flush. The difference is that Filelog uses the\nhold to keep reading into available slots. If batches 1, 2 and 4 are\nacknowledged when the hold ends, Filelog can sync 1 and 2 together.\nTheir slots become available only after the sync succeeds. Batch 4 waits\nfor batch 3.\n\n</details>\n\n[go-poll]:\nhttps://github.com/open-telemetry/opentelemetry-collector-contrib/blob/1042a67ab0cc6d2a5cbf8f1404f92e038526740f/pkg/stanza/fileconsumer/file.go#L166-L205\n[go-storage]:\nhttps://github.com/open-telemetry/opentelemetry-collector-contrib/blob/1042a67ab0cc6d2a5cbf8f1404f92e038526740f/extension/storage/filestorage/README.md\n[fluent-input]:\nhttps://github.com/fluent/fluentd/blob/fd22c727bb1ddacec858da9f7030c677b6d0f53c/lib/fluent/plugin/in_tail/io_handler.rb#L267-L325\n[fluent-pos]:\nhttps://github.com/fluent/fluentd/blob/fd22c727bb1ddacec858da9f7030c677b6d0f53c/lib/fluent/plugin/in_tail/position_file.rb#L217-L232\n[pg-group]:\nhttps://www.postgresql.org/docs/current/wal-configuration.html\n[pg-delay]:\nhttps://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-COMMIT-DELAY",
+          "timestamp": "2026-12-30T19:21:45Z",
+          "tree_id": "d4669313179ae83795e5e27b65d329261c4e86bb",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/cd0961ce09ddfaead0275eba6406aa4cd86a74bf"
+        },
+        "date": 1798661775048,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.31,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 112.9,
             "unit": "MB"
           }
         ]
