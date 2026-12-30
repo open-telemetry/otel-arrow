@@ -19,8 +19,6 @@ issues: [5288]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Adds bounded delivery, preparation, and Ack/Nack notification diagnostics
-  (`geneva.exporter.export_error`, `geneva.exporter.export_recovered`,
-  `geneva.exporter.preparation_error`, `geneva.exporter.notification_error`),
-  strips request URLs from transport errors, and moves `geneva_exporter.error`
-  to debug.
+  Adds bounded delivery, preparation, and Ack/Nack diagnostics,
+  strips request URLs from transport errors, and moves
+  `geneva_exporter.error` to debug.
