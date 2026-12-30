@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::attributes::CapturedAttributes;
 use crate::descriptor::{
     AttributeValueType, Instrument, MetricValueType, MetricsDescriptor, MetricsField, Temporality,
 };
@@ -535,11 +536,11 @@ fn key_of_another_registry_does_not_resolve() {
     };
     let (core, errors) = lenient(&registry, core, &[]);
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(relationships(&registry, core).is_empty());
+    assert_eq!(core, EntityKey::default());
     assert!(is_registered(&registry, own));
 }
 
-/// Scenario: a relationship refers to an entity that was removed.
+/// Scenario: a `runs_on` relationship refers to an entity that was removed.
 /// Guarantees: it panics with debug assertions and leaves nothing registered.
 /// Otherwise the error is logged, the relationship is dropped, the others are kept,
 /// and the entity can be removed.
@@ -587,6 +588,60 @@ fn unregistered_target() {
     assert_eq!(children(registry, topology.pipeline), pipeline_children);
     topology.unregister_all();
     assert_eq!(registry.entity_count(), 0);
+}
+
+/// Scenario: an instance is `part_of` a pipeline that was removed, a worker is `part_of`
+/// that instance, and each of them registers a metric set.
+/// Guarantees: it panics with debug assertions. Otherwise each error is logged, nothing is
+/// registered, and the callers get null handles that can be used and removed.
+#[test]
+fn missing_parent_refuses_the_entity_and_everything_below_it() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    registry.unregister_tree(topology.pipeline);
+    let instance = || Instance {
+        generation: 5,
+        pipeline: topology.pipeline,
+        core: topology.core,
+    };
+    let count = registry.entity_count();
+    let error = format!(
+        "the `part_of` target {} is not a registered entity",
+        topology.pipeline.uid()
+    );
+
+    assert_eq!(
+        strict_panic(registry, instance(), &[]),
+        format!("invalid registration of a `instance` entity: {error}")
+    );
+    let (refused, errors) = lenient(registry, instance(), &[]);
+    assert_eq!(errors, [error]);
+    assert_eq!(refused, EntityKey::default());
+
+    let worker = Worker {
+        id: "w".into(),
+        instance: refused,
+        core: topology.core,
+    };
+    let (below, errors) = lenient(registry, worker, &[]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(below, EntityKey::default());
+    for key in [refused, below] {
+        let (metrics, errors) = capture_errors("registry.metric_set.invalid", || {
+            registry.register_metric_set_with::<TestMetrics>(key, CapturedAttributes::new(), false)
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        registry.accumulate_metric_set_snapshot(
+            metrics.metric_set_key(),
+            0,
+            &[MetricValue::U64(1)],
+        );
+        registry.unregister_tree(key);
+    }
+
+    assert_eq!(registry.entity_count(), count);
+    assert_eq!(registry.metric_set_count(), 0);
+    assert!(registry.drain_metric_export_batch().is_empty());
 }
 
 /// Scenario: a worker is `part_of` an instance on one core and `runs_on` another core,
@@ -650,6 +705,12 @@ fn two_targets_of_one_type() {
 /// while the valid target is.
 #[test]
 fn conflict_behind_a_target_skips_what_is_behind_it() {
+    /// Has no NUMA node, so only the conflicting core could add one.
+    #[entity(type = "core")]
+    struct BareCore {
+        id: u32,
+    }
+
     #[entity(type = "seat")]
     struct Seat {
         id: u32,
@@ -675,17 +736,7 @@ fn conflict_behind_a_target_skips_what_is_behind_it() {
 
     let topology = Topology::new();
     let registry = &topology.registry;
-    // This core has no NUMA node, so only the conflicting core could add one.
-    let removed = registry.register_entity(NumaNode { id: 7 }, &[]);
-    registry.unregister_tree(removed);
-    let (bare_core, _) = lenient(
-        registry,
-        Core {
-            id: 1,
-            numa_node: removed,
-        },
-        &[],
-    );
+    let bare_core = registry.register_entity(BareCore { id: 1 }, &[]);
     let bare_seat = registry.register_entity(
         Seat {
             id: 1,

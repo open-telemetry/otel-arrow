@@ -370,3 +370,61 @@ fn public_registration_panics_with_debug_assertions() {
     }));
     assert_eq!(result.is_err(), cfg!(debug_assertions));
 }
+
+/// Scenario: metric sets of each kind are registered on an entity that was removed, while a
+/// metric set of another entity is registered. Then their snapshots are reported.
+/// Guarantees: it panics with debug assertions. Otherwise the error is logged, nothing is
+/// registered, and the null handle records into no other metric set.
+#[test]
+fn metric_sets_of_a_removed_entity_are_refused() {
+    let Fixture { registry, node } = Fixture::new();
+    let other = Fixture::with_registry(registry.clone());
+    let live = other.register::<Input>(none());
+    registry.unregister_tree(node);
+    let error = format!("the entity {} is not registered", node.uid());
+
+    let assert_refused =
+        |metric_set: &str, register: &dyn Fn(bool) -> Vec<crate::metrics::MetricSetSnapshot>| {
+            let panic = catch_unwind(AssertUnwindSafe(|| register(true)))
+                .expect_err("the registration should panic");
+            assert_eq!(
+                *panic.downcast::<String>().expect("a formatted message"),
+                format!("invalid registration of the metric set `{metric_set}`: {error}")
+            );
+            let (snapshots, errors) =
+                capture_errors("registry.metric_set.invalid", || register(false));
+            assert_eq!(errors, [error.as_str()]);
+            assert_eq!(snapshots.len(), 1);
+            for snapshot in snapshots {
+                assert_eq!(snapshot.key(), MetricSetKey::default());
+                registry.accumulate_metric_set_snapshot(
+                    snapshot.key(),
+                    snapshot.bucket(),
+                    snapshot.get_metrics(),
+                );
+            }
+        };
+    for attributes in [none(), port("in")] {
+        assert_refused("node.input", &|strict| {
+            let mut set =
+                registry.register_metric_set_with::<Input>(node, attributes.clone(), strict);
+            set.items.add(1);
+            set.terminal_snapshots()
+        });
+        assert_refused("measured", &|strict| {
+            let mut set = registry.register_measurement_metric_set_with::<MeasuredMetrics>(
+                node,
+                attributes.clone(),
+                strict,
+            );
+            let outcome = Outcome::Success;
+            set.with(Measured { outcome }).items.add(1);
+            set.terminal_snapshots()
+        });
+    }
+
+    assert_eq!(registry.metric_set_count(), 1);
+    assert!(registry.drain_metric_export_batch().is_empty());
+    registry.unregister_tree(live.entity_key());
+    assert_eq!(registry.metric_set_count(), 0);
+}
