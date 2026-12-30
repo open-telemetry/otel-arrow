@@ -767,6 +767,10 @@ fn validate_tls_settings(settings: &HttpAdminClientSettings) -> Result<(), Error
         return Ok(());
     };
 
+    // The admin client is a standalone public crate that hands its identity straight to
+    // reqwest. It does not depend on the engine crate (`otel-arrow-dfe-otap`) that implements
+    // local identity validation, so an explicit request for it is rejected rather than
+    // silently ignored.
     if tls.config.strict_identity_validation {
         return Err(Error::ClientConfig {
             details:
