@@ -307,3 +307,23 @@ Metrics name the ends of a channel as well:
   and `channel.receiver`.
 - Endpoint role is implied by the metric set (e.g. `channel.sender` vs
   `channel.receiver`), not by a channel attribute.
+
+## Entity lifetimes
+
+The engine, core, and NUMA node entities stay until the engine exits. Pipeline
+groups, pipelines, pipeline instances, and controller extensions are removed
+some time after they stop, together with everything that is part of them. For
+example, a pipeline instance and all its nodes, ports, channels, and metric sets
+are removed at once.
+
+A stopped entity stays visible for at least
+`engine.telemetry.metric_unregister_grace_period`. After that, the next export
+of the internal telemetry receiver collects its final metrics and removes it.
+Without such a receiver, the engine removes it shortly after the grace period.
+At most 1,024 stopped entities with their parts are kept. Above that, the oldest
+are removed early, with a warning.
+
+If an export is cancelled, the next one contains the final metrics of entities
+that were removed in the meantime. At most 10,000 of these metric sets are kept,
+counting one with measurement attributes once per exported combination. Above
+that, the oldest are dropped, with a warning.

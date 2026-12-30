@@ -26,13 +26,15 @@ pub struct TelemetryConfig {
     )]
     #[schemars(with = "String")]
     pub metrics_sampling_interval: Duration,
-    /// How long an unregistered metric set (e.g. from a pipeline that shut
-    /// down) stays visible to metric readers such as the admin `/metrics`
-    /// endpoint. Gives scrapers time to observe the final values of components
-    /// that have stopped. Exports can contain two scopes with equal attributes
-    /// for about that long when a new pipeline instance has the generation and
-    /// core of a stopped one. Defaults to `0s` (removed as soon as any pending
-    /// internal export completes).
+    /// The minimum time that the entities and metric sets of a stopped
+    /// component, such as a pipeline instance, stay visible on the admin
+    /// endpoints `/metrics` and `/api/v1/entities`. Gives scrapers time to
+    /// observe the final values. It applies with and without an internal
+    /// telemetry receiver. Only a limit of 1,024 stopped components can shorten
+    /// it. With a receiver, the next export after this time removes them.
+    /// Exports can contain two scopes with equal attributes for about that long
+    /// when a new pipeline instance has the generation and core of a stopped
+    /// one. Defaults to `0s`.
     #[serde(with = "humantime_serde", default)]
     #[schemars(with = "String")]
     pub metric_unregister_grace_period: Duration,
