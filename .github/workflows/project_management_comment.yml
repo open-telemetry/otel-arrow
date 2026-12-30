@@ -31,6 +31,8 @@ jobs:
             3. Once assigned, **reference this issue in your pull request** (could be draft) so progress is visible to everyone.
             4. If you can no longer work on it, please comment so we can unassign and free it up for others.
 
+            This makes sure your work matches agreed scope and doesn't duplicate someone else's. Pull requests for issues not assigned to their author may be closed without review. See [Work Only on Accepted, Assigned Issues](https://github.com/open-telemetry/otel-arrow/blob/main/CONTRIBUTING.md#work-only-on-accepted-assigned-issues).
+
             Claims with no visible progress or update for 2 weeks may be unassigned so someone else can pick the issue up.
 
             :sparkles: Thank you for your contribution! :sparkles:

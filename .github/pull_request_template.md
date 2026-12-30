@@ -9,7 +9,11 @@ Put long tables, logs, or benchmarks in <details> blocks.
 
 ## Related issue
 
-<!--We highly recommend correlation of every PR to an issue-->
+<!--
+Code changes must resolve an issue with Triage: Accepted that is assigned to
+you, unless you have write access or the change is exempt. See
+https://github.com/open-telemetry/otel-arrow/blob/main/CONTRIBUTING.md#work-only-on-accepted-assigned-issues
+-->
 
 * Closes #NNN
 

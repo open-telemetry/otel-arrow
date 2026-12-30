@@ -3,6 +3,11 @@
 See [AGENTS.md](../AGENTS.md) for build, test, and contribution conventions,
 including changelog entries, ASCII-only Rust source, and test documentation.
 
+Unless the person you are working for has write access or the change is
+exempt, do not start work on an issue unless it has Triage: Accepted and is
+assigned to that person. See
+[Work Only on Accepted, Assigned Issues](../CONTRIBUTING.md#work-only-on-accepted-assigned-issues).
+
 ## Reviewing pull requests
 
 When reviewing changes under `rust/`, follow the project's review guide,

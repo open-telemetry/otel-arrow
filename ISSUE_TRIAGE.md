@@ -29,8 +29,9 @@ flowchart TB
 ```
 
 **Accepted + Backlog is valid:** acceptance is not a commitment to start.
-Contributors can pick up scoped, unblocked Accepted work without another
-approval; Todo is optional.
+Contributors without write access must be assigned to a scoped, unblocked
+Accepted issue before starting work; Todo is optional. See
+[Work Only on Accepted, Assigned Issues][accepted-assigned].
 
 ### Triage
 
@@ -131,6 +132,14 @@ Reproduce bugs, suggest scope, or volunteer in comments; triagers can set
 fields and assignment. Find work among Accepted, unassigned issues or through
 `help wanted` and `good first issue`.
 
+**Pull requests require an Accepted issue assigned to the author.** This avoids
+wasted and duplicate work and keeps review capacity focused on agreed scope.
+Filing an issue does not reserve it. Comment to volunteer and wait for a
+triager to assign you before starting. Triagers should only assign Accepted
+issues, and may close pull requests that don't meet this requirement without
+review. See [Work Only on Accepted, Assigned Issues][accepted-assigned] for
+the full rationale and exemptions.
+
 ### SIG meeting triage
 
 Triage asynchronously where possible. Time-box SIG discussion to pending
@@ -153,3 +162,4 @@ Stale view to revive, preserve, consolidate, or close inactive work.
 [statuses]: https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses
 [membership]: https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md
 [triage-skill]: ./.github/skills/issue-triage/SKILL.md
+[accepted-assigned]: ./CONTRIBUTING.md#work-only-on-accepted-assigned-issues

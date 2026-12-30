@@ -61,6 +61,41 @@ trigger the [Rust-Benchmarks](.github/workflows/rust-bench.yml) workflow.
 This guide outlines best practices and requirements to ensure a smooth and
 effective contribution process.
 
+### Work Only on Accepted, Assigned Issues
+
+We welcome contributions from everyone. This rule exists to make sure your time
+is well spent and your pull request can be reviewed:
+
+- **Avoid wasted effort.** Triage confirms that a problem is real, in scope,
+  and has an agreed approach before anyone writes code. Much of this project,
+  especially the dataflow engine, depends on invariants (ordering, shutdown,
+  backpressure, Ack/Nack) that are easier to discuss on an issue than to fix
+  in review.
+- **Avoid duplicate work.** Assignment shows who is working on what, so two
+  contributors don't open competing pull requests for the same issue.
+- **Respect reviewer capacity.** Maintainers and approvers can only review a
+  limited number of pull requests. Focusing on accepted work keeps review
+  times short for everyone.
+
+Pull requests from contributors without write access must resolve an issue
+that:
+
+- has **Triage: Accepted** in the [OTel-Arrow Project](./ISSUE_TRIAGE.md), and
+- is **assigned to the pull request author**.
+
+Filing an issue does not reserve it or make it ready to work on. To volunteer,
+comment on an Accepted issue and wait for a triager to assign you before
+starting. If the issue is not yet Accepted, ask about it in the issue or at the
+SIG meeting instead of opening a pull request.
+
+Exempt from this requirement:
+
+- documentation and typo fixes,
+- dependency bumps, and
+- test-only or CI-only fixes that do not change product behavior.
+
+Pull requests that do not meet this requirement may be closed without review.
+
 ### Ready-for-Review Pull Request Limit for New Contributors
 
 New contributors are currently limited to **2 open pull requests marked ready
@@ -282,6 +317,9 @@ questions if needed, and decide whether the issue is ready to work on or
 needs SIG discussion. The full process - including how to volunteer to
 work on an open issue - is described in
 [ISSUE_TRIAGE.md](./ISSUE_TRIAGE.md).
+
+Do not start work until the issue is Accepted and assigned to you; see
+[Work Only on Accepted, Assigned Issues](#work-only-on-accepted-assigned-issues).
 
 ## Our Development Process
 
