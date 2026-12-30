@@ -260,11 +260,11 @@ fn parents(relationships: &[Relationship]) -> impl Iterator<Item = EntityKey> {
         .map(|relationship| relationship.target)
 }
 
-/// An invalid part of a registration. It is left out, except for a target with an
-/// undeclared type.
+/// An invalid part of a registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EntityRejection {
-    /// The relationship is dropped.
+    /// An entity is refused without what it is part of, because nothing would ever remove
+    /// it. Any other relationship is dropped.
     #[error("the `{relationship}` target {target} is not a registered entity")]
     UnregisteredTarget {
         relationship: RelationshipType,
@@ -347,8 +347,10 @@ impl NewEntity {
 
 /// The result of registering an entity.
 pub(crate) struct RegisteredEntity {
+    /// The null key if the entity was refused.
     pub(crate) key: EntityKey,
-    pub(crate) scope: Arc<EntityAttributeSet>,
+    /// `None` if the entity was refused.
+    pub(crate) scope: Option<Arc<EntityAttributeSet>>,
     pub(crate) rejections: Vec<EntityRejection>,
 }
 
@@ -367,7 +369,8 @@ impl EntityRegistry {
         records
     }
 
-    /// Registers a new entity, leaving out the parts that are invalid.
+    /// Registers a new entity, leaving out the parts that are invalid. Refuses it if
+    /// something it is part of is not registered.
     ///
     /// The caller decides how to report the rejections, see [`report_rejections`].
     pub(crate) fn register(&mut self, entity: NewEntity) -> RegisteredEntity {
@@ -380,8 +383,10 @@ impl EntityRegistry {
         } = entity;
         let mut rejections = Vec::new();
 
+        let mut refused = false;
         relationships.retain(|relationship| {
             let Some(target) = self.entry(relationship.target) else {
+                refused |= relationship.r#type == RelationshipType::PartOf;
                 rejections.push(EntityRejection::UnregisteredTarget {
                     relationship: relationship.r#type,
                     target: relationship.target.uid(),
@@ -399,6 +404,13 @@ impl EntityRegistry {
             }
             true
         });
+        if refused {
+            return RegisteredEntity {
+                key: EntityKey::default(),
+                scope: None,
+                rejections,
+            };
+        }
         let parents: Vec<_> = parents(&relationships).collect();
         let mut projected = self.project(descriptor, uid, &relationships, &mut rejections);
         let (mut fields, mut scope_values): (Vec<_>, Vec<_>) = projected
@@ -458,7 +470,7 @@ impl EntityRegistry {
 
         RegisteredEntity {
             key,
-            scope: scope.expect("set when the entry is inserted"),
+            scope,
             rejections,
         }
     }

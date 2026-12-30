@@ -65,7 +65,7 @@ impl EntityKey {
     }
 }
 
-/// A null handle, which never resolves to an entity.
+/// A null handle, which never resolves to an entity. A refused registration returns it.
 impl Default for EntityKey {
     fn default() -> Self {
         Self::new(EntitySlot::default(), Uid::NIL)
@@ -228,7 +228,9 @@ impl TelemetryRegistryHandle {
     /// has an undeclared type, if the scope would describe two entities of one type,
     /// or if an `extra_scope` key repeats another scope attribute. Without them, an
     /// error is logged and the entity is registered without the offending part. A
-    /// target with an undeclared type is kept, because it exists.
+    /// target with an undeclared type is kept, because it exists. If the entity is
+    /// `part_of` something that is not registered, nothing is registered and the null
+    /// key is returned, which refuses everything registered below it too.
     pub fn register_entity<E: Entity>(
         &self,
         entity: E,
@@ -252,12 +254,14 @@ impl TelemetryRegistryHandle {
             self.unregister_tree(registered.key);
         }
         report_rejections(E::TYPE, registered.key, &registered.rejections, strict);
-        otel_debug!(
-            "registry.define_entity",
-            schema = E::TYPE,
-            uid = %registered.key.uid(),
-            definition = registered.scope.attributes_to_string()
-        );
+        if let Some(scope) = registered.scope {
+            otel_debug!(
+                "registry.define_entity",
+                schema = E::TYPE,
+                uid = %registered.key.uid(),
+                definition = scope.attributes_to_string()
+            );
+        }
         registered.key
     }
 
@@ -329,7 +333,8 @@ impl TelemetryRegistryHandle {
     }
 
     /// Registers a metric set on an entity after checking it. An invalid registration
-    /// panics if `strict`, before anything is registered, and is logged otherwise.
+    /// panics if `strict`, before anything is registered, and is logged otherwise. Without
+    /// a registered entity, `register` gets the null key, see [`MetricSetRegistry`].
     fn register_metric_set_for_existing_entity<R>(
         &self,
         entity_key: EntityKey,
@@ -350,13 +355,13 @@ impl TelemetryRegistryHandle {
         let registered = if strict && !rejections.is_empty() {
             None
         } else {
-            debug_assert!(
-                registry.entities.get(entity_key).is_some(),
-                "entity key must be registered before metrics"
-            );
+            let owner = match registry.entities.get(entity_key) {
+                Some(_) => entity_key,
+                None => EntityKey::default(),
+            };
             Some(register(
                 &mut registry.metrics,
-                entity_key,
+                owner,
                 registration_attributes,
             ))
         };
@@ -374,9 +379,10 @@ impl TelemetryRegistryHandle {
     /// # Panics
     ///
     /// With debug assertions, panics if a data point attribute key has more than one
-    /// source or repeats a scope attribute, or if the entity already has a metric with
-    /// the same full name and registration attributes.
-    /// Without them, an error is logged and the metric set is registered unchanged.
+    /// source or repeats a scope attribute, if the entity already has a metric with the
+    /// same full name and registration attributes, or if the entity is not registered.
+    /// Without them, an error is logged and the metric set is registered unchanged, or not
+    /// at all if there is no entity. Its handle is then safe to use but records nothing.
     #[must_use]
     #[doc(hidden)]
     pub fn register_metric_set_with_captured_attributes<

@@ -821,6 +821,9 @@ impl<'a> core::iter::FusedIterator for MetricsIterator<'a> {}
 pub(crate) const MAX_LEFTOVER_BUCKETS: usize = 10_000;
 
 /// A metrics registry that maintains aggregated metrics for different entity keys.
+///
+/// Registering a metric set on the null entity key stores nothing and returns a handle with
+/// the null metric set key, whose snapshots are ignored.
 #[derive(Default)]
 pub struct MetricSetRegistry {
     pub(crate) metrics: SlotMap<MetricSetKey, MetricsEntry>,
@@ -845,6 +848,9 @@ impl Debug for MetricSetRegistry {
 impl MetricSetRegistry {
     fn insert(&mut self, entry: MetricsEntry) -> MetricSetKey {
         let entity_key = entry.entity_key;
+        if entity_key == EntityKey::default() {
+            return MetricSetKey::default();
+        }
         let metrics_key = self.metrics.insert(entry);
         self.by_entity
             .entry(entity_key)
