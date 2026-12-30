@@ -52,7 +52,8 @@ pub mod receiver;
 
 pub use node::{test_node, test_nodes};
 
-/// Registers a flow, and the pipeline instance that contains it. They stay registered.
+/// Registers a flow, and the pipeline instance that contains it. They stay registered, and
+/// their registry stays in memory until the test process exits.
 #[cfg(test)]
 pub(crate) fn register_test_flow(
     context: &mut PipelineContext,

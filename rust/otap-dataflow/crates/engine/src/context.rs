@@ -956,7 +956,8 @@ impl PipelineContext {
     /// Registers an entity that is a part of this pipeline instance.
     ///
     /// Tests often create nodes and channels without launching an instance, so test builds
-    /// register an instance for the entity if there is none. It stays registered.
+    /// register an instance for the entity if there is none. It stays registered, and its
+    /// registry stays in memory until the test process exits.
     fn register_in_instance<E: Entity>(
         &self,
         entity: impl FnOnce(EntityKey) -> E,
