@@ -23,10 +23,12 @@ use crate::{
     *,
 };
 
+mod branch;
 mod discard;
 mod set;
 
-use discard::DiscardOutcome;
+use branch::{BranchOutputs, Continuation, keep_mask};
+use discard::{DiscardOutcome, PendingDiscard};
 
 pub struct ColumnarEngineOptions {
     pub(crate) diagnostic_level: ColumnarEngineDiagnosticLevel,
@@ -60,6 +62,27 @@ pub struct ColumnarEngine {
     pipeline: PipelineExpression,
 }
 
+/// Discards evaluate their predicate as a keep mask, which works inversely to what the
+/// expression tree expresses, so every predicate (including those nested in branches)
+/// is inverted once at construction.
+fn invert_discard_predicates(expressions: &mut [DataExpression]) {
+    for expression in expressions {
+        match expression {
+            DataExpression::Discard(d) => {
+                if let Some(predicate) = d.get_predicate_mut() {
+                    predicate.invert();
+                }
+            }
+            DataExpression::Branch(b) => {
+                for branch in b.get_branches_mut() {
+                    invert_discard_predicates(branch.get_expressions_mut());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl ColumnarEngine {
     pub fn new(pipeline: PipelineExpression) -> ColumnarEngine {
         Self::new_with_options(pipeline, ColumnarEngineOptions::new())
@@ -69,16 +92,7 @@ impl ColumnarEngine {
         mut pipeline: PipelineExpression,
         options: ColumnarEngineOptions,
     ) -> ColumnarEngine {
-        for expression in pipeline.get_expressions_mut() {
-            if let DataExpression::Discard(d) = expression
-                && let Some(predicate) = d.get_predicate_mut()
-            {
-                // Note: The arrow filter operation used for discard by the
-                // engine works inversely to what the expression tree is set up
-                // to express so we invert the predicate once at construction.
-                predicate.invert();
-            }
-        }
+        invert_discard_predicates(pipeline.get_expressions_mut());
 
         Self {
             diagnostic_level: options.diagnostic_level,
@@ -219,7 +233,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
     ) {
         let pipeline = &self.engine.pipeline;
 
-        let records = factory.create(None, &batches);
+        let mut current_batches = &batches;
+        let records = factory.create(None, current_batches);
 
         let mut current_batch_record_count = records.len();
 
@@ -241,7 +256,8 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
 
         let mut execution_context = scope.create(None, records);
 
-        for expression in pipeline.get_expressions() {
+        let expressions = pipeline.get_expressions();
+        for (index, expression) in expressions.iter().enumerate() {
             match expression {
                 DataExpression::Discard(d) => {
                     let pending =
@@ -257,7 +273,7 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                             DiscardOutcome::Filter(pending) => pending,
                         };
 
-                    let (context, dropped_count) = Self::execute_discard_filter(
+                    let (context, filtered_batches, dropped_count) = Self::execute_discard_filter(
                         &scope,
                         factory,
                         d,
@@ -265,11 +281,17 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         &mut batches,
                         &mut current_batch_record_count,
                     );
+                    context.add_diagnostic_if_enabled(
+                        ColumnarEngineDiagnosticLevel::Info,
+                        d,
+                        || format!("Dropped {dropped_count} record(s)"),
+                    );
                     self.dropped_record_count += dropped_count;
                     if current_batch_record_count == 0 {
                         return;
                     }
                     execution_context = context;
+                    current_batches = filtered_batches;
                 }
                 DataExpression::Summary(_) => todo!(),
                 DataExpression::Transform(t) => match t {
@@ -283,7 +305,44 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
                         Self::execute_set(&mut execution_context, &receiver, expression, s);
                     }
                 },
-                DataExpression::Branch(_) => todo!(),
+                DataExpression::Branch(b) => {
+                    let rest = Continuation::new(&expressions[index + 1..], None);
+                    // Discards inside the branch add to the dropped count themselves.
+                    let removed_rows = Self::execute_branch(
+                        &mut execution_context,
+                        &receiver,
+                        &mut BranchOutputs {
+                            factory,
+                            included_batches: &mut self.included_batches,
+                            included_record_count: &mut self.included_record_count,
+                            dropped_record_count: &mut self.dropped_record_count,
+                        },
+                        current_batches,
+                        b,
+                        Some(&rest),
+                    );
+
+                    if removed_rows.len() as usize == current_batch_record_count {
+                        return;
+                    }
+
+                    if !removed_rows.is_empty() {
+                        let pending = PendingDiscard::new(
+                            execution_context,
+                            keep_mask(current_batch_record_count, &removed_rows),
+                        );
+                        let (context, filtered_batches, _) = Self::execute_discard_filter(
+                            &scope,
+                            factory,
+                            b,
+                            pending,
+                            &mut batches,
+                            &mut current_batch_record_count,
+                        );
+                        execution_context = context;
+                        current_batches = filtered_batches;
+                    }
+                }
                 DataExpression::Output(_) => todo!(),
             }
         }
@@ -308,7 +367,6 @@ impl<'a, const BATCH_SIZE: usize> ColumnarEngineBatch<'a, BATCH_SIZE> {
         }
     }
 }
-
 #[derive(Debug)]
 pub struct ColumnarEngineResults<'a, const BATCH_SIZE: usize> {
     pub pipeline: &'a PipelineExpression,

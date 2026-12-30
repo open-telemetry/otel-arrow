@@ -1,0 +1,165 @@
+<!-- Copyright The OpenTelemetry Authors
+     SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="817" viewBox="0 0 980 817"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Where the runner observes a rollout</title>
+  <desc id="desc">Each row traces a marked log from the runner through the main pipeline.
+    In the syslog receiver fixture, input feeds a syslog exporter peer, which sends the
+    marker to the receiver under test. The runner reads its file output and checks its TCP ports.
+    The JSONL probe reads the selected file and checks the other destinations for the same marker.
+    The OTLP header probe captures the exporter's outbound POST. The OTLP authorization probe
+    checks admission at the client and delivery in the file. In the last two rows, the subject
+    is an extension bound to the exporter or receiver outside the record path.</desc>
+  <style>
+    text { font-family: "DejaVu Sans", sans-serif; fill: #182e37; }
+    .title { font-size: 27px; font-weight: bold; fill: white; }
+    .subtitle { font-size: 16px; fill: #d2e7ed; }
+    .kind { font: bold 18px "DejaVu Sans Mono", monospace; fill: #183641; }
+    .question { font-size: 19px; font-weight: bold; }
+    .boundary { fill: #f5f8f9; stroke: #9bb0b8; }
+    .boundary-label { font: 13px "DejaVu Sans Mono", monospace; fill: #415964; }
+    .node { fill: white; stroke: #aabdc3; }
+    .subject { fill: #fff1d8; stroke: #b86815; stroke-width: 1.6; }
+    .observation { fill: #eaf5f2; stroke: #397c6d; stroke-width: 1.6; }
+    .label { font-size: 15px; font-weight: bold; text-anchor: middle; }
+    .detail { font-size: 14px; text-anchor: middle; }
+    .note { font-size: 15px; }
+    .record { fill: none; stroke: #32776a; stroke-width: 2.5; marker-end: url(#arrow); }
+    .binding { fill: none; stroke: #4c6881; stroke-width: 2; stroke-dasharray: 5 4; marker-end: url(#open-arrow); }
+    .divider { stroke: #d3dfe2; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#32776a"/>
+    </marker>
+    <marker id="open-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1 7 4 1 7" fill="none" stroke="#4c6881" stroke-width="1.5"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="978" height="815" rx="14" fill="white" stroke="#c5d3d7"/>
+  <path d="M15 1H965Q979 1 979 15V74H1V15Q1 1 15 1Z" fill="#183641"/>
+  <text class="title" x="24" y="34">Where the runner observes a rollout</text>
+  <text class="subtitle" x="25" y="60">Follow one marked record through the running engine while the subject is installed.</text>
+
+  <rect class="subject" x="25" y="89" width="20" height="16" rx="3"/>
+  <text class="note" x="54" y="103">subject under test</text>
+  <rect class="observation" x="226" y="89" width="20" height="16" rx="3"/>
+  <text class="note" x="255" y="103">runner checks here</text>
+  <path class="record" d="M469 97h37"/>
+  <text class="note" x="518" y="103">marked record</text>
+  <path class="binding" d="M705 97h37"/>
+  <text class="note" x="754" y="103">capability binding</text>
+
+  <g transform="translate(0 117)" aria-label="Syslog TCP listener and delivery">
+    <path class="divider" d="M24 0h932"/>
+    <text class="kind" x="24" y="26">pipeline-node</text>
+    <text class="question" x="262" y="26">Which TCP listener is active?</text>
+    <rect class="boundary" x="259" y="37" width="452" height="82" rx="8"/>
+    <text class="boundary-label" x="271" y="55">df_engine / main</text>
+
+    <rect class="node" x="24" y="63" width="192" height="48" rx="6"/>
+    <text class="label" x="120" y="83">Runner syslog client</text>
+    <text class="detail" x="120" y="102">sends stage marker</text>
+    <path class="record" d="M218 87h45"/>
+    <rect class="node" x="268" y="63" width="125" height="48" rx="6"/>
+    <text class="label" x="331" y="83">input</text>
+    <text class="detail" x="331" y="102">syslog receiver</text>
+    <path class="record" d="M395 87h17"/>
+    <rect class="node" x="417" y="63" width="125" height="48" rx="6"/>
+    <text class="label" x="480" y="83">writer</text>
+    <text class="detail" x="480" y="102">syslog exporter</text>
+    <path class="record" d="M544 87h17"/>
+    <rect class="subject" x="566" y="63" width="131" height="48" rx="6"/>
+    <text class="label" x="632" y="83">subject</text>
+    <text class="detail" x="632" y="102">syslog receiver</text>
+    <path class="record" d="M699 87h46"/>
+    <rect class="observation" x="751" y="63" width="205" height="48" rx="6"/>
+    <text class="label" x="853" y="83">Runner reads JSONL</text>
+    <text class="detail" x="853" y="102">from out (file exporter)</text>
+    <text class="note" x="24" y="140">With check_tcp_listener enabled, the runner also connects directly to each active and retired subject address.</text>
+  </g>
+
+  <g transform="translate(0 269)" aria-label="JSONL destination selection">
+    <path class="divider" d="M24 0h932"/>
+    <text class="kind" x="24" y="26">jsonl-file</text>
+    <text class="question" x="262" y="26">Which file receives the record?</text>
+    <rect class="boundary" x="259" y="37" width="452" height="82" rx="8"/>
+    <text class="boundary-label" x="271" y="55">df_engine / main</text>
+
+    <rect class="node" x="24" y="63" width="192" height="48" rx="6"/>
+    <text class="label" x="120" y="83">Runner syslog client</text>
+    <text class="detail" x="120" y="102">sends stage marker</text>
+    <path class="record" d="M218 87h57"/>
+    <rect class="node" x="280" y="63" width="178" height="48" rx="6"/>
+    <text class="label" x="369" y="83">Syslog receiver</text>
+    <text class="detail" x="369" y="102">input</text>
+    <path class="record" d="M460 87h34"/>
+    <rect class="subject" x="499" y="63" width="191" height="48" rx="6"/>
+    <text class="label" x="594" y="83">File exporter</text>
+    <text class="detail" x="594" y="102">subject</text>
+    <path class="record" d="M692 87h53"/>
+    <rect class="observation" x="751" y="63" width="205" height="48" rx="6"/>
+    <text class="label" x="853" y="83">Runner reads JSONL</text>
+    <text class="detail" x="853" y="102">compares destinations</text>
+    <text class="note" x="24" y="140">Only the selected destination (add, change, then main) contains the fresh marker when the runner checks.</text>
+  </g>
+
+  <g transform="translate(0 421)" aria-label="Outbound OTLP HTTP header">
+    <path class="divider" d="M24 0h932"/>
+    <text class="kind" x="24" y="26">otlp-http-header</text>
+    <text class="question" x="262" y="26">What header leaves the engine?</text>
+    <rect class="boundary" x="259" y="37" width="452" height="126" rx="8"/>
+    <text class="boundary-label" x="271" y="55">df_engine / main</text>
+    <rect class="subject" x="499" y="45" width="191" height="43" rx="6"/>
+    <text class="label" x="594" y="63">API key extension</text>
+    <text class="detail" x="594" y="81">subject</text>
+    <path class="binding" d="M594 90v14"/>
+
+    <rect class="node" x="24" y="108" width="192" height="47" rx="6"/>
+    <text class="label" x="120" y="128">Runner syslog client</text>
+    <text class="detail" x="120" y="147">sends stage marker</text>
+    <path class="record" d="M218 131h57"/>
+    <rect class="node" x="280" y="108" width="178" height="47" rx="6"/>
+    <text class="label" x="369" y="128">Syslog receiver</text>
+    <text class="detail" x="369" y="147">input</text>
+    <path class="record" d="M460 131h34"/>
+    <rect class="node" x="499" y="108" width="191" height="47" rx="6"/>
+    <text class="label" x="594" y="128">OTLP HTTP exporter</text>
+    <text class="detail" x="594" y="147">out</text>
+    <path class="record" d="M692 131h53"/>
+    <rect class="observation" x="751" y="108" width="205" height="47" rx="6"/>
+    <text class="label" x="853" y="128">Runner captures POST</text>
+    <text class="detail" x="853" y="147">reads header on /v1/logs</text>
+    <text class="note" x="24" y="186">The marked POST carries x-test-key set to add, then change. After removal, it arrives without the header.</text>
+  </g>
+
+  <g transform="translate(0 621)" aria-label="Inbound OTLP authorization">
+    <path class="divider" d="M24 0h932"/>
+    <text class="kind" x="24" y="26">otlp-authorization</text>
+    <text class="question" x="262" y="26">Which requests can enter the engine?</text>
+    <rect class="boundary" x="259" y="37" width="452" height="126" rx="8"/>
+    <text class="boundary-label" x="678" y="55" text-anchor="end">df_engine / main</text>
+    <rect class="subject" x="274" y="45" width="190" height="43" rx="6"/>
+    <text class="label" x="369" y="63">Token authorizer</text>
+    <text class="detail" x="369" y="81">subject</text>
+    <path class="binding" d="M369 90v14"/>
+
+    <rect class="observation" x="24" y="108" width="192" height="47" rx="6"/>
+    <text class="label" x="120" y="128">Runner OTLP client</text>
+    <text class="detail" x="120" y="147">reads HTTP status</text>
+    <path class="record" d="M218 131h57"/>
+    <rect class="node" x="280" y="108" width="178" height="47" rx="6"/>
+    <text class="label" x="369" y="128">OTLP receiver</text>
+    <text class="detail" x="369" y="147">feed</text>
+    <path class="record" d="M460 131h34"/>
+    <rect class="node" x="499" y="108" width="191" height="47" rx="6"/>
+    <text class="label" x="594" y="128">File exporter</text>
+    <text class="detail" x="594" y="147">out</text>
+    <path class="record" d="M692 131h53"/>
+    <rect class="observation" x="751" y="108" width="205" height="47" rx="6"/>
+    <text class="label" x="853" y="128">Runner reads JSONL</text>
+    <text class="detail" x="853" y="147">accepted marker delivered</text>
+    <text class="note" x="24" y="186">A wrong token gets 401 or 403. A valid token delivers the marker. After removal, a request without a token delivers it.</text>
+  </g>
+</svg>
