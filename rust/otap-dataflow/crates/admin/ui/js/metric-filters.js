@@ -52,7 +52,6 @@ export function aggregateMetricSets(metricSets) {
     const mergedAttrs = { ...attrs };
     delete mergedAttrs["core.id"];
     delete mergedAttrs["numa_node.id"];
-    delete mergedAttrs["numa.node.id"];
     delete mergedAttrs["thread.id"];
     const attrEntries = Object.entries(mergedAttrs).sort(([a], [b]) =>
       a.localeCompare(b)

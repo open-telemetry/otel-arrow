@@ -282,6 +282,12 @@ impl EntityTelemetryHandle {
         self.state.borrow_mut().extra_entity_keys.push(entity_key);
     }
 
+    /// Returns the entities that are released with this handle, besides its own.
+    #[cfg(test)]
+    pub(crate) fn extra_entities(&self) -> Vec<EntityKey> {
+        self.state.borrow().extra_entity_keys.clone()
+    }
+
     /// Unregister tracked metric sets, extra entities, and the entity itself.
     /// Idempotent.
     pub(crate) fn cleanup(&self) {
@@ -307,6 +313,7 @@ impl EntityTelemetryHandle {
 
 /// RAII guard that cleans up an `EntityTelemetryHandle` on drop. Scope-agnostic.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct EntityTelemetryGuard {
     handle: EntityTelemetryHandle,
 }
@@ -329,36 +336,23 @@ impl Drop for EntityTelemetryGuard {
 
 /// Owning telemetry handle for a single extension variant instance.
 ///
-/// Metric sets registered through this handle are associated with the extension's
-/// entity and tracked so dropping the handle (on factory failure, unconsumed
-/// pruning, or extension shutdown after terminal metrics handoff) unregisters
-/// both every metric set and the extension entity.
+/// Metric sets registered through this handle belong to the extension's entity. They are
+/// released together with it, on a failed build or after the extension has stopped and
+/// its final metrics were handed over.
+#[derive(Debug)]
 pub struct ExtensionTelemetryHandle {
-    variant: crate::extension::wrapper::ExtensionVariant,
-    guard: Option<EntityTelemetryGuard>,
+    guard: EntityTelemetryGuard,
 }
 
 impl ExtensionTelemetryHandle {
-    pub(crate) const fn new(
-        variant: crate::extension::wrapper::ExtensionVariant,
-        guard: EntityTelemetryGuard,
-    ) -> Self {
-        Self {
-            variant,
-            guard: Some(guard),
-        }
-    }
-
-    fn guard(&self) -> &EntityTelemetryGuard {
-        self.guard
-            .as_ref()
-            .expect("ExtensionTelemetryHandle guard is present until consumed")
+    pub(crate) const fn new(guard: EntityTelemetryGuard) -> Self {
+        Self { guard }
     }
 
     /// Returns the entity key owned by this extension telemetry handle.
     #[must_use]
     pub fn entity_key(&self) -> EntityKey {
-        self.guard().handle().entity_key()
+        self.guard.handle().entity_key()
     }
 
     /// Registers a metric set on this extension entity and tracks it for cleanup.
@@ -366,7 +360,7 @@ impl ExtensionTelemetryHandle {
     pub fn register_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
     ) -> MetricSet<T> {
-        self.guard().handle().register_metric_set::<T>()
+        self.guard.handle().register_metric_set::<T>()
     }
 
     /// Registers a registration-attributed metric set on this extension entity
@@ -378,7 +372,7 @@ impl ExtensionTelemetryHandle {
         &self,
         registration_attrs: &T::RegistrationAttributes,
     ) -> MetricSet<T> {
-        let handle = self.guard().handle();
+        let handle = self.guard.handle();
         handle.register_registration_metric_set_for_entity::<T>(
             handle.entity_key(),
             registration_attrs,
@@ -391,7 +385,7 @@ impl ExtensionTelemetryHandle {
     pub fn register_measurement_metric_set<T: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<T> {
-        let handle = self.guard().handle();
+        let handle = self.guard.handle();
         handle.register_measurement_metric_set_for_entity::<T>(handle.entity_key())
     }
 
@@ -404,24 +398,15 @@ impl ExtensionTelemetryHandle {
         &self,
         registration_attrs: &T::RegistrationAttributes,
     ) -> MeasurementMetricSet<T> {
-        let handle = self.guard().handle();
+        let handle = self.guard.handle();
         handle.register_registration_and_measurement_metric_set_for_entity::<T>(
             handle.entity_key(),
             registration_attrs,
         )
     }
 
-    pub(crate) fn into_guard(
-        mut self,
-    ) -> (
-        crate::extension::wrapper::ExtensionVariant,
-        EntityTelemetryGuard,
-    ) {
-        let guard = self
-            .guard
-            .take()
-            .expect("ExtensionTelemetryHandle guard is present until consumed");
-        (self.variant, guard)
+    pub(crate) fn into_guard(self) -> EntityTelemetryGuard {
+        self.guard
     }
 }
 
@@ -810,7 +795,7 @@ mod tests {
         let mut pipeline_ctx =
             controller_ctx.pipeline_context_with("group".into(), "pipe".into(), 0, 1, 0);
         let _instance = crate::testing::register_test_instance(&mut pipeline_ctx);
-        let ext_ctx = pipeline_ctx.extension_context();
+        let ext_ctx = pipeline_ctx.extension_host_context();
 
         let baseline_entities = registry.entity_count();
         let baseline_metric_sets = registry.metric_set_count();
@@ -823,6 +808,7 @@ mod tests {
 
         let extra_entity = ext_ctx.register_control_channel_entity(
             "idem",
+            entity_key,
             ChannelMode::Local,
             ChannelImplementation::Internal,
         );

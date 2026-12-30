@@ -175,14 +175,14 @@ def fetch(url):
 
 
 # Attributes that differ between the cores of one pipeline instance.
-_CORE_ATTRS = ("core.id", "numa_node.id", "numa.node.id")
+_CORE_ATTRS = ("core.id", "numa_node.id")
 
 # Attributes that name the entity of a metric set in its section header.
 _ID_ATTRS = (
     "node.id",
     "channel.id",
     "flow.id",
-    "extension.id",
+    "pipeline_extension.id",
     "controller_extension.id",
 )
 
@@ -367,9 +367,7 @@ def _print_section(grp, prev, key, show_pc):
     # -- header -- show the entity's id (or metric-set name) plus core count
     entity_id = next((attrs[k] for k in _ID_ATTRS if attrs.get(k)), "")
     hdr = f"{name}  [{entity_id}]" if entity_id else name
-    generation = attrs.get("pipeline_instance.deployment_generation") or attrs.get(
-        "deployment.generation"
-    )
+    generation = attrs.get("pipeline_instance.deployment_generation")
     if generation:
         hdr += f"  (generation {generation})"
     if nc > 1:

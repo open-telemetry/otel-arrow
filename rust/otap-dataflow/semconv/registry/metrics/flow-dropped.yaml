@@ -7,6 +7,8 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: node.id
+    requirement_level: recommended
   - ref: signal
     requirement_level: recommended
   entity_associations:

@@ -235,10 +235,9 @@ Flow metrics use the `flow.input`, `flow.output`, `flow.compute`, and
 | Attribute | Meaning |
 | --- | --- |
 | `flow.id` | The configured `id`. |
-| `flow.node.start` | The configured start processor. |
-| `flow.node.end` | The configured end processor. |
+| `flow.start_node` | The configured start processor. |
+| `flow.end_node` | The configured end processor. |
 | `flow.purpose` | The configured `purpose`, or an empty value when omitted. |
-| `flow.node.decision` | The decision processor that emitted `dropped.items`, or an empty value for other flow metrics. |
 
 `flow.purpose` lets OpenTelemetry Views select a specific kind of flow when
 multiple flows use the shared directional scopes. For example, a view can
@@ -268,11 +267,14 @@ item, does not increment any `flow.output` metric. It still records
 | `compute_duration` | `flow.compute.duration` | Histogram of aggregate processor compute duration in the range, in seconds. |
 | `dropped_items` | `flow.dropped.items` | Signal items a decision processor in the range chose to drop. |
 
-For a linear flow, the sum of `flow.dropped.items` across
-`flow.node.decision` equals `flow.input.items - flow.output.items`. There is no
-per-decision-node kept metric: counts that survive one decision can reach a
-later decision, so per-node kept counts are not additive. Use the flow's
-`flow.output.items` as the flow-wide surviving count.
+`flow.dropped.items` also has a `node.id` data-point attribute, which names the
+decision processor that dropped the items.
+
+For a linear flow, the sum of `flow.dropped.items` across `node.id` equals
+`flow.input.items - flow.output.items`. There is no per-decision-node kept
+metric: counts that survive one decision can reach a later decision, so per-node
+kept counts are not additive. Use the flow's `flow.output.items` as the
+flow-wide surviving count.
 
 See
 [`trafficgen-node-metrics.yaml`](../configs/trafficgen-node-metrics.yaml)

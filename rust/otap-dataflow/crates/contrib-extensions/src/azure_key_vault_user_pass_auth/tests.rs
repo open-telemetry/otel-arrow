@@ -449,11 +449,11 @@ fn engine_readiness_gate_bounds_startup_and_drains_acquisition() {
                 .shared::<AzureKeyVaultUserPassAuthExtension>(provider.clone())
                 .build()
                 .unwrap();
-            let (context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+            let (mut context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
             let outcome = otel_arrow_dfe_engine::testing::test_extension_readiness(
                 bundle.take_shared().unwrap(),
                 &rt,
-                &context,
+                &mut context,
             )
             .await;
             assert_eq!(outcome.is_ok(), succeeds);

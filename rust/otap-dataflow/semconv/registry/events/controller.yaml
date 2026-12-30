@@ -631,7 +631,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -654,7 +654,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -675,7 +675,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -696,7 +696,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -717,7 +717,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -742,7 +742,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -765,7 +765,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -783,7 +783,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -804,7 +804,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -825,7 +825,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -843,7 +843,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -866,7 +866,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -887,7 +887,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -905,7 +905,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -923,7 +923,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -941,7 +941,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -959,7 +959,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -984,7 +984,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1005,7 +1005,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1026,7 +1026,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1044,7 +1044,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1065,7 +1065,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1086,7 +1086,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1104,7 +1104,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1125,7 +1125,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1143,7 +1143,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1164,7 +1164,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1187,7 +1187,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1205,7 +1205,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.extension
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp

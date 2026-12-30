@@ -236,13 +236,11 @@ attributes that earlier versions used.
 | --- | --- | --- |
 | Process / engine | `engine` | none; process identity is on `target_info` |
 | Controller extension | `controller_extension` | `controller_extension.id` |
-| Worker core | `controller.attrs` | `core.id`, `numa.node.id` |
 | Pipeline instance and its Tokio runtime | `pipeline_instance`, `runtime` | `pipeline_group.id`, `pipeline.id`, `pipeline.uid`, `pipeline_instance.deployment_generation`, `core.id`, `numa_node.id` |
-| Pipeline scope of extensions and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
 | Node instance | `node` | `node.id`, `node.urn`, `node.kind`, plus `pipeline_instance` and an optional `custom` map |
 | Channel | `channel` | `channel.id`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, plus `pipeline_instance` |
-| Extension instance | `extension.attrs` | `extension.id`, `extension.variant`, `scope.kind`, plus `pipeline.attrs` |
-| Processor flow range | `flow.attrs` | `flow.id`, `flow.node.start`, `flow.node.end`, `flow.purpose`, `flow.node.decision`, plus `pipeline.attrs` |
+| Pipeline extension | `pipeline_extension` | `pipeline_extension.id`, `pipeline_extension.variant`, plus `pipeline_instance` |
+| Processor flow range | `flow` | `flow.id`, `flow.start_node`, `flow.end_node`, `flow.purpose`, plus `pipeline_instance` |
 
 ## Metrics reference
 
@@ -378,7 +376,7 @@ for node boundary and flow semantics.
 | `channel.sender` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `outcome` | Completed immediate control-message send attempts. |
 | `channel.sender` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `node.id`, `port.id`, `signal`, `outcome` | Completed immediate PData send attempts. |
 | `flow.compute` | `duration` | `duration_seconds_{min,max,sum,count}` | `Mmsc` / `HistogramNormal` / `HistogramDetailed` | `s` | `signal` | Aggregate processor compute duration across the flow range. |
-| `flow.dropped` | `items` | `items_total` | `Counter<u64>` | `{item}` | `signal` | Signal items dropped by a decision processor in the flow range. |
+| `flow.dropped` | `items` | `items_total` | `Counter<u64>` | `{item}` | `node.id`, `signal` | Signal items dropped by a decision processor in the flow range. |
 | `flow.input` | `items` | `items_total` | `Counter<u64>` | `{item}` | `signal` | Signal items entering the flow range. |
 | `flow.input` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `signal` | PData messages entering the flow range. |
 | `flow.input` | `size` | `size_bytes_total` | `Counter<u64>` | `By` | `signal` | Logical payload bytes entering the flow range. |

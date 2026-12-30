@@ -6266,7 +6266,7 @@ mod tests {
     #[attribute_set(scope, name = "test.line_protocol.scope")]
     #[derive(Debug, Clone)]
     struct LineProtocolAuthScopeAttributes {
-        #[attribute_key = "extension.id"]
+        #[attribute_key = "pipeline_extension.id"]
         extension_id: String,
     }
 
@@ -6364,8 +6364,8 @@ mod tests {
 
             for line in [success_line, failure_line] {
                 assert!(
-                    line.contains("extension.id=primary_auth"),
-                    "missing extension.id scope tag on line:\n{line}"
+                    line.contains("pipeline_extension.id=primary_auth"),
+                    "missing pipeline_extension.id scope tag on line:\n{line}"
                 );
                 assert!(
                     line.contains("extension.type=urn:otel:extension:test_auth"),

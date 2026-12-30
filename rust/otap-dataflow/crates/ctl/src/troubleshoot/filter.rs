@@ -122,11 +122,7 @@ fn log_matches(entry: &telemetry::LogEntry, filters: &LogFilters) -> bool {
     if !context_attr_matches(
         &entry.contexts,
         &filters.pipeline_group_id,
-        &[
-            "pipeline_group.id",
-            "pipeline.group.id",
-            "pipeline_group_id",
-        ],
+        &["pipeline_group.id", "pipeline_group_id"],
     ) {
         return false;
     }
@@ -234,11 +230,7 @@ fn metric_set_matches(
     if !attribute_matches(
         attributes,
         &filters.pipeline_group_id,
-        &[
-            "pipeline_group.id",
-            "pipeline.group.id",
-            "pipeline_group_id",
-        ],
+        &["pipeline_group.id", "pipeline_group_id"],
     ) {
         return false;
     }
@@ -259,8 +251,8 @@ fn metric_set_matches(
     true
 }
 
-/// Channel metrics name the node on the data point, not on the metric set. A control
-/// channel names its node only in its id, `node:<node>:control`.
+/// Channel and flow metrics name the node on the data point, not on the metric set. A
+/// control channel names its node only in its id, `node:<node>:control`.
 fn node_matches(
     set_attributes: &BTreeMap<String, telemetry::AttributeValue>,
     data_point_attributes: &BTreeMap<String, telemetry::AttributeValue>,

@@ -22,7 +22,7 @@ use crate::channel_metrics::{
     ControlChannelMetricSets, ExtensionChannelAttributes, LocalChannelQueueDepth,
     SharedChannelQueueDepth, node_control_channel_id,
 };
-use crate::context::{ExtensionContext, PipelineContext};
+use crate::context::{ExtensionHostContext, PipelineContext};
 use crate::entity_context::{EntityTelemetryHandle, current_node_telemetry_handle};
 use crate::local::message::{LocalReceiver, LocalSender};
 use crate::shared::message::{SharedReceiver, SharedSender};
@@ -241,7 +241,7 @@ pub(crate) fn wrap_extension_control_channel_metrics<M, Msg>(
     extension_id: Cow<'static, str>,
     variant: crate::extension::wrapper::ExtensionVariant,
     entity_handle: &EntityTelemetryHandle,
-    ext_ctx: &ExtensionContext,
+    ext_ctx: &ExtensionHostContext,
     channel_metrics: &mut ChannelMetricsRegistry,
     channel_metrics_enabled: bool,
     capacity: u64,
@@ -260,6 +260,7 @@ where
         || {
             let key = ext_ctx.register_control_channel_entity(
                 extension_id.as_ref(),
+                entity_handle.entity_key(),
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
             );

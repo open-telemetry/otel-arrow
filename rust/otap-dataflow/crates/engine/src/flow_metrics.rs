@@ -18,7 +18,6 @@
 //! Receivers and exporters do not measure flow duration. Excluding suspension
 //! requires an engine-wide timing change rather than a codec-specific adjustment.
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -33,8 +32,9 @@ use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot}
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
-use crate::attributes::PipelineAttributeSet;
 use crate::context::PipelineContext;
+use crate::entities::Flow;
+use crate::entity_context::{EntityTelemetryGuard, EntityTelemetryHandle};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::policy::{DistributionTier, FlowMetric, TelemetryPolicy};
 
@@ -250,7 +250,11 @@ pub struct FlowOutputSizeMetrics {
 }
 
 /// Dropped signal metric set emitted by a decision node within a flow range.
-#[metric_set(name = "flow.dropped", measurement_attributes = SignalAttributes)]
+#[metric_set(
+    name = "flow.dropped",
+    registration_attributes = FlowDecisionAttributes,
+    measurement_attributes = SignalAttributes
+)]
 #[derive(Debug, Default, Clone)]
 pub struct FlowDroppedItemsMetrics {
     /// Number of signal items (log records, spans, or metric data points) a
@@ -259,44 +263,18 @@ pub struct FlowDroppedItemsMetrics {
     pub items: Counter<u64>,
 }
 
-/// Entity attributes that scope a flow metric set.
-#[attribute_set(scope, name = "flow.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct FlowAttributeSet {
-    /// User-given flow identifier.
-    #[attribute_key = "flow.id"]
-    pub flow_id: Cow<'static, str>,
-    /// Name of the processor node where the measurement begins.
-    #[attribute_key = "flow.node.start"]
-    pub start_node: Cow<'static, str>,
-    /// Name of the processor node where the measurement ends.
-    #[attribute_key = "flow.node.end"]
-    pub end_node: Cow<'static, str>,
-    /// Per-flow purpose differentiator (e.g. `filter`, `transform`). Always
-    /// emitted as the `flow.purpose` scope attribute; carries an empty value
-    /// when the flow declares no purpose. Lets OTel View selectors target
-    /// distinct flavors of processor work while all flows share the single
-    /// `flow` scope.
-    #[attribute_key = "flow.purpose"]
-    pub purpose: Cow<'static, str>,
-    /// Name of the decision node that recorded `dropped.items`. Always
-    /// emitted as the `flow.node.decision` scope attribute; carries an empty
-    /// value for the flow's input/output/duration entity (which is not
-    /// attributed to a specific decision node). Lets a single flow contain
-    /// multiple decision nodes without conflation.
-    ///
-    /// `dropped.items` aggregates correctly across this attribute: drops at
-    /// different decision nodes are disjoint (a dropped item never reaches a
-    /// later node), so the sum equals the flow's total removed =
-    /// `flow.input.items - flow.output.items`. There is deliberately no
-    /// per-node "kept" metric: a survivor count is non-additive across series
-    /// nodes (nested subsets double-count) and undefined under fan-out, and the
-    /// flow-wide kept count is simply `output.items`.
-    #[attribute_key = "flow.node.decision"]
-    pub decision: Cow<'static, str>,
-    /// Pipeline attributes.
-    #[compose]
-    pub pipeline_attrs: PipelineAttributeSet,
+/// The decision node that dropped the items of a flow.
+///
+/// `flow.dropped.items` adds up across decision nodes: a dropped item never reaches a
+/// later node, so in a linear flow the sum equals `flow.input.items - flow.output.items`.
+/// There is deliberately no "kept" metric per node. Survivor counts of consecutive nodes
+/// overlap, and the count for the whole flow is `flow.output.items`.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct FlowDecisionAttributes {
+    /// Id of the decision node.
+    #[attribute_key = "node.id"]
+    pub node_id: String,
 }
 
 /// Index of a flow_metric within the pipeline's flow_metric table.
@@ -367,22 +345,34 @@ pub(crate) struct PipelineFlowMetricState {
     pub start_nodes: HashMap<usize, usize>,
     /// Decision-node candidates keyed by node index. A processor at one of
     /// these indices that declares the drop capability records
-    /// `dropped.items` attributed to itself via `flow.node.decision`.
+    /// `dropped.items` with its own `node.id`.
     /// Populated only for flows that enable the dropped metric, for every
     /// processor node within the flow's active range (start..=end).
     pub decision_candidates: HashMap<usize, DecisionCandidate>,
+    /// Owns the flow entities with their metric sets, including those that
+    /// [`DecisionCandidate::register`] adds, and releases them on drop.
+    pub flows: Vec<EntityTelemetryGuard>,
 }
 
 /// A node that may record `dropped.items` for a flow.
-///
-/// Carries the flow's base attribute set (with an empty `flow.node.decision`)
-/// so the runtime can register a per-node decision entity by filling in the
-/// deciding node's name.
 #[derive(Clone)]
 pub(crate) struct DecisionCandidate {
-    /// Flow attribute set with an empty `decision` field; the runtime fills in
-    /// the deciding node's name before registering the per-node entity.
-    pub attrs: FlowAttributeSet,
+    flow_id: String,
+    flow: EntityTelemetryHandle,
+}
+
+impl DecisionCandidate {
+    /// Registers `dropped.items` of the flow for the decision node `node_id`.
+    pub(crate) fn register(&self, node_id: &str) -> MeasurementMetricSet<FlowDroppedItemsMetrics> {
+        FlowDroppedItemsMetrics::register(
+            &self
+                .flow
+                .metric_set_registrar_for_entity(self.flow.entity_key()),
+            &FlowDecisionAttributes {
+                node_id: node_id.to_owned(),
+            },
+        )
+    }
 }
 
 /// Start-side measurements for a node that begins a flow_metric range.
@@ -601,7 +591,7 @@ pub(crate) fn build_flow_metric_state(
     let mut start_nodes: HashMap<usize, usize> = HashMap::new();
     let mut decision_candidates: HashMap<usize, DecisionCandidate> = HashMap::new();
 
-    let pipeline_attrs = pipeline_context.pipeline_attribute_set();
+    let mut flows = Vec::with_capacity(telemetry_policy.flow_metrics.len());
     let adjacency = build_adjacency(pipeline_connections);
 
     // Collect resolved (start, end, name) triples for the graph-based
@@ -641,38 +631,30 @@ pub(crate) fn build_flow_metric_state(
             )));
         }
 
-        let attrs = FlowAttributeSet {
-            flow_id: Cow::Owned(flow_config.id.clone()),
-            start_node: Cow::Owned(flow_config.bounds.start_node.clone()),
-            end_node: Cow::Owned(flow_config.bounds.end_node.clone()),
-            purpose: flow_config
-                .purpose
-                .clone()
-                .map_or(Cow::Borrowed(""), Cow::Owned),
-            decision: Cow::Borrowed(""),
-            pipeline_attrs: pipeline_attrs.clone(),
-        };
-
-        let entity_key = pipeline_context
-            .metrics_registry()
-            .register_entity(attrs.clone());
-        let input_message_metric = flow_config.has(FlowMetric::InputMessages).then(|| {
-            FlowInputMessageMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
-        let input_items_metric = flow_config.has(FlowMetric::InputItems).then(|| {
-            FlowInputItemsMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
-        let input_size_metric = flow_config.has(FlowMetric::InputSize).then(|| {
-            FlowInputSizeMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
+        let registry = pipeline_context.metrics_registry();
+        let entity_key = registry.register_typed_entity(
+            Flow {
+                id: flow_config.id.clone(),
+                start_node: flow_config.bounds.start_node.clone(),
+                end_node: flow_config.bounds.end_node.clone(),
+                purpose: flow_config.purpose.clone().unwrap_or_default(),
+                pipeline_instance: pipeline_context.instance_entities().instance,
+            },
+            &[],
+        );
+        let flow = EntityTelemetryHandle::new(registry, entity_key);
+        flows.push(EntityTelemetryGuard::new(flow.clone()));
+        let registrar = flow.metric_set_registrar_for_entity(entity_key);
+        let input_message_metric = flow_config
+            .has(FlowMetric::InputMessages)
+            .then(|| FlowInputMessageMetrics::register(&registrar));
+        let input_items_metric = flow_config
+            .has(FlowMetric::InputItems)
+            .then(|| FlowInputItemsMetrics::register(&registrar));
+        let input_size_metric = flow_config
+            .has(FlowMetric::InputSize)
+            .then(|| FlowInputSizeMetrics::register(&registrar));
         let duration_metric = if flow_config.has(FlowMetric::ComputeDuration) {
-            let registrar = pipeline_context.metric_set_registrar_for_entity(entity_key);
             Some(match flow_config.duration_distribution {
                 DistributionTier::Basic => {
                     FlowDurationMetricSet::Basic(FlowDurationBasicMetrics::register(&registrar))
@@ -687,21 +669,15 @@ pub(crate) fn build_flow_metric_state(
         } else {
             None
         };
-        let output_message_metric = flow_config.has(FlowMetric::OutputMessages).then(|| {
-            FlowOutputMessageMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
-        let output_items_metric = flow_config.has(FlowMetric::OutputItems).then(|| {
-            FlowOutputItemsMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
-        let output_size_metric = flow_config.has(FlowMetric::OutputSize).then(|| {
-            FlowOutputSizeMetrics::register(
-                &pipeline_context.metric_set_registrar_for_entity(entity_key),
-            )
-        });
+        let output_message_metric = flow_config
+            .has(FlowMetric::OutputMessages)
+            .then(|| FlowOutputMessageMetrics::register(&registrar));
+        let output_items_metric = flow_config
+            .has(FlowMetric::OutputItems)
+            .then(|| FlowOutputItemsMetrics::register(&registrar));
+        let output_size_metric = flow_config
+            .has(FlowMetric::OutputSize)
+            .then(|| FlowOutputSizeMetrics::register(&registrar));
 
         // Register drop decision candidates for every processor node
         // within this flow's active range (inclusive of start and end). A
@@ -726,13 +702,14 @@ pub(crate) fn build_flow_metric_state(
                                 .iter()
                                 .find(|&(_, &idx)| idx == node_idx)
                                 .map_or("<unknown>", |(name, _)| name.as_str()),
-                            existing.attrs.flow_id,
+                            existing.flow_id,
                         )));
                     }
                     let _ = decision_candidates.insert(
                         node_idx,
                         DecisionCandidate {
-                            attrs: attrs.clone(),
+                            flow_id: flow_config.id.clone(),
+                            flow: flow.clone(),
                         },
                     );
                 }
@@ -767,6 +744,7 @@ pub(crate) fn build_flow_metric_state(
         end_nodes,
         start_nodes,
         decision_candidates,
+        flows,
     })
 }
 
@@ -891,6 +869,7 @@ impl PipelineFlowMetricState {
             end_nodes: HashMap::new(),
             start_nodes: HashMap::new(),
             decision_candidates: HashMap::new(),
+            flows: Vec::new(),
         }
     }
 
@@ -968,10 +947,13 @@ impl FlowDurationMeasurement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::test_pipeline_ctx;
-    use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
+    use crate::entities::InstanceOwner;
+    use crate::testing::{register_test_flow, register_test_instance, test_pipeline_ctx};
+    use otel_arrow_dfe_telemetry::attributes::AttributeValue;
     use otel_arrow_dfe_telemetry::descriptor::Instrument;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+    use std::collections::BTreeMap;
 
     fn duration_instrument(metrics: &FlowDurationMetricSet) -> Instrument {
         let attrs = SignalAttributes {
@@ -991,10 +973,8 @@ mod tests {
     }
 
     fn one_flow_metric_state(tier: DistributionTier) -> PipelineFlowMetricState {
-        let (ctx, _) = test_pipeline_ctx();
-        let entity_key = ctx
-            .metrics_registry()
-            .register_entity(FlowAttributeSet::default());
+        let (mut ctx, _) = test_pipeline_ctx();
+        let entity_key = register_test_flow(&mut ctx);
         let registrar = ctx.metric_set_registrar_for_entity(entity_key);
         let input_items_metric = FlowInputItemsMetrics::register(&registrar);
         let duration_metric = match tier {
@@ -1020,6 +1000,7 @@ mod tests {
             end_nodes: HashMap::from([(2, 0)]),
             start_nodes: HashMap::from([(0, 0)]),
             decision_candidates: HashMap::new(),
+            flows: Vec::new(),
         }
     }
 
@@ -1214,6 +1195,12 @@ mod tests {
         FlowBounds, FlowMetric, FlowMetricConfig, TelemetryPolicy,
     };
 
+    fn instance_ctx() -> (PipelineContext, InstanceOwner) {
+        let (mut ctx, _) = test_pipeline_ctx();
+        let instance = register_test_instance(&mut ctx);
+        (ctx, instance)
+    }
+
     fn policy_with(flow_metrics: Vec<FlowMetricConfig>) -> TelemetryPolicy {
         TelemetryPolicy {
             flow_metrics,
@@ -1289,7 +1276,7 @@ mod tests {
 
     #[test]
     fn valid_flow_metric_is_registered() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         // Shared processors are accepted because the caller in runtime_pipeline
         // includes them in `processor_indices`; this validator is kind-agnostic.
         let (names, procs) = test_maps(&["a", "b", "c"], &[]);
@@ -1306,7 +1293,7 @@ mod tests {
 
     #[test]
     fn duration_only_registers_only_duration_metric_set() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b"], &[]);
         let edges = test_edges(&[("a", "b")], &names);
         let mut flow = sw("duration_only", "a", "b");
@@ -1334,7 +1321,7 @@ mod tests {
             (DistributionTier::Normal, Instrument::ExponentialHistogram),
             (DistributionTier::Detailed, Instrument::ExponentialHistogram),
         ] {
-            let (ctx, _) = test_pipeline_ctx();
+            let (ctx, _instance) = instance_ctx();
             let (names, procs) = test_maps(&["a", "b"], &[]);
             let edges = test_edges(&[("a", "b")], &names);
             let mut flow = sw("duration", "a", "b");
@@ -1357,7 +1344,8 @@ mod tests {
     /// Guarantees: Existing flow attributes keep their `flow.compute.duration` streams in distinct scope identities.
     #[test]
     fn mixed_duration_types_have_distinct_flow_scopes() {
-        let (ctx, registry) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
+        let registry = ctx.metrics_registry();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("c", "d")], &names);
         let mut basic = sw("basic_flow", "a", "b");
@@ -1411,7 +1399,7 @@ mod tests {
     /// Guarantees: No duration metric set or accumulator is allocated when compute duration is disabled.
     #[test]
     fn duration_distribution_does_not_allocate_when_duration_is_disabled() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b"], &[]);
         let edges = test_edges(&[("a", "b")], &names);
         let mut flow = sw("items", "a", "b");
@@ -1426,7 +1414,7 @@ mod tests {
 
     #[test]
     fn dropped_registers_decision_candidates_for_range_processors() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c")], &names);
         let mut flow = sw("decisions", "a", "c");
@@ -1443,14 +1431,14 @@ mod tests {
                 .decision_candidates
                 .get(&idx)
                 .expect("each range node should be a candidate");
-            assert!(candidate.attrs.decision.is_empty());
+            assert_eq!(candidate.flow_id, "decisions");
         }
         assert!(state.is_active());
     }
 
     #[test]
     fn no_dropped_means_no_decision_candidates() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b"], &[]);
         let edges = test_edges(&[("a", "b")], &names);
         let mut flow = sw("duration_only", "a", "b");
@@ -1465,7 +1453,7 @@ mod tests {
 
     #[test]
     fn single_node_flow_is_supported() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["solo"], &[]);
         let mut flow = sw("single", "solo", "solo");
         flow.metrics = Some(vec![FlowMetric::DroppedItems]);
@@ -1480,7 +1468,7 @@ mod tests {
 
     #[test]
     fn shared_interior_decision_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         // Fan-in/merge topology: two ranges meet at interior node `m`.
         // a -> m -> b  and  c -> m -> d. Neither range contains the other's
         // start node, so the interleave check passes -- but both ranges include
@@ -1501,7 +1489,7 @@ mod tests {
 
     #[test]
     fn unknown_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b"], &[]);
         let policy = policy_with(vec![sw("sw1", "a", "missing")]);
 
@@ -1514,7 +1502,7 @@ mod tests {
 
     #[test]
     fn non_processor_start_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["recv", "proc1", "proc2"], &["recv"]);
         let policy = policy_with(vec![sw("sw1", "recv", "proc2")]);
 
@@ -1527,7 +1515,7 @@ mod tests {
 
     #[test]
     fn non_processor_end_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["proc1", "proc2", "exp"], &["exp"]);
         let policy = policy_with(vec![sw("sw1", "proc1", "exp")]);
 
@@ -1540,7 +1528,7 @@ mod tests {
 
     #[test]
     fn shared_start_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         // Two flow_metrics share "a" as start node.
         let policy = policy_with(vec![sw("sw1", "a", "b"), sw("sw2", "a", "d")]);
@@ -1554,7 +1542,7 @@ mod tests {
 
     #[test]
     fn shared_end_node_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         // Two flow_metrics share "d" as stop node.
         let policy = policy_with(vec![sw("sw1", "a", "d"), sw("sw2", "c", "d")]);
@@ -1568,7 +1556,7 @@ mod tests {
 
     #[test]
     fn stop_of_one_is_start_of_another_is_rejected() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c"], &[]);
         let policy = policy_with(vec![sw("sw1", "a", "b"), sw("sw2", "b", "c")]);
 
@@ -1581,7 +1569,7 @@ mod tests {
 
     #[test]
     fn disjoint_flow_metrics_are_both_registered() {
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         // Non-overlapping: a->b and c->d.
         let policy = policy_with(vec![sw("sw1", "a", "b"), sw("sw2", "c", "d")]);
@@ -1604,7 +1592,7 @@ mod tests {
         // Toplogy: a -> b -> c -> d
         // Flow metrics: a->c and b->d
         // Vanilla interleaving on linear path. Should fail validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c"), ("c", "d")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "c"), sw("sw2", "b", "d")]);
@@ -1621,7 +1609,7 @@ mod tests {
         // Toplogy: a -> b -> c -> d
         // Flow metrics: a->c and b->d
         // Vanilla interleaving on linear path, but with reverse declaration order. Should fail validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c"), ("c", "d")], &names);
         let policy = policy_with(vec![sw("sw1", "b", "d"), sw("sw2", "a", "c")]);
@@ -1638,7 +1626,7 @@ mod tests {
         // Topology: a -> b -> c -> d -> e -> f
         // Flow metrics: a->c and d->f
         // Fully disjoint. Should pass validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d", "e", "f"], &[]);
         let edges = test_edges(
             &[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")],
@@ -1657,7 +1645,7 @@ mod tests {
         // Topology: a -> b -> d, a -> c -> d, d -> e (Diamond pattern)
         // Flow metrics: a->d and b->e.
         // b is inside a->d's range, so these interleave. Should fail validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d", "e"], &[]);
         let edges = test_edges(
             &[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d"), ("d", "e")],
@@ -1677,7 +1665,7 @@ mod tests {
         // Topology: a -> b -> c, a -> d -> e
         // Flow metrics: b->c and d->e
         // Separate branches, should have no overlap. Should pass validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d", "e"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c"), ("a", "d"), ("d", "e")], &names);
         let policy = policy_with(vec![sw("sw1", "b", "c"), sw("sw2", "d", "e")]);
@@ -1693,7 +1681,7 @@ mod tests {
         // Topology: a -> b -> c -> d
         // Flow metrics: a->d and b->c
         // The single-accumulator design does not support nesting. Should fail validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c"), ("c", "d")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "d"), sw("sw2", "b", "c")]);
@@ -1710,7 +1698,7 @@ mod tests {
         // Topology: a -> b -> c
         // Flow metrics: a->b and b->c
         // Only one flow metric, so no interleaving possible. Should pass validation.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "c")]);
@@ -1761,7 +1749,7 @@ mod tests {
     fn unreachable_end_is_rejected() {
         // Topology: a -> b -> c (no edge to d)
         // Flow metric: a->d. d is not reachable from a.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "d")]);
@@ -1777,7 +1765,7 @@ mod tests {
     fn unreachable_end_on_separate_branch_is_rejected() {
         // Topology: a -> b, a -> c -> d
         // Flow metric: b->d. d is reachable from a (via c) but not from b.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("a", "c"), ("c", "d")], &names);
         let policy = policy_with(vec![sw("sw1", "b", "d")]);
@@ -1793,7 +1781,7 @@ mod tests {
     fn reverse_direction_is_rejected() {
         // Topology: a -> b -> c
         // Flow metric: c->a. Edges are forward-only; a is not reachable from c.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c")], &names);
         let policy = policy_with(vec![sw("sw1", "c", "a")]);
@@ -1809,7 +1797,7 @@ mod tests {
     fn adjacent_nodes_are_accepted() {
         // Topology: a -> b
         // Flow metric: a->b. Minimal reachable range (single direct edge).
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b"], &[]);
         let edges = test_edges(&[("a", "b")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "b")]);
@@ -1824,7 +1812,7 @@ mod tests {
     fn multi_hop_reachable_end_is_accepted() {
         // Topology: a -> b -> c -> d -> e
         // Flow metric: a->e. End is reachable via a long forward path.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d", "e"], &[]);
         let edges = test_edges(&[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "e")]);
@@ -1839,7 +1827,7 @@ mod tests {
     fn diamond_end_reachable_via_either_branch_is_accepted() {
         // Topology: a -> b -> d, a -> c -> d
         // Flow metric: a->d. End is reachable via two parallel paths.
-        let (ctx, _) = test_pipeline_ctx();
+        let (ctx, _instance) = instance_ctx();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
         let edges = test_edges(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")], &names);
         let policy = policy_with(vec![sw("sw1", "a", "d")]);
@@ -1850,42 +1838,190 @@ mod tests {
         assert_eq!(state.duration_metrics.len(), 1);
     }
 
+    /// Returns every flow metric set as `<name> <flow.id> <node.id>`, with the sum of its counters.
+    fn flow_series(registry: &TelemetryRegistryHandle) -> BTreeMap<String, u64> {
+        let mut series = BTreeMap::new();
+        registry.visit_current_metrics_with_item_attrs(
+            |descriptor, scope, attributes, metrics| {
+                let flow_id = scope
+                    .iter_attributes()
+                    .find(|(key, _)| *key == "flow.id")
+                    .map(|(_, value)| value.to_string_value())
+                    .expect("the scope has a flow.id");
+                let node_id = attributes
+                    .iter()
+                    .find(|(key, _)| *key == "node.id")
+                    .map_or("-", |(_, value)| *value);
+                let count: u64 = metrics
+                    .filter_map(|(_, value)| match value {
+                        MetricValue::U64(value) => Some(*value),
+                        _ => None,
+                    })
+                    .sum();
+                *series
+                    .entry(format!("{} {flow_id} {node_id}", descriptor.name))
+                    .or_default() += count;
+            },
+            true,
+        );
+        series
+    }
+
+    /// Scenario: two flows enable every kind of flow metric set. The first has a purpose and
+    /// two decision nodes, which drop different numbers of items. The second has one.
+    /// Guarantees: each flow is one entity of the instance that all of its sets belong to.
+    /// Only `flow.dropped` has a `node.id`, and it counts the drops of that node alone.
+    /// Dropping the state releases everything.
     #[test]
-    fn flow_attribute_set_exposes_purpose_scope_attribute() {
-        // Descriptor must declare the `flow.purpose` key so View selectors can
-        // match on it as a scope attribute.
-        let descriptor = FlowAttributeSet::default().descriptor();
-        assert!(
-            descriptor.fields.iter().any(|f| f.key == "flow.purpose"),
-            "flow.purpose missing from FlowAttributeSet descriptor"
+    fn each_flow_is_one_entity_with_drops_per_decision_node() {
+        let (ctx, _instance) = instance_ctx();
+        let registry = ctx.metrics_registry();
+        let entities = registry.entity_count();
+        let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
+        let edges = test_edges(&[("a", "b"), ("b", "c"), ("c", "d")], &names);
+        let flows = [("f1", "a", "b", Some("filter")), ("f2", "c", "d", None)];
+        let policy = policy_with(
+            flows
+                .iter()
+                .map(|(id, start, end, purpose)| FlowMetricConfig {
+                    purpose: purpose.map(str::to_owned),
+                    metrics: Some(vec![
+                        FlowMetric::InputItems,
+                        FlowMetric::OutputItems,
+                        FlowMetric::ComputeDuration,
+                        FlowMetric::DroppedItems,
+                    ]),
+                    ..sw(id, start, end)
+                })
+                .collect(),
         );
 
-        // When set, the value is emitted under the `flow.purpose` key.
-        let attrs = FlowAttributeSet {
-            flow_id: "sampling".into(),
-            start_node: "log_sampler".into(),
-            end_node: "log_sampler".into(),
-            purpose: "filter".into(),
-            ..FlowAttributeSet::default()
-        };
-        let set: Vec<(&str, AttributeValue)> = attrs
-            .iter_attributes()
-            .map(|(key, value)| (key, value.into_owned()))
-            .collect();
-        assert!(
-            set.contains(&("flow.purpose", AttributeValue::String("filter".to_string()))),
-            "expected flow.purpose=filter in {set:?}"
-        );
+        let state = build_flow_metric_state(&policy, &names, &procs, &ctx, &edges)
+            .expect("both flows are valid");
+        for (node, dropped) in [("a", 1), ("b", 2), ("d", 4)] {
+            let mut metrics = state.decision_candidates[&names[node]].register(node);
+            metrics
+                .with(SignalAttributes {
+                    signal: SignalType::Logs,
+                })
+                .items
+                .add(dropped);
+            for snapshot in metrics.terminal_snapshots() {
+                registry.accumulate_metric_set_snapshot(
+                    snapshot.key(),
+                    snapshot.bucket(),
+                    snapshot.get_metrics(),
+                );
+            }
+        }
 
-        // When unset, the key is still present but carries an empty value.
-        let unset = FlowAttributeSet::default();
-        let unset_set: Vec<(&str, AttributeValue)> = unset
-            .iter_attributes()
-            .map(|(key, value)| (key, value.into_owned()))
-            .collect();
-        assert!(
-            unset_set.contains(&("flow.purpose", AttributeValue::String(String::new()))),
-            "expected empty flow.purpose in {unset_set:?}"
-        );
+        assert_eq!(registry.entity_count(), entities + flows.len());
+        for (guard, (id, start, end, purpose)) in state.flows.iter().zip(flows) {
+            let flow = registry
+                .typed_entity(guard.handle().entity_key())
+                .expect("the flow is registered");
+            assert_eq!(flow.entity_type(), "flow");
+            assert_eq!(
+                flow.relationships()[0].target,
+                ctx.instance_entities().instance
+            );
+            let attributes: Vec<_> = flow
+                .attributes()
+                .map(|(key, value)| (key, value.to_string_value()))
+                .collect();
+            assert_eq!(
+                attributes,
+                [
+                    ("id", id.to_owned()),
+                    ("start_node", start.to_owned()),
+                    ("end_node", end.to_owned()),
+                    ("purpose", purpose.unwrap_or_default().to_owned()),
+                ]
+            );
+        }
+        // With one entity per flow, sets with the same `flow.id` share their entity.
+        let expected = [
+            ("flow.compute f1 -", 0),
+            ("flow.compute f2 -", 0),
+            ("flow.dropped f1 a", 1),
+            ("flow.dropped f1 b", 2),
+            ("flow.dropped f2 d", 4),
+            ("flow.input f1 -", 0),
+            ("flow.input f2 -", 0),
+            ("flow.output f1 -", 0),
+            ("flow.output f2 -", 0),
+        ]
+        .map(|(series, count)| (series.to_owned(), count));
+        assert_eq!(flow_series(&registry), expected.into());
+
+        drop(state);
+        let _ = registry.drain_metric_export_batch();
+        assert_eq!(registry.entity_count(), entities);
+        assert_eq!(registry.metric_set_count(), 0);
+    }
+
+    /// Scenario: a flow does not configure a purpose.
+    /// Guarantees: the scope of its metrics still has the `flow.purpose` attribute, which is empty.
+    #[test]
+    fn a_flow_without_purpose_reports_an_empty_purpose() {
+        let (ctx, _instance) = instance_ctx();
+        let (names, procs) = test_maps(&["a"], &[]);
+        let policy = policy_with(vec![sw("f", "a", "a")]);
+        let _state = build_flow_metric_state(&policy, &names, &procs, &ctx, &[])
+            .expect("single-node flow should build");
+
+        let mut scopes = 0;
+        ctx.metrics_registry()
+            .visit_current_metrics_with_item_attrs(
+                |_, scope, _, _| {
+                    let purpose = scope
+                        .iter_attributes()
+                        .find(|(key, _)| *key == "flow.purpose")
+                        .map(|(_, value)| value.to_string_value());
+                    assert_eq!(purpose.as_deref(), Some(""));
+                    scopes += 1;
+                },
+                true,
+            );
+        assert!(scopes > 0);
+    }
+
+    /// Scenario: the first of two flows is valid. The second one fails before it is registered,
+    /// after it is registered, or in the check of all flows.
+    /// Guarantees: the error is returned, and no flow or metric set is left behind.
+    #[test]
+    fn a_failed_build_leaves_no_flow_registered() {
+        let (names, procs) = test_maps(&["a", "b", "c", "d", "e"], &[]);
+        let edges = test_edges(&[("a", "b"), ("b", "c"), ("d", "b"), ("b", "e")], &names);
+        for (start, end, metric) in [
+            ("d", "missing", FlowMetric::DroppedItems),
+            // Both flows have the decision node `b`.
+            ("d", "e", FlowMetric::DroppedItems),
+            // `d` is not reachable from `e`.
+            ("e", "d", FlowMetric::InputItems),
+        ] {
+            let (ctx, _instance) = instance_ctx();
+            let registry = ctx.metrics_registry();
+            let entities = registry.entity_count();
+            let [first, second] =
+                [sw("f1", "a", "c"), sw("f2", start, end)].map(|flow| FlowMetricConfig {
+                    metrics: Some(vec![FlowMetric::InputItems, metric]),
+                    ..flow
+                });
+
+            let err = build_flow_metric_state(
+                &policy_with(vec![first, second]),
+                &names,
+                &procs,
+                &ctx,
+                &edges,
+            )
+            .err()
+            .expect("the second flow is invalid");
+
+            assert_invalid_user_config(&err, "f2");
+            assert_eq!(registry.entity_count(), entities);
+            assert_eq!(registry.metric_set_count(), 0);
+        }
     }
 }

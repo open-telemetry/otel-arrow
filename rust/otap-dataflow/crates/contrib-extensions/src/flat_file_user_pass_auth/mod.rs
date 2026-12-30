@@ -26,7 +26,6 @@ use otel_arrow_dfe_engine::capability::auth::BasicAuthCredential;
 use otel_arrow_dfe_engine::capability::auth::basic_auth_provider::BasicAuthProvider;
 use otel_arrow_dfe_engine::config::ExtensionConfig;
 use otel_arrow_dfe_engine::context::ExtensionContext;
-use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
@@ -34,7 +33,7 @@ use tokio::sync::watch;
 
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 use self::auth::FlatFileUserPassAuth;
@@ -81,11 +80,6 @@ fn create(
     // Validate config now so a bad config fails fast at wiring time.
     let config = parse_config(&ext_config.config)?;
 
-    // Register a dedicated owning handle + metric set for this extension instance.
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, FLAT_FILE_USER_PASS_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
-
     // Empty token cache; the background refresh loop publishes the first token.
     let (tx, _rx) = watch::channel(None);
     let refresh_policy = if config.username_file.is_some() || config.password_secret_file.is_some()
@@ -104,14 +98,13 @@ fn create(
         FlatFileUserPassAuth::new(config),
         refresh_policy,
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::register(ext_ctx, FLAT_FILE_USER_PASS_AUTH_URN),
     );
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe()
         .shared::<FlatFileUserPassAuthExtension>(extension)
-        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

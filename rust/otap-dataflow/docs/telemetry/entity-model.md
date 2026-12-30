@@ -102,9 +102,6 @@ Attributes:
 - `pipeline_instance.deployment_generation`: Deployment generation of the running
   instance.
 
-Flow and pipeline extension signals still use `numa.node.id`,
-`pipeline.group.id`, and `deployment.generation`, and have no `pipeline.uid`.
-
 ### Node
 
 A processing unit within a pipeline. There are three types of nodes:
@@ -132,6 +129,17 @@ convention defined in the
 [telemetry crate README](../../crates/telemetry/README.md#logging-macros), while
 `node.id` identifies the runtime instance and `node.urn` carries the complete
 canonical component identity.
+
+### Pipeline extension
+
+An extension in a pipeline. The local and the shared variant of an extension are
+separate entities. If no node uses a variant, it is dropped while the pipeline is
+built, along with its entity. Background extensions are always kept.
+
+Attributes:
+
+- `pipeline_extension.id`: Extension unique identifier (in scope of the pipeline).
+- `pipeline_extension.variant`: Variant of the extension ("local" or "shared").
 
 ### Channels
 
@@ -164,7 +172,7 @@ Attributes:
 The `channel.id` format depends on the channel kind:
 
 - Control Channel: `node:{node.id}:control` for a node, and
-  `extension:{extension.id}:control` for an extension.
+  `extension:{pipeline_extension.id}:control` for an extension.
 - PData Channel: `hyperedge:<hash>`, where the stable hash covers the complete
   source, destination, and dispatch-policy signature.
 

@@ -35,7 +35,6 @@ use otel_arrow_dfe_engine::capability::auth::{
 };
 use otel_arrow_dfe_engine::config::ExtensionConfig;
 use otel_arrow_dfe_engine::context::ExtensionContext;
-use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
@@ -45,7 +44,7 @@ use self::auth::Auth;
 use self::config::Config;
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderExtension, BackgroundProviderMetricsTracker,
-    BackgroundProviderRefreshPolicy, register_auth_extension_metrics,
+    BackgroundProviderRefreshPolicy,
 };
 
 /// Shared startup snapshot; reconnects and late subscribers reuse the same pair.
@@ -83,21 +82,19 @@ fn create(
     let auth = Auth::new(config).map_err(|error| ConfigError::InvalidUserConfig {
         error: error.to_string(),
     })?;
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, AZURE_KEY_VAULT_USER_PASS_AUTH_URN);
     let (tx, _rx) = watch::channel(None);
     let extension = AzureKeyVaultUserPassAuthExtension::new(
         &name,
         auth,
         BackgroundProviderRefreshPolicy::once(),
         tx,
-        BackgroundProviderMetricsTracker::new(metrics),
+        BackgroundProviderMetricsTracker::register(ext_ctx, AZURE_KEY_VAULT_USER_PASS_AUTH_URN),
     );
+
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe_timeout_override(startup_timeout)
         .shared::<AzureKeyVaultUserPassAuthExtension>(extension)
-        .with_telemetry(telemetry)
         .build()
         .map_err(|error| ConfigError::InvalidUserConfig {
             error: error.to_string(),

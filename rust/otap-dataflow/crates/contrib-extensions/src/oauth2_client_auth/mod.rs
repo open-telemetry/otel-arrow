@@ -31,7 +31,6 @@ use otel_arrow_dfe_engine::capability::auth::bearer_token_provider::{
 };
 use otel_arrow_dfe_engine::config::ExtensionConfig;
 use otel_arrow_dfe_engine::context::ExtensionContext;
-use otel_arrow_dfe_engine::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_engine::extension::{ExtensionBundle, ExtensionWrapper};
 use otel_arrow_dfe_engine::extension_capabilities;
 use otel_arrow_dfe_otap::OTAP_EXTENSION_FACTORIES;
@@ -41,7 +40,6 @@ use self::auth::Auth;
 use self::config::Config;
 use crate::common::background_refresh::{
     AuthExtensionMetrics, BackgroundProviderMetricsTracker, BackgroundProviderRefreshPolicy,
-    register_auth_extension_metrics,
 };
 use crate::common::token_refresh::{NON_EXPIRING_TOKEN_REFRESH_INTERVAL, TokenProviderExtension};
 
@@ -83,11 +81,6 @@ fn create(
         error: format!("failed to initialize OAuth2 client: {e}"),
     })?;
 
-    // Register a dedicated owning handle + metric set for this extension instance.
-    let telemetry = ext_ctx.extension_telemetry_handle(name.clone(), ExtensionVariant::Shared);
-    let metrics = register_auth_extension_metrics(&telemetry, OAUTH2_CLIENT_AUTH_URN);
-    let tracker = BackgroundProviderMetricsTracker::new(metrics);
-
     // Empty token cache; the background refresh loop publishes the first token.
     let (tx, _rx) = watch::channel(None);
 
@@ -103,14 +96,13 @@ fn create(
             error: format!("failed to initialize OAuth2 client: {e}"),
         })?,
         tx,
-        tracker,
+        BackgroundProviderMetricsTracker::register(ext_ctx, OAUTH2_CLIENT_AUTH_URN),
     );
 
     ExtensionWrapper::builder(name, ext_config, extension_config)
         .active()
         .with_readiness_probe_timeout_override(config.startup_timeout)
         .shared::<OAuth2ClientAuthExtension>(extension)
-        .with_telemetry(telemetry)
         .build()
         .map_err(|e| ConfigError::InvalidUserConfig {
             error: e.to_string(),

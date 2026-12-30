@@ -6,7 +6,7 @@
 //! feeds events via [`ExtensionLifecycleEvent`].
 
 use crate::clock::{self, Interval};
-use crate::context::ExtensionContext;
+use crate::context::ExtensionHostContext;
 use crate::control::{ExtensionControlMsg, ExtensionControlSender};
 use crate::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_config::ExtensionId;
@@ -125,7 +125,7 @@ pub(crate) struct ExtensionMetricsMonitor {
 
 impl ExtensionMetricsMonitor {
     pub(crate) fn new(
-        host_ctx: ExtensionContext,
+        host_ctx: ExtensionHostContext,
         tick_interval: Duration,
         collect_telemetry_interval: Duration,
     ) -> Self {
@@ -143,7 +143,7 @@ impl ExtensionMetricsMonitor {
     }
 
     /// No-op monitor used when extension telemetry is disabled via policy.
-    pub(crate) fn disabled(host_ctx: ExtensionContext) -> Self {
+    pub(crate) fn disabled(host_ctx: ExtensionHostContext) -> Self {
         Self {
             registry: host_ctx.metrics_registry(),
             entries: Vec::new(),
@@ -156,7 +156,7 @@ impl ExtensionMetricsMonitor {
     /// Register an extension. Pass `None` for passive extensions.
     pub(crate) fn register(
         &mut self,
-        host_ctx: &ExtensionContext,
+        host_ctx: &ExtensionHostContext,
         key: ExtensionKey,
         entity_key: EntityKey,
         control_sender: Option<&ExtensionControlSender>,
@@ -391,8 +391,8 @@ mod tests {
     use otel_arrow_dfe_channel::mpsc;
     use std::time::Duration;
 
-    fn fresh_monitor() -> (ExtensionMetricsMonitor, ExtensionContext) {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+    fn fresh_monitor() -> (ExtensionMetricsMonitor, ExtensionHostContext) {
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let monitor = ExtensionMetricsMonitor::new(
             ctx.clone(),
             Duration::from_millis(50),
@@ -631,7 +631,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn disabled_monitor_is_inert() {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::disabled(ctx.clone());
         let ent = ctx.register_extension_entity("ext1".into(), ExtensionVariant::Local);
         let key = ExtensionKey::local("ext1");
@@ -647,7 +647,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn dropping_monitor_unregisters_metric_sets() {
-        let (ctx, registry) = crate::testing::test_extension_ctx();
+        let (ctx, registry) = crate::testing::test_extension_host_ctx();
         let before = registry.metric_set_count();
         {
             let mut monitor = ExtensionMetricsMonitor::new(
@@ -769,7 +769,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn mark_stragglers_as_timeout_is_inert_when_disabled() {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::disabled(ctx.clone());
         monitor.mark_stragglers_as_timeout();
         assert!(monitor.entries.is_empty());
@@ -845,7 +845,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn maybe_collect_telemetry_respects_interval_gating() {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::new(
             ctx.clone(),
             Duration::from_millis(50),
@@ -912,7 +912,7 @@ mod tests {
     /// flipping the entry's state or bumping any lifecycle counter.
     #[tokio::test(flavor = "current_thread")]
     async fn collect_telemetry_try_send_failure_does_not_skew_state_or_counters() {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::new(
             ctx.clone(),
             Duration::from_millis(50),
@@ -977,7 +977,7 @@ mod tests {
     /// side.
     #[tokio::test(flavor = "current_thread")]
     async fn state_gauge_stays_asserted_across_multiple_ticks() {
-        let (ctx, _registry) = crate::testing::test_extension_ctx();
+        let (ctx, _registry) = crate::testing::test_extension_host_ctx();
         let mut monitor = ExtensionMetricsMonitor::new(
             ctx.clone(),
             Duration::from_millis(50),

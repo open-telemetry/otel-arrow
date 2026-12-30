@@ -930,10 +930,13 @@ fn initial_failure_has_no_publication_and_retry_recovers() {
             let directory = test_directory();
             let path = directory.path().join("missing-password");
             let (wrapper, consumer, mut failures) = observed_readiness_wrapper(config_for(&path));
-            let (context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+            let (mut context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
             let mut stream = consumer.credential_stream();
-            let ready =
-                otel_arrow_dfe_engine::testing::test_extension_readiness(wrapper, &rt, &context);
+            let ready = otel_arrow_dfe_engine::testing::test_extension_readiness(
+                wrapper,
+                &rt,
+                &mut context,
+            );
             tokio::pin!(ready);
             observe(async {
                 tokio::select! {
@@ -997,10 +1000,12 @@ fn initial_username_file_failure_gates_readiness_and_recovers() {
                 let mut config = file_config(&username_path, &password_path);
                 config.username = Some(TEST_USERNAME.into());
                 let (wrapper, consumer, mut failures) = observed_readiness_wrapper(config);
-                let (context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+                let (mut context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
                 let mut stream = consumer.credential_stream();
                 let ready = otel_arrow_dfe_engine::testing::test_extension_readiness(
-                    wrapper, &rt, &context,
+                    wrapper,
+                    &rt,
+                    &mut context,
                 );
                 tokio::pin!(ready);
                 observe(async {
@@ -1056,12 +1061,12 @@ fn initial_failure_times_out_through_engine_readiness_gate() {
             }
             config.startup_timeout = Duration::from_secs(3);
             let (wrapper, consumer, mut failures) = observed_readiness_wrapper(config);
-            let (context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+            let (mut context, _registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
             let mut stream = consumer.credential_stream();
             let ready = otel_arrow_dfe_engine::testing::test_extension_readiness(
                 wrapper,
                 &rt,
-                &context,
+                &mut context,
             );
             tokio::pin!(ready);
             observe(async {
