@@ -85,15 +85,19 @@ consumers, defaults, and validation limits.
 
 ## Validation
 
-The [entity type map](entity-signal-graph.svg) shows registry types.
-Solid arrows connect parent and enclosed scopes; dashed arrows connect base
-scopes and variants.
+The [entity type map](https://open-telemetry.github.io/otel-arrow/semconv/entity-map.svg)
+shows registry types. Solid arrows connect parent and enclosed scopes; dashed
+arrows connect base scopes and variants.
 
 The [Self-observability guide](../docs/self-observability.md#entity-map-and-signal-catalog)
-links to the interactive map published from `main`. GitHub's image preview is
-static. To explore this revision offline, download its SVG and open it in a
-browser. The **Publish semconv entity map** workflow republishes changed SVGs
-after merge; maintainers can also run it manually from `main`.
+links to the interactive map published from `main`. The SVG is generated, not
+checked in: run `cargo xtask semconv-graph` to write it to
+`semconv/entity-signal-graph.svg` (ignored by git), or download the
+`semconv-entity-map` artifact from a pull request's
+`df-engine-internal-observability` run. After merge, the
+**Publish semconv entity map** workflow renders and republishes it when the
+registry or map templates change; maintainers can also run it manually from
+`main`.
 
 - Select an entity to see its events and metric sets. Expand **Shared context**
   for its identifying and descriptive attributes and the separate resource.
