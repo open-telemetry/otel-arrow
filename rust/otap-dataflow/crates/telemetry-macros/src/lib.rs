@@ -1393,12 +1393,18 @@ fn build_measurement_attribute_set_impl_for_fields(
 fn parse_attribute_group_attr(
     attrs: &[Attribute],
 ) -> syn::Result<Option<Vec<(String, syn::Type)>>> {
-    let Some(attr) = attrs
+    let mut groups = attrs
         .iter()
-        .find(|attr| attr.path().is_ident("attribute_group"))
-    else {
+        .filter(|attr| attr.path().is_ident("attribute_group"));
+    let Some(attr) = groups.next() else {
         return Ok(None);
     };
+    if let Some(duplicate) = groups.next() {
+        return Err(syn::Error::new(
+            duplicate.span(),
+            "a field accepts only one #[attribute_group]",
+        ));
+    }
     let entries = attr.parse_args_with(
         syn::punctuated::Punctuated::<AttributeGroupEntry, syn::Token![,]>::parse_terminated,
     )?;
@@ -1637,6 +1643,33 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "duplicate measurement attribute key `outcome`"
+        );
+    }
+
+    /// Scenario: a measurement field carries two #[attribute_group] attributes.
+    /// Guarantees: the duplicate is a compile error instead of being silently ignored.
+    #[test]
+    fn measurement_attribute_set_rejects_duplicate_attribute_groups() {
+        let attributes: ItemStruct = syn::parse_str(
+            r#"
+            struct Attributes {
+                #[attribute_group(outcome = Outcome)]
+                #[attribute_group(error_type = ErrorType)]
+                status: OutcomeStatus,
+            }
+            "#,
+        )
+        .expect("test attribute set should parse");
+
+        let error = build_measurement_attribute_set_impl_for_fields(
+            &attributes.ident,
+            &attributes.fields,
+            attributes.span(),
+        )
+        .expect_err("duplicate attribute groups should fail");
+        assert_eq!(
+            error.to_string(),
+            "a field accepts only one #[attribute_group]"
         );
     }
 

@@ -187,8 +187,15 @@ impl ErrorType {
 /// matches [`ErrorType::outcome`].
 ///
 /// An error type always renders with its fixed outcome. Pairing it with the
-/// other variant, such as `Refused(Some(ErrorType::Timeout))`, is a bug that
-/// fails a debug assertion and renders as the error type's outcome.
+/// other variant, such as `Refused(Some(ErrorType::Timeout))`, is a caller bug:
+/// it fails a debug assertion, and release builds render the error type's
+/// outcome, so exported data never contains an invalid pair.
+///
+/// The pairing is checked at runtime rather than by the type because enum
+/// variant payloads cannot be restricted in Rust. Ruling it out statically
+/// would need separate refused and failure error-type enums, splitting the
+/// single taxonomy that nodes classify into and that renders as one
+/// `error.type` attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeStatus {
     /// The operation succeeded.
@@ -208,9 +215,22 @@ impl OutcomeStatus {
             Self::Refused(None) => Outcome::Refused,
             Self::Failure(None) => Outcome::Failure,
             Self::Refused(Some(error_type)) | Self::Failure(Some(error_type)) => {
-                error_type.outcome()
+                self.checked_error_outcome(error_type)
             }
         }
+    }
+
+    /// Returns `error_type`'s fixed outcome, which wins over a mismatched variant.
+    const fn checked_error_outcome(self, error_type: ErrorType) -> Outcome {
+        let outcome = error_type.outcome();
+        debug_assert!(
+            matches!(
+                (self, outcome),
+                (Self::Refused(_), Outcome::Refused) | (Self::Failure(_), Outcome::Failure)
+            ),
+            "error type paired with a mismatched outcome"
+        );
+        outcome
     }
 
     /// Returns the error type, if any.
@@ -267,11 +287,7 @@ impl AttributeGroupEnum for OutcomeStatus {
             Self::Refused(None) => 1,
             Self::Failure(None) => 2,
             Self::Refused(Some(error_type)) | Self::Failure(Some(error_type)) => {
-                debug_assert_eq!(
-                    self,
-                    Self::from(error_type),
-                    "error type rendered with a mismatched outcome"
-                );
+                let _ = self.checked_error_outcome(error_type);
                 UNCLASSIFIED_STATUSES + error_type as usize
             }
         }
@@ -479,6 +495,15 @@ mod tests {
                 [("error.type", error_type.as_str())]
             );
         }
+    }
+
+    /// Scenario: A caller pairs a failure error type with the refused variant.
+    /// Guarantees: Debug builds reject the mismatched pair before it can render.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "mismatched outcome")]
+    fn mismatched_outcome_status_fails_debug_assertion() {
+        let _ = OutcomeStatus::Refused(Some(ErrorType::Timeout)).outcome();
     }
 
     /// Scenario: The declaration-order list of error types is compared with the derived enum ordinals.
