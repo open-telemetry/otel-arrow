@@ -4,10 +4,20 @@ on:
   push:
     branches: [main]
     paths:
-      - rust/otap-dataflow/semconv/entity-signal-graph.svg
+      # Inputs to `cargo xtask semconv-graph`; the SVG itself is not checked in.
+      - rust/otap-dataflow/semconv/**
+      - rust/otap-dataflow/semconv-codegen/entity-map-layout.yaml
+      - rust/otap-dataflow/semconv-codegen/templates/registry/entity-map/**
+      - rust/otap-dataflow/crates/admin/ui/opentelemetry-logo.svg
+      - rust/otap-dataflow/xtask/src/semconv.rs
+      - .github/workflows/publish-semconv-entity-map.yml
   workflow_dispatch:
 
 permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  WEAVER_VERSION: v0.28.0
 
 jobs:
   publish:
@@ -26,14 +36,32 @@ jobs:
           egress-policy: audit
 
       # Read current main even on a rerun of an older workflow.
-      - name: Check out the validated map
+      - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: source
-          sparse-checkout: /rust/otap-dataflow/semconv/entity-signal-graph.svg
-          sparse-checkout-cone-mode: false
+          submodules: true
           persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ./source/rust/otap-dataflow
+          cache-bin: false
+          save-if: false
+
+      - name: Setup Weaver
+        uses: open-telemetry/weaver/.github/actions/setup-weaver@51a5bf95bdbb2e20fb6e16638e6bbe7dde911e93 # v0.28.0
+        with:
+          version: ${{ env.WEAVER_VERSION }}
+
+      - name: Render the entity map
+        working-directory: source/rust/otap-dataflow
+        run: cargo xtask semconv-graph "$RUNNER_TEMP/entity-map.svg"
 
       - name: Check out the Pages branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           dest=docs/semconv/entity-map.svg
-          install -D -m 0644 ../source/rust/otap-dataflow/semconv/entity-signal-graph.svg "$dest"
+          install -D -m 0644 "$RUNNER_TEMP/entity-map.svg" "$dest"
           git add -- "$dest"
           if git diff --cached --quiet; then
             echo "Pages already has the current map."
