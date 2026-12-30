@@ -1,6 +1,6 @@
 file_format: definition/2
 metrics:
-- name: otap.processor.batch.batching.errors
+- name: processor.batch.batching.errors
   brief: Number of batches for which errors encountered
   instrument: counter
   unit: '{error}'
@@ -14,9 +14,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.dropped.conversion
+      metric_set: processor.batch
+- name: processor.batch.dropped.conversion
   brief: Number of messages dropped due to conversion failures
   instrument: counter
   unit: '{msg}'
@@ -30,9 +29,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.age.duration
+      metric_set: processor.batch
+- name: processor.batch.flush.age.duration
   brief: Time from first pending input arrival to actual flush start
   instrument: histogram
   unit: ns
@@ -46,9 +44,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.output.batches
+      metric_set: processor.batch
+- name: processor.batch.flush.output.batches
   brief: Number of output batches successfully handed downstream by each flush
   instrument: histogram
   unit: '{batch}'
@@ -62,9 +59,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.output.bytes
+      metric_set: processor.batch
+- name: processor.batch.flush.output.bytes
   brief: Final-representation bytes successfully handed downstream by each flush, when all output sizes
     are known; excludes transport compression and framing
   instrument: histogram
@@ -79,9 +75,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.pending.bytes
+      metric_set: processor.batch
+- name: processor.batch.flush.pending.bytes
   brief: Number of bytes pending at flush time when byte size is known
   instrument: histogram
   unit: By
@@ -95,9 +90,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.pending.requests
+      metric_set: processor.batch
+- name: processor.batch.flush.pending.requests
   brief: Number of input requests pending at flush time
   instrument: histogram
   unit: '{request}'
@@ -111,9 +105,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flush.timer.lateness.duration
+      metric_set: processor.batch
+- name: processor.batch.flush.timer.lateness.duration
   brief: Delay between scheduled timer wakeup and actual timer flush start
   instrument: histogram
   unit: ns
@@ -127,9 +120,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flushes.size
+      metric_set: processor.batch
+- name: processor.batch.flushes.size
   brief: Number of flushes triggered by size threshold (all signals)
   instrument: counter
   unit: '{flush}'
@@ -143,9 +135,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.flushes.timer
+      metric_set: processor.batch
+- name: processor.batch.flushes.timer
   brief: Number of flushes triggered by timer (all signals)
   instrument: counter
   unit: '{flush}'
@@ -159,9 +150,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.nacked.inbound.slots
+      metric_set: processor.batch
+- name: processor.batch.nacked.inbound.slots
   brief: Number of requests nacked due to inbound slot exhaustion
   instrument: counter
   unit: '{msg}'
@@ -175,9 +165,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.nacked.outbound.slots
+      metric_set: processor.batch
+- name: processor.batch.nacked.outbound.slots
   brief: Number of requests nacked due to inbound slot exhaustion
   instrument: counter
   unit: '{msg}'
@@ -191,9 +180,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.passthrough.batches
+      metric_set: processor.batch
+- name: processor.batch.passthrough.batches
   brief: Number of inputs forwarded as-is, without re-batching or completion tracking, because their size
     was already within the configured [min_size, max_size] range on arrival.
   instrument: counter
@@ -208,9 +196,8 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
-- name: otap.processor.batch.split.budget.fallbacks
+      metric_set: processor.batch
+- name: processor.batch.split.budget.fallbacks
   brief: Number of oversize resource entries emitted whole (best-effort) because splitting them would
     have exceeded the configured fragment budget.
   instrument: counter
@@ -225,5 +212,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
-      metric_set: otap.processor.batch
+      metric_set: processor.batch

@@ -218,6 +218,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::Duration;
 
+    /// Stands in for the metric sets of other producers on the shared reporter queue.
+    #[metric_set(name = "test.competing")]
+    #[derive(Debug, Default)]
+    struct CompetingMetrics {
+        /// Items.
+        #[metric(unit = "{item}")]
+        items: Counter<u64>,
+    }
+
     /// Scenario: Every scrape has only one free reporter slot while all sets and buckets receive new data.
     /// Guarantees: Deferred sets and outcomes report during normal operation without losing or duplicating deltas.
     #[test]
@@ -227,7 +236,7 @@ mod tests {
                 Interests::NODE_OUTPUT_METRICS | Interests::NODE_LOCAL_DURATION,
             );
             let mut metrics = DatabaseReceiverMetrics::register(&pipeline);
-            let mut other = DatabaseOperationalMetrics::register(&pipeline);
+            let mut other = CompetingMetrics::register(&pipeline);
             let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(capacity);
             let mut reported = Vec::new();
             let mut identities = BTreeSet::new();
@@ -251,6 +260,7 @@ mod tests {
                     metrics.record_checkpoint(outcome);
                 }
                 for _ in 1..capacity {
+                    other.items.inc();
                     reporter.report(&mut other).expect("occupy shared queue");
                 }
                 metrics.report(&mut reporter).expect("report one snapshot");

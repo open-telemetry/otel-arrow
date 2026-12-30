@@ -17,7 +17,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.wasm_processor
@@ -40,7 +39,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.wasm_processor
@@ -67,7 +65,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.wasm_processor
@@ -90,7 +87,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.wasm_processor
@@ -113,7 +109,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.processor.wasm_processor

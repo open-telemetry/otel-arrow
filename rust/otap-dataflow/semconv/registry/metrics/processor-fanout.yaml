@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.max.inflight.config
   brief: Configured max_inflight value (0 means unlimited).
@@ -30,7 +29,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.throttle.episodes
   brief: Increments on transition from not-throttled to throttled.
@@ -46,7 +44,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.throttled
   brief: 1 when fanout is currently refusing new pdata via accept_pdata(), else 0.
@@ -62,7 +59,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.fanout
 - name: processor.fanout.timed.out
   brief: Destination message attempts that timed out.
@@ -71,7 +67,7 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
-  - ref: destination
+  - ref: port.id
     requirement_level: recommended
   - ref: signal
     requirement_level: recommended
@@ -83,5 +79,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.fanout

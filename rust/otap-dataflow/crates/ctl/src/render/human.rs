@@ -356,6 +356,13 @@ pub fn render_metrics_compact(
             "attributes",
             format_metric_attributes(&metric_set.attributes),
         ));
+        if !metric_set.data_point_attributes.is_empty() {
+            lines.push(field(
+                style,
+                "data_point_attributes",
+                format_metric_attributes(&metric_set.data_point_attributes),
+            ));
+        }
         lines.push(render_table(
             style,
             &[TableColumn::left("metric"), TableColumn::right("value")],
@@ -391,6 +398,7 @@ pub fn render_metrics_full(style: &HumanStyle, response: &telemetry::MetricsResp
             style,
             &[
                 TableColumn::left("metric"),
+                TableColumn::left("attributes"),
                 TableColumn::left("unit"),
                 TableColumn::left("instrument"),
                 TableColumn::right("value"),
@@ -401,6 +409,7 @@ pub fn render_metrics_full(style: &HumanStyle, response: &telemetry::MetricsResp
                 .map(|point| {
                     vec![
                         terminal_safe(&point.metadata.name),
+                        format_metric_attributes(&point.attributes),
                         terminal_safe(&point.metadata.unit),
                         format!("{:?}", point.metadata.instrument),
                         metric_value_string(&point.value),

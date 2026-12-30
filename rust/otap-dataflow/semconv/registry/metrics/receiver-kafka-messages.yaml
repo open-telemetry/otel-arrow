@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.kafka.messages
       availability: feature = "kafka"
 - name: receiver.kafka.messages.payload.size
@@ -37,7 +36,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.kafka.messages
       availability: feature = "kafka"
 - name: receiver.kafka.messages.started
@@ -57,6 +55,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.kafka.messages
       availability: feature = "kafka"

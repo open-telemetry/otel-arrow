@@ -390,13 +390,13 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `processor.fanout.timed_out` | `{message}` | `destination`, `signal` | Destination message attempts that timed out. |
+| `processor.fanout.timed.out` | `{message}` | `port.id`, `signal` | Destination message attempts that timed out. |
 | `processor.fanout.active` | `{message}` | None | Current number of active pipeline messages tracked by the processor. |
-| `processor.fanout.max_inflight_config` | `{message}` | None | Configured max_inflight value (0 means unlimited). |
+| `processor.fanout.max.inflight.config` | `{message}` | None | Configured max_inflight value (0 means unlimited). |
 | `processor.fanout.throttled` | `1` | None | 1 when fanout is currently refusing new pdata via accept_pdata(), else 0. |
-| `processor.fanout.throttle_episodes` | `{episode}` | None | Increments on transition from not-throttled to throttled. |
+| `processor.fanout.throttle.episodes` | `{episode}` | None | Increments on transition from not-throttled to throttled. |
 
-The `destination` attribute is the configured output port name. It is fixed
+The `port.id` attribute is the output port of the destination. It is fixed
 when the processor registers its metrics and is bounded to at most 64 values
 per fanout processor instance.
 

@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.batches.dropped
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.counter.add.failures
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.counter.failures
@@ -68,7 +65,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")
 - name: receiver.windows_perf_counters.scrape.overruns
@@ -85,6 +81,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.windows_perf_counters
       availability: all (feature = "windows-perf-counters" , target_os = "windows")

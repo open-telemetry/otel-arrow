@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otlp_http.authentication
       recording: additive
       availability: feature = "otlp"

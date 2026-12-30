@@ -138,8 +138,8 @@ fn group_shutdown_watch_renders_pipeline_table() {
 }
 
 /// Scenario: compact metrics are rendered for a human reader.
-/// Guarantees: the renderer includes the metric-set header, scoped attributes,
-/// and the metric/value table.
+/// Guarantees: the renderer includes the metric-set header, scoped and data point
+/// attributes, and the metric/value table.
 #[test]
 fn metrics_compact_renders_metric_table() {
     let response: telemetry::CompactMetricsResponse = serde_json::from_value(json!({
@@ -149,6 +149,9 @@ fn metrics_compact_renders_metric_table() {
                 "name": "engine.runtime",
                 "attributes": {
                     "pipeline.id": { "String": "ingest" }
+                },
+                "data_point_attributes": {
+                    "node.id": { "String": "gen" }
                 },
                 "metrics": {
                     "pipelines": 3,
@@ -162,6 +165,7 @@ fn metrics_compact_renders_metric_table() {
     let rendered = render_metrics_compact(&no_color_style(), &response);
     assert!(rendered.contains("metric_set: engine.runtime"));
     assert!(rendered.contains("attributes: pipeline.id=ingest"));
+    assert!(rendered.contains("data_point_attributes: node.id=gen"));
     assert!(rendered.contains("metric"));
     assert!(rendered.contains("value"));
     assert!(rendered.contains("pipelines"));

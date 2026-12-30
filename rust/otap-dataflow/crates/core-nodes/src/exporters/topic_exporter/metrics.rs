@@ -4,7 +4,7 @@
 //! Metrics for the topic exporter.
 
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_engine::context::PipelineContext;
+use otel_arrow_dfe_engine::context::{PipelineContext, TopicAttributes};
 use otel_arrow_dfe_otap::metrics::ExporterMetrics;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge};
@@ -96,10 +96,12 @@ pub(super) struct TopicExporterMetrics {
 }
 
 impl TopicExporterMetrics {
-    /// Registers topic exporter metrics with the configured topic entity.
+    /// Registers topic exporter metrics for the configured topic.
     #[must_use]
     pub(super) fn register(pipeline_ctx: &PipelineContext, topic: String) -> Self {
-        let registrar = pipeline_ctx.metric_set_registrar_with_topic(topic.into());
+        let registrar = pipeline_ctx
+            .metric_set_registrar()
+            .with_attributes(&TopicAttributes { topic });
         Self {
             boundary: ExporterMetrics::register_with_distribution(
                 &registrar,
@@ -278,5 +280,32 @@ mod tests {
                 1
             );
         }
+    }
+
+    /// Scenario: the node registers its metric sets for a configured topic.
+    /// Guarantees: every set carries `topic` on its data points, and none in its scope.
+    #[test]
+    fn metric_sets_carry_the_topic_on_data_points() {
+        let (pipeline_ctx, registry) = test_pipeline_ctx_with_interests(
+            Interests::NODE_INPUT_METRICS | Interests::NODE_LOCAL_DURATION,
+        );
+        let _metrics = TopicExporterMetrics::register(&pipeline_ctx, "raw".to_owned());
+
+        let mut sets = 0;
+        registry.visit_current_metrics_with_item_attrs(
+            |descriptor, scope, attributes, _| {
+                sets += 1;
+                assert!(!scope.attributes_to_string().contains("topic"));
+                assert!(
+                    attributes
+                        .iter()
+                        .any(|(key, value)| *key == "topic" && *value == "raw"),
+                    "{} has no topic",
+                    descriptor.name
+                );
+            },
+            true,
+        );
+        assert!(sets > 0);
     }
 }

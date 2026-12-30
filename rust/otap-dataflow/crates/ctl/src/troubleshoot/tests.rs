@@ -71,10 +71,10 @@ fn log_filter_matches_context_attributes_and_contains() {
             rendered: "channel is closed and the message could not be sent".to_string(),
             contexts: vec![otel_arrow_dfe_admin_api::telemetry::ResolvedLogContext {
                 entity_key: "EntityKey(1)".to_string(),
-                schema_name: Some("node.attrs".to_string()),
+                schema_name: Some("node".to_string()),
                 attributes: BTreeMap::from([
                     (
-                        "pipeline.group.id".to_string(),
+                        "pipeline_group.id".to_string(),
                         otel_arrow_dfe_admin_api::telemetry::AttributeValue::String(
                             "group-a".to_string(),
                         ),

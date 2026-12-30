@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file
       availability: feature = "file"
 - name: exporter.file.failures
@@ -39,7 +38,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file
       availability: feature = "file"
 - name: exporter.file.items
@@ -59,7 +57,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file
       availability: feature = "file"
 - name: exporter.file.tail.recovered.bytes
@@ -79,7 +76,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file
       availability: feature = "file"
 - name: exporter.file.tail.recoveries
@@ -99,6 +95,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.file
       availability: feature = "file"

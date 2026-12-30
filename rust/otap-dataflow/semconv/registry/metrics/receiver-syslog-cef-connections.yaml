@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.syslog_cef.connections
       recording: additive
       availability: feature = "syslog-cef"
@@ -32,6 +31,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.syslog_cef.connections
       availability: feature = "syslog-cef"

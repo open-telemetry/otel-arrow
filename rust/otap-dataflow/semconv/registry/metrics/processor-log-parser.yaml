@@ -19,7 +19,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.log_parser
 - name: processor.log_parser.operations
   brief: Matching input messages whose local parsing operation terminated.
@@ -40,7 +39,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.log_parser
 - name: processor.log_parser.records
   brief: Preserved malformed records and committed observed-time fallbacks.
@@ -61,5 +59,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.log_parser

@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.items
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.produced
@@ -37,7 +36,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.items
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.queued
@@ -57,7 +55,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.items
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.rejected
@@ -77,7 +74,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.items
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.items.requeued
@@ -97,6 +93,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.items
       availability: feature = "durable-buffer"

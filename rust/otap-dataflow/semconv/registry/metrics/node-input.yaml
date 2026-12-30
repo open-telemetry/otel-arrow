@@ -18,8 +18,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
+      - otap.node
       metric_set: node.input
 - name: node.input.messages
   brief: Input messages, grouped by `signal` and `outcome` datapoint attributes.
@@ -39,8 +38,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
+      - otap.node
       metric_set: node.input
 - name: node.input.size
   brief: Input logical payload size, grouped by `signal` and `outcome`.
@@ -60,6 +58,5 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
+      - otap.node
       metric_set: node.input

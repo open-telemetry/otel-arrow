@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.messages
 - name: receiver.messages.completed
   brief: Number of admitted messages whose receiver work terminated.
@@ -36,7 +35,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.messages
 - name: receiver.messages.started
   brief: Number of decoded messages admitted to the pipeline send path.
@@ -55,5 +53,4 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.messages

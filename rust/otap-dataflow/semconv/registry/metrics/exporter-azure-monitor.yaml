@@ -19,7 +19,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.batch_uncompressed_size
@@ -41,7 +40,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.batches
@@ -63,7 +61,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.in_flight_exports
@@ -80,7 +77,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.in_flight_log_records
@@ -98,7 +94,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"
 - name: exporter.azure_monitor.log_entries_too_large
@@ -115,6 +110,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.azure_monitor
       availability: feature = "azure-monitor"

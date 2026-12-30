@@ -27,7 +27,7 @@ function buildRenderedStructureSignature(
       const ports = Array.from(new Set((node.displayPorts || node.outPorts || []).map(String)))
         .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }))
         .join(",");
-      const nodeType = node.attrs?.["node.type"] || "";
+      const nodeType = node.attrs?.["node.kind"] || "";
       return `${node.id}|${nodeType}|${ports}`;
     })
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }));

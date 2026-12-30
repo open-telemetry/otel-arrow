@@ -17,6 +17,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.parquet.file
       availability: feature = "parquet"

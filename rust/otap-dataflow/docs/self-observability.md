@@ -238,9 +238,9 @@ attributes that earlier versions used.
 | Controller extension | `controller_extension` | `controller_extension.id` |
 | Worker core | `controller.attrs` | `core.id`, `numa.node.id` |
 | Pipeline instance and its Tokio runtime | `pipeline_instance`, `runtime` | `pipeline_group.id`, `pipeline.id`, `pipeline.uid`, `pipeline_instance.deployment_generation`, `core.id`, `numa_node.id` |
-| Pipeline scope of nodes, extensions, and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
-| Node instance | `node.attrs` | `node.id`, `node.urn`, `node.type`, plus `pipeline.attrs` and optional `topic`, `protocol`, or `custom` attributes |
-| Node channel endpoint | `node.channel.attrs` | `channel.id`, `node.port`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, plus `node.attrs` |
+| Pipeline scope of channels, extensions, and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
+| Node instance | `node` | `node.id`, `node.urn`, `node.kind`, plus `pipeline_instance` and an optional `custom` map |
+| Node channel endpoint | `node.channel.attrs` | `channel.id`, `node.port`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, `node.id`, `node.urn`, `node.type`, plus `pipeline.attrs` and an optional `custom` map |
 | Extension instance | `extension.attrs` | `extension.id`, `extension.variant`, `scope.kind`, plus `pipeline.attrs` |
 | Extension channel endpoint | `extension.channel.attrs` | `channel.id`, `channel.mode`, `channel.impl`, plus `extension.attrs` |
 | Processor flow range | `flow.attrs` | `flow.id`, `flow.node.start`, `flow.node.end`, `flow.purpose`, `flow.node.decision`, plus `pipeline.attrs` |

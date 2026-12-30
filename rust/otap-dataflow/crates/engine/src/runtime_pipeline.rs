@@ -6,6 +6,7 @@
 use crate::Interests;
 use crate::ReceivedAtNode;
 use crate::Unwindable;
+use crate::attributes::PortAttributes;
 use crate::channel_metrics::{
     ChannelMetricsHandle, NodeCompletionMetrics, NodeInputItemMetrics, NodeInputMetrics,
     NodeInputSizeMetrics, NodeOutputItemMetrics, NodeOutputMetrics, NodeOutputSizeMetrics,
@@ -61,89 +62,21 @@ const EXTENSION_MONITOR_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// to active extensions so they can refresh their own metric sets.
 const EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Build output-message metric sets indexed by sorted output port name,
-/// matching the `output_port_index` layout used in `RouteData`.
-fn make_output_metrics(
-    telemetry_handle: &Option<NodeTelemetryHandle>,
-    pipeline_context: &PipelineContext,
-) -> Vec<MeasurementMetricSet<NodeOutputMetrics>> {
-    telemetry_handle
-        .as_ref()
-        .map(|h| {
-            let mut keys = h.output_channel_keys();
-            keys.sort_by(|a, b| a.0.cmp(&b.0));
-            keys.iter()
-                .map(|(_, key)| {
-                    NodeOutputMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
-                    )
-                })
-                .collect()
+/// Registers a metric set for every output port, sorted by port name to match the
+/// `output_port_index` layout used in `RouteData`.
+fn register_per_output<M>(
+    telemetry_handle: &NodeTelemetryHandle,
+    register: impl Fn(&PortAttributes) -> M,
+) -> Vec<M> {
+    let mut keys = telemetry_handle.output_channel_keys();
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys.iter()
+        .map(|(port, _)| {
+            register(&PortAttributes {
+                port_id: port.to_string(),
+            })
         })
-        .unwrap_or_default()
-}
-
-/// Build completion-duration metric sets indexed by sorted output port name.
-fn make_output_completion_metrics(
-    telemetry_handle: &Option<NodeTelemetryHandle>,
-    pipeline_context: &PipelineContext,
-) -> Vec<MeasurementMetricSet<NodeCompletionMetrics>> {
-    telemetry_handle
-        .as_ref()
-        .map(|h| {
-            let mut keys = h.output_channel_keys();
-            keys.sort_by(|a, b| a.0.cmp(&b.0));
-            keys.iter()
-                .map(|(_, key)| {
-                    NodeCompletionMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Build optional output-item metric sets indexed by sorted output port name.
-fn make_output_item_metrics(
-    telemetry_handle: &Option<NodeTelemetryHandle>,
-    pipeline_context: &PipelineContext,
-) -> Vec<MeasurementMetricSet<NodeOutputItemMetrics>> {
-    telemetry_handle
-        .as_ref()
-        .map(|h| {
-            let mut keys = h.output_channel_keys();
-            keys.sort_by(|a, b| a.0.cmp(&b.0));
-            keys.iter()
-                .map(|(_, key)| {
-                    NodeOutputItemMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Build optional output-size metric sets indexed by sorted output port name.
-fn make_output_size_metrics(
-    telemetry_handle: &Option<NodeTelemetryHandle>,
-    pipeline_context: &PipelineContext,
-) -> Vec<MeasurementMetricSet<NodeOutputSizeMetrics>> {
-    telemetry_handle
-        .as_ref()
-        .map(|h| {
-            let mut keys = h.output_channel_keys();
-            keys.sort_by(|a, b| a.0.cmp(&b.0));
-            keys.iter()
-                .map(|(_, key)| {
-                    NodeOutputSizeMetrics::register(
-                        &pipeline_context.metric_set_registrar_for_entity(*key),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Build per-node metric handles for the runtime control manager.
@@ -166,72 +99,46 @@ pub(crate) fn make_node_metric_handles(
     let item_counts_enabled = node_interests.contains(Interests::NODE_ITEM_COUNTS);
     let size_enabled = node_interests.contains(Interests::NODE_SIZE);
 
-    let input = if input_metrics_enabled {
-        telemetry_handle
-            .as_ref()
-            .and_then(|h| h.input_channel_key())
-            .map(|key| {
-                NodeInputMetrics::register(&pipeline_context.metric_set_registrar_for_entity(key))
+    let handle = telemetry_handle.as_ref();
+    let registrar =
+        handle.map(|h| pipeline_context.metric_set_registrar_for_entity(h.entity_key()));
+    let input_registrar = registrar
+        .as_ref()
+        .filter(|_| has_input && handle.is_some_and(|h| h.input_channel_key().is_some()));
+    let outputs_of = handle.zip(registrar.as_ref()).filter(|_| has_outputs);
+
+    let input = input_registrar
+        .filter(|_| input_metrics_enabled)
+        .map(NodeInputMetrics::register);
+    let input_completion = input_registrar
+        .filter(|_| completion_duration_enabled)
+        .map(NodeCompletionMetrics::register);
+    let input_size = input_registrar
+        .filter(|_| size_enabled)
+        .map(NodeInputSizeMetrics::register);
+    let input_items = input_registrar
+        .filter(|_| item_counts_enabled)
+        .map(NodeInputItemMetrics::register);
+    let outputs = outputs_of
+        .filter(|_| output_metrics_enabled)
+        .map(|(h, r)| register_per_output(h, |port| NodeOutputMetrics::register(r, port)))
+        .unwrap_or_default();
+    let output_completion = outputs_of
+        .filter(|_| completion_duration_enabled && !has_input)
+        .map(|(h, r)| {
+            register_per_output(h, |port| {
+                NodeCompletionMetrics::register(&r.clone().with_attributes(port))
             })
-    } else {
-        None
-    };
-    let input_completion = if completion_duration_enabled && has_input {
-        telemetry_handle
-            .as_ref()
-            .and_then(|h| h.input_channel_key())
-            .map(|key| {
-                NodeCompletionMetrics::register(
-                    &pipeline_context.metric_set_registrar_for_entity(key),
-                )
-            })
-    } else {
-        None
-    };
-    let input_size = if size_enabled && has_input {
-        telemetry_handle
-            .as_ref()
-            .and_then(|h| h.input_channel_key())
-            .map(|key| {
-                NodeInputSizeMetrics::register(
-                    &pipeline_context.metric_set_registrar_for_entity(key),
-                )
-            })
-    } else {
-        None
-    };
-    let input_items = if item_counts_enabled && has_input {
-        telemetry_handle
-            .as_ref()
-            .and_then(|h| h.input_channel_key())
-            .map(|key| {
-                NodeInputItemMetrics::register(
-                    &pipeline_context.metric_set_registrar_for_entity(key),
-                )
-            })
-    } else {
-        None
-    };
-    let outputs = if output_metrics_enabled {
-        make_output_metrics(telemetry_handle, pipeline_context)
-    } else {
-        Vec::new()
-    };
-    let output_completion = if completion_duration_enabled && has_outputs && !has_input {
-        make_output_completion_metrics(telemetry_handle, pipeline_context)
-    } else {
-        Vec::new()
-    };
-    let output_items = if item_counts_enabled && has_outputs {
-        make_output_item_metrics(telemetry_handle, pipeline_context)
-    } else {
-        Vec::new()
-    };
-    let output_size = if size_enabled && has_outputs {
-        make_output_size_metrics(telemetry_handle, pipeline_context)
-    } else {
-        Vec::new()
-    };
+        })
+        .unwrap_or_default();
+    let output_items = outputs_of
+        .filter(|_| item_counts_enabled)
+        .map(|(h, r)| register_per_output(h, |port| NodeOutputItemMetrics::register(r, port)))
+        .unwrap_or_default();
+    let output_size = outputs_of
+        .filter(|_| size_enabled)
+        .map(|(h, r)| register_per_output(h, |port| NodeOutputSizeMetrics::register(r, port)))
+        .unwrap_or_default();
     NodeMetricHandles {
         registry: pipeline_context.metrics_registry(),
         input,
@@ -1473,6 +1380,84 @@ mod tests {
         assert_eq!(handles.output_items.len(), 1);
         assert_eq!(handles.output_size.len(), 1);
         assert_eq!(registry.metric_set_count(), 5);
+    }
+
+    /// Scenario: every `node.*` set is enabled on a processor and on a receiver that both
+    /// have two outputs, wired in reverse name order.
+    /// Guarantees: all sets belong to the node. The input is reported once, outputs once per
+    /// port in the port order of `RouteData`, and completion has a port only on the receiver.
+    #[test]
+    fn node_metrics_are_reported_on_the_node_per_output_port() {
+        for has_input in [true, false] {
+            let (context, registry) = crate::testing::test_pipeline_ctx();
+            let node = context.register_node_entity();
+            let handle = NodeTelemetryHandle::new(registry.clone(), node);
+            let channel = |port: &'static str| {
+                context.register_node_channel_entity(
+                    port.into(),
+                    port.into(),
+                    ChannelKind::Pdata,
+                    ChannelMode::Local,
+                    ChannelType::Mpsc,
+                    ChannelImplementation::Internal,
+                )
+            };
+            if has_input {
+                handle.set_input_channel_key(channel("input"));
+            }
+            for port in ["b", "a"] {
+                handle.add_output_channel_key(port.into(), channel(port));
+            }
+
+            let handles = make_node_metric_handles(
+                &Some(handle),
+                &context,
+                has_input,
+                true,
+                Interests::NODE_INPUT_METRICS
+                    | Interests::NODE_OUTPUT_METRICS
+                    | Interests::NODE_COMPLETION_DURATION,
+                None,
+            );
+            assert!(
+                handles
+                    .outputs
+                    .iter()
+                    .all(|outputs| outputs.entity_key() == node)
+            );
+
+            let mut sets = Vec::new();
+            registry.visit_current_metrics_with_item_attrs(
+                |descriptor, entity, attributes, _| {
+                    assert_eq!(entity.schema_name(), "node");
+                    let port = attributes
+                        .iter()
+                        .find(|(key, _)| *key == "port.id")
+                        .map(|(_, port)| port.to_string());
+                    sets.push((descriptor.name, port));
+                },
+                true,
+            );
+            sets.sort();
+            sets.dedup();
+            let on = |name, port: &str| (name, Some(port.to_string()));
+            let expected = if has_input {
+                vec![
+                    ("node.completion", None),
+                    ("node.input", None),
+                    on("node.output", "a"),
+                    on("node.output", "b"),
+                ]
+            } else {
+                vec![
+                    on("node.completion", "a"),
+                    on("node.completion", "b"),
+                    on("node.output", "a"),
+                    on("node.output", "b"),
+                ]
+            };
+            assert_eq!(sets, expected);
+        }
     }
 
     /// Scenario: a pipeline has pending terminal metrics when telemetry cleanup starts.

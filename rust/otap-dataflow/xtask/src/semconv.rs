@@ -2391,18 +2391,6 @@ const ENTITY_SPECS: &[EntitySpec] = &[
         dynamic_identity: true,
     },
     EntitySpec {
-        r#type: "otap.node.protocol",
-        descriptor: "node.protocol.attrs",
-        relation: ScopeRelation::VariantOf("otap.node"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.node.custom.protocol",
-        descriptor: "node.custom.protocol.attrs",
-        relation: ScopeRelation::VariantOf("otap.node.custom"),
-        dynamic_identity: true,
-    },
-    EntitySpec {
         r#type: "otap.engine",
         descriptor: "engine",
         relation: ScopeRelation::Root,
@@ -2434,26 +2422,8 @@ const ENTITY_SPECS: &[EntitySpec] = &[
     },
     EntitySpec {
         r#type: "otap.node",
-        descriptor: "node.attrs",
-        relation: ScopeRelation::Parent("otap.pipeline"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.node.custom",
-        descriptor: "node.custom.attrs",
-        relation: ScopeRelation::VariantOf("otap.node"),
-        dynamic_identity: true,
-    },
-    EntitySpec {
-        r#type: "otap.node.topic",
-        descriptor: "node.topic.attrs",
-        relation: ScopeRelation::VariantOf("otap.node"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.node.custom.topic",
-        descriptor: "node.custom.topic.attrs",
-        relation: ScopeRelation::VariantOf("otap.node.custom"),
+        descriptor: "node",
+        relation: ScopeRelation::Parent("otap.pipeline_instance"),
         dynamic_identity: true,
     },
     EntitySpec {
@@ -2692,6 +2662,11 @@ impl Registry {
             if spec.r#type == "otap.engine" {
                 scope.insert("service.instance.id".to_owned());
             }
+            // Nodes pass the user-defined attributes as `extra_scope`, which is not
+            // part of the entity declaration.
+            if spec.r#type == "otap.node" {
+                scope.insert("custom".to_owned());
+            }
             self.check_scope_attributes(entity, &scope, errors);
         }
     }
@@ -2724,7 +2699,7 @@ impl Registry {
                         entity.r#type
                     ));
                 }
-                if matches!(key.as_str(), "node.type" | "node.urn")
+                if matches!(key.as_str(), "node.kind" | "node.type" | "node.urn")
                     && !(descriptive && attr.requirement_level.as_deref() == Some("required"))
                 {
                     errors.push(format!(
@@ -3229,6 +3204,22 @@ fn flatten_attribute_set(
     result
 }
 
+/// The attribute sets that nodes attach with `MetricSetRegistrar::with_attributes`. They are
+/// not part of the metric set declaration, so the source scan cannot find them.
+fn registrar_attribute_sets(metric_set: &str) -> &'static [&'static str] {
+    match metric_set {
+        "node.completion" => &["PortAttributes"],
+        "receiver.received" | "receiver.processing" => {
+            &["TopicAttributes", "SyslogCefProtocolAttributes"]
+        }
+        "exporter.attempted" => &["TopicAttributes"],
+        name if name.starts_with("receiver.topic") || name.starts_with("exporter.topic") => {
+            &["TopicAttributes"]
+        }
+        _ => &[],
+    }
+}
+
 fn expected_metric_attributes(
     inventory: &Inventory,
     metric: &MetricDefinition,
@@ -3240,6 +3231,11 @@ fn expected_metric_attributes(
         .iter()
         .chain(&metric.measurement_attribute_sets)
         .cloned()
+        .chain(
+            registrar_attribute_sets(&metric.metric_set)
+                .iter()
+                .map(|rust_type| (*rust_type).to_owned()),
+        )
         .collect::<Vec<_>>();
     let mut visited = BTreeSet::new();
     while let Some(rust_type) = pending.pop() {
@@ -3302,27 +3298,7 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
             "otap.node.channel.custom",
             "otap.extension.channel",
         ],
-        "node.input" | "node.output" | "node.completion" => {
-            &["otap.node.channel", "otap.node.channel.custom"]
-        }
-        name if name.starts_with("receiver.topic") || name.starts_with("exporter.topic") => {
-            &["otap.node.topic", "otap.node.custom.topic"]
-        }
-        "receiver.received" | "receiver.processing" => &[
-            "otap.node",
-            "otap.node.custom",
-            "otap.node.topic",
-            "otap.node.custom.topic",
-            "otap.node.protocol",
-            "otap.node.custom.protocol",
-        ],
-        "exporter.attempted" => &[
-            "otap.node",
-            "otap.node.custom",
-            "otap.node.topic",
-            "otap.node.custom.topic",
-        ],
-        _ => &["otap.node", "otap.node.custom"],
+        _ => &["otap.node"],
     };
     entities.iter().map(|entity| (*entity).to_owned()).collect()
 }
@@ -3341,7 +3317,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
         } else if name.starts_with("flow.") {
             &["otap.flow"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
-            &["otap.node.topic", "otap.node.custom.topic"]
+            &["otap.node"]
         } else if name.starts_with("extension.")
             || name.starts_with("opamp.controller_extension.")
             || event
@@ -3361,12 +3337,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
         } else if event.sources.iter().any(|source| {
             source.contains("crates/engine/") || source.contains("crates/controller/")
         }) {
-            &[
-                "otap.engine",
-                "otap.pipeline_instance",
-                "otap.node",
-                "otap.node.custom",
-            ]
+            &["otap.engine", "otap.pipeline_instance", "otap.node"]
         } else if event.sources.iter().any(|source| {
             source.contains("core-nodes")
                 || source.contains("contrib-nodes")
@@ -3377,7 +3348,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
                 || source.contains("crates/wasm-host/")
                 || source.contains("crates/scraper/")
         }) {
-            &["otap.node", "otap.node.custom"]
+            &["otap.node"]
         } else {
             &["otap.engine"]
         };
@@ -3903,13 +3874,15 @@ mod tests {
         let node = &registry.entities["otap.node"];
         let expected = [
             "core.id",
-            "deployment.generation",
+            "custom",
             "node.id",
-            "node.type",
+            "node.kind",
             "node.urn",
-            "numa.node.id",
-            "pipeline.group.id",
+            "numa_node.id",
             "pipeline.id",
+            "pipeline.uid",
+            "pipeline_group.id",
+            "pipeline_instance.deployment_generation",
         ]
         .map(str::to_owned)
         .into_iter()
@@ -3932,7 +3905,7 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("service.instance.id"))
         );
-        for key in ["node.type", "node.urn"] {
+        for key in ["node.kind", "node.urn"] {
             let mut changed = node.clone();
             let index = changed
                 .description
@@ -4081,11 +4054,11 @@ mod tests {
         let mut registry = registry_fixture();
         for (target, diagnostic) in [
             ("missing", "unknown scope missing"),
-            ("otap.node.custom.topic", "cycle"),
+            ("otap.node.channel.custom", "cycle"),
         ] {
             registry
                 .entities
-                .get_mut("otap.node.custom")
+                .get_mut("otap.node.channel")
                 .unwrap()
                 .annotations
                 .otap_dataflow

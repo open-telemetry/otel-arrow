@@ -15,9 +15,7 @@ use otel_arrow_dfe_engine::admission::{
     AdmissionContext, AdmissionDecision, AdmissionDimension, LocalAdmissionGate,
 };
 use otel_arrow_dfe_engine::config::ReceiverConfig;
-use otel_arrow_dfe_engine::context::{
-    NodeAttributeSet, NodeWithCustomAttributeSet, PipelineContext,
-};
+use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
 use otel_arrow_dfe_engine::memory_limiter::LocalReceiverAdmissionState;
 use otel_arrow_dfe_engine::node::NodeId;
@@ -45,7 +43,6 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, UpDownCounter};
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU64};
@@ -147,10 +144,10 @@ enum Protocol {
 }
 
 impl Protocol {
-    const fn as_str(&self) -> &'static str {
+    const fn telemetry_attribute(&self) -> SyslogCefProtocol {
         match self {
-            Self::Tcp(_) => "tcp",
-            Self::Udp(_) => "udp",
+            Self::Tcp(_) => SyslogCefProtocol::Tcp,
+            Self::Udp(_) => SyslogCefProtocol::Udp,
         }
     }
 }
@@ -564,7 +561,7 @@ impl SyslogCefReceiver {
     ) -> Self {
         let metrics = Rc::new(RefCell::new(SyslogCefReceiverMetrics::register(
             &pipeline,
-            config.protocol.as_str(),
+            config.protocol.telemetry_attribute(),
         )));
         SyslogCefReceiver {
             config,
@@ -1514,43 +1511,12 @@ pub enum SyslogCefProtocol {
     Udp,
 }
 
-/// Node identity extended with the configured Syslog transport protocol.
-#[attribute_set(scope, name = "node.protocol.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-struct NodeWithProtocolAttributeSet {
-    /// Base node attributes.
-    #[compose]
-    node_attrs: NodeAttributeSet,
+/// Configured transport protocol of the shared receiver metric sets.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone, Copy)]
+struct SyslogCefProtocolAttributes {
     /// Transport protocol associated with the receiver metrics.
-    protocol: Cow<'static, str>,
-}
-
-/// Custom node identity extended with the configured Syslog transport protocol.
-#[attribute_set(scope, name = "node.custom.protocol.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-struct NodeWithCustomProtocolAttributeSet {
-    /// Base node and custom telemetry attributes.
-    #[compose]
-    node_custom_attrs: NodeWithCustomAttributeSet,
-    /// Transport protocol associated with the receiver metrics.
-    protocol: Cow<'static, str>,
-}
-
-fn register_syslog_entity(
-    pipeline_ctx: &PipelineContext,
-    protocol: &'static str,
-) -> otel_arrow_dfe_telemetry::registry::EntityKey {
-    if pipeline_ctx.has_custom_node_attributes() {
-        pipeline_ctx.register_entity(NodeWithCustomProtocolAttributeSet {
-            node_custom_attrs: pipeline_ctx.node_with_custom_attribute_set(),
-            protocol: protocol.into(),
-        })
-    } else {
-        pipeline_ctx.register_entity(NodeWithProtocolAttributeSet {
-            node_attrs: pipeline_ctx.node_attribute_set(),
-            protocol: protocol.into(),
-        })
-    }
+    protocol: SyslogCefProtocol,
 }
 
 /// Protocol and bounded error type dimensions for a rejected syslog request.
@@ -1633,12 +1599,13 @@ pub struct SyslogCefReceiverMetrics {
 impl SyslogCefReceiverMetrics {
     /// Registers all syslog cef receiver metric sets for a pipeline node.
     #[must_use]
-    pub fn register(pipeline_ctx: &PipelineContext, protocol: &'static str) -> Self {
+    pub fn register(pipeline_ctx: &PipelineContext, protocol: SyslogCefProtocol) -> Self {
         let signal_attrs = SignalRegistrationAttributes {
             signal: SignalType::Logs,
         };
-        let entity = register_syslog_entity(pipeline_ctx, protocol);
-        let registrar = pipeline_ctx.metric_set_registrar_for_entity(entity);
+        let registrar = pipeline_ctx
+            .metric_set_registrar()
+            .with_attributes(&SyslogCefProtocolAttributes { protocol });
         Self {
             received: ReceiverMetrics::register_with_distribution(
                 &registrar,
@@ -1806,7 +1773,7 @@ mod tests {
                 arrival: Rc::new(ArrivalBinding::default()),
                 metrics: Rc::new(RefCell::new(SyslogCefReceiverMetrics::register(
                     &pipeline_ctx,
-                    "tcp",
+                    SyslogCefProtocol::Tcp,
                 ))),
                 admission_state: LocalReceiverAdmissionState::from_process_state(
                     &otel_arrow_dfe_engine::memory_limiter::MemoryPressureState::default(),
@@ -4224,6 +4191,7 @@ mod telemetry_tests {
         setup_test_runtime, test_node, test_pipeline_ctx_with_interests,
     };
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+    use std::collections::BTreeSet;
     use std::time::Instant;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
@@ -4234,99 +4202,64 @@ mod telemetry_tests {
         test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS).0
     }
 
-    fn registered_shared_metric_protocol(config: Config) -> (Vec<String>, bool) {
-        let (pipeline, registry) = test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS);
+    /// The names of the metric sets registered with and without a `protocol` data point
+    /// attribute, after checking that every one of them has the value `expected`.
+    fn metric_sets_by_protocol(
+        config: Config,
+        expected: &str,
+    ) -> (BTreeSet<&'static str>, BTreeSet<&'static str>) {
+        let (pipeline, registry) = test_pipeline_ctx_with_interests(
+            Interests::NODE_OUTPUT_METRICS | Interests::NODE_LOCAL_DURATION,
+        );
         let _receiver = SyslogCefReceiver::with_pipeline(pipeline, config);
-        let mut entities = Vec::new();
-        let mut protocol_is_measurement_attribute = false;
+        let (mut with, mut without) = (BTreeSet::new(), BTreeSet::new());
         registry.visit_current_metrics_with_item_attrs(
             |descriptor, entity, item_attributes, _| {
-                if descriptor.name == "receiver.received"
-                    || descriptor.name == "receiver.processing"
+                assert!(!entity.attributes_to_string().contains("protocol"));
+                // The transport and rejection sets have a measured `protocol` of their own.
+                if descriptor.name.starts_with("receiver.syslog_cef.") {
+                    let _ = without.insert(descriptor.name);
+                } else if let Some((_, protocol)) =
+                    item_attributes.iter().find(|(key, _)| *key == "protocol")
                 {
-                    entities.push(entity.attributes_to_string());
-                    protocol_is_measurement_attribute |=
-                        item_attributes.iter().any(|(key, _)| *key == "protocol");
+                    assert_eq!(*protocol, expected);
+                    let _ = with.insert(descriptor.name);
+                } else {
+                    let _ = without.insert(descriptor.name);
                 }
             },
             true,
         );
-        (entities, protocol_is_measurement_attribute)
+        (with, without)
     }
 
-    /// Scenario: TCP and UDP Syslog receivers register shared receiver metrics.
-    /// Guarantees: every shared metric set carries the configured protocol as a fixed entity
-    /// attribute instead of adding protocol to per-message measurement attributes.
+    /// Scenario: TCP and UDP Syslog receivers register their metric sets.
+    /// Guarantees: the shared receiver sets carry the configured protocol on their data points,
+    /// and no set has it in its scope.
     #[test]
-    fn shared_metrics_register_configured_protocol_entity_attribute() {
-        let (tcp, tcp_protocol_is_measurement_attribute) = registered_shared_metric_protocol(
-            Config::new_tcp("127.0.0.1:0".parse().expect("valid TCP address")),
-        );
-        assert!(!tcp.is_empty());
-        assert!(tcp.iter().all(|entity| entity.contains("protocol=tcp")));
-        assert!(!tcp_protocol_is_measurement_attribute);
-
-        let (udp, udp_protocol_is_measurement_attribute) = registered_shared_metric_protocol(
-            Config::new_udp("127.0.0.1:0".parse().expect("valid UDP address")),
-        );
-        assert!(!udp.is_empty());
-        assert!(udp.iter().all(|entity| entity.contains("protocol=udp")));
-        assert!(!udp_protocol_is_measurement_attribute);
-    }
-
-    /// Scenario: a Syslog receiver node has a custom telemetry identity attribute.
-    /// Guarantees: the Syslog-owned protocol entity composes custom node identity without
-    /// exposing protocol as a per-message measurement attribute.
-    #[test]
-    fn shared_metrics_protocol_entity_preserves_custom_node_identity() {
-        use otel_arrow_dfe_config::node::NodeKind;
-        use otel_arrow_dfe_config::pipeline::telemetry::{
-            AttributeValue as ConfigAttributeValue, TelemetryAttribute,
-        };
-        use otel_arrow_dfe_engine::context::ControllerContext;
-        use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-        use std::collections::HashMap;
-
-        let registry = TelemetryRegistryHandle::new();
-        let controller = ControllerContext::new(registry.clone());
-        let mut custom = HashMap::new();
-        let _ = custom.insert(
-            "custom.identity.foo".to_string(),
-            TelemetryAttribute::new(ConfigAttributeValue::String("bar".to_string())),
-        );
-        let pipeline = controller
-            .pipeline_context_with("test_grp".into(), "test_pipeline".into(), 0, 1, 0)
-            .with_node_context(
-                "syslog".into(),
-                SYSLOG_CEF_RECEIVER_URN.into(),
-                NodeKind::Receiver,
-                custom,
+    fn shared_metrics_carry_the_configured_protocol_on_data_points() {
+        for (config, expected) in [
+            (
+                Config::new_tcp("127.0.0.1:0".parse().expect("valid TCP address")),
+                "tcp",
+            ),
+            (
+                Config::new_udp("127.0.0.1:0".parse().expect("valid UDP address")),
+                "udp",
+            ),
+        ] {
+            let (with, without) = metric_sets_by_protocol(config, expected);
+            assert_eq!(
+                with,
+                BTreeSet::from(["receiver.processing", "receiver.received"])
             );
-
-        let _metrics = SyslogCefReceiverMetrics::register(&pipeline, "tcp");
-        let mut entities = Vec::new();
-        registry.visit_current_metrics_with_item_attrs(
-            |descriptor, entity, _, _| {
-                if descriptor.name == "receiver.received"
-                    || descriptor.name == "receiver.processing"
-                {
-                    entities.push((entity.schema_name(), entity.attributes_to_string()));
-                }
-            },
-            true,
-        );
-
-        assert!(!entities.is_empty());
-        assert!(
-            entities
-                .iter()
-                .all(|(schema, _)| *schema == "node.custom.protocol.attrs")
-        );
-        assert!(entities.iter().all(|(_, rendered)| {
-            rendered.contains("protocol=tcp")
-                && rendered.contains("node.id=syslog")
-                && rendered.contains("custom={custom.identity.foo=bar}")
-        }));
+            assert!(
+                without
+                    .iter()
+                    .all(|name| name.starts_with("receiver.syslog_cef.")),
+                "{without:?}"
+            );
+        }
     }
 
     fn received_count(
@@ -5471,7 +5404,7 @@ mod telemetry_tests {
     #[test]
     fn terminal_snapshots_preserve_enum_attribute_values_once() {
         let pipeline_ctx = test_pipeline_context();
-        let mut metrics = SyslogCefReceiverMetrics::register(&pipeline_ctx, "tcp");
+        let mut metrics = SyslogCefReceiverMetrics::register(&pipeline_ctx, SyslogCefProtocol::Tcp);
 
         let completed = metrics.received.processing().run(|processing| {
             processing.set_payload_size_with(|| 64);

@@ -167,43 +167,21 @@ pub struct NodeAttributeSet {
     pub node_type: Cow<'static, str>,
 }
 
-/// Node attributes extended with user-configured custom telemetry attributes.
-///
-/// This is used only when a node has non-empty `entity.extend.identity_attributes` in its config.
-/// Nodes without custom attributes use [`NodeAttributeSet`] directly, avoiding
-/// empty `custom={}` noise in telemetry output.
-#[attribute_set(scope, name = "node.custom.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct NodeWithCustomAttributeSet {
-    /// Base node attributes.
-    #[compose]
-    pub node_attrs: NodeAttributeSet,
-
-    /// Custom user-defined telemetry attributes.
-    #[compose]
-    pub custom_attrs: CustomAttributeSet,
+/// The output port that a node-owned metric set reports on.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct PortAttributes {
+    /// Port id.
+    #[attribute_key = "port.id"]
+    pub port_id: String,
 }
 
-/// Node attributes extended with a topic name.
-#[attribute_set(scope, name = "node.topic.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct NodeWithTopicAttributeSet {
-    /// Base node attributes.
-    #[compose]
-    pub node_attrs: NodeAttributeSet,
-    /// Topic name associated with the node metrics.
-    pub topic: Cow<'static, str>,
-}
-
-/// Node attributes (including custom telemetry attributes) extended with a topic name.
-#[attribute_set(scope, name = "node.custom.topic.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct NodeWithCustomTopicAttributeSet {
-    /// Base node + custom telemetry attributes.
-    #[compose]
-    pub node_custom_attrs: NodeWithCustomAttributeSet,
-    /// Topic name associated with the node metrics.
-    pub topic: Cow<'static, str>,
+/// The topic that the metric sets of a topic node report on.
+#[attribute_set(item, registration)]
+#[derive(Debug, Clone)]
+pub struct TopicAttributes {
+    /// Topic name.
+    pub topic: String,
 }
 
 /// A custom attribute set that holds arbitrary key-value pairs as a single

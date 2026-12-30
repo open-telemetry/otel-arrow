@@ -48,19 +48,19 @@ function sortEdgeRef(a, b) {
   });
 }
 
-function resolveTopicName(attrs) {
-  const value = attrs.topic;
-  return value != null && value !== "" ? String(value) : "";
-}
-
-function buildTopicEndpoint(set, role) {
+// The topic is a data point attribute, so one set can name several topics.
+function buildTopicEndpoints(set, role) {
   const attrs = normalizeAttributes(set.attributes || {});
-  const topic = resolveTopicName(attrs);
   const pipelineId = getPipelineId(attrs);
-  if (!topic || !pipelineId) return null;
+  if (!pipelineId) return [];
 
+  const topics = new Set(
+    (set.metrics || [])
+      .map((metric) => normalizeAttributes(metric.attributes).topic)
+      .filter(Boolean)
+  );
   const groupId = getPipelineGroupId(attrs);
-  return {
+  return Array.from(topics, (topic) => ({
     role,
     topic,
     processInstanceId: attrs["process.instance.id"] || "",
@@ -68,7 +68,7 @@ function buildTopicEndpoint(set, role) {
     groupId,
     pipelineId,
     nodeId: attrs["node.id"] || "",
-  };
+  }));
 }
 
 function getOrCreatePipelineState(pipelinesByKey, endpoint) {
@@ -154,28 +154,27 @@ export function buildInterPipelineTopology(metricSets) {
     }
 
     const role = set.name === "exporter.topic" ? "exporter" : "receiver";
-    const endpoint = buildTopicEndpoint(set, role);
-    if (!endpoint) continue;
+    for (const endpoint of buildTopicEndpoints(set, role)) {
+      const endpointId =
+        `${role}\u0000${endpoint.processInstanceId}\u0000${endpoint.topic}` +
+        `\u0000${endpoint.pipelineKey}\u0000${endpoint.nodeId}`;
+      if (endpointIds.has(endpointId)) continue;
+      endpointIds.add(endpointId);
 
-    const endpointId =
-      `${role}\u0000${endpoint.processInstanceId}\u0000${endpoint.topic}` +
-      `\u0000${endpoint.pipelineKey}\u0000${endpoint.nodeId}`;
-    if (endpointIds.has(endpointId)) continue;
-    endpointIds.add(endpointId);
+      const pipeline = getOrCreatePipelineState(pipelinesByKey, endpoint);
+      if (role === "exporter") {
+        pipeline.hasTopicExporters = true;
+      } else {
+        pipeline.hasTopicReceivers = true;
+      }
 
-    const pipeline = getOrCreatePipelineState(pipelinesByKey, endpoint);
-    if (role === "exporter") {
-      pipeline.hasTopicExporters = true;
-    } else {
-      pipeline.hasTopicReceivers = true;
+      const joinKey = `${endpoint.processInstanceId}\u0000${endpoint.topic}`;
+      const map = role === "exporter" ? exportersByJoinKey : receiversByJoinKey;
+      if (!map.has(joinKey)) {
+        map.set(joinKey, []);
+      }
+      map.get(joinKey).push(endpoint);
     }
-
-    const joinKey = `${endpoint.processInstanceId}\u0000${endpoint.topic}`;
-    const map = role === "exporter" ? exportersByJoinKey : receiversByJoinKey;
-    if (!map.has(joinKey)) {
-      map.set(joinKey, []);
-    }
-    map.get(joinKey).push(endpoint);
   }
 
   const edges = [];

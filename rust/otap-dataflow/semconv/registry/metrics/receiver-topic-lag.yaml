@@ -9,6 +9,8 @@ metrics:
   attributes:
   - ref: event.type
     requirement_level: recommended
+  - ref: topic
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -16,7 +18,6 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.topic
-      - otap.node.custom.topic
+      - otap.node
       metric_set: receiver.topic.lag
       availability: feature = "topic"

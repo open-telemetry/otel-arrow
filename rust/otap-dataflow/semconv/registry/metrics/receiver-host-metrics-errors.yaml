@@ -17,6 +17,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.host_metrics.errors
       availability: feature = "host-metrics"

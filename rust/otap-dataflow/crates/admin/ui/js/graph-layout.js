@@ -197,7 +197,7 @@ function layoutSinglePipelineGraph(nodes, edges, constants) {
   const exporters = [];
 
   nodes.forEach((node) => {
-    const type = (node.attrs["node.type"] || "processor").toLowerCase();
+    const type = (node.attrs["node.kind"] || "processor").toLowerCase();
     if (type === "receiver") {
       receivers.push(node);
     } else if (type === "exporter") {

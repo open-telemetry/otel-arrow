@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.config.endpoints.failed
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.config.endpoints.loaded
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.cors.preflight.requests
@@ -65,7 +62,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.events.oversized
@@ -82,7 +78,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.ikey.ignored
@@ -99,7 +94,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.ikey.rejected
@@ -116,7 +110,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.ikey.unauthorized
@@ -133,7 +126,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"
 - name: receiver.microsoft_json.received.logs.invalid
@@ -150,6 +142,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.microsoft_json
       availability: feature = "microsoft-json"

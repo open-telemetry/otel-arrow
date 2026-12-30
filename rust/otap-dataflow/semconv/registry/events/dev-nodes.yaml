@@ -13,7 +13,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.exporter.perf
@@ -35,7 +34,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -54,7 +52,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -73,7 +70,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -101,7 +97,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -123,7 +118,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -145,7 +139,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -164,7 +157,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -186,7 +178,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator
@@ -210,7 +201,6 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       wire:
         scope_names:
         - otel.receiver.traffic_generator

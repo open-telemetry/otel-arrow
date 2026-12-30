@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.flushed.batches
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.forwarded.samples
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.late.registration.retries
@@ -65,7 +62,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.lost.perf.samples
@@ -82,7 +78,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.received.samples
@@ -99,7 +94,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")
 - name: receiver.user_events.sessions.started
@@ -116,6 +110,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.user_events
       availability: all (feature = "user-events" , target_os = "linux")

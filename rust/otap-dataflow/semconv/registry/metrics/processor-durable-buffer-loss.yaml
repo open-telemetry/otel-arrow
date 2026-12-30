@@ -18,7 +18,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.loss
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.loss.bytes
@@ -38,7 +37,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.loss
       availability: feature = "durable-buffer"
 - name: processor.durable_buffer.loss.items
@@ -60,6 +58,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: processor.durable_buffer.loss
       availability: feature = "durable-buffer"

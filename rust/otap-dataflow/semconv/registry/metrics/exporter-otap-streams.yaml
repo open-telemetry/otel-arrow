@@ -17,7 +17,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         instrument: HistogramNormal
@@ -39,7 +38,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         field: correlation_enqueue_duration_seconds
@@ -62,7 +60,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         field: encode_duration_seconds
@@ -85,7 +82,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         instrument: HistogramNormal
@@ -107,7 +103,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         field: enqueue_duration_seconds
@@ -130,7 +125,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         instrument: HistogramNormal
@@ -152,7 +146,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: exporter.otap.streams
       rust:
         field: response_wait_duration_seconds

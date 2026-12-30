@@ -2826,6 +2826,42 @@ mod test {
 
     fn materialize_unit(_: &mut (), _: &pdata_context::ContextMaterializationPlan) {}
 
+    /// Scenario: the factory of a node registers a metric set and then fails.
+    /// Guarantees: the failed build leaves neither the node entity nor the metric set behind.
+    #[test]
+    fn failed_node_build_releases_the_node_entity() {
+        static FACTORY: PipelineFactory<()> = PipelineFactory::new(&[], &[], &[], &[]);
+        let (mut context, registry) = testing::test_pipeline_ctx();
+        let _instance = testing::register_test_instance(&mut context);
+        let entities = registry.entity_count();
+        let mut build_state = BuildState::new();
+        let node_id = build_state
+            .next_node_id("node".into(), NodeType::Exporter, PipeNode::new(0))
+            .expect("node id");
+
+        let result: Result<ExporterWrapper<()>, Error> = FACTORY.build_node_wrapper(
+            &mut build_state,
+            &context,
+            NodeType::Exporter,
+            node_id,
+            false,
+            || {
+                let _metrics = flow_metrics::FlowInputMessageMetrics::register(
+                    &context.metric_set_registrar(),
+                );
+                assert_eq!(registry.entity_count(), entities + 1);
+                assert_eq!(registry.metric_set_count(), 1);
+                Err(Error::InternalError {
+                    message: "node build failed".into(),
+                })
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(registry.entity_count(), entities);
+        assert_eq!(registry.metric_set_count(), 0);
+    }
+
     /// Scenario: receiver construction sees every plan/materializer compatibility combination.
     /// Guarantees: only a present plan without a registered materializer fails configuration.
     #[test]

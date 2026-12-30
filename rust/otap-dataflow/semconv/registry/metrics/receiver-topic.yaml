@@ -6,6 +6,9 @@ metrics:
   unit: '{event}'
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: topic
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -13,8 +16,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.topic
-      - otap.node.custom.topic
+      - otap.node
       metric_set: receiver.topic
       availability: feature = "topic"
 - name: receiver.topic.lagged.messages
@@ -23,6 +25,9 @@ metrics:
   unit: '{message}'
   stability: development
   requirement_level: recommended
+  attributes:
+  - ref: topic
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -30,7 +35,6 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.topic
-      - otap.node.custom.topic
+      - otap.node
       metric_set: receiver.topic
       availability: feature = "topic"

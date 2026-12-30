@@ -10,6 +10,7 @@
   } from "./control-utils.js";
   import { buildMetricsCandidates } from "./metrics-api.js";
   import {
+    dataPointKey,
     formatPipelineGroupLabel,
     getPipelineGroupId,
     getPipelineId,
@@ -1883,7 +1884,7 @@
     if (!q) return { nodes, edges };
     const nodeMatches = new Set();
     nodes.forEach((node) => {
-      const type = node.attrs?.["node.type"] || "";
+      const type = node.attrs?.["node.kind"] || "";
       const ports = (node.outPorts || []).join(" ");
       const nodeLabel = node.displayId || node.id;
       const pipelineId = node.attrs?.["pipeline.id"] || "";
@@ -2723,7 +2724,7 @@
         nonRate.push({ metric, showRate: false });
         return;
       }
-      const metricKey = buildNodeMetricKey(setName, metric.name);
+      const metricKey = buildNodeMetricKey(setName, metric);
       const points = getNodeMetricPoints(nodeId, metricKey, startMs, endMs);
       const hasValues = points.length > 0;
       const allZero =
@@ -2753,12 +2754,11 @@
             if (entry.showRate && nodeId && setName) {
               const unitLabel = entry.scale.label || formatRateUnitLabel(metric.unit);
               const brief = metric.brief ? String(metric.brief) : "";
-              const safeMetricName = escapeHtml(metric.name);
+              const safeMetricName = escapeHtml(formatMetricLabel(metric));
               const safeUnitLabel = escapeHtml(unitLabel);
               const safeBrief = escapeHtml(brief);
               const safeNodeId = escapeAttr(nodeId);
-              const safeSetName = escapeAttr(setName);
-              const safeMetricNameAttr = escapeAttr(metric.name);
+              const safeMetricKey = escapeAttr(buildNodeMetricKey(setName, metric));
               const safeUnit = escapeAttr(normalizeUnit(metric.unit));
               return `
                 <div class="node-metric-rate-block">
@@ -2766,14 +2766,14 @@
                     <span>${safeMetricName}${unitLabel ? ` <span class="node-metric-rate-unit">(${safeUnitLabel})</span>` : ""}</span>
                   </div>
                   ${brief ? `<div class="node-metric-rate-brief">${safeBrief}</div>` : ""}
-                  <div class="node-metric-rate-chart" data-node-id="${safeNodeId}" data-set-name="${safeSetName}" data-metric-name="${safeMetricNameAttr}" data-unit="${safeUnit}">
+                  <div class="node-metric-rate-chart" data-node-id="${safeNodeId}" data-metric-key="${safeMetricKey}" data-unit="${safeUnit}">
                     <canvas></canvas>
                     <div class="node-metric-rate-overlay hidden"></div>
                   </div>
                 </div>`;
             }
             const valueLabel = baseValue;
-            const safeMetricName = escapeHtml(metric.name);
+            const safeMetricName = escapeHtml(formatMetricLabel(metric));
             const safeValueLabel = escapeHtml(valueLabel);
             return `
               <div class="flex items-start justify-between gap-3">
@@ -2883,6 +2883,14 @@
       .join("");
   }
 
+  function formatMetricLabel(metric) {
+    const attrs = Object.entries(normalizeAttributes(metric.attributes)).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+    if (!attrs.length) return metric.name;
+    return `${metric.name}{${attrs.map(([key, value]) => `${key}=${value}`).join(", ")}}`;
+  }
+
   function renderMetricTable(metrics) {
     const filtered = filterZeroMetrics(metrics || []);
     if (!filtered.length) {
@@ -2893,13 +2901,7 @@
         ${filtered
           .map(
             (metric) => {
-              const measurementAttrs = Object.entries(
-                normalizeAttributes(metric.attributes || {})
-              ).sort(([a], [b]) => a.localeCompare(b));
-              const measurementLabel = measurementAttrs.length
-                ? `{${measurementAttrs.map(([key, value]) => `${key}=${value}`).join(", ")}}`
-                : "";
-              const safeMetricName = escapeHtml(`${metric.name}${measurementLabel}`);
+              const safeMetricName = escapeHtml(formatMetricLabel(metric));
               const safeValue = escapeHtml(formatValueWithUnit(metric.value, metric.unit));
               return `
               <div class="flex items-start justify-between gap-3">
@@ -2917,8 +2919,8 @@
     selectionDetailsController.clearChannelChart();
   }
 
-  function buildNodeMetricKey(setName, metricName) {
-    return `${setName}::${metricName}`;
+  function buildNodeMetricKey(setName, metric) {
+    return `${setName}::${metric.name}::${dataPointKey(metric.attributes)}`;
   }
 
   function getNodeMetricPoints(nodeId, metricKey, startMs, endMs) {
@@ -3272,11 +3274,9 @@
       const canvas = container.querySelector("canvas");
       if (!canvas || !window.Chart) return;
       const nodeId = container.dataset.nodeId;
-      const setName = container.dataset.setName;
-      const metricName = container.dataset.metricName;
+      const metricKey = container.dataset.metricKey;
       const unit = container.dataset.unit || "";
-      if (!nodeId || !setName || !metricName) return;
-      const metricKey = buildNodeMetricKey(setName, metricName);
+      if (!nodeId || !metricKey) return;
       const points = getNodeMetricPoints(nodeId, metricKey, startMs, endMs);
       const tsLabels = points.map((point) => point.ts);
       const labels = tsLabels.map((ts) => new Date(ts).toLocaleTimeString());

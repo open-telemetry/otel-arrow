@@ -82,7 +82,7 @@ export function updateNodeSeries({
         if (!shouldShowNodeRate(metric)) return;
         if (!Number.isFinite(metric.value)) return;
         const rate = metric.value / sampleSeconds;
-        const metricKey = buildNodeMetricKey(set.name, metric.name);
+        const metricKey = buildNodeMetricKey(set.name, metric);
         const series = entry.metrics.get(metricKey) || { points: [] };
         series.points.push({ ts: nowMs, value: rate });
         series.points = series.points.filter((point) => point.ts >= cutoff);

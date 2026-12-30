@@ -329,10 +329,6 @@ params:
       - type: NodeOutputSizeMetrics
         metrics:
         - node.output.size
-  - id: otap.processor.batch
-    rust:
-      package: otel-arrow-dfe-core-nodes
-      type: BatchProcessorMetrics
   - id: pipeline
     rust:
       package: otel-arrow-dfe-engine
@@ -353,6 +349,10 @@ params:
     rust:
       package: otel-arrow-dfe-core-nodes
       type: AttributesProcessorModifiedMetrics
+  - id: processor.batch
+    rust:
+      package: otel-arrow-dfe-core-nodes
+      type: BatchProcessorMetrics
   - id: processor.compute
     rust:
       package: otel-arrow-dfe-engine

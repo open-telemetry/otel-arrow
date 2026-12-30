@@ -14,7 +14,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.data.points.decoded
@@ -31,7 +30,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrape.duration.ns
@@ -48,7 +46,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.completed
@@ -65,7 +62,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.failed
@@ -82,7 +78,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.scrapes.started
@@ -99,7 +94,6 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
 - name: receiver.prometheus.send.failures
@@ -116,6 +110,5 @@ metrics:
     otap_dataflow:
       scope_entities:
       - otap.node
-      - otap.node.custom
       metric_set: receiver.prometheus
       availability: feature = "prometheus"
