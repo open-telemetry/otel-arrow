@@ -9,7 +9,7 @@ use otel_arrow_dfe_telemetry::common_attributes::{Outcome, OutcomeAttributes, Si
 use otel_arrow_dfe_telemetry::error::Error;
 use otel_arrow_dfe_telemetry::instrument::{Counter, ObserveCounter};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet};
-use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use otel_arrow_dfe_telemetry::reporter::{MetricsReporter, ReportOutcome};
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 
 /// Non-signal-partitioned operational metrics for the WASM processor node.
@@ -157,6 +157,7 @@ pub struct WasmProcessorAllMetrics {
     /// Signal-partitioned dropped item counters.
     pub dropped: MeasurementMetricSet<WasmDroppedMetrics>,
     pub(crate) guest_counter_add_value_total: u64,
+    next_report_set: usize,
 }
 
 impl WasmProcessorAllMetrics {
@@ -169,16 +170,27 @@ impl WasmProcessorAllMetrics {
             host_service: WasmHostServiceMetrics::register(pipeline_ctx),
             dropped: WasmDroppedMetrics::register(pipeline_ctx),
             guest_counter_add_value_total: 0,
+            next_report_set: 0,
         }
     }
 
-    /// Report all metric sets to the provided reporter.
+    /// Report one round of metric sets, resuming from the first deferred set.
     pub fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), Error> {
-        reporter
-            .report(&mut self.pdata)
-            .and_then(|()| reporter.report_measurement(&mut self.guest_process))
-            .and_then(|()| reporter.report_measurement(&mut self.host_service))
-            .and_then(|()| reporter.report_measurement(&mut self.dropped))
+        const REPORT_SET_COUNT: usize = 4;
+        for _ in 0..REPORT_SET_COUNT {
+            let outcome = match self.next_report_set {
+                0 => reporter.report_with_outcome(&mut self.pdata)?,
+                1 => reporter.report_measurement_with_outcome(&mut self.guest_process)?,
+                2 => reporter.report_measurement_with_outcome(&mut self.host_service)?,
+                3 => reporter.report_measurement_with_outcome(&mut self.dropped)?,
+                _ => unreachable!(),
+            };
+            if outcome == ReportOutcome::Deferred {
+                break;
+            }
+            self.next_report_set = (self.next_report_set + 1) % REPORT_SET_COUNT;
+        }
+        Ok(())
     }
 
     /// Record `items` signal items dropped by one guest call. Zero is skipped.
@@ -218,5 +230,95 @@ impl WasmProcessorAllMetrics {
             })
             .guest_host_service_calls
             .add(count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otel_arrow_dfe_engine::testing::test_pipeline_ctx;
+    use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
+    use std::collections::BTreeMap;
+
+    /// Scenario: All four WASM metric sets receive new counts each interval while
+    /// the reporter has only one or three free slots.
+    /// Guarantees: Every set publishes during congestion, and one uncongested
+    /// collection publishes the remaining deltas without loss or duplication.
+    #[test]
+    fn wasm_metrics_make_progress_under_backpressure() {
+        // End congestion mid-round so the uncongested collection has to wrap around.
+        const INTERVALS: u64 = 14;
+        let expected = [
+            ("kernel.calls", INTERVALS),
+            ("guest.counter.add.value", INTERVALS),
+            ("guest.process.calls", INTERVALS),
+            ("guest.host.service.calls", INTERVALS),
+            ("dropped.items", 2 * INTERVALS),
+        ];
+        let totals = |snapshots: &[MetricSetSnapshot]| {
+            let mut totals = BTreeMap::new();
+            for snapshot in snapshots {
+                for (field, value) in snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .zip(snapshot.get_metrics())
+                {
+                    let total = totals.entry(field.name).or_insert(0);
+                    if field.name == "guest.counter.add.value" {
+                        *total = value.to_u64_lossy();
+                    } else {
+                        *total += value.to_u64_lossy();
+                    }
+                }
+            }
+            totals
+        };
+        let record_interval = |metrics: &mut WasmProcessorAllMetrics, observed| {
+            metrics.pdata.kernel_calls.inc();
+            metrics.pdata.guest_counter_add_value.observe(observed);
+            metrics.record_guest_process(Outcome::Success);
+            metrics.record_host_service_calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted,
+                1,
+            );
+            metrics.record_dropped_items(SignalType::Logs, 2);
+        };
+
+        for capacity in [1, 3] {
+            let (pipeline, _registry) = test_pipeline_ctx();
+            let mut metrics = WasmProcessorAllMetrics::new(&pipeline);
+            let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(capacity);
+            let mut snapshots = Vec::new();
+            for observed in 1..INTERVALS {
+                record_interval(&mut metrics, observed);
+                metrics.report(&mut reporter).expect("report metric sets");
+                snapshots.extend(receiver.try_iter());
+            }
+
+            let congested = totals(&snapshots);
+            for (name, _) in expected {
+                assert!(
+                    congested.get(name).copied().unwrap_or_default() > 0,
+                    "{name} starved with {capacity} reporting slots"
+                );
+            }
+
+            let (receiver, mut reporter) = MetricsReporter::create_new_and_receiver(4);
+            record_interval(&mut metrics, INTERVALS);
+            metrics
+                .report(&mut reporter)
+                .expect("report pending metrics");
+            snapshots.extend(receiver.try_iter());
+            let drained = totals(&snapshots);
+            for (name, count) in expected {
+                assert_eq!(
+                    drained.get(name),
+                    Some(&count),
+                    "{name} total after congestion with {capacity} slots"
+                );
+            }
+        }
     }
 }
