@@ -189,10 +189,12 @@ reject it.
 
 The HTTPS proxy, the OAuth2 client auth extension, and the OpAMP controller
 extension did not check their certificate before this option existed. With the
-option off, they still use it, and log the
+option off, they continue without rejecting it, and log the
 `tls.client_identity.validation_failed` event for each certificate and key pair
 that fails these checks, including a key that does not match. Each pair is
 logged once while it is among the 256 most recently used pairs in the process.
+The TLS library can still reject a key that does not match when the client or
+proxy connection is set up.
 
 The option does not change how the other side's certificate is verified. A
 certificate that expires while in use is not removed. Replace certificates

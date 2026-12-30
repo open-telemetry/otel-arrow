@@ -29,11 +29,14 @@ use rustls_native_certs::load_native_certs;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -619,16 +622,75 @@ async fn load_proxy_client_identity(
         }
     };
 
-    crate::tls_utils::check_local_client_identity(
-        &cert_pem,
-        &key_pem,
-        cfg.config.strict_identity_validation,
-    )
-    .map_err(|e| {
+    if cfg.config.strict_identity_validation {
+        let source = (
+            identity_source(cfg.config.cert_file.as_ref(), &cert_pem),
+            identity_source(cfg.config.key_file.as_ref(), &key_pem),
+        );
+        return accept_strict_proxy_identity(source, cert_pem, key_pem).map(Some);
+    }
+
+    crate::tls_utils::check_local_client_identity(&cert_pem, &key_pem, false).map_err(|e| {
         ProxyError::InvalidProxyUrl(format!("invalid local proxy.tls client identity: {e}"))
     })?;
 
     Ok(Some((cert_pem, key_pem)))
+}
+
+/// Where a proxy.tls client certificate or key comes from. Inline PEM is keyed by its hash.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum IdentitySource {
+    File(PathBuf),
+    Inline([u8; 32]),
+}
+
+fn identity_source(file: Option<&PathBuf>, pem: &[u8]) -> IdentitySource {
+    match file {
+        Some(path) => IdentitySource::File(path.clone()),
+        None => IdentitySource::Inline(Sha256::digest(pem).into()),
+    }
+}
+
+/// Returns the strict proxy.tls client identity to use for a new connection.
+///
+/// The last accepted identity for each configured source is kept for the process, so
+/// reconnects and channel pool rebuilds reuse it without checking it again. Only changed
+/// material is validated. A replacement that fails validation is not used, and the last
+/// accepted identity stays in use; without one, the failure is returned.
+fn accept_strict_proxy_identity(
+    source: (IdentitySource, IdentitySource),
+    cert_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+    type Accepted = HashMap<(IdentitySource, IdentitySource), (Vec<u8>, Vec<u8>)>;
+    static ACCEPTED: LazyLock<Mutex<Accepted>> = LazyLock::new(Mutex::default);
+
+    let mut accepted = ACCEPTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(previous) = accepted.get(&source)
+        && previous.0 == cert_pem
+        && previous.1 == key_pem
+    {
+        return Ok(previous.clone());
+    }
+    match crate::tls_utils::check_local_client_identity(&cert_pem, &key_pem, true) {
+        Ok(()) => {
+            let _previous = accepted.insert(source, (cert_pem.clone(), key_pem.clone()));
+            Ok((cert_pem, key_pem))
+        }
+        Err(error) => match accepted.get(&source) {
+            Some(previous) => {
+                otel_warn!(
+                    "otap_grpc_exporter.proxy.tls.identity_update_rejected",
+                    error = ?error,
+                    message = "Keeping the last accepted proxy.tls client identity because its replacement failed strict validation"
+                );
+                Ok(previous.clone())
+            }
+            None => Err(ProxyError::InvalidProxyUrl(format!(
+                "invalid local proxy.tls client identity: {error}"
+            ))),
+        },
+    }
 }
 
 async fn build_proxy_tls_connector(
@@ -1057,6 +1119,60 @@ mod tests {
                 strict
             );
         }
+    }
+
+    /// Scenario: a strict file-backed proxy.tls client identity is first invalid, then valid,
+    /// then replaced by a pair that fails validation, then by a valid pair.
+    /// Guarantees: an identity that was never accepted is rejected, and new connections keep
+    /// the last accepted identity until a valid replacement arrives.
+    #[tokio::test]
+    async fn strict_proxy_identity_keeps_last_accepted_identity() {
+        use otel_arrow_dfe_test_tls_certs::generate_self_signed_cert;
+
+        crate::crypto::ensure_crypto_provider();
+        let directory = tempfile::TempDir::new().expect("Proxy identity directory");
+        let cert_path = directory.path().join("proxy-client.crt");
+        let key_path = directory.path().join("proxy-client.key");
+        let first = generate_self_signed_cert("first", Some("first"), false);
+        let second = generate_self_signed_cert("second", Some("second"), false);
+        let config = TlsClientConfig {
+            config: otel_arrow_dfe_config::tls::TlsConfig {
+                cert_file: Some(cert_path.clone()),
+                key_file: Some(key_path.clone()),
+                strict_identity_validation: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let install = |cert: &str, key: &str| {
+            std::fs::write(&cert_path, cert).expect("Write proxy client certificate");
+            std::fs::write(&key_path, key).expect("Write proxy client key");
+        };
+        let load = || async {
+            load_proxy_client_identity(&config)
+                .await
+                .map(|identity| identity.expect("Identity is configured"))
+        };
+
+        install(&first.cert_pem, &second.key_pem);
+        assert!(
+            load().await.is_err(),
+            "An identity never accepted must be rejected"
+        );
+
+        install(&first.cert_pem, &first.key_pem);
+        let accepted = load().await.expect("A valid identity is accepted");
+        assert_eq!(accepted.0, first.cert_pem.as_bytes());
+
+        install(&second.cert_pem, &first.key_pem);
+        let retained = load()
+            .await
+            .expect("The last accepted identity stays in use");
+        assert_eq!(retained, accepted);
+
+        install(&second.cert_pem, &second.key_pem);
+        let replaced = load().await.expect("A valid replacement is accepted");
+        assert_eq!(replaced.0, second.cert_pem.as_bytes());
     }
 
     async fn tunnel_with_mock_proxy_response(response: Vec<u8>) -> Result<(), ProxyError> {

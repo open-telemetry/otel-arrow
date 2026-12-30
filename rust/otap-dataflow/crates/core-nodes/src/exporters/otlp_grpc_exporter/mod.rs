@@ -450,6 +450,20 @@ impl Exporter<OtapPdata> for OTLPExporter {
             }
         })?;
 
+        self.config
+            .grpc
+            .check_strict_proxy_identity()
+            .await
+            .map_err(|e| {
+                let source_detail = format_error_sources(&e);
+                Error::ExporterError {
+                    exporter: exporter_id.clone(),
+                    kind: ExporterErrorKind::Configuration,
+                    error: format!("invalid proxy configuration: {e}"),
+                    source_detail,
+                }
+            })?;
+
         let num_connections = self.config.num_connections.max(1);
         let compression = self.config.grpc.compression_encoding();
         let max_in_flight = self.config.max_in_flight.max(1);

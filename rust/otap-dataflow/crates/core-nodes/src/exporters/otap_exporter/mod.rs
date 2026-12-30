@@ -531,6 +531,20 @@ impl local::Exporter<OtapPdata> for OTAPExporter {
             }
         })?;
 
+        self.config
+            .grpc
+            .check_strict_proxy_identity()
+            .await
+            .map_err(|e| {
+                let source_detail = format_error_sources(&e);
+                Error::ExporterError {
+                    exporter: exporter_id.clone(),
+                    kind: ExporterErrorKind::Configuration,
+                    error: format!("invalid proxy configuration: {e}"),
+                    source_detail,
+                }
+            })?;
+
         let channel = self
             .config
             .grpc

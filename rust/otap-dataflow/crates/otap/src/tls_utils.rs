@@ -859,7 +859,8 @@ const MAX_CHECKED_CLIENT_IDENTITIES: usize = 256;
 /// Checks a client identity for transports that previously loaded it without local validation.
 ///
 /// With `strict_identity_validation`, any certificate, usage, or key-match failure is
-/// returned. Otherwise the identity is always accepted, and a failure is logged as a warning.
+/// returned. Otherwise a failure is only logged as a warning, although the TLS library may
+/// still reject the pair later, for example a key that does not match.
 /// Default mode reports each distinct certificate/key pair once while it stays among the
 /// [`MAX_CHECKED_CLIENT_IDENTITIES`] most recently used pairs, so builders that run per
 /// connection do not repeat the work or the warning.
@@ -875,7 +876,7 @@ pub fn check_local_client_identity(
         otel_warn!(
             "tls.client_identity.validation_failed",
             error = ?error,
-            message = "Accepting a TLS client certificate/key pair that failed local validation because strict_identity_validation is disabled; handshakes may fail"
+            message = "TLS client certificate/key pair failed local validation; continuing because strict_identity_validation is disabled, but TLS setup or handshakes may still fail"
         );
     }
     Ok(())
