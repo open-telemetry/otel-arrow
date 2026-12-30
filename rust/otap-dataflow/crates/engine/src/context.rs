@@ -10,13 +10,12 @@ use crate::attributes::{
 pub use crate::attributes::{PortAttributes, TopicAttributes};
 use crate::channel_metrics::extension_control_channel_id;
 use crate::entities::{
-    Channel, Core, Engine, InstanceEntities, InstanceOwner, Node, NumaNode, PipelineExtension,
-    PipelineInstance,
+    Channel, Core, Engine, EntityOwner, InstanceEntities, InstanceOwner, Node, NumaNode,
+    PipelineExtension, PipelineInstance, Port,
 };
 pub use crate::entity_context::ExtensionTelemetryHandle;
-use crate::entity_context::{
-    EntityTelemetryGuard, EntityTelemetryHandle, current_node_telemetry_handle, task_entity_key,
-};
+use crate::entity_context::{current_node_telemetry_handle, task_entity_key};
+use crate::entity_delete_queue::EntityDeleteQueue;
 use crate::error::Error;
 use crate::extension::wrapper::ExtensionVariant;
 use crate::listener_group::ListenerGroupSnapshot;
@@ -41,7 +40,7 @@ use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
     RegistrationMetricSetHandler,
 };
-use otel_arrow_dfe_telemetry::registry::{EntityKey, MetricSetKey, TelemetryRegistryHandle};
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
@@ -49,6 +48,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// A shared, immutable mapping from otel_arrow_dfe_config node names
@@ -109,12 +109,14 @@ pub struct ControllerContext {
     container_id: Cow<'static, str>,
     memory_pressure_state: MemoryPressureState,
     state_directory: Option<crate::state_dir::StateDirectory>,
+    /// Shared by every clone, so that every owner uses the queue of the exporter.
+    entity_delete_queue: Arc<EntityDeleteQueue>,
     /// Shared by every clone, so that the engine has one set of these entities.
     entities: Arc<ControllerEntities>,
 }
 
-/// The entities that are registered once per engine. They are released when the last
-/// context is dropped.
+/// The entities that are registered once per engine. They stay registered until
+/// the engine exits.
 #[derive(Debug)]
 struct ControllerEntities {
     registry: TelemetryRegistryHandle,
@@ -173,19 +175,6 @@ impl ControllerEntities {
             numa_node,
         });
         key
-    }
-}
-
-impl Drop for ControllerEntities {
-    fn drop(&mut self) {
-        // Cores of one NUMA node share its key, and releasing a key again does nothing.
-        for core in self.cores.get_mut().iter().flatten() {
-            let _ = self.registry.unregister_entity(core.key);
-            let _ = self.registry.unregister_entity(core.numa_node);
-        }
-        if let Some(engine) = self.engine.get() {
-            let _ = self.registry.unregister_entity(*engine);
-        }
     }
 }
 
@@ -264,24 +253,13 @@ enum RegistrarTarget<'a> {
     Entity {
         registry: &'a TelemetryRegistryHandle,
         key: EntityKey,
-        /// Releases the metric sets. The current node does it if `None`.
-        telemetry: Option<&'a EntityTelemetryHandle>,
     },
 }
 
 impl<'a> EntityMetricSetRegistrar<'a> {
-    /// Creates a registrar for an entity whose metric sets are released with `telemetry`.
-    pub(crate) const fn tracked(
-        registry: &'a TelemetryRegistryHandle,
-        key: EntityKey,
-        telemetry: &'a EntityTelemetryHandle,
-    ) -> Self {
+    pub(crate) const fn for_entity(registry: &'a TelemetryRegistryHandle, key: EntityKey) -> Self {
         Self {
-            target: RegistrarTarget::Entity {
-                registry,
-                key,
-                telemetry: Some(telemetry),
-            },
+            target: RegistrarTarget::Entity { registry, key },
             attributes: CapturedAttributes::new(),
         }
     }
@@ -302,28 +280,11 @@ impl<'a> EntityMetricSetRegistrar<'a> {
         self
     }
 
-    fn register<R>(
-        &self,
-        for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
-        metric_set_key: impl FnOnce(&R) -> MetricSetKey,
-    ) -> R {
-        let (registry, key, telemetry) = match self.target {
-            RegistrarTarget::CurrentNode(context) => {
-                return context.register_scoped_metrics(for_entity, metric_set_key);
-            }
-            RegistrarTarget::Entity {
-                registry,
-                key,
-                telemetry,
-            } => (registry, key, telemetry),
-        };
-        let metrics = for_entity(registry, key);
-        if let Some(telemetry) = telemetry {
-            telemetry.track_metric_set(metric_set_key(&metrics));
-        } else if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metric_set_key(&metrics));
+    fn register<R>(&self, for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R) -> R {
+        match self.target {
+            RegistrarTarget::CurrentNode(context) => context.register_scoped_metrics(for_entity),
+            RegistrarTarget::Entity { registry, key } => for_entity(registry, key),
         }
-        metrics
     }
 }
 
@@ -342,11 +303,32 @@ impl ControllerContext {
         self.state_directory.as_ref()
     }
 
+    /// Sets how long the entities of stopped components, and their metrics, stay
+    /// readable. Must be called before contexts are distributed.
+    #[must_use]
+    pub fn with_entity_delete_grace(mut self, grace: Duration) -> Self {
+        self.entity_delete_queue = Arc::new(EntityDeleteQueue::new(
+            self.telemetry_registry_handle.clone(),
+            grace,
+        ));
+        self
+    }
+
+    /// Returns the queue that deletes the entities of stopped components.
+    #[must_use]
+    pub fn entity_delete_queue(&self) -> Arc<EntityDeleteQueue> {
+        Arc::clone(&self.entity_delete_queue)
+    }
+
     /// Creates a new `ControllerContext`.
     #[must_use]
     pub fn new(telemetry_registry_handle: TelemetryRegistryHandle) -> Self {
         Self {
             entities: Arc::new(ControllerEntities::new(telemetry_registry_handle.clone())),
+            entity_delete_queue: Arc::new(EntityDeleteQueue::new(
+                telemetry_registry_handle.clone(),
+                Duration::ZERO,
+            )),
             telemetry_registry_handle,
             process_instance_id: PROCESS_INSTANCE_ID.clone(),
             host_id: HOST_ID.clone(),
@@ -370,6 +352,10 @@ impl ControllerContext {
     ) -> Self {
         Self {
             entities: Arc::new(ControllerEntities::new(telemetry_registry_handle.clone())),
+            entity_delete_queue: Arc::new(EntityDeleteQueue::new(
+                telemetry_registry_handle.clone(),
+                Duration::ZERO,
+            )),
             telemetry_registry_handle,
             process_instance_id: process_instance_id.into(),
             host_id: host_id.into(),
@@ -770,23 +756,18 @@ impl PipelineContext {
         self.internal_telemetry.take()
     }
 
-    /// Registers a metric set for the given entity key and tracks it in node telemetry if present.
+    /// Registers a metric set for the given entity key.
     #[must_use]
     pub fn register_metric_set_for_entity<T: MetricSetHandler + Default + Debug + Send + Sync>(
         &self,
         entity_key: EntityKey,
     ) -> MetricSet<T> {
-        let metrics = self
-            .controller_context
+        self.controller_context
             .telemetry_registry_handle
-            .register_metric_set_for_entity::<T>(entity_key);
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
-        metrics
+            .register_metric_set_for_entity::<T>(entity_key)
     }
 
-    /// Registers a measurement metric set for the given entity key and tracks it in node telemetry if present.
+    /// Registers a measurement metric set for the given entity key.
     #[must_use]
     pub fn register_measurement_metric_set_for_entity<
         T: MeasurementMetricSetHandler + Debug + Send + Sync,
@@ -794,14 +775,9 @@ impl PipelineContext {
         &self,
         entity_key: EntityKey,
     ) -> MeasurementMetricSet<T> {
-        let metrics = self
-            .controller_context
+        self.controller_context
             .telemetry_registry_handle
-            .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key);
-        if let Some(telemetry) = current_node_telemetry_handle() {
-            telemetry.track_metric_set(metrics.metric_set_key());
-        }
-        metrics
+            .register_metric_set_with_measurement_attributes_for_entity::<T>(entity_key)
     }
 
     /// Returns a registrar for metric sets of the current node, which is what the
@@ -814,29 +790,36 @@ impl PipelineContext {
         }
     }
 
+    /// Registers a port of a node. Only output ports have a channel.
+    pub(crate) fn register_port_entity(
+        &self,
+        id: &str,
+        node: EntityKey,
+        channel: Option<EntityKey>,
+    ) -> EntityKey {
+        let id = id.to_owned();
+        self.controller_context
+            .telemetry_registry_handle
+            .register_entity(Port { id, node, channel }, &[])
+    }
+
     /// Returns a registrar for metric sets scoped to an existing entity.
     #[must_use]
     pub const fn metric_set_registrar_for_entity(
         &self,
         entity_key: EntityKey,
     ) -> EntityMetricSetRegistrar<'_> {
-        EntityMetricSetRegistrar {
-            target: RegistrarTarget::Entity {
-                registry: &self.controller_context.telemetry_registry_handle,
-                key: entity_key,
-                telemetry: None,
-            },
-            attributes: CapturedAttributes::new(),
-        }
+        EntityMetricSetRegistrar::for_entity(
+            &self.controller_context.telemetry_registry_handle,
+            entity_key,
+        )
     }
 
     /// Shared entity-resolution skeleton for the `register_*_metrics` family.
     ///
     /// Resolves the current node's telemetry scope in priority order -- active node
     /// telemetry handle, then entity of the current task -- and registers the metric set
-    /// via `for_entity`. When registering against an active node handle, the resulting
-    /// metric-set key (obtained through `metric_set_key`) is tracked so the set is
-    /// unregistered as part of node cleanup.
+    /// via `for_entity`.
     ///
     /// Tests often construct nodes directly without the engine's entity scoping, so a
     /// final fallback registers the set on a node entity of its own (test builds only);
@@ -844,23 +827,17 @@ impl PipelineContext {
     fn register_scoped_metrics<R>(
         &self,
         for_entity: impl FnOnce(&TelemetryRegistryHandle, EntityKey) -> R,
-        metric_set_key: impl FnOnce(&R) -> MetricSetKey,
     ) -> R {
         let handle = &self.controller_context.telemetry_registry_handle;
         if let Some(telemetry) = current_node_telemetry_handle() {
-            let metrics = for_entity(handle, telemetry.entity_key());
-            telemetry.track_metric_set(metric_set_key(&metrics));
-            metrics
+            for_entity(handle, telemetry.entity_key())
         } else if let Some(entity_key) = task_entity_key() {
             for_entity(handle, entity_key)
         } else {
             #[cfg(any(test, feature = "test-utils"))]
             {
                 let entity_key = self.register_node_entity();
-                let metrics = for_entity(handle, entity_key);
-                // The metric set holds its own reference.
-                let _ = handle.unregister_entity(entity_key);
-                metrics
+                for_entity(handle, entity_key)
             }
 
             #[cfg(not(any(test, feature = "test-utils")))]
@@ -875,19 +852,20 @@ impl PipelineContext {
     /// Registers the entities of this pipeline instance and attributes the engine-level
     /// metric sets of this context, and of contexts derived from it, to them.
     ///
-    /// `pipeline` is the entity of the pipeline that the instance runs.
-    pub fn register_instance(&mut self, pipeline: EntityKey) -> InstanceOwner {
+    /// `pipeline` is the pipeline that the instance runs. The instance keeps it registered.
+    pub fn register_instance(&mut self, pipeline: Arc<EntityOwner>) -> InstanceOwner {
         debug_assert!(self.instance_entities.is_none());
         let params = &self.pipeline_context_params;
         let owner = InstanceOwner::register(
-            self.metrics_registry(),
+            self.controller_context.entity_delete_queue(),
             PipelineInstance {
                 deployment_generation: self.deployment_generation,
-                pipeline,
+                pipeline: pipeline.key(),
                 core: self
                     .controller_context
                     .core_entity(params.core_id, params.numa_node_id),
             },
+            pipeline,
         );
         self.instance_entities = Some(owner.entities());
         owner
@@ -920,7 +898,7 @@ impl PipelineContext {
 
     /// Registers the `node` entity for this context, as a part of its pipeline instance.
     ///
-    /// Every call creates a new entity, which the caller has to release. The attributes
+    /// Every call creates a new entity, which is removed with the instance. The attributes
     /// that the user configured for the node are in the `custom` map of its scope. The
     /// map is left out if there are none.
     ///
@@ -947,7 +925,7 @@ impl PipelineContext {
 
     /// Registers a `channel` entity as a part of this pipeline instance.
     ///
-    /// Every call creates a new entity, which the caller has to release.
+    /// Every call creates a new entity, which is removed with the instance at the latest.
     ///
     /// # Panics
     ///
@@ -978,18 +956,21 @@ impl PipelineContext {
     /// Registers an entity that is a part of this pipeline instance.
     ///
     /// Tests often create nodes and channels without launching an instance, so test builds
-    /// register an instance for the entity if there is none. It is released with the entity.
+    /// register an instance for the entity if there is none. It stays registered, and its
+    /// registry stays in memory until the test process exits.
     fn register_in_instance<E: Entity>(
         &self,
         entity: impl FnOnce(EntityKey) -> E,
         extra_scope: &[ScopeAttribute],
     ) -> EntityKey {
         #[cfg(any(test, feature = "test-utils"))]
-        let (instance, _test_instance) = match self.instance_entities {
-            Some(entities) => (entities, None),
+        let instance = match self.instance_entities {
+            Some(entities) => entities,
             None => {
                 let owner = crate::testing::register_test_instance(&mut self.clone());
-                (owner.entities(), Some(owner))
+                let entities = owner.entities();
+                std::mem::forget(owner);
+                entities
             }
         };
         #[cfg(not(any(test, feature = "test-utils")))]
@@ -998,6 +979,12 @@ impl PipelineContext {
         self.controller_context
             .telemetry_registry_handle
             .register_entity(entity(instance.instance), extra_scope)
+    }
+
+    /// Returns the queue that deletes the entities of stopped components.
+    #[must_use]
+    pub fn entity_delete_queue(&self) -> Arc<EntityDeleteQueue> {
+        self.controller_context.entity_delete_queue()
     }
 
     /// Returns a metrics registry handle.
@@ -1067,12 +1054,9 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
         &self,
     ) -> MetricSet<M> {
         let attributes = self.attributes.clone();
-        self.register(
-            |handle, entity_key| {
-                handle.register_metric_set_with_captured_attributes(entity_key, attributes)
-            },
-            MetricSet::metric_set_key,
-        )
+        self.register(|handle, entity_key| {
+            handle.register_metric_set_with_captured_attributes(entity_key, attributes)
+        })
     }
 
     fn register_registration_metric_set<M: RegistrationMetricSetHandler + Debug + Send + Sync>(
@@ -1080,26 +1064,18 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
         registration_attrs: &M::RegistrationAttributes,
     ) -> MetricSet<M> {
         let attributes = self.attributes.clone().with(registration_attrs);
-        self.register(
-            |handle, entity_key| {
-                handle.register_metric_set_with_captured_attributes(entity_key, attributes)
-            },
-            MetricSet::metric_set_key,
-        )
+        self.register(|handle, entity_key| {
+            handle.register_metric_set_with_captured_attributes(entity_key, attributes)
+        })
     }
 
     fn register_measurement_metric_set<M: MeasurementMetricSetHandler + Debug + Send + Sync>(
         &self,
     ) -> MeasurementMetricSet<M> {
         let attributes = self.attributes.clone();
-        self.register(
-            |handle, entity_key| {
-                handle.register_measurement_metric_set_with_captured_attributes(
-                    entity_key, attributes,
-                )
-            },
-            MeasurementMetricSet::metric_set_key,
-        )
+        self.register(|handle, entity_key| {
+            handle.register_measurement_metric_set_with_captured_attributes(entity_key, attributes)
+        })
     }
 
     fn register_registration_and_measurement_metric_set<
@@ -1109,14 +1085,9 @@ impl MetricSetRegistrar for EntityMetricSetRegistrar<'_> {
         registration_attrs: &M::RegistrationAttributes,
     ) -> MeasurementMetricSet<M> {
         let attributes = self.attributes.clone().with(registration_attrs);
-        self.register(
-            |handle, entity_key| {
-                handle.register_measurement_metric_set_with_captured_attributes(
-                    entity_key, attributes,
-                )
-            },
-            MeasurementMetricSet::metric_set_key,
-        )
+        self.register(|handle, entity_key| {
+            handle.register_measurement_metric_set_with_captured_attributes(entity_key, attributes)
+        })
     }
 }
 
@@ -1155,8 +1126,8 @@ impl MetricSetRegistrar for PipelineContext {
 
 /// Context for creating one extension.
 ///
-/// It owns the telemetry of the extension's variants until the engine moves it into the
-/// variants that it keeps. Dropping the context releases the rest.
+/// It keeps the telemetry of the extension's variants. A variant that no node uses is
+/// unregistered while the pipeline is built, the others together with the pipeline instance.
 #[derive(Debug)]
 pub struct ExtensionContext {
     host: ExtensionHostContext,
@@ -1178,9 +1149,7 @@ impl ExtensionContext {
     /// Returns the telemetry handle of one variant, for registering its metric sets.
     ///
     /// The first call for a variant registers its `pipeline_extension` entity. The engine
-    /// attributes its own metrics of the variant to the same entity. The entity and the metric
-    /// sets are released with the variant, or during pipeline construction if no node uses the
-    /// variant.
+    /// attributes its own metrics of the variant to the same entity.
     ///
     /// The factory has to build every variant that it calls this for. Otherwise the pipeline
     /// fails to build.
@@ -1190,14 +1159,26 @@ impl ExtensionContext {
     /// Panics if the pipeline instance is not registered.
     #[must_use]
     pub fn telemetry(&self, variant: ExtensionVariant) -> &ExtensionTelemetryHandle {
-        let slot = match variant {
-            ExtensionVariant::Local => &self.local,
-            ExtensionVariant::Shared => &self.shared,
-        };
-        slot.get_or_init(|| {
+        self.slot(variant).get_or_init(|| {
             self.host
                 .extension_telemetry_handle(self.extension_id.clone(), variant)
         })
+    }
+
+    const fn slot(&self, variant: ExtensionVariant) -> &OnceCell<ExtensionTelemetryHandle> {
+        match variant {
+            ExtensionVariant::Local => &self.local,
+            ExtensionVariant::Shared => &self.shared,
+        }
+    }
+
+    /// Unregisters the entity and the metric sets of a variant that is not used, if the factory
+    /// asked for its telemetry.
+    pub(crate) fn unregister(&self, variant: ExtensionVariant) {
+        if let Some(telemetry) = self.slot(variant).get() {
+            self.metrics_registry()
+                .unregister_tree(telemetry.entity_key());
+        }
     }
 
     /// Checks that the factory built every variant that it asked the telemetry of.
@@ -1218,17 +1199,6 @@ impl ExtensionContext {
             }
         }
         Ok(())
-    }
-
-    /// Moves the telemetry of one variant out of the context. Registers the variant if the
-    /// factory did not.
-    pub(crate) fn take_telemetry(&mut self, variant: ExtensionVariant) -> ExtensionTelemetryHandle {
-        let _ = self.telemetry(variant);
-        let slot = match variant {
-            ExtensionVariant::Local => &mut self.local,
-            ExtensionVariant::Shared => &mut self.shared,
-        };
-        slot.take().expect("registered above")
     }
 
     pub(crate) const fn extension_id(&self) -> &ExtensionId {
@@ -1267,7 +1237,7 @@ impl ExtensionHostContext {
 
     /// Registers the `pipeline_extension` entity of one extension variant.
     ///
-    /// Every call creates a new entity, which the caller has to release.
+    /// Every call creates a new entity, which is removed with the instance at the latest.
     ///
     /// # Panics
     ///
@@ -1290,17 +1260,14 @@ impl ExtensionHostContext {
             )
     }
 
-    /// Registers one extension variant and returns the handle that owns its entity.
-    ///
-    /// Metric sets registered through the handle are released together with the entity.
+    /// Registers one extension variant and returns the handle of its entity.
     fn extension_telemetry_handle(
         &self,
         extension_id: Cow<'static, str>,
         variant: ExtensionVariant,
     ) -> ExtensionTelemetryHandle {
         let entity_key = self.register_extension_entity(extension_id, variant);
-        let handle = EntityTelemetryHandle::new(self.metrics_registry(), entity_key);
-        ExtensionTelemetryHandle::new(EntityTelemetryGuard::new(handle))
+        ExtensionTelemetryHandle::new(self.metrics_registry(), entity_key)
     }
 
     /// Registers the `channel` entity of an extension's control channel, which is
@@ -1517,18 +1484,16 @@ mod tests {
         )
     }
 
-    /// Scenario: two nodes of an instance are registered, one with custom attributes, and
-    /// their guards are dropped one after the other.
+    /// Scenario: two nodes of an instance are registered, one with custom attributes.
+    /// Then the instance is dropped.
     /// Guarantees: each is its own entity in the scope of the instance, the custom attributes
-    /// are in the `custom` map of only the node that has them, and dropping a guard releases
-    /// its node and nothing else.
+    /// are in the `custom` map of only the node that has them, and both are removed with the
+    /// instance.
     #[test]
-    fn node_entities_have_custom_attributes_and_are_released_with_their_guard() {
-        use crate::entity_context::{NodeTelemetryGuard, NodeTelemetryHandle};
-
+    fn node_entities_have_custom_attributes_and_are_released_with_the_instance() {
         let registry = TelemetryRegistryHandle::new();
         let mut plain = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
-        let _instance = crate::testing::register_test_instance(&mut plain);
+        let instance = crate::testing::register_test_instance(&mut plain);
         let mut custom = plain.clone();
         let _ = custom.node_telemetry_attrs.insert(
             "custom.identity.foo".to_string(),
@@ -1546,11 +1511,10 @@ mod tests {
                 rendered.contains("node.id=test-node") && rendered.contains("pipeline.uid="),
                 "node and instance attributes missing: {rendered}"
             );
-            let guard = NodeTelemetryGuard::new(NodeTelemetryHandle::new(registry.clone(), key));
-            (guard, rendered)
+            (key, rendered)
         };
-        let (plain_guard, plain_scope) = register(&plain);
-        let (custom_guard, custom_scope) = register(&custom);
+        let (plain_node, plain_scope) = register(&plain);
+        let (custom_node, custom_scope) = register(&custom);
         assert!(!plain_scope.contains("custom"), "{plain_scope}");
         assert!(
             custom_scope.contains("custom={custom.identity.foo=bar}"),
@@ -1558,23 +1522,20 @@ mod tests {
         );
 
         assert_eq!(registry.entity_count(), before + 2);
-        drop(plain_guard);
-        assert_eq!(registry.entity_count(), before + 1);
-        drop(custom_guard);
-        assert_eq!(registry.entity_count(), before);
+        drop(instance);
+        for node in [plain_node, custom_node] {
+            assert!(registry.entity(node).is_none());
+        }
     }
 
     /// Scenario: metric sets with and without their own registration attributes are
     /// registered on the current node through `with_registration_attributes`, called twice, and one is
     /// registered without it.
     /// Guarantees: the added attributes and the set's own ones are all on the data points,
-    /// only on the sets registered through that registrar, and node cleanup unregisters
-    /// every set.
+    /// and only on the sets registered through that registrar.
     #[test]
     fn added_attributes_extend_the_registration_attributes_of_a_node() {
-        use crate::entity_context::{
-            NodeTelemetryGuard, NodeTelemetryHandle, with_node_telemetry_handle,
-        };
+        use crate::entity_context::{NodeTelemetryHandle, with_node_telemetry_handle};
         use otel_arrow_dfe_telemetry::instrument::Counter;
         use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
@@ -1617,7 +1578,6 @@ mod tests {
         let ctx = pipeline_ctx_with_custom_attrs(registry.clone(), HashMap::new());
         let node_entity = ctx.register_node_entity();
         let handle = NodeTelemetryHandle::new(registry.clone(), node_entity);
-        let guard = NodeTelemetryGuard::new(handle.clone());
 
         with_node_telemetry_handle(handle, || {
             let registrar = ctx
@@ -1656,16 +1616,11 @@ mod tests {
                 ("test.port", "topic=t,protocol=tcp,port.id=out".into()),
             ]
         );
-
-        drop(guard);
-        assert_eq!(registry.metric_set_count(), 0);
-        assert!(registry.visit_entity(node_entity, |_| ()).is_none());
     }
 
     /// Scenario: pipelines are launched on cores with gaps between their ids, twice on one
     /// core, and on a core whose NUMA node is unknown and so reported as 0.
-    /// Guarantees: every core and NUMA node has one entity, shared by all context clones,
-    /// and all of them are released with the last context.
+    /// Guarantees: every core and NUMA node has one entity, shared by all context clones.
     #[test]
     fn core_entities_are_registered_once_per_engine() {
         let registry = TelemetryRegistryHandle::new();
@@ -1697,10 +1652,5 @@ mod tests {
                 &otel_arrow_dfe_telemetry::attributes::AttributeValue::UInt(0)
             )]
         );
-
-        drop(controller);
-        assert_eq!(registry.entity_count(), 6);
-        drop(clone);
-        assert_eq!(registry.entity_count(), 0);
     }
 }

@@ -554,6 +554,10 @@ attributes:
       stability: development
   stability: development
   brief: The domain value recorded by OTAP Dataflow internal telemetry.
+- key: dropped
+  type: int
+  stability: development
+  brief: The dropped value recorded by OTAP Dataflow internal telemetry.
 - key: dropped_events
   type: int
   stability: development
@@ -1273,6 +1277,10 @@ attributes:
   type: string
   stability: development
   brief: The lifecycle value recorded by OTAP Dataflow internal telemetry.
+- key: limit
+  type: int
+  stability: development
+  brief: The limit value recorded by OTAP Dataflow internal telemetry.
 - key: listed_count
   type: int
   stability: development

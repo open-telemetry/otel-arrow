@@ -581,8 +581,6 @@ where
         ["core", "engine", "numa_node"],
         "only the entities of the controller should remain"
     );
-    drop(controller_ctx);
-    assert_eq!(registry.entity_count(), 0, "entities should be cleaned up");
 
     // Drain the metrics receiver and aggregate all snapshots.
     let mut snapshots = Vec::new();

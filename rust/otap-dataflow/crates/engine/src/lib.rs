@@ -14,9 +14,7 @@ use crate::{
     config::{ExporterConfig, ExtensionConfig, ProcessorConfig, ReceiverConfig},
     control::{AckMsg, CallData, NackMsg},
     effect_handler::SourceTagging,
-    entity_context::{
-        NodeTelemetryGuard, NodeTelemetryHandle, WiringOwner, with_node_telemetry_handle,
-    },
+    entity_context::{NodeTelemetryHandle, with_node_telemetry_handle},
     error::{Error, TypedError},
     exporter::ExporterWrapper,
     extension::ExtensionBundle,
@@ -92,6 +90,7 @@ pub mod effect_handler;
 pub mod engine_metrics;
 pub mod entities;
 pub mod entity_context;
+pub mod entity_delete_queue;
 pub mod flow_metrics;
 pub(crate) mod indexed_min_heap;
 pub mod listener_group;
@@ -1019,8 +1018,8 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             config.extensions().keys().cloned().collect();
         let mut capability_registry = capability::registry::CapabilityRegistry::new();
         // Each entry tracks (extension id, context, bundle, is_background).
-        // The context owns the telemetry that the factory registered, until
-        // the variant that it belongs to is kept. The
+        // The context knows the telemetry that the factory registered, which
+        // is unregistered for the variants that are pruned. The
         // `is_background` flag is captured here while we still have the
         // factory in hand -- Background extensions register zero
         // capabilities (`factory.capabilities == None`), and the
@@ -1282,34 +1281,15 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             consumed_tracker.consumed_local();
         let consumed_shared: HashSet<otel_arrow_dfe_config::ExtensionId> =
             consumed_tracker.consumed_shared();
-        // `ext_ctx` is dropped with each entry, which releases the telemetry
-        // of the variants that are not kept.
         let extension_wrappers = extension_bundles
             .into_iter()
-            .flat_map(|(ext_id, mut ext_ctx, mut bundle, is_background)| {
-                let mut kept = Vec::new();
-                let mut wire = |wrapper: extension::ExtensionWrapper| {
-                    wrapper.wire_telemetry(
-                        &mut ext_ctx,
-                        &mut build_state.channel_metrics,
-                        basic_runtime_metrics_enabled,
-                    )
-                };
-
-                // Category 1: Background -- always kept, no warning.
-                if is_background {
-                    if let Some(local) = bundle.take_local() {
-                        kept.push(wire(local));
-                    }
-                    if let Some(shared) = bundle.take_shared() {
-                        kept.push(wire(shared));
-                    }
-                    return kept;
-                }
-
-                // Category 2: defined but no node binds to it. Warn and
-                // drop the whole bundle (both variants if present).
-                if !bound_extensions.contains(&ext_id) {
+            .flat_map(|(ext_id, ext_ctx, mut bundle, is_background)| {
+                let (keep_local, keep_shared) = if is_background {
+                    // Category 1: Background -- always kept, no warning.
+                    (true, true)
+                } else if !bound_extensions.contains(&ext_id) {
+                    // Category 2: defined but no node binds to it. Warn and
+                    // drop the whole bundle (both variants if present).
                     otel_warn!(
                         "extension.unbound",
                         message = "extension defined in pipeline config but no node binds to any of its capabilities; dropping",
@@ -1318,44 +1298,51 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                         core_id = core_id,
                         extension = ext_id.as_ref(),
                     );
-                    return kept;
-                }
+                    (false, false)
+                } else {
+                    // Category 3 / 3a: per-variant consumption.
+                    // A variant is "consumed" iff it exists in the bundle
+                    // AND at least one of the extension's capabilities for
+                    // that variant was bound by a node (i.e., ext_id is
+                    // present in the corresponding consumed set).
+                    let local_consumed =
+                        bundle.local().is_some() && consumed_local.contains(&ext_id);
+                    let shared_consumed =
+                        bundle.shared().is_some() && consumed_shared.contains(&ext_id);
 
-                // Category 3 / 3a: per-variant consumption.
-                // A variant is "consumed" iff it exists in the bundle
-                // AND at least one of the extension's capabilities for
-                // that variant was bound by a node (i.e., ext_id is
-                // present in the corresponding consumed set).
-                let local_present = bundle.local().is_some();
-                let shared_present = bundle.shared().is_some();
-                let local_consumed = local_present && consumed_local.contains(&ext_id);
-                let shared_consumed = shared_present && consumed_shared.contains(&ext_id);
+                    // Category 3: bound but no variant consumed -> warn + drop.
+                    // Category 3a: at least one variant consumed. Keep the
+                    // consumed variant(s); silently drop the unused one -- no
+                    // warning, since the extension as a whole is in use.
+                    if !local_consumed && !shared_consumed {
+                        otel_warn!(
+                            "extension.unconsumed",
+                            message = "node bindings reference this extension but no node called require_*/optional_* for any of its variants; dropping",
+                            pipeline_group_id = pipeline_group_id.as_ref(),
+                            pipeline_id = pipeline_id.as_ref(),
+                            core_id = core_id,
+                            extension = ext_id.as_ref(),
+                        );
+                    }
+                    (local_consumed, shared_consumed)
+                };
 
-                // Category 3: bound but no variant consumed -> warn + drop.
-                if !local_consumed && !shared_consumed {
-                    otel_warn!(
-                        "extension.unconsumed",
-                        message = "node bindings reference this extension but no node called require_*/optional_* for any of its variants; dropping",
-                        pipeline_group_id = pipeline_group_id.as_ref(),
-                        pipeline_id = pipeline_id.as_ref(),
-                        core_id = core_id,
-                        extension = ext_id.as_ref(),
-                    );
-                    return kept;
-                }
-
-                // Category 3a: at least one variant consumed. Keep the
-                // consumed variant(s); silently drop the unused one -- no
-                // warning, since the extension as a whole is in use.
-                if let Some(local) = bundle.take_local()
-                    && local_consumed
-                {
-                    kept.push(wire(local));
-                }
-                if let Some(shared) = bundle.take_shared()
-                    && shared_consumed
-                {
-                    kept.push(wire(shared));
+                let mut kept = Vec::new();
+                for (wrapper, keep) in [
+                    (bundle.take_local(), keep_local),
+                    (bundle.take_shared(), keep_shared),
+                ] {
+                    let Some(wrapper) = wrapper else { continue };
+                    if keep {
+                        kept.push(wrapper.wire_telemetry(
+                            &ext_ctx,
+                            &mut build_state.channel_metrics,
+                            basic_runtime_metrics_enabled,
+                        ));
+                    } else {
+                        // It never ran, so there are no final metrics to wait for.
+                        ext_ctx.unregister(wrapper.variant());
+                    }
                 }
                 kept
             })
@@ -1376,7 +1363,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             telemetry_policy,
             runtime_services,
         );
-        let wiring = wire_hyper_edges(
+        wire_hyper_edges(
             edges,
             &mut pipeline,
             &mut build_state,
@@ -1384,7 +1371,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             buffer_size,
             basic_runtime_metrics_enabled,
         )?;
-        pipeline.set_wiring(wiring);
         pipeline.set_channel_metrics(build_state.channel_metrics.into_handles());
         pipeline.set_admission_metrics(build_state.admission_metrics.into_handles());
 
@@ -1526,8 +1512,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         let node_entity_key = base_ctx.register_node_entity();
         let node_telemetry_handle =
             NodeTelemetryHandle::new(base_ctx.metrics_registry(), node_entity_key);
-        // Create the guard before any fallible work so failed builds still clean up.
-        let mut node_guard = Some(NodeTelemetryGuard::new(node_telemetry_handle.clone()));
         build_state.register_node(node_type, node_id, node_telemetry_handle.clone())?;
         let wrapper =
             with_node_telemetry_handle(node_telemetry_handle.clone(), || -> Result<W, Error> {
@@ -1544,8 +1528,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                     });
                 Ok(wrapper)
             })?;
-        Ok(wrapper
-            .with_node_telemetry_guard(node_guard.take().expect("node telemetry guard missing")))
+        Ok(wrapper.with_node_telemetry(node_telemetry_handle))
     }
 
     /// Determines the best channel type from the following parameters:
@@ -1557,8 +1540,7 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
     ///   (`one_of` semantics).
     /// - broadcast semantics are not yet implemented.
     ///
-    /// Registers the channel entity, whose destinations are `input_ports`, and its metric sets
-    /// with `wiring`.
+    /// Registers the channel entity, whose destinations are `input_ports`, and its metric sets.
     ///
     /// This function returns the channel entity, one sender per source and one receiver per
     /// destination.
@@ -1571,7 +1553,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
         destinations: &[NodeId],
         input_ports: Vec<EntityKey>,
         pipeline_ctx: &PipelineContext,
-        wiring: &mut WiringOwner,
         channel_metrics: &mut ChannelMetricsRegistry,
         channel_metrics_enabled: bool,
     ) -> (EntityKey, Vec<Sender<PData>>, Vec<Receiver<PData>>)
@@ -1616,7 +1597,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
             channel_impl,
             input_ports,
         );
-        wiring.track_entity(channel);
 
         // One entry per endpoint, which is `None` if channel metrics are disabled.
         let registrar = pipeline_ctx.metric_set_registrar_for_entity(channel);
@@ -1631,9 +1611,6 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             port_id: source.port.to_string(),
                         },
                     );
-                    for key in metrics.metric_set_keys() {
-                        wiring.track_metric_set(key);
-                    }
                     ChannelSenderMetricSets::Pdata(metrics)
                 })
             })
@@ -1649,16 +1626,12 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                             port_id: INPUT_PORT_ID.to_owned(),
                         },
                     );
-                    wiring.track_metric_set(metrics.metric_set_key());
                     ChannelReceiverMetricSets::Pdata(metrics)
                 })
             })
             .collect();
-        let queue_metrics = channel_metrics_enabled.then(|| {
-            let metrics = ChannelQueueMetrics::register(&registrar);
-            wiring.track_metric_set(metrics.metric_set_key());
-            metrics
-        });
+        let queue_metrics =
+            channel_metrics_enabled.then(|| ChannelQueueMetrics::register(&registrar));
 
         let (senders, receivers) = if use_shared_channels {
             let queue_depth = SharedChannelQueueDepth::default();
@@ -2044,7 +2017,7 @@ trait TelemetryWrapped: Sized {
         channel_metrics: &mut ChannelMetricsRegistry,
         channel_metrics_enabled: bool,
     ) -> Self;
-    fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self;
+    fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self;
 }
 
 impl<PData> TelemetryWrapped for ReceiverWrapper<PData> {
@@ -2062,8 +2035,8 @@ impl<PData> TelemetryWrapped for ReceiverWrapper<PData> {
         )
     }
 
-    fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self {
-        ReceiverWrapper::with_node_telemetry_guard(self, guard)
+    fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self {
+        ReceiverWrapper::with_node_telemetry(self, handle)
     }
 }
 
@@ -2082,8 +2055,8 @@ impl<PData> TelemetryWrapped for ProcessorWrapper<PData> {
         )
     }
 
-    fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self {
-        ProcessorWrapper::with_node_telemetry_guard(self, guard)
+    fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self {
+        ProcessorWrapper::with_node_telemetry(self, handle)
     }
 }
 
@@ -2102,8 +2075,8 @@ impl<PData> TelemetryWrapped for ExporterWrapper<PData> {
         )
     }
 
-    fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self {
-        ExporterWrapper::with_node_telemetry_guard(self, guard)
+    fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self {
+        ExporterWrapper::with_node_telemetry(self, handle)
     }
 }
 
@@ -2204,9 +2177,6 @@ struct HyperEdgeWiring<PData> {
 /// The entities are registered in two passes. A channel refers to the input ports that it
 /// delivers to, and an output port to the channel that it sends to, so the output ports are
 /// registered after all channels.
-///
-/// The returned owner releases the ports, the channels and their metric sets on drop, which
-/// also happens if the wiring fails halfway through.
 fn wire_hyper_edges<PData>(
     edges: Vec<HyperEdgeRuntime>,
     pipeline: &mut RuntimePipeline<PData>,
@@ -2214,11 +2184,10 @@ fn wire_hyper_edges<PData>(
     pipeline_ctx: &PipelineContext,
     buffer_size: NonZeroUsize,
     channel_metrics_enabled: bool,
-) -> Result<WiringOwner, Error>
+) -> Result<(), Error>
 where
     PData: 'static + Clone + Debug + Unwindable,
 {
-    let mut owner = WiringOwner::new(pipeline_ctx.metrics_registry());
     let edges = edges
         .into_iter()
         .map(|edge| edge.resolve(build_state))
@@ -2230,7 +2199,9 @@ where
         if let Entry::Vacant(entry) = input_ports.entry(destination.index) {
             let telemetry = build_state.node_telemetry(&destination.name)?;
             telemetry.connect_input();
-            let _ = entry.insert(owner.register_port(INPUT_PORT_ID, telemetry.entity_key(), None));
+            let port =
+                pipeline_ctx.register_port_entity(INPUT_PORT_ID, telemetry.entity_key(), None);
+            let _ = entry.insert(port);
         }
     }
 
@@ -2244,7 +2215,6 @@ where
             build_state,
             pipeline_ctx,
             &input_ports,
-            &mut owner,
             buffer_size,
             channel_metrics_enabled,
         )?;
@@ -2257,7 +2227,8 @@ where
 
     for ((node, port), channel) in output_ports {
         let telemetry = build_state.node_telemetry(&node)?;
-        let _ = owner.register_port(port.as_ref(), telemetry.entity_key(), Some(channel));
+        let _ =
+            pipeline_ctx.register_port_entity(port.as_ref(), telemetry.entity_key(), Some(channel));
         telemetry.connect_output(port);
     }
 
@@ -2269,7 +2240,7 @@ where
             pipeline_ctx.core_id(),
         )?;
     }
-    Ok(owner)
+    Ok(())
 }
 
 impl<PData> HyperEdgeWiring<PData>
@@ -2414,7 +2385,6 @@ impl ResolvedHyperEdgeRuntime {
         build_state: &mut BuildState<PData>,
         pipeline_ctx: &PipelineContext,
         input_ports: &HashMap<usize, EntityKey>,
-        owner: &mut WiringOwner,
         buffer_size: NonZeroUsize,
         channel_metrics_enabled: bool,
     ) -> Result<(EntityKey, HyperEdgeWiring<PData>), Error>
@@ -2477,7 +2447,6 @@ impl ResolvedHyperEdgeRuntime {
                     .map(|destination| input_ports[&destination.index])
                     .collect(),
                 pipeline_ctx,
-                owner,
                 &mut build_state.channel_metrics,
                 channel_metrics_enabled,
             );
@@ -2621,12 +2590,12 @@ mod test {
     fn materialize_unit(_: &mut (), _: &pdata_context::ContextMaterializationPlan) {}
 
     /// Scenario: the factory of a node registers a metric set and then fails.
-    /// Guarantees: the failed build leaves neither the node entity nor the metric set behind.
+    /// Guarantees: neither the node entity nor the metric set is left once the instance is dropped.
     #[test]
     fn failed_node_build_releases_the_node_entity() {
         static FACTORY: PipelineFactory<()> = PipelineFactory::new(&[], &[], &[], &[]);
         let (mut context, registry) = testing::test_pipeline_ctx();
-        let _instance = testing::register_test_instance(&mut context);
+        let instance = testing::register_test_instance(&mut context);
         let entities = registry.entity_count();
         let mut build_state = BuildState::new();
         let node_id = build_state
@@ -2652,7 +2621,13 @@ mod test {
         );
 
         assert!(result.is_err());
-        assert_eq!(registry.entity_count(), entities);
+        drop(instance);
+        assert!(
+            registry
+                .entities()
+                .iter()
+                .all(|entity| entity.entity_type() != "node")
+        );
         assert_eq!(registry.metric_set_count(), 0);
     }
 
@@ -2947,7 +2922,7 @@ mod test {
     }
 
     /// Scenario: a factory registers a metric set through its context and then fails.
-    /// Guarantees: the entity and the metric set exist until the context is dropped.
+    /// Guarantees: both belong to the pipeline instance, which the context identifies.
     #[test]
     fn test_extension_factory_create_receives_extension_context() {
         use crate::extension::wrapper::ExtensionVariant;
@@ -2994,9 +2969,5 @@ mod test {
         assert!(result.is_err());
         assert_eq!(registry.entity_count(), entities_before + 1);
         assert_eq!(registry.metric_set_count(), metrics_before + 1);
-
-        drop(ctx);
-        assert_eq!(registry.entity_count(), entities_before);
-        assert_eq!(registry.metric_set_count(), metrics_before);
     }
 }

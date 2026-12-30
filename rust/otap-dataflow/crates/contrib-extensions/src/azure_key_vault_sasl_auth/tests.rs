@@ -80,7 +80,8 @@ fn factory_wires_capability_and_startup_readiness() {
 }
 
 /// Scenario: Production factory registration emits `extension.auth` under its own URN.
-/// Guarantees: `AZURE_KEY_VAULT_SASL_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+/// Guarantees: `AZURE_KEY_VAULT_SASL_AUTH_URN` is recorded as `extension.type`, and the metric set is
+/// removed with the pipeline instance.
 #[test]
 fn factory_registers_extension_auth_metrics() {
     crate::common::background_refresh::assert_factory_registers_extension_auth_metrics(

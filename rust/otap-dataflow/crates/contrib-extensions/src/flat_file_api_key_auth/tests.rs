@@ -175,7 +175,8 @@ fn create_builds_shared_active_bundle() {
 }
 
 /// Scenario: Production factory registration emits `extension.auth` under its own URN.
-/// Guarantees: `FLAT_FILE_API_KEY_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+/// Guarantees: `FLAT_FILE_API_KEY_AUTH_URN` is recorded as `extension.type`, and the metric set is
+/// removed with the pipeline instance.
 #[test]
 fn factory_registers_extension_auth_metrics() {
     otel_arrow_dfe_otap::crypto::ensure_crypto_provider();

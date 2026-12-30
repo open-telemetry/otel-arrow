@@ -200,6 +200,11 @@ impl EntityRecord {
         &self.relationships
     }
 
+    /// Returns the targets of the `part_of` relationships.
+    pub(super) fn parents(&self) -> impl Iterator<Item = EntityKey> {
+        parents(&self.relationships)
+    }
+
     /// Returns what this entity adds to its own scope and to every scope it is
     /// projected onto.
     fn scope_attributes(&self) -> impl Iterator<Item = (AttributeField, AttributeValue)> {
@@ -248,11 +253,18 @@ impl ScopeDescriptors {
     }
 }
 
-/// An invalid part of a registration. It is left out, except for a target with an
-/// undeclared type.
+fn parents(relationships: &[Relationship]) -> impl Iterator<Item = EntityKey> {
+    relationships
+        .iter()
+        .filter(|relationship| relationship.r#type == RelationshipType::PartOf)
+        .map(|relationship| relationship.target)
+}
+
+/// An invalid part of a registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum EntityRejection {
-    /// The relationship is dropped.
+    /// An entity is refused without what it is part of, because nothing would ever remove
+    /// it. Any other relationship is dropped.
     #[error("the `{relationship}` target {target} is not a registered entity")]
     UnregisteredTarget {
         relationship: RelationshipType,
@@ -335,8 +347,10 @@ impl NewEntity {
 
 /// The result of registering an entity.
 pub(crate) struct RegisteredEntity {
+    /// The null key if the entity was refused.
     pub(crate) key: EntityKey,
-    pub(crate) scope: Arc<EntityAttributeSet>,
+    /// `None` if the entity was refused.
+    pub(crate) scope: Option<Arc<EntityAttributeSet>>,
     pub(crate) rejections: Vec<EntityRejection>,
 }
 
@@ -355,7 +369,8 @@ impl EntityRegistry {
         records
     }
 
-    /// Registers a new entity, leaving out the parts that are invalid.
+    /// Registers a new entity, leaving out the parts that are invalid. Refuses it if
+    /// something it is part of is not registered.
     ///
     /// The caller decides how to report the rejections, see [`report_rejections`].
     pub(crate) fn register(&mut self, entity: NewEntity) -> RegisteredEntity {
@@ -368,8 +383,10 @@ impl EntityRegistry {
         } = entity;
         let mut rejections = Vec::new();
 
+        let mut refused = false;
         relationships.retain(|relationship| {
             let Some(target) = self.entry(relationship.target) else {
+                refused |= relationship.r#type == RelationshipType::PartOf;
                 rejections.push(EntityRejection::UnregisteredTarget {
                     relationship: relationship.r#type,
                     target: relationship.target.uid(),
@@ -387,11 +404,14 @@ impl EntityRegistry {
             }
             true
         });
-        for relationship in &relationships {
-            let retained = self.retain(relationship.target);
-            debug_assert!(retained, "unregistered targets were dropped above");
+        if refused {
+            return RegisteredEntity {
+                key: EntityKey::default(),
+                scope: None,
+                rejections,
+            };
         }
-
+        let parents: Vec<_> = parents(&relationships).collect();
         let mut projected = self.project(descriptor, uid, &relationships, &mut rejections);
         let (mut fields, mut scope_values): (Vec<_>, Vec<_>) = projected
             .iter()
@@ -436,17 +456,21 @@ impl EntityRegistry {
             scope = Some(Arc::clone(&attrs));
             EntityEntry {
                 attrs,
-                // The reference of the owner.
-                refs: 1,
                 record,
                 projected,
-                owner_released: false,
+                children: Vec::new(),
             }
         });
+        let key = EntityKey::new(slot, uid);
+        for parent in parents {
+            if let Some(parent) = self.entry_mut(parent) {
+                parent.children.push(key);
+            }
+        }
 
         RegisteredEntity {
-            key: EntityKey::new(slot, uid),
-            scope: scope.expect("set when the entry is inserted"),
+            key,
+            scope,
             rejections,
         }
     }

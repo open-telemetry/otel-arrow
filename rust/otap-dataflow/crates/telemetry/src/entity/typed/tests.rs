@@ -6,13 +6,12 @@ use crate::attributes::CapturedAttributes;
 use crate::descriptor::{
     AttributeValueType, Instrument, MetricValueType, MetricsDescriptor, MetricsField, Temporality,
 };
-use crate::metrics::{MetricSet, MetricSetHandler, MetricValue};
+use crate::metrics::{MetricSetHandler, MetricValue};
 use crate::registry::TelemetryRegistryHandle;
 use crate::testing::capture_errors;
-use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, entity};
+use otel_arrow_dfe_telemetry_macros::{AttributeEnum, entity};
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
 
 #[entity(type = "engine", resource)]
 struct Engine {
@@ -129,16 +128,6 @@ impl Topology {
         }
     }
 
-    fn keys(&self) -> [EntityKey; 5] {
-        [
-            self.engine,
-            self.pipeline,
-            self.numa_node,
-            self.core,
-            self.instance,
-        ]
-    }
-
     /// Registers a second NUMA node with a core on it.
     fn other_core(&self) -> (EntityKey, EntityKey) {
         let numa_node = self.registry.register_entity(NumaNode { id: 1 }, &[]);
@@ -149,25 +138,13 @@ impl Topology {
     }
 
     fn unregister_all(&self) {
-        for key in self.keys() {
-            assert!(self.registry.unregister_entity(key));
-        }
+        self.registry.unregister_tree(self.engine);
+        self.registry.unregister_tree(self.numa_node);
     }
 }
 
 fn is_registered(registry: &TelemetryRegistryHandle, key: EntityKey) -> bool {
     registry.visit_entity(key, |_| ()).is_some()
-}
-
-/// The number of references held on an entity.
-fn refs(registry: &TelemetryRegistryHandle, key: EntityKey) -> usize {
-    registry
-        .registry
-        .lock()
-        .entities
-        .entry(key)
-        .expect("the entity should be registered")
-        .refs
 }
 
 /// The scope attributes of an entity as `key=value`, in order.
@@ -490,7 +467,7 @@ fn equal_entities_stay_separate() {
     };
     assert_eq!(descriptor(first), descriptor(second));
 
-    assert!(registry.unregister_entity(first));
+    registry.unregister_tree(first);
     assert!(!is_registered(registry, first));
     assert!(is_registered(registry, second));
 }
@@ -523,136 +500,25 @@ fn registration_rejects_a_wrong_number_of_values() {
     assert_eq!(registry.entity_count(), 0);
 }
 
-/// Scenario: the owner of a core releases it three times while an instance and a
-/// second holder still refer to it.
-/// Guarantees: only the first call releases a reference, so the core stays registered
-/// until the other holders are done.
-#[test]
-fn unregister_releases_the_owner_reference_once() {
-    let topology = Topology::new();
-    let registry = &topology.registry;
-    assert!(registry.registry.lock().entities.retain(topology.core));
-    assert_eq!(refs(registry, topology.core), 3);
-
-    assert!(registry.unregister_entity(topology.core));
-    assert!(!registry.unregister_entity(topology.core));
-    assert!(!registry.unregister_entity(topology.core));
-    assert_eq!(refs(registry, topology.core), 2);
-
-    assert!(registry.unregister_entity(topology.instance));
-    assert_eq!(refs(registry, topology.core), 1);
-    assert!(registry.registry.lock().entities.release(topology.core));
-    assert!(!is_registered(registry, topology.core));
-}
-
-/// Scenario: the owners of a chain of entities release them in every possible order.
-/// Guarantees: an entity stays registered until its owner and every entity related to
-/// it are gone, and nothing is left at the end.
-#[test]
-fn removal_does_not_depend_on_the_order() {
-    fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
-        if items.is_empty() {
-            return vec![Vec::new()];
-        }
-        let mut out = Vec::new();
-        for (index, &item) in items.iter().enumerate() {
-            let mut rest = items.to_vec();
-            let _ = rest.remove(index);
-            for mut tail in permutations(&rest) {
-                tail.insert(0, item);
-                out.push(tail);
-            }
-        }
-        out
-    }
-
-    // Indices into `Topology::keys`, with the entities that directly refer to each one.
-    const REFERRERS: [&[usize]; 5] = [&[1], &[4], &[3], &[4], &[]];
-
-    fn expected(index: usize, released: &HashSet<usize>) -> bool {
-        !released.contains(&index)
-            || REFERRERS[index]
-                .iter()
-                .any(|&referrer| expected(referrer, released))
-    }
-
-    for order in permutations(&[0, 1, 2, 3, 4]) {
-        let topology = Topology::new();
-        let keys = topology.keys();
-        let mut released = HashSet::new();
-        for &index in &order {
-            assert!(topology.registry.unregister_entity(keys[index]));
-            let _ = released.insert(index);
-            for (index, &key) in keys.iter().enumerate() {
-                assert_eq!(
-                    is_registered(&topology.registry, key),
-                    expected(index, &released),
-                    "entity {index} after releasing {released:?} in order {order:?}"
-                );
-            }
-        }
-        assert_eq!(topology.registry.entity_count(), 0, "order {order:?}");
-    }
-}
-
-/// Scenario: a `connected_to` chain of 100,000 entities is only held by its last one,
-/// which is then released.
-/// Guarantees: the whole chain is removed without overflowing the stack.
-#[test]
-fn removes_long_chains_without_recursion() {
-    let registry = TelemetryRegistryHandle::new();
-    let mut last = None;
-    for id in 0..100_000 {
-        let key = registry.register_entity(Link { id, next: last }, &[]);
-        if let Some(previous) = last.replace(key) {
-            assert!(registry.unregister_entity(previous));
-        }
-    }
-    assert_eq!(registry.entity_count(), 100_000);
-
-    assert!(registry.unregister_entity(last.expect("the chain is not empty")));
-    assert_eq!(registry.entity_count(), 0);
-}
-
-/// Scenario: one entity refers to the same target through two relationships.
-/// Guarantees: it holds one reference per relationship and releases both.
-#[test]
-fn repeated_target_is_released_as_often_as_it_is_held() {
-    let topology = Topology::new();
-    let registry = &topology.registry;
-    let before = refs(registry, topology.core);
-    let hub = registry.register_entity(
-        Hub {
-            targets: vec![topology.core, topology.core],
-            pipeline: topology.pipeline,
-        },
-        &[],
-    );
-    assert_eq!(refs(registry, topology.core), before + 2);
-
-    assert!(registry.unregister_entity(hub));
-    assert_eq!(refs(registry, topology.core), before);
-}
-
 /// Scenario: an entity is removed and its place in the registry is reused.
-/// Guarantees: the old handle does not resolve to the new entity and cannot release it.
+/// Guarantees: the old handle does not resolve to the new entity and cannot remove it.
 #[test]
 fn stale_key_does_not_resolve_to_a_new_entity() {
     let registry = TelemetryRegistryHandle::new();
     let old = registry.register_entity(NumaNode { id: 0 }, &[]);
-    assert!(registry.unregister_entity(old));
+    registry.unregister_tree(old);
     let new = registry.register_entity(NumaNode { id: 0 }, &[]);
 
     assert!(!is_registered(&registry, old));
     assert!(registry.entity(old).is_none());
-    assert!(!registry.unregister_entity(old));
+    registry.unregister_tree(old);
     assert!(is_registered(&registry, new));
     assert!(!is_registered(&registry, EntityKey::default()));
 }
 
 /// Scenario: the handle of an entity is used with another registry, in which an entity has
 /// the same place.
-/// Guarantees: the handle does not resolve to that entity, cannot release it, and cannot be
+/// Guarantees: the handle does not resolve to that entity, cannot remove it, and cannot be
 /// the target of a relationship.
 #[test]
 fn key_of_another_registry_does_not_resolve() {
@@ -663,35 +529,34 @@ fn key_of_another_registry_does_not_resolve() {
 
     assert!(!is_registered(&registry, foreign));
     assert!(registry.entity(foreign).is_none());
-    assert!(!registry.unregister_entity(foreign));
+    registry.unregister_tree(foreign);
     let core = Core {
         id: 3,
         numa_node: foreign,
     };
     let (core, errors) = lenient(&registry, core, &[]);
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(relationships(&registry, core).is_empty());
-    assert_eq!(refs(&registry, own), 1);
+    assert_eq!(core, EntityKey::default());
+    assert!(is_registered(&registry, own));
 }
 
-/// Scenario: a relationship refers to an entity that was removed.
+/// Scenario: a `runs_on` relationship refers to an entity that was removed.
 /// Guarantees: it panics with debug assertions and leaves nothing registered.
 /// Otherwise the error is logged, the relationship is dropped, the others are kept,
-/// and every reference is returned in the end.
+/// and the entity can be removed.
 #[test]
 fn unregistered_target() {
     let topology = Topology::new();
     let registry = &topology.registry;
     let (numa_node, removed) = topology.other_core();
-    assert!(registry.unregister_entity(removed));
-    assert!(registry.unregister_entity(numa_node));
+    registry.unregister_tree(numa_node);
     let instance = || Instance {
         generation: 5,
         pipeline: topology.pipeline,
         core: removed,
     };
     let count = registry.entity_count();
-    let pipeline_refs = refs(registry, topology.pipeline);
+    let pipeline_children = children(registry, topology.pipeline);
     let error = format!(
         "the `runs_on` target {} is not a registered entity",
         removed.uid()
@@ -702,7 +567,7 @@ fn unregistered_target() {
         format!("invalid registration of a `instance` entity: {error}")
     );
     assert_eq!(registry.entity_count(), count);
-    assert_eq!(refs(registry, topology.pipeline), pipeline_refs);
+    assert_eq!(children(registry, topology.pipeline), pipeline_children);
 
     let (key, errors) = lenient(registry, instance(), &[]);
     assert_eq!(errors, [error]);
@@ -719,17 +584,71 @@ fn unregistered_target() {
         ]
     );
 
-    assert!(registry.unregister_entity(key));
-    assert_eq!(refs(registry, topology.pipeline), pipeline_refs);
+    registry.unregister_tree(key);
+    assert_eq!(children(registry, topology.pipeline), pipeline_children);
     topology.unregister_all();
     assert_eq!(registry.entity_count(), 0);
+}
+
+/// Scenario: an instance is `part_of` a pipeline that was removed, a worker is `part_of`
+/// that instance, and each of them registers a metric set.
+/// Guarantees: it panics with debug assertions. Otherwise each error is logged, nothing is
+/// registered, and the callers get null handles that can be used and removed.
+#[test]
+fn missing_parent_refuses_the_entity_and_everything_below_it() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    registry.unregister_tree(topology.pipeline);
+    let instance = || Instance {
+        generation: 5,
+        pipeline: topology.pipeline,
+        core: topology.core,
+    };
+    let count = registry.entity_count();
+    let error = format!(
+        "the `part_of` target {} is not a registered entity",
+        topology.pipeline.uid()
+    );
+
+    assert_eq!(
+        strict_panic(registry, instance(), &[]),
+        format!("invalid registration of a `instance` entity: {error}")
+    );
+    let (refused, errors) = lenient(registry, instance(), &[]);
+    assert_eq!(errors, [error]);
+    assert_eq!(refused, EntityKey::default());
+
+    let worker = Worker {
+        id: "w".into(),
+        instance: refused,
+        core: topology.core,
+    };
+    let (below, errors) = lenient(registry, worker, &[]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(below, EntityKey::default());
+    for key in [refused, below] {
+        let (metrics, errors) = capture_errors("registry.metric_set.invalid", || {
+            registry.register_metric_set_with::<TestMetrics>(key, CapturedAttributes::new(), false)
+        });
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        registry.accumulate_metric_set_snapshot(
+            metrics.metric_set_key(),
+            0,
+            &[MetricValue::U64(1)],
+        );
+        registry.unregister_tree(key);
+    }
+
+    assert_eq!(registry.entity_count(), count);
+    assert_eq!(registry.metric_set_count(), 0);
+    assert!(registry.drain_metric_export_batch().is_empty());
 }
 
 /// Scenario: a worker is `part_of` an instance on one core and `runs_on` another core,
 /// on another NUMA node.
 /// Guarantees: it panics with debug assertions and leaves nothing registered.
 /// Otherwise the error is logged, only the first core is projected, without the NUMA
-/// node of the second one, and both relationships hold a reference.
+/// node of the second one, and both relationships are kept.
 #[test]
 fn two_targets_of_one_type() {
     let topology = Topology::new();
@@ -752,7 +671,6 @@ fn two_targets_of_one_type() {
         format!("invalid registration of a `worker` entity: {error}")
     );
     assert_eq!(registry.entity_count(), count);
-    assert_eq!(refs(registry, other), 1);
 
     let (key, errors) = lenient(registry, worker(), &[]);
     assert_eq!(errors, [error]);
@@ -774,13 +692,10 @@ fn two_targets_of_one_type() {
             (RelationshipType::RunsOn, other),
         ]
     );
-    assert_eq!(refs(registry, other), 2);
 
-    assert!(registry.unregister_entity(other));
-    assert!(registry.unregister_entity(numa_node));
     topology.unregister_all();
     assert!(is_registered(registry, other));
-    assert!(registry.unregister_entity(key));
+    registry.unregister_tree(numa_node);
     assert_eq!(registry.entity_count(), 0);
 }
 
@@ -790,6 +705,12 @@ fn two_targets_of_one_type() {
 /// while the valid target is.
 #[test]
 fn conflict_behind_a_target_skips_what_is_behind_it() {
+    /// Has no NUMA node, so only the conflicting core could add one.
+    #[entity(type = "core")]
+    struct BareCore {
+        id: u32,
+    }
+
     #[entity(type = "seat")]
     struct Seat {
         id: u32,
@@ -815,17 +736,7 @@ fn conflict_behind_a_target_skips_what_is_behind_it() {
 
     let topology = Topology::new();
     let registry = &topology.registry;
-    // This core has no NUMA node, so only the conflicting core could add one.
-    let removed = registry.register_entity(NumaNode { id: 7 }, &[]);
-    assert!(registry.unregister_entity(removed));
-    let (bare_core, _) = lenient(
-        registry,
-        Core {
-            id: 1,
-            numa_node: removed,
-        },
-        &[],
-    );
+    let bare_core = registry.register_entity(BareCore { id: 1 }, &[]);
     let bare_seat = registry.register_entity(
         Seat {
             id: 1,
@@ -906,7 +817,7 @@ fn repeated_extra_scope_key() {
         ["numa_node.id=0", "core.id=4", "custom=first"]
     );
 
-    assert!(registry.unregister_entity(key));
+    registry.unregister_tree(key);
     topology.unregister_all();
     assert_eq!(registry.entity_count(), 0);
 }
@@ -944,7 +855,7 @@ fn undeclared_target_type() {
     );
     assert!(scope(registry, key).contains(&format!("pipeline.uid={}", topology.pipeline.uid())));
 
-    assert!(registry.unregister_entity(key));
+    registry.unregister_tree(key);
     topology.unregister_all();
     assert_eq!(registry.entity_count(), 0);
 }
@@ -991,162 +902,6 @@ impl MetricSetHandler for TestMetrics {
     }
 }
 
-#[attribute_set(item, registration)]
-#[derive(Debug)]
-struct Port {
-    port: String,
-}
-
-/// Registers two metric sets on the instance, records a value in the second one, and
-/// releases all owners.
-fn metric_sets_on_released_instance(topology: &Topology) -> [MetricSet<TestMetrics>; 2] {
-    let sets = ["a", "b"].map(|port| {
-        topology
-            .registry
-            .register_metric_set_with_captured_attributes::<TestMetrics>(
-                topology.instance,
-                CapturedAttributes::new().with(&Port { port: port.into() }),
-            )
-    });
-    topology.registry.accumulate_metric_set_snapshot(
-        sets[1].metric_set_key(),
-        0,
-        &[MetricValue::U64(1)],
-    );
-    topology.unregister_all();
-    assert_eq!(topology.registry.entity_count(), 5);
-    sets
-}
-
-/// Scenario: all owners release their entities while two metric sets are registered on
-/// one of them, and the metric sets are then unregistered.
-/// Guarantees: the entity and everything it is related to stay until the last metric
-/// set is removed, and are all removed with it.
-#[test]
-fn metric_sets_keep_their_entity() {
-    let topology = Topology::new();
-    let [first, second] = metric_sets_on_released_instance(&topology);
-
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(first.metric_set_key())
-    );
-    assert_eq!(topology.registry.entity_count(), 5);
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(second.metric_set_key())
-    );
-    assert_eq!(topology.registry.entity_count(), 0);
-}
-
-/// Scenario: all owners release their entities while two metric sets are registered on one
-/// of them, and the metric sets are then unregistered.
-/// Guarantees: every entity stays listed, along with the targets of its relationships,
-/// until the last metric set is removed.
-#[test]
-fn entities_are_listed_until_the_last_reference_goes() {
-    let topology = Topology::new();
-    let registry = &topology.registry;
-    let [first, second] = metric_sets_on_released_instance(&topology);
-    let listed = || -> HashSet<_> {
-        let entities = registry.entities();
-        let keys: HashSet<_> = entities.iter().map(|entity| entity.key()).collect();
-        assert_eq!(keys.len(), entities.len());
-        for relationship in entities.iter().flat_map(|entity| entity.relationships()) {
-            assert!(keys.contains(&relationship.target));
-        }
-        keys
-    };
-
-    assert_eq!(listed(), HashSet::from(topology.keys()));
-    assert!(registry.unregister_metric_set(first.metric_set_key()));
-    assert_eq!(listed(), HashSet::from(topology.keys()));
-    assert!(registry.unregister_metric_set(second.metric_set_key()));
-    assert_eq!(listed(), HashSet::new());
-    assert_eq!(registry.entity_count(), 0);
-}
-
-/// Scenario: a metric set is unregistered while an export with its last values is in
-/// flight, and the export is then committed.
-/// Guarantees: the entity stays until the export is committed, and is removed then.
-#[test]
-fn metric_set_waiting_for_an_export_keeps_its_entity() {
-    let topology = Topology::new();
-    let [first, second] = metric_sets_on_released_instance(&topology);
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(first.metric_set_key())
-    );
-
-    let export = topology.registry.begin_metric_export_batch();
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(second.metric_set_key())
-    );
-    assert_eq!(topology.registry.entity_count(), 5);
-
-    let _ = export.commit();
-    assert_eq!(topology.registry.metric_set_count(), 0);
-    assert_eq!(topology.registry.entity_count(), 0);
-}
-
-/// Scenario: a metric set with unexported values is unregistered while an exporter is
-/// configured, and is then read by the visitor that resets values.
-/// Guarantees: the entity stays until those values are visited, and is removed then.
-#[test]
-fn metric_set_with_pending_values_keeps_its_entity() {
-    let topology = Topology::new();
-    topology
-        .registry
-        .registry
-        .lock()
-        .metrics
-        .set_has_metric_exporter();
-    let [first, second] = metric_sets_on_released_instance(&topology);
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(first.metric_set_key())
-    );
-    assert!(
-        topology
-            .registry
-            .unregister_metric_set(second.metric_set_key())
-    );
-    assert_eq!(topology.registry.entity_count(), 5);
-
-    let mut visited = 0;
-    topology
-        .registry
-        .visit_metrics_and_reset(|_, _, _| visited += 1);
-    assert_eq!(visited, 1);
-    assert_eq!(topology.registry.entity_count(), 0);
-}
-
-/// Scenario: metric sets are unregistered in a registry with a grace period.
-/// Guarantees: the entity stays until the grace period of the last one ends.
-#[test]
-fn metric_set_in_its_grace_period_keeps_its_entity() {
-    let grace = Duration::from_secs(30);
-    let topology = Topology::with_registry(TelemetryRegistryHandle::with_unregister_grace(grace));
-    let [first, second] = metric_sets_on_released_instance(&topology);
-    let start = Instant::now();
-    let later = start + Duration::from_secs(10);
-    let registry = &topology.registry;
-    assert!(registry.unregister_metric_set_at(first.metric_set_key(), start));
-    assert!(registry.unregister_metric_set_at(second.metric_set_key(), later));
-
-    let _ = registry.reap_expired_metric_unregisters(start + grace);
-    assert_eq!(registry.metric_set_count(), 1);
-    assert_eq!(registry.entity_count(), 5);
-    let _ = registry.reap_expired_metric_unregisters(later + grace);
-    assert_eq!(registry.entity_count(), 0);
-}
-
 /// Scenario: handles are formatted for a console log and measured.
 /// Guarantees: the text of a handle does not change with the uid it carries, and the
 /// handle stays small enough to be copied into every log record.
@@ -1158,4 +913,182 @@ fn entity_key_is_small_and_prints_its_slot() {
     assert_eq!(format!("{key:?}"), "EntityKey(1v1)");
     assert_eq!(format!("{:?}", EntityKey::default()), "EntityKey(null)");
     assert_eq!(size_of::<EntityKey>(), 24);
+}
+
+/// The entities listed as children of an entity.
+fn children(registry: &TelemetryRegistryHandle, key: EntityKey) -> Vec<EntityKey> {
+    registry
+        .registry
+        .lock()
+        .entities
+        .entry(key)
+        .expect("the entity should be registered")
+        .children
+        .clone()
+}
+
+/// Scenario: an instance with two levels of parts and metric sets on both levels is
+/// removed, one metric set with a value that was never exported.
+/// Guarantees: the instance goes with everything that is part of it, in one call. Its
+/// pipeline, the core it runs on, another instance and its metric set stay, and the
+/// pipeline no longer lists it as a child.
+#[test]
+fn unregister_tree_removes_all_parts_and_metric_sets() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    let register_instance = |generation| {
+        registry.register_entity(
+            Instance {
+                generation,
+                pipeline: topology.pipeline,
+                core: topology.core,
+            },
+            &[],
+        )
+    };
+    let register_worker = |instance| {
+        registry.register_entity(
+            Worker {
+                id: "w".into(),
+                instance,
+                core: topology.core,
+            },
+            &[],
+        )
+    };
+    let other = register_instance(3);
+    let other_worker = register_worker(other);
+    let worker = register_worker(topology.instance);
+    let removed = registry.register_metric_set_for_entity::<TestMetrics>(topology.instance);
+    let _ = registry.register_metric_set_for_entity::<TestMetrics>(worker);
+    let _ = registry.register_metric_set_for_entity::<TestMetrics>(other_worker);
+    registry.accumulate_metric_set_snapshot(removed.metric_set_key(), 0, &[MetricValue::U64(1)]);
+
+    registry.unregister_tree(topology.instance);
+
+    let listed: HashSet<_> = registry.entities().iter().map(|e| e.key()).collect();
+    let kept = [
+        topology.engine,
+        topology.pipeline,
+        topology.numa_node,
+        topology.core,
+        other,
+        other_worker,
+    ];
+    assert_eq!(listed, HashSet::from(kept));
+    assert_eq!(registry.metric_set_count(), 1);
+    assert_eq!(children(registry, topology.pipeline), [other]);
+}
+
+/// Scenario: an entity is removed twice, and a late snapshot arrives for its metric set.
+/// Guarantees: a missing root and an unknown metric set are ignored.
+#[test]
+fn unregister_tree_ignores_a_missing_root() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    let metrics = registry.register_metric_set_for_entity::<TestMetrics>(topology.instance);
+
+    registry.unregister_tree(topology.instance);
+    registry.unregister_tree(topology.instance);
+    registry.accumulate_metric_set_snapshot(metrics.metric_set_key(), 0, &[MetricValue::U64(1)]);
+
+    assert_eq!(registry.entity_count(), 4);
+    assert_eq!(registry.metric_set_count(), 0);
+}
+
+/// Scenario: an instance is removed while an export holds its values, and the export
+/// then fails.
+/// Guarantees: restoring the values of removed metric sets does nothing.
+#[test]
+fn unregister_tree_during_an_export() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+    let metrics = registry.register_metric_set_for_entity::<TestMetrics>(topology.instance);
+    registry.accumulate_metric_set_snapshot(metrics.metric_set_key(), 0, &[MetricValue::U64(1)]);
+
+    let export = registry.begin_metric_export_batch();
+    registry.unregister_tree(topology.instance);
+    assert_eq!(export.batch().metric_sets.len(), 1);
+    drop(export);
+
+    assert_eq!(registry.metric_set_count(), 0);
+}
+
+#[entity(type = "part")]
+struct Part {
+    id: u64,
+    #[part_of(Part)]
+    parent: EntityKey,
+}
+
+/// Scenario: an entity with a `part_of` chain of 100,000 entities below it is removed.
+/// Guarantees: the descendants are removed without recursion, so that a deep tree cannot
+/// overflow the stack.
+#[test]
+fn unregister_tree_does_not_recurse() {
+    let registry = TelemetryRegistryHandle::new();
+    let root = registry.register_entity(NumaNode { id: 0 }, &[]);
+    let (mut parent, _) = lenient(
+        &registry,
+        Part {
+            id: 0,
+            parent: root,
+        },
+        &[],
+    );
+    for id in 1..100_000 {
+        // The scope would describe two parts, which is irrelevant here.
+        parent = registry
+            .registry
+            .lock()
+            .entities
+            .register(NewEntity::new(&Part { id, parent }, &[]))
+            .key;
+    }
+
+    registry.unregister_tree(root);
+
+    assert_eq!(registry.entity_count(), 0);
+}
+
+/// Scenario: a core is removed while the thread is panicking and an instance still runs on
+/// it.
+/// Guarantees: the check does not panic a second time, which would abort the process.
+#[test]
+fn unregister_tree_does_not_panic_during_a_panic() {
+    struct RemoveOnDrop<'a>(&'a Topology);
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.registry.unregister_tree(self.0.core);
+        }
+    }
+    let topology = Topology::new();
+
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _remove = RemoveOnDrop(&topology);
+        panic!("first");
+    }));
+
+    assert!(panic.is_err());
+    assert!(!is_registered(&topology.registry, topology.core));
+}
+
+/// Scenario: a core is removed while an instance still runs on it.
+/// Guarantees: builds with debug assertions report the remaining reference, and nothing
+/// is removed.
+#[test]
+#[cfg(debug_assertions)]
+fn unregister_tree_panics_for_a_remaining_reference() {
+    let topology = Topology::new();
+    let registry = &topology.registry;
+
+    let panic = catch_unwind(AssertUnwindSafe(|| registry.unregister_tree(topology.core)))
+        .expect_err("the removal should panic");
+    let message = panic.downcast::<String>().expect("a formatted message");
+
+    assert!(
+        message.starts_with("the `instance` entity ") && message.contains("`runs_on`"),
+        "{message}"
+    );
+    assert_eq!(registry.entity_count(), 5);
 }

@@ -287,6 +287,19 @@ impl receiver::Receiver<()> for StartupFailingReceiver {
     }
 }
 
+struct PanickingReceiver;
+
+#[async_trait(?Send)]
+impl receiver::Receiver<()> for PanickingReceiver {
+    async fn start(
+        self: Box<Self>,
+        _ctrl_chan: receiver::ControlChannel<()>,
+        _effect_handler: receiver::EffectHandler<()>,
+    ) -> Result<TerminalState, EngineError> {
+        panic!("simulated receiver panic")
+    }
+}
+
 struct ReadyThenFailingReceiver;
 
 #[async_trait(?Send)]
@@ -390,6 +403,19 @@ fn startup_failing_receiver_create(
 ) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
     Ok(
         ReceiverWrapper::local(StartupFailingReceiver, node, node_config, receiver_config)
+            .with_startup_readiness(),
+    )
+}
+
+fn panicking_receiver_create(
+    _pipeline_ctx: PipelineContext,
+    node: otel_arrow_dfe_engine::node::NodeId,
+    node_config: Arc<NodeUserConfig>,
+    receiver_config: &ReceiverConfig,
+    _capabilities: &otel_arrow_dfe_engine::capability::registry::Capabilities,
+) -> Result<ReceiverWrapper<()>, otel_arrow_dfe_config::error::Error> {
+    Ok(
+        ReceiverWrapper::local(PanickingReceiver, node, node_config, receiver_config)
             .with_startup_readiness(),
     )
 }
@@ -1224,7 +1250,7 @@ fn register_committed_pipeline(
             // Some tests register pipelines in groups that are not in the live configuration.
             let context = &runtime.controller_context;
             let group = register_group_entity(context, &resolved.pipeline_group_id);
-            PipelineEntityOwner::register(context, group, &resolved.pipeline_id)
+            register_pipeline_entity(context, group, &resolved.pipeline_id)
         });
     let deployment = LogicalPipelineDeployment::new(
         resolved,
@@ -8543,6 +8569,22 @@ static RECONCILE_CREATE_TEST_RECEIVER_FACTORIES: &[ReceiverFactory<()>] = &[
         validate_config: test_validate_config,
     },
     ReceiverFactory {
+        name: "urn:test:receiver:build_failing",
+        create: build_failing_receiver_create,
+        work_coordinators: None,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
+        name: "urn:test:receiver:panicking",
+        create: panicking_receiver_create,
+        work_coordinators: None,
+        context_declarations: None,
+        wiring_contract: WiringContract::UNRESTRICTED,
+        validate_config: test_validate_config,
+    },
+    ReceiverFactory {
         name: "urn:test:receiver:delayed_ready",
         create: delayed_ready_receiver_create,
         work_coordinators: None,
@@ -13723,8 +13765,8 @@ fn entity_test_config(
 fn live_entities(runtime: &ControllerRuntime<()>, pipeline_id: &str) -> (EntityKey, EntityKey) {
     let state = runtime.state.lock().unwrap();
     let key = PipelineKey::new("g1".into(), pipeline_id.to_owned().into());
-    let entity = &state.logical_pipelines[&key].entity;
-    (entity.key(), entity.group.key())
+    let deployment = &state.logical_pipelines[&key];
+    (deployment.entity.key(), deployment.group_entity().key())
 }
 
 fn wait_for_entity_count(runtime: &ControllerRuntime<()>, expected: usize) {
@@ -13807,7 +13849,7 @@ fn failed_create_releases_the_pipeline_entity() {
     let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
     let registry = runtime.controller_context.telemetry_registry();
     let pipeline = plan.target_deployment.entity.key();
-    let group = plan.target_deployment.entity.group.key();
+    let group = plan.target_deployment.group_entity().key();
     assert!(registry.entity(pipeline).is_some());
 
     Arc::clone(&runtime).run_rollout(plan);
@@ -13883,7 +13925,7 @@ fn create_does_not_commit_into_a_recreated_group() {
     let runtime = test_runtime(&empty_pipeline_group_config());
     let registry = runtime.controller_context.telemetry_registry();
     let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
-    let old_group = plan.target_deployment.entity.group.key();
+    let old_group = plan.target_deployment.group_entity().key();
 
     let _ = runtime
         .request_delete_group("g1", 5)
@@ -13937,4 +13979,102 @@ fn instance_entities_are_released_when_the_instance_ends() {
         wait_for_entity_count(&runtime, before);
         assert!(registry.entity(deployment.entity.key()).is_some());
     }
+}
+
+/// Checks that the parent of every entity exists and that every metric set belongs to a
+/// registered entity.
+fn assert_no_orphans(registry: &TelemetryRegistryHandle) {
+    for entity in registry.entities() {
+        for relationship in entity.relationships() {
+            // The target can only be missing if the entity was deleted since it was listed.
+            assert!(
+                registry.entity(relationship.target).is_some()
+                    || registry.entity(entity.key()).is_none(),
+                "{entity:?} has a missing target"
+            );
+        }
+    }
+    let batch = registry.drain_metric_export_batch();
+    for metric_set in &batch.metric_sets {
+        assert!(registry.entity(metric_set.entity_key).is_some());
+    }
+}
+
+/// Scenario: with a metrics exporter attached, a pipeline is created, resized, replaced,
+/// rolled back after replacements that fail to build, to start, or panic, and deleted. This
+/// is repeated many times, with an export after each cycle.
+/// Guarantees: after each cycle, the numbers of entities and metric sets are back at their
+/// start values, and no entity or metric set is left without its parent.
+#[test]
+fn repeated_pipeline_changes_leave_no_entities_behind() {
+    let runtime = test_runtime_with_factory(
+        &empty_pipeline_group_config(),
+        &RECONCILE_CREATE_TEST_PIPELINE_FACTORY,
+    );
+    // These entities stay until the engine exits, so register them before counting.
+    for core in available_core_ids() {
+        let _ = runtime.controller_context.core_entity(core.id, 0);
+    }
+    let registry = runtime.controller_context.telemetry_registry();
+    let delete_queue = runtime.controller_context.entity_delete_queue();
+    let _exporter = delete_queue.attach_exporter();
+    let counts = || (registry.entity_count(), registry.metric_set_count());
+    let before = counts();
+    let example = "urn:test:receiver:example";
+
+    for cycle in 0..10 {
+        for (receiver, core_count, replacement, expected) in [
+            (example, 1, false, EngineConfigReconcileState::Succeeded),
+            (example, 2, false, EngineConfigReconcileState::Succeeded),
+            (example, 2, true, EngineConfigReconcileState::Succeeded),
+            (
+                "urn:test:receiver:failing",
+                2,
+                false,
+                EngineConfigReconcileState::Failed,
+            ),
+            (
+                "urn:test:receiver:build_failing",
+                2,
+                false,
+                EngineConfigReconcileState::Failed,
+            ),
+            (
+                "urn:test:receiver:panicking",
+                2,
+                false,
+                EngineConfigReconcileState::Failed,
+            ),
+            (example, 1, true, EngineConfigReconcileState::Succeeded),
+        ] {
+            let config = entity_test_config(receiver, core_count, replacement);
+            let status = runtime
+                .reconcile_engine_config(reconcile_request(config, true))
+                .expect("reconcile should run");
+            assert_eq!(status.state, expected, "{receiver} in cycle {cycle}");
+            assert_no_orphans(&registry);
+        }
+        assert!(counts() > before);
+        let _ = runtime
+            .request_delete_pipeline("g1", "p1", 5)
+            .expect("pipeline should be deleted");
+
+        // The threads of the last instances can still be ending.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ready = delete_queue.ready();
+            assert_no_orphans(&registry);
+            delete_queue.delete(ready);
+            if counts() == before {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {before:?} after cycle {cycle}, found {:?}",
+                counts()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    shut_down_test_instances(&runtime);
 }

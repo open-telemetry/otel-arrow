@@ -463,6 +463,7 @@ pub(crate) struct PipelineMetricsMonitor {
     tokio_metrics: MetricSet<TokioRuntimeMetrics>,
     #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
     pub(crate) poll_time_buckets: Vec<MetricSet<poll_time::BucketMetrics>>,
+    #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
     pipeline_ctx: PipelineContext,
 }
 
@@ -532,6 +533,7 @@ impl PipelineMetricsMonitor {
             tokio_metrics,
             #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
             poll_time_buckets: Vec::new(),
+            #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
             pipeline_ctx,
         }
     }
@@ -829,18 +831,6 @@ impl PipelineMetricsMonitor {
         // Field exists but rusage metrics are not supported on this platform.
         // Silence unused field warning by reading here and setting to _.
         let _ = self.rusage_thread_supported;
-    }
-}
-
-impl Drop for PipelineMetricsMonitor {
-    fn drop(&mut self) {
-        let registry = self.pipeline_ctx.metrics_registry();
-        let _ = registry.unregister_metric_set(self.metrics.metric_set_key());
-        let _ = registry.unregister_metric_set(self.tokio_metrics.metric_set_key());
-        #[cfg(all(tokio_unstable, target_has_atomic = "64"))]
-        for bucket in &self.poll_time_buckets {
-            let _ = registry.unregister_metric_set(bucket.metric_set_key());
-        }
     }
 }
 

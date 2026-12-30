@@ -52,19 +52,22 @@ pub mod receiver;
 
 pub use node::{test_node, test_nodes};
 
-/// Registers a flow, and the pipeline instance that contains it.
+/// Registers a flow, and the pipeline instance that contains it. They stay registered, and
+/// their registry stays in memory until the test process exits.
 #[cfg(test)]
 pub(crate) fn register_test_flow(
     context: &mut PipelineContext,
 ) -> otel_arrow_dfe_telemetry::registry::EntityKey {
-    let instance = register_test_instance(context);
+    let owner = register_test_instance(context);
+    let instance = owner.entities().instance;
+    std::mem::forget(owner);
     context.metrics_registry().register_entity(
         Flow {
             id: "test_flow".into(),
             start_node: "start".into(),
             end_node: "end".into(),
             purpose: String::new(),
-            pipeline_instance: instance.entities().instance,
+            pipeline_instance: instance,
         },
         &[],
     )
@@ -72,25 +75,27 @@ pub(crate) fn register_test_flow(
 
 /// Registers the entities of a pipeline instance for a context that no controller launched.
 ///
-/// The parents are released again right away. The instance keeps them registered.
+/// The parents are released with the instance.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn register_test_instance(context: &mut PipelineContext) -> InstanceOwner {
-    let registry = context.metrics_registry();
-    let group = EntityOwner::register(
-        registry.clone(),
+    let delete_queue = context.entity_delete_queue();
+    let group = Arc::new(EntityOwner::register(
+        Arc::clone(&delete_queue),
         PipelineGroup {
             id: context.pipeline_group_id().to_string(),
             engine: context.controller_context.engine_entity(),
         },
-    );
+        None,
+    ));
     let pipeline = EntityOwner::register(
-        registry,
+        delete_queue,
         Pipeline {
             id: context.pipeline_id().to_string(),
             pipeline_group: group.key(),
         },
+        Some(group),
     );
-    context.register_instance(pipeline.key())
+    context.register_instance(Arc::new(pipeline))
 }
 
 /// Registers a pdata channel that is connected to nothing.
@@ -431,7 +436,7 @@ pub async fn test_extension_readiness(
         otel_arrow_dfe_telemetry::reporter::MetricsReporter::new(tx),
         Default::default(),
         ext_ctx.host(),
-        crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.host().clone()),
+        crate::extension_monitor::ExtensionMetricsMonitor::disabled(),
     );
     let outcome = async {
         lifecycle.wait_all_spawned().await?;

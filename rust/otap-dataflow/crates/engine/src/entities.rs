@@ -5,11 +5,13 @@
 
 use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
 use crate::entity_context::InstanceScope;
+use crate::entity_delete_queue::EntityDeleteQueue;
 use crate::extension::wrapper::ExtensionVariant;
 use otel_arrow_dfe_config::node::NodeKind;
 use otel_arrow_dfe_telemetry::entity::Entity;
-use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
+use otel_arrow_dfe_telemetry::registry::EntityKey;
 use otel_arrow_dfe_telemetry_macros::entity;
+use std::sync::Arc;
 
 /// The engine process. It is described by the signal resource.
 #[entity(type = "engine", resource)]
@@ -178,21 +180,32 @@ pub const ENTITY_TYPES: &[&str] = &[
     ControllerExtension::TYPE,
 ];
 
-/// Owns a registered entity and releases it on drop.
+/// Owns a registered entity and queues it for deletion on drop, with everything that is
+/// part of it.
 ///
-/// The entity stays registered while metric sets or other entities still refer to it.
+/// See [`EntityDeleteQueue`] for when it is deleted.
 #[derive(Debug)]
 pub struct EntityOwner {
-    registry: TelemetryRegistryHandle,
+    delete_queue: Arc<EntityDeleteQueue>,
     key: EntityKey,
+    /// Released after this entity is queued, so that it is deleted later.
+    parent: Option<Arc<EntityOwner>>,
 }
 
 impl EntityOwner {
     /// Registers a new entity.
     #[must_use]
-    pub fn register<E: Entity>(registry: TelemetryRegistryHandle, entity: E) -> Self {
-        let key = registry.register_entity(entity, &[]);
-        Self { registry, key }
+    pub fn register<E: Entity>(
+        delete_queue: Arc<EntityDeleteQueue>,
+        entity: E,
+        parent: Option<Arc<EntityOwner>>,
+    ) -> Self {
+        let key = delete_queue.registry().register_entity(entity, &[]);
+        Self {
+            delete_queue,
+            key,
+            parent,
+        }
     }
 
     /// Returns the handle of the entity.
@@ -200,11 +213,17 @@ impl EntityOwner {
     pub const fn key(&self) -> EntityKey {
         self.key
     }
+
+    /// Returns the owner of the entity that this one is part of, if it was given.
+    #[must_use]
+    pub const fn parent(&self) -> Option<&Arc<EntityOwner>> {
+        self.parent.as_ref()
+    }
 }
 
 impl Drop for EntityOwner {
     fn drop(&mut self) {
-        let _ = self.registry.unregister_entity(self.key);
+        self.delete_queue.push(self.key);
     }
 }
 
@@ -217,27 +236,32 @@ pub struct InstanceEntities {
     pub runtime: EntityKey,
 }
 
-/// Owns the entities of one pipeline instance and releases them on drop.
+/// Owns the entity of one pipeline instance and queues it for deletion on drop, with
+/// everything that is part of it.
 ///
-/// The controller creates it before it spawns the thread of the instance, while the
-/// deployment still holds the pipeline entity. The instance holds references of its own
-/// from then on, so the pipeline and core stay registered however late the thread starts.
-/// The thread then takes the owner over with [`Self::enter`].
+/// The controller creates it before it spawns the thread of the instance, which then takes
+/// it over with [`Self::enter`]. It keeps the owner of the pipeline, so the pipeline and its
+/// group stay registered however late the thread starts, and are deleted after the instance.
 #[derive(Debug)]
 #[must_use = "dropping the owner releases the entities"]
 pub struct InstanceOwner {
     instance: EntityOwner,
-    runtime: EntityOwner,
+    runtime: EntityKey,
 }
 
 impl InstanceOwner {
-    pub(crate) fn register(registry: TelemetryRegistryHandle, instance: PipelineInstance) -> Self {
-        let instance = EntityOwner::register(registry.clone(), instance);
-        let runtime = EntityOwner::register(
-            registry,
+    pub(crate) fn register(
+        delete_queue: Arc<EntityDeleteQueue>,
+        instance: PipelineInstance,
+        pipeline: Arc<EntityOwner>,
+    ) -> Self {
+        let registry = delete_queue.registry().clone();
+        let instance = EntityOwner::register(delete_queue, instance, Some(pipeline));
+        let runtime = registry.register_entity(
             Runtime {
                 pipeline_instance: instance.key(),
             },
+            &[],
         );
         Self { instance, runtime }
     }
@@ -247,7 +271,7 @@ impl InstanceOwner {
     pub const fn entities(&self) -> InstanceEntities {
         InstanceEntities {
             instance: self.instance.key(),
-            runtime: self.runtime.key(),
+            runtime: self.runtime,
         }
     }
 
@@ -269,6 +293,7 @@ mod tests {
     use crate::entity_context::instance_entity_key;
     use crate::pipeline_metrics::PipelineMetricsMonitor;
     use otel_arrow_dfe_config::policy::MetricLevel;
+    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use std::collections::BTreeMap;
     use std::sync::mpsc;

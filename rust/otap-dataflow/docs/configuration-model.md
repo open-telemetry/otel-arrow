@@ -431,9 +431,15 @@ the engine samples process metrics and console output counters. Use `20s` to
 sample three times per minute. CPU utilization is averaged over the sampling
 window. This startup setting does not change pipeline reporting, metrics
 export, or memory limiter checks.
-`metric_unregister_grace_period` (default `0s`) keeps the metric sets of
-components that shut down visible to metric readers, such as the admin metrics
-endpoint, for that long, so a scraper can observe their final values. When
+`metric_unregister_grace_period` (default `0s`) is the minimum time that the
+entities and metric sets of a stopped component, such as a pipeline instance,
+stay visible on the admin endpoints `/metrics` and `/api/v1/entities`, so a
+scraper can observe their final values. It applies with and without an internal
+telemetry receiver. With a receiver, the first export that starts after this
+time removes them. Without one, they are removed up to one
+`metrics_sampling_interval` after it, or directly with `0s`. At most 1,024
+stopped components are kept. Above that, the oldest are removed early, with a
+warning. When
 a new pipeline instance replaces one with the same deployment generation on the
 same core, such as after a rollback or a quick resize down and up, exports can
 contain two scopes with equal attributes for about that long.

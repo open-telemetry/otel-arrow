@@ -500,43 +500,33 @@ pub(crate) fn register_group_entity(
     id: &PipelineGroupId,
 ) -> Arc<EntityOwner> {
     Arc::new(EntityOwner::register(
-        context.telemetry_registry(),
+        context.entity_delete_queue(),
         PipelineGroup {
             id: id.to_string(),
             engine: context.engine_entity(),
         },
+        None,
     ))
 }
 
-/// Owns the entity of a logical pipeline.
+/// Registers the entity of a logical pipeline.
 ///
-/// Every deployment of the pipeline shares one owner. The entity is released when the
-/// last of them is dropped, so when the pipeline is deleted or its creation fails.
-#[derive(Debug)]
-pub(crate) struct PipelineEntityOwner {
-    pipeline: EntityOwner,
-    pub(super) group: Arc<EntityOwner>,
-}
-
-impl PipelineEntityOwner {
-    pub(crate) fn register(
-        context: &ControllerContext,
-        group: Arc<EntityOwner>,
-        id: &PipelineId,
-    ) -> Arc<Self> {
-        let pipeline = EntityOwner::register(
-            context.telemetry_registry(),
-            Pipeline {
-                id: id.to_string(),
-                pipeline_group: group.key(),
-            },
-        );
-        Arc::new(Self { pipeline, group })
-    }
-
-    pub(super) const fn key(&self) -> EntityKey {
-        self.pipeline.key()
-    }
+/// Every deployment of the pipeline and every instance shares one owner. The entity is
+/// deleted when the last of them is dropped, so when the pipeline is deleted or its
+/// creation fails.
+pub(crate) fn register_pipeline_entity(
+    context: &ControllerContext,
+    group: Arc<EntityOwner>,
+    id: &PipelineId,
+) -> Arc<EntityOwner> {
+    Arc::new(EntityOwner::register(
+        context.entity_delete_queue(),
+        Pipeline {
+            id: id.to_string(),
+            pipeline_group: group.key(),
+        },
+        Some(group),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -553,7 +543,7 @@ pub(crate) struct LogicalPipelineDeployment {
     pub(super) listener_group_snapshot: Arc<ListenerGroupSnapshot>,
     pub(super) work_coordinators: Arc<DeploymentCoordinators>,
     /// Shared by all deployments of the logical pipeline.
-    pub(super) entity: Arc<PipelineEntityOwner>,
+    pub(super) entity: Arc<EntityOwner>,
 }
 
 impl LogicalPipelineDeployment {
@@ -563,7 +553,7 @@ impl LogicalPipelineDeployment {
         baseline_generation: u64,
         placement: PipelinePlacement,
         listener_group_snapshot: Arc<ListenerGroupSnapshot>,
-        entity: Arc<PipelineEntityOwner>,
+        entity: Arc<EntityOwner>,
     ) -> Self {
         Self {
             resolved,
@@ -575,6 +565,13 @@ impl LogicalPipelineDeployment {
             work_coordinators: Arc::default(),
             entity,
         }
+    }
+
+    /// Returns the owner of the entity of the pipeline group.
+    pub(super) fn group_entity(&self) -> &Arc<EntityOwner> {
+        self.entity
+            .parent()
+            .expect("a pipeline is registered with its group")
     }
 
     /// Returns placement metadata for one worker core.

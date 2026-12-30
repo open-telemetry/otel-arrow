@@ -29,12 +29,12 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, Histogram
 #[cfg(test)]
 use otel_arrow_dfe_telemetry::metrics::MetricSetHandler;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{attribute_set, metric_set};
 
-use crate::context::PipelineContext;
+use crate::context::{EntityMetricSetRegistrar, PipelineContext};
 use crate::entities::Flow;
-use crate::entity_context::{EntityTelemetryGuard, EntityTelemetryHandle};
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::policy::{DistributionTier, FlowMetric, TelemetryPolicy};
 
@@ -349,25 +349,21 @@ pub(crate) struct PipelineFlowMetricState {
     /// Populated only for flows that enable the dropped metric, for every
     /// processor node within the flow's active range (start..=end).
     pub decision_candidates: HashMap<usize, DecisionCandidate>,
-    /// Owns the flow entities with their metric sets, including those that
-    /// [`DecisionCandidate::register`] adds, and releases them on drop.
-    pub _flows: Vec<EntityTelemetryGuard>,
 }
 
 /// A node that may record `dropped.items` for a flow.
 #[derive(Clone)]
 pub(crate) struct DecisionCandidate {
     flow_id: String,
-    flow: EntityTelemetryHandle,
+    registry: TelemetryRegistryHandle,
+    flow: EntityKey,
 }
 
 impl DecisionCandidate {
     /// Registers `dropped.items` of the flow for the decision node `node_id`.
     pub(crate) fn register(&self, node_id: &str) -> MeasurementMetricSet<FlowDroppedItemsMetrics> {
         FlowDroppedItemsMetrics::register(
-            &self
-                .flow
-                .metric_set_registrar_for_entity(self.flow.entity_key()),
+            &EntityMetricSetRegistrar::for_entity(&self.registry, self.flow),
             &FlowDecisionAttributes {
                 node_id: node_id.to_owned(),
             },
@@ -591,7 +587,6 @@ pub(crate) fn build_flow_metric_state(
     let mut start_nodes: HashMap<usize, usize> = HashMap::new();
     let mut decision_candidates: HashMap<usize, DecisionCandidate> = HashMap::new();
 
-    let mut flows = Vec::with_capacity(telemetry_policy.flow_metrics.len());
     let adjacency = build_adjacency(pipeline_connections);
 
     // Collect resolved (start, end, name) triples for the graph-based
@@ -632,7 +627,7 @@ pub(crate) fn build_flow_metric_state(
         }
 
         let registry = pipeline_context.metrics_registry();
-        let entity_key = registry.register_entity(
+        let flow = registry.register_entity(
             Flow {
                 id: flow_config.id.clone(),
                 start_node: flow_config.bounds.start_node.clone(),
@@ -642,9 +637,7 @@ pub(crate) fn build_flow_metric_state(
             },
             &[],
         );
-        let flow = EntityTelemetryHandle::new(registry, entity_key);
-        flows.push(EntityTelemetryGuard::new(flow.clone()));
-        let registrar = flow.metric_set_registrar_for_entity(entity_key);
+        let registrar = EntityMetricSetRegistrar::for_entity(&registry, flow);
         let input_message_metric = flow_config
             .has(FlowMetric::InputMessages)
             .then(|| FlowInputMessageMetrics::register(&registrar));
@@ -709,7 +702,8 @@ pub(crate) fn build_flow_metric_state(
                         node_idx,
                         DecisionCandidate {
                             flow_id: flow_config.id.clone(),
-                            flow: flow.clone(),
+                            registry: registry.clone(),
+                            flow,
                         },
                     );
                 }
@@ -744,7 +738,6 @@ pub(crate) fn build_flow_metric_state(
         end_nodes,
         start_nodes,
         decision_candidates,
-        _flows: flows,
     })
 }
 
@@ -869,7 +862,6 @@ impl PipelineFlowMetricState {
             end_nodes: HashMap::new(),
             start_nodes: HashMap::new(),
             decision_candidates: HashMap::new(),
-            _flows: Vec::new(),
         }
     }
 
@@ -1000,7 +992,6 @@ mod tests {
             end_nodes: HashMap::from([(2, 0)]),
             start_nodes: HashMap::from([(0, 0)]),
             decision_candidates: HashMap::new(),
-            _flows: Vec::new(),
         }
     }
 
@@ -1871,10 +1862,10 @@ mod tests {
     /// two decision nodes, which drop different numbers of items. The second has one.
     /// Guarantees: each flow is one entity of the instance that all of its sets belong to.
     /// Only `flow.dropped` has a `node.id`, and it counts the drops of that node alone.
-    /// Dropping the state releases everything.
+    /// Dropping the instance releases everything.
     #[test]
     fn each_flow_is_one_entity_with_drops_per_decision_node() {
-        let (ctx, _instance) = instance_ctx();
+        let (ctx, instance) = instance_ctx();
         let registry = ctx.metrics_registry();
         let entities = registry.entity_count();
         let (names, procs) = test_maps(&["a", "b", "c", "d"], &[]);
@@ -1916,11 +1907,13 @@ mod tests {
         }
 
         assert_eq!(registry.entity_count(), entities + flows.len());
-        for (guard, (id, start, end, purpose)) in state._flows.iter().zip(flows) {
-            let flow = registry
-                .entity(guard.handle().entity_key())
-                .expect("the flow is registered");
-            assert_eq!(flow.entity_type(), "flow");
+        let registered: Vec<_> = registry
+            .entities()
+            .into_iter()
+            .filter(|entity| entity.entity_type() == "flow")
+            .collect();
+        assert_eq!(registered.len(), flows.len());
+        for (flow, (id, start, end, purpose)) in registered.iter().zip(flows) {
             assert_eq!(
                 flow.relationships()[0].target,
                 ctx.instance_entities().instance
@@ -1954,10 +1947,9 @@ mod tests {
         .map(|(series, count)| (series.to_owned(), count));
         assert_eq!(flow_series(&registry), expected.into());
 
-        drop(state);
-        let _ = registry.drain_metric_export_batch();
-        assert_eq!(registry.entity_count(), entities);
+        drop(instance);
         assert_eq!(registry.metric_set_count(), 0);
+        assert!(registry.entity(registered[0].key()).is_none());
     }
 
     /// Scenario: a flow does not configure a purpose.
@@ -1988,7 +1980,8 @@ mod tests {
 
     /// Scenario: the first of two flows is valid. The second one fails before it is registered,
     /// after it is registered, or in the check of all flows.
-    /// Guarantees: the error is returned, and no flow or metric set is left behind.
+    /// Guarantees: the error is returned, and no flow or metric set is left behind once the
+    /// instance is dropped.
     #[test]
     fn a_failed_build_leaves_no_flow_registered() {
         let (names, procs) = test_maps(&["a", "b", "c", "d", "e"], &[]);
@@ -2000,9 +1993,8 @@ mod tests {
             // `d` is not reachable from `e`.
             ("e", "d", FlowMetric::InputItems),
         ] {
-            let (ctx, _instance) = instance_ctx();
+            let (ctx, instance) = instance_ctx();
             let registry = ctx.metrics_registry();
-            let entities = registry.entity_count();
             let [first, second] =
                 [sw("f1", "a", "c"), sw("f2", start, end)].map(|flow| FlowMetricConfig {
                     metrics: Some(vec![FlowMetric::InputItems, metric]),
@@ -2020,7 +2012,13 @@ mod tests {
             .expect("the second flow is invalid");
 
             assert_invalid_user_config(&err, "f2");
-            assert_eq!(registry.entity_count(), entities);
+            drop(instance);
+            assert!(
+                registry
+                    .entities()
+                    .iter()
+                    .all(|entity| entity.entity_type() != "flow")
+            );
             assert_eq!(registry.metric_set_count(), 0);
         }
     }

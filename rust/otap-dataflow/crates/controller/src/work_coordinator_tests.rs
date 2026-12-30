@@ -639,7 +639,7 @@ groups: {{}}
         pipeline_id: resolved.pipeline_id.clone(),
         cores: vec![CorePlacement::from_core_id(core, &NumaTopology::unknown())],
     };
-    let entity = PipelineEntityOwner::register(
+    let entity = register_pipeline_entity(
         &runtime.controller_context,
         register_group_entity(&runtime.controller_context, &resolved.pipeline_group_id),
         &resolved.pipeline_id,

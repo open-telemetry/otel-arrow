@@ -248,9 +248,7 @@ impl<
             pipeline_key.deployment_generation,
             core_placement.numa_node_id,
         );
-        // Registered here rather than in the thread: a thread that starts late could find
-        // the pipeline entity released by a failed create.
-        let instance = pipeline_ctx.register_instance(deployment.entity.key());
+        let instance = pipeline_ctx.register_instance(Arc::clone(&deployment.entity));
         pipeline_ctx.set_topic_set(topic_set);
         pipeline_ctx.set_work_coordinators(Arc::clone(&coordinators.bindings));
         pipeline_ctx

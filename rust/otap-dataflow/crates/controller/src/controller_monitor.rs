@@ -287,21 +287,6 @@ impl ControllerMonitor {
     }
 }
 
-impl Drop for ControllerMonitor {
-    fn drop(&mut self) {
-        if !self
-            .telemetry_registry
-            .unregister_metric_set(self.metrics.metric_set_key())
-        {
-            otel_warn!(
-                "controller.monitor.unregister_failed",
-                extension_id = self.extension_id.as_ref(),
-                message = "Controller monitor metric set was already unregistered"
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

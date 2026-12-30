@@ -7,14 +7,17 @@ use super::MetricSetRegistry;
 use super::otlp::StreamName;
 use crate::attributes::AttributeSetHandler;
 use crate::descriptor::{MeasurementAttributeDescriptor, MetricsDescriptor};
-use crate::entity::EntityRegistry;
+use crate::entity::{EntityRegistry, Uid};
 use crate::otel_error;
 use crate::registry::EntityKey;
 
-/// A reason why data points of a metric set would be ambiguous. The set is exported
-/// unchanged in builds that do not panic.
+/// A reason why a metric set should not be registered. Unless the entity is missing, the
+/// set is exported unchanged in builds that do not panic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum MetricSetRejection {
+    /// Nothing is registered, because nothing would ever remove it.
+    #[error("the entity {uid} is not registered")]
+    UnregisteredEntity { uid: Uid },
     /// The key stays on both the scope and the data points.
     #[error("the data point attribute `{key}` repeats a scope attribute of the entity")]
     RepeatedScopeKey { key: String },
@@ -66,6 +69,9 @@ impl MetricSetRegistry {
     ) -> Vec<MetricSetRejection> {
         let mut rejections = Vec::new();
         let Some(scope) = entities.get(entity_key) else {
+            rejections.push(MetricSetRejection::UnregisteredEntity {
+                uid: entity_key.uid(),
+            });
             return rejections;
         };
 
@@ -111,7 +117,7 @@ impl MetricSetRegistry {
     ) -> Vec<String> {
         let attributes = sorted(registration_attributes);
         let registered: Vec<StreamName<'_>> = self
-            .active_by_entity
+            .by_entity
             .get(&entity_key)
             .into_iter()
             .flatten()
