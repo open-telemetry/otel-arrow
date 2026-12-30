@@ -42,19 +42,19 @@ context for a node but is not a node scope attribute. For example,
 `node.urn` describe what kind of node it is. Both are required on the wire.
 Reading only `identity` does not reconstruct the complete scope.
 
-Two project annotations describe relationships between **types** of scope:
-`otap_dataflow.parent_entities` gives the enclosing scope context, while
-`otap_dataflow.scope_variant_of` names the scope extended by a custom
-variant. A variant is not a child runtime entity.
+The project annotation `otap_dataflow.parent_entities` describes a relationship
+between **types** of scope: it gives the enclosing scope context.
 
 The [entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/pull/4798)
 proposes reporting logical entities and their running instances. Today's
-`otap.pipeline` is the scope that channel, flow, and extension signals extend.
-It describes a pipeline execution (including generation and core), not a logical
+`otap.pipeline` is the scope that flow and extension signals extend. It
+describes a pipeline execution (including generation and core), not a logical
 pipeline across deployments. Signals of the execution itself belong to
-`otap.pipeline_instance` and `otap.runtime`, and `otap.node` is part of the
-former. Likewise, `otap.node.channel` describes one node's channel endpoint, not
-a standalone channel or a connection to another endpoint. These conventions
+`otap.pipeline_instance` and `otap.runtime`. `otap.node` and `otap.channel` are
+part of the former. A channel is one queue: the ports at its ends are the
+`node.id` and `port.id` attributes of its sender and receiver metrics. A control
+channel has no ports. That of an extension names the extension with
+`pipeline_extension.id` and `pipeline_extension.variant`. These conventions
 describe emitted telemetry; they do not declare runtime UIDs, lifecycle events,
 or live topology edges.
 

@@ -118,11 +118,11 @@ The engine samples process and console output metrics at
 
 | Metric name | Description | Produced when |
 | --- | --- | --- |
-| `channel.sender.messages` | Number of immediate send attempts, grouped by `outcome` and, for PData channels, `signal`. | `runtime_metrics` is `basic` or higher and a data or control channel send is attempted. |
-| `channel.sender.failures` | Number of unsuccessful send attempts, grouped by `error.type` and, for PData channels, `signal`. | `runtime_metrics` is `basic` or higher and a send finds a full or closed channel. Healthy pipelines may not produce this metric. |
-| `channel.receiver.messages` | Number of messages successfully dequeued, grouped by `signal` for PData channels. | `runtime_metrics` is `basic` or higher and a data or control message is dequeued. Empty polls and channel closure are not counted. |
-| `channel.receiver.queue.depth` | Current number of messages buffered in the channel. | `runtime_metrics` is `basic` or higher and the channel exists; sampled on the reporting interval. |
-| `channel.receiver.capacity` | Configured channel buffer capacity. | `runtime_metrics` is `basic` or higher and the channel exists; sampled on the reporting interval. |
+| `channel.sender.messages` | Number of immediate send attempts, grouped by `outcome` and, for PData channels, `node.id`, `port.id`, and `signal`. | `runtime_metrics` is `basic` or higher and a data or control channel send is attempted. |
+| `channel.sender.failures` | Number of unsuccessful send attempts, grouped by `error.type` and, for PData channels, `node.id`, `port.id`, and `signal`. | `runtime_metrics` is `basic` or higher and a send finds a full or closed channel. Healthy pipelines may not produce this metric. |
+| `channel.receiver.messages` | Number of messages successfully dequeued, grouped by `node.id`, `port.id`, and `signal` for PData channels. | `runtime_metrics` is `basic` or higher and a data or control message is dequeued. Empty polls and channel closure are not counted. |
+| `channel.queue.depth` | Current number of messages buffered in the channel, reported once per channel. | `runtime_metrics` is `basic` or higher and the channel exists; sampled on the reporting interval. |
+| `channel.capacity` | Configured channel buffer capacity. | `runtime_metrics` is `basic` or higher and the channel exists; sampled on the reporting interval. |
 | `node.completion.duration` | Duration from the tracked node boundary until the corresponding ack or nack is routed, in seconds (histogram). Receivers report it per output port, in the `port.id` datapoint attribute. | `runtime_metrics` is `detailed` or that node sets `policies.telemetry.completion_duration: true`, and the terminal ack or nack unwinds. The boundary is receiver output or processor/exporter input. |
 | `node.input.messages` | Messages received by the node, grouped by the `signal` and `outcome` datapoint attributes. | `runtime_metrics` is `normal` or `detailed`, or that processor/exporter sets `policies.telemetry.messages: true`; the node consumes PData and its terminal ack or nack unwinds. |
 | `node.input.items` | Signal items received by an item-count-enabled node, grouped by the `signal` and `outcome` datapoint attributes. | The level is `detailed` or that processor/exporter sets `policies.telemetry.item_counts: true`, and the terminal ack or nack unwinds. |
@@ -192,7 +192,7 @@ closed. The `channel.sender.failures` metric gives the actionable cause as
 `channel.receiver.messages` records only successful dequeues. Empty polls are
 normal for non-blocking consumers, and closure is channel lifecycle state, so
 neither condition is counted as a receive error. Alert on sustained send
-failures, or on `channel.receiver.queue.depth / channel.receiver.capacity`
+failures, or on `channel.queue.depth / channel.capacity`
 remaining near one, rather than on empty receive attempts.
 
 Channel metrics and node input/output metrics observe different stages of

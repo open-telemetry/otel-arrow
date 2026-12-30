@@ -1605,7 +1605,7 @@ impl SyslogCefReceiverMetrics {
         };
         let registrar = pipeline_ctx
             .metric_set_registrar()
-            .with_attributes(&SyslogCefProtocolAttributes { protocol });
+            .with_registration_attributes(&SyslogCefProtocolAttributes { protocol });
         Self {
             received: ReceiverMetrics::register_with_distribution(
                 &registrar,

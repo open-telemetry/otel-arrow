@@ -170,6 +170,12 @@ traffic for that poll and continues from the new value.
 Derived values are also recorded into `pipelineSeries` for chart rendering and
 freeze/scrub playback.
 
+### Aggregation
+
+`aggregateMetricSets()` merges the sets of one entity across cores and across the
+pipeline instances that overlap during a rollout. Data points with different
+attributes stay separate.
+
 ## Graph construction and topology rules
 
 ### Graph construction (`buildGraph`)
@@ -178,8 +184,13 @@ Input: filtered metric sets + allowed channel kinds (`pdata` or `control`).
 
 Process:
 
-- collect sender/receiver endpoint records by `channel.id`
-- merge node attributes from node and endpoint metric sets
+- collect `channel`, `channel.sender` and `channel.receiver` sets by `channel.id`
+- read the sending and receiving nodes and ports from the `node.id` and `port.id`
+  data point attributes
+- read the node of a node control channel from its id,
+  `node:<node>:control`; the control channel of an extension belongs to no node
+- take node attributes from node metric sets, and derive `node.kind` from the
+  channels for a node that reports no metrics of its own
 - materialize edges as sender x receiver pairs
 - assign stable edge ids: `<channelId>::<source>::<target>::<port>`
 - keep node port lists for rendering
@@ -190,7 +201,7 @@ Process:
 - ignore channels with missing sender or receiver
 - filter channels by kind when requested
 - remove nodes not participating in any channel
-- fallback missing `node.port` to `default`
+- fallback missing `port.id` to `default`
 - sort node and port lists for deterministic behavior
 
 ### Layout and readability rules (`layoutGraph`)

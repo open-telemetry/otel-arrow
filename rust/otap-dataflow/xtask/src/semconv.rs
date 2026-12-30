@@ -1849,6 +1849,34 @@ impl<'ast> Visit<'ast> for EventVisitor<'_> {
         self.scan_macro(mac);
         visit::visit_macro(self, mac);
     }
+
+    /// Requires an entry in [`REGISTRAR_ATTRIBUTE_SETS`] for every method call of
+    /// `MetricSetRegistrar::with_registration_attributes`. The type has to be named in the call,
+    /// as `(&Set { .. })` or `::<Set>(..)`. No other type has a method with this name.
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "with_registration_attributes" {
+            let named = match (&call.turbofish, call.args.first()) {
+                (Some(generics), _) => Some(generics.args.to_token_stream().to_string()),
+                (None, Some(Expr::Reference(argument))) => match argument.expr.as_ref() {
+                    Expr::Struct(set) => set.path.segments.last().map(|s| s.ident.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let named = named.as_deref().unwrap_or("an unnamed type");
+            if !REGISTRAR_ATTRIBUTE_SETS
+                .iter()
+                .any(|(rust_type, _)| *rust_type == named)
+            {
+                self.errors.push(format!(
+                    "{}: with_registration_attributes needs an attribute set that is named in \
+                     the call and listed in REGISTRAR_ATTRIBUTE_SETS, found {named}",
+                    self.source
+                ));
+            }
+        }
+        visit::visit_expr_method_call(self, call);
+    }
 }
 
 #[derive(Debug)]
@@ -2321,7 +2349,6 @@ struct OtapDataflowAnnotation {
     scope_descriptor: Option<String>,
     #[serde(default)]
     parent_entities: Vec<String>,
-    scope_variant_of: Option<String>,
     #[serde(default)]
     dynamic_identity: bool,
     #[serde(default)]
@@ -2380,16 +2407,9 @@ struct EntitySpec {
 enum ScopeRelation {
     Root,
     Parent(&'static str),
-    VariantOf(&'static str),
 }
 
 const ENTITY_SPECS: &[EntitySpec] = &[
-    EntitySpec {
-        r#type: "otap.node.channel.custom",
-        descriptor: "node.channel.custom.attrs",
-        relation: ScopeRelation::VariantOf("otap.node.channel"),
-        dynamic_identity: true,
-    },
     EntitySpec {
         r#type: "otap.engine",
         descriptor: "engine",
@@ -2427,15 +2447,9 @@ const ENTITY_SPECS: &[EntitySpec] = &[
         dynamic_identity: true,
     },
     EntitySpec {
-        r#type: "otap.node.channel",
-        descriptor: "node.channel.attrs",
-        relation: ScopeRelation::Parent("otap.node"),
-        dynamic_identity: false,
-    },
-    EntitySpec {
-        r#type: "otap.extension.channel",
-        descriptor: "extension.channel.attrs",
-        relation: ScopeRelation::Parent("otap.extension"),
+        r#type: "otap.channel",
+        descriptor: "channel",
+        relation: ScopeRelation::Parent("otap.pipeline_instance"),
         dynamic_identity: false,
     },
     EntitySpec {
@@ -2614,17 +2628,10 @@ impl Registry {
                 spec.descriptor,
                 errors,
             );
-            let (expected_parents, expected_variant) = match spec.relation {
-                ScopeRelation::Root => (vec![], None),
-                ScopeRelation::Parent(parent) => (vec![parent.to_owned()], None),
-                ScopeRelation::VariantOf(base) => (vec![], Some(base)),
+            let expected_parents = match spec.relation {
+                ScopeRelation::Root => vec![],
+                ScopeRelation::Parent(parent) => vec![parent.to_owned()],
             };
-            check_equal(
-                &format!("entity {} scope_variant_of", spec.r#type),
-                &annotation.scope_variant_of.as_deref(),
-                &expected_variant,
-                errors,
-            );
             check_equal(
                 &format!("entity {} parent_entities", spec.r#type),
                 &annotation.parent_entities,
@@ -3063,11 +3070,7 @@ impl Registry {
                 return;
             }
             let annotation = &registry.entities[name].annotations.otap_dataflow;
-            for target in annotation
-                .parent_entities
-                .iter()
-                .chain(&annotation.scope_variant_of)
-            {
+            for target in &annotation.parent_entities {
                 if registry.entities.contains_key(target) {
                     visit(registry, target, path, errors);
                 } else {
@@ -3129,7 +3132,8 @@ fn imported_attribute_type(key: &str) -> Option<&'static str> {
 }
 
 fn expected_attributes(inventory: &Inventory) -> BTreeMap<String, AttributeType> {
-    let mut expected = BTreeMap::new();
+    // Nodes pass the user-defined attributes as `extra_scope`, which no type declares.
+    let mut expected = BTreeMap::from([("custom".to_owned(), AttributeType::any())]);
     for set in inventory.attribute_sets.values() {
         for field in &set.fields {
             merge_attribute_type(&mut expected, &field.key, &field.r#type);
@@ -3204,20 +3208,43 @@ fn flatten_attribute_set(
     result
 }
 
-/// The attribute sets that nodes attach with `MetricSetRegistrar::with_attributes`. They are
-/// not part of the metric set declaration, so the source scan cannot find them.
-fn registrar_attribute_sets(metric_set: &str) -> &'static [&'static str] {
-    match metric_set {
-        "node.completion" => &["PortAttributes"],
-        "receiver.received" | "receiver.processing" => {
-            &["TopicAttributes", "SyslogCefProtocolAttributes"]
-        }
-        "exporter.attempted" => &["TopicAttributes"],
-        name if name.starts_with("receiver.topic") || name.starts_with("exporter.topic") => {
-            &["TopicAttributes"]
-        }
-        _ => &[],
-    }
+/// The attribute sets that are attached with `MetricSetRegistrar::with_registration_attributes`, and the
+/// metric sets that get them. A trailing `*` matches any suffix. They are not part of the
+/// metric set declaration, so the source scan only checks that this list names them.
+const REGISTRAR_ATTRIBUTE_SETS: &[(&str, &[&str])] = &[
+    (
+        "ExtensionChannelAttributes",
+        &["channel", "channel.receiver", "channel.sender"],
+    ),
+    ("PortAttributes", &["node.completion"]),
+    (
+        "SyslogCefProtocolAttributes",
+        &["receiver.received", "receiver.processing"],
+    ),
+    (
+        "TopicAttributes",
+        &[
+            "exporter.attempted",
+            "exporter.topic*",
+            "receiver.processing",
+            "receiver.received",
+            "receiver.topic*",
+        ],
+    ),
+];
+
+fn registrar_attribute_sets(metric_set: &str) -> impl Iterator<Item = &'static str> {
+    REGISTRAR_ATTRIBUTE_SETS
+        .iter()
+        .filter(move |(_, metric_sets)| {
+            metric_sets
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => metric_set.starts_with(prefix),
+                    None => metric_set == *pattern,
+                })
+        })
+        .map(|(rust_type, _)| *rust_type)
 }
 
 fn expected_metric_attributes(
@@ -3231,11 +3258,7 @@ fn expected_metric_attributes(
         .iter()
         .chain(&metric.measurement_attribute_sets)
         .cloned()
-        .chain(
-            registrar_attribute_sets(&metric.metric_set)
-                .iter()
-                .map(|rust_type| (*rust_type).to_owned()),
-        )
+        .chain(registrar_attribute_sets(&metric.metric_set).map(str::to_owned))
         .collect::<Vec<_>>();
     let mut visited = BTreeSet::new();
     while let Some(rust_type) = pending.pop() {
@@ -3293,11 +3316,7 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
         "tokio.runtime" => &["otap.runtime"],
         metric_set if metric_set.starts_with("extension.") => &["otap.extension"],
         name if name == "flow" || name.starts_with("flow.") => &["otap.flow"],
-        name if name.starts_with("channel.") => &[
-            "otap.node.channel",
-            "otap.node.channel.custom",
-            "otap.extension.channel",
-        ],
+        name if name == "channel" || name.starts_with("channel.") => &["otap.channel"],
         _ => &["otap.node"],
     };
     entities.iter().map(|entity| (*entity).to_owned()).collect()
@@ -3309,11 +3328,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
         if name == "crypto.no_provider" {
             &["otap.engine"]
         } else if name.starts_with("channel.") {
-            &[
-                "otap.node.channel",
-                "otap.node.channel.custom",
-                "otap.extension.channel",
-            ]
+            &["otap.channel"]
         } else if name.starts_with("flow.") {
             &["otap.flow"]
         } else if name.starts_with("topic_") || name.starts_with("topic.") {
@@ -4047,34 +4062,74 @@ mod tests {
         assert!(!inventory.attribute_sets.contains_key("Flow"));
     }
 
-    /// Scenario: A scope variant references a missing base or closes a cycle through another variant.
+    /// Scenario: `with_registration_attributes` is called with listed, unlisted and unnamed
+    /// attribute sets, and other types have a method `with_attributes`.
+    /// Guarantees: every call without a list entry is reported, also if its type cannot be
+    /// read from the call, and the other methods are ignored.
+    #[test]
+    fn registrar_attributes_need_a_list_entry() {
+        let mut inventory = Inventory::default();
+        let mut visitor = EventVisitor {
+            inventory: &mut inventory,
+            package: "package",
+            event_scope: "",
+            source: "source.rs",
+            availability: None,
+            errors: Vec::new(),
+        };
+        visitor.visit_item(&syn::parse_quote! {
+            fn register() {
+                registrar.with_registration_attributes(&TopicAttributes { topic });
+                registrar.with_registration_attributes::<PortAttributes>(port);
+                ApiKey::new("key").with_attributes(attributes);
+                log_record.with_attributes(self.attributes.clone());
+                registrar.with_registration_attributes(&Unlisted { topic });
+                registrar.with_registration_attributes::<AlsoUnlisted>(port);
+                registrar.with_registration_attributes(&unnamed);
+                registrar.with_registration_attributes(already_a_reference);
+            }
+        });
+        let found: Vec<_> = visitor
+            .errors
+            .iter()
+            .filter_map(|error| error.split("found ").nth(1))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Unlisted",
+                "AlsoUnlisted",
+                "an unnamed type",
+                "an unnamed type"
+            ]
+        );
+    }
+
+    /// Scenario: A scope references a missing parent or closes a cycle through another scope.
     /// Guarantees: Neither invalid link can be presented as a valid scope hierarchy.
     #[test]
     fn scope_relationships_resolve_without_cycles() {
         let mut registry = registry_fixture();
-        for (target, diagnostic) in [
-            ("missing", "unknown scope missing"),
-            ("otap.node.channel.custom", "cycle"),
-        ] {
+        for (target, diagnostic) in [("missing", "unknown scope missing"), ("otap.node", "cycle")] {
             registry
                 .entities
-                .get_mut("otap.node.channel")
+                .get_mut("otap.pipeline_instance")
                 .unwrap()
                 .annotations
                 .otap_dataflow
-                .scope_variant_of = Some(target.to_owned());
+                .parent_entities = vec![target.to_owned()];
             let mut errors = Vec::new();
             registry.check_relationships(&mut errors);
             assert!(errors.iter().any(|e| e.contains(diagnostic)));
         }
     }
 
-    /// Scenario: A node-channel signal carries the engine resource and an independent producer scope.
+    /// Scenario: A channel signal carries the engine resource and an independent producer scope.
     /// Guarantees: Moving that producer into the resource association is rejected.
     #[test]
     fn resource_is_not_the_producer_scope() {
         let registry = Registry::default();
-        let channel = serde_yaml::Value::String("otap.node.channel".into());
+        let channel = serde_yaml::Value::String("otap.channel".into());
         let mut errors = Vec::new();
         registry.check_associations(
             "metric",

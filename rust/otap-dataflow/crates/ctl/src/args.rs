@@ -751,6 +751,8 @@ pub struct MetricsFilterArgs {
     #[arg(long = "core")]
     pub core_id: Option<usize>,
 
+    /// Metrics of one node, including its channel endpoints and its control channel.
+    /// Queue depth and capacity of pdata channels are not tied to one node and are left out.
     #[arg(long = "node")]
     pub node_id: Option<String>,
 }

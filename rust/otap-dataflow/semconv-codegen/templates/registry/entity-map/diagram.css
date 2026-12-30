@@ -65,7 +65,6 @@ text { fill: var(--ink); }
 .totals { font-size: 14px; font-weight: 600; }
 .key-label, .counts { font-size: 12.5px; }
 .entity-edge, .key-line, .arrow-tip, .chevron { fill: none; stroke: var(--edge); stroke-width: 1.6; stroke-linecap: round; }
-.scope-variant { stroke-dasharray: 5 5; }
 .entity-edge.related { stroke: var(--brand); stroke-width: 2.6; }
 .entity-node { --accent: var(--brand); cursor: pointer; }
 .entity-node.node { --accent: var(--node); }

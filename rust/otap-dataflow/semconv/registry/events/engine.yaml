@@ -62,9 +62,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
+      - otap.channel
       wire:
         scope_names:
         - otel-arrow-dfe-engine
@@ -85,9 +83,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
+      - otap.channel
       wire:
         scope_names:
         - otel-arrow-dfe-engine

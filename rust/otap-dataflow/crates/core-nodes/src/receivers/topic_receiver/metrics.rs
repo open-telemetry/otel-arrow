@@ -199,7 +199,7 @@ impl TopicReceiverMetrics {
     pub fn register(pipeline_ctx: &PipelineContext, topic_name: String) -> Self {
         let registrar = pipeline_ctx
             .metric_set_registrar()
-            .with_attributes(&TopicAttributes { topic: topic_name });
+            .with_registration_attributes(&TopicAttributes { topic: topic_name });
         let interests = pipeline_ctx.node_interests();
         let duration_distribution = pipeline_ctx.node_duration_distribution();
         Self {

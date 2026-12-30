@@ -27,3 +27,93 @@ export function counter(name, value, attributes = {}) {
 export function gauge(name, value, attributes = {}) {
   return { ...counter(name, value, attributes), instrument: "gauge", temporality: undefined };
 }
+
+export function nodeSet(id, kind, instance, metrics = []) {
+  return {
+    name: "node.input",
+    attributes: {
+      ...pipelineAttrs(instance),
+      "node.id": text(id),
+      "node.kind": text(kind),
+      "node.urn": text(`urn:otel:${kind}:test`),
+    },
+    metrics,
+  };
+}
+
+// `senders` and `receivers` are lists of [node, port, messages].
+export function channelSets({ id, kind = "pdata", senders, receivers, depth = 0, instance }) {
+  const attributes = {
+    ...pipelineAttrs(instance),
+    "channel.id": text(id),
+    "channel.kind": text(kind),
+    "channel.mode": text("local"),
+    "channel.type": text("mpsc"),
+    "channel.impl": text("internal"),
+  };
+  const endpoint = ([node, port]) => ({ "node.id": node, "port.id": port });
+  return [
+    ...senders.map((sender) => ({
+      name: "channel.sender",
+      attributes,
+      metrics: [
+        counter("messages", sender[2], {
+          ...endpoint(sender),
+          outcome: "success",
+          signal: "logs",
+        }),
+      ],
+    })),
+    ...receivers.map((receiver) => ({
+      name: "channel.receiver",
+      attributes,
+      metrics: [counter("messages", receiver[2], { ...endpoint(receiver), signal: "logs" })],
+    })),
+    {
+      name: "channel",
+      attributes,
+      metrics: [gauge("queue.depth", depth), gauge("capacity", 128)],
+    },
+  ];
+}
+
+export function nodeControlSets(node, messages, instance) {
+  return controlSets(`node:${node}:control`, messages, {}, instance);
+}
+
+export function extensionControlSets(extension, messages, instance) {
+  return controlSets(
+    `extension:${extension}:control`,
+    messages,
+    { "pipeline_extension.id": extension, "pipeline_extension.variant": "shared" },
+    instance
+  );
+}
+
+function controlSets(id, messages, pointAttrs, instance) {
+  const attributes = {
+    ...pipelineAttrs(instance),
+    "channel.id": text(id),
+    "channel.kind": text("control"),
+    "channel.mode": text("shared"),
+    "channel.type": text("mpsc"),
+    "channel.impl": text("tokio"),
+  };
+  return [
+    {
+      name: "channel.sender",
+      attributes,
+      metrics: [counter("messages", messages, { ...pointAttrs, outcome: "success" })],
+    },
+    {
+      name: "channel.receiver",
+      attributes,
+      metrics: [counter("messages", messages, pointAttrs)],
+    },
+    {
+      name: "channel",
+      attributes,
+      metrics: [gauge("queue.depth", 0, pointAttrs), gauge("capacity", 256, pointAttrs)],
+    },
+  ];
+}

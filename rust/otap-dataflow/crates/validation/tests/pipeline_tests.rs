@@ -29,7 +29,7 @@ use otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY;
 use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
 use serde_json::{json, to_value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use weaver_common::vdir::VirtualDirectoryPath;
 
@@ -322,20 +322,25 @@ const CONTROLLER_ENTITIES: usize = 3;
 /// The entities of the controller and of one instance of the pipeline.
 fn expected_entity_count(config: &PipelineConfig) -> usize {
     let node_count = config.node_iter().count();
-    let (sender_count, receiver_count) = expected_channel_counts(config);
+    let wiring = expected_wiring(config);
 
     // Pipeline group, pipeline, pipeline instance and runtime.
     let pipeline_entities = 4;
+    let ports = wiring.input_ports + wiring.output_ports;
     // One control channel per node.
-    CONTROLLER_ENTITIES
-        + pipeline_entities
-        + node_count
-        + node_count
-        + sender_count
-        + receiver_count
+    let channels = node_count + wiring.pdata_channels;
+    CONTROLLER_ENTITIES + pipeline_entities + node_count + ports + channels
 }
 
-fn expected_channel_counts(config: &PipelineConfig) -> (usize, usize) {
+struct ExpectedWiring {
+    pdata_channels: usize,
+    /// One per node that receives pdata, however many channels deliver to it.
+    input_ports: usize,
+    /// One per connected output of a node.
+    output_ports: usize,
+}
+
+fn expected_wiring(config: &PipelineConfig) -> ExpectedWiring {
     #[derive(Hash, PartialEq, Eq, Clone)]
     struct EdgeKey {
         dispatch: std::mem::Discriminant<DispatchPolicy>,
@@ -415,7 +420,11 @@ fn expected_channel_counts(config: &PipelineConfig) -> (usize, usize) {
         }
     }
 
-    let sender_count = edges.iter().map(|edge| edge.sources.len()).sum();
-    let receiver_count = edges.iter().map(|edge| edge.destinations.len()).sum();
-    (sender_count, receiver_count)
+    let input_ports: HashSet<_> = edges.iter().flat_map(|edge| &edge.destinations).collect();
+    let output_ports: HashSet<_> = edges.iter().flat_map(|edge| &edge.sources).collect();
+    ExpectedWiring {
+        pdata_channels: edges.len(),
+        input_ports: input_ports.len(),
+        output_ports: output_ports.len(),
+    }
 }

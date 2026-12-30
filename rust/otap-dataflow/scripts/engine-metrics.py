@@ -291,6 +291,8 @@ def classify(name):
 
     >>> classify('engine')
     'engine'
+    >>> classify('channel')
+    'channel'
     >>> classify('channel.sender')
     'channel'
     >>> classify('receiver.syslog_cef')
@@ -307,7 +309,7 @@ def classify(name):
         return "pipeline"
     if n == "tokio.runtime":
         return "tokio"
-    if n.startswith("channel."):
+    if n == "channel" or n.startswith("channel."):
         return "channel"
     if "receiver" in n:
         return "receiver"

@@ -11,7 +11,5 @@ params:
   - {type: otap.node, accent: node, x: 890, y: 372}
   - {type: otap.extension.scope, accent: extension, x: 280, y: 475}
   - {type: otap.flow, accent: context, x: 524, y: 475}
-  - {type: otap.node.channel, accent: node, x: 890, y: 475}
+  - {type: otap.channel, accent: node, x: 768, y: 475}
   - {type: otap.extension, accent: extension, x: 280, y: 578}
-  - {type: otap.node.channel.custom, accent: node, x: 890, y: 578}
-  - {type: otap.extension.channel, accent: extension, x: 280, y: 681}

@@ -30,7 +30,7 @@ thread, and so on). Metric identity should remain stable while values evolve.
 Examples of stable entities:
 
 - CPU core, NUMA node, runtime thread
-- Pipeline, node, channel endpoint (sender or receiver)
+- Pipeline, node, channel
 - Queue, buffer, connection pool
 
 ### Entity vs event vs request
@@ -124,7 +124,7 @@ In this project, ObserveUpDownCounter is used for observed totals like
 `pipeline.memory.usage` and
 `tokio.runtime.task.active.count`, while Gauge is used for instantaneous
 values like `pipeline.cpu.utilization` and
-`channel.receiver.capacity` or `channel.receiver.queue.depth`.
+`channel.capacity` or `channel.queue.depth`.
 
 Guideline:
 

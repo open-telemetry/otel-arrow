@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Thread/task-local storage for entity keys used by our internal telemetry instrumentation
-//! to associate metrics and events with the correct pipeline instance entity, node entity or
-//! input/output channel entities.
+//! to associate metrics and events with the correct pipeline instance entity or node entity.
 
-use crate::entities::InstanceOwner;
+use crate::context::EntityMetricSetRegistrar;
+use crate::entities::{InstanceOwner, Port};
 use otel_arrow_dfe_config::PortName;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
@@ -60,7 +60,7 @@ pub fn instance_entity_key() -> Option<EntityKey> {
 tokio::task_local! {
     /// Task-local context for nodes, including entity keys and telemetry handle.
     /// This task local can be used by our internal telemetry instrumentation to associate metrics
-    /// and events with the correct node entity or the correct input/output channels.
+    /// and events with the correct node entity.
     static NODE_TASK_CONTEXT: NodeTaskContext;
 }
 
@@ -70,24 +70,18 @@ tokio::task_local! {
 pub(crate) struct NodeTaskContext {
     telemetry_handle: Option<NodeTelemetryHandle>,
 
-    /// Entities associated with this node task.
+    /// Entity of this node task.
     entity_key: Option<EntityKey>,
-    input_channel_key: Option<EntityKey>,
-    output_channel_keys: Vec<(PortName, EntityKey)>,
 }
 
 impl NodeTaskContext {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         entity_key: Option<EntityKey>,
         telemetry_handle: Option<NodeTelemetryHandle>,
-        input_channel_key: Option<EntityKey>,
-        output_channel_keys: Vec<(PortName, EntityKey)>,
     ) -> Self {
         Self {
             entity_key,
             telemetry_handle,
-            input_channel_key,
-            output_channel_keys,
         }
     }
 }
@@ -98,37 +92,6 @@ impl NodeTaskContext {
 pub fn node_entity_key() -> Option<EntityKey> {
     NODE_TASK_CONTEXT
         .try_with(|ctx| ctx.entity_key)
-        .ok()
-        .flatten()
-}
-
-/// Returns the input channel entity key for the current task, if set.
-#[inline]
-#[must_use]
-pub fn node_input_channel_key() -> Option<EntityKey> {
-    NODE_TASK_CONTEXT
-        .try_with(|ctx| ctx.input_channel_key)
-        .ok()
-        .flatten()
-}
-
-/// Returns the output channel entity key for the given port in the current task, if set.
-///
-/// Implementation detail: This function looks up the output channel keys stored in the
-/// NodeTaskContext for the current task, searching for a matching port name and returning
-/// the associated EntityKey if found. If the number of output channels becomes large, consider
-/// optimizing the storage structure for faster lookups. Right now, a linear search seems a good
-/// trade-off given the expected small number of output channels per node.
-#[inline]
-#[must_use]
-pub fn node_output_channel_key(port: &str) -> Option<EntityKey> {
-    NODE_TASK_CONTEXT
-        .try_with(|ctx| {
-            ctx.output_channel_keys
-                .iter()
-                .find(|(name, _)| name.as_ref() == port)
-                .map(|(_, key)| *key)
-        })
         .ok()
         .flatten()
 }
@@ -301,6 +264,14 @@ impl EntityTelemetryHandle {
             );
         self.track_metric_set(metrics.metric_set_key());
         metrics
+    }
+
+    /// Returns a registrar for metric sets of another entity that are released with this handle.
+    pub(crate) const fn metric_set_registrar_for_entity(
+        &self,
+        entity_key: EntityKey,
+    ) -> EntityMetricSetRegistrar<'_> {
+        EntityMetricSetRegistrar::tracked(&self.registry, entity_key, self)
     }
 
     pub(crate) fn track_metric_set(&self, metrics_key: MetricSetKey) {
@@ -487,20 +458,19 @@ impl MetricSetRegistrar for ExtensionTelemetryHandle {
     }
 }
 
-// Per-node channel-port wiring. Node-only add-on layered on top of EntityTelemetryHandle.
+/// The connected ports of a node. Their entities belong to the [`WiringOwner`].
 #[derive(Default)]
-struct NodeChannelState {
-    input_channel_key: Option<EntityKey>,
-    output_channel_keys: Vec<(PortName, EntityKey)>,
-    control_channel_key: Option<EntityKey>,
+struct NodePorts {
+    has_input: bool,
+    outputs: Vec<PortName>,
 }
 
 /// Handle for per-node telemetry state: entity + metrics (via the embedded
-/// `EntityTelemetryHandle`) plus node-only channel-port wiring.
+/// `EntityTelemetryHandle`) plus the connected ports of the node.
 #[derive(Clone)]
 pub(crate) struct NodeTelemetryHandle {
     entity: EntityTelemetryHandle,
-    channels: Rc<RefCell<NodeChannelState>>,
+    ports: Rc<RefCell<NodePorts>>,
 }
 
 impl Debug for NodeTelemetryHandle {
@@ -515,7 +485,7 @@ impl NodeTelemetryHandle {
     pub(crate) fn new(registry: TelemetryRegistryHandle, entity_key: EntityKey) -> Self {
         Self {
             entity: EntityTelemetryHandle::new(registry, entity_key),
-            channels: Rc::new(RefCell::new(NodeChannelState::default())),
+            ports: Rc::new(RefCell::new(NodePorts::default())),
         }
     }
 
@@ -538,65 +508,31 @@ impl NodeTelemetryHandle {
         self.entity.track_metric_set(metrics_key);
     }
 
-    pub(crate) fn set_input_channel_key(&self, key: EntityKey) {
-        let mut state = self.channels.borrow_mut();
-        debug_assert!(
-            state.input_channel_key.is_none(),
-            "input channel key already set"
-        );
-        state.input_channel_key = Some(key);
+    /// Marks the input of the node as connected, by however many channels.
+    pub(crate) fn connect_input(&self) {
+        self.ports.borrow_mut().has_input = true;
     }
 
-    pub(crate) fn add_output_channel_key(&self, port: PortName, key: EntityKey) {
-        let mut state = self.channels.borrow_mut();
-        if let Some((_, existing_key)) = state
-            .output_channel_keys
-            .iter_mut()
-            .find(|(name, _)| name == &port)
-        {
-            *existing_key = key;
-            return;
-        }
-        state.output_channel_keys.push((port, key));
+    /// Adds a connected output port. Every port is added once.
+    pub(crate) fn connect_output(&self, port: PortName) {
+        self.ports.borrow_mut().outputs.push(port);
     }
 
-    pub(crate) fn set_control_channel_key(&self, key: EntityKey) {
-        let mut state = self.channels.borrow_mut();
-        debug_assert!(
-            state.control_channel_key.is_none(),
-            "control channel key already set"
-        );
-        state.control_channel_key = Some(key);
+    pub(crate) fn has_connected_input(&self) -> bool {
+        self.ports.borrow().has_input
     }
 
-    pub(crate) fn input_channel_key(&self) -> Option<EntityKey> {
-        self.channels.borrow().input_channel_key
+    pub(crate) fn connected_outputs(&self) -> Vec<PortName> {
+        self.ports.borrow().outputs.clone()
     }
 
-    pub(crate) fn output_channel_keys(&self) -> Vec<(PortName, EntityKey)> {
-        self.channels.borrow().output_channel_keys.clone()
+    /// Releases an entity, such as the control channel, together with the node.
+    pub(crate) fn track_entity(&self, entity_key: EntityKey) {
+        self.entity.track_entity(entity_key);
     }
 
-    /// Unregister channel entities, then delegate to the entity handle for
-    /// metric-set + entity cleanup. Idempotent.
+    /// Unregisters everything that belongs to the node. Idempotent.
     pub(crate) fn cleanup(&self) {
-        let (input, control, outputs) = {
-            let mut state = self.channels.borrow_mut();
-            (
-                state.input_channel_key.take(),
-                state.control_channel_key.take(),
-                std::mem::take(&mut state.output_channel_keys),
-            )
-        };
-        if let Some(key) = input {
-            let _ = self.entity.registry.unregister_entity(key);
-        }
-        if let Some(key) = control {
-            let _ = self.entity.registry.unregister_entity(key);
-        }
-        for (_, key) in outputs {
-            let _ = self.entity.registry.unregister_entity(key);
-        }
         self.entity.cleanup();
     }
 }
@@ -626,16 +562,74 @@ impl Drop for NodeTelemetryGuard {
     }
 }
 
+/// Owns the ports and pdata channels of a pipeline instance, and the metric sets of these
+/// channels, and releases them on drop.
+///
+/// The build owns it until the wiring is complete and then hands it to the runtime pipeline.
+/// Pdata channels connect several nodes, so no single node can own them.
+pub(crate) struct WiringOwner {
+    registry: TelemetryRegistryHandle,
+    pub(crate) entities: Vec<EntityKey>,
+    pub(crate) metric_sets: Vec<MetricSetKey>,
+}
+
+impl WiringOwner {
+    pub(crate) const fn new(registry: TelemetryRegistryHandle) -> Self {
+        Self {
+            registry,
+            entities: Vec::new(),
+            metric_sets: Vec::new(),
+        }
+    }
+
+    /// Registers a port entity. Only output ports have a channel.
+    pub(crate) fn register_port(
+        &mut self,
+        id: &str,
+        node: EntityKey,
+        channel: Option<EntityKey>,
+    ) -> EntityKey {
+        let key = self.registry.register_typed_entity(
+            Port {
+                id: id.to_owned(),
+                node,
+                channel,
+            },
+            &[],
+        );
+        self.track_entity(key);
+        key
+    }
+
+    pub(crate) fn track_entity(&mut self, entity_key: EntityKey) {
+        self.entities.push(entity_key);
+    }
+
+    pub(crate) fn track_metric_set(&mut self, metrics_key: MetricSetKey) {
+        self.metric_sets.push(metrics_key);
+    }
+}
+
+impl Drop for WiringOwner {
+    fn drop(&mut self) {
+        for key in self.metric_sets.drain(..) {
+            let _ = self.registry.unregister_metric_set(key);
+        }
+        for key in self.entities.drain(..) {
+            let _ = self.registry.unregister_entity(key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
-    use crate::channel_metrics::{ChannelReceiverMetrics, ChannelSenderMetrics};
+    use crate::channel_metrics::{ChannelQueueMetrics, ChannelSenderMetrics};
     use crate::context::ControllerContext;
     use crate::pipeline_metrics::PipelineMetricsMonitor;
     use otel_arrow_dfe_config::node::NodeKind;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
-    use std::borrow::Cow;
     use std::collections::HashMap;
 
     /// Scenario: two exporter tasks spawn local background work, then their
@@ -681,18 +675,15 @@ mod tests {
             runtime.block_on(tokio::task::LocalSet::new().run_until(async {
                 let mut tasks = Vec::new();
                 for &key in &keys {
-                    instrument_with_node_context(
-                        NodeTaskContext::new(Some(key), None, None, Vec::new()),
-                        async {
-                            tasks.push(tokio::task::spawn_local(inherit_node_context(async {
-                                tokio::task::yield_now().await;
-                                otel_arrow_dfe_telemetry::otel_warn!(
-                                    "tls.client_reload.failed",
-                                    message = "certificate/key mismatch"
-                                );
-                            })));
-                        },
-                    )
+                    instrument_with_node_context(NodeTaskContext::new(Some(key), None), async {
+                        tasks.push(tokio::task::spawn_local(inherit_node_context(async {
+                            tokio::task::yield_now().await;
+                            otel_arrow_dfe_telemetry::otel_warn!(
+                                "tls.client_reload.failed",
+                                message = "certificate/key mismatch"
+                            );
+                        })));
+                    })
                     .await;
                 }
                 for task in tasks {
@@ -764,41 +755,28 @@ mod tests {
         let source_guard = NodeTelemetryGuard::new(source_handle.clone());
         let dest_guard = NodeTelemetryGuard::new(dest_handle.clone());
 
-        let channel_id: Cow<'static, str> = "chan:pdata".into();
-        let out_key = source_ctx.register_node_channel_entity(
-            channel_id.clone(),
-            "out".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        source_handle.add_output_channel_key("out".into(), out_key);
-        let in_key = dest_ctx.register_node_channel_entity(
-            channel_id,
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        dest_handle.set_input_channel_key(in_key);
-        let ctrl_key = source_ctx.register_node_channel_entity(
-            "chan:ctrl".into(),
-            "input".into(),
+        let channel = |id: &str, kind, destinations| {
+            pipeline_ctx.register_channel_entity(
+                id.into(),
+                kind,
+                ChannelMode::Local,
+                ChannelType::Mpsc,
+                ChannelImplementation::Internal,
+                destinations,
+            )
+        };
+        source_handle.track_entity(channel(
+            "node:source:control",
             ChannelKind::Control,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        source_handle.set_control_channel_key(ctrl_key);
-
-        let out_metrics =
-            source_ctx.register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(out_key);
-        source_handle.track_metric_set(out_metrics.metric_set_key());
-        let in_metrics =
-            dest_ctx.register_measurement_metric_set_for_entity::<ChannelReceiverMetrics>(in_key);
-        dest_handle.track_metric_set(in_metrics.metric_set_key());
+            vec![source_entity_key],
+        ));
+        let mut wiring = WiringOwner::new(registry.clone());
+        let input = wiring.register_port("input", dest_entity_key, None);
+        let pdata = channel("pdata", ChannelKind::Pdata, vec![input]);
+        wiring.track_entity(pdata);
+        let _ = wiring.register_port("out", source_entity_key, Some(pdata));
+        let queue = pipeline_ctx.register_metric_set_for_entity::<ChannelQueueMetrics>(pdata);
+        wiring.track_metric_set(queue.metric_set_key());
         let _ = source_handle
             .entity_handle()
             .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(source_entity_key);
@@ -806,10 +784,11 @@ mod tests {
             .entity_handle()
             .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(dest_entity_key);
 
-        // Group, pipeline, instance and runtime, two nodes and three channel ends.
-        assert_eq!(registry.entity_count(), controller_entities + 9);
-        assert_eq!(registry.metric_set_count(), 6);
+        // Group, pipeline, instance and runtime, two nodes, two ports and two channels.
+        assert_eq!(registry.entity_count(), controller_entities + 10);
+        assert_eq!(registry.metric_set_count(), 5);
 
+        drop(wiring);
         drop(dest_guard);
         drop(source_guard);
         drop(_pipeline_metrics);
@@ -828,8 +807,9 @@ mod tests {
         // double-unregister an entity whose key may have been reissued.
         let registry = TelemetryRegistryHandle::new();
         let controller_ctx = ControllerContext::new(registry.clone());
-        let pipeline_ctx =
+        let mut pipeline_ctx =
             controller_ctx.pipeline_context_with("group".into(), "pipe".into(), 0, 1, 0);
+        let _instance = crate::testing::register_test_instance(&mut pipeline_ctx);
         let ext_ctx = pipeline_ctx.extension_context();
 
         let baseline_entities = registry.entity_count();
@@ -841,10 +821,8 @@ mod tests {
         );
         let handle = EntityTelemetryHandle::new(ext_ctx.metrics_registry(), entity_key);
 
-        let extra_entity = ext_ctx.register_extension_channel_entity(
-            "idem".into(),
-            crate::extension::wrapper::ExtensionVariant::Local,
-            "ctrl".into(),
+        let extra_entity = ext_ctx.register_control_channel_entity(
+            "idem",
             ChannelMode::Local,
             ChannelImplementation::Internal,
         );

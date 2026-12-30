@@ -231,7 +231,7 @@ attributes:
 - key: channel.id
   type: string
   stability: development
-  brief: Unique channel identifier within the host scope.
+  brief: Channel id.
 - key: channel.impl
   type:
     members:
@@ -248,7 +248,7 @@ attributes:
       brief: Tokio's channel implementation.
       stability: development
   stability: development
-  brief: Channel implementation ("tokio", "flume", "internal").
+  brief: '`internal`, `tokio`, or `flume`.'
 - key: channel.kind
   type:
     members:
@@ -261,7 +261,7 @@ attributes:
       brief: "Pipeline telemetry data."
       stability: development
   stability: development
-  brief: Channel payload kind ("control" or "pdata").
+  brief: '`pdata` or `control`.'
 - key: channel.mode
   type:
     members:
@@ -274,7 +274,7 @@ attributes:
       brief: "The channel can cross thread or executor boundaries."
       stability: development
   stability: development
-  brief: Concurrency mode of the channel ("local" or "shared").
+  brief: '`local` or `shared`.'
 - key: channel.type
   type:
     members:
@@ -287,7 +287,7 @@ attributes:
       brief: Multiple producers and a single consumer.
       stability: development
   stability: development
-  brief: Channel type ("mpsc", "mpmc", "spsc", "spmc").
+  brief: '`mpsc` or `mpmc`.'
 - key: checkpoint_revision
   type: int
   stability: development
@@ -1454,15 +1454,6 @@ attributes:
       stability: development
   stability: development
   brief: Kind of the node (`receiver`, `processor`, or `exporter`).
-- key: node.port
-  type: string
-  stability: development
-  brief: Port name for the channel endpoint. On the sender side, this is the port to which the channel
-    is connected. On the receiver side, this defaults to the node's input port.
-- key: node.type
-  type: string
-  stability: development
-  brief: Node type (e.g., "receiver", "processor", "exporter").
 - key: node.urn
   type: string
   stability: development
@@ -1748,6 +1739,25 @@ attributes:
   type: int
   stability: development
   brief: The pipeline_core value recorded by OTAP Dataflow internal telemetry.
+- key: pipeline_extension.id
+  type: string
+  stability: development
+  brief: Extension id.
+- key: pipeline_extension.variant
+  type:
+    members:
+    - id: local
+      value: local
+      brief: '`!Send` variant scheduled onto the host `LocalRuntime`.'
+      stability: development
+    - id: shared
+      value: shared
+      brief: '`Send` variant runnable on multi-threaded executors. Whether an extension is shared between
+        pipelines or not is a separate concern that will be handled by the scope that the extension is
+        declared in. Currently only pipeline scope is supported.'
+      stability: development
+  stability: development
+  brief: '`local` or `shared`.'
 - key: pipeline_group.id
   type: string
   stability: development

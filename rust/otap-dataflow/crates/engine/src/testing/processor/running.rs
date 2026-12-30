@@ -126,26 +126,9 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
 
         let handle =
             NodeTelemetryHandle::new(context.metrics_registry(), context.register_node_entity());
-        use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
-        let input_key = context.register_node_channel_entity(
-            "input".into(),
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        handle.set_input_channel_key(input_key);
+        handle.connect_input();
         for port in ports {
-            let key = context.register_node_channel_entity(
-                port.to_string().into(),
-                port.to_string().into(),
-                ChannelKind::Pdata,
-                ChannelMode::Local,
-                ChannelType::Mpsc,
-                ChannelImplementation::Internal,
-            );
-            handle.add_output_channel_key(port.clone(), key);
+            handle.connect_output(port.clone());
         }
         let node_metrics = Rc::new(RefCell::new(vec![Some(
             crate::runtime_pipeline::make_node_metric_handles(
@@ -157,12 +140,7 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
                 None,
             ),
         )]));
-        let task_context = NodeTaskContext::new(
-            Some(handle.entity_key()),
-            Some(handle.clone()),
-            Some(input_key),
-            handle.output_channel_keys(),
-        );
+        let task_context = NodeTaskContext::new(Some(handle.entity_key()), Some(handle.clone()));
         let mut controls = ControlSenders::new();
         controls.register(
             node.clone(),

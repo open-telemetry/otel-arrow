@@ -9,6 +9,14 @@ metrics:
   attributes:
   - ref: error.type
     requirement_level: recommended
+  - ref: node.id
+    requirement_level: recommended
+  - ref: pipeline_extension.id
+    requirement_level: recommended
+  - ref: pipeline_extension.variant
+    requirement_level: recommended
+  - ref: port.id
+    requirement_level: recommended
   - ref: signal
     requirement_level: recommended
   entity_associations:
@@ -18,9 +26,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
+      - otap.channel
       metric_set: channel.sender
 - name: channel.sender.messages
   brief: Messages whose immediate channel send attempt terminated.
@@ -29,7 +35,15 @@ metrics:
   stability: development
   requirement_level: recommended
   attributes:
+  - ref: node.id
+    requirement_level: recommended
   - ref: outcome
+    requirement_level: recommended
+  - ref: pipeline_extension.id
+    requirement_level: recommended
+  - ref: pipeline_extension.variant
+    requirement_level: recommended
+  - ref: port.id
     requirement_level: recommended
   - ref: signal
     requirement_level: recommended
@@ -40,7 +54,5 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.node.channel
-      - otap.node.channel.custom
-      - otap.extension.channel
+      - otap.channel
       metric_set: channel.sender

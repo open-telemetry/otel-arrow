@@ -20,7 +20,8 @@ use crate::control::{
     PipelineCompletionMsgSender, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
 };
 use crate::entity_context::{
-    NodeTaskContext, NodeTelemetryGuard, NodeTelemetryHandle, instrument_with_node_context,
+    NodeTaskContext, NodeTelemetryGuard, NodeTelemetryHandle, WiringOwner,
+    instrument_with_node_context,
 };
 use crate::error::{Error, TypedError};
 use crate::flow_metrics::{
@@ -68,10 +69,11 @@ fn register_per_output<M>(
     telemetry_handle: &NodeTelemetryHandle,
     register: impl Fn(&PortAttributes) -> M,
 ) -> Vec<M> {
-    let mut keys = telemetry_handle.output_channel_keys();
-    keys.sort_by(|a, b| a.0.cmp(&b.0));
-    keys.iter()
-        .map(|(port, _)| {
+    let mut ports = telemetry_handle.connected_outputs();
+    ports.sort();
+    ports
+        .iter()
+        .map(|port| {
             register(&PortAttributes {
                 port_id: port.to_string(),
             })
@@ -104,7 +106,7 @@ pub(crate) fn make_node_metric_handles(
         handle.map(|h| pipeline_context.metric_set_registrar_for_entity(h.entity_key()));
     let input_registrar = registrar
         .as_ref()
-        .filter(|_| has_input && handle.is_some_and(|h| h.input_channel_key().is_some()));
+        .filter(|_| has_input && handle.is_some_and(|h| h.has_connected_input()));
     let outputs_of = handle.zip(registrar.as_ref()).filter(|_| has_outputs);
 
     let input = input_registrar
@@ -127,7 +129,10 @@ pub(crate) fn make_node_metric_handles(
         .filter(|_| completion_duration_enabled && !has_input)
         .map(|(h, r)| {
             register_per_output(h, |port| {
-                NodeCompletionMetrics::register(&r.clone().with_attributes(port))
+                NodeCompletionMetrics::register(
+                    &r.clone()
+                        .with_registration_attributes::<PortAttributes>(port),
+                )
             })
         })
         .unwrap_or_default();
@@ -183,6 +188,8 @@ pub struct RuntimePipeline<PData: Debug> {
     nodes: NodeDefs<PData, PipeNode>,
     /// Channel metrics handles collected during build.
     channel_metrics: Vec<ChannelMetricsHandle>,
+    /// Ports and pdata channels, which are released once the pipeline has stopped.
+    wiring: Option<WiringOwner>,
     /// Admission refusal metrics handles collected during node construction.
     admission_metrics: Vec<crate::admission::metrics::AdmissionMetricsHandle>,
     /// Flags controlling pipeline-internal metrics collection/reporting.
@@ -336,6 +343,7 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
             extensions,
             nodes,
             channel_metrics: Default::default(),
+            wiring: None,
             admission_metrics: Default::default(),
             telemetry_policy,
             local_runtime_settings: TokioRuntimeSettings::default(),
@@ -363,6 +371,10 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
     fn with_readiness_drop_callback(mut self, callback: impl FnMut() + 'static) -> Self {
         self.readiness_drop_callback = Some(Box::new(callback));
         self
+    }
+
+    pub(crate) fn set_wiring(&mut self, wiring: WiringOwner) {
+        self.wiring = Some(wiring);
     }
 
     pub(crate) fn set_channel_metrics(&mut self, channel_metrics: Vec<ChannelMetricsHandle>) {
@@ -417,6 +429,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             extensions,
             nodes: _nodes,
             channel_metrics,
+            wiring,
             admission_metrics,
             telemetry_policy,
             local_runtime_settings,
@@ -609,13 +622,10 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 }
             };
             if let Some(handle) = telemetry_handle {
-                let input_key = handle.input_channel_key();
-                let output_keys = handle.output_channel_keys();
-                let node_ctx =
-                    NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
+                let node_ctx = NodeTaskContext::new(node_entity_key, Some(handle));
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
-                let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
+                let node_ctx = NodeTaskContext::new(Some(key), None);
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
                 futures.push(rt.spawn_local(fut));
@@ -750,13 +760,10 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 result
             };
             if let Some(handle) = telemetry_handle {
-                let input_key = handle.input_channel_key();
-                let output_keys = handle.output_channel_keys();
-                let node_ctx =
-                    NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
+                let node_ctx = NodeTaskContext::new(node_entity_key, Some(handle));
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
-                let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
+                let node_ctx = NodeTaskContext::new(Some(key), None);
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
                 futures.push(rt.spawn_local(fut));
@@ -860,13 +867,10 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 }
             };
             if let Some(handle) = telemetry_handle {
-                let input_key = handle.input_channel_key();
-                let output_keys = handle.output_channel_keys();
-                let node_ctx =
-                    NodeTaskContext::new(node_entity_key, Some(handle), input_key, output_keys);
+                let node_ctx = NodeTaskContext::new(node_entity_key, Some(handle));
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else if let Some(key) = node_entity_key {
-                let node_ctx = NodeTaskContext::new(Some(key), None, None, Vec::new());
+                let node_ctx = NodeTaskContext::new(Some(key), None);
                 futures.push(rt.spawn_local(instrument_with_node_context(node_ctx, fut)));
             } else {
                 futures.push(rt.spawn_local(fut));
@@ -1081,6 +1085,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 }
                 .await
         });
+        drop(wiring);
         drop(node_telemetry_guards);
         result
     }
@@ -1192,12 +1197,14 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
 }
 
 #[cfg(test)]
+mod wiring_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::{Arc, mpsc};
     use std::thread;
 
     use super::*;
-    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
     use crate::channel_metrics::ChannelSenderMetrics;
     use crate::config::{ExporterConfig, ReceiverConfig};
     use crate::context::ControllerContext;
@@ -1341,24 +1348,8 @@ mod tests {
         let node_entity_key = pipeline_context.register_node_entity();
         let telemetry_handle = NodeTelemetryHandle::new(registry.clone(), node_entity_key);
 
-        let input_key = pipeline_context.register_node_channel_entity(
-            "input-channel".into(),
-            "input".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        telemetry_handle.set_input_channel_key(input_key);
-        let output_key = pipeline_context.register_node_channel_entity(
-            "output-channel".into(),
-            "default".into(),
-            ChannelKind::Pdata,
-            ChannelMode::Local,
-            ChannelType::Mpsc,
-            ChannelImplementation::Internal,
-        );
-        telemetry_handle.add_output_channel_key("default".into(), output_key);
+        telemetry_handle.connect_input();
+        telemetry_handle.connect_output("default".into());
 
         let handles = make_node_metric_handles(
             &Some(telemetry_handle),
@@ -1392,21 +1383,11 @@ mod tests {
             let (context, registry) = crate::testing::test_pipeline_ctx();
             let node = context.register_node_entity();
             let handle = NodeTelemetryHandle::new(registry.clone(), node);
-            let channel = |port: &'static str| {
-                context.register_node_channel_entity(
-                    port.into(),
-                    port.into(),
-                    ChannelKind::Pdata,
-                    ChannelMode::Local,
-                    ChannelType::Mpsc,
-                    ChannelImplementation::Internal,
-                )
-            };
             if has_input {
-                handle.set_input_channel_key(channel("input"));
+                handle.connect_input();
             }
             for port in ["b", "a"] {
-                handle.add_output_channel_key(port.into(), channel(port));
+                handle.connect_output(port.into());
             }
 
             let handles = make_node_metric_handles(

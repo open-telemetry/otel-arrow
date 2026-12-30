@@ -5,12 +5,7 @@
 //!
 //! Note: At the moment, these attributes are used for metrics aggregation and reporting.
 
-use otel_arrow_dfe_telemetry::attributes::{
-    AttributeKeySchema, AttributeSetHandler, AttributeSetKeySchema, AttributeValue,
-};
-use otel_arrow_dfe_telemetry::descriptor::{
-    AttributeField, AttributeValueType, AttributesDescriptor,
-};
+use otel_arrow_dfe_telemetry::attributes::AttributeValue;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -149,24 +144,6 @@ pub struct ExtensionAttributeSet {
     pub extension_variant: Cow<'static, str>,
 }
 
-/// Node attributes.
-#[attribute_set(scope, name = "node.attrs")]
-#[derive(Debug, Clone, Default, Hash)]
-pub struct NodeAttributeSet {
-    /// Node unique identifier (in scope of the pipeline).
-    pub node_id: Cow<'static, str>,
-
-    /// Pipeline attributes.
-    #[compose]
-    pub pipeline_attrs: PipelineAttributeSet,
-
-    /// Node plugin URN.
-    #[attribute_key = "node.urn"]
-    pub node_urn: Cow<'static, str>,
-    /// Node type (e.g., "receiver", "processor", "exporter").
-    pub node_type: Cow<'static, str>,
-}
-
 /// The output port that a node-owned metric set reports on.
 #[attribute_set(item, registration)]
 #[derive(Debug, Clone)]
@@ -182,64 +159,6 @@ pub struct PortAttributes {
 pub struct TopicAttributes {
     /// Topic name.
     pub topic: String,
-}
-
-/// A custom attribute set that holds arbitrary key-value pairs as a single
-/// "custom" attribute with a `Map` value. This allows extending telemetry
-/// with user-defined attributes without requiring static descriptors.
-#[derive(Debug, Clone)]
-pub struct CustomAttributeSet {
-    values: Vec<AttributeValue>,
-}
-
-impl Default for CustomAttributeSet {
-    fn default() -> Self {
-        Self {
-            values: vec![AttributeValue::Map(BTreeMap::new())],
-        }
-    }
-}
-
-impl Hash for CustomAttributeSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.values.len().hash(state);
-        for v in &self.values {
-            v.to_string_value().hash(state);
-        }
-    }
-}
-
-static CUSTOM_ATTRIBUTES_DESCRIPTOR: AttributesDescriptor = AttributesDescriptor {
-    name: "custom.attrs",
-    fields: &[AttributeField {
-        key: "custom",
-        brief: "Custom user-defined attributes",
-        r#type: AttributeValueType::Map,
-    }],
-};
-
-impl CustomAttributeSet {
-    /// Create a new custom attribute set from a map of key-value pairs.
-    #[must_use]
-    pub fn new(custom_attrs: BTreeMap<String, AttributeValue>) -> Self {
-        Self {
-            values: vec![AttributeValue::Map(custom_attrs)],
-        }
-    }
-}
-
-impl AttributeSetHandler for CustomAttributeSet {
-    fn descriptor(&self) -> &'static AttributesDescriptor {
-        &CUSTOM_ATTRIBUTES_DESCRIPTOR
-    }
-
-    fn attribute_values(&self) -> Cow<'_, [AttributeValue]> {
-        Cow::Borrowed(&self.values)
-    }
-}
-
-impl AttributeSetKeySchema for CustomAttributeSet {
-    const KEY_SCHEMA: &'static [AttributeKeySchema] = &[AttributeKeySchema::Key("custom")];
 }
 
 #[cfg(test)]
@@ -287,42 +206,6 @@ mod tests {
             &["internal", "tokio", "flume"]
         );
     }
-
-    /// Scenario: A node channel entity is built from typed channel dimensions.
-    /// Guarantees: Scope attributes retain their established keys and string values.
-    #[test]
-    fn node_channel_attribute_enums_serialize_as_scope_strings() {
-        let attrs = NodeChannelAttributeSet {
-            channel_id: "channel-a".into(),
-            node_attrs: NodeAttributeSet::default(),
-            node_port: "output".into(),
-            channel_kind: ChannelKind::Pdata,
-            channel_mode: ChannelMode::Shared,
-            channel_type: ChannelType::Mpmc,
-            channel_impl: ChannelImplementation::Flume,
-        };
-        let attr_map: BTreeMap<&'static str, String> = attrs
-            .iter_attributes()
-            .map(|(key, value)| (key, value.to_string_value()))
-            .collect();
-
-        assert_eq!(
-            attr_map.get("channel.kind").map(String::as_str),
-            Some("pdata")
-        );
-        assert_eq!(
-            attr_map.get("channel.mode").map(String::as_str),
-            Some("shared")
-        );
-        assert_eq!(
-            attr_map.get("channel.type").map(String::as_str),
-            Some("mpmc")
-        );
-        assert_eq!(
-            attr_map.get("channel.impl").map(String::as_str),
-            Some("flume")
-        );
-    }
 }
 
 /// Payload carried by an internal channel.
@@ -361,73 +244,4 @@ pub enum ChannelImplementation {
     Tokio,
     /// Flume's channel implementation.
     Flume,
-}
-
-/// Channel endpoint attributes for a node-hosted channel.
-#[attribute_set(scope, name = "node.channel.attrs")]
-#[derive(Debug, Clone, Hash)]
-pub struct NodeChannelAttributeSet {
-    /// Unique channel identifier within the host scope.
-    #[attribute_key = "channel.id"]
-    pub channel_id: Cow<'static, str>,
-
-    /// Node attributes.
-    #[compose]
-    pub node_attrs: NodeAttributeSet,
-
-    /// Port name for the channel endpoint.
-    ///
-    /// On the sender side, this is the port to which the channel is connected.
-    /// On the receiver side, this defaults to the node's input port.
-    #[attribute_key = "node.port"]
-    pub node_port: Cow<'static, str>,
-
-    /// Channel payload kind ("control" or "pdata").
-    #[attribute_key = "channel.kind"]
-    pub channel_kind: ChannelKind,
-    /// Concurrency mode of the channel ("local" or "shared").
-    #[attribute_key = "channel.mode"]
-    pub channel_mode: ChannelMode,
-    /// Channel type ("mpsc" or "mpmc").
-    #[attribute_key = "channel.type"]
-    pub channel_type: ChannelType,
-    /// Channel implementation ("tokio", "flume", "internal").
-    #[attribute_key = "channel.impl"]
-    pub channel_impl: ChannelImplementation,
-}
-
-/// Channel endpoint attributes for a node-hosted channel, extended with user-configured custom telemetry attributes.
-#[attribute_set(scope, name = "node.channel.custom.attrs")]
-#[derive(Debug, Clone, Hash)]
-pub struct NodeWithCustomChannelAttributeSet {
-    /// Base node channel attributes.
-    #[compose]
-    pub channel_attrs: NodeChannelAttributeSet,
-
-    /// Custom user-defined telemetry attributes.
-    #[compose]
-    pub custom_attrs: CustomAttributeSet,
-}
-
-/// Channel endpoint attributes for an extension-hosted channel.
-///
-/// Extensions only have a single control-channel kind (MPSC), so `channel.kind`
-/// and `channel.type` are intentionally omitted as invariants.
-#[attribute_set(scope, name = "extension.channel.attrs")]
-#[derive(Debug, Clone, Hash)]
-pub struct ExtensionChannelAttributeSet {
-    /// Unique channel identifier within the host scope.
-    #[attribute_key = "channel.id"]
-    pub channel_id: Cow<'static, str>,
-
-    /// Extension attributes.
-    #[compose]
-    pub extension_attrs: ExtensionAttributeSet,
-
-    /// Concurrency mode of the channel ("local" or "shared").
-    #[attribute_key = "channel.mode"]
-    pub channel_mode: ChannelMode,
-    /// Channel implementation ("tokio", "internal").
-    #[attribute_key = "channel.impl"]
-    pub channel_impl: ChannelImplementation,
 }

@@ -48,14 +48,12 @@ version: otel_dataflow/v1
 #   curl -s 'http://127.0.0.1:8085/api/v1/telemetry/metrics?format=json' \
 #     | jq '[.metric_sets[]
 #       | select(.name == "channel.receiver"
-#           and .attributes["channel.kind"].String == "pdata"
-#           and .attributes["node.id"].String == "sink")
-#       | {
-#           pipeline: .attributes["pipeline.id"].String,
-#           metric: (.metrics[]
-#             | select(.name == "recv.count")
-#             | {name, value})
-#         }] | sort_by(.pipeline)'
+#           and .attributes["channel.kind"].String == "pdata")
+#       | .attributes["pipeline.id"].String as $pipeline
+#       | .metrics[]
+#       | select(.name == "messages" and .attributes["node.id"].String == "sink")
+#       | {pipeline: $pipeline, metric: {name, value}}]
+#       | sort_by(.pipeline)'
 
 policies:
   channel_capacity:

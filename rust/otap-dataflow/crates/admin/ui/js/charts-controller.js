@@ -66,14 +66,6 @@ export function updateNodeSeries({
     const scopeByPipeline = dagScope?.scopeByPipeline === true;
 
     (metricSets || []).forEach((set) => {
-      if (
-        set.name === "channel.sender" ||
-        set.name === "channel.receiver" ||
-        set.name === "pipeline" ||
-        set.name === "tokio.runtime"
-      ) {
-        return;
-      }
       const attrs = normalizeAttributes(set.attributes || {});
       const nodeId = resolveScopedNodeId(attrs, scopeByPipeline);
       if (!nodeId) return;
@@ -237,6 +229,21 @@ export function updateChannelSeries({
       perfEnd("updateChannelSeries", perfMs, { sets: metricSets?.length || 0 });
     }
   }
+}
+
+// Edges are sender x receiver pairs, so a channel shared by several nodes has several
+// edges that repeat the rate of the same endpoint. Returns one edge per endpoint.
+export function getNodeEndpointEdges(edges, nodeId) {
+  const outgoing = new Map();
+  const incoming = new Map();
+  for (const edge of edges || []) {
+    const key = `${edge.channelId}::${edge.port}`;
+    if (edge.source === nodeId && !outgoing.has(key)) outgoing.set(key, edge);
+    if (edge.target === nodeId && !incoming.has(edge.channelId)) {
+      incoming.set(edge.channelId, edge);
+    }
+  }
+  return { outgoing: [...outgoing.values()], incoming: [...incoming.values()] };
 }
 
 export function computeEdgeRates({

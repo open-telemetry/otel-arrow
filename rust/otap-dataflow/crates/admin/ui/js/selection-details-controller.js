@@ -21,15 +21,10 @@ function buildChannelLegendRows(point) {
   ];
 }
 
-function buildCommonChannelAttributes(senderAttrs, receiverAttrs) {
-  const out = {};
-  for (const [key, value] of Object.entries(senderAttrs || {})) {
-    if (!key.startsWith("channel.")) continue;
-    if (receiverAttrs && receiverAttrs[key] === value) {
-      out[key] = value;
-    }
-  }
-  return out;
+function selectChannelAttributes(attrs) {
+  return Object.fromEntries(
+    Object.entries(attrs || {}).filter(([key]) => key.startsWith("channel."))
+  );
 }
 
 export function createSelectionDetailsController({
@@ -55,6 +50,7 @@ export function createSelectionDetailsController({
   renderNodeMetricTable,
   calcRate,
   buildNodeSummary,
+  getNodeKind,
   escapeHtml,
   setGlobalHover,
   destroyNodeCharts,
@@ -318,9 +314,7 @@ export function createSelectionDetailsController({
     destroyNodeCharts();
 
     const channel = edge.data;
-    const senderAttrs = channel.sender?.attrs || {};
-    const receiverAttrs = channel.receiver?.attrs || {};
-    const channelAttrs = buildCommonChannelAttributes(senderAttrs, receiverAttrs);
+    const channelAttrs = selectChannelAttributes(channel.attrs);
     const channelType = channelAttrs["channel.type"] || "channel";
     const channelKind = channelAttrs["channel.kind"] || channel.kind || "";
     const channelModeValue = channelAttrs["channel.mode"] || "n/a";
@@ -332,14 +326,12 @@ export function createSelectionDetailsController({
       )
     );
 
-    const capacityMetric =
-      findMetric(channel.receiver?.metrics || [], "capacity") ||
-      findMetric(channel.sender?.metrics || [], "capacity");
+    const capacityMetric = findMetric(channel.metrics, "capacity");
     const capacityValue = capacityMetric
       ? formatValueWithUnit(capacityMetric.value, capacityMetric.unit)
       : "n/a";
 
-    const queueDepthMetric = findMetric(channel.receiver?.metrics || [], "queue.depth");
+    const queueDepthMetric = findMetric(channel.metrics, "queue.depth");
     const queueDepthValue = queueDepthMetric
       ? formatValueWithUnit(queueDepthMetric.value, queueDepthMetric.unit)
       : "n/a";
@@ -370,8 +362,8 @@ export function createSelectionDetailsController({
     const receiverMetrics = summarizeChannelReceiverMetrics(channel.receiver?.metrics || []);
     const channelId = edge.channelId || channel?.id || edge.id;
     const channelDisplayId = edge.channelDisplayId || channel?.displayId || channelId;
-    const sourceDisplayId = edge.sourceDisplayId || senderAttrs["node.id"] || edge.source;
-    const targetDisplayId = edge.targetDisplayId || receiverAttrs["node.id"] || edge.target;
+    const sourceDisplayId = edge.sourceDisplayId || edge.source;
+    const targetDisplayId = edge.targetDisplayId || edge.target;
 
     const useChannelSeries = !(channel?.multiSender || channel?.multiReceiver);
     const seriesPoint = useChannelSeries ? getChannelPoint(channelId, getDisplayTimeMs()) : null;
@@ -401,7 +393,7 @@ export function createSelectionDetailsController({
     edgeDetailMeta.textContent = edgeMetaParts.join(" | ");
 
     const senderName = channelKind === "control" ? "Pipeline controller" : sourceDisplayId;
-    const senderType = channelKind === "control" ? "controller" : senderAttrs["node.type"] || "node";
+    const senderType = channelKind === "control" ? "controller" : getNodeKind(edge.source) || "node";
 
     const safeSenderName = escapeHtml(senderName);
     const safeSenderType = escapeHtml(senderType);
@@ -412,7 +404,7 @@ export function createSelectionDetailsController({
     const safeQueuePercent = escapeHtml(queuePercent);
     const safeQueueDepthValue = escapeHtml(queueDepthValue);
     const safeTargetDisplayId = escapeHtml(targetDisplayId);
-    const safeReceiverType = escapeHtml(receiverAttrs["node.type"] || "node");
+    const safeReceiverType = escapeHtml(getNodeKind(edge.target) || "node");
     const safeRecvRate = escapeHtml(formatRateWithUnit(recvRate, "message"));
     const safeWindowLabel = escapeHtml(formatWindowLabel());
 
@@ -455,11 +447,7 @@ export function createSelectionDetailsController({
         <div></div>
         <div class="channel-metrics-right">
           <div class="text-xs uppercase tracking-wide text-slate-400">Metrics</div>
-          <div class="mt-2 text-xs">${renderMetricTable(
-            (channel.receiver?.metrics || []).filter(
-              (metric) => metric.name !== "capacity" && metric.name !== "queue.depth"
-            )
-          )}</div>
+          <div class="mt-2 text-xs">${renderMetricTable(channel.receiver?.metrics || [])}</div>
         </div>
       </div>
       <div class="mt-6">

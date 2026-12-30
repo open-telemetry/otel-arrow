@@ -217,15 +217,10 @@ impl<T> SharedReceiver<T> {
         receiver: tokio::sync::mpsc::Receiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: SharedChannelQueueDepth,
         signal: Option<fn(&T) -> Option<SignalType>>,
     ) -> Self {
-        let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(
-            metrics,
-            capacity,
-            queue_depth.clone(),
-        )));
+        let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::SharedReceiver(handle.clone()));
         let mut receiver = Self::mpsc(receiver);
         receiver.metrics = Some(handle);
@@ -250,15 +245,10 @@ impl<T> SharedReceiver<T> {
         receiver: flume::Receiver<T>,
         channel_metrics: &mut ChannelMetricsRegistry,
         metrics: ChannelReceiverMetricSets,
-        capacity: u64,
         queue_depth: SharedChannelQueueDepth,
         signal: Option<fn(&T) -> Option<SignalType>>,
     ) -> Self {
-        let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(
-            metrics,
-            capacity,
-            queue_depth.clone(),
-        )));
+        let handle = Arc::new(Mutex::new(ChannelReceiverMetricsState::new(metrics)));
         channel_metrics.register(ChannelMetricsHandle::SharedReceiver(handle.clone()));
         let mut receiver = Self::mpmc(receiver);
         receiver.metrics = Some(handle);

@@ -10,8 +10,7 @@ metric names. Old names are not exported in parallel.
 For all metrics and their attributes, see
 [Self-observability](../self-observability.md#metrics-reference).
 
-The metrics of channels, flows, and pipeline extensions still use the old
-attributes.
+The metrics of flows and pipeline extensions still use the old attributes.
 
 ## Renamed metrics
 
@@ -19,10 +18,16 @@ All other metric names stay the same.
 
 | Before | After |
 | --- | --- |
+| `channel.receiver.queue.depth` | `channel.queue.depth` |
+| `channel.receiver.capacity` | `channel.capacity` |
 | `otap.processor.batch.*` | `processor.batch.*` |
 
 The scope name, and the `otel_scope_name` label in Prometheus, changed in the
-same way, from `otap.processor.batch` to `processor.batch`.
+same way, such as from `channel.receiver` to `channel`.
+
+`channel.queue.depth` and `channel.capacity` are reported once per channel.
+Before, every receiver of a channel reported them, so sums over a channel with
+several receivers counted its queue several times.
 
 ## Attributes and labels
 
@@ -34,9 +39,9 @@ therefore lose the prefix.
 
 | Metrics | Attribute before | Attribute after | Label before | Label after |
 | --- | --- | --- | --- | --- |
-| All of pipeline instances, Tokio runtimes, and nodes | `pipeline.group.id` | `pipeline_group.id` | `otel_scope_pipeline_group_id` | Unchanged |
-| All of pipeline instances, Tokio runtimes, and nodes | `numa.node.id` | `numa_node.id` | `otel_scope_numa_node_id` | Unchanged |
-| All of pipeline instances, Tokio runtimes, and nodes | `deployment.generation` | `pipeline_instance.deployment_generation` | `otel_scope_deployment_generation` | `otel_scope_pipeline_instance_deployment_generation` |
+| All of pipeline instances, Tokio runtimes, nodes, and channels | `pipeline.group.id` | `pipeline_group.id` | `otel_scope_pipeline_group_id` | Unchanged |
+| All of pipeline instances, Tokio runtimes, nodes, and channels | `numa.node.id` | `numa_node.id` | `otel_scope_numa_node_id` | Unchanged |
+| All of pipeline instances, Tokio runtimes, nodes, and channels | `deployment.generation` | `pipeline_instance.deployment_generation` | `otel_scope_deployment_generation` | `otel_scope_pipeline_instance_deployment_generation` |
 | All of a node | `node.type` | `node.kind` | `otel_scope_node_type` | `otel_scope_node_kind` |
 | `controller.monitor.*` | `extension.id` | `controller_extension.id` | `otel_scope_extension_id` | `otel_scope_controller_extension_id` |
 
@@ -44,7 +49,11 @@ therefore lose the prefix.
 
 | Metrics | Scope attribute before | Data point attribute after | Label before | Label after |
 | --- | --- | --- | --- | --- |
+| `channel.sender.*` and `channel.receiver.messages` of PData channels | `node.id` | `node.id` | `otel_scope_node_id` | `node_id` |
+| `channel.sender.*` and `channel.receiver.messages` of PData channels | `node.port` | `port.id` | `otel_scope_node_port` | `port_id` |
 | `node.output.*`, and `node.completion.*` of receivers | `node.port` | `port.id` | `otel_scope_node_port` | `port_id` |
+| `channel.*` of extension control channels | `extension.id` | `pipeline_extension.id` | `otel_scope_extension_id` | `pipeline_extension_id` |
+| `channel.*` of extension control channels | `extension.variant` | `pipeline_extension.variant` | `otel_scope_extension_variant` | `pipeline_extension_variant` |
 | `receiver.topic.*`, `receiver.received.*`, `receiver.processing.*`, `exporter.topic.*`, and `exporter.attempted.*` of topic nodes | `topic` | `topic` | `otel_scope_topic` | `topic` |
 | `receiver.received.*` and `receiver.processing.*` of syslog receivers | `protocol` | `protocol` | `otel_scope_protocol` | `protocol` |
 
@@ -56,14 +65,21 @@ One data point attribute was renamed: `destination` on
 
 | Metrics | Attributes | Labels |
 | --- | --- | --- |
+| `channel.*` | `node.type`, `node.urn`, `custom` | `otel_scope_node_type`, `otel_scope_node_urn`, `otel_scope_custom` |
+| `channel.queue.depth`, `channel.capacity`, and all metrics of node control channels | `node.id`, `node.port` | `otel_scope_node_id`, `otel_scope_node_port` |
 | `node.input.*`, `node.output.*`, `node.completion.*` | `channel.id`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl` | `otel_scope_channel_id`, `otel_scope_channel_kind`, `otel_scope_channel_mode`, `otel_scope_channel_type`, `otel_scope_channel_impl` |
 | `node.input.*`, and `node.completion.*` of processors and exporters | `node.port` | `otel_scope_node_port` |
+| `channel.*` of extension control channels | `scope.kind` | `otel_scope_scope_kind` |
+
+The control channel of a node still names it: its `channel.id` is
+`node:<node>:control`.
 
 ### New attributes
 
 | Metrics | Attribute | Label |
 | --- | --- | --- |
-| All of pipeline instances, Tokio runtimes, and nodes | `pipeline.uid` on the scope | `otel_scope_pipeline_uid` |
+| All of pipeline instances, Tokio runtimes, nodes, and channels | `pipeline.uid` on the scope | `otel_scope_pipeline_uid` |
+| `channel.*` of extension control channels | `channel.kind` (`control`) and `channel.type` (`mpsc`) on the scope | `otel_scope_channel_kind`, `otel_scope_channel_type` |
 
 The engine generates `pipeline.uid`. It changes when the engine starts and when
 a pipeline is deleted and created again, so every series with it starts anew at
@@ -71,8 +87,12 @@ that point. Leave it out of `by` clauses to aggregate across restarts.
 
 ### Changed values
 
+- The `channel.id` of a node's control channel changed from `<node>:control` to
+  `node:<node>:control`.
+- The `channel.id` of an extension's control channel changed from
+  `<extension>:control` to `extension:<extension>:control`.
 - `controller.monitor.telemetry.entities` is different, because it also counts
-  entities without metrics, such as cores and pipeline groups.
+  entities without metrics, such as ports, cores, and pipeline groups.
 
 ## Views
 
@@ -109,6 +129,8 @@ keep their structure. What changes:
 
   The line protocol writes both kinds as tags, so only renamed keys matter
   there.
+- `queue.depth` and `capacity` moved from the metric set `channel.receiver` to
+  the new metric set `channel`.
 
 The `attrs` parameter of `/api/v1/telemetry/metrics/aggregate` needs the new
 keys, such as `attrs=pipeline_group.id`. Metrics that still use the old

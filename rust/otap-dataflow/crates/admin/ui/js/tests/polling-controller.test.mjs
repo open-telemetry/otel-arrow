@@ -154,7 +154,7 @@ test("deriveClientDeltas adds up instances that report the same series", () => {
 // Guarantees: Both values pass through, because only counters are added up.
 test("deriveClientDeltas keeps the gauges of overlapping instances", () => {
   const set = (value) => ({
-    name: "channel.receiver",
+    name: "channel",
     attributes: { "channel.id": "ch1" },
     metrics: [{ name: "queue.depth", value, instrument: "gauge" }],
   });

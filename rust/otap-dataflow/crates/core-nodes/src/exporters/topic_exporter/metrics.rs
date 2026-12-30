@@ -101,7 +101,7 @@ impl TopicExporterMetrics {
     pub(super) fn register(pipeline_ctx: &PipelineContext, topic: String) -> Self {
         let registrar = pipeline_ctx
             .metric_set_registrar()
-            .with_attributes(&TopicAttributes { topic });
+            .with_registration_attributes(&TopicAttributes { topic });
         Self {
             boundary: ExporterMetrics::register_with_distribution(
                 &registrar,

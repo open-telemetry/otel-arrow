@@ -238,11 +238,10 @@ attributes that earlier versions used.
 | Controller extension | `controller_extension` | `controller_extension.id` |
 | Worker core | `controller.attrs` | `core.id`, `numa.node.id` |
 | Pipeline instance and its Tokio runtime | `pipeline_instance`, `runtime` | `pipeline_group.id`, `pipeline.id`, `pipeline.uid`, `pipeline_instance.deployment_generation`, `core.id`, `numa_node.id` |
-| Pipeline scope of channels, extensions, and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
+| Pipeline scope of extensions and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
 | Node instance | `node` | `node.id`, `node.urn`, `node.kind`, plus `pipeline_instance` and an optional `custom` map |
-| Node channel endpoint | `node.channel.attrs` | `channel.id`, `node.port`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, `node.id`, `node.urn`, `node.type`, plus `pipeline.attrs` and an optional `custom` map |
+| Channel | `channel` | `channel.id`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, plus `pipeline_instance` |
 | Extension instance | `extension.attrs` | `extension.id`, `extension.variant`, `scope.kind`, plus `pipeline.attrs` |
-| Extension channel endpoint | `extension.channel.attrs` | `channel.id`, `channel.mode`, `channel.impl`, plus `extension.attrs` |
 | Processor flow range | `flow.attrs` | `flow.id`, `flow.node.start`, `flow.node.end`, `flow.purpose`, `flow.node.decision`, plus `pipeline.attrs` |
 
 ## Metrics reference
@@ -362,20 +361,22 @@ Use a post-upgrade baseline when comparing task counts or tuning alerts.
 ### Channels, nodes, and flows
 
 On `channel.sender` and `channel.receiver`, the `channel.kind` entity attribute
-distinguishes `pdata` channels, which carry the `signal` datapoint attribute,
-from `control` channels. See [Node and flow metrics](node-and-flow-metrics.md)
+distinguishes `pdata` channels, which carry the `node.id`, `port.id`, and `signal`
+datapoint attributes, from `control` channels. All metrics of an extension's
+control channel also carry `pipeline_extension.id` and
+`pipeline_extension.variant`. See [Node and flow metrics](node-and-flow-metrics.md)
 for node boundary and flow semantics.
 
 | Scope `otel_scope_name` | Instrument name | Prometheus name | Type | Unit | Datapoint attributes | Description |
 | --- | --- | --- | --- | --- | --- | --- |
-| `channel.receiver` | `capacity` | `capacity` | `Gauge<u64>` | `{message}` | none | Configured channel buffer capacity. |
+| `channel` | `capacity` | `capacity` | `Gauge<u64>` | `{message}` | none | Configured channel buffer capacity. |
+| `channel` | `queue.depth` | `queue_depth` | `Gauge<u64>` | `{message}` | none | Messages currently buffered in the channel, reported once per channel. |
 | `channel.receiver` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | none | Control messages dequeued from the channel. |
-| `channel.receiver` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `signal` | PData messages dequeued from the channel. |
-| `channel.receiver` | `queue.depth` | `queue_depth` | `Gauge<u64>` | `{message}` | none | Messages currently buffered in the channel. |
+| `channel.receiver` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `node.id`, `port.id`, `signal` | PData messages dequeued from the channel. |
 | `channel.sender` | `failures` | `failures_total` | `Counter<u64>` | `{message}` | `error.type` | Failed or refused control-message send attempts. |
-| `channel.sender` | `failures` | `failures_total` | `Counter<u64>` | `{message}` | `signal`, `error.type` | Failed or refused PData send attempts. |
+| `channel.sender` | `failures` | `failures_total` | `Counter<u64>` | `{message}` | `node.id`, `port.id`, `signal`, `error.type` | Failed or refused PData send attempts. |
 | `channel.sender` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `outcome` | Completed immediate control-message send attempts. |
-| `channel.sender` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `signal`, `outcome` | Completed immediate PData send attempts. |
+| `channel.sender` | `messages` | `messages_total` | `Counter<u64>` | `{message}` | `node.id`, `port.id`, `signal`, `outcome` | Completed immediate PData send attempts. |
 | `flow.compute` | `duration` | `duration_seconds_{min,max,sum,count}` | `Mmsc` / `HistogramNormal` / `HistogramDetailed` | `s` | `signal` | Aggregate processor compute duration across the flow range. |
 | `flow.dropped` | `items` | `items_total` | `Counter<u64>` | `{item}` | `signal` | Signal items dropped by a decision processor in the flow range. |
 | `flow.input` | `items` | `items_total` | `Counter<u64>` | `{item}` | `signal` | Signal items entering the flow range. |
