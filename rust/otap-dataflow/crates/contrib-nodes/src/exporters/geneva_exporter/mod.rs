@@ -1215,6 +1215,46 @@ struct GenevaUploadFailure {
     cause: NackCause,
 }
 
+fn format_upload_error(error: &UploadError, signal: SignalType) -> String {
+    match error {
+        UploadError::Transport(msg) => {
+            let sanitized = sanitize_transport_error(msg);
+            format!("Failed to upload {signal:?} batch: transport error: {sanitized}")
+        }
+        other => format!("Failed to upload {signal:?} batch: {other}"),
+    }
+}
+
+/// Removes request URLs from `UploadError::Transport` messages so identity
+/// query parameters are not logged and long URLs do not crowd out the error
+/// kind and root cause within bounded diagnostic logs.
+fn sanitize_transport_error(msg: &str) -> String {
+    let without_reqwest_url = if let Some(start) = msg.find(" for url (") {
+        let after_prefix = &msg[start + " for url (".len()..];
+        if let Some(end_rel) = after_prefix.find(')') {
+            let mut out = String::with_capacity(msg.len());
+            out.push_str(&msg[..start]);
+            out.push_str(&after_prefix[end_rel + 1..]);
+            out
+        } else {
+            msg.to_owned()
+        }
+    } else {
+        msg.to_owned()
+    };
+
+    if let Some(url_start) = without_reqwest_url.find(", url: ") {
+        let rest = &without_reqwest_url[url_start + ", url: ".len()..];
+        let tail = rest.find(", ").map(|comma| &rest[comma..]).unwrap_or("");
+        let mut out = String::with_capacity(without_reqwest_url.len());
+        out.push_str(&without_reqwest_url[..url_start]);
+        out.push_str(tail);
+        out
+    } else {
+        without_reqwest_url
+    }
+}
+
 impl GenevaUploadFailure {
     fn new(error: &UploadError, signal: SignalType, agent_fed: bool) -> Self {
         let (permanent, cause) = match error {
@@ -1231,7 +1271,7 @@ impl GenevaUploadFailure {
             _ => (false, NackCause::Unspecified),
         };
         Self {
-            message: format!("Failed to upload {signal:?} batch: {error}"),
+            message: format_upload_error(error, signal),
             permanent,
             cause,
         }
@@ -1917,7 +1957,7 @@ impl Exporter<OtapPdata> for GenevaExporter {
                                     .record_unsubmitted_attempt(unsubmitted_attempt, outcome)
                                     .await;
                             }
-                            otel_info!(
+                            otel_debug!(
                                 "geneva_exporter.error",
                                 error = error.message(),
                                 permanent = error.is_permanent(),
@@ -2598,6 +2638,29 @@ mod tests {
             assert_eq!(nack.cause, cause, "{statuses:?}");
             assert!(nack.reason.contains(&statuses[0].to_string()));
         }
+    }
+
+    /// Scenario: A transport error from `geneva-uploader` includes the full request URL twice.
+    /// Guarantees: `GenevaUploadFailure` strips the URL and identity query parameters while keeping the error kind and cause.
+    #[test]
+    fn transport_error_message_drops_url_and_preserves_kind_and_cause() {
+        let url = "https://ingest.geneva.example.com/v1/upload?moniker=secret-moniker&onbehalfid=secret-tenant";
+        let raw = format!(
+            "error sending request for url ({url}): client error (Connect), url: {url}, kind: connect, cause[0]: dns error: failed to lookup address information (io::ErrorKind::Uncategorized)"
+        );
+        let failure =
+            GenevaUploadFailure::new(&UploadError::Transport(raw), SignalType::Logs, false);
+        assert!(!failure.message.contains("ingest.geneva.example.com"));
+        assert!(!failure.message.contains("secret-moniker"));
+        assert!(!failure.message.contains("secret-tenant"));
+        assert!(!failure.message.contains("for url"));
+        assert!(!failure.message.contains(", url:"));
+        assert!(failure.message.contains("kind: connect"));
+        assert!(
+            failure
+                .message
+                .contains("cause[0]: dns error: failed to lookup address information")
+        );
     }
 
     /// Scenario: Concurrent Geneva batch submissions complete with mixed terminal outcomes.
