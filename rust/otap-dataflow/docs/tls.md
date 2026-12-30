@@ -54,6 +54,7 @@ needs one only for mTLS.
 | `cert_file` | Path to the PEM certificate, followed by any intermediate certificates. |
 | `key_file` | Path to the PEM private key. |
 | `cert_pem`, `key_pem` | The same values as inline text. Never reloaded. |
+| `strict_identity_validation` | Check this certificate before using it. Default `false`. See [Strict Identity Validation](#strict-identity-validation). |
 
 - Set both the certificate and the key, either as files or inline. If you set
   both forms, the files are used.
@@ -148,6 +149,52 @@ does not connect.
 
 <!-- markdownlint-enable MD013 -->
 
+## Strict Identity Validation
+
+Set `strict_identity_validation: true` to check a component's own certificate,
+the first one in `cert_file` or `cert_pem`, before it is used. The check runs
+at startup and on each reload.
+
+```yaml
+tls:
+  cert_file: /etc/otel/tls/tls.crt
+  key_file: /etc/otel/tls/tls.key
+  strict_identity_validation: true
+```
+
+With the option on, the certificate is rejected if:
+
+- it is not yet valid, or has expired.
+- it uses X.509 version 1 or 2.
+- its key usage does not allow digital signatures.
+- its extended key usage does not allow server authentication (for servers) or
+  client authentication (for clients).
+- the private key does not match it, or the match cannot be confirmed.
+- for clients, the key file or `key_pem` contains more than one private key.
+
+A certificate without key usage or extended key usage is accepted.
+
+When the certificate is rejected:
+
+- At startup, the component does not start.
+- On reload, the new files are not used, and the current certificate stays in
+  use.
+
+With the option off (the default), a certificate with the date, X.509 version,
+or usage problems above is still used, and the
+`tls.identity.strict_validation_failed` event is logged. A private key that
+does not match is handled as before: clients reject it, and servers handle it
+as described in [Server certificate and key](#server-certificate-and-key).
+
+The option does not change how the other side's certificate is verified. A
+certificate that expires while in use is not removed. Replace certificates
+before they expire.
+
+All servers support this option. Of the clients, the OTLP/gRPC, OTLP/HTTP,
+OTAP, and ClickHouse exporters support it. The HTTPS proxy, the OAuth2 client
+auth extension, the OpAMP controller extension, and the Admin API client ignore
+it.
+
 ## Reload on Servers
 
 A server reloads changed TLS files without a restart. A successful reload
@@ -179,7 +226,8 @@ changes to the system CA list.
   full handshakes use the new one once the reload succeeds. Replace
   certificates before they expire.
 - At startup, the server logs a warning if `cert_file` and `key_file` do not
-  match, but starts anyway. Handshakes using that pair may fail.
+  match, but starts anyway. Handshakes using that pair may fail. With
+  `strict_identity_validation: true`, the server does not start.
 - During reload, the server rejects a mismatched pair and keeps using the
   previous pair. Replace both files in one step, as Kubernetes does.
 - The log events are `tls.cert_reloaded` and `tls.cert_reload_failed`.
