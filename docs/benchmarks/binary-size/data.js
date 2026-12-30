@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798605289095,
+  "lastUpdate": 1798660478883,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -119961,6 +119961,150 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/c83ab52f6e09a4418df869d8cac8eb5a42600952"
         },
         "date": 1798605261163,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.83,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.87,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.37,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.8,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 113.03,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "dashpole@google.com",
+            "name": "David Ashpole",
+            "username": "dashpole"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "1d6cd7726bd855b36b227533e079c729015112f4",
+          "message": "chore(policy-engine): add log transforms for first-class record fields (#5163)\n\n# Change summary\n\nThis PR adds log transform policy compilation, engine integration, and\nmasked `Add -> Redact` execution for first-class record fields (`body`,\n`severity_text`, `severity_number`, `event_name`) to\n`otel-arrow-dfe-policy-engine` (#4726), building on the filter engine\n(#5125) and shared CBOR cursor (#5047).\n\n- **Transform compilation & validation**: Validates `LogTransformPolicy`\nrules atomically before registering them, enforcing non-empty operation\nlists, static `LogAdd` field types and `1..=24` `SeverityNumber` bounds,\nfinite `f64` values, read-only `TraceId`/`SpanId` and non-string\n`LogRedact` rejections, and bounded RE2 redact regex compilation.\nPolicies targeting `LogAttribute` or `BodyField` mutations (including\n`rename` and `remove`) are rejected atomically at compile time and kept\ninert, while filter and transform matchers continue to evaluate all log,\nresource, scope, and nested CBOR `body_field` paths. Valid transform\npolicies are sorted by ascending UTF-8 `Policy.id` and compiled into a\ndedicated `transform_plan`.\n- **Masked columnar record-field transforms**: Applies matching `Add`\nand `Redact` operations across surviving rows in spec stage order (`Add\n-> Redact`) using lazy sparse overlay editors (`BodyEditor`,\n`RootStrEditor`, `RootSevNumEditor`) backed by `pdata`'s adaptive\ndictionary-preserving builders (`LogsBodyBuilder` /\n`AnyValuesRecordsBuilder`, `StringArrayBuilder`, and\n`Int32ArrayBuilder`), avoiding per-policy batch splitting and\nre-concatenation. Untouched `logs.body` rows, including CBOR\n`Map`/`Slice` payloads, are preserved byte-for-byte across rebuilds, and\nall-null optional root columns are omitted cleanly.\n- **Engine integration & fail-open invariants**: Evaluates transform\nmatchers once against pre-transform surviving rows via `StageEvalResult`\nso corrupt CBOR matchers fail open per policy even under `negate: true`.\nPreserves transport-optimized IDs on root-only transform fast paths,\nfails open per row when regex redaction expansion exceeds\n`MAX_REDACTION_EXPANSION_BYTES`, returns `PolicyError::Evaluation` on\nunsupported/malformed root column schemas, and stages `PolicyMatchStats`\natomically across both filter and transform stages.\n- **Crate cleanup**: Removes `#![allow(dead_code)]` from `model.rs` now\nthat all redaction helpers are wired into the engine (retaining\n`#![allow(dead_code)]` in `otap_ops.rs` for the CBOR map-mutation\nhelpers).\n\nNo `Cargo.toml` or `Cargo.lock` changes are needed.\n\n### Alternatives Considered\n\n- **Split-and-concatenate batches per matching transform policy**:\nSplitting `OtapArrowRecords` per matching transform subset and\nrecombining via `concatenate` would avoid custom sparse editors, but\nbreaks down when dozens of policies match overlapping row subsets\n(repeated full-batch copies and O(policies) concatenation passes).\nSparse overlay editors mutate only touched columns and rebuild the root\n`Logs` batch at most once.\n- **Emit flat non-dictionary Arrow builders on dirty root columns**:\nUsing raw `StringBuilder`/`Int32Builder`/custom `AnyValue` builders\nwould avoid dictionary lookups on the write path, but drops dictionary\nencoding on low-cardinality fields like `severity_text`,\n`severity_number`, `event_name`, and `body`. Reusing `pdata`'s\n`LogsBodyBuilder`, `StringArrayBuilder`, and `Int32ArrayBuilder`\neliminates custom builder duplication and preserves adaptive dictionary\nencoding (`Dict8 -> Dict16 -> Native`) matching\n`LogsRecordBatchBuilder`.\n\n## Related issue\n\n* Part of #4726\n\n## Validation\n\n- Added unit tests covering global `Add -> Redact` stage ordering and\nascending `Policy.id` tiebreaking, regex capture expansion\n(`$1`/`${name}`/`$$`) and empty-replacement clearing, all 5\n`ScalarValue` body writes and byte-for-byte preservation of untouched\nCBOR `Map`/`Slice` bodies, adaptive dictionary encoding across `body`,\n`severity_text`, `event_name`, and `severity_number` (including `UInt8\n-> UInt16` dictionary upgrade and all-null optional column omission),\nempty-string/`CBOR_NULL`/`Empty` absent semantics, atomic compile-time\nrejection of invalid and unsupported\n`LogAttribute`/`BodyField`/`rename`/`remove` transforms, pre-mutation\nmatcher isolation with attribute/nested-CBOR matchers,\ntransport-optimized parity and root-only `DELTA` ID preservation,\nomitted columns / dictionary `severity_number` / null-dictionary safety,\n`PolicyMatchStats` survival and error rollback, CBOR fail-open under\n`negate: true`, `MAX_REDACTION_EXPANSION_BYTES` fail-open, and\nunsupported root column schema errors.\n\n## User-facing changes\n\nNone (internal library crate not yet wired into a user-facing processor\nnode).",
+          "timestamp": "2026-12-30T19:01:57Z",
+          "tree_id": "91b12e29361a53bd78ca39c6d19354e32f1027f7",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/1d6cd7726bd855b36b227533e079c729015112f4"
+        },
+        "date": 1798660450464,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
