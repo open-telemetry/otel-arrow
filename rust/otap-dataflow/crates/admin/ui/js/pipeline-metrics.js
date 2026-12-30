@@ -1,13 +1,15 @@
 // Pipeline-level metrics summarization for the pipeline cards.
 
-// `instances` are the selected instances and `metricSets` their sets, which can be
-// aggregated or missing. Averages are over the sets, so they divide by `setCount`.
+// `instances` are the selected instances and `metricSets` their sets, which can be missing
+// but must not be aggregated: that averages gauges, so their sum over instances is lost.
+// The average CPU utilization is over the `cpuUtilCount` instances that report it.
 export function extractPipelineSummary(instances, metricSets) {
   const pipelineSets = metricSets.filter((ms) => ms.name === "pipeline");
   const summary = {
     instanceCount: instances.length,
     setCount: pipelineSets.length,
     cpuUtilSum: 0,
+    cpuUtilCount: 0,
     memoryUsageBytes: 0,
     uptimeSeconds: null,
     deltas: {},
@@ -22,6 +24,7 @@ export function extractPipelineSummary(instances, metricSets) {
 
       if (metric.name === "cpu.utilization") {
         summary.cpuUtilSum += metric.value;
+        summary.cpuUtilCount += 1;
         return;
       }
       if (metric.name === "memory.usage") {
