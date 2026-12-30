@@ -10,14 +10,20 @@ use arrow::array::Array;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::logs::{LogFilter, LogMatchProperties};
+use otel_arrow_dfe_pdata::otap::filter::traces::{TraceFilter, TraceMatchProperties};
 use otel_arrow_dfe_pdata::otap::filter::{
-    AttrMatcher, Pattern, ValueMatcher, build_uint16_id_filter,
+    AttrMatcher, IdBitmapPool, Pattern, ValueMatcher, build_uint16_id_filter,
 };
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::{
     LogRecord, LogsData, ResourceLogs, ScopeLogs,
+};
+use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::Resource;
+use otel_arrow_dfe_pdata::proto::opentelemetry::trace::v1::{
+    ResourceSpans, ScopeSpans, Span, TracesData,
+    span::{Event, Link},
 };
 use otel_arrow_dfe_pdata::testing::fixtures::logs_with_varying_attributes_and_properties;
 use otel_arrow_dfe_pdata::testing::round_trip::otlp_to_otap;
@@ -48,12 +54,15 @@ fn bench_log_filter(
 
         let filter = LogFilter::new(include.clone(), exclude.clone());
         let batch = generate_logs_batch(*batch_size);
+        let mut pool = IdBitmapPool::new();
         _ = group.bench_with_input(benchmark_id, &(batch, filter), |b, input| {
             b.iter_batched(
                 || input,
                 |input| {
                     let (batch, filter) = &input;
-                    let (result, _, _) = filter.filter(batch.clone()).expect("shouldn't fail");
+                    let (result, _, _) = filter
+                        .filter(batch.clone(), &mut pool)
+                        .expect("shouldn't fail");
                     black_box(result)
                 },
                 BatchSize::SmallInput,
@@ -125,6 +134,22 @@ fn bench_filter(c: &mut Criterion) {
     );
     bench_log_filter(c, &batch_sizes, "attr_and_prop_filter", Some(include), None);
 
+    // Exclude rule that matches a third of the records.
+    let exclude = LogMatchProperties::new(
+        Vec::new(),
+        vec![
+            // attrs["code.namespace"] == "main"
+            AttrMatcher {
+                key: "code.namespace".into(),
+                value: ValueMatcher::String(Pattern::Exact("main".into())),
+            },
+        ],
+        Vec::new(), // no severity text filter
+        None,       // no severity number filter,
+        Vec::new(), // no bodies filter
+    );
+    bench_log_filter(c, &batch_sizes, "attrs_exclude_filter", None, Some(exclude));
+
     // Exclude rule that matches no records, like dropping rare health checks.
     // At 1024+ records the attribute table has >= 2000 rows and the id set is
     // empty, so id filtering takes the per-id fast path.
@@ -145,6 +170,189 @@ fn bench_filter(c: &mut Criterion) {
         c,
         &batch_sizes,
         "attrs_exclude_no_match_filter",
+        None,
+        Some(exclude),
+    );
+}
+
+/// Generate a traces batch shaped like recorded service mesh traffic: most spans
+/// have attributes but no `url.path`, 2% have no attributes at all, 20% have an
+/// event, 1% have a link, and `/health` spans are rare (1 in 1000).
+fn generate_traces_batch(batch_size: usize) -> OtapArrowRecords {
+    let spans = (0..batch_size)
+        .map(|i| {
+            let mut attrs = Vec::with_capacity(2);
+            if i % 50 != 25 {
+                let method = if i % 3 == 0 { "POST" } else { "GET" };
+                attrs.push(KeyValue::new("http.method", AnyValue::new_string(method)));
+                if i % 4 == 0 {
+                    let path = if i % 1000 == 0 {
+                        "/health"
+                    } else {
+                        "/api/items"
+                    };
+                    attrs.push(KeyValue::new("url.path", AnyValue::new_string(path)));
+                }
+            }
+            let name = if i % 2 == 0 { "ingress" } else { "egress" };
+            let mut span = Span::build().name(name).attributes(attrs);
+            if i % 5 == 0 {
+                span = span.events(vec![
+                    Event::build()
+                        .name("exception")
+                        .attributes(vec![KeyValue::new(
+                            "exception.type",
+                            AnyValue::new_string("timeout"),
+                        )])
+                        .finish(),
+                ]);
+            }
+            if i % 100 == 0 {
+                span = span.links(vec![
+                    Link::build()
+                        .trace_id([1u8; 16])
+                        .span_id([1u8; 8])
+                        .attributes(vec![KeyValue::new(
+                            "link.kind",
+                            AnyValue::new_string("follows_from"),
+                        )])
+                        .finish(),
+                ]);
+            }
+            span.finish()
+        })
+        .collect();
+
+    let traces_data = TracesData {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(
+                Resource::build()
+                    .attributes(vec![KeyValue::new(
+                        "service.name",
+                        AnyValue::new_string("istio-waypoints"),
+                    )])
+                    .finish(),
+            ),
+            scope_spans: vec![ScopeSpans {
+                spans,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    otlp_to_otap(&OtlpProtoMessage::Traces(traces_data))
+}
+
+fn bench_trace_filter(
+    c: &mut Criterion,
+    batch_sizes: &[usize],
+    bench_group_name: &str,
+    include: Option<TraceMatchProperties>,
+    exclude: Option<TraceMatchProperties>,
+) {
+    let mut group = c.benchmark_group(format!("trace_filter/{bench_group_name}"));
+    for batch_size in batch_sizes {
+        let benchmark_id = BenchmarkId::new("batch_size", batch_size);
+
+        let filter = TraceFilter::new(include.clone(), exclude.clone());
+        let batch = generate_traces_batch(*batch_size);
+        let mut pool = IdBitmapPool::new();
+        _ = group.bench_with_input(benchmark_id, &(batch, filter), |b, input| {
+            b.iter_batched(
+                || input,
+                |input| {
+                    let (batch, filter) = &input;
+                    let (result, _, _) = filter
+                        .filter(batch.clone(), &mut pool)
+                        .expect("shouldn't fail");
+                    black_box(result)
+                },
+                BatchSize::SmallInput,
+            );
+        })
+    }
+
+    group.finish();
+}
+
+fn bench_traces_filter(c: &mut Criterion) {
+    let batch_sizes = [32, 1024, 8092];
+
+    // attrs["url.path"] == "/health"
+    let health_path = || {
+        vec![AttrMatcher {
+            key: "url.path".into(),
+            value: ValueMatcher::String(Pattern::Exact("/health".into())),
+        }]
+    };
+
+    // Drop rare health check spans.
+    let exclude = TraceMatchProperties::new(
+        Vec::new(),    // no resource attr filter
+        health_path(), // span attrs filter
+        Vec::new(),    // no span name filter
+        Vec::new(),    // no event name filter
+        Vec::new(),    // no event attr filter
+        Vec::new(),    // no link attr filter
+    );
+    bench_trace_filter(
+        c,
+        &batch_sizes,
+        "span_attrs_exclude_filter",
+        None,
+        Some(exclude),
+    );
+
+    // Keep POST spans (a third of the batch).
+    let include = TraceMatchProperties::new(
+        Vec::new(),
+        vec![AttrMatcher {
+            key: "http.method".into(),
+            value: ValueMatcher::String(Pattern::Exact("POST".into())),
+        }],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    bench_trace_filter(
+        c,
+        &batch_sizes,
+        "span_attrs_include_filter",
+        Some(include),
+        None,
+    );
+
+    // Keep ingress spans (half the batch).
+    let include = TraceMatchProperties::new(
+        Vec::new(),
+        Vec::new(),
+        vec![Pattern::Exact("ingress".into())],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    bench_trace_filter(
+        c,
+        &batch_sizes,
+        "span_name_include_filter",
+        Some(include),
+        None,
+    );
+
+    // Remove exception events (present on a fifth of the spans); spans are kept.
+    let exclude = TraceMatchProperties::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![Pattern::Exact("exception".into())],
+        Vec::new(),
+        Vec::new(),
+    );
+    bench_trace_filter(
+        c,
+        &batch_sizes,
+        "event_name_exclude_filter",
         None,
         Some(exclude),
     );
@@ -292,7 +500,7 @@ mod benches {
     criterion_group!(
         name = benches;
         config = Criterion::default();
-        targets = bench_filter, bench_build_uint16_id_filter
+        targets = bench_filter, bench_traces_filter, bench_build_uint16_id_filter
     );
 }
 
