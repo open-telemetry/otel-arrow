@@ -1218,41 +1218,54 @@ struct GenevaUploadFailure {
 fn format_upload_error(error: &UploadError, signal: SignalType) -> String {
     match error {
         UploadError::Transport(msg) => {
-            let sanitized = sanitize_transport_error(msg);
+            let sanitized = strip_error_urls(msg);
             format!("Failed to upload {signal:?} batch: transport error: {sanitized}")
+        }
+        UploadError::Other(msg) => {
+            let sanitized = strip_error_urls(msg);
+            format!("Failed to upload {signal:?} batch: {sanitized}")
         }
         other => format!("Failed to upload {signal:?} batch: {other}"),
     }
 }
 
-/// Removes request URLs from `UploadError::Transport` messages so identity
-/// query parameters are not logged and long URLs do not crowd out the error
-/// kind and root cause within bounded diagnostic logs.
-fn sanitize_transport_error(msg: &str) -> String {
-    let without_reqwest_url = if let Some(start) = msg.find(" for url (") {
-        let after_prefix = &msg[start + " for url (".len()..];
-        if let Some(end_rel) = after_prefix.find(')') {
-            let mut out = String::with_capacity(msg.len());
-            out.push_str(&msg[..start]);
-            out.push_str(&after_prefix[end_rel + 1..]);
-            out
+/// Removes request URLs from `UploadError::Transport` and `UploadError::Other`
+/// messages so identity/account query parameters are not logged and long URLs
+/// do not crowd out the error kind and root cause within bounded diagnostic logs.
+fn strip_error_urls(msg: &str) -> String {
+    // Strip ` for url (<url>)` segments (from `reqwest::Error` Display).
+    // URLs do not contain unencoded whitespace, so the closing `)` is the last
+    // `)` before the next whitespace or end of string, even if query params have `()`.
+    let mut without_reqwest_url = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(start) = rest.find(" for url (") {
+        without_reqwest_url.push_str(&rest[..start]);
+        let after_prefix = &rest[start + " for url (".len()..];
+        let token_end = after_prefix
+            .find(char::is_whitespace)
+            .unwrap_or(after_prefix.len());
+        if let Some(close_rel) = after_prefix[..token_end].rfind(')') {
+            rest = &after_prefix[close_rel + 1..];
         } else {
-            msg.to_owned()
+            without_reqwest_url.push_str(" for url (");
+            rest = after_prefix;
         }
-    } else {
-        msg.to_owned()
-    };
-
-    if let Some(url_start) = without_reqwest_url.find(", url: ") {
-        let rest = &without_reqwest_url[url_start + ", url: ".len()..];
-        let tail = rest.find(", ").map(|comma| &rest[comma..]).unwrap_or("");
-        let mut out = String::with_capacity(without_reqwest_url.len());
-        out.push_str(&without_reqwest_url[..url_start]);
-        out.push_str(tail);
-        out
-    } else {
-        without_reqwest_url
     }
+    without_reqwest_url.push_str(rest);
+
+    // Strip `, url: <url>` segments (appended by `geneva-uploader`).
+    let mut out = String::with_capacity(without_reqwest_url.len());
+    let mut rest = without_reqwest_url.as_str();
+    while let Some(url_start) = rest.find(", url: ") {
+        out.push_str(&rest[..url_start]);
+        let after_prefix = &rest[url_start + ", url: ".len()..];
+        let end_rel = after_prefix
+            .find(|c: char| c == ',' || c.is_whitespace())
+            .unwrap_or(after_prefix.len());
+        rest = &after_prefix[end_rel..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl GenevaUploadFailure {
@@ -2660,6 +2673,51 @@ mod tests {
             failure
                 .message
                 .contains("cause[0]: dns error: failed to lookup address information")
+        );
+    }
+
+    /// Scenario: A transport or GCS `UploadError::Other` URL contains parentheses in query parameters.
+    /// Guarantees: The entire URL (including identity parameters after parentheses) is stripped from both `Transport` and `Other`.
+    #[test]
+    fn error_message_drops_urls_with_parens_and_gcs_other_errors() {
+        let transport_url =
+            "https://ingest.geneva.example.com/v1/upload?filter=(a=1)&moniker=secret-moniker";
+        let transport_raw = format!(
+            "error sending request for url ({transport_url}): client error (Connect), url: {transport_url}, kind: connect, cause[0]: connection refused"
+        );
+        let transport_failure = GenevaUploadFailure::new(
+            &UploadError::Transport(transport_raw),
+            SignalType::Logs,
+            false,
+        );
+        assert!(
+            !transport_failure
+                .message
+                .contains("ingest.geneva.example.com")
+        );
+        assert!(!transport_failure.message.contains("secret-moniker"));
+        assert!(!transport_failure.message.contains("filter=(a=1)"));
+        assert!(transport_failure.message.contains("kind: connect"));
+        assert!(
+            transport_failure
+                .message
+                .contains("cause[0]: connection refused")
+        );
+
+        let gcs_url = "https://gcs.geneva.example.com/api?account=secret-acct&namespace=secret-ns&filter=(x=1)&region=westus2";
+        let gcs_raw = format!(
+            "GenevaConfigClient error: HTTP error: error sending request for url ({gcs_url}): error trying to connect"
+        );
+        let gcs_failure =
+            GenevaUploadFailure::new(&UploadError::Other(gcs_raw), SignalType::Traces, false);
+        assert!(!gcs_failure.message.contains("gcs.geneva.example.com"));
+        assert!(!gcs_failure.message.contains("secret-acct"));
+        assert!(!gcs_failure.message.contains("secret-ns"));
+        assert!(!gcs_failure.message.contains("westus2"));
+        assert!(
+            gcs_failure
+                .message
+                .contains("HTTP error: error sending request: error trying to connect")
         );
     }
 
