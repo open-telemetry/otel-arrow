@@ -17,5 +17,6 @@ cargo bench -p otel-arrow-dfe-pdata --bench filter_uint32_ids
 ```
 
 Measures selection-mask construction for 8,000 rows with UInt16 dictionary
-keys and UInt32 parent IDs. Cases cover both sides of the 5% cutoff, an empty
-selection, a single ID, and a nonempty selection that matches no dictionary value.
+keys and UInt32 parent IDs. Cases cover both sides of the four-ID and 5% cutoffs,
+empty and disjoint selections, and a reused dictionary. A separate 2,000-row
+slice retains 32,000 dictionary values to exercise the row-wise fallback.

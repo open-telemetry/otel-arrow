@@ -18,4 +18,4 @@ issues: [1390]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Trace filtering also ignores null dictionary IDs consistently when matching or collecting parent IDs.
+subtext: Trace filtering skips unused dictionary values when filtering a small slice of a larger batch and ignores null dictionary IDs when matching or collecting parent IDs.
