@@ -598,6 +598,10 @@ attributes:
   type: string
   stability: development
   brief: The endpoint_source value recorded by OTAP Dataflow internal telemetry.
+- key: entity_type
+  type: string
+  stability: development
+  brief: The entity_type value recorded by OTAP Dataflow internal telemetry.
 - key: entry_count
   type: int
   stability: development
@@ -2679,6 +2683,10 @@ attributes:
       stability: development
   stability: development
   brief: The type value recorded by OTAP Dataflow internal telemetry.
+- key: uid
+  type: string
+  stability: development
+  brief: The uid value recorded by OTAP Dataflow internal telemetry.
 - key: usage_bytes
   type: int
   stability: development

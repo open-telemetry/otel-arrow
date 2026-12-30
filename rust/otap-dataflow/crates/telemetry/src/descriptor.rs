@@ -109,7 +109,7 @@ pub struct MetricsDescriptor {
 }
 
 /// Supported attribute value kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributeValueType {
     /// String attribute value
@@ -125,7 +125,7 @@ pub enum AttributeValueType {
 }
 
 /// Metadata describing a single attribute field.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct AttributeField {
     /// Attribute key (canonical, may contain dots instead of underscores).
     pub key: &'static str,

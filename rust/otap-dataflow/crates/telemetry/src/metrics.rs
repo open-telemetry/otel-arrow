@@ -1183,7 +1183,7 @@ impl MetricSetRegistry {
             }
             let entity_key = entry.entity_key;
             let _ = self.remove_entry(metrics_key);
-            let _ = entities.unregister(entity_key);
+            let _ = entities.release(entity_key);
         }
         self.next_unregister_deadline()
     }
@@ -1271,7 +1271,7 @@ impl MetricSetRegistry {
         }
         for (metrics_key, entity_key) in completed_unregisters {
             let _ = self.remove_entry(metrics_key);
-            let _ = entities.unregister(entity_key);
+            let _ = entities.release(entity_key);
         }
     }
 
@@ -1418,7 +1418,7 @@ impl MetricSetRegistry {
             .collect::<Vec<_>>();
         for (metrics_key, entity_key) in completed_unregisters {
             let _ = self.remove_entry(metrics_key);
-            let _ = entities.unregister(entity_key);
+            let _ = entities.release(entity_key);
         }
     }
 

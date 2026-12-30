@@ -106,6 +106,8 @@ events:
     requirement_level: required
   - ref: schema
     requirement_level: required
+  - ref: uid
+    requirement_level: recommended
   entity_associations:
   - otap.engine
   annotations:
@@ -117,6 +119,29 @@ events:
         - debug
         sources:
         - crates/telemetry/src/registry.rs
+        availability: []
+- name: registry.entity.invalid
+  brief: The registry.entity.invalid internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: entity_type
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: uid
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel-arrow-dfe-telemetry
+        severity_levels:
+        - error
+        sources:
+        - crates/telemetry/src/entity/typed.rs
         availability: []
 - name: tracing.subscriber.init
   brief: The tracing.subscriber.init internal telemetry event occurred.
