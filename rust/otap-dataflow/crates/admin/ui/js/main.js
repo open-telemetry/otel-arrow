@@ -2014,7 +2014,7 @@
         { skipAllZeroSnapshots: SKIP_ENGINE_ALL_ZERO_SNAPSHOTS }
       );
       updateEngineCards(engineSummary, getEngineCounts(lastEntityModel), lastSampleTs);
-      const pipelineSummary = extractPipelineSummary(selectedInstances, panelMetricSets);
+      const pipelineSummary = extractPipelineSummary(selectedInstances, selectedMetricSets);
       updatePipelineCards(pipelineSummary, lastSampleSeconds, lastSampleTs);
       const controlPlaneSummary = extractControlPlaneSummary(selectedMetricSets);
       updateControlPlaneCards(
@@ -2409,12 +2409,12 @@
       return;
     }
 
-    const avgCpuUtil = summary.cpuUtilSum / summary.setCount;
+    const avgCpuUtil = summary.cpuUtilSum / summary.cpuUtilCount;
     const cpuUtilPercent = avgCpuUtil * 100;
     pipeCpuUtilEl.textContent =
       Number.isFinite(cpuUtilPercent) ? cpuUtilPercent.toFixed(1) : "n/a";
     pipeCpuCoresEl.textContent =
-      Number.isFinite(summary.cpuUtilSum) ? summary.cpuUtilSum.toFixed(3) : "n/a";
+      summary.cpuUtilCount > 0 ? summary.cpuUtilSum.toFixed(3) : "n/a";
     pipeUptimeEl.textContent = formatDurationSeconds(summary.uptimeSeconds);
 
     const memMiB =
