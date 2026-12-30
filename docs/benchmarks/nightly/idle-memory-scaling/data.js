@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798565674250,
+  "lastUpdate": 1798596159242,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Drew Relmas",
-            "username": "drewrelmas",
-            "email": "drewrelmas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "32abb25dd613ea36a97504ba79da5e427a3bef72",
-          "message": "Add AaronRM as Triager (#3063)\n\n# Change Summary\n\nUpdate docs\n\n## What issue does this PR close?\n\n* Closes #3062",
-          "timestamp": "2026-05-22T15:56:41Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/32abb25dd613ea36a97504ba79da5e427a3bef72"
-        },
-        "date": 1779644045849,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.06,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.77,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.9992,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 16.32,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=15.8 MiB, error=3.0%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 16.49,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.6 MiB, error=0.8%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 17.87,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.2 MiB, error=1.6%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.21,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.3 MiB, error=0.3%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 27.35,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=27.5 MiB, error=0.4%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 39.95,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=39.9 MiB, error=0.2%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 42.02,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=42.0 MiB, error=0.1%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ayoubkdib",
+            "username": "ayoubkdib",
+            "email": "103065484+ayoubkdib@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2081d434aa004e677372fd0cd4445e311651c109",
+          "message": "feat(otap): add opt-in strict local TLS identity validation (#5199)\n\n# Change summary\n\n**Depends on #5198.** Only the last commit is new in this PR.\n\nAdds `tls.strict_identity_validation` (default `false`) for receivers\nand exporters. When `true`, the local leaf certificate is validated on\nload and reload, and the identity is rejected if it:\n\n- is outside its validity dates (expired or not yet valid);\n- has a Key Usage extension without `digitalSignature`;\n- has an Extended Key Usage extension without the role's purpose (server\nor client authentication);\n- is X.509 v1/v2 (these cannot carry usage extensions);\n- has a private key that does not match the certificate. This now also\napplies to inline PEM identities and the tonic server path, including\nwhen the crypto provider cannot compare public keys directly.\n\nMissing usage extensions remain unrestricted. Peer certificate\nverification is unchanged, and an active identity is not shut down when\nit expires.\n\n**Default behavior is unchanged.** With the option off, these identities\nare still accepted, and `tls.identity.strict_validation_failed` is\nlogged as a warning.\n\n```yaml\ntls:\n  cert_file: /certs/server.crt\n  key_file: /certs/server.key\n  strict_identity_validation: true\n```\n\nHonored by receivers (tonic and rustls servers) and exporter client TLS,\nincluding client TLS hot reload. OpAMP, OAuth2 token clients, HTTPS\nproxy TLS, and the admin HTTP client are handled in the next PR.\nDocumentation: `docs/otlp-receiver.md` (\"Local TLS Identity\nValidation\").\n\n> **Note:** If this merges before the next PR, those remaining clients\nignore the option until it lands. Turning the option on before the next\nPR merges is not recommended; it would enforce validation for receivers\nand exporters only. Check for `tls.identity.strict_validation_failed`\nwarnings before turning it on.\n\n## Related issue\n\n* Related to #4165.\n\n## Validation\n\n- `cargo fmt --check`; clippy `-D warnings` (default and\n`crypto-openssl`); `cargo xtask semconv-check`;\n`entity-signal-graph.svg` matches `cargo xtask semconv-graph`.\n`otel-arrow-dfe-otap` tests pass with each crypto provider (ring,\nOpenSSL, AWS-LC, SymCrypt): 469 each.\nadmin-api/contrib-extensions/controller (OpenSSL): 532. config: 448.\n- New tests: strict rejection of expired, not-yet-valid, wrong-KU,\nwrong-EKU, malformed-usage, legacy, and mismatched identities on every\nserver path; recovery after a corrected rotation; default-mode\nacceptance of the same identities; real TLS handshakes for client and\nserver identities.\n\n## User-facing changes\n\n- New optional `strict_identity_validation` field in TLS configuration\n(default `false`; omitted from serialized output when `false`).\n- New warning event `tls.identity.strict_validation_failed` in default\nmode.\n- Changelog: `.chloggen/tls-strict-identity-validation.yaml`.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Pritish Nahar <pritishnahar@gmail.com>\nCopilot-Session: 2630596a-c125-4697-ba20-b7e5805f590b",
+          "timestamp": "2026-12-30T00:18:09Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/2081d434aa004e677372fd0cd4445e311651c109"
+        },
+        "date": 1798596158455,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.83,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.86,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9984,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.1,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.7 MiB, error=4.2%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 16.01,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.5 MiB, error=2.9%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.1,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.3 MiB, error=0.9%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 20.78,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.7 MiB, error=0.4%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.97,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.6 MiB, error=1.5%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 41.05,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=41.3 MiB, error=0.5%"
           }
         ]
       }
