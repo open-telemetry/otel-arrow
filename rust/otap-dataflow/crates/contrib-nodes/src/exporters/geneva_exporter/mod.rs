@@ -1260,9 +1260,14 @@ fn strip_error_urls(msg: &str) -> String {
         out.push_str(&rest[..url_start]);
         let after_prefix = &rest[url_start + ", url: ".len()..];
         let end_rel = after_prefix
-            .find(|c: char| c == ',' || c.is_whitespace())
+            .find(char::is_whitespace)
             .unwrap_or(after_prefix.len());
-        rest = &after_prefix[end_rel..];
+        let resume_at = if after_prefix[..end_rel].ends_with(',') {
+            end_rel - 1
+        } else {
+            end_rel
+        };
+        rest = &after_prefix[resume_at..];
     }
     out.push_str(rest);
     out
@@ -2719,6 +2724,29 @@ mod tests {
                 .message
                 .contains("HTTP error: error sending request: error trying to connect")
         );
+    }
+
+    /// Scenario: A transport error URL contains commas in its query parameters.
+    /// Guarantees: The entire URL including parameters after commas is stripped while preserving `, kind:`.
+    #[test]
+    fn error_message_drops_urls_with_commas_in_query_params() {
+        let url = "https://ingest.geneva.example.com/v1/upload?event=A,B&sourceIdentity=secret";
+        let raw = format!(
+            "error sending request for url ({url}): client error (Connect), url: {url}, kind: connect, cause[0]: connection refused"
+        );
+        let failure =
+            GenevaUploadFailure::new(&UploadError::Transport(raw), SignalType::Logs, false);
+        assert!(!failure.message.contains("ingest.geneva.example.com"));
+        assert!(!failure.message.contains("event=A,B"));
+        assert!(!failure.message.contains("sourceIdentity"));
+        assert!(!failure.message.contains("secret"));
+        assert!(!failure.message.contains(", url:"));
+        assert!(
+            failure
+                .message
+                .contains("client error (Connect), kind: connect")
+        );
+        assert!(failure.message.contains("cause[0]: connection refused"));
     }
 
     /// Scenario: Concurrent Geneva batch submissions complete with mixed terminal outcomes.
