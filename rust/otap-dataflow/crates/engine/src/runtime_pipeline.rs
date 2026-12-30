@@ -1290,9 +1290,7 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::attributes::{
-        ChannelImplementation, ChannelKind, ChannelMode, ChannelType, EngineEntityAttributeSet,
-    };
+    use crate::attributes::{ChannelImplementation, ChannelKind, ChannelMode, ChannelType};
     use crate::channel_metrics::ChannelSenderMetrics;
     use crate::config::{ExporterConfig, ReceiverConfig};
     use crate::context::ControllerContext;
@@ -1496,7 +1494,7 @@ mod tests {
         let reporter = metrics_system.reporter();
         let collector_task = tokio::spawn(metrics_system.collector().run_collection_loop());
 
-        let entity_key = registry.register_entity(EngineEntityAttributeSet);
+        let entity_key = registry.register_typed_entity(crate::entities::Engine {}, &[]);
         let telemetry_handle = NodeTelemetryHandle::new(registry.clone(), entity_key);
         let telemetry_guard = NodeTelemetryGuard::new(telemetry_handle.clone());
         let mut metric_set = telemetry_handle
@@ -1708,14 +1706,14 @@ connections:
         collector_running_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("collector should enter the running state");
-        let pipeline_ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
+        let mut pipeline_ctx = ControllerContext::new(registry.clone()).pipeline_context_with(
             pipeline_group_id.clone(),
             pipeline_id.clone(),
             0,
             1,
             0,
         );
-        let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
+        let instance = crate::testing::register_test_instance(&mut pipeline_ctx);
         let observed_state_store =
             ObservedStateStore::new(&ObservedStateSettings::default(), registry);
         let event_reporter = observed_state_store.reporter(SendPolicy::default());
@@ -1763,10 +1761,7 @@ connections:
                 core_id: 0,
                 deployment_generation: 0,
             };
-            let _pipeline_entity_guard = crate::entity_context::set_pipeline_entity_key(
-                pipeline_ctx.metrics_registry(),
-                pipeline_entity_key,
-            );
+            let _pipeline_entity_guard = instance.enter();
             let (_memory_pressure_tx, memory_pressure_rx) =
                 watch::channel(MemoryPressureChanged::initial());
 

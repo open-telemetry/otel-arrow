@@ -127,3 +127,39 @@ test("deriveClientDeltas leaves gauges unchanged and separates attribute scopes"
   assert.equal(next[1].metrics[0].value, 3);
   assert.equal(next[2].metrics[0].value, 6);
 });
+
+// Scenario: After a quick resize down and up, an idle old instance and a new one report
+// the same series. The old instance then ends.
+// Guarantees: The series shows only the new traffic during the overlap, no traffic in the
+// poll where the old instance is gone, and the new traffic again after that.
+test("deriveClientDeltas adds up instances that report the same series", () => {
+  const state = {};
+  const set = (value) => ({
+    name: "channel.sender",
+    attributes: { "channel.id": "ch1", "core.id": "3" },
+    metrics: [{ name: "messages", value, attributes: { outcome: "success" } }],
+  });
+  const polls = [[1000], [1000, 5], [1000, 10], [1000, 15], [20], [25]];
+
+  const deltas = polls.map((values, index) =>
+    deriveClientDeltas(values.map(set), state, (index + 1) * 1_000)
+      .map((item) => item.metrics[0].value)
+      .reduce((sum, value) => sum + value, 0)
+  );
+
+  assert.deepEqual(deltas, [0, 5, 5, 5, 0, 5]);
+});
+
+// Scenario: Two instances report the same gauge in one poll.
+// Guarantees: Both values pass through, because only counters are added up.
+test("deriveClientDeltas keeps the gauges of overlapping instances", () => {
+  const set = (value) => ({
+    name: "channel.receiver",
+    attributes: { "channel.id": "ch1" },
+    metrics: [{ name: "queue.depth", value, instrument: "gauge" }],
+  });
+
+  const result = deriveClientDeltas([set(3), set(7)], {}, 1_000);
+
+  assert.deepEqual(result.map((item) => item.metrics[0].value), [3, 7]);
+});

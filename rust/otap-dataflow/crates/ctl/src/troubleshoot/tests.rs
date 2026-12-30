@@ -111,6 +111,44 @@ fn log_filter_matches_context_attributes_and_contains() {
     assert_eq!(filtered.logs.len(), 1);
 }
 
+/// Scenario: one metric set names its pipeline group `pipeline_group.id`, and another one
+/// still names it `pipeline.group.id`.
+/// Guarantees: the group filter matches both keys and leaves out other groups.
+#[test]
+fn metrics_group_filter_matches_both_keys() {
+    let set = |name: &str, key: &str, group: &str| {
+        serde_json::json!({
+            "name": name, "brief": "", "attributes": { key: { "String": group } },
+            "metrics": [{
+                "name": "items", "unit": "{item}", "brief": "", "instrument": "counter",
+                "temporality": "delta", "value_type": "u64", "attributes": {}, "value": 1
+            }]
+        })
+    };
+    let response: otel_arrow_dfe_admin_api::telemetry::MetricsResponse =
+        serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-01-01T00:00:00Z",
+            "metric_sets": [
+                set("pipeline", "pipeline_group.id", "group-a"),
+                set("flow.input", "pipeline.group.id", "group-a"),
+                set("pipeline", "pipeline_group.id", "group-b"),
+                set("flow.input", "pipeline.group.id", "group-b")
+            ]
+        }))
+        .expect("metrics");
+
+    let filtered = filter_metrics_full(
+        &response,
+        &MetricsFilters {
+            pipeline_group_id: Some("group-a".to_string()),
+            ..MetricsFilters::default()
+        },
+    );
+
+    let names: Vec<_> = filtered.metric_sets.iter().map(|set| &set.name).collect();
+    assert_eq!(names, ["pipeline", "flow.input"]);
+}
+
 /// Scenario: compact metrics are filtered by metric-set identity, metric name,
 /// and scoped attributes.
 /// Guarantees: unrelated metrics are pruned while matching scoped metrics stay
@@ -123,7 +161,7 @@ fn metrics_filters_prune_sets_and_metric_names() {
             name: "engine.pipeline".to_string(),
             attributes: BTreeMap::from([
                 (
-                    "pipeline.group.id".to_string(),
+                    "pipeline_group.id".to_string(),
                     otel_arrow_dfe_admin_api::telemetry::AttributeValue::String(
                         "group-a".to_string(),
                     ),

@@ -100,7 +100,7 @@ config:
       - selector:
           scope_name: pipeline
           scope_attributes:
-            pipeline.group.id: production
+            pipeline_group.id: production
           instrument_name: uptime
         stream:
           name: process_uptime

@@ -7,6 +7,7 @@
 use crate::descriptor::{
     AttributeField, AttributeValueType, AttributesDescriptor, MeasurementAttributeDescriptor,
 };
+use otel_arrow_dfe_config::node::NodeKind;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -118,6 +119,31 @@ pub trait AttributeSetHandler {
     }
 }
 
+/// Registration attributes copied out of one or more attribute sets, in the form in
+/// which they are attached to every data point of a metric set.
+#[derive(Debug, Clone, Default)]
+pub struct CapturedAttributes(pub(crate) Vec<(String, String)>);
+
+impl CapturedAttributes {
+    /// Creates an empty list.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Adds the attributes of a set. Repeated keys are kept, and are rejected when a
+    /// metric set is registered on a typed entity.
+    #[must_use]
+    pub fn with(mut self, attrs: &dyn AttributeSetHandler) -> Self {
+        self.0.extend(
+            attrs
+                .iter_attributes()
+                .map(|(key, value)| (key.to_owned(), value.to_string_value())),
+        );
+        self
+    }
+}
+
 /// Compile-time key schema for an [`AttributeSetHandler`].
 ///
 /// Generated implementations preserve composed attribute sets so metric-set
@@ -203,6 +229,19 @@ pub trait AttributeEnum: Copy {
     /// Returns the string form of this value.
     fn as_str(self) -> &'static str {
         Self::VARIANTS[self.variant_index()]
+    }
+}
+
+impl AttributeEnum for NodeKind {
+    const CARDINALITY: usize = 3;
+    const VARIANTS: &'static [&'static str] = &["receiver", "processor", "exporter"];
+
+    fn variant_index(self) -> usize {
+        match self {
+            Self::Receiver => 0,
+            Self::Processor => 1,
+            Self::Exporter => 2,
+        }
     }
 }
 

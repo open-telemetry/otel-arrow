@@ -16,7 +16,6 @@ use otel_arrow_dfe_engine::{
         AckMsg, NackMsg, NodeControlMsg, RuntimeControlMsg, pipeline_completion_msg_channel,
         runtime_ctrl_msg_channel,
     },
-    entity_context::set_pipeline_entity_key,
     error::Error,
     exporter::ExporterWrapper,
     local::exporter::{EffectHandler, Exporter},
@@ -657,7 +656,7 @@ impl Pipeline {
             );
             install_test_context_bindings(&mut ctx, &factory, pipeline.clone())
                 .expect("test bindings");
-            let entity = ctx.register_pipeline_entity();
+            let instance = otel_arrow_dfe_engine::testing::register_test_instance(&mut ctx);
             let runtime = factory
                 .build(
                     ctx.clone(),
@@ -675,7 +674,7 @@ impl Pipeline {
                         .try_send(tokio::runtime::Handle::current())
                         .expect("pipeline startup")
                 });
-            let _guard = set_pipeline_entity_key(ctx.metrics_registry(), entity);
+            let _guard = instance.enter();
             let store =
                 ObservedStateStore::new(&ObservedStateSettings::default(), registry.clone());
             let (tx, rx) = pipeline_completion_msg_channel(policy.control.completion);

@@ -494,6 +494,51 @@ pub(super) struct DeploymentCoordinators {
     pub(super) failure: std::sync::OnceLock<String>,
 }
 
+/// Registers the entity of a pipeline group.
+pub(crate) fn register_group_entity(
+    context: &ControllerContext,
+    id: &PipelineGroupId,
+) -> Arc<EntityOwner> {
+    Arc::new(EntityOwner::register(
+        context.telemetry_registry(),
+        PipelineGroup {
+            id: id.to_string(),
+            engine: context.engine_entity(),
+        },
+    ))
+}
+
+/// Owns the entity of a logical pipeline.
+///
+/// Every deployment of the pipeline shares one owner. The entity is released when the
+/// last of them is dropped, so when the pipeline is deleted or its creation fails.
+#[derive(Debug)]
+pub(crate) struct PipelineEntityOwner {
+    pipeline: EntityOwner,
+    pub(super) group: Arc<EntityOwner>,
+}
+
+impl PipelineEntityOwner {
+    pub(crate) fn register(
+        context: &ControllerContext,
+        group: Arc<EntityOwner>,
+        id: &PipelineId,
+    ) -> Arc<Self> {
+        let pipeline = EntityOwner::register(
+            context.telemetry_registry(),
+            Pipeline {
+                id: id.to_string(),
+                pipeline_group: group.key(),
+            },
+        );
+        Arc::new(Self { pipeline, group })
+    }
+
+    pub(super) const fn key(&self) -> EntityKey {
+        self.pipeline.key()
+    }
+}
+
 #[derive(Debug, Clone)]
 /// Runtime-ready deployment description for a logical pipeline.
 pub(crate) struct LogicalPipelineDeployment {
@@ -507,6 +552,8 @@ pub(crate) struct LogicalPipelineDeployment {
     pub(super) placement_generation: u64,
     pub(super) listener_group_snapshot: Arc<ListenerGroupSnapshot>,
     pub(super) work_coordinators: Arc<DeploymentCoordinators>,
+    /// Shared by all deployments of the logical pipeline.
+    pub(super) entity: Arc<PipelineEntityOwner>,
 }
 
 impl LogicalPipelineDeployment {
@@ -516,6 +563,7 @@ impl LogicalPipelineDeployment {
         baseline_generation: u64,
         placement: PipelinePlacement,
         listener_group_snapshot: Arc<ListenerGroupSnapshot>,
+        entity: Arc<PipelineEntityOwner>,
     ) -> Self {
         Self {
             resolved,
@@ -525,6 +573,7 @@ impl LogicalPipelineDeployment {
             placement_generation: listener_group_snapshot.generation,
             listener_group_snapshot,
             work_coordinators: Arc::default(),
+            entity,
         }
     }
 
@@ -555,6 +604,8 @@ pub(super) struct TopicRuntimeProfile {
 pub(super) struct ControllerRuntimeState {
     /// Latest accepted full engine config, including committed live changes.
     pub(super) live_config: OtelDataflowSpec,
+    /// Entities of exactly the groups in `live_config`.
+    pub(super) group_entities: HashMap<PipelineGroupId, Arc<EntityOwner>>,
     /// Monotonic revision for committed logical config changes.
     pub(super) config_revision: u64,
     /// Latest node-binding snapshot compiled for the committed live configuration.

@@ -18,6 +18,22 @@ const CHANNEL_RECEIVER_DELTA_METRICS = new Set([
   "recv.error_closed",
 ]);
 
+// Cumulative counters shown as rates. Deltas are taken per series, before sets are
+// added up.
+const RATE_METRICS_BY_SET = {
+  pipeline: new Set([
+    "context.switches.voluntary",
+    "context.switches.involuntary",
+    "page.faults.minor",
+    "page.faults.major",
+  ]),
+  "tokio.runtime": new Set([
+    "worker.busy.time",
+    "worker.park.count",
+    "worker.park.unpark.count",
+  ]),
+};
+
 function nowMs() {
   return typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
@@ -59,6 +75,7 @@ function shouldDeriveClientDelta(setName, metricName, metric) {
   if (temporality === "delta") return true;
   if (instrument === "delta_counter" || instrument.includes("delta_counter")) return true;
   if (name === "cpu.time" || name.endsWith(".delta")) return true;
+  if (RATE_METRICS_BY_SET[setName]?.has(name)) return true;
   if (setName === "channel.sender" && CHANNEL_SENDER_DELTA_METRICS.has(name)) return true;
   if (setName === "channel.receiver" && CHANNEL_RECEIVER_DELTA_METRICS.has(name)) return true;
   return false;
@@ -81,30 +98,40 @@ export function deriveClientDeltas(metricSets, state, nowTsMs) {
   }
 
   const prevBySeries = state.clientDeltaPrevBySeries;
-  const transformed = (metricSets || []).map((set) => {
-    const setName = String(set?.name || "");
-    const attrs = set?.attributes || {};
-    const metrics = (set?.metrics || []).map((metric) => {
-      const metricName = metric?.name;
-      if (!metricName || !shouldDeriveClientDelta(setName, metricName, metric)) {
-        return metric;
-      }
 
-      const key = buildMetricSeriesKey(setName, attrs, metricName, metric.attributes);
-      const prev = prevBySeries.get(key);
-      const current = metric.value;
-      let delta = 0;
-      if (prev && Number.isFinite(prev.value)) {
-        const rawDelta = current - prev.value;
-        if (Number.isFinite(rawDelta) && rawDelta >= 0) {
-          delta = rawDelta;
-        }
-      }
-      prevBySeries.set(key, { value: current, tsMs: nowTsMs });
-      return { ...metric, value: delta };
-    });
-    return { ...set, metrics };
-  });
+  // Two instances of a pipeline can report the same series for a short time, so
+  // each series is the sum of its reports.
+  const totals = new Map();
+  const seriesKeys = new Map();
+  for (const set of metricSets || []) {
+    const setName = String(set?.name || "");
+    for (const metric of set?.metrics || []) {
+      if (!metric?.name || !shouldDeriveClientDelta(setName, metric.name, metric)) continue;
+      const key = buildMetricSeriesKey(setName, set.attributes, metric.name, metric.attributes);
+      seriesKeys.set(metric, key);
+      totals.set(key, (totals.get(key) || 0) + metric.value);
+    }
+  }
+
+  const deltas = new Map();
+  for (const [key, value] of totals) {
+    const rawDelta = value - prevBySeries.get(key)?.value;
+    // The sum drops when a counter restarts or one of two instances ends.
+    deltas.set(key, rawDelta > 0 ? rawDelta : 0);
+    prevBySeries.set(key, { value, tsMs: nowTsMs });
+  }
+
+  const transformed = (metricSets || []).map((set) => ({
+    ...set,
+    metrics: (set?.metrics || []).map((metric) => {
+      const key = seriesKeys.get(metric);
+      if (key === undefined) return metric;
+      // The first report carries the delta of the whole series.
+      const value = deltas.get(key) || 0;
+      deltas.delete(key);
+      return { ...metric, value };
+    }),
+  }));
 
   pruneDeltaState(state, nowTsMs);
   return transformed;

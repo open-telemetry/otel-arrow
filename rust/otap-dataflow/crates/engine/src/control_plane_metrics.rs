@@ -307,9 +307,7 @@ struct RegisteredMetricSet<M: MetricSetHandler + Default + Debug + Send + Sync> 
 
 impl<M: MetricSetHandler + Default + Debug + Send + Sync> RegisteredMetricSet<M> {
     fn new(pipeline_ctx: &PipelineContext) -> Self {
-        let entity_key = crate::entity_context::pipeline_entity_key().expect(
-            "pipeline entity key not set; ensure pipeline entity is registered and instrumented",
-        );
+        let entity_key = pipeline_ctx.instance_entities().instance;
         Self {
             metrics: pipeline_ctx.register_metric_set_for_entity::<M>(entity_key),
             registry: pipeline_ctx.metrics_registry(),

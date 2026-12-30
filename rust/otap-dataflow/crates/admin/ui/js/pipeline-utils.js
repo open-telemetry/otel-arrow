@@ -23,6 +23,7 @@ export function normalizeAttributes(attrs) {
 // Accept known attribute aliases to handle backend naming variations.
 export function getPipelineGroupId(attrs) {
   return (
+    attrs["pipeline_group.id"] ||
     attrs["pipeline.group.id"] ||
     attrs["pipeline_group_id"] ||
     attrs["otelcol.pipeline_group.id"] ||

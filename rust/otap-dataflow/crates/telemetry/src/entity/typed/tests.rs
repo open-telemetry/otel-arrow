@@ -2,17 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::attributes::CapturedAttributes;
 use crate::descriptor::{
     AttributeValueType, Instrument, MetricValueType, MetricsDescriptor, MetricsField, Temporality,
 };
 use crate::metrics::{MetricSet, MetricSetHandler, MetricValue};
 use crate::registry::TelemetryRegistryHandle;
-use otel_arrow_dfe_telemetry_macros::{AttributeEnum, AttributeSetHandler, entity};
+use crate::testing::capture_errors;
+use otel_arrow_dfe_telemetry_macros::{AttributeEnum, AttributeSetHandler, attribute_set, entity};
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 #[entity(type = "engine", resource)]
 struct Engine {
@@ -225,33 +225,9 @@ fn lenient<E: Entity>(
     entity: E,
     extra_scope: &[ScopeAttribute],
 ) -> (EntityKey, Vec<String>) {
-    #[derive(Clone, Default)]
-    struct Errors(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for Errors {
-        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            struct ErrorField<'a>(&'a mut Vec<String>);
-            impl tracing::field::Visit for ErrorField<'_> {
-                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
-                    if field.name() == "error" {
-                        self.0.push(format!("{value:?}"));
-                    }
-                }
-            }
-            if event.metadata().name() == "registry.entity.invalid" {
-                assert_eq!(*event.metadata().level(), tracing::Level::ERROR);
-                event.record(&mut ErrorField(&mut self.0.lock().expect("not poisoned")));
-            }
-        }
-    }
-
-    let errors = Errors::default();
-    let subscriber = tracing_subscriber::registry().with(errors.clone());
-    let key = tracing::subscriber::with_default(subscriber, || {
+    capture_errors("registry.entity.invalid", || {
         registry.register_typed_entity_with(entity, extra_scope, false)
-    });
-    let errors = errors.0.lock().expect("not poisoned").clone();
-    (key, errors)
+    })
 }
 
 /// Scenario: an instance is `part_of` a pipeline and `runs_on` a core that is
@@ -1020,13 +996,22 @@ impl MetricSetHandler for TestMetrics {
     }
 }
 
+#[attribute_set(item, registration)]
+#[derive(Debug)]
+struct Port {
+    port: String,
+}
+
 /// Registers two metric sets on the instance, records a value in the second one, and
 /// releases all owners.
 fn metric_sets_on_released_instance(topology: &Topology) -> [MetricSet<TestMetrics>; 2] {
-    let sets = [(); 2].map(|()| {
+    let sets = ["a", "b"].map(|port| {
         topology
             .registry
-            .register_metric_set_for_entity::<TestMetrics>(topology.instance)
+            .register_metric_set_with_captured_attributes::<TestMetrics>(
+                topology.instance,
+                CapturedAttributes::new().with(&Port { port: port.into() }),
+            )
     });
     topology.registry.accumulate_metric_set_snapshot(
         sets[1].metric_set_key(),

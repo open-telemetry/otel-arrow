@@ -3,6 +3,7 @@
 import {
   getPipelineGroupId,
   getPipelineId,
+  getPipelineSelectionKeyFromAttrs,
   normalizeAttributes,
 } from "./pipeline-utils.js";
 
@@ -13,6 +14,13 @@ export function extractEngineSummary(metricSets, options = {}) {
   const pipelineSets = metricSets.filter((ms) => ms.name === "pipeline");
   const groupIds = new Set();
   const pipelineIds = new Set();
+  // Two instances of a pipeline overlap on a core during a rollout.
+  const pipelineCores = new Set(
+    pipelineSets.map((set) => {
+      const attrs = normalizeAttributes(set.attributes || {});
+      return `${getPipelineSelectionKeyFromAttrs(attrs)}::${attrs["core.id"]}`;
+    })
+  );
   const summary = {
     count: 0,
     cpuUtilSum: 0,
@@ -23,7 +31,7 @@ export function extractEngineSummary(metricSets, options = {}) {
     memoryCommitCount: 0,
     groupCount: 0,
     pipelineCount: 0,
-    coreCount: pipelineSets.length,
+    coreCount: pipelineCores.size,
     uptimeSeconds: null,
   };
 

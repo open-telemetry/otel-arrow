@@ -10,6 +10,9 @@
 pub mod otlp;
 
 mod exphist;
+mod registration;
+
+pub(crate) use registration::report_rejections;
 
 use crate::attributes::{AttributeSetHandler, MeasurementAttributeSet};
 use crate::descriptor::{
@@ -878,6 +881,10 @@ pub struct MetricSetRegistry {
     pub(crate) metrics: SlotMap<MetricSetKey, MetricsEntry>,
     identity_counts: HashMap<(usize, EntityKey), usize>,
     duplicate_identity_count: usize,
+    /// The metric sets of each typed entity that are not unregistered. A set leaves
+    /// this index when it is unregistered, even if it waits for its last export, so
+    /// that the export path does not have to maintain it.
+    active_by_entity: HashMap<EntityKey, Vec<MetricSetKey>>,
     /// How long an unregistered metric set stays readable before removal. Fixed
     /// at construction so queued grace deadlines stay in a single, stable order.
     unregister_grace: Duration,
@@ -935,6 +942,29 @@ impl MetricSetRegistry {
         }
     }
 
+    fn insert(&mut self, entry: MetricsEntry) -> MetricSetKey {
+        let entity_key = entry.entity_key;
+        self.register_identity(entry.metrics_descriptor, entity_key);
+        let metrics_key = self.metrics.insert(entry);
+        if entity_key.is_typed() {
+            self.active_by_entity
+                .entry(entity_key)
+                .or_default()
+                .push(metrics_key);
+        }
+        metrics_key
+    }
+
+    /// Removes a metric set that is being unregistered from the index of its entity.
+    fn deactivate(&mut self, metrics_key: MetricSetKey, entity_key: EntityKey) {
+        if let Some(active) = self.active_by_entity.get_mut(&entity_key) {
+            active.retain(|key| *key != metrics_key);
+            if active.is_empty() {
+                let _ = self.active_by_entity.remove(&entity_key);
+            }
+        }
+    }
+
     /// Registers a metric set type for the given entity and returns a `MetricSet`
     /// instance that can be used to report metrics for that type.
     pub(crate) fn register<T: MetricSetHandler + Default + Debug + Send + Sync>(
@@ -943,9 +973,8 @@ impl MetricSetRegistry {
     ) -> MetricSet<T> {
         let metrics = T::default();
         let descriptor = metrics.descriptor();
-        self.register_identity(descriptor, entity_key);
 
-        let metrics_key = self.metrics.insert(MetricsEntry::new(
+        let metrics_key = self.insert(MetricsEntry::new(
             descriptor,
             metrics.snapshot_values(),
             entity_key,
@@ -969,9 +998,8 @@ impl MetricSetRegistry {
     ) -> MetricSet<T> {
         let metrics = T::default();
         let descriptor = metrics.descriptor();
-        self.register_identity(descriptor, entity_key);
 
-        let metrics_key = self.metrics.insert(MetricsEntry::new_with_item_attributes(
+        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
             descriptor,
             &metrics.snapshot_values(),
             entity_key,
@@ -997,9 +1025,8 @@ impl MetricSetRegistry {
     {
         let zeroed_bucket = M::default().snapshot_values();
         let descriptor = M::default().descriptor();
-        self.register_identity(descriptor, entity_key);
 
-        let metrics_key = self.metrics.insert(MetricsEntry::new_with_item_attributes(
+        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
             descriptor,
             &zeroed_bucket,
             entity_key,
@@ -1023,9 +1050,8 @@ impl MetricSetRegistry {
     {
         let zeroed_bucket = M::default().snapshot_values();
         let descriptor = M::default().descriptor();
-        self.register_identity(descriptor, entity_key);
 
-        let metrics_key = self.metrics.insert(MetricsEntry::new_with_item_attributes(
+        let metrics_key = self.insert(MetricsEntry::new_with_item_attributes(
             descriptor,
             &zeroed_bucket,
             entity_key,
@@ -1121,6 +1147,9 @@ impl MetricSetRegistry {
             // extend the grace period.
             return Some(MetricSetUnregister::Deferred);
         }
+        let entity_key = entry.entity_key;
+        self.deactivate(metrics_key, entity_key);
+        let entry = self.metrics.get_mut(metrics_key)?;
         let export_in_flight = entry.export_in_flight.iter().any(|in_flight| *in_flight);
         let export_dirty = entry.export_dirty.iter().any(|dirty| *dirty);
         if !grace.is_zero() || export_in_flight || (self.has_metric_exporter && export_dirty) {

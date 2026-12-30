@@ -390,6 +390,10 @@ attributes:
       stability: development
   stability: development
   brief: The type of downstream control.
+- key: controller_extension.id
+  type: string
+  stability: development
+  brief: Extension id.
 - key: core
   type: int
   stability: development
@@ -1388,6 +1392,10 @@ attributes:
   type: string
   stability: development
   brief: The metric value recorded by OTAP Dataflow internal telemetry.
+- key: metric_set
+  type: string
+  stability: development
+  brief: The metric_set value recorded by OTAP Dataflow internal telemetry.
 - key: metrics_endpoint
   type: string
   stability: development
@@ -1481,6 +1489,10 @@ attributes:
   type: int
   stability: development
   brief: NUMA node identifier.
+- key: numa_node.id
+  type: int
+  stability: development
+  brief: NUMA node id, or 0 when it is unknown.
 - key: numerator
   type: int
   stability: development
@@ -1718,10 +1730,18 @@ attributes:
   type: string
   stability: development
   brief: Pipeline identifier as defined in the configuration.
+- key: pipeline.uid
+  type: string
+  stability: development
+  brief: Unique id of the pipeline. A pipeline that is deleted and created again gets a new one.
 - key: pipeline_core
   type: int
   stability: development
   brief: The pipeline_core value recorded by OTAP Dataflow internal telemetry.
+- key: pipeline_group.id
+  type: string
+  stability: development
+  brief: Pipeline group id.
 - key: pipeline_group_id
   type: string
   stability: development
@@ -1730,6 +1750,10 @@ attributes:
   type: string
   stability: development
   brief: The pipeline_id value recorded by OTAP Dataflow internal telemetry.
+- key: pipeline_instance.deployment_generation
+  type: int
+  stability: development
+  brief: Deployment generation of the instance.
 - key: platform
   type: string
   stability: development

@@ -224,14 +224,21 @@ Configure processor range `flow_metrics` under
   `zero_count`, `relative_error`, and estimated `p50`, `p90`, and `p99`
   quantiles. Raw histogram bucket counts are emitted only through OTLP export.
 
+See the [migration guide](telemetry/entity-model-migration.md) for the names and
+attributes that earlier versions used.
+
 ### Entity attribute sets
+
+`pipeline_instance` owns `pipeline`, `pipeline.completion`, and
+`pipeline.runtime_control`. `runtime` owns `tokio.runtime`.
 
 | Entity level | Attribute set | Entity attributes with `otel_scope_<key>` in Prometheus |
 | --- | --- | --- |
 | Process / engine | `engine` | none; process identity is on `target_info` |
-| Controller monitor | `controller.monitor.attrs` | `extension.id` |
+| Controller extension | `controller_extension` | `controller_extension.id` |
 | Worker core | `controller.attrs` | `core.id`, `numa.node.id` |
-| Pipeline instance | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
+| Pipeline instance and its Tokio runtime | `pipeline_instance`, `runtime` | `pipeline_group.id`, `pipeline.id`, `pipeline.uid`, `pipeline_instance.deployment_generation`, `core.id`, `numa_node.id` |
+| Pipeline scope of nodes, extensions, and flows | `pipeline.attrs` | `pipeline.group.id`, `pipeline.id`, `deployment.generation`, `core.id`, `numa.node.id` |
 | Node instance | `node.attrs` | `node.id`, `node.urn`, `node.type`, plus `pipeline.attrs` and optional `topic`, `protocol`, or `custom` attributes |
 | Node channel endpoint | `node.channel.attrs` | `channel.id`, `node.port`, `channel.kind`, `channel.mode`, `channel.type`, `channel.impl`, plus `node.attrs` |
 | Extension instance | `extension.attrs` | `extension.id`, `extension.variant`, `scope.kind`, plus `pipeline.attrs` |
@@ -248,7 +255,7 @@ Configure processor range `flow_metrics` under
 | `controller.monitor` | `observed_pipelines.live` | `observed_pipelines_live` | `Gauge<u64>` | `{pipeline}` | none | Logical pipelines currently marked live. |
 | `controller.monitor` | `observed_pipelines.ready` | `observed_pipelines_ready` | `Gauge<u64>` | `{pipeline}` | none | Logical pipelines currently marked ready. |
 | `controller.monitor` | `observed_pipelines.total` | `observed_pipelines_total` | `Gauge<u64>` | `{pipeline}` | none | Logical pipelines tracked by the controller. |
-| `controller.monitor` | `telemetry.entities` | `telemetry_entities` | `Gauge<u64>` | `{entity}` | none | Registered telemetry entities. |
+| `controller.monitor` | `telemetry.entities` | `telemetry_entities` | `Gauge<u64>` | `{entity}` | none | Registered telemetry entities, including those without metric sets such as cores, NUMA nodes, pipeline groups, and controller extensions. |
 | `controller.monitor` | `telemetry.metric_sets` | `telemetry_metric_sets` | `Gauge<u64>` | `{metric_set}` | none | Registered telemetry metric sets. |
 | `engine` | `cpu.utilization` | `cpu_utilization` | `Gauge<f64>` | `{1}` | none | Process CPU utilization in `[0, 1]`, normalized across all logical system cores. |
 | `engine` | `memory.commit` | `memory_commit_bytes` | `ObserveUpDownCounter<u64>` | `By` | none | Process private committed memory, including paged-out memory. |

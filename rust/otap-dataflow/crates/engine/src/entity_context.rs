@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Thread/task-local storage for entity keys used by our internal telemetry instrumentation
-//! to associate metrics and events with the correct pipeline entity, node entity or the correct
+//! to associate metrics and events with the correct pipeline instance entity, node entity or
 //! input/output channel entities.
 
+use crate::entities::InstanceOwner;
 use otel_arrow_dfe_config::PortName;
 use otel_arrow_dfe_telemetry::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
@@ -14,43 +15,46 @@ use otel_arrow_dfe_telemetry::registry::{EntityKey, MetricSetKey, TelemetryRegis
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 thread_local! {
-    /// Defined when building a pipeline to associate telemetry with the pipeline entity.
-    /// Present for the pipeline lifetime.
-    static PIPELINE_ENTITY_KEY: Cell<Option<EntityKey>> = const { Cell::new(None) };
+    /// The pipeline instance that logs of this thread are attributed to while no node task runs.
+    static INSTANCE_ENTITY_KEY: Cell<Option<EntityKey>> = const { Cell::new(None) };
     /// Set for each node being built to provide telemetry handle during construction.
     static BUILD_NODE_TELEMETRY_HANDLE: RefCell<Option<NodeTelemetryHandle>> = const { RefCell::new(None) };
 }
 
-/// RAII guard that clears and unregisters the pipeline entity on drop.
-pub struct PipelineEntityScope {
-    registry: TelemetryRegistryHandle,
-    key: EntityKey,
+/// Attributes the telemetry of the current thread to a pipeline instance.
+///
+/// Dropping it ends the attribution and releases the entities of the instance.
+#[must_use = "dropping the scope releases the entities"]
+pub struct InstanceScope {
+    _owner: InstanceOwner,
+    /// The key is thread-local, so the scope must be dropped on the thread it was created on.
+    _not_send: PhantomData<*const ()>,
 }
 
-impl Drop for PipelineEntityScope {
-    fn drop(&mut self) {
-        PIPELINE_ENTITY_KEY.with(|cell| cell.set(None));
-        let _ = self.registry.unregister_entity(self.key);
+impl InstanceScope {
+    pub(crate) fn new(owner: InstanceOwner) -> Self {
+        INSTANCE_ENTITY_KEY.with(|cell| cell.set(Some(owner.entities().instance)));
+        Self {
+            _owner: owner,
+            _not_send: PhantomData,
+        }
     }
 }
 
-/// Sets the pipeline entity key for the current thread.
-#[must_use]
-pub fn set_pipeline_entity_key(
-    registry: TelemetryRegistryHandle,
-    key: EntityKey,
-) -> PipelineEntityScope {
-    PIPELINE_ENTITY_KEY.with(|cell| cell.set(Some(key)));
-    PipelineEntityScope { registry, key }
+impl Drop for InstanceScope {
+    fn drop(&mut self) {
+        INSTANCE_ENTITY_KEY.with(|cell| cell.set(None));
+    }
 }
 
-/// Returns the pipeline entity key for the current thread, if set.
+/// Returns the entity key of the pipeline instance that runs on the current thread, if any.
 #[must_use]
-pub fn pipeline_entity_key() -> Option<EntityKey> {
-    PIPELINE_ENTITY_KEY.with(Cell::get)
+pub fn instance_entity_key() -> Option<EntityKey> {
+    INSTANCE_ENTITY_KEY.with(Cell::get)
 }
 
 tokio::task_local! {
@@ -728,17 +732,19 @@ mod tests {
     }
 
     /// Scenario: A pipeline with node and channel telemetry finishes and drops every guard.
-    /// Guarantees: All registered entities and metric sets, including measurement sets, are removed.
+    /// Guarantees: All entities and metric sets of the instance, including measurement sets, are
+    /// removed. Only the entities that the controller holds are left.
     #[test]
     fn pipeline_cleanup_unregisters_entities() {
         let registry = TelemetryRegistryHandle::new();
         let controller_ctx = ControllerContext::new(registry.clone());
-        let pipeline_ctx =
+        let mut pipeline_ctx =
             controller_ctx.pipeline_context_with("group".into(), "pipe".into(), 0, 1, 0);
+        let _ = controller_ctx.engine_entity();
+        let _ = controller_ctx.core_entity(0, 0);
+        let controller_entities = registry.entity_count();
 
-        let pipeline_entity_key = pipeline_ctx.register_pipeline_entity();
-        let _pipeline_entity_guard =
-            set_pipeline_entity_key(pipeline_ctx.metrics_registry(), pipeline_entity_key);
+        let instance = crate::testing::register_test_instance(&mut pipeline_ctx).enter();
         let _pipeline_metrics = PipelineMetricsMonitor::new(pipeline_ctx.clone());
 
         let source_ctx = pipeline_ctx.with_node_context(
@@ -804,16 +810,17 @@ mod tests {
             .entity_handle()
             .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(dest_entity_key);
 
-        assert_eq!(registry.entity_count(), 6);
+        // Group, pipeline, instance and runtime, two nodes and three channel ends.
+        assert_eq!(registry.entity_count(), controller_entities + 9);
         assert_eq!(registry.metric_set_count(), 6);
 
         drop(dest_guard);
         drop(source_guard);
         drop(_pipeline_metrics);
-        drop(_pipeline_entity_guard);
+        drop(instance);
 
         assert_eq!(registry.metric_set_count(), 0);
-        assert_eq!(registry.entity_count(), 0);
+        assert_eq!(registry.entity_count(), controller_entities);
     }
 
     /// Scenario: Multiple owners request cleanup through the same node telemetry handle.

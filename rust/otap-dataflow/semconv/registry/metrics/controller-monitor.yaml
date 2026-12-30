@@ -13,7 +13,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.controller.monitor
+      - otap.controller_extension
       metric_set: controller.monitor
 - name: controller.monitor.observed_pipelines.ready
   brief: Observed logical pipelines currently considered ready.
@@ -28,7 +28,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.controller.monitor
+      - otap.controller_extension
       metric_set: controller.monitor
 - name: controller.monitor.observed_pipelines.total
   brief: Observed logical pipelines currently tracked by the controller.
@@ -43,7 +43,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.controller.monitor
+      - otap.controller_extension
       metric_set: controller.monitor
 - name: controller.monitor.telemetry.entities
   brief: Registered telemetry entities visible to the controller monitor.
@@ -58,7 +58,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.controller.monitor
+      - otap.controller_extension
       metric_set: controller.monitor
 - name: controller.monitor.telemetry.metric_sets
   brief: Registered telemetry metric sets visible to the controller monitor.
@@ -73,5 +73,5 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.controller.monitor
+      - otap.controller_extension
       metric_set: controller.monitor

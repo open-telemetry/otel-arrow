@@ -557,6 +557,42 @@ fn build_yaml_diff_marks_line_changes() {
     assert!(diff.contains("+ b: 3"));
 }
 
+/// Scenario: a group has two pipelines that report the same metric set on the same core
+/// and in the same generation.
+/// Guarantees: each row names its pipeline, so the two rows can be told apart.
+#[test]
+fn metric_set_label_tells_pipelines_of_a_group_apart() {
+    let metric_set = |pipeline: &str| {
+        serde_json::json!({
+            "name": "pipeline",
+            "attributes": {
+                "core.id": { "UInt": 2 },
+                "pipeline.id": { "String": pipeline },
+                "pipeline_group.id": { "String": "demo" },
+                "pipeline_instance.deployment_generation": { "UInt": 0 }
+            },
+            "metrics": { "uptime": 1 }
+        })
+    };
+    let metrics: telemetry::CompactMetricsResponse = serde_json::from_value(serde_json::json!({
+        "timestamp": "2026-01-01T00:00:00Z",
+        "metric_sets": [metric_set("ingest"), metric_set("consume")]
+    }))
+    .expect("metrics");
+
+    let labels: Vec<_> = metrics.metric_sets.iter().map(metric_set_label).collect();
+
+    assert_eq!(
+        labels,
+        [
+            "pipeline [core.id=2 pipeline.id=ingest \
+             pipeline_instance.deployment_generation=0]",
+            "pipeline [core.id=2 pipeline.id=consume \
+             pipeline_instance.deployment_generation=0]"
+        ]
+    );
+}
+
 /// Scenario: engine vitals are derived from the canonical dotted metric
 /// names emitted by the engine metrics set.
 /// Guarantees: CPU, RSS, pressure state, and pressure detail are all mapped

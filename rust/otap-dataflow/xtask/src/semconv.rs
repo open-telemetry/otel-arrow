@@ -99,8 +99,12 @@ pub fn render_diagram(output: Option<&Path>) -> Result<()> {
 #[derive(Debug, Default, Serialize)]
 struct Inventory {
     metrics: BTreeMap<String, MetricDefinition>,
+    /// Scope and item attribute sets, and the scope that each `#[entity]` type projects.
     attribute_sets: BTreeMap<String, AttributeSetDefinition>,
     events: BTreeMap<String, EventDefinition>,
+    /// Rust names of the `#[entity]` types in `attribute_sets`.
+    #[serde(skip)]
+    entity_types: BTreeSet<String>,
     #[serde(skip)]
     attribute_enums: BTreeMap<String, BTreeMap<String, AttributeType>>,
     #[serde(skip)]
@@ -282,6 +286,7 @@ impl Inventory {
 
         inventory.finish_manual_attribute_sets();
         inventory.validate_composition()?;
+        inventory.drop_unregistered_entities();
         Ok(inventory)
     }
 
@@ -543,6 +548,7 @@ impl Inventory {
             Item::Struct(item_struct) => {
                 self.scan_metric_set(item_struct, package, source, guards)?;
                 self.scan_attribute_set(item_struct, package, source, guards)?;
+                self.scan_entity(item_struct, package, source, guards)?;
             }
             Item::Static(item_static) => {
                 self.scan_attribute_descriptor(item_static, package, source, guards)?;
@@ -741,6 +747,101 @@ impl Inventory {
             );
         }
         Ok(())
+    }
+
+    /// Records the scope of an `#[entity]` type: its own attributes with the type as a
+    /// prefix, and the scopes of the entities that it is part of, runs on or is a member of.
+    fn scan_entity(
+        &mut self,
+        item: &ItemStruct,
+        package: &str,
+        source: &str,
+        guards: &[String],
+    ) -> Result<()> {
+        let Some(attr) = find_attr(&item.attrs, "entity") else {
+            return Ok(());
+        };
+        let entity_type = required_name_value(attr, "type")?;
+        let rust_type = item.ident.to_string();
+        let mut definition = AttributeSetDefinition {
+            descriptor: entity_type.clone(),
+            rust_type: rust_type.clone(),
+            package: package.to_owned(),
+            source: source.to_owned(),
+            availability: guard_string(guards),
+            ..AttributeSetDefinition::default()
+        };
+        // A resource entity is not projected into any scope.
+        if !has_flag(attr, "resource")? {
+            for field in &item.fields {
+                let ident = field
+                    .ident
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("entity {rust_type} must use named fields"))?
+                    .to_string();
+                let ident = ident.trim_start_matches("r#");
+                let projected = ["part_of", "runs_on", "member_of"]
+                    .iter()
+                    .find_map(|relationship| find_attr(&field.attrs, relationship));
+                if let Some(relationship) = projected {
+                    definition
+                        .composes
+                        .push(type_name(&relationship.parse_args::<Type>()?)?);
+                } else if find_attr(&field.attrs, "connected_to").is_none() {
+                    definition.fields.push(AttributeFieldDefinition {
+                        key: format!("{entity_type}.{ident}"),
+                        brief: doc_brief(&field.attrs),
+                        r#type: self.resolve_attribute_type(source, &field.ty),
+                        rust_field: ident.to_owned(),
+                        availability: guard_string(guards),
+                    });
+                }
+            }
+            if has_flag(attr, "scope_uid")? {
+                definition.fields.push(AttributeFieldDefinition {
+                    key: format!("{entity_type}.uid"),
+                    brief: "Unique id of the entity.".to_owned(),
+                    r#type: AttributeType::Primitive("string".to_owned()),
+                    rust_field: "uid".to_owned(),
+                    availability: guard_string(guards),
+                });
+            }
+        }
+        self.entity_types.insert(rust_type.clone());
+        if let Some(previous) = self.attribute_sets.insert(rust_type.clone(), definition) {
+            bail!(
+                "duplicate entity or attribute-set Rust type {rust_type} in {} and {source}",
+                previous.source
+            );
+        }
+        Ok(())
+    }
+
+    /// Drops `#[entity]` types that no entity of the registry projects. They are declared,
+    /// but nothing registers them yet.
+    fn drop_unregistered_entities(&mut self) {
+        let mut pending: Vec<String> = self
+            .attribute_sets
+            .values()
+            .filter(|set| {
+                ENTITY_SPECS
+                    .iter()
+                    .any(|spec| spec.descriptor == set.descriptor)
+            })
+            .map(|set| set.rust_type.clone())
+            .collect();
+        let mut projected = BTreeSet::new();
+        while let Some(rust_type) = pending.pop() {
+            if let Some(set) = self.attribute_sets.get(&rust_type)
+                && projected.insert(rust_type)
+            {
+                pending.extend(set.composes.iter().cloned());
+            }
+        }
+        let entity_types = &self.entity_types;
+        self.attribute_sets.retain(|rust_type, _| {
+            !entity_types.contains(rust_type) || projected.contains(rust_type)
+        });
     }
 
     fn scan_attribute_descriptor(
@@ -1183,6 +1284,19 @@ fn optional_name_value(attr: &Attribute, name: &str) -> Result<Option<String>> {
                 }
                 Ok(())
             })?;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn has_flag(attr: &Attribute, name: &str) -> Result<bool> {
+    let mut found = false;
+    attr.parse_nested_meta(|meta| {
+        if meta.input.peek(Token![=]) {
+            let _ = meta.value()?.parse::<Expr>()?;
+        } else {
+            found |= meta.path.is_ident(name);
         }
         Ok(())
     })?;
@@ -2361,8 +2475,20 @@ const ENTITY_SPECS: &[EntitySpec] = &[
         dynamic_identity: false,
     },
     EntitySpec {
-        r#type: "otap.controller.monitor",
-        descriptor: "controller.monitor.attrs",
+        r#type: "otap.pipeline_instance",
+        descriptor: "pipeline_instance",
+        relation: ScopeRelation::Parent("otap.engine"),
+        dynamic_identity: false,
+    },
+    EntitySpec {
+        r#type: "otap.runtime",
+        descriptor: "runtime",
+        relation: ScopeRelation::Parent("otap.pipeline_instance"),
+        dynamic_identity: false,
+    },
+    EntitySpec {
+        r#type: "otap.controller_extension",
+        descriptor: "controller_extension",
         relation: ScopeRelation::Parent("otap.engine"),
         dynamic_identity: false,
     },
@@ -2561,8 +2687,8 @@ impl Registry {
                 ));
             }
             let mut scope = flatten_attribute_set(inventory, &set.rust_type, errors);
-            // EngineEntityAttributeSet itself is empty; the registry entity
-            // describes the engine resource, not an emitted engine scope.
+            // The scope of the engine is empty; the registry entity describes
+            // the engine resource, not an emitted engine scope.
             if spec.r#type == "otap.engine" {
                 scope.insert("service.instance.id".to_owned());
             }
@@ -3164,10 +3290,11 @@ fn engine_scope() -> BTreeSet<String> {
 fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
     let entities: &[&str] = match metric_set {
         name if name == "engine" || name.starts_with("engine.") => &["otap.engine"],
-        "controller.monitor" => &["otap.controller.monitor"],
-        "pipeline" | "pipeline.completion" | "pipeline.runtime_control" | "tokio.runtime" => {
-            &["otap.pipeline"]
+        "controller.monitor" => &["otap.controller_extension"],
+        "pipeline" | "pipeline.completion" | "pipeline.runtime_control" => {
+            &["otap.pipeline_instance"]
         }
+        "tokio.runtime" => &["otap.runtime"],
         metric_set if metric_set.starts_with("extension.") => &["otap.extension"],
         name if name == "flow" || name.starts_with("flow.") => &["otap.flow"],
         name if name.starts_with("channel.") => &[
@@ -3225,7 +3352,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
             // Match extension emitters, not controller events about an extension.
             &["otap.extension"]
         } else if name.starts_with("pipeline.") || name.starts_with("tokio.metrics") {
-            &["otap.pipeline"]
+            &["otap.pipeline_instance"]
         } else if name.starts_with("engine.")
             || name.starts_with("controller.")
             || name.starts_with("tracing.")
@@ -3236,7 +3363,7 @@ fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
         }) {
             &[
                 "otap.engine",
-                "otap.pipeline",
+                "otap.pipeline_instance",
                 "otap.node",
                 "otap.node.custom",
             ]
@@ -3903,6 +4030,48 @@ mod tests {
         registry.attributes.get_mut("attempt").unwrap().r#type = int;
         registry.check_reference_type("metric", &attr, Some(&enum_type), &mut errors);
         assert!(errors.pop().unwrap().contains("native any"));
+    }
+
+    /// Scenario: an instance runs on a core and is part of a pipeline that declares
+    /// `scope_uid` and is part of the engine resource. A flow is declared as well.
+    /// Guarantees: the scope has the prefixed attributes and uid of the whole chain and none
+    /// of the resource or of `connected_to` targets, and the unregistered flow is dropped.
+    #[test]
+    fn entity_scope_follows_projected_relationships() {
+        let mut inventory = Inventory::default();
+        let items: Vec<ItemStruct> = vec![
+            syn::parse_quote! { #[entity(type = "engine", resource)] struct Engine { version: String } },
+            syn::parse_quote! { #[entity(type = "core")] struct Core { id: u32 } },
+            syn::parse_quote! {
+                #[entity(type = "pipeline", scope_uid)]
+                struct Pipeline { r#type: String, #[part_of(Engine)] engine: EntityKey }
+            },
+            syn::parse_quote! {
+                #[entity(type = "pipeline_instance")]
+                struct PipelineInstance {
+                    #[part_of(Pipeline)] pipeline: EntityKey,
+                    #[runs_on(Core)] core: EntityKey,
+                    #[connected_to(Flow, Core)] flow: Option<EntityKey>,
+                }
+            },
+            syn::parse_quote! { #[entity(type = "flow")] struct Flow { id: String } },
+        ];
+        for item in &items {
+            inventory
+                .scan_entity(item, "package", "source.rs", &[])
+                .unwrap();
+        }
+        inventory.drop_unregistered_entities();
+
+        let mut errors = Vec::new();
+        assert_eq!(
+            flatten_attribute_set(&inventory, "PipelineInstance", &mut errors),
+            ["core.id", "pipeline.type", "pipeline.uid"]
+                .map(str::to_owned)
+                .into()
+        );
+        assert!(errors.is_empty());
+        assert!(!inventory.attribute_sets.contains_key("Flow"));
     }
 
     /// Scenario: A scope variant references a missing base or closes a cycle through another variant.

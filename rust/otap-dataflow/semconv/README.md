@@ -30,7 +30,9 @@ under `registry/`.
 
 ## Signal and entity model
 
-Each Rust scope-level `#[attribute_set]` is represented by an entity. Item-level
+Each Rust scope-level `#[attribute_set]` is represented by an entity, and so is
+each `#[entity]` type that owns a metric set. The scope of an `#[entity]` type
+includes the attributes of the entities that it is part of or runs on. Item-level
 attribute sets used while recording metrics are referenced by the metric's
 standard `attributes` field instead. A scope's complete static key set is the
 union of its entity's `identity` and `description` attributes for non-resource
@@ -47,8 +49,10 @@ or protocol variant. A variant is not a child runtime entity.
 
 The [entity-reporting RFC](https://github.com/open-telemetry/otel-arrow/pull/4798)
 proposes reporting logical entities and their running instances. Today's
-`otap.pipeline` describes a pipeline execution (including generation and
-core), not a logical pipeline across deployments. Likewise, `otap.node.channel`
+`otap.pipeline` is the scope that node, channel, flow, and extension signals
+extend. It describes a pipeline execution (including generation and core), not a
+logical pipeline across deployments. Signals of the execution itself belong to
+`otap.pipeline_instance` and `otap.runtime`. Likewise, `otap.node.channel`
 describes one node's channel endpoint, not a standalone channel or a connection
 to another endpoint. These conventions describe emitted telemetry; they do
 not declare runtime UIDs, lifecycle events, or live topology edges.

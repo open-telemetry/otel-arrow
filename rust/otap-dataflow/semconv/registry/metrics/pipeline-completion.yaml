@@ -15,7 +15,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.ack.delivered
   brief: 'Count of Ack control messages actually delivered to upstream nodes. This increments only when
@@ -32,7 +32,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.ack.dropped_no_interest
   brief: 'Count of Ack completions dropped because no upstream frame was interested. This distinguishes
@@ -49,7 +49,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.deliver_ack.received
   brief: 'Count of `DeliverAck` messages received by the completion dispatcher. This shows inbound successful
@@ -66,7 +66,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.deliver_nack.received
   brief: 'Count of `DeliverNack` messages received by the completion dispatcher. This is the failure-side
@@ -83,7 +83,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.nack.attempted
   brief: 'Count of Nack completions routed toward an interested upstream node. This is the failure-side
@@ -100,7 +100,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.nack.delivered
   brief: 'Count of Nack control messages actually delivered to upstream nodes. This is the delivery-side
@@ -117,7 +117,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.nack.dropped_no_interest
   brief: 'Count of Nack completions dropped because no upstream frame was interested. This is particularly
@@ -134,7 +134,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.pending_sends.buffered
   brief: 'Number of completion deliveries currently buffered for later retry. A sustained backlog here
@@ -151,7 +151,7 @@ metrics:
       metric_value_type: int
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion
 - name: pipeline.completion.unwind.depth
   brief: 'Distribution of unwind stack depth consumed per completion outcome. Larger values indicate completions
@@ -168,5 +168,5 @@ metrics:
       metric_value_type: double
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       metric_set: pipeline.completion

@@ -36,6 +36,10 @@ use self_tracing::LogContextFn;
 use std::sync::Arc;
 use tracing_init::ProviderSetup;
 
+// `#[metric_set]` refers to this crate by name, also in its own unit tests.
+#[cfg(test)]
+extern crate self as otel_arrow_dfe_telemetry;
+
 pub mod attributes;
 pub mod collector;
 /// Reusable enum attributes for internal telemetry.

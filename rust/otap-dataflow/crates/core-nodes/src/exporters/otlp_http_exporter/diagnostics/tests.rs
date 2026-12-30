@@ -93,6 +93,10 @@ struct Capture(Arc<Mutex<Vec<CapturedEvent>>>);
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
         let metadata = event.metadata();
+        // Registering the metrics of the exporter also logs events.
+        if metadata.target() != "otel.exporter.otlp_http" {
+            return;
+        }
         let mut captured = CapturedEvent {
             name: metadata.name(),
             target: metadata.target(),

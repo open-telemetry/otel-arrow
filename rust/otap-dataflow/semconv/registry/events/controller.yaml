@@ -531,7 +531,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -590,7 +590,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -614,7 +614,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1242,7 +1242,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1279,7 +1279,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1322,7 +1322,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1352,7 +1352,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1385,7 +1385,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.pipeline
+      - otap.pipeline_instance
       wire:
         scope_names:
         - otel.controller.main
@@ -1407,7 +1407,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1439,7 +1439,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1469,7 +1469,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1493,7 +1493,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1517,7 +1517,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1551,7 +1551,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1576,7 +1576,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1600,7 +1600,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1621,7 +1621,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1645,7 +1645,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1671,7 +1671,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1698,7 +1698,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1724,7 +1724,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1751,7 +1751,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1775,7 +1775,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1803,7 +1803,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1829,7 +1829,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:
@@ -1853,7 +1853,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline
+      - otap.pipeline_instance
       - otap.node
       - otap.node.custom
       wire:

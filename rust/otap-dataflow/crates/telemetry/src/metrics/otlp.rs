@@ -286,7 +286,7 @@ pub struct MetricsOtlpEncoder {
 /// override or empty-side descriptor, or a qualified `<metric_set>.<field>`
 /// pair encoded directly to protobuf without intermediate heap allocation.
 #[derive(Clone, Copy, Debug)]
-enum StreamName<'a> {
+pub(super) enum StreamName<'a> {
     Single(&'a str),
     Qualified { metric_set: &'a str, field: &'a str },
 }
@@ -298,7 +298,7 @@ impl<'a> StreamName<'a> {
     /// collisions when distinct metric sets define short field names such as
     /// `messages` or `failures` with different units or attribute sets, while
     /// keeping fields like `bytes` and `queue.bytes` distinct within a set.
-    fn from_descriptor(metric_set: &'a str, field: &'a str) -> Self {
+    pub(super) fn from_descriptor(metric_set: &'a str, field: &'a str) -> Self {
         if metric_set.is_empty() || field.is_empty() {
             Self::Single(field)
         } else {
@@ -323,7 +323,7 @@ impl<'a> StreamName<'a> {
         first.iter().chain(sep).chain(second).copied()
     }
 
-    fn eq_ignore_ascii_case(self, other: Self) -> bool {
+    pub(super) fn eq_ignore_ascii_case(self, other: Self) -> bool {
         match (self, other) {
             (Self::Single(left), Self::Single(right)) => left.eq_ignore_ascii_case(right),
             _ => {
