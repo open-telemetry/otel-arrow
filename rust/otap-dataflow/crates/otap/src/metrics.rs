@@ -234,7 +234,7 @@ impl ReceiverPullAttempt {
 impl Drop for ReceiverPullAttempt {
     fn drop(&mut self) {
         if let Some(state) = &self.0 {
-            state.finish(OutcomeStatus::Failure(None));
+            state.finish(OutcomeStatus::UnclassifiedFailure);
         }
     }
 }
@@ -254,7 +254,7 @@ impl ReceiverPullCancellation {
     /// Ends accounting before cleanup; repeated cancellation and late results are ignored.
     pub fn cancel(&self) {
         if let Some(state) = &self.0 {
-            state.finish(OutcomeStatus::Failure(None));
+            state.finish(OutcomeStatus::UnclassifiedFailure);
         }
     }
 
@@ -450,7 +450,7 @@ impl<E> From<E> for ErrorWithOutcome<E> {
     fn from(error: E) -> Self {
         Self {
             signal: None,
-            status: OutcomeStatus::Failure(None),
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
@@ -576,7 +576,7 @@ impl ReceiverProcessing {
     pub fn failed<E>(&self, signal: SignalType, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: Some(signal),
-            status: OutcomeStatus::Failure(None),
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
@@ -588,7 +588,7 @@ impl ReceiverProcessing {
     pub fn refused<E>(&self, signal: SignalType, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: Some(signal),
-            status: OutcomeStatus::Refused(None),
+            status: OutcomeStatus::UnclassifiedRefusal,
             error,
         }
     }
@@ -953,7 +953,7 @@ impl ExporterAttempt {
     pub fn failed<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: None,
-            status: OutcomeStatus::Failure(None),
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
@@ -967,7 +967,7 @@ impl ExporterAttempt {
     pub fn refused<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: None,
-            status: OutcomeStatus::Refused(None),
+            status: OutcomeStatus::UnclassifiedRefusal,
             error,
         }
     }
@@ -1385,7 +1385,7 @@ mod tests {
         let mut metrics = ReceiverPulledMetrics::register(&pipeline_ctx);
         let outcomes = [
             (OutcomeStatus::Success, "success", 2),
-            (OutcomeStatus::Failure(None), "failure", 3),
+            (OutcomeStatus::UnclassifiedFailure, "failure", 3),
         ];
         for (status, _, count) in outcomes {
             let attributes = StatusAttributes { status };
@@ -2181,7 +2181,7 @@ mod tests {
         metrics
             .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                status: OutcomeStatus::Failure(None),
+                status: OutcomeStatus::UnclassifiedFailure,
             })
             .record();
         metrics
@@ -2193,7 +2193,7 @@ mod tests {
 
         let failed = metrics.get(SignalStatusAttributes {
             signal: SignalType::Logs,
-            status: OutcomeStatus::Failure(None),
+            status: OutcomeStatus::UnclassifiedFailure,
         });
         assert_eq!(failed.messages.get(), 1);
 

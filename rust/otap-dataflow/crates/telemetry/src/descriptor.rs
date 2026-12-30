@@ -205,6 +205,24 @@ impl MeasurementAttributeDescriptor {
             }
         }
     }
+
+    /// Returns `true` if this field and `other` can render a common key.
+    #[must_use]
+    pub const fn shares_key_with(&self, other: &Self) -> bool {
+        match self {
+            Self::Enum { key, .. } => other.renders_key(key),
+            Self::Group { keys, .. } => {
+                let mut index = 0;
+                while index < keys.len() {
+                    if other.renders_key(keys[index]) {
+                        return true;
+                    }
+                    index += 1;
+                }
+                false
+            }
+        }
+    }
 }
 
 /// Decodes a dense mixed-radix bucket index into its rendered measurement attributes.

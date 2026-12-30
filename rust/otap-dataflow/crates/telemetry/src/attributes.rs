@@ -211,12 +211,13 @@ pub trait AttributeEnum: Copy {
 /// Use a group instead of independent [`AttributeEnum`] fields when only some
 /// combinations are valid, for example an outcome paired with an error type that
 /// is absent on success. A measurement metric set then allocates buckets only
-/// for the valid combinations.
+/// for the valid combinations, and invalid combinations cannot be constructed.
 ///
-/// Declare a group field in a measurement attribute set with
-/// `#[attribute_group(key = Enum, ...)]`, listing each rendered key and the
-/// [`AttributeEnum`] that owns its values. The declaration is checked against
-/// [`KEYS`](Self::KEYS) and [`VALUES`](Self::VALUES) at compile time.
+/// Derive it on a unit-only enum with `#[derive(AttributeGroupEnum)]`. Declare
+/// each key and the [`AttributeEnum`] that owns its values in a container
+/// `#[attribute_group(key = Enum, ...)]`, and each variant's rendered values in
+/// `#[attributes(key = "value", ...)]`. Keys a variant omits are not rendered.
+/// Include the group in a measurement attribute set with a `#[flatten]` field.
 pub trait AttributeGroupEnum: Copy {
     /// Number of variants in the group.
     const CARDINALITY: usize;
@@ -229,13 +230,57 @@ pub trait AttributeGroupEnum: Copy {
     fn variant_index(self) -> usize;
 }
 
+/// Builds the rendered values of an optional [`AttributeEnum`] field:
+/// absent first, then each enum value.
+///
+/// This is public only because generated `#[attribute_set]` code evaluates it
+/// for `Option<Enum>` fields.
+#[doc(hidden)]
+#[must_use]
+pub const fn optional_attribute_values<const N: usize>(
+    variants: &[&'static str],
+) -> [Option<&'static str>; N] {
+    assert!(
+        N == variants.len() + 1,
+        "optional value table size mismatch"
+    );
+    let mut values = [None; N];
+    let mut index = 0;
+    while index < variants.len() {
+        values[index + 1] = Some(variants[index]);
+        index += 1;
+    }
+    values
+}
+
+/// Returns `true` if no two measurement fields can render the same key.
+///
+/// This is public only because generated `#[attribute_set]` code evaluates it
+/// in a compile-time assertion.
+#[doc(hidden)]
+#[must_use]
+pub const fn has_unique_measurement_keys(descriptors: &[MeasurementAttributeDescriptor]) -> bool {
+    let mut left = 0;
+    while left < descriptors.len() {
+        let mut right = left + 1;
+        while right < descriptors.len() {
+            if descriptors[left].shares_key_with(&descriptors[right]) {
+                return false;
+            }
+            right += 1;
+        }
+        left += 1;
+    }
+    true
+}
+
 /// Checks an [`AttributeGroupEnum`] table against its declared keys and value enums.
 ///
 /// Valid tables have one row per variant, render only declared keys and enum
 /// values, and render a distinct attribute set for every variant.
 ///
-/// This is public only because generated `#[attribute_set]` code evaluates it
-/// in a compile-time assertion.
+/// This is public only because generated `#[derive(AttributeGroupEnum)]` code
+/// evaluates it in a compile-time assertion.
 #[doc(hidden)]
 #[must_use]
 pub const fn is_valid_attribute_group(
@@ -677,6 +722,27 @@ mod tests {
             STATIC,
             DISJOINT_MEASUREMENT
         ));
+    }
+
+    /// Scenario: measurement descriptors from plain and grouped fields render overlapping keys.
+    /// Guarantees: the compile-time key check rejects keys that a flattened group shares with any other field.
+    #[test]
+    fn measurement_key_check_rejects_keys_shared_with_groups() {
+        const OUTCOME: MeasurementAttributeDescriptor = MeasurementAttributeDescriptor::Enum {
+            key: "outcome",
+            variants: &["success"],
+        };
+        const SIGNAL: MeasurementAttributeDescriptor = MeasurementAttributeDescriptor::Enum {
+            key: "signal",
+            variants: &["logs"],
+        };
+        const STATUS: MeasurementAttributeDescriptor = MeasurementAttributeDescriptor::Group {
+            keys: &["outcome", "error.type"],
+            values: &[Some("success"), None],
+        };
+        assert!(has_unique_measurement_keys(&[SIGNAL, STATUS]));
+        assert!(!has_unique_measurement_keys(&[OUTCOME, STATUS]));
+        assert!(!has_unique_measurement_keys(&[STATUS, SIGNAL, STATUS]));
     }
 
     /// Scenario: Attribute group tables are checked against their declared keys and value enums.

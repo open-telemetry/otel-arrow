@@ -904,6 +904,155 @@ pub fn derive_attribute_enum(input: TokenStream) -> TokenStream {
     generated.into()
 }
 
+/// Derive macro implementing `AttributeGroupEnum` for a unit-only enum whose
+/// variants each render a fixed combination of attribute values.
+///
+/// The container declares every key and the `AttributeEnum` that owns its
+/// values; each variant lists the values it renders. Keys a variant omits are
+/// not rendered. Underscores in keys become dots.
+///
+/// Example:
+/// ```ignore
+/// #[derive(Clone, Copy, AttributeGroupEnum)]
+/// #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+/// enum Status {
+///     #[attributes(outcome = "success")]
+///     Success,
+///     #[attributes(outcome = "failure", error_type = "timeout")]
+///     Timeout,
+/// }
+/// ```
+///
+/// The generated code checks at compile time that every value belongs to its
+/// key's enum and that no two variants render the same attributes.
+#[proc_macro_derive(AttributeGroupEnum, attributes(attribute_group, attributes))]
+pub fn derive_attribute_group_enum(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match build_attribute_group_enum_impl(&input) {
+        Ok(generated) => generated.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn build_attribute_group_enum_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let enum_ident = &input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "AttributeGroupEnum cannot be derived for generic enums",
+        ));
+    }
+    let Data::Enum(data) = &input.data else {
+        return Err(syn::Error::new(
+            input.span(),
+            "AttributeGroupEnum can only be derived for enums",
+        ));
+    };
+    let declared = parse_attribute_group_attr(&input.attrs)?.ok_or_else(|| {
+        syn::Error::new(
+            input.span(),
+            "AttributeGroupEnum requires #[attribute_group(key = Enum, ...)]",
+        )
+    })?;
+    let mut declared_keys = Vec::new();
+    for (key, _) in &declared {
+        if declared_keys.contains(key) {
+            return Err(syn::Error::new(
+                input.span(),
+                format!("duplicate attribute group key `{key}`"),
+            ));
+        }
+        declared_keys.push(key.clone());
+    }
+
+    let mut variant_idents = Vec::new();
+    let mut rows = Vec::new();
+    for variant in &data.variants {
+        if !matches!(variant.fields, Fields::Unit) {
+            return Err(syn::Error::new(
+                variant.span(),
+                "AttributeGroupEnum can only be derived for enums with unit variants",
+            ));
+        }
+        let mut row: Vec<Option<String>> = vec![None; declared_keys.len()];
+        let mut found = false;
+        for attr in variant
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("attributes"))
+        {
+            if found {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "a variant accepts only one #[attributes(...)]",
+                ));
+            }
+            found = true;
+            attr.parse_nested_meta(|meta| {
+                let ident = meta
+                    .path
+                    .get_ident()
+                    .ok_or_else(|| meta.error("attribute keys must be identifiers"))?;
+                let key = ident.to_string().replace('_', ".");
+                let position = declared_keys
+                    .iter()
+                    .position(|declared| *declared == key)
+                    .ok_or_else(|| {
+                        meta.error(format!("key `{key}` is not declared in #[attribute_group]"))
+                    })?;
+                if row[position].is_some() {
+                    return Err(meta.error(format!("duplicate attribute key `{key}`")));
+                }
+                let value: LitStr = meta.value()?.parse()?;
+                row[position] = Some(value.value());
+                Ok(())
+            })?;
+        }
+        if !found {
+            return Err(syn::Error::new(
+                variant.span(),
+                "each AttributeGroupEnum variant requires #[attributes(key = \"value\", ...)]",
+            ));
+        }
+        variant_idents.push(variant.ident.clone());
+        rows.push(row);
+    }
+
+    let crate_root = telemetry_crate_root();
+    let group_path = quote!(#crate_root::attributes::AttributeGroupEnum);
+    let enum_path = quote!(#crate_root::attributes::AttributeEnum);
+    let cardinality = variant_idents.len();
+    let indices = 0..cardinality;
+    let values = rows.iter().flatten().map(|value| match value {
+        Some(value) => quote!(Some(#value)),
+        None => quote!(None),
+    });
+    let value_types = declared.iter().map(|(_, ty)| ty);
+    Ok(quote! {
+        impl #group_path for #enum_ident {
+            const CARDINALITY: usize = #cardinality;
+            const KEYS: &'static [&'static str] = &[ #( #declared_keys ),* ];
+            const VALUES: &'static [Option<&'static str>] = &[ #( #values ),* ];
+            fn variant_index(self) -> usize {
+                match self {
+                    #( #enum_ident::#variant_idents => #indices, )*
+                }
+            }
+        }
+
+        const _: () = assert!(
+            #crate_root::attributes::is_valid_attribute_group(
+                <#enum_ident as #group_path>::CARDINALITY,
+                <#enum_ident as #group_path>::KEYS,
+                <#enum_ident as #group_path>::VALUES,
+                &[ #( #declared_keys ),* ],
+                &[ #( <#value_types as #enum_path>::VARIANTS ),* ],
+            ),
+            "attribute group values must belong to their declared enums and be distinct per variant"
+        );
+    })
+}
+
 /// Attribute macro that injects `#[repr(C, align(64))]` and wires up the MetricSetHandler derive
 /// and descriptor name via a container attribute.
 /// Usage:
@@ -1201,18 +1350,16 @@ pub fn attribute_set(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut s = parse_macro_input!(item as ItemStruct);
 
     let has_group = match &s.fields {
-        Fields::Named(named) => named.named.iter().any(|field| {
-            field
-                .attrs
-                .iter()
-                .any(|a| a.path().is_ident("attribute_group"))
-        }),
+        Fields::Named(named) => named
+            .named
+            .iter()
+            .any(|field| is_flatten_field(field) || option_inner_type(&field.ty).is_some()),
         _ => false,
     };
     if has_group && !args.measurement {
         return syn::Error::new(
             s.span(),
-            "#[attribute_group] fields are only supported in measurement attribute sets",
+            "#[flatten] and Option fields are only supported in measurement attribute sets",
         )
         .to_compile_error()
         .into();
@@ -1238,15 +1385,15 @@ pub fn attribute_set(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Item attribute sets implement AttributeSetHandler so future signal
     // emitters can serialize their values without depending on metric buckets.
-    // Group fields render a variable set of keys, which AttributeSetHandler's
-    // fixed field list cannot represent, so sets containing them are
-    // measurement-only and keep their field helper attributes out of the output.
+    // Flattened groups and optional fields render a variable set of keys, which
+    // AttributeSetHandler's fixed field list cannot represent, so sets containing
+    // them are measurement-only and keep their field helper attributes out of
+    // the output.
     if has_group {
         if let Fields::Named(named) = &mut s.fields {
             for field in &mut named.named {
                 field.attrs.retain(|attr| {
-                    !attr.path().is_ident("attribute_group")
-                        && !attr.path().is_ident("attribute_key")
+                    !attr.path().is_ident("flatten") && !attr.path().is_ident("attribute_key")
                 });
             }
         }
@@ -1288,7 +1435,6 @@ fn build_measurement_attribute_set_impl_for_fields(
     let mut cardinalities = Vec::new();
     let mut descriptors = Vec::new();
     let mut variant_indices = Vec::new();
-    let mut group_checks = Vec::new();
     let mut seen_keys = HashSet::new();
     for field in fields {
         if field.attrs.iter().any(|a| a.path().is_ident("compose")) {
@@ -1305,28 +1451,23 @@ fn build_measurement_attribute_set_impl_for_fields(
                 key_attr = Some(key);
             }
         }
-        let group = parse_attribute_group_attr(&field.attrs)?;
-        let keys = match &group {
-            Some(_) if key_attr.is_some() => {
-                return Err(syn::Error::new(
-                    field.span(),
-                    "#[attribute_group] fields declare their keys in the group",
-                ));
-            }
-            Some(group) => group.iter().map(|(key, _)| key.clone()).collect(),
-            None => vec![key_attr.unwrap_or_else(|| ident.to_string().replace('_', "."))],
-        };
-        for key in &keys {
-            if !seen_keys.insert(key.clone()) {
-                return Err(syn::Error::new(
-                    field.span(),
-                    format!("duplicate measurement attribute key `{key}`"),
-                ));
-            }
+        if field
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("attribute_group"))
+        {
+            return Err(syn::Error::new(
+                field.span(),
+                "declare groups with #[derive(AttributeGroupEnum)] and include them with #[flatten]",
+            ));
         }
-
-        if let Some(group) = group {
-            let value_types = group.iter().map(|(_, ty)| ty);
+        if is_flatten_field(field) {
+            if key_attr.is_some() {
+                return Err(syn::Error::new(
+                    field.span(),
+                    "#[flatten] fields take their keys from the group",
+                ));
+            }
             cardinalities.push(quote!(<#ty as #group_path>::CARDINALITY));
             descriptors.push(quote! {
                 #descriptor_path::Group {
@@ -1335,20 +1476,38 @@ fn build_measurement_attribute_set_impl_for_fields(
                 }
             });
             variant_indices.push(quote!(#group_path::variant_index(self.#ident)));
-            group_checks.push(quote! {
-                const _: () = assert!(
-                    #crate_root::attributes::is_valid_attribute_group(
-                        <#ty as #group_path>::CARDINALITY,
-                        <#ty as #group_path>::KEYS,
-                        <#ty as #group_path>::VALUES,
-                        &[ #( #keys ),* ],
-                        &[ #( <#value_types as #enum_path>::VARIANTS ),* ],
-                    ),
-                    "attribute group table does not match its #[attribute_group] declaration"
-                );
+            continue;
+        }
+
+        let key = key_attr.unwrap_or_else(|| ident.to_string().replace('_', "."));
+        if !seen_keys.insert(key.clone()) {
+            return Err(syn::Error::new(
+                field.span(),
+                format!("duplicate measurement attribute key `{key}`"),
+            ));
+        }
+        if let Some(inner) = option_inner_type(ty) {
+            let radix = quote!((1usize + <#inner as #enum_path>::CARDINALITY));
+            cardinalities.push(radix.clone());
+            descriptors.push(quote! {
+                #descriptor_path::Group {
+                    keys: &[#key],
+                    values: {
+                        const VALUES: [Option<&'static str>; #radix] =
+                            #crate_root::attributes::optional_attribute_values(
+                                <#inner as #enum_path>::VARIANTS,
+                            );
+                        &VALUES
+                    },
+                }
+            });
+            variant_indices.push(quote! {
+                match self.#ident {
+                    None => 0usize,
+                    Some(value) => 1usize + #enum_path::variant_index(value),
+                }
             });
         } else {
-            let key = &keys[0];
             cardinalities.push(quote!(<#ty as #enum_path>::CARDINALITY));
             descriptors.push(quote! {
                 #descriptor_path::Enum {
@@ -1385,11 +1544,44 @@ fn build_measurement_attribute_set_impl_for_fields(
             }
         }
 
-        #( #group_checks )*
+        const _: () = assert!(
+            #crate_root::attributes::has_unique_measurement_keys(
+                <#struct_ident as #crate_root::attributes::MeasurementAttributeSet>::DESCRIPTORS,
+            ),
+            "measurement attribute fields must render distinct keys"
+        );
     })
 }
 
-/// Parses `#[attribute_group(key = EnumType, ...)]` into wire keys and value enums.
+fn is_flatten_field(field: &syn::Field) -> bool {
+    field
+        .attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("flatten"))
+}
+
+/// Returns `T` for a field typed `Option<T>`.
+fn option_inner_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() {
+        return None;
+    }
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    match args.args.first() {
+        Some(syn::GenericArgument::Type(inner)) if args.args.len() == 1 => Some(inner),
+        _ => None,
+    }
+}
+
+/// Parses a container `#[attribute_group(key = EnumType, ...)]` into wire keys and value enums.
 fn parse_attribute_group_attr(
     attrs: &[Attribute],
 ) -> syn::Result<Option<Vec<(String, syn::Type)>>> {
@@ -1402,7 +1594,7 @@ fn parse_attribute_group_attr(
     if let Some(duplicate) = groups.next() {
         return Err(syn::Error::new(
             duplicate.span(),
-            "a field accepts only one #[attribute_group]",
+            "an enum accepts only one #[attribute_group]",
         ));
     }
     let entries = attr.parse_args_with(
@@ -1646,41 +1838,79 @@ mod tests {
         );
     }
 
-    /// Scenario: a measurement field carries two #[attribute_group] attributes.
+    /// Scenario: an attribute group enum declares two #[attribute_group] attributes.
     /// Guarantees: the duplicate is a compile error instead of being silently ignored.
     #[test]
-    fn measurement_attribute_set_rejects_duplicate_attribute_groups() {
-        let attributes: ItemStruct = syn::parse_str(
+    fn attribute_group_enum_rejects_duplicate_declarations() {
+        let input: DeriveInput = syn::parse_str(
             r#"
-            struct Attributes {
-                #[attribute_group(outcome = Outcome)]
-                #[attribute_group(error_type = ErrorType)]
-                status: OutcomeStatus,
+            #[attribute_group(outcome = Outcome)]
+            #[attribute_group(error_type = ErrorType)]
+            enum Status {
+                #[attributes(outcome = "success")]
+                Success,
             }
             "#,
         )
-        .expect("test attribute set should parse");
+        .expect("test enum should parse");
 
-        let error = build_measurement_attribute_set_impl_for_fields(
-            &attributes.ident,
-            &attributes.fields,
-            attributes.span(),
-        )
-        .expect_err("duplicate attribute groups should fail");
+        let error = build_attribute_group_enum_impl(&input)
+            .expect_err("duplicate attribute groups should fail");
         assert_eq!(
             error.to_string(),
-            "a field accepts only one #[attribute_group]"
+            "an enum accepts only one #[attribute_group]"
         );
     }
 
-    /// Scenario: a group field renders a key that another measurement field also declares.
-    /// Guarantees: keys rendered by groups participate in duplicate-key rejection.
+    /// Scenario: a group variant renders a key its enum does not declare.
+    /// Guarantees: undeclared keys are rejected instead of being silently dropped.
     #[test]
-    fn measurement_attribute_set_rejects_duplicate_group_keys() {
+    fn attribute_group_enum_rejects_undeclared_variant_keys() {
+        let input: DeriveInput = syn::parse_str(
+            r#"
+            #[attribute_group(outcome = Outcome)]
+            enum Status {
+                #[attributes(outcome = "failure", error_type = "timeout")]
+                Timeout,
+            }
+            "#,
+        )
+        .expect("test enum should parse");
+
+        let error =
+            build_attribute_group_enum_impl(&input).expect_err("undeclared keys should fail");
+        assert_eq!(
+            error.to_string(),
+            "key `error.type` is not declared in #[attribute_group]"
+        );
+    }
+
+    /// Scenario: a group variant has no #[attributes] declaration.
+    /// Guarantees: every variant must state what it renders.
+    #[test]
+    fn attribute_group_enum_requires_variant_attributes() {
+        let input: DeriveInput = syn::parse_str(
+            r#"
+            #[attribute_group(outcome = Outcome)]
+            enum Status {
+                Success,
+            }
+            "#,
+        )
+        .expect("test enum should parse");
+
+        let error = build_attribute_group_enum_impl(&input)
+            .expect_err("missing variant attributes should fail");
+        assert!(error.to_string().contains("requires #[attributes"));
+    }
+
+    /// Scenario: a measurement field still uses the removed field-level #[attribute_group].
+    /// Guarantees: the old syntax fails with a pointer to the derive and #[flatten].
+    #[test]
+    fn measurement_attribute_set_rejects_field_level_groups() {
         let attributes: ItemStruct = syn::parse_str(
             r#"
             struct Attributes {
-                outcome: Outcome,
                 #[attribute_group(outcome = Outcome, error_type = ErrorType)]
                 status: OutcomeStatus,
             }
@@ -1693,10 +1923,34 @@ mod tests {
             &attributes.fields,
             attributes.span(),
         )
-        .expect_err("duplicate group keys should fail");
+        .expect_err("field-level groups should fail");
+        assert!(error.to_string().contains("#[derive(AttributeGroupEnum)]"));
+    }
+
+    /// Scenario: an optional field and a plain field resolve to the same key.
+    /// Guarantees: optional fields participate in macro-time duplicate-key rejection.
+    #[test]
+    fn measurement_attribute_set_rejects_duplicate_optional_keys() {
+        let attributes: ItemStruct = syn::parse_str(
+            r#"
+            struct Attributes {
+                signal: SignalType,
+                #[attribute_key = "signal"]
+                other: Option<SignalType>,
+            }
+            "#,
+        )
+        .expect("test attribute set should parse");
+
+        let error = build_measurement_attribute_set_impl_for_fields(
+            &attributes.ident,
+            &attributes.fields,
+            attributes.span(),
+        )
+        .expect_err("duplicate optional keys should fail");
         assert_eq!(
             error.to_string(),
-            "duplicate measurement attribute key `outcome`"
+            "duplicate measurement attribute key `signal`"
         );
     }
 

@@ -3,9 +3,9 @@
 
 //! Reusable bounded-cardinality attributes and attribute sets for internal telemetry metrics.
 
-use crate::attributes::{AttributeEnum, AttributeGroupEnum};
+use crate::attributes::AttributeEnum;
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set};
+use otel_arrow_dfe_telemetry_macros::{AttributeEnum, AttributeGroupEnum, attribute_set};
 
 // SignalType belongs to the configuration model because it describes pipeline
 // data independently of telemetry. Implement the telemetry-specific trait here
@@ -182,29 +182,66 @@ impl ErrorType {
 
 /// Terminal outcome of an operation with an optional `error.type`.
 ///
-/// Renders `outcome` and, when present, `error.type`. Use `None` for failures
-/// or refusals that a node has not classified yet. Prefer
-/// [`OutcomeStatus::from`] an [`ErrorType`], which selects the variant that
-/// matches [`ErrorType::outcome`].
-///
-/// An error type always renders with its fixed outcome. Pairing it with the
-/// other variant, such as `Refused(Some(ErrorType::Timeout))`, is a caller bug:
-/// it fails a debug assertion, and release builds render the error type's
-/// outcome, so exported data never contains an invalid pair.
-///
-/// The pairing is checked at runtime rather than by the type because enum
-/// variant payloads cannot be restricted in Rust. Ruling it out statically
-/// would need separate refused and failure error-type enums, splitting the
-/// single taxonomy that nodes classify into and that renders as one
-/// `error.type` attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Renders `outcome` and, for classified failures and refusals, `error.type`.
+/// Each error-type variant renders the fixed outcome of the matching
+/// [`ErrorType`], so a mismatched outcome and error type cannot be
+/// constructed. Use [`OutcomeStatus::from`] an [`ErrorType`] to select it, and
+/// the `Unclassified*` variants for failures or refusals that a node has not
+/// classified yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeGroupEnum)]
+#[attribute_group(outcome = Outcome, error_type = ErrorType)]
 pub enum OutcomeStatus {
     /// The operation succeeded.
+    #[attributes(outcome = "success")]
     Success,
-    /// The operation was refused, optionally with a refused error type.
-    Refused(Option<ErrorType>),
-    /// The operation failed, optionally with a failure error type.
-    Failure(Option<ErrorType>),
+    /// The operation was refused without a classified error type.
+    #[attributes(outcome = "refused")]
+    UnclassifiedRefusal,
+    /// The operation failed without a classified error type.
+    #[attributes(outcome = "failure")]
+    UnclassifiedFailure,
+    /// See [`ErrorType::Authentication`].
+    #[attributes(outcome = "refused", error_type = "authentication")]
+    Authentication,
+    /// See [`ErrorType::Authorization`].
+    #[attributes(outcome = "refused", error_type = "authorization")]
+    Authorization,
+    /// See [`ErrorType::ResourceExhausted`].
+    #[attributes(outcome = "refused", error_type = "resource_exhausted")]
+    ResourceExhausted,
+    /// See [`ErrorType::Rejected`].
+    #[attributes(outcome = "refused", error_type = "rejected")]
+    Rejected,
+    /// See [`ErrorType::Encoding`].
+    #[attributes(outcome = "failure", error_type = "encoding")]
+    Encoding,
+    /// See [`ErrorType::Decoding`].
+    #[attributes(outcome = "failure", error_type = "decoding")]
+    Decoding,
+    /// See [`ErrorType::Timeout`].
+    #[attributes(outcome = "failure", error_type = "timeout")]
+    Timeout,
+    /// See [`ErrorType::Unavailable`].
+    #[attributes(outcome = "failure", error_type = "unavailable")]
+    Unavailable,
+    /// See [`ErrorType::Transport`].
+    #[attributes(outcome = "failure", error_type = "transport")]
+    Transport,
+    /// See [`ErrorType::ServerError`].
+    #[attributes(outcome = "failure", error_type = "server_error")]
+    ServerError,
+    /// See [`ErrorType::Configuration`].
+    #[attributes(outcome = "failure", error_type = "configuration")]
+    Configuration,
+    /// See [`ErrorType::Io`].
+    #[attributes(outcome = "failure", error_type = "io")]
+    Io,
+    /// See [`ErrorType::Internal`].
+    #[attributes(outcome = "failure", error_type = "internal")]
+    Internal,
+    /// See [`ErrorType::Other`].
+    #[attributes(outcome = "failure", error_type = "_OTHER")]
+    Other,
 }
 
 impl OutcomeStatus {
@@ -213,132 +250,56 @@ impl OutcomeStatus {
     pub const fn outcome(self) -> Outcome {
         match self {
             Self::Success => Outcome::Success,
-            Self::Refused(None) => Outcome::Refused,
-            Self::Failure(None) => Outcome::Failure,
-            Self::Refused(Some(error_type)) | Self::Failure(Some(error_type)) => {
-                self.checked_error_outcome(error_type)
-            }
+            Self::UnclassifiedRefusal => Outcome::Refused,
+            Self::UnclassifiedFailure => Outcome::Failure,
+            _ => match self.error_type() {
+                Some(error_type) => error_type.outcome(),
+                None => Outcome::Failure,
+            },
         }
-    }
-
-    /// Returns `error_type`'s fixed outcome, which wins over a mismatched variant.
-    const fn checked_error_outcome(self, error_type: ErrorType) -> Outcome {
-        let outcome = error_type.outcome();
-        debug_assert!(
-            matches!(
-                (self, outcome),
-                (Self::Refused(_), Outcome::Refused) | (Self::Failure(_), Outcome::Failure)
-            ),
-            "error type paired with a mismatched outcome"
-        );
-        outcome
     }
 
     /// Returns the error type, if any.
     #[must_use]
     pub const fn error_type(self) -> Option<ErrorType> {
-        match self {
-            Self::Success => None,
-            Self::Refused(error_type) | Self::Failure(error_type) => error_type,
-        }
+        Some(match self {
+            Self::Success | Self::UnclassifiedRefusal | Self::UnclassifiedFailure => return None,
+            Self::Authentication => ErrorType::Authentication,
+            Self::Authorization => ErrorType::Authorization,
+            Self::ResourceExhausted => ErrorType::ResourceExhausted,
+            Self::Rejected => ErrorType::Rejected,
+            Self::Encoding => ErrorType::Encoding,
+            Self::Decoding => ErrorType::Decoding,
+            Self::Timeout => ErrorType::Timeout,
+            Self::Unavailable => ErrorType::Unavailable,
+            Self::Transport => ErrorType::Transport,
+            Self::ServerError => ErrorType::ServerError,
+            Self::Configuration => ErrorType::Configuration,
+            Self::Io => ErrorType::Io,
+            Self::Internal => ErrorType::Internal,
+            Self::Other => ErrorType::Other,
+        })
     }
 }
 
 impl From<ErrorType> for OutcomeStatus {
     fn from(error_type: ErrorType) -> Self {
-        if matches!(error_type.outcome(), Outcome::Refused) {
-            Self::Refused(Some(error_type))
-        } else {
-            Self::Failure(Some(error_type))
+        match error_type {
+            ErrorType::Authentication => Self::Authentication,
+            ErrorType::Authorization => Self::Authorization,
+            ErrorType::ResourceExhausted => Self::ResourceExhausted,
+            ErrorType::Rejected => Self::Rejected,
+            ErrorType::Encoding => Self::Encoding,
+            ErrorType::Decoding => Self::Decoding,
+            ErrorType::Timeout => Self::Timeout,
+            ErrorType::Unavailable => Self::Unavailable,
+            ErrorType::Transport => Self::Transport,
+            ErrorType::ServerError => Self::ServerError,
+            ErrorType::Configuration => Self::Configuration,
+            ErrorType::Io => Self::Io,
+            ErrorType::Internal => Self::Internal,
+            ErrorType::Other => Self::Other,
         }
-    }
-}
-
-const UNCLASSIFIED_STATUSES: usize = 3;
-const OUTCOME_STATUS_CARDINALITY: usize =
-    UNCLASSIFIED_STATUSES + <ErrorType as AttributeEnum>::CARDINALITY;
-
-const fn outcome_value(outcome: Outcome) -> Option<&'static str> {
-    Some(<Outcome as AttributeEnum>::VARIANTS[outcome as usize])
-}
-
-const OUTCOME_STATUS_VALUES: [Option<&str>; OUTCOME_STATUS_CARDINALITY * 2] = {
-    let mut values = [None; OUTCOME_STATUS_CARDINALITY * 2];
-    values[0] = outcome_value(Outcome::Success);
-    values[2] = outcome_value(Outcome::Refused);
-    values[4] = outcome_value(Outcome::Failure);
-    let mut index = 0;
-    while index < ErrorType::ALL.len() {
-        let row = (UNCLASSIFIED_STATUSES + index) * 2;
-        values[row] = outcome_value(ErrorType::ALL[index].outcome());
-        values[row + 1] = Some(<ErrorType as AttributeEnum>::VARIANTS[index]);
-        index += 1;
-    }
-    values
-};
-
-impl AttributeGroupEnum for OutcomeStatus {
-    const CARDINALITY: usize = OUTCOME_STATUS_CARDINALITY;
-    const KEYS: &'static [&'static str] = &["outcome", "error.type"];
-    const VALUES: &'static [Option<&'static str>] = &OUTCOME_STATUS_VALUES;
-
-    fn variant_index(self) -> usize {
-        match self {
-            Self::Success => 0,
-            Self::Refused(None) => 1,
-            Self::Failure(None) => 2,
-            Self::Refused(Some(error_type)) | Self::Failure(Some(error_type)) => {
-                let _ = self.checked_error_outcome(error_type);
-                UNCLASSIFIED_STATUSES + error_type as usize
-            }
-        }
-    }
-}
-
-const OPTIONAL_ERROR_TYPE_CARDINALITY: usize = 1 + <ErrorType as AttributeEnum>::CARDINALITY;
-
-const OPTIONAL_ERROR_TYPE_VALUES: [Option<&str>; OPTIONAL_ERROR_TYPE_CARDINALITY] = {
-    let mut values = [None; OPTIONAL_ERROR_TYPE_CARDINALITY];
-    let mut index = 0;
-    while index < ErrorType::ALL.len() {
-        values[1 + index] = Some(<ErrorType as AttributeEnum>::VARIANTS[index]);
-        index += 1;
-    }
-    values
-};
-
-/// `error.type` that is absent for `None`.
-impl AttributeGroupEnum for Option<ErrorType> {
-    const CARDINALITY: usize = OPTIONAL_ERROR_TYPE_CARDINALITY;
-    const KEYS: &'static [&'static str] = &["error.type"];
-    const VALUES: &'static [Option<&'static str>] = &OPTIONAL_ERROR_TYPE_VALUES;
-
-    fn variant_index(self) -> usize {
-        self.map_or(0, |error_type| 1 + error_type as usize)
-    }
-}
-
-const OPTIONAL_SIGNAL_CARDINALITY: usize = 1 + <SignalType as AttributeEnum>::CARDINALITY;
-
-const OPTIONAL_SIGNAL_VALUES: [Option<&str>; OPTIONAL_SIGNAL_CARDINALITY] = {
-    let mut values = [None; OPTIONAL_SIGNAL_CARDINALITY];
-    let mut index = 0;
-    while index < <SignalType as AttributeEnum>::CARDINALITY {
-        values[1 + index] = Some(<SignalType as AttributeEnum>::VARIANTS[index]);
-        index += 1;
-    }
-    values
-};
-
-/// `signal` that is absent for `None`, such as work refused before the
-/// receiver identified its signal.
-impl AttributeGroupEnum for Option<SignalType> {
-    const CARDINALITY: usize = OPTIONAL_SIGNAL_CARDINALITY;
-    const KEYS: &'static [&'static str] = &["signal"];
-    const VALUES: &'static [Option<&'static str>] = &OPTIONAL_SIGNAL_VALUES;
-
-    fn variant_index(self) -> usize {
-        self.map_or(0, |signal| 1 + AttributeEnum::variant_index(signal))
     }
 }
 
@@ -349,7 +310,7 @@ pub struct SignalStatusAttributes {
     /// Pipeline signal associated with the metric recording.
     pub signal: SignalType,
     /// Terminal outcome and, when classified, the error type of a failed or refused operation.
-    #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+    #[flatten]
     pub status: OutcomeStatus,
 }
 
@@ -359,10 +320,9 @@ pub struct SignalStatusAttributes {
 #[derive(Debug, Clone, Copy)]
 pub struct OptionalSignalStatusAttributes {
     /// Pipeline signal, when the component identified it.
-    #[attribute_group(signal = SignalType)]
     pub signal: Option<SignalType>,
     /// Terminal outcome and, when classified, the error type of a failed or refused operation.
-    #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+    #[flatten]
     pub status: OutcomeStatus,
 }
 
@@ -371,7 +331,7 @@ pub struct OptionalSignalStatusAttributes {
 #[derive(Debug, Clone, Copy)]
 pub struct StatusAttributes {
     /// Terminal outcome and, when classified, the error type of a failed or refused operation.
-    #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+    #[flatten]
     pub status: OutcomeStatus,
 }
 
@@ -380,7 +340,6 @@ pub struct StatusAttributes {
 #[derive(Debug, Clone, Copy)]
 pub struct ErrorTypeAttributes {
     /// Error type of a classified failed or refused operation; absent otherwise.
-    #[attribute_group(error_type = ErrorType)]
     pub error_type: Option<ErrorType>,
 }
 
@@ -445,13 +404,19 @@ mod tests {
     }
 
     /// Scenario: Every outcome status, with and without an error type, is rendered as signal-attributed measurement attributes.
-    /// Guarantees: Success and unclassified statuses omit error.type, each error type renders its fixed outcome, and every status has a distinct in-range bucket.
+    /// Guarantees: Success and unclassified statuses omit error.type, each error type maps to one status that renders and reports its fixed outcome, and every status has a distinct in-range bucket.
     #[test]
     fn outcome_status_renders_fixed_outcome_and_optional_error_type() {
         let mut statuses = vec![
             (OutcomeStatus::Success, vec![("outcome", "success")]),
-            (OutcomeStatus::Refused(None), vec![("outcome", "refused")]),
-            (OutcomeStatus::Failure(None), vec![("outcome", "failure")]),
+            (
+                OutcomeStatus::UnclassifiedRefusal,
+                vec![("outcome", "refused")],
+            ),
+            (
+                OutcomeStatus::UnclassifiedFailure,
+                vec![("outcome", "failure")],
+            ),
         ];
         for error_type in ErrorType::ALL {
             let outcome = if matches!(error_type.outcome(), Outcome::Refused) {
@@ -459,8 +424,11 @@ mod tests {
             } else {
                 "failure"
             };
+            let status = OutcomeStatus::from(error_type);
+            assert_eq!(status.error_type(), Some(error_type));
+            assert_eq!(status.outcome(), error_type.outcome());
             statuses.push((
-                OutcomeStatus::from(error_type),
+                status,
                 vec![("outcome", outcome), ("error.type", error_type.as_str())],
             ));
         }
@@ -496,15 +464,6 @@ mod tests {
                 [("error.type", error_type.as_str())]
             );
         }
-    }
-
-    /// Scenario: A caller pairs a failure error type with the refused variant.
-    /// Guarantees: Debug builds reject the mismatched pair before it can render.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "mismatched outcome")]
-    fn mismatched_outcome_status_fails_debug_assertion() {
-        let _ = OutcomeStatus::Refused(Some(ErrorType::Timeout)).outcome();
     }
 
     /// Scenario: The declaration-order list of error types is compared with the derived enum ordinals.
