@@ -201,14 +201,37 @@ impl OtlpGrpcExporterMetrics {
 mod tests {
     use super::*;
     use futures::future::poll_fn;
+    use otel_arrow_dfe_config::policy::DistributionTier;
     use otel_arrow_dfe_engine::Interests;
-    use otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests;
+    use otel_arrow_dfe_engine::testing::{
+        test_pipeline_ctx_with_interests,
+        test_pipeline_ctx_with_interests_and_duration_distribution,
+    };
     use otel_arrow_dfe_otap::http_client_auth::test_support::MockHttpClientAuthProvider;
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
 
     fn new_metrics() -> OtlpGrpcExporterMetrics {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
         OtlpGrpcExporterMetrics::register(&pipeline_ctx, None)
+    }
+
+    /// Scenario: an OTLP gRPC exporter with an auth provider registers every optional metric set,
+    /// at each duration level.
+    /// Guarantees: no two of its metric sets have a metric in common, because registering a
+    /// duplicate panics.
+    #[test]
+    fn optional_metric_sets_are_not_duplicates() {
+        for tier in [
+            DistributionTier::Basic,
+            DistributionTier::Normal,
+            DistributionTier::Detailed,
+        ] {
+            let (pipeline_ctx, _) =
+                test_pipeline_ctx_with_interests_and_duration_distribution(Interests::all(), tier);
+            let auth = MockHttpClientAuthProvider::new(http::header::AUTHORIZATION, Vec::new());
+            let metrics = OtlpGrpcExporterMetrics::register(&pipeline_ctx, Some(&auth));
+            assert!(metrics.auth.is_some());
+        }
     }
 
     /// Scenario: a bound auth provider becomes ready and is then invalidated

@@ -88,9 +88,9 @@ queries:
             SELECT
               * REPLACE (
               CASE
-                WHEN metric_name = 'items' AND "metric_attributes.otel_scope_name" = 'node.input' THEN 'logs'
-                WHEN metric_name = 'items' AND "metric_attributes.otel_scope_name" = 'node.output' THEN 'logs_produced'
-                WHEN metric_name = 'size' AND "metric_attributes.otel_scope_name" = 'node.output' THEN 'logs_bytes_produced'
+                WHEN metric_name = 'node_input_items' THEN 'logs'
+                WHEN metric_name = 'node_output_items' THEN 'logs_produced'
+                WHEN metric_name = 'node_output_size_bytes' THEN 'logs_bytes_produced'
                 ELSE metric_name
               END AS metric_name
             ),
@@ -103,18 +103,19 @@ queries:
               'bytes_sent',
               'sent',
               'late_batches',
-              'items',
-              'size'
+              'node_input_items',
+              'node_output_items',
+              'node_output_size_bytes'
             ) AND (
-              metric_name NOT IN ('items', 'size')
+              metric_name NOT IN ('node_input_items', 'node_output_items', 'node_output_size_bytes')
               OR (
-                "metric_attributes.otel_scope_name" = 'node.input'
+                metric_name = 'node_input_items'
                 AND "metric_attributes.otel_scope_node_id" = 'perf'
                 AND "metric_attributes.signal" = 'logs'
                 AND "metric_attributes.outcome" = 'success'
               )
               OR (
-                "metric_attributes.otel_scope_name" = 'node.output'
+                metric_name IN ('node_output_items', 'node_output_size_bytes')
                 AND "metric_attributes.signal" = 'logs'
                 AND "metric_attributes.component_name" = 'load-generator'
                 AND "metric_attributes.outcome" = 'success'

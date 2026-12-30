@@ -35,6 +35,13 @@ For the operator guide to live pipeline mutation, see
 ### Health and status
 
 - `GET /api/v1/status`
+- `GET /api/v1/entities`: every entity of the engine as newline-delimited JSON
+  (`application/x-ndjson`), one object per line with its `type`, `uid`,
+  `attributes` and `relationships`. Lines are approximately in creation order,
+  and the target of every relationship is listed too. An entity stays listed
+  while its last metrics wait to be exported. User-configured (`custom`) node
+  attributes are not included, because they belong to the node's metric scope
+  and not to the entity.
 - `GET /api/v1/livez`
 - `GET /api/v1/readyz`
 - `GET /api/v1/groups/status`
@@ -124,7 +131,7 @@ guidance, see [`docs/admin/architecture.md`](../../docs/admin/architecture.md).
   and `POST /api/v1/groups/shutdown` with stricter access controls than
   read-only endpoints.
 - [x] Apply the same hardened response headers to API endpoints
-  (`/api/v1/status`, `/api/v1/livez`, `/api/v1/readyz`,
+  (`/api/v1/status`, `/api/v1/entities`, `/api/v1/livez`, `/api/v1/readyz`,
   `/api/v1/telemetry/*`, `/api/v1/metrics`), not only UI/static.
 - [ ] Harden CSP further by removing `style-src 'unsafe-inline'` (move toward
   nonce/hash-based style policies).

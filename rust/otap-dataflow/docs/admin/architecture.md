@@ -78,6 +78,7 @@ Main consumed metric-set families:
 - `engine`
 - `pipeline`
 - `tokio.runtime`
+- `channel`
 - `channel.sender`
 - `channel.receiver`
 - `exporter.topic`

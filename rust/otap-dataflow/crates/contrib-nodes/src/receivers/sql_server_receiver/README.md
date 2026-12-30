@@ -574,7 +574,7 @@ guarantee reproduction of changed or deleted rows.
 
 Hard memory pressure pauses new queries, not retained-page retries on their
 existing backoff. A matching ACK releases the encoded payload before checkpoint
-I/O and clears `retained.bytes` in scope `receiver.database`. New queries still
+I/O and clears `retained.bytes` in metric set `receiver.database`. New queries still
 wait for successful checkpoint completion and memory admission.
 
 Checkpoint ownership does not detect equivalent queries under different source
@@ -912,9 +912,9 @@ are required for its deterministic tests.
 ## Telemetry
 
 SQL Server uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
-`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
-`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
-checkpoint, and operational diagnostics.
+`attempts{outcome}` in metric set `receiver.pulled`, policy-controlled
+`duration` in metric set `receiver.processing`, and database-specific lifecycle,
+feedback, checkpoint, and operational diagnostics.
 
 Collection succeeds after query validation and encoding, including empty
 results, before downstream handoff. ACK/NACK and checkpoint outcomes remain

@@ -592,7 +592,7 @@ The following tables list the telemetry emitted by this receiver.
 
 ### Operational Metrics
 
-| Scope | Instrument | Unit | Attributes | Meaning |
+| Metric set | Instrument | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
 | `receiver.user_events` | `received.samples` | `{item}` | None | Perf samples drained from kernel/perf and dequeued from the adapter pending queue. |
 | `receiver.user_events` | `forwarded.samples` | `{item}` | None | Log records successfully forwarded downstream. |
@@ -604,7 +604,7 @@ The following tables list the telemetry emitted by this receiver.
 
 ### Drop Metrics
 
-| Scope | Instrument | Unit | Attributes | Meaning |
+| Metric set | Instrument | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
 | `receiver.user_events.drops` | `samples` | `{item}` | `reason` | Records dropped by the receiver, partitioned by drop reason. Values: `memory_pressure` (dropped due to memory limiter shedding), `no_subscription` (unmatched tracepoint subscription index), `pending_overflow` (adapter queue capacity overflow before queue admission), `send_error` (downstream channel send failure). |
 

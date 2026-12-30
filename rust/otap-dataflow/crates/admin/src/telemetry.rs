@@ -320,6 +320,8 @@ impl AggregateQuery {
 struct AggregateGroup {
     /// Metric set name (descriptor name)
     name: String,
+    /// Type of the entities the metric set belongs to, which is its Prometheus scope name.
+    entity_type: &'static str,
     /// Metric field descriptors merged across all descriptors sharing this scope name.
     fields: Vec<MetricsField>,
     /// Selected attributes for this group
@@ -631,6 +633,7 @@ where
     C: FnOnce(Vec<AggregateGroup>) -> Result<T, String>,
 {
     struct AggregateAccumulator {
+        entity_type: &'static str,
         attributes: HashMap<String, AttributeValue>,
         metrics: HashMap<String, MetricValue>,
         fields: BTreeMap<&'static str, MetricsField>,
@@ -688,6 +691,8 @@ where
                     }
                 }
                 v.insert(AggregateAccumulator {
+                    // A metric set is only registered for entities of one type.
+                    entity_type: attributes.schema_name(),
                     attributes: attrs_map,
                     metrics: HashMap::new(),
                     fields: BTreeMap::new(),
@@ -743,6 +748,7 @@ where
         for ((set_name, _), acc) in agg {
             groups.push(AggregateGroup {
                 name: set_name,
+                entity_type: acc.entity_type,
                 fields: acc.fields.into_values().collect(),
                 attributes: acc.attributes,
                 metrics: acc.metrics,
@@ -1138,12 +1144,14 @@ fn agg_line_protocol_text(groups: &[AggregateGroup], timestamp_millis: Option<i6
 /// Collects a single scalar metric sample into the grouped buffer.
 fn collect_scalar_metric(
     groups: &mut PromGroupedMetrics,
+    metric_set_name: &str,
     field: &MetricsField,
     value: &MetricValue,
     base_labels: &str,
     ts_suffix: &str,
 ) {
-    let metric_name = build_prom_metric_name(field.name, field.unit, field.instrument);
+    let metric_name =
+        build_prom_metric_name(metric_set_name, field.name, field.unit, field.instrument);
 
     let group = groups.get_or_insert(&metric_name, || {
         let prom_type = match field.instrument {
@@ -1192,6 +1200,7 @@ fn collect_scalar_metric(
 /// the summary statistics only.
 fn collect_distribution_metric(
     groups: &mut PromGroupedMetrics,
+    metric_set_name: &str,
     field: &MetricsField,
     distribution: &DistributionValue,
     base_labels: &str,
@@ -1201,7 +1210,8 @@ fn collect_distribution_metric(
     if count == 0 {
         return;
     }
-    let base_metric_name = build_prom_metric_name(field.name, field.unit, Instrument::Gauge);
+    let base_metric_name =
+        build_prom_metric_name(metric_set_name, field.name, field.unit, Instrument::Gauge);
     let brief = if field.brief.is_empty() {
         None
     } else {
@@ -1331,11 +1341,9 @@ pub(crate) fn render_target_info(
 /// iteration order, while skipping reserved `otel_scope_*` identity labels.
 fn format_agg_prometheus_labels(group: &AggregateGroup) -> String {
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
-    // `otel_scope_version` is omitted because `MetricsDescriptor` does not
-    // carry a version (per OTel->Prometheus spec: emit only non-empty labels).
-    if !group.name.is_empty() {
-        let _ = labels.insert("otel_scope_name".to_string(), group.name.clone());
-    }
+    // `otel_scope_version` is omitted because entities do not have a
+    // version (per OTel->Prometheus spec: emit only non-empty labels).
+    let _ = labels.insert("otel_scope_name".to_string(), group.entity_type.to_string());
     for (k, v) in sanitize_and_merge_label_pairs(
         group
             .attributes
@@ -1407,8 +1415,12 @@ fn collect_agg_prometheus_metrics(
             if let Some(value) = g.metrics.get(field.name) {
                 match value {
                     MetricValue::U64(_) | MetricValue::F64(_) => {
-                        let metric_name =
-                            build_prom_metric_name(field.name, field.unit, field.instrument);
+                        let metric_name = build_prom_metric_name(
+                            &g.name,
+                            field.name,
+                            field.unit,
+                            field.instrument,
+                        );
                         record_exported_prom_series(
                             &mut seen_series,
                             metric_name,
@@ -1418,6 +1430,7 @@ fn collect_agg_prometheus_metrics(
                         )?;
                         collect_scalar_metric(
                             &mut prom_groups,
+                            &g.name,
                             field,
                             value,
                             &base_labels,
@@ -1428,8 +1441,12 @@ fn collect_agg_prometheus_metrics(
                         if d.is_empty() {
                             continue;
                         }
-                        let base_metric_name =
-                            build_prom_metric_name(field.name, field.unit, Instrument::Gauge);
+                        let base_metric_name = build_prom_metric_name(
+                            &g.name,
+                            field.name,
+                            field.unit,
+                            Instrument::Gauge,
+                        );
                         for suffix in ["_min", "_max", "_sum", "_count"] {
                             record_exported_prom_series(
                                 &mut seen_series,
@@ -1441,6 +1458,7 @@ fn collect_agg_prometheus_metrics(
                         }
                         collect_distribution_metric(
                             &mut prom_groups,
+                            &g.name,
                             field,
                             d,
                             &base_labels,
@@ -1842,7 +1860,7 @@ fn format_prometheus_text(
         // Scope and item attributes may sanitize to the same Prometheus
         // label. Merge them before rendering to preserve both values.
         let mut base_labels = String::new();
-        let merged = merge_prometheus_metric_labels(descriptor, attributes, item_attributes);
+        let merged = merge_prometheus_metric_labels(attributes, item_attributes);
         for (key, value) in &merged {
             if !base_labels.is_empty() {
                 base_labels.push(',');
@@ -1858,10 +1876,24 @@ fn format_prometheus_text(
         for (field, value) in metrics_iter {
             match value {
                 MetricValue::U64(_) | MetricValue::F64(_) => {
-                    collect_scalar_metric(&mut groups, field, value, &base_labels, &ts_suffix);
+                    collect_scalar_metric(
+                        &mut groups,
+                        descriptor.name,
+                        field,
+                        value,
+                        &base_labels,
+                        &ts_suffix,
+                    );
                 }
                 MetricValue::Distribution(d) => {
-                    collect_distribution_metric(&mut groups, field, d, &base_labels, &ts_suffix);
+                    collect_distribution_metric(
+                        &mut groups,
+                        descriptor.name,
+                        field,
+                        d,
+                        &base_labels,
+                        &ts_suffix,
+                    );
                 }
             }
         }
@@ -1890,19 +1922,14 @@ fn format_prometheus_text(
 /// concatenated with `;`, ordered by their original keys.
 /// See <https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-attributes>.
 fn merge_prometheus_metric_labels(
-    descriptor: &MetricsDescriptor,
     scope_attributes: &dyn AttributeSetHandler,
     item_attributes: &[(&str, &str)],
 ) -> HashMap<String, String> {
-    let mut entries = Vec::new();
-
-    if !descriptor.name.is_empty() {
-        entries.push((
-            "otel_scope_name".to_string(),
-            "otel_scope_name".to_string(),
-            descriptor.name.to_string(),
-        ));
-    }
+    let mut entries = vec![(
+        "otel_scope_name".to_string(),
+        "otel_scope_name".to_string(),
+        scope_attributes.schema_name().to_string(),
+    )];
 
     for (key, value) in scope_attributes.iter_attributes() {
         let label_key = format!("otel_scope_{}", sanitize_prom_label_key(key));
@@ -1987,9 +2014,9 @@ fn escape_lp_field_key(s: &str) -> String {
     escape_lp_tag_key(s)
 }
 
-fn sanitize_prom_metric_name(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for (i, ch) in s.chars().enumerate() {
+fn sanitize_prom_metric_name(name: impl Iterator<Item = char>) -> String {
+    let mut out = String::with_capacity(name.size_hint().0);
+    for (i, ch) in name.enumerate() {
         let ok = matches!(ch, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | ':');
         if ok && !(i == 0 && ch.is_ascii_digit()) {
             out.push(ch);
@@ -2206,13 +2233,23 @@ static COMPOUND_RATE_CACHE: &[(&str, &str, &str)] = rate_entries![
 
 /// Builds a Prometheus metric name with proper unit and type suffixes per OTel spec.
 ///
-/// Ordering for counters is `<base>_<unit>_total` per the spec. If `base_name`
-/// itself already ends in `_total`, the suffix is temporarily stripped so the
-/// unit can be inserted between the base and `_total` (otherwise a counter
-/// named `errors_total` with unit `By` would render as
+/// Ordering for counters is `<base>_<unit>_total` per the spec, where `<base>` is
+/// `<metric_set>_<field>`, as in OTLP. If the field name already ends in `_total`,
+/// the suffix is temporarily stripped so the unit can be inserted between the
+/// base and `_total` (otherwise a counter named `errors_total` with unit `By` would render as
 /// `errors_total_bytes_total`).
-fn build_prom_metric_name(base_name: &str, unit: &str, instrument: Instrument) -> String {
-    let mut name = sanitize_prom_metric_name(base_name);
+fn build_prom_metric_name(
+    metric_set_name: &str,
+    field_name: &str,
+    unit: &str,
+    instrument: Instrument,
+) -> String {
+    let mut name = sanitize_prom_metric_name(
+        metric_set_name
+            .chars()
+            .chain(std::iter::once('.'))
+            .chain(field_name.chars()),
+    );
     let is_counter = matches!(instrument, Instrument::Counter);
 
     // For counters, strip any existing `_total` suffix so the unit suffix is
@@ -2274,7 +2311,9 @@ fn has_total_suffix(name: &str) -> bool {
         && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"total")
 }
 
-fn sanitize_prom_label_key(s: &str) -> String {
+/// Returns the Prometheus label name that an attribute key is exported as.
+#[must_use]
+pub fn sanitize_prom_label_key(s: &str) -> String {
     // Sanitize each char and collapse runs of `_` inline
     // (per OTel spec sec.Metric Attributes). No intermediate allocation.
     let mut out = String::with_capacity(s.len());
@@ -2893,6 +2932,7 @@ mod tests {
     use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_config::observed_state::ObservedStateSettings;
     use otel_arrow_dfe_engine::memory_limiter::MemoryPressureState;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
     use otel_arrow_dfe_state::store::ObservedStateStore;
     use otel_arrow_dfe_telemetry::attributes::{AttributeSetHandler, AttributeValue};
     use otel_arrow_dfe_telemetry::descriptor::{
@@ -2901,6 +2941,8 @@ mod tests {
     };
     use otel_arrow_dfe_telemetry::instrument::{Gauge, HistogramDetailed, HistogramNormal};
     use otel_arrow_dfe_telemetry::metrics::MetricSetHandler;
+    use otel_arrow_dfe_telemetry::metrics::otlp::MetricsOtlpEncoder;
+    use prost::Message as _;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -3091,6 +3133,7 @@ mod tests {
         let mut groups = [
             AggregateGroup {
                 name: "zebra_metrics".to_string(),
+                entity_type: "test_entity",
                 fields: TEST_METRICS_DESCRIPTOR.metrics.to_vec(),
                 attributes: HashMap::new(),
                 metrics: {
@@ -3101,6 +3144,7 @@ mod tests {
             },
             AggregateGroup {
                 name: "alpha_metrics".to_string(),
+                entity_type: "test_entity",
                 fields: TEST_METRICS_DESCRIPTOR_2.metrics.to_vec(),
                 attributes: HashMap::new(),
                 metrics: {
@@ -3112,6 +3156,7 @@ mod tests {
             },
             AggregateGroup {
                 name: "alpha_metrics".to_string(),
+                entity_type: "test_entity",
                 fields: TEST_METRICS_DESCRIPTOR.metrics.to_vec(),
                 attributes: HashMap::new(),
                 metrics: {
@@ -3426,6 +3471,7 @@ mod tests {
     fn test_agg_prometheus_mmsc_metrics() {
         let groups = vec![AggregateGroup {
             name: "latency_metrics".to_string(),
+            entity_type: "test_entity",
             fields: MMSC_METRICS_DESCRIPTOR.metrics.to_vec(),
             attributes: HashMap::new(),
             metrics: {
@@ -3448,35 +3494,51 @@ mod tests {
 
         // Each sub-metric should have its own HELP and TYPE.
         // Unit `ms` adds the `_milliseconds` suffix per OTel->Prometheus spec.
-        assert!(output.contains("# HELP request_duration_milliseconds_min Request duration\n"));
-        assert!(output.contains("# TYPE request_duration_milliseconds_min gauge\n"));
         assert!(output.contains(
-            "request_duration_milliseconds_min{otel_scope_name=\"latency_metrics\"} 1.5 1000\n"
+            "# HELP latency_metrics_request_duration_milliseconds_min Request duration\n"
+        ));
+        assert!(
+            output.contains("# TYPE latency_metrics_request_duration_milliseconds_min gauge\n")
+        );
+        assert!(output.contains(
+            "latency_metrics_request_duration_milliseconds_min{otel_scope_name=\"test_entity\"} 1.5 1000\n"
         ));
 
-        assert!(output.contains("# HELP request_duration_milliseconds_max Request duration\n"));
-        assert!(output.contains("# TYPE request_duration_milliseconds_max gauge\n"));
         assert!(output.contains(
-            "request_duration_milliseconds_max{otel_scope_name=\"latency_metrics\"} 100 1000\n"
+            "# HELP latency_metrics_request_duration_milliseconds_max Request duration\n"
+        ));
+        assert!(
+            output.contains("# TYPE latency_metrics_request_duration_milliseconds_max gauge\n")
+        );
+        assert!(output.contains(
+            "latency_metrics_request_duration_milliseconds_max{otel_scope_name=\"test_entity\"} 100 1000\n"
         ));
 
-        assert!(output.contains("# HELP request_duration_milliseconds_sum Request duration\n"));
-        assert!(output.contains("# TYPE request_duration_milliseconds_sum counter\n"));
         assert!(output.contains(
-            "request_duration_milliseconds_sum{otel_scope_name=\"latency_metrics\"} 250.5 1000\n"
+            "# HELP latency_metrics_request_duration_milliseconds_sum Request duration\n"
+        ));
+        assert!(
+            output.contains("# TYPE latency_metrics_request_duration_milliseconds_sum counter\n")
+        );
+        assert!(output.contains(
+            "latency_metrics_request_duration_milliseconds_sum{otel_scope_name=\"test_entity\"} 250.5 1000\n"
         ));
 
-        assert!(output.contains("# HELP request_duration_milliseconds_count Request duration\n"));
-        assert!(output.contains("# TYPE request_duration_milliseconds_count counter\n"));
         assert!(output.contains(
-            "request_duration_milliseconds_count{otel_scope_name=\"latency_metrics\"} 10 1000\n"
+            "# HELP latency_metrics_request_duration_milliseconds_count Request duration\n"
+        ));
+        assert!(
+            output.contains("# TYPE latency_metrics_request_duration_milliseconds_count counter\n")
+        );
+        assert!(output.contains(
+            "latency_metrics_request_duration_milliseconds_count{otel_scope_name=\"test_entity\"} 10 1000\n"
         ));
 
         // Should NOT contain the base metric name without suffix
-        assert!(!output.contains("# TYPE request_duration gauge"));
-        assert!(!output.contains("# TYPE request_duration counter"));
-        assert!(!output.contains("# TYPE request_duration summary"));
-        assert!(!output.contains("# TYPE request_duration histogram"));
+        assert!(!output.contains("# TYPE latency_metrics_request_duration gauge"));
+        assert!(!output.contains("# TYPE latency_metrics_request_duration counter"));
+        assert!(!output.contains("# TYPE latency_metrics_request_duration summary"));
+        assert!(!output.contains("# TYPE latency_metrics_request_duration histogram"));
     }
 
     /// Ensures line-protocol rendering outputs all MMSC sub-fields for a metric.
@@ -3484,6 +3546,7 @@ mod tests {
     fn test_agg_line_protocol_mmsc_metrics() {
         let groups = vec![AggregateGroup {
             name: "latency_metrics".to_string(),
+            entity_type: "test_entity",
             fields: MMSC_METRICS_DESCRIPTOR.metrics.to_vec(),
             attributes: HashMap::new(),
             metrics: {
@@ -3682,62 +3745,62 @@ mod tests {
                 .expect("shared-scope aggregate prometheus output should succeed");
             assert!(
                 prom.contains(
-                    "# HELP failures_total Send failures\n# TYPE failures_total counter\n"
+                    "# HELP channel_sender_failures_total Send failures\n# TYPE channel_sender_failures_total counter\n"
                 ),
-                "missing failures_total metadata in:\n{prom}"
+                "missing channel_sender_failures_total metadata in:\n{prom}"
             );
             assert!(
                 prom.contains(
-                    "# HELP messages_total Control messages sent through the channel\n# TYPE messages_total counter\n"
+                    "# HELP channel_sender_messages_total Control messages sent through the channel\n# TYPE channel_sender_messages_total counter\n"
                 ),
-                "missing messages_total metadata in:\n{prom}"
+                "missing channel_sender_messages_total metadata in:\n{prom}"
             );
             assert!(
                 prom.contains(
-                    "# HELP queue_size_bytes Bytes queued for send\n# UNIT queue_size_bytes bytes\n# TYPE queue_size_bytes gauge\n"
+                    "# HELP channel_sender_queue_size_bytes Bytes queued for send\n# UNIT channel_sender_queue_size_bytes bytes\n# TYPE channel_sender_queue_size_bytes gauge\n"
                 ),
-                "missing queue_size_bytes metadata in:\n{prom}"
+                "missing channel_sender_queue_size_bytes metadata in:\n{prom}"
             );
             assert_eq!(
-                prom.matches("messages_total{").count(),
+                prom.matches("channel_sender_messages_total{").count(),
                 1,
                 "overlapping messages field must not emit duplicate samples:\n{prom}"
             );
             assert!(
                 line_has_labels(
                     &prom,
-                    "messages_total{",
+                    "channel_sender_messages_total{",
                     "} 52 1000",
                     &[
-                        r#"otel_scope_name="channel.sender""#,
+                        r#"otel_scope_name="test.shared.channel""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
-                "missing messages_total sample in:\n{prom}"
+                "missing channel_sender_messages_total sample in:\n{prom}"
             );
             assert!(
                 line_has_labels(
                     &prom,
-                    "failures_total{",
+                    "channel_sender_failures_total{",
                     "} 3 1000",
                     &[
-                        r#"otel_scope_name="channel.sender""#,
+                        r#"otel_scope_name="test.shared.channel""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
-                "missing failures_total sample in:\n{prom}"
+                "missing channel_sender_failures_total sample in:\n{prom}"
             );
             assert!(
                 line_has_labels(
                     &prom,
-                    "queue_size_bytes{",
+                    "channel_sender_queue_size_bytes{",
                     "} 512 1000",
                     &[
-                        r#"otel_scope_name="channel.sender""#,
+                        r#"otel_scope_name="test.shared.channel""#,
                         r#"otel_scope_channel_id="ch-1""#,
                     ],
                 ),
-                "missing queue_size_bytes sample in:\n{prom}"
+                "missing channel_sender_queue_size_bytes sample in:\n{prom}"
             );
 
             // Line protocol renders all fields in deterministic sorted order.
@@ -3906,9 +3969,19 @@ mod tests {
             .await
             .expect("prometheus body should collect");
         let prom_text = std::str::from_utf8(&prom_body).expect("prometheus should be utf-8");
-        assert!(prom_text.contains("failures_total{otel_scope_name=\"channel.sender\"} 2 "));
-        assert!(prom_text.contains("messages_total{otel_scope_name=\"channel.sender\"} 7 "));
-        assert!(prom_text.contains("queue_size_bytes{otel_scope_name=\"channel.sender\"} 256 "));
+        assert!(
+            prom_text.contains(
+                "channel_sender_failures_total{otel_scope_name=\"test.shared.channel\"} 2 "
+            )
+        );
+        assert!(
+            prom_text.contains(
+                "channel_sender_messages_total{otel_scope_name=\"test.shared.channel\"} 7 "
+            )
+        );
+        assert!(prom_text.contains(
+            "channel_sender_queue_size_bytes{otel_scope_name=\"test.shared.channel\"} 256 "
+        ));
 
         // Second scrape after reset returns empty output.
         let after_reset = get_metrics_aggregate(
@@ -4219,10 +4292,87 @@ mod tests {
         let prom_a = run(true);
         let prom_b = run(false);
         assert_eq!(prom_a, prom_b);
-        assert_eq!(prom_a.matches("messages_total{").count(), 1);
-        assert!(
-            prom_a.contains("# HELP messages_total Control messages sent through the channel\n")
+        assert_eq!(prom_a.matches("channel_sender_messages_total{").count(), 1);
+        assert!(prom_a.contains(
+            "# HELP channel_sender_messages_total Control messages sent through the channel\n"
+        ));
+    }
+
+    #[metric_set(name = "test.parity")]
+    #[derive(Debug, Default, Clone)]
+    struct ParityMetrics {
+        /// Counter without a unit suffix.
+        #[metric(unit = "{item}")]
+        items: Counter<u64>,
+        /// Gauge with a unit suffix.
+        #[metric(unit = "By")]
+        queue_size: Gauge<u64>,
+    }
+
+    #[metric_set(name = "test.parity.phase")]
+    #[derive(Debug, Default, Clone)]
+    struct ParityPhaseMetrics {
+        /// Distribution with a unit suffix.
+        #[metric(unit = "s")]
+        duration: Mmsc,
+    }
+
+    /// Scenario: one entity has two metric sets with a counter, a gauge and a distribution.
+    /// Guarantees: both Prometheus endpoints use the scope name of the OTLP export, and build
+    /// every metric name from the OTLP metric name.
+    #[test]
+    fn prometheus_names_match_otlp_names() {
+        let registry = TelemetryRegistryHandle::new();
+        let controller = otel_arrow_dfe_engine::context::ControllerContext::new(registry.clone());
+        let entity = controller.engine_entity();
+        let first = registry.register_metric_set_for_entity::<ParityMetrics>(entity);
+        let second = registry.register_metric_set_for_entity::<ParityPhaseMetrics>(entity);
+        registry.accumulate_metric_set_snapshot(
+            first.metric_set_key(),
+            0,
+            &[MetricValue::from(3u64), MetricValue::from(4u64)],
         );
+        let mut phase = ParityPhaseMetrics::default();
+        phase.duration.record(1.5);
+        registry.accumulate_metric_set_snapshot(
+            second.metric_set_key(),
+            0,
+            &phase.snapshot_values(),
+        );
+
+        let instance = format_prometheus_text(&registry, false, None, "");
+        let groups = aggregate_metric_groups(&registry, false, &[]).expect("no conflicts");
+        let aggregate = agg_prometheus_text(&groups, None, "").expect("no collisions");
+        let otlp = MetricsOtlpEncoder::new(&[])
+            .encode(&registry.drain_metric_export_batch())
+            .expect("batch should encode")
+            .expect("batch should not be empty");
+        let request =
+            ExportMetricsServiceRequest::decode(otlp.as_bytes()).expect("valid OTLP request");
+        let [scope_metrics] = request.resource_metrics[0].scope_metrics.as_slice() else {
+            panic!("one entity should give one scope")
+        };
+        let scope = &scope_metrics.scope.as_ref().expect("scope").name;
+        assert_eq!(scope, "engine");
+
+        for (otlp_name, suffix) in [
+            ("test.parity.items", "_total"),
+            ("test.parity.queue.size", "_bytes"),
+            ("test.parity.phase.duration", "_seconds_count"),
+        ] {
+            assert!(
+                scope_metrics.metrics.iter().any(|m| m.name == otlp_name),
+                "missing {otlp_name}"
+            );
+            let sample = format!(
+                "{}{suffix}{{otel_scope_name=\"{scope}\"",
+                otlp_name.replace('.', "_")
+            );
+            for text in [&instance, &aggregate] {
+                assert!(text.contains(&sample), "missing {sample} in:\n{text}");
+            }
+        }
+        assert_eq!(scope_metrics.metrics.len(), 3);
     }
 
     /// Scenario: Two descriptors sharing a scope declare the same field name with
@@ -4739,7 +4889,7 @@ mod tests {
         assert_eq!(compact.metric_sets.len(), 2);
 
         // Prometheus drops reserved `otel_scope_name` attribute collision, causing both
-        // groups to emit `messages_total{otel_scope_name="collision.scope"}`.
+        // groups to emit `collision_scope_messages_total{otel_scope_name="test.label.collision"}`.
         let err = get_metrics_aggregate(
             State(state),
             Query(AggregateQuery {
@@ -4752,8 +4902,9 @@ mod tests {
         .expect_err("cross-group exported series collision should fail with 409");
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert!(
-            err.1
-                .contains("messages_total{otel_scope_name=\"collision.scope\"}"),
+            err.1.contains(
+                "collision_scope_messages_total{otel_scope_name=\"test.label.collision\"}"
+            ),
             "conflict error should report colliding exported series, got: {}",
             err.1
         );
@@ -4811,7 +4962,7 @@ mod tests {
             .await
             .expect("ok body should collect");
         let ok_text = std::str::from_utf8(&ok_body).expect("prometheus body should be utf-8");
-        assert!(ok_text.contains("duration_seconds_min{"));
+        assert!(ok_text.contains("dist_collision_scope_duration_seconds_min{"));
 
         // Recording a distribution observation activates `duration_seconds_min` from
         // the distribution and triggers a collision with the scalar gauge.
@@ -4835,7 +4986,7 @@ mod tests {
         .expect_err("non-empty distribution colliding with scalar gauge should fail");
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert!(
-            err.1.contains("duration_seconds_min"),
+            err.1.contains("dist_collision_scope_duration_seconds_min"),
             "conflict error should name colliding distribution sub-metric, got: {}",
             err.1
         );
@@ -4897,7 +5048,7 @@ mod tests {
             match prom_result {
                 Ok(prom_groups) => {
                     let text = emit_agg_prometheus_text(prom_groups, "");
-                    assert!(text.contains("messages_total{"));
+                    assert!(text.contains("collision_scope_messages_total{"));
                     assert!(text.contains("} 10 1000\n"));
                     assert_eq!(remaining.len(), 1);
                     assert_eq!(remaining[0].metrics[0].metadata.name, "messages.total");
@@ -4905,7 +5056,7 @@ mod tests {
                 }
                 Err(err) => {
                     assert!(
-                        err.contains("messages_total"),
+                        err.contains("collision_scope_messages_total"),
                         "unexpected collision error: {err}"
                     );
                     assert_eq!(remaining.len(), 2);
@@ -5261,8 +5412,8 @@ mod tests {
     #[test]
     fn test_build_prom_metric_name_counter_with_unit() {
         assert_eq!(
-            build_prom_metric_name("http_request_duration", "s", Instrument::Counter),
-            "http_request_duration_seconds_total"
+            build_prom_metric_name("set", "http_request_duration", "s", Instrument::Counter),
+            "set_http_request_duration_seconds_total"
         );
     }
 
@@ -5271,24 +5422,24 @@ mod tests {
     #[test]
     fn test_build_prom_metric_name_counter_named_for_unit() {
         assert_eq!(
-            build_prom_metric_name("bytes", "By", Instrument::Counter),
-            "bytes_total"
+            build_prom_metric_name("set", "bytes", "By", Instrument::Counter),
+            "set_bytes_total"
         );
     }
 
     #[test]
     fn test_build_prom_metric_name_no_double_suffix() {
         assert_eq!(
-            build_prom_metric_name("requests_total", "1", Instrument::Counter),
-            "requests_total"
+            build_prom_metric_name("set", "requests_total", "1", Instrument::Counter),
+            "set_requests_total"
         );
     }
 
     #[test]
     fn test_build_prom_metric_name_gauge_with_unit() {
         assert_eq!(
-            build_prom_metric_name("memory_usage", "By", Instrument::Gauge),
-            "memory_usage_bytes"
+            build_prom_metric_name("set", "memory_usage", "By", Instrument::Gauge),
+            "set_memory_usage_bytes"
         );
     }
 
@@ -5296,8 +5447,8 @@ mod tests {
     fn test_build_prom_metric_name_subtotal_gets_total() {
         // "subtotal" does NOT end with a proper "_total" suffix, so _total should be added.
         assert_eq!(
-            build_prom_metric_name("subtotal", "1", Instrument::Counter),
-            "subtotal_total"
+            build_prom_metric_name("set", "subtotal", "1", Instrument::Counter),
+            "set_subtotal_total"
         );
     }
 
@@ -5307,18 +5458,18 @@ mod tests {
         // A base name that already ends in `_total` must not push the unit
         // suffix after `_total` (would be `errors_total_bytes_total`).
         assert_eq!(
-            build_prom_metric_name("errors_total", "By", Instrument::Counter),
-            "errors_bytes_total"
+            build_prom_metric_name("set", "errors_total", "By", Instrument::Counter),
+            "set_errors_bytes_total"
         );
         // Already in spec-compliant form: don't duplicate the unit suffix.
         assert_eq!(
-            build_prom_metric_name("errors_bytes_total", "By", Instrument::Counter),
-            "errors_bytes_total"
+            build_prom_metric_name("set", "errors_bytes_total", "By", Instrument::Counter),
+            "set_errors_bytes_total"
         );
         // Case-insensitive `_total` recognition (sanitizer preserves case).
         assert_eq!(
-            build_prom_metric_name("Errors_Total", "By", Instrument::Counter),
-            "Errors_bytes_total"
+            build_prom_metric_name("set", "Errors_Total", "By", Instrument::Counter),
+            "set_Errors_bytes_total"
         );
     }
 
@@ -5414,7 +5565,10 @@ mod tests {
 
     #[test]
     fn test_sanitize_prom_metric_name_collapses_underscores() {
-        assert_eq!(sanitize_prom_metric_name("foo__bar___baz"), "foo_bar_baz");
+        assert_eq!(
+            sanitize_prom_metric_name("foo__bar___baz".chars()),
+            "foo_bar_baz"
+        );
     }
 
     #[test]
@@ -5424,20 +5578,20 @@ mod tests {
         // `_total` would produce double underscores (e.g.
         // `foo.` -> `foo_` -> `foo__bytes`). `sanitize_prom_metric_name` strips
         // the trailing `_` so suffix-appending callers don't have to.
-        assert_eq!(sanitize_prom_metric_name("foo."), "foo");
-        assert_eq!(sanitize_prom_metric_name("foo___"), "foo");
-        assert_eq!(sanitize_prom_metric_name("req.count."), "req_count");
+        assert_eq!(sanitize_prom_metric_name("foo.".chars()), "foo");
+        assert_eq!(sanitize_prom_metric_name("foo___".chars()), "foo");
+        assert_eq!(sanitize_prom_metric_name("req.count.".chars()), "req_count");
         // After stripping, the unit suffix joins cleanly with a single `_`.
         assert_eq!(
-            build_prom_metric_name("foo.", "By", Instrument::Gauge),
-            "foo_bytes"
+            build_prom_metric_name("set", "foo.", "By", Instrument::Gauge),
+            "set_foo_bytes"
         );
         assert_eq!(
-            build_prom_metric_name("req.count.", "By", Instrument::Counter),
-            "req_count_bytes_total"
+            build_prom_metric_name("set", "req.count.", "By", Instrument::Counter),
+            "set_req_count_bytes_total"
         );
         // All-invalid input still falls back to the placeholder.
-        assert_eq!(sanitize_prom_metric_name("..."), "metric");
+        assert_eq!(sanitize_prom_metric_name("...".chars()), "metric");
     }
 
     // ---------------------------------------------------------------------
@@ -5801,7 +5955,7 @@ mod tests {
         let output = format_prometheus_text(&registry, false, None, "");
         let samples: Vec<&str> = output
             .lines()
-            .filter(|line| line.starts_with("events_total{"))
+            .filter(|line| line.starts_with("test_prometheus_measurement_events_total{"))
             .collect();
 
         assert_eq!(samples.len(), 2, "expected two item series:\n{output}");
@@ -6073,20 +6227,20 @@ mod tests {
 
         // --- Validate counter with _total suffix (dimensionless unit "1") ---
         assert!(
-            output.contains("# HELP http_requests_total Total HTTP requests\n"),
+            output.contains("# HELP http_server_http_requests_total Total HTTP requests\n"),
             "counter should get _total suffix. Output:\n{output}"
         );
         assert!(
-            output.contains("# TYPE http_requests_total counter\n"),
+            output.contains("# TYPE http_server_http_requests_total counter\n"),
             "counter TYPE should be counter"
         );
         assert!(
             line_has_labels(
                 &output,
-                "http_requests_total{",
+                "http_server_http_requests_total{",
                 "} 42 1000",
                 &[
-                    r#"otel_scope_name="http_server""#,
+                    r#"otel_scope_name="http_attrs""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6094,30 +6248,32 @@ mod tests {
         );
         // No UNIT metadata for dimensionless "1"
         assert!(
-            !output.contains("# UNIT http_requests_total"),
+            !output.contains("# UNIT http_server_http_requests_total"),
             "dimensionless counter should not have UNIT"
         );
 
         // --- Validate counter with unit suffix ---
         assert!(
-            output.contains("# HELP http_request_duration_seconds_total Total request duration\n"),
+            output.contains(
+                "# HELP http_server_http_request_duration_seconds_total Total request duration\n"
+            ),
             "counter with unit 's' should get _seconds_total suffix. Output:\n{output}"
         );
         assert!(
-            output.contains("# UNIT http_request_duration_seconds_total seconds\n"),
+            output.contains("# UNIT http_server_http_request_duration_seconds_total seconds\n"),
             "should emit UNIT metadata for seconds"
         );
         assert!(
-            output.contains("# TYPE http_request_duration_seconds_total counter\n"),
+            output.contains("# TYPE http_server_http_request_duration_seconds_total counter\n"),
             "TYPE should be counter"
         );
         assert!(
             line_has_labels(
                 &output,
-                "http_request_duration_seconds_total{",
+                "http_server_http_request_duration_seconds_total{",
                 "} 1.25 1000",
                 &[
-                    r#"otel_scope_name="http_server""#,
+                    r#"otel_scope_name="http_attrs""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6126,24 +6282,24 @@ mod tests {
 
         // --- Validate gauge with unit suffix ---
         assert!(
-            output.contains("# HELP memory_usage_bytes Current memory usage\n"),
+            output.contains("# HELP http_server_memory_usage_bytes Current memory usage\n"),
             "gauge with unit 'By' should get _bytes suffix. Output:\n{output}"
         );
         assert!(
-            output.contains("# UNIT memory_usage_bytes bytes\n"),
+            output.contains("# UNIT http_server_memory_usage_bytes bytes\n"),
             "should emit UNIT metadata for bytes"
         );
         assert!(
-            output.contains("# TYPE memory_usage_bytes gauge\n"),
+            output.contains("# TYPE http_server_memory_usage_bytes gauge\n"),
             "TYPE should be gauge"
         );
         assert!(
             line_has_labels(
                 &output,
-                "memory_usage_bytes{",
+                "http_server_memory_usage_bytes{",
                 "} 1024 1000",
                 &[
-                    r#"otel_scope_name="http_server""#,
+                    r#"otel_scope_name="http_attrs""#,
                     r#"otel_scope_http_method="GET""#,
                 ],
             ),
@@ -6153,7 +6309,7 @@ mod tests {
         // --- Validate labels ---
         assert!(!output.contains("set=\""), "should not use old 'set' label");
         assert!(
-            output.contains("otel_scope_name=\"http_server\""),
+            output.contains("otel_scope_name=\"http_attrs\""),
             "should use otel_scope_name label"
         );
         assert!(
@@ -6209,9 +6365,9 @@ mod tests {
         // 1. Exactly one HELP and one TYPE directive exists
         // 2. All sample lines appear contiguously after the TYPE directive
         for metric_name in [
-            "http_requests_total",
-            "http_request_duration_seconds_total",
-            "memory_usage_bytes",
+            "http_server_http_requests_total",
+            "http_server_http_request_duration_seconds_total",
+            "http_server_memory_usage_bytes",
         ] {
             let help_count = output.matches(&format!("# HELP {metric_name} ")).count();
             let type_count = output.matches(&format!("# TYPE {metric_name} ")).count();

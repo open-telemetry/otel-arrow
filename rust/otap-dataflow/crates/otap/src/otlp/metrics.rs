@@ -248,13 +248,33 @@ impl OtlpReceiverMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use otel_arrow_dfe_config::policy::DistributionTier;
     use otel_arrow_dfe_engine::Interests;
-    use otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests;
+    use otel_arrow_dfe_engine::testing::{
+        test_pipeline_ctx_with_interests,
+        test_pipeline_ctx_with_interests_and_duration_distribution,
+    };
 
     fn new_test_metrics() -> OtlpReceiverMetrics {
         let (pipeline_ctx, _) =
             test_pipeline_ctx_with_interests(Interests::NODE_OUTPUT_METRICS | Interests::NODE_SIZE);
         OtlpReceiverMetrics::register(&pipeline_ctx)
+    }
+
+    /// Scenario: an OTLP receiver registers every optional metric set, at each duration level.
+    /// Guarantees: no two of its metric sets have a metric in common, because registering a
+    /// duplicate panics.
+    #[test]
+    fn optional_metric_sets_are_not_duplicates() {
+        for tier in [
+            DistributionTier::Basic,
+            DistributionTier::Normal,
+            DistributionTier::Detailed,
+        ] {
+            let (pipeline_ctx, _) =
+                test_pipeline_ctx_with_interests_and_duration_distribution(Interests::all(), tier);
+            let _metrics = OtlpReceiverMetrics::register(&pipeline_ctx);
+        }
     }
 
     /// Scenario: Requests, rejections, acknowledgements, and transport errors span dimensions.

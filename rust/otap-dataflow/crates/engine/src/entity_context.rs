@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Thread/task-local storage for entity keys used by our internal telemetry instrumentation
-//! to associate metrics and events with the correct pipeline instance entity or node entity.
+//! to associate metrics and events with the correct pipeline instance, node or extension entity.
 
 use crate::context::EntityMetricSetRegistrar;
 use crate::entities::{InstanceOwner, Port};
@@ -58,9 +58,9 @@ pub fn instance_entity_key() -> Option<EntityKey> {
 }
 
 tokio::task_local! {
-    /// Task-local context for nodes, including entity keys and telemetry handle.
+    /// Task-local context for nodes and extensions, including entity keys and telemetry handle.
     /// This task local can be used by our internal telemetry instrumentation to associate metrics
-    /// and events with the correct node entity.
+    /// and events with the correct entity. Extensions only set the entity.
     static NODE_TASK_CONTEXT: NodeTaskContext;
 }
 
@@ -70,7 +70,7 @@ tokio::task_local! {
 pub(crate) struct NodeTaskContext {
     telemetry_handle: Option<NodeTelemetryHandle>,
 
-    /// Entity of this node task.
+    /// Entity of this node or extension task.
     entity_key: Option<EntityKey>,
 }
 
@@ -86,10 +86,10 @@ impl NodeTaskContext {
     }
 }
 
-/// Returns the node entity key for the current task, if set.
+/// Returns the entity key of the node or extension that runs the current task, if set.
 #[inline]
 #[must_use]
-pub fn node_entity_key() -> Option<EntityKey> {
+pub fn task_entity_key() -> Option<EntityKey> {
     NODE_TASK_CONTEXT
         .try_with(|ctx| ctx.entity_key)
         .ok()
@@ -105,6 +105,14 @@ where
     F: Future<Output = T>,
 {
     NODE_TASK_CONTEXT.scope(ctx, fut)
+}
+
+/// Runs the given future with the entity of an extension as the context of its logs.
+pub fn instrument_with_extension_entity<F: Future>(
+    entity_key: EntityKey,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    instrument_with_node_context(NodeTaskContext::new(Some(entity_key), None), fut)
 }
 
 /// Captures the current node context for a child future before it is spawned.
@@ -650,7 +658,7 @@ mod tests {
                 reporter: ObservedEventReporter::new(SendPolicy::default(), sender),
             },
             LogLevel::default(),
-            || node_entity_key().into_iter().collect(),
+            || task_entity_key().into_iter().collect(),
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -674,7 +682,7 @@ mod tests {
                 for task in tasks {
                     task.await.expect("background task");
                 }
-                assert!(node_entity_key().is_none());
+                assert!(task_entity_key().is_none());
             }));
         });
         let mut observed = Vec::new();
@@ -696,7 +704,7 @@ mod tests {
     async fn inherited_node_context_allows_unscoped_callers() {
         let result = inherit_node_context(async {
             tokio::task::yield_now().await;
-            assert!(node_entity_key().is_none());
+            assert!(task_entity_key().is_none());
             42
         })
         .await;

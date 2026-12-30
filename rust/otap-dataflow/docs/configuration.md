@@ -651,7 +651,7 @@ engine:
             views:
                 - selector:
                     scope_name: engine
-                    instrument_name: memory.rss
+                    instrument_name: engine.memory.rss
                   stream:
                     name: process_memory_usage
                     description: Process resident memory usage.
@@ -675,7 +675,7 @@ engine:
                             views:
                                 - selector:
                                     scope_name: engine
-                                    instrument_name: memory.rss
+                                    instrument_name: engine.memory.rss
                                   stream:
                                     name: process_memory_usage
                                     description: Process resident memory usage.

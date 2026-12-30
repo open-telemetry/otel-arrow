@@ -41,23 +41,23 @@ engine:
               interval: 1s
               views:
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: messages
+                    scope_name: node
+                    instrument_name: exporter.attempted.messages
                   stream:
                     name: exporter_attempted_messages
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: duration
+                    scope_name: node
+                    instrument_name: exporter.attempted.duration
                   stream:
                     name: exporter_attempted_duration
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: payload.size
+                    scope_name: node
+                    instrument_name: exporter.attempted.payload.size
                   stream:
                     name: exporter_attempted_payload_size
                 - selector:
-                    scope_name: exporter.attempted
-                    instrument_name: items
+                    scope_name: node
+                    instrument_name: exporter.attempted.items
                   stream:
                     name: exporter_attempted_items
         boundary_metrics:

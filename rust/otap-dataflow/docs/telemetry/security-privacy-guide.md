@@ -115,6 +115,8 @@ diagnostic endpoints:
 - They MUST NOT expose secrets or raw configuration values.
 - They SHOULD be designed to avoid unbounded responses (for example unbounded
   label sets or dumping full topology on every request).
+  `/api/v1/entities` returns the full topology by design, streams it, and is as
+  sensitive as `/api/v1/config`, so it needs the same protection.
 - If an endpoint includes topology identifiers (pipelines, nodes, channels),
   treat it as sensitive.
 

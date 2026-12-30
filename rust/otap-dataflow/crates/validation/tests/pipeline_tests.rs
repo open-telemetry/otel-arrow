@@ -4,9 +4,9 @@
 //! Verifies pipeline entity lifecycle handling across build/run/shutdown.
 //!
 //! This test constructs a minimal pipeline (traffic generator -> noop exporter),
-//! asserts that pipeline/node/channel entities are registered after build, runs the
-//! pipeline until a graceful shutdown, and then confirms that all related entities
-//! and metric sets are unregistered to avoid registry leaks.
+//! asserts that the entities of the pipeline are registered after build, runs the
+//! pipeline until a graceful shutdown, and then confirms that all of them and their
+//! metric sets are unregistered to avoid registry leaks.
 
 use otel_arrow_dfe_config::observed_state::{ObservedStateSettings, SendPolicy};
 use otel_arrow_dfe_config::pipeline::{
@@ -28,8 +28,9 @@ use otel_arrow_dfe_engine::testing::install_test_context_bindings;
 use otel_arrow_dfe_otap::OTAP_PIPELINE_FACTORY;
 use otel_arrow_dfe_state::store::ObservedStateStore;
 use otel_arrow_dfe_telemetry::InternalTelemetrySystem;
+use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use serde_json::{json, to_value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 use weaver_common::vdir::VirtualDirectoryPath;
 
@@ -49,7 +50,7 @@ fn test_telemetry_registries_cleanup() {
         "runtime metrics should be enabled for this test"
     );
 
-    let expected_entities = expected_entity_count(&config);
+    let expected_entities = expected_entity_counts(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
     let registry = telemetry_system.registry();
@@ -72,14 +73,14 @@ fn test_telemetry_registries_cleanup() {
             config.clone(),
             channel_capacity_policy.clone(),
             telemetry_policy,
-            Default::default(),                // codec configuration
-            std::collections::BTreeMap::new(), // rate_limiter_policies
-            None,                              // rate_limiter_scope
-            None,                              // internal_telemetry
+            Default::default(), // codec configuration
+            BTreeMap::new(),    // rate_limiter_policies
+            None,               // rate_limiter_scope
+            None,               // internal_telemetry
         )
         .expect("failed to build runtime pipeline");
 
-    assert_eq!(registry.entity_count(), expected_entities);
+    assert_eq!(entity_counts(&registry), expected_entities);
 
     let (runtime_ctrl_tx, runtime_ctrl_rx) =
         runtime_ctrl_msg_channel(channel_capacity_policy.control.pipeline);
@@ -134,13 +135,13 @@ fn test_telemetry_registries_cleanup() {
     );
 
     assert_eq!(registry.metric_set_count(), 0);
-    assert_eq!(registry.entity_count(), CONTROLLER_ENTITIES);
+    assert_eq!(entity_counts(&registry), controller_entity_counts());
     drop(controller_ctx);
     assert_eq!(registry.entity_count(), 0);
 }
 
 /// Scenario: two receivers feed one exporter through a shared pipeline channel.
-/// Guarantees: the pipeline factory accepts and builds fan-in topology.
+/// Guarantees: the pipeline factory builds fan-in topology and registers its entities.
 #[test]
 fn test_pipeline_fan_in_builds() {
     let pipeline_group_id: PipelineGroupId = "test-group".into();
@@ -154,7 +155,7 @@ fn test_pipeline_fan_in_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    let expected_entities = expected_entity_count(&config);
+    let expected_entities = expected_entity_counts(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
     let registry = telemetry_system.registry();
@@ -171,18 +172,19 @@ fn test_pipeline_fan_in_builds() {
             config,
             ChannelCapacityPolicy::default(),
             telemetry_policy,
-            Default::default(),                // codec configuration
-            std::collections::BTreeMap::new(), // rate_limiter_policies
-            None,                              // rate_limiter_scope
-            None,                              // internal_telemetry
+            Default::default(), // codec configuration
+            BTreeMap::new(),    // rate_limiter_policies
+            None,               // rate_limiter_scope
+            None,               // internal_telemetry
         )
         .expect("failed to build fan-in pipeline");
 
-    assert_eq!(registry.entity_count(), expected_entities);
+    assert_eq!(entity_counts(&registry), expected_entities);
 }
 
 /// Scenario: heterogeneous receivers share a downstream channel and exporter.
-/// Guarantees: the pipeline factory builds mixed-receiver fan-in topology.
+/// Guarantees: the pipeline factory builds mixed-receiver fan-in topology and registers its
+/// entities.
 #[test]
 fn test_pipeline_mixed_receivers_shared_channel_builds() {
     let pipeline_group_id: PipelineGroupId = "test-group".into();
@@ -197,7 +199,7 @@ fn test_pipeline_mixed_receivers_shared_channel_builds() {
         "runtime metrics should be enabled for this test"
     );
 
-    let expected_entities = expected_entity_count(&config);
+    let expected_entities = expected_entity_counts(&config);
 
     let telemetry_system = InternalTelemetrySystem::default();
     let registry = telemetry_system.registry();
@@ -214,14 +216,14 @@ fn test_pipeline_mixed_receivers_shared_channel_builds() {
             config,
             ChannelCapacityPolicy::default(),
             telemetry_policy,
-            Default::default(),                // codec configuration
-            std::collections::BTreeMap::new(), // rate_limiter_policies
-            None,                              // rate_limiter_scope
-            None,                              // internal_telemetry
+            Default::default(), // codec configuration
+            BTreeMap::new(),    // rate_limiter_policies
+            None,               // rate_limiter_scope
+            None,               // internal_telemetry
         )
         .expect("failed to build mixed receiver pipeline");
 
-    assert_eq!(registry.entity_count(), expected_entities);
+    assert_eq!(entity_counts(&registry), expected_entities);
 }
 
 fn build_test_pipeline_config(
@@ -316,20 +318,37 @@ fn otlp_receiver_config_value() -> serde_json::Value {
     })
 }
 
-/// The engine, NUMA node and core that the controller context owns.
-const CONTROLLER_ENTITIES: usize = 3;
+/// The number of registered entities of each type.
+fn entity_counts(registry: &TelemetryRegistryHandle) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for entity in registry.typed_entities() {
+        *counts.entry(entity.entity_type()).or_default() += 1;
+    }
+    counts
+}
+
+/// The entities that the controller context owns when it places pipelines on one core.
+fn controller_entity_counts() -> BTreeMap<&'static str, usize> {
+    BTreeMap::from([("core", 1), ("engine", 1), ("numa_node", 1)])
+}
 
 /// The entities of the controller and of one instance of the pipeline.
-fn expected_entity_count(config: &PipelineConfig) -> usize {
+fn expected_entity_counts(config: &PipelineConfig) -> BTreeMap<&'static str, usize> {
     let node_count = config.node_iter().count();
     let wiring = expected_wiring(config);
 
-    // Pipeline group, pipeline, pipeline instance and runtime.
-    let pipeline_entities = 4;
-    let ports = wiring.input_ports + wiring.output_ports;
-    // One control channel per node.
-    let channels = node_count + wiring.pdata_channels;
-    CONTROLLER_ENTITIES + pipeline_entities + node_count + ports + channels
+    let mut counts = controller_entity_counts();
+    counts.extend([
+        ("pipeline_group", 1),
+        ("pipeline", 1),
+        ("pipeline_instance", 1),
+        ("runtime", 1),
+        ("node", node_count),
+        ("port", wiring.input_ports + wiring.output_ports),
+        // One control channel per node.
+        ("channel", node_count + wiring.pdata_channels),
+    ]);
+    counts
 }
 
 struct ExpectedWiring {

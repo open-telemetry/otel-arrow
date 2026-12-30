@@ -1009,8 +1009,8 @@ These instruments describe receiver activity, not database monitoring metrics.
 ### Metric Sets
 
 Oracle uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
-`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
-`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
+`attempts{outcome}` in metric set `receiver.pulled`, policy-controlled
+`duration` in metric set `receiver.processing`, and database-specific lifecycle, feedback,
 checkpoint, and operational diagnostics. The same contract applies to
 PostgreSQL and SQL Server.
 
@@ -1018,7 +1018,7 @@ Collection succeeds after query validation and encoding, including empty
 results, before downstream handoff. ACK/NACK and checkpoint outcomes remain
 separate from collection outcomes.
 
-The `retained.bytes` gauge in scope `receiver.database` uses unit `By` and
+The `retained.bytes` gauge in metric set `receiver.database` uses unit `By` and
 measures encoded payload bytes retained for delivery or replay until a matching
 ACK, before checkpoint I/O. Hard memory pressure pauses new queries, not retries
 of retained pages on their existing backoff. An ACK releases the payload, but the

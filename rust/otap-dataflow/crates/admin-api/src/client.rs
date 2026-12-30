@@ -5,7 +5,7 @@
 
 use crate::endpoint::{AdminAuth, AdminEndpoint};
 use crate::http_backend::HttpBackend;
-use crate::{Error, config, engine, groups, operations, pipelines, telemetry};
+use crate::{Error, config, engine, entities, groups, operations, pipelines, telemetry};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
@@ -267,6 +267,32 @@ impl EngineClient<'_> {
     /// ```
     pub async fn status(&self) -> Result<engine::Status, Error> {
         self.backend.engine_status().await
+    }
+
+    /// Returns every entity of the engine, approximately in creation order.
+    ///
+    /// The target of every relationship is part of the result. A stopped entity stays
+    /// listed while its last metrics wait to be exported.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use otel_arrow_dfe_admin_api::{AdminClient, AdminEndpoint, HttpAdminClientSettings};
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let client = AdminClient::builder()
+    /// #     .http(HttpAdminClientSettings::new(AdminEndpoint::http(
+    /// #         "engine-a.internal.example",
+    /// #         8080,
+    /// #     )))
+    /// #     .build()?;
+    /// for entity in client.engine().entities().await? {
+    ///     println!("{} {}", entity.r#type, entity.uid);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn entities(&self) -> Result<Vec<entities::Entity>, Error> {
+        self.backend.engine_entities().await
     }
 
     /// Returns the engine liveness probe result.
@@ -954,6 +980,7 @@ impl TelemetryClient<'_> {
 #[async_trait]
 pub(crate) trait AdminBackend: Send + Sync {
     async fn engine_status(&self) -> Result<engine::Status, Error>;
+    async fn engine_entities(&self) -> Result<Vec<entities::Entity>, Error>;
     async fn engine_livez(&self) -> Result<engine::ProbeResponse, Error>;
     async fn engine_readyz(&self) -> Result<engine::ProbeResponse, Error>;
 

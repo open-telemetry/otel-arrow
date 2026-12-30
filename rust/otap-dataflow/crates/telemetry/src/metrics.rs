@@ -400,7 +400,9 @@ impl MetricExportBatch {
 pub struct MetricSetExport {
     /// Static schema describing the values in descriptor order.
     pub descriptor: &'static MetricsDescriptor,
-    /// Entity attributes attached to the OTLP instrumentation scope.
+    /// The entity that owns the metric set. It has one OTLP instrumentation scope.
+    pub entity_key: EntityKey,
+    /// Type and attributes of the entity, which describe its instrumentation scope.
     pub attributes: Arc<EntityAttributeSet>,
     /// Item attributes attached to every OTLP data point in this bucket.
     pub item_attributes: Vec<(String, String)>,
@@ -410,8 +412,6 @@ pub struct MetricSetExport {
     pub delta_start_time_unix_nano: u64,
     /// Time at which this metric set was registered.
     pub cumulative_start_time_unix_nano: u64,
-    /// Whether this registry may contain another key with the same OTLP source identity.
-    pub(crate) identity_may_repeat: bool,
 }
 
 /// Registry metadata needed to resolve one metric set in an export transaction.
@@ -879,8 +879,6 @@ impl<'a> core::iter::FusedIterator for MetricsIterator<'a> {}
 #[derive(Default)]
 pub struct MetricSetRegistry {
     pub(crate) metrics: SlotMap<MetricSetKey, MetricsEntry>,
-    identity_counts: HashMap<(usize, EntityKey), usize>,
-    duplicate_identity_count: usize,
     /// The metric sets of each typed entity that are not unregistered. A set leaves
     /// this index when it is unregistered, even if it waits for its last export, so
     /// that the export path does not have to maintain it.
@@ -933,18 +931,8 @@ impl MetricSetRegistry {
         self.has_metric_exporter = true;
     }
 
-    fn register_identity(&mut self, descriptor: &'static MetricsDescriptor, entity_key: EntityKey) {
-        let identity = (std::ptr::from_ref(descriptor) as usize, entity_key);
-        let count = self.identity_counts.entry(identity).or_default();
-        *count += 1;
-        if *count == 2 {
-            self.duplicate_identity_count += 1;
-        }
-    }
-
     fn insert(&mut self, entry: MetricsEntry) -> MetricSetKey {
         let entity_key = entry.entity_key;
-        self.register_identity(entry.metrics_descriptor, entity_key);
         let metrics_key = self.metrics.insert(entry);
         if entity_key.is_typed() {
             self.active_by_entity
@@ -1172,7 +1160,8 @@ impl MetricSetRegistry {
             }
             return Some(MetricSetUnregister::Deferred);
         }
-        self.remove_entry(metrics_key)
+        self.metrics
+            .remove(metrics_key)
             .map(|entry| MetricSetUnregister::Removed(entry.entity_key))
     }
 
@@ -1211,30 +1200,10 @@ impl MetricSetRegistry {
                 continue;
             }
             let entity_key = entry.entity_key;
-            let _ = self.remove_entry(metrics_key);
+            let _ = self.metrics.remove(metrics_key);
             let _ = entities.release(entity_key);
         }
         self.next_unregister_deadline()
-    }
-
-    fn remove_entry(&mut self, metrics_key: MetricSetKey) -> Option<MetricsEntry> {
-        let entry = self.metrics.remove(metrics_key)?;
-        let identity = (
-            std::ptr::from_ref(entry.metrics_descriptor) as usize,
-            entry.entity_key,
-        );
-        let mut remove_identity = false;
-        if let Some(count) = self.identity_counts.get_mut(&identity) {
-            if *count == 2 {
-                self.duplicate_identity_count = self.duplicate_identity_count.saturating_sub(1);
-            }
-            *count = count.saturating_sub(1);
-            remove_identity = *count == 0;
-        }
-        if remove_identity {
-            let _ = self.identity_counts.remove(&identity);
-        }
-        Some(entry)
     }
 
     /// Returns the total number of registered metrics sets.
@@ -1299,7 +1268,7 @@ impl MetricSetRegistry {
             }
         }
         for (metrics_key, entity_key) in completed_unregisters {
-            let _ = self.remove_entry(metrics_key);
+            let _ = self.metrics.remove(metrics_key);
             let _ = entities.release(entity_key);
         }
     }
@@ -1373,12 +1342,12 @@ impl MetricSetRegistry {
                     });
                     metric_sets.push(MetricSetExport {
                         descriptor: entry.metrics_descriptor,
+                        entity_key: entry.entity_key,
                         attributes,
                         item_attributes,
                         values: values.to_vec(),
                         delta_start_time_unix_nano,
                         cumulative_start_time_unix_nano: entry.registered_at_unix_nano,
-                        identity_may_repeat: self.duplicate_identity_count > 0,
                     });
 
                     for (field, value) in entry.metrics_descriptor.metrics.iter().zip(values) {
@@ -1446,7 +1415,7 @@ impl MetricSetRegistry {
             })
             .collect::<Vec<_>>();
         for (metrics_key, entity_key) in completed_unregisters {
-            let _ = self.remove_entry(metrics_key);
+            let _ = self.metrics.remove(metrics_key);
             let _ = entities.release(entity_key);
         }
     }
@@ -2062,31 +2031,6 @@ mod tests {
         let _metric_set2: MetricSet<MockMetricSet> = metrics.register(entity_key2);
 
         assert_eq!(metrics.len(), 2);
-    }
-
-    #[test]
-    fn export_marks_only_current_duplicate_metric_identities() {
-        let mut entities = EntityRegistry::default();
-        let entity_key = register_entity(&mut entities, "value");
-        let mut metrics = MetricSetRegistry::default();
-        let first: MetricSet<MockMetricSet> = metrics.register(entity_key);
-        let second: MetricSet<MockMetricSet> = metrics.register(entity_key);
-
-        metrics.accumulate_snapshot(first.key, 0, &[MetricValue::U64(1), MetricValue::U64(2)]);
-        metrics.accumulate_snapshot(second.key, 0, &[MetricValue::U64(3), MetricValue::U64(4)]);
-        let duplicate_batch = metrics.drain_export_batch(&mut entities, 10);
-        assert!(
-            duplicate_batch
-                .metric_sets
-                .iter()
-                .all(|metric_set| metric_set.identity_may_repeat)
-        );
-
-        assert!(metrics.unregister(second.key, Instant::now()).is_some());
-        metrics.accumulate_snapshot(first.key, 0, &[MetricValue::U64(5), MetricValue::U64(6)]);
-        let unique_batch = metrics.drain_export_batch(&mut entities, 20);
-        assert_eq!(unique_batch.metric_sets.len(), 1);
-        assert!(!unique_batch.metric_sets[0].identity_may_repeat);
     }
 
     #[test]

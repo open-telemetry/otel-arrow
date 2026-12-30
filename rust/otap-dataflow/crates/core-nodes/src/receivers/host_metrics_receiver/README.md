@@ -127,7 +127,7 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 Operational notes:
 
-- `<scope>.<instrument>` is used as shorthand for metric names.
+- `<metric_set>.<instrument>` is used as shorthand for metric names.
 
 ### Metric Sets
 
@@ -141,7 +141,7 @@ still running do not count as attempts.
 
 Error counters dimensioned by `error.type`.
 
-| Scope | Instrument | Unit | Attributes | Description |
+| Metric set | Instrument | Unit | Attributes | Description |
 | --- | --- | --- | --- | --- |
 | `receiver.host_metrics.errors` | `errors` | `{error}` | `error.type` | Number of errors encountered during scrape ticks and delivery. |
 
@@ -155,7 +155,7 @@ Attributes:
 
 Non-dimensioned operational and timing metrics.
 
-| Scope | Instrument | Unit | Description |
+| Metric set | Instrument | Unit | Description |
 | --- | --- | --- | --- |
 | `receiver.host_metrics` | `scrapes.started` | `{scrape}` | Number of scrape ticks started (accepted by worker). |
 | `receiver.host_metrics` | `scrapes.skipped` | `{scrape}` | Scheduled ticks skipped because the worker was busy. |
@@ -165,7 +165,7 @@ Non-dimensioned operational and timing metrics.
 
 ### Telemetry Migration (Old to New)
 
-All legacy flat counters were emitted under the `receiver.host_metrics` scope.
+All legacy flat counters were in the `receiver.host_metrics` metric set.
 They are replaced by the dimensioned metric sets and shared collection metrics above.
 
 | Legacy Metric | New Metric | Attribute |

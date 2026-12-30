@@ -3306,50 +3306,84 @@ fn expected_metric_entities(metric_set: &str) -> BTreeSet<String> {
 
 fn expected_event_entities(event: &EventDefinition) -> BTreeSet<String> {
     let name = event.name.as_str();
-    let entities: &[&str] =
-        if name == "crypto.no_provider" {
-            &["otap.engine"]
-        } else if name.starts_with("channel.") {
-            &["otap.channel"]
-        } else if name.starts_with("flow.") {
-            &["otap.flow"]
-        } else if name.starts_with("topic_") || name.starts_with("topic.") {
-            &["otap.node"]
-        } else if name.starts_with("opamp.controller_extension.") {
-            &["otap.controller_extension"]
-        } else if name.starts_with("extension.")
-            || event
-                .sources
-                .iter()
-                .any(|source| source.contains("contrib-extensions"))
+    let entities: &[&str] = if name == "crypto.no_provider" {
+        &["otap.engine"]
+    } else if name.starts_with("channel.") {
+        &["otap.channel"]
+    } else if name.starts_with("flow.") {
+        &["otap.flow"]
+    } else if name.starts_with("topic_") || name.starts_with("topic.") {
+        &["otap.node"]
+    } else if name.starts_with("opamp.controller") || name.starts_with("controller.monitor.") {
+        &["otap.controller_extension"]
+    } else if name.starts_with("tls.")
+        && event
+            .sources
+            .iter()
+            .any(|source| source.contains("extension/opamp/"))
+    {
+        // The OpAMP extension reads its TLS files in its own task, and once more
+        // while the engine validates the configuration.
+        if event
+            .sources
+            .iter()
+            .any(|source| source.contains("crates/otap/"))
         {
-            // Match extension emitters, not controller events about an extension.
-            &["otap.pipeline_extension"]
-        } else if name.starts_with("pipeline.") || name.starts_with("tokio.metrics") {
-            &["otap.pipeline_instance"]
-        } else if name.starts_with("engine.")
-            || name.starts_with("controller.")
-            || name.starts_with("tracing.")
-        {
-            &["otap.engine"]
-        } else if event.sources.iter().any(|source| {
-            source.contains("crates/engine/") || source.contains("crates/controller/")
-        }) {
-            &["otap.engine", "otap.pipeline_instance", "otap.node"]
-        } else if event.sources.iter().any(|source| {
-            source.contains("core-nodes")
-                || source.contains("contrib-nodes")
-                || source.contains("crates/otap/")
-                || source.contains("crates/validation/")
-                || source.contains("crates/quiver/")
-                || source.contains("crates/dev-nodes/")
-                || source.contains("crates/wasm-host/")
-                || source.contains("crates/scraper/")
-        }) {
-            &["otap.node"]
+            &[
+                "otap.engine",
+                "otap.controller_extension",
+                "otap.pipeline_instance",
+                "otap.node",
+            ]
         } else {
-            &["otap.engine"]
-        };
+            &["otap.engine", "otap.controller_extension"]
+        }
+    } else if name.starts_with("k8s_service_account_token_auth.") {
+        // A passive extension has no task. It runs in the task of the calling node.
+        &["otap.node"]
+    } else if name.starts_with("extension.start.")
+        || matches!(
+            name,
+            "extension.metrics.flush.fail" | "extension.task.error"
+        )
+    {
+        &["otap.pipeline_extension"]
+    } else if name.starts_with("extension.") || name == "oauth2_client_auth.insecure_token_url" {
+        // Logged by the pipeline instance while it builds, watches or stops extensions.
+        &["otap.pipeline_instance"]
+    } else if event
+        .sources
+        .iter()
+        .any(|source| source.contains("contrib-extensions"))
+    {
+        &["otap.pipeline_extension"]
+    } else if name.starts_with("pipeline.") || name.starts_with("tokio.metrics") {
+        &["otap.pipeline_instance"]
+    } else if name.starts_with("engine.")
+        || name.starts_with("controller.")
+        || name.starts_with("tracing.")
+    {
+        &["otap.engine"]
+    } else if event
+        .sources
+        .iter()
+        .any(|source| source.contains("crates/engine/") || source.contains("crates/controller/"))
+    {
+        &["otap.engine", "otap.pipeline_instance", "otap.node"]
+    } else if event.sources.iter().any(|source| {
+        source.contains("core-nodes")
+            || source.contains("contrib-nodes")
+            || source.contains("crates/otap/")
+            || source.contains("crates/validation/")
+            || source.contains("crates/quiver/")
+            || source.contains("crates/dev-nodes/")
+            || source.contains("crates/wasm-host/")
+            || source.contains("crates/scraper/")
+    }) {
+        &["otap.node"]
+    } else {
+        &["otap.engine"]
+    };
     entities.iter().map(|entity| (*entity).to_owned()).collect()
 }
 
@@ -3725,7 +3759,10 @@ mod tests {
                 "opamp.controller_extension.ws_connect.error",
                 "otap.controller_extension",
             ),
+            ("controller.monitor.snapshot", "otap.controller_extension"),
             ("extension.start.local", "otap.pipeline_extension"),
+            ("extension.unbound", "otap.pipeline_instance"),
+            ("k8s_service_account_token_auth.authorized", "otap.node"),
         ] {
             let event = EventDefinition {
                 name: name.into(),

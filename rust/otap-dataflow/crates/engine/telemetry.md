@@ -8,11 +8,11 @@ emitted via `otel_*` log macros.
 
 The admin server exposes the live metric registry at `GET /api/v1/metrics`
 (an alias of `GET /api/v1/telemetry/metrics`). The default response uses
-Prometheus text format. In that format, the metric-set name appears in the
-`otel_scope_name` label and the instrument name becomes the sample name. For
+Prometheus text format. In that format, the `otel_scope_name` label holds the
+entity type and the sample name is built from the full metric name. For
 example, `node.input.messages` appears as
-`messages_total{otel_scope_name="node.input", ...}`. Use `?format=json` to see
-the metric-set and instrument names separately.
+`node_input_messages_total{otel_scope_name="node", ...}`. Use `?format=json` to
+see the metric-set and instrument names separately.
 
 A metric is visible only after all of these conditions are met:
 
@@ -74,10 +74,10 @@ counts, see [Node and Flow Metrics](../../docs/node-and-flow-metrics.md#flow-met
 
 OTLP exports each instrument below with a default `Metric.name` of
 `<metric_set>.<field>` (unless overridden by a metric view), where
-`<metric_set>` is the metric-set name. Metric view selectors can match either
-the declared field name (for example, `scope_name: engine.console_output` and
-`instrument_name: diagnostics.dropped`) or the default exported name
-(`<metric_set>.<field>`, such as `engine.console_output.diagnostics.dropped`).
+`<metric_set>` is the metric-set name. The OTLP scope is named after the entity
+type, here `engine`. Metric view selectors match the full name, such as
+`instrument_name: engine.console_output.diagnostics.dropped`; `scope_name` is
+optional.
 Console points also carry the datapoint attribute `console.stream` with the
 bounded values `stdout` and `stderr`.
 
@@ -90,7 +90,7 @@ Those later drops are not added to the already exported metric points. Multiple
 engines hosted concurrently observe shared process activity, not exclusive
 per-engine output.
 
-Metrics under the `engine` scope are process-wide and can be disabled with
+Metrics in the `engine` metric set are process-wide and can be disabled with
 `engine.telemetry.process_metrics: false` (requires a restart). Console output
 metrics are always reported, and the memory limiter keeps enforcing its limits
 when these metrics are disabled.

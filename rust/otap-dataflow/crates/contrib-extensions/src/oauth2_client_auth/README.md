@@ -259,8 +259,8 @@ Events:
 
 ## Metrics
 
-The `extension.auth` telemetry scope records (with
-`extension.type="urn:otel:extension:oauth2_client_auth"`):
+The `extension.auth` metric set, exported in the `pipeline_extension` scope,
+records (with `extension.type="urn:otel:extension:oauth2_client_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

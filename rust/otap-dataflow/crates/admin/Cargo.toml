@@ -34,6 +34,7 @@ tokio = { workspace = true }
 chrono = { workspace = true }
 tokio-util = { workspace = true }
 axum = { workspace = true }
+futures-util = { workspace = true }
 tower = { workspace = true }
 include_dir = { workspace = true }
 mime_guess = { workspace = true }
@@ -43,4 +44,6 @@ pprof = { workspace = true }
 jemalloc_pprof = { workspace = true, optional = true }
 
 [dev-dependencies]
+otel-arrow-dfe-pdata = { workspace = true }
+prost = { workspace = true }
 otel-arrow-dfe-telemetry-macros = { workspace = true }

@@ -4,6 +4,7 @@
 //! Shared admin request, response, query, and model types.
 
 pub mod engine;
+pub mod entities;
 pub mod groups;
 pub mod operations;
 pub mod pipelines;

@@ -2,8 +2,10 @@
 
 Metric sets support bounded attributes that are emitted on each metric item.
 Use them for categorical dimensions that are needed to interpret a measurement,
-such as `signal`, `outcome`, or an HTTP method. Do not use them for identifiers,
-raw error messages, paths, or any other unbounded value; follow the [Attributes
+such as `signal`, `outcome`, or an HTTP method. Registration attributes can also
+name another entity that the measurement involves, such as the `node.id` and
+`port.id` of a channel end. Do not use item attributes for raw error messages,
+paths, or any other unbounded value; follow the [Attributes
 Guide](attributes-guide.md).
 
 An enum attribute belongs to an existing `#[metric_set]`. It does not create a
@@ -98,7 +100,23 @@ attributes, or `MyMetrics::register(&pipeline_ctx, &attrs)` when they are
 declared. `PipelineContext` is the registrar; it selects the metric set's entity
 scope and telemetry registry.
 
-The lower-level registrar and registry methods are intentionally hidden from
+When only some of the components that share a metric set have an attribute, do
+not declare it on the metric set. Add it to a registrar, and register the metric
+set with that:
+
+```rust
+#[attribute_set(item, registration)]
+struct TopicAttributes {
+    topic: Cow<'static, str>,
+}
+
+let registrar = pipeline_ctx
+    .metric_set_registrar()
+    .with_registration_attributes(&TopicAttributes { topic });
+let metrics = ReceiverMetrics::register(&registrar);
+```
+
+The other registrar and registry methods are intentionally hidden from
 generated documentation: they exist so macro-generated code can select the
 component's entity scope and so pre-existing metric declarations can continue to
 register during migration. Do not call them from new component instrumentation.

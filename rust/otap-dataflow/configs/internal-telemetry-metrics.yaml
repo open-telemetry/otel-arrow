@@ -50,7 +50,7 @@ engine:
               views:
                 - selector:
                     scope_name: engine
-                    instrument_name: memory.rss
+                    instrument_name: engine.memory.rss
                   stream:
                     name: process_memory_usage
                     description: >-
@@ -58,7 +58,7 @@ engine:
                       pipeline group process.
                 - selector:
                     scope_name: engine
-                    instrument_name: memory.commit
+                    instrument_name: engine.memory.commit
                   stream:
                     name: process_memory_private_commit
                     description: >-
@@ -66,34 +66,34 @@ engine:
                       process on Windows.
                 - selector:
                     scope_name: engine
-                    instrument_name: cpu.utilization
+                    instrument_name: engine.cpu.utilization
                   stream:
                     name: process_cpu_utilization
                     description: >-
                       The percentage of CPU utilized by the pipeline group
                       process, normalized across all cores.
                 - selector:
-                    scope_name: pipeline
-                    instrument_name: uptime
+                    scope_name: pipeline_instance
+                    instrument_name: pipeline.uptime
                   stream:
                     name: process_uptime
                     description: >-
                       Uptime of the pipeline group process since last start.
                 - selector:
-                    scope_name: flow.input
-                    instrument_name: items
+                    scope_name: flow
+                    instrument_name: flow.input.items
                   stream:
                     name: processor_incoming_items
                     description: The count of items passed to the processor.
                 - selector:
-                    scope_name: flow.output
-                    instrument_name: items
+                    scope_name: flow
+                    instrument_name: flow.output.items
                   stream:
                     name: processor_outgoing_items
                     description: The count of items emitted from the processor.
                 - selector:
-                    scope_name: flow.compute
-                    instrument_name: duration
+                    scope_name: flow
+                    instrument_name: flow.compute.duration
                   stream:
                     name: processing_duration
                     description: Duration of the processing of the items.

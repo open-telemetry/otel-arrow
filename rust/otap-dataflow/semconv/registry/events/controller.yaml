@@ -21,6 +21,22 @@ events:
         sources:
         - crates/controller/src/lib.rs
         availability: []
+- name: controller.configured_engine_uid_ignored
+  brief: The configured or detected self-telemetry resource attributes set the engine uid, which only the engine can set.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      wire:
+        scope_names:
+        - otel.controller.main
+        severity_levels:
+        - warn
+        sources:
+        - crates/controller/src/lib.rs
+        availability: []
 - name: controller.console_output_drain_timeout
   brief: Emitted by OTAP Dataflow as `controller.console_output_drain_timeout`.
   stability: development
@@ -274,6 +290,8 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.controller_monitor
@@ -293,6 +311,8 @@ events:
   - otap.engine
   annotations:
     otap_dataflow:
+      scope_entities:
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.controller_monitor
@@ -611,9 +631,7 @@ events:
   annotations:
     otap_dataflow:
       scope_entities:
-      - otap.engine
-      - otap.pipeline_instance
-      - otap.node
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1654,6 +1672,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
+      - otap.controller_extension
       - otap.pipeline_instance
       - otap.node
       wire:
@@ -1680,8 +1699,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline_instance
-      - otap.node
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp
@@ -1705,6 +1723,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
+      - otap.controller_extension
       - otap.pipeline_instance
       - otap.node
       wire:
@@ -1731,8 +1750,7 @@ events:
     otap_dataflow:
       scope_entities:
       - otap.engine
-      - otap.pipeline_instance
-      - otap.node
+      - otap.controller_extension
       wire:
         scope_names:
         - otel.extension.opamp

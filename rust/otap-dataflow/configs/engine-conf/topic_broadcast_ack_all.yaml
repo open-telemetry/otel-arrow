@@ -36,15 +36,14 @@ version: otel_dataflow/v1
 # Inspect topic outcomes:
 #   curl -s 'http://127.0.0.1:8085/api/v1/telemetry/metrics?format=json' \
 #     | jq '[.metric_sets[]
-#       | select(.name == "exporter.topic")
+#       | select(.name == "exporter.topic" or .name == "exporter.topic.tracked")
+#       | .attributes["pipeline.id"].String as $pipeline
+#       | .metrics[]
 #       | {
-#           pipeline: .attributes["pipeline.id"].String,
-#           metrics: [.metrics[]
-#             | select(.name == "published.messages"
-#                 or .name == "end.to.end.acks"
-#                 or .name == "end.to.end.nacks"
-#                 or .name == "tracked.in.flight")
-#             | {name, value}]
+#           pipeline: $pipeline,
+#           name,
+#           result: .attributes["result"].String,
+#           value
 #         }] | sort_by(.pipeline)'
 #
 # Inspect exporter attempts:

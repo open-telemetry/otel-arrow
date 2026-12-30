@@ -305,6 +305,15 @@ impl TelemetryRegistryHandle {
         self.registry.lock().entities.typed_record(entity_key)
     }
 
+    /// Returns every registered typed entity, in no particular order.
+    ///
+    /// The result is consistent: the target of every relationship is in it too. The
+    /// registry lock is held while one pointer per entity is copied.
+    #[must_use]
+    pub fn typed_entities(&self) -> Vec<Arc<EntityRecord>> {
+        self.registry.lock().entities.typed_records()
+    }
+
     /// Releases the caller's ownership of an entity. Returns true if this call
     /// released a reference.
     ///

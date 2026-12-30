@@ -212,8 +212,8 @@ For each database, an authorized operator must:
 
 ## Metrics
 
-The `extension.auth` telemetry scope records (with
-`extension.type="urn:otel:extension:azure_key_vault_user_pass_auth"`):
+The `extension.auth` metric set, exported in the `pipeline_extension` scope,
+records (with `extension.type="urn:otel:extension:azure_key_vault_user_pass_auth"`):
 
 - `acquisitions`: Counter partitioned by `outcome` (`success`, `failure`),
   unit `{acquisition}`.

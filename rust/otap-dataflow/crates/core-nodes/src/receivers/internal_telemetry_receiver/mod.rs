@@ -19,10 +19,10 @@
 //!     interval: 60s
 //!     views:
 //!       - selector:
-//!           scope_name: pipeline
+//!           scope_name: pipeline_instance
 //!           scope_attributes:
 //!             pipeline_group.id: pipeline-group-a
-//!           instrument_name: uptime
+//!           instrument_name: pipeline.uptime
 //!         stream:
 //!           name: process_uptime
 //!           description: Uptime of the pipeline process.
@@ -245,6 +245,13 @@ impl local::Receiver<OtapPdata> for InternalTelemetryReceiver {
             .config
             .metric_drain_interval(internal.default_metric_drain_interval);
         let metrics_encoder = if metrics_enabled {
+            for scope_name in self.config.metrics.unknown_scope_names() {
+                otel_warn!(
+                    "internal_telemetry_receiver.view.unknown_scope_name",
+                    scope_name = scope_name,
+                    message = "The metric view has no effect because its scope_name is not an entity type"
+                );
+            }
             let views = self
                 .config
                 .metrics
@@ -436,7 +443,7 @@ mod tests {
         };
         assert_eq!(
             scope_metrics.scope.as_ref().expect("scope").name,
-            "receiver.internal_telemetry.test"
+            "empty_metrics"
         );
         let [metric] = scope_metrics.metrics.as_slice() else {
             panic!("expected one metric")
@@ -454,8 +461,10 @@ mod tests {
         value
     }
 
-    /// Scenario: metric settings include an interval, views, and scalar selectors.
-    /// Guarantees: supported settings parse and omitted signals enable both signals.
+    /// Scenario: metric settings include an interval, views, and scalar selectors. One
+    /// view selects a metric set name instead of an entity type.
+    /// Guarantees: supported settings parse, omitted signals enable both signals, and
+    /// only the scope name that is not an entity type is reported as unknown.
     #[test]
     fn parses_supported_metrics_configuration() {
         let config = InternalTelemetryReceiver::parse_config(&serde_json::json!({
@@ -470,7 +479,7 @@ mod tests {
                             "worker.ready": true,
                             "worker.load": 0.5
                         },
-                        "instrument_name": "memory.rss"
+                        "instrument_name": "engine.memory.rss"
                     },
                     "stream": {
                         "name": "process_memory_usage",
@@ -498,13 +507,28 @@ mod tests {
                         ("worker.ready".to_owned(), ConfigAttributeValue::Bool(true)),
                         ("worker.load".to_owned(), ConfigAttributeValue::F64(0.5)),
                     ]),
-                    instrument_name: Some("memory.rss".to_owned()),
+                    instrument_name: Some("engine.memory.rss".to_owned()),
                 },
                 stream: ViewStream {
                     name: Some("process_memory_usage".to_owned()),
                     description: Some("Total physical memory used by the process.".to_owned()),
                 },
             }]
+        );
+
+        let config = InternalTelemetryReceiver::parse_config(&serde_json::json!({
+            "metrics": {
+                "views": [
+                    { "selector": { "scope_name": "node" }, "stream": {} },
+                    { "selector": { "scope_name": "receiver.received" }, "stream": {} },
+                    { "selector": { "instrument_name": "engine.uptime" }, "stream": {} }
+                ]
+            }
+        }))
+        .expect("an unknown scope name is only a warning");
+        assert_eq!(
+            config.metrics.unknown_scope_names().collect::<Vec<_>>(),
+            ["receiver.received"]
         );
 
         let null_metrics = InternalTelemetryReceiver::parse_config(&serde_json::json!({

@@ -1098,14 +1098,14 @@ pub(super) struct SessionWideMetrics {
     pub kernel_events_lost: AtomicU64,
     /// Real-time delivery buffers lost (consumer too slow to drain the ETW
     /// real-time buffers), from `TraceStats::real_time_buffers_lost`.
-    /// Published as `buffers.lost` with `delivery="real_time"` (scope `receiver.etw.session`, instrument `buffers.lost`).
+    /// Published as `buffers.lost` with `delivery="real_time"` (metric set `receiver.etw.session`, instrument `buffers.lost`).
     pub kernel_real_time_buffers_lost: AtomicU64,
     /// Log buffers that could not be flushed, from
-    /// `TraceStats::log_buffers_lost`. Published as `buffers.lost` with `delivery="log_file"` (scope `receiver.etw.session`, instrument `buffers.lost`).
+    /// `TraceStats::log_buffers_lost`. Published as `buffers.lost` with `delivery="log_file"` (metric set `receiver.etw.session`, instrument `buffers.lost`).
     pub kernel_log_buffers_lost: AtomicU64,
     /// Total ETW buffers written by the session, from
     /// `TraceStats::buffers_written`. A throughput/health denominator rather
-    /// than a loss signal. Published as `buffers.written` (scope `receiver.etw.session`, instrument `buffers.written`).
+    /// than a loss signal. Published as `buffers.written` (metric set `receiver.etw.session`, instrument `buffers.written`).
     pub kernel_buffers_written: AtomicU64,
 }
 

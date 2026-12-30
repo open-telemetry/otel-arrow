@@ -62,7 +62,7 @@ queries:
           SELECT *,
           "metric_attributes.component_name" AS component_name
           FROM metrics
-          WHERE metric_name = 'memory_rss'
+          WHERE metric_name = 'engine_memory_rss'
             AND "metric_attributes.component_name" = 'df-engine'
         ),
         observation_only AS (
@@ -146,7 +146,7 @@ queries:
                 metadata_row."test.suite" || '/' || metadata_row."test.name" || ' - Idle Process RSS (MiB) (Avg)' AS extra
           FROM engine_self_metrics
           CROSS JOIN metadata_row
-          WHERE component_name = 'df-engine' AND metric_name = 'memory_rss'
+          WHERE component_name = 'df-engine' AND metric_name = 'engine_memory_rss'
 
           UNION ALL
 
@@ -154,7 +154,7 @@ queries:
                 metadata_row."test.suite" || '/' || metadata_row."test.name" || ' - Idle Process RSS (MiB) (Max)' AS extra
           FROM engine_self_metrics
           CROSS JOIN metadata_row
-          WHERE component_name = 'df-engine' AND metric_name = 'memory_rss';
+          WHERE component_name = 'df-engine' AND metric_name = 'engine_memory_rss';
 
 result_tables:
   - name: observation_window

@@ -481,14 +481,14 @@ reproduction of source rows changed or deleted before re-query.
 
 Hard memory pressure pauses new queries, not retained-page retries on their
 existing backoff. A matching ACK releases the encoded payload before checkpoint
-I/O and clears `retained.bytes` in scope `receiver.database`. New queries still
+I/O and clears `retained.bytes` in metric set `receiver.database`. New queries still
 wait for successful checkpoint completion and memory admission.
 
 ## Telemetry
 
 PostgreSQL uses the [shared database metric sets](../../../../scraper/README.md#telemetry):
-`attempts{outcome}` in scope `receiver.pulled`, policy-controlled
-`duration` in scope `receiver.processing`, and database-specific lifecycle, feedback,
+`attempts{outcome}` in metric set `receiver.pulled`, policy-controlled
+`duration` in metric set `receiver.processing`, and database-specific lifecycle, feedback,
 checkpoint, and operational diagnostics.
 
 Collection succeeds after query validation and encoding, including empty
