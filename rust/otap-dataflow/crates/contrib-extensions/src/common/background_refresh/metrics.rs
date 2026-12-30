@@ -87,14 +87,18 @@ fn assert_auth_extension_metrics<M: BackgroundProviderMetrics>(
 
 /// Invokes a factory's production `create` hook and wires the result as the engine does.
 /// Verifies that the factory registers `extension.auth` under `expected_extension_type` on the
-/// entity that the engine wires, and that it is released with the extension.
+/// entity that the engine wires, and that both are removed with the pipeline instance.
 #[cfg(test)]
 pub fn assert_factory_registers_extension_auth_metrics(
     factory: &otel_arrow_dfe_engine::ExtensionFactory,
     config: serde_json::Value,
     expected_extension_type: &str,
 ) {
-    let (mut ext_ctx, registry) = otel_arrow_dfe_engine::testing::test_extension_ctx();
+    let registry = TelemetryRegistryHandle::new();
+    let mut pipeline_ctx = otel_arrow_dfe_engine::context::ControllerContext::new(registry.clone())
+        .pipeline_context_with("test_group".into(), "test_pipeline".into(), 0, 1, 0);
+    let instance = otel_arrow_dfe_engine::testing::register_test_instance(&mut pipeline_ctx);
+    let mut ext_ctx = pipeline_ctx.extension_context("test_extension".into());
     let entities_before = registry.entity_count();
     let metrics_before = registry.metric_set_count();
 
@@ -142,11 +146,10 @@ pub fn assert_factory_registers_extension_auth_metrics(
     );
 
     drop(wrapper);
-    assert_eq!(
-        (registry.entity_count(), registry.metric_set_count()),
-        (entities_before, metrics_before),
-        "the extension must release its entities and metric set"
-    );
+    assert!(registry.entity(entity).is_some());
+    drop(instance);
+    assert!(registry.entity(entity).is_none());
+    assert_eq!(registry.metric_set_count(), 0);
 }
 
 #[cfg(test)]
@@ -236,7 +239,8 @@ impl BackgroundProviderMetrics for AuthExtensionMetrics {
 
 impl BackgroundProviderMetricsTracker<AuthExtensionMetrics> {
     /// Registers `extension.auth` on the shared variant of the extension that is being created.
-    /// The set is released with the variant.
+    /// The set is removed with the pipeline instance, or while the pipeline is built if no node
+    /// uses the extension.
     #[must_use]
     pub fn register(ext_ctx: &ExtensionContext, extension_type: &'static str) -> Self {
         Self::new(

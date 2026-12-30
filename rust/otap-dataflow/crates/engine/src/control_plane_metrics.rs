@@ -32,7 +32,6 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricSetHandler};
 #[cfg(test)]
 use otel_arrow_dfe_telemetry::registry::MetricSetKey;
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::reporter::{MetricsReporter, ReportOutcome};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use std::fmt::Debug;
@@ -300,38 +299,16 @@ pub(crate) struct PipelineCompletionMetrics {
     pub unwind_depth: Mmsc,
 }
 
-struct RegisteredMetricSet<M: MetricSetHandler + Default + Debug + Send + Sync> {
-    metrics: MetricSet<M>,
-    registry: TelemetryRegistryHandle,
-}
-
-impl<M: MetricSetHandler + Default + Debug + Send + Sync> RegisteredMetricSet<M> {
-    fn new(pipeline_ctx: &PipelineContext) -> Self {
-        let entity_key = pipeline_ctx.instance_entities().instance;
-        Self {
-            metrics: pipeline_ctx.register_metric_set_for_entity::<M>(entity_key),
-            registry: pipeline_ctx.metrics_registry(),
-        }
-    }
-
-    #[cfg(test)]
-    fn metric_set_key(&self) -> MetricSetKey {
-        self.metrics.metric_set_key()
-    }
-}
-
-impl<M: MetricSetHandler + Default + Debug + Send + Sync> Drop for RegisteredMetricSet<M> {
-    fn drop(&mut self) {
-        let _ = self
-            .registry
-            .unregister_metric_set(self.metrics.metric_set_key());
-    }
+fn register_on_instance<M: MetricSetHandler + Default + Debug + Send + Sync>(
+    pipeline_ctx: &PipelineContext,
+) -> MetricSet<M> {
+    pipeline_ctx.register_metric_set_for_entity(pipeline_ctx.instance_entities().instance)
 }
 
 /// Completes the reliable handoff shared by actor-owned metric states.
 async fn finish_registered_metric_set_reporting<M>(
     reporter: &MetricsReporter,
-    registered: Option<&RegisteredMetricSet<M>>,
+    registered: Option<&MetricSet<M>>,
     dirty: &mut bool,
     deadline: Instant,
 ) -> Result<(), TelemetryError>
@@ -344,7 +321,7 @@ where
 
     if *dirty
         && reporter
-            .report_snapshot_reliably_until(registered.metrics.snapshot(), deadline)
+            .report_snapshot_reliably_until(registered.snapshot(), deadline)
             .await?
             == ReportOutcome::Sent
     {
@@ -356,7 +333,7 @@ where
 pub(crate) struct RuntimeControlMetricsState {
     level: MetricLevel,
     reporter: MetricsReporter,
-    metrics: Option<RegisteredMetricSet<RuntimeControlMetrics>>,
+    metrics: Option<MetricSet<RuntimeControlMetrics>>,
     /// Whether the actor-owned state has changed since the last accepted
     /// snapshot. This gates periodic reporting so unchanged retry loops do not
     /// keep publishing identical control-plane snapshots.
@@ -394,7 +371,7 @@ impl RuntimeControlMetricsState {
         Self {
             level,
             reporter,
-            metrics: (level != MetricLevel::None).then(|| RegisteredMetricSet::new(pipeline_ctx)),
+            metrics: (level != MetricLevel::None).then(|| register_on_instance(pipeline_ctx)),
             dirty: level != MetricLevel::None,
             drain_active: false,
             drain_pending_receivers: 0,
@@ -421,9 +398,7 @@ impl RuntimeControlMetricsState {
 
     #[cfg(test)]
     pub(crate) fn metric_set_key(&self) -> Option<MetricSetKey> {
-        self.metrics
-            .as_ref()
-            .map(RegisteredMetricSet::metric_set_key)
+        self.metrics.as_ref().map(MetricSet::metric_set_key)
     }
 
     #[must_use]
@@ -573,64 +548,56 @@ impl RuntimeControlMetricsState {
             return Ok(());
         };
 
+        registered.drain_active.set(u64::from(self.drain_active));
         registered
-            .metrics
-            .drain_active
-            .set(u64::from(self.drain_active));
-        registered
-            .metrics
             .drain_pending_receivers
             .set(self.drain_pending_receivers);
         registered
-            .metrics
             .pending_sends_buffered
             .set(self.pending_sends_buffered);
-        registered.metrics.timers_active.set(self.timers_active);
+        registered.timers_active.set(self.timers_active);
         registered
-            .metrics
             .telemetry_timers_active
             .set(self.telemetry_timers_active);
 
         if self.level >= MetricLevel::Normal {
-            registered.metrics.shutdown_received = self.shutdown_received.into();
-            registered.metrics.drain_ingress_sent = self.drain_ingress_sent.into();
-            registered.metrics.receiver_drained_received = self.receiver_drained_received.into();
-            registered.metrics.downstream_shutdown_sent = self.downstream_shutdown_sent.into();
-            registered.metrics.shutdown_deadline_forced = self.shutdown_deadline_forced.into();
-            registered.metrics.start_timer_received = self.start_timer_received.into();
-            registered.metrics.cancel_timer_received = self.cancel_timer_received.into();
-            registered.metrics.start_telemetry_timer_received =
-                self.start_telemetry_timer_received.into();
-            registered.metrics.cancel_telemetry_timer_received =
+            registered.shutdown_received = self.shutdown_received.into();
+            registered.drain_ingress_sent = self.drain_ingress_sent.into();
+            registered.receiver_drained_received = self.receiver_drained_received.into();
+            registered.downstream_shutdown_sent = self.downstream_shutdown_sent.into();
+            registered.shutdown_deadline_forced = self.shutdown_deadline_forced.into();
+            registered.start_timer_received = self.start_timer_received.into();
+            registered.cancel_timer_received = self.cancel_timer_received.into();
+            registered.start_telemetry_timer_received = self.start_telemetry_timer_received.into();
+            registered.cancel_telemetry_timer_received =
                 self.cancel_telemetry_timer_received.into();
-            registered.metrics.timer_tick_sent = self.timer_tick_sent.into();
-            registered.metrics.collect_telemetry_sent = self.collect_telemetry_sent.into();
+            registered.timer_tick_sent = self.timer_tick_sent.into();
+            registered.collect_telemetry_sent = self.collect_telemetry_sent.into();
         } else {
-            registered.metrics.shutdown_received = Counter::default();
-            registered.metrics.drain_ingress_sent = Counter::default();
-            registered.metrics.receiver_drained_received = Counter::default();
-            registered.metrics.downstream_shutdown_sent = Counter::default();
-            registered.metrics.shutdown_deadline_forced = Counter::default();
-            registered.metrics.start_timer_received = Counter::default();
-            registered.metrics.cancel_timer_received = Counter::default();
-            registered.metrics.start_telemetry_timer_received = Counter::default();
-            registered.metrics.cancel_telemetry_timer_received = Counter::default();
-            registered.metrics.timer_tick_sent = Counter::default();
-            registered.metrics.collect_telemetry_sent = Counter::default();
+            registered.shutdown_received = Counter::default();
+            registered.drain_ingress_sent = Counter::default();
+            registered.receiver_drained_received = Counter::default();
+            registered.downstream_shutdown_sent = Counter::default();
+            registered.shutdown_deadline_forced = Counter::default();
+            registered.start_timer_received = Counter::default();
+            registered.cancel_timer_received = Counter::default();
+            registered.start_telemetry_timer_received = Counter::default();
+            registered.cancel_telemetry_timer_received = Counter::default();
+            registered.timer_tick_sent = Counter::default();
+            registered.collect_telemetry_sent = Counter::default();
         }
 
         if self.level >= MetricLevel::Detailed {
-            registered.metrics.drain_receiver_phase_duration_ns =
-                self.drain_receiver_phase_duration_ns;
-            registered.metrics.drain_total_duration_ns = self.drain_total_duration_ns;
+            registered.drain_receiver_phase_duration_ns = self.drain_receiver_phase_duration_ns;
+            registered.drain_total_duration_ns = self.drain_total_duration_ns;
         } else {
-            registered.metrics.drain_receiver_phase_duration_ns = Mmsc::default();
-            registered.metrics.drain_total_duration_ns = Mmsc::default();
+            registered.drain_receiver_phase_duration_ns = Mmsc::default();
+            registered.drain_total_duration_ns = Mmsc::default();
         }
 
         match self
             .reporter
-            .try_report_snapshot_with_outcome(registered.metrics.snapshot())?
+            .try_report_snapshot_with_outcome(registered.snapshot())?
         {
             ReportOutcome::Sent => {
                 if self.level >= MetricLevel::Normal {
@@ -680,7 +647,7 @@ impl RuntimeControlMetricsState {
 pub(crate) struct PipelineCompletionMetricsState {
     level: MetricLevel,
     reporter: MetricsReporter,
-    metrics: Option<RegisteredMetricSet<PipelineCompletionMetrics>>,
+    metrics: Option<MetricSet<PipelineCompletionMetrics>>,
     /// Whether the latest completion-path state has not yet been accepted by
     /// the telemetry reporter. This avoids re-sending identical snapshots while
     /// still preserving backlog-to-zero transitions and accumulated deltas when
@@ -707,7 +674,7 @@ impl PipelineCompletionMetricsState {
         Self {
             level,
             reporter,
-            metrics: (level != MetricLevel::None).then(|| RegisteredMetricSet::new(pipeline_ctx)),
+            metrics: (level != MetricLevel::None).then(|| register_on_instance(pipeline_ctx)),
             dirty: level != MetricLevel::None,
             pending_sends_buffered: 0,
             deliver_ack_received: 0,
@@ -724,9 +691,7 @@ impl PipelineCompletionMetricsState {
 
     #[cfg(test)]
     pub(crate) fn metric_set_key(&self) -> Option<MetricSetKey> {
-        self.metrics
-            .as_ref()
-            .map(RegisteredMetricSet::metric_set_key)
+        self.metrics.as_ref().map(MetricSet::metric_set_key)
     }
 
     #[must_use]
@@ -824,38 +789,37 @@ impl PipelineCompletionMetricsState {
         };
 
         registered
-            .metrics
             .pending_sends_buffered
             .set(self.pending_sends_buffered);
         if self.level >= MetricLevel::Normal {
-            registered.metrics.deliver_ack_received = self.deliver_ack_received.into();
-            registered.metrics.deliver_nack_received = self.deliver_nack_received.into();
-            registered.metrics.ack_attempted = self.ack_attempted.into();
-            registered.metrics.nack_attempted = self.nack_attempted.into();
-            registered.metrics.ack_delivered = self.ack_delivered.into();
-            registered.metrics.nack_delivered = self.nack_delivered.into();
-            registered.metrics.ack_dropped_no_interest = self.ack_dropped_no_interest.into();
-            registered.metrics.nack_dropped_no_interest = self.nack_dropped_no_interest.into();
+            registered.deliver_ack_received = self.deliver_ack_received.into();
+            registered.deliver_nack_received = self.deliver_nack_received.into();
+            registered.ack_attempted = self.ack_attempted.into();
+            registered.nack_attempted = self.nack_attempted.into();
+            registered.ack_delivered = self.ack_delivered.into();
+            registered.nack_delivered = self.nack_delivered.into();
+            registered.ack_dropped_no_interest = self.ack_dropped_no_interest.into();
+            registered.nack_dropped_no_interest = self.nack_dropped_no_interest.into();
         } else {
-            registered.metrics.deliver_ack_received = Counter::default();
-            registered.metrics.deliver_nack_received = Counter::default();
-            registered.metrics.ack_attempted = Counter::default();
-            registered.metrics.nack_attempted = Counter::default();
-            registered.metrics.ack_delivered = Counter::default();
-            registered.metrics.nack_delivered = Counter::default();
-            registered.metrics.ack_dropped_no_interest = Counter::default();
-            registered.metrics.nack_dropped_no_interest = Counter::default();
+            registered.deliver_ack_received = Counter::default();
+            registered.deliver_nack_received = Counter::default();
+            registered.ack_attempted = Counter::default();
+            registered.nack_attempted = Counter::default();
+            registered.ack_delivered = Counter::default();
+            registered.nack_delivered = Counter::default();
+            registered.ack_dropped_no_interest = Counter::default();
+            registered.nack_dropped_no_interest = Counter::default();
         }
 
         if self.level >= MetricLevel::Detailed {
-            registered.metrics.unwind_depth = self.unwind_depth;
+            registered.unwind_depth = self.unwind_depth;
         } else {
-            registered.metrics.unwind_depth = Mmsc::default();
+            registered.unwind_depth = Mmsc::default();
         }
 
         match self
             .reporter
-            .try_report_snapshot_with_outcome(registered.metrics.snapshot())?
+            .try_report_snapshot_with_outcome(registered.snapshot())?
         {
             ReportOutcome::Sent => {
                 if self.level >= MetricLevel::Normal {

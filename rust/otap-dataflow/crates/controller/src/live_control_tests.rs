@@ -1224,7 +1224,7 @@ fn register_committed_pipeline(
             // Some tests register pipelines in groups that are not in the live configuration.
             let context = &runtime.controller_context;
             let group = register_group_entity(context, &resolved.pipeline_group_id);
-            PipelineEntityOwner::register(context, group, &resolved.pipeline_id)
+            register_pipeline_entity(context, group, &resolved.pipeline_id)
         });
     let deployment = LogicalPipelineDeployment::new(
         resolved,
@@ -13723,8 +13723,8 @@ fn entity_test_config(
 fn live_entities(runtime: &ControllerRuntime<()>, pipeline_id: &str) -> (EntityKey, EntityKey) {
     let state = runtime.state.lock().unwrap();
     let key = PipelineKey::new("g1".into(), pipeline_id.to_owned().into());
-    let entity = &state.logical_pipelines[&key].entity;
-    (entity.key(), entity.group.key())
+    let deployment = &state.logical_pipelines[&key];
+    (deployment.entity.key(), deployment.group_entity().key())
 }
 
 fn wait_for_entity_count(runtime: &ControllerRuntime<()>, expected: usize) {
@@ -13807,7 +13807,7 @@ fn failed_create_releases_the_pipeline_entity() {
     let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
     let registry = runtime.controller_context.telemetry_registry();
     let pipeline = plan.target_deployment.entity.key();
-    let group = plan.target_deployment.entity.group.key();
+    let group = plan.target_deployment.group_entity().key();
     assert!(registry.entity(pipeline).is_some());
 
     Arc::clone(&runtime).run_rollout(plan);
@@ -13883,7 +13883,7 @@ fn create_does_not_commit_into_a_recreated_group() {
     let runtime = test_runtime(&empty_pipeline_group_config());
     let registry = runtime.controller_context.telemetry_registry();
     let plan = prepare_rollback_test_plan(&runtime, rollback_test_pipeline_config(1, false), 5, 5);
-    let old_group = plan.target_deployment.entity.group.key();
+    let old_group = plan.target_deployment.group_entity().key();
 
     let _ = runtime
         .request_delete_group("g1", 5)

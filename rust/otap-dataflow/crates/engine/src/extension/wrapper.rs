@@ -18,7 +18,6 @@ use crate::channel_mode::{LocalMode, SharedMode, wrap_extension_control_channel_
 use crate::config::ExtensionConfig;
 use crate::context::{ExtensionContext, ExtensionHostContext};
 use crate::control::{ExtensionControlMsg, ShutdownPayload};
-use crate::entity_context::{EntityTelemetryGuard, EntityTelemetryHandle};
 use crate::error::Error;
 use crate::local::extension as local_ext;
 use crate::local::message::LocalReceiver;
@@ -259,8 +258,6 @@ pub enum ExtensionWrapper {
         user_config: Arc<ExtensionUserConfig>,
         /// Engine runtime configuration for this extension.
         runtime_config: ExtensionConfig,
-        /// Telemetry guard for this extension entity, set during wiring.
-        telemetry: Option<EntityTelemetryGuard>,
         /// The lifecycle state (active with channels, or passive).
         lifecycle: ExtensionLifecycle<
             std::rc::Rc<dyn local_ext::Extension>,
@@ -280,8 +277,6 @@ pub enum ExtensionWrapper {
         user_config: Arc<ExtensionUserConfig>,
         /// Engine runtime configuration for this extension.
         runtime_config: ExtensionConfig,
-        /// Telemetry guard for this extension entity, set during wiring.
-        telemetry: Option<EntityTelemetryGuard>,
         /// The lifecycle state (active with channels, or passive).
         lifecycle:
             ExtensionLifecycle<Box<dyn shared_ext::Extension>, SharedReceiver<ExtensionControlMsg>>,
@@ -367,49 +362,31 @@ impl ExtensionWrapper {
         }
     }
 
-    pub(crate) fn with_entity_telemetry_guard(mut self, guard: EntityTelemetryGuard) -> Self {
-        match &mut self {
-            ExtensionWrapper::Local { telemetry, .. }
-            | ExtensionWrapper::Shared { telemetry, .. } => *telemetry = Some(guard),
-        }
-        self
-    }
-
     /// Registers the control channel of this variant, and its `pipeline_extension` entity
-    /// unless the factory did. The wrapper owns them from then on, together with the metric
-    /// sets that the factory registered.
+    /// unless the factory did.
     ///
     /// Call this only for variants that are kept after the unused ones are pruned.
     pub(crate) fn wire_telemetry(
         self,
-        ext_ctx: &mut ExtensionContext,
+        ext_ctx: &ExtensionContext,
         channel_metrics: &mut ChannelMetricsRegistry,
         channel_metrics_enabled: bool,
     ) -> (Self, EntityKey) {
-        let guard = ext_ctx.take_telemetry(self.variant()).into_guard();
-        let entity_key = guard.handle().entity_key();
+        let entity_key = ext_ctx.telemetry(self.variant()).entity_key();
         let wrapper = self.with_control_channel_metrics(
             ext_ctx.extension_id(),
-            guard.handle(),
+            entity_key,
             ext_ctx.host(),
             channel_metrics,
             channel_metrics_enabled,
         );
-        (wrapper.with_entity_telemetry_guard(guard), entity_key)
-    }
-
-    /// Extracts the wrapper's `EntityTelemetryGuard`, if one was wired.
-    pub(crate) fn take_telemetry_guard(&mut self) -> Option<EntityTelemetryGuard> {
-        match self {
-            ExtensionWrapper::Local { telemetry, .. }
-            | ExtensionWrapper::Shared { telemetry, .. } => telemetry.take(),
-        }
+        (wrapper, entity_key)
     }
 
     pub(crate) fn with_control_channel_metrics(
         self,
         extension_id: &ExtensionId,
-        entity_handle: &EntityTelemetryHandle,
+        entity_key: EntityKey,
         ext_ctx: &ExtensionHostContext,
         channel_metrics: &mut ChannelMetricsRegistry,
         channel_metrics_enabled: bool,
@@ -419,7 +396,6 @@ impl ExtensionWrapper {
                 name,
                 user_config,
                 runtime_config,
-                telemetry,
                 lifecycle,
                 instance_factory,
             } => {
@@ -445,7 +421,7 @@ impl ExtensionWrapper {
                         >(
                             extension_id.clone(),
                             ExtensionVariant::Local,
-                            entity_handle,
+                            entity_key,
                             ext_ctx,
                             channel_metrics,
                             channel_metrics_enabled,
@@ -468,7 +444,6 @@ impl ExtensionWrapper {
                     name,
                     user_config,
                     runtime_config,
-                    telemetry,
                     lifecycle,
                     instance_factory,
                 }
@@ -477,7 +452,6 @@ impl ExtensionWrapper {
                 name,
                 user_config,
                 runtime_config,
-                telemetry,
                 lifecycle,
                 instance_factory,
             } => {
@@ -503,7 +477,7 @@ impl ExtensionWrapper {
                         >(
                             extension_id.clone(),
                             ExtensionVariant::Shared,
-                            entity_handle,
+                            entity_key,
                             ext_ctx,
                             channel_metrics,
                             channel_metrics_enabled,
@@ -526,7 +500,6 @@ impl ExtensionWrapper {
                     name,
                     user_config,
                     runtime_config,
-                    telemetry,
                     lifecycle,
                     instance_factory,
                 }

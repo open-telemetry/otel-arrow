@@ -316,7 +316,8 @@ async fn empty_scopes_omits_query_param() {
 }
 
 /// Scenario: Production factory registration emits `extension.auth` under its own URN.
-/// Guarantees: `GCP_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+/// Guarantees: `GCP_AUTH_URN` is recorded as `extension.type`, and the metric set is
+/// removed with the pipeline instance.
 #[test]
 fn factory_registers_extension_auth_metrics() {
     assert_factory_registers_extension_auth_metrics(

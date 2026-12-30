@@ -19,10 +19,7 @@ use crate::control::{
     ControlSenders, Controllable, NodeControlMsg, PipelineCompletionMsgReceiver,
     PipelineCompletionMsgSender, RuntimeCtrlMsgReceiver, RuntimeCtrlMsgSender,
 };
-use crate::entity_context::{
-    NodeTaskContext, NodeTelemetryGuard, NodeTelemetryHandle, WiringOwner,
-    instrument_with_node_context,
-};
+use crate::entity_context::{NodeTaskContext, NodeTelemetryHandle, instrument_with_node_context};
 use crate::error::{Error, TypedError};
 use crate::flow_metrics::{
     FlowDurationMetricSet, FlowInputItemsMetrics, FlowInputMessageMetrics, FlowInputSizeMetrics,
@@ -145,7 +142,6 @@ pub(crate) fn make_node_metric_handles(
         .map(|(h, r)| register_per_output(h, |port| NodeOutputSizeMetrics::register(r, port)))
         .unwrap_or_default();
     NodeMetricHandles {
-        registry: pipeline_context.metrics_registry(),
         input,
         input_completion,
         input_items,
@@ -188,8 +184,6 @@ pub struct RuntimePipeline<PData: Debug> {
     nodes: NodeDefs<PData, PipeNode>,
     /// Channel metrics handles collected during build.
     channel_metrics: Vec<ChannelMetricsHandle>,
-    /// Ports and pdata channels, which are released once the pipeline has stopped.
-    wiring: Option<WiringOwner>,
     /// Admission refusal metrics handles collected during node construction.
     admission_metrics: Vec<crate::admission::metrics::AdmissionMetricsHandle>,
     /// Flags controlling pipeline-internal metrics collection/reporting.
@@ -343,7 +337,6 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
             extensions,
             nodes,
             channel_metrics: Default::default(),
-            wiring: None,
             admission_metrics: Default::default(),
             telemetry_policy,
             local_runtime_settings: TokioRuntimeSettings::default(),
@@ -371,10 +364,6 @@ impl<PData: 'static + Debug + Clone> RuntimePipeline<PData> {
     fn with_readiness_drop_callback(mut self, callback: impl FnMut() + 'static) -> Self {
         self.readiness_drop_callback = Some(Box::new(callback));
         self
-    }
-
-    pub(crate) fn set_wiring(&mut self, wiring: WiringOwner) {
-        self.wiring = Some(wiring);
     }
 
     pub(crate) fn set_channel_metrics(&mut self, channel_metrics: Vec<ChannelMetricsHandle>) {
@@ -429,7 +418,6 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
             extensions,
             nodes: _nodes,
             channel_metrics,
-            wiring,
             admission_metrics,
             telemetry_policy,
             local_runtime_settings,
@@ -467,12 +455,11 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         let ext_ctx = pipeline_context.extension_host_context();
         let ext_monitor = if telemetry_policy.pipeline_metrics {
             crate::extension_monitor::ExtensionMetricsMonitor::new(
-                ext_ctx.clone(),
                 EXTENSION_MONITOR_TICK_INTERVAL,
                 EXTENSION_MONITOR_COLLECT_TELEMETRY_INTERVAL,
             )
         } else {
-            crate::extension_monitor::ExtensionMetricsMonitor::disabled(ext_ctx.clone())
+            crate::extension_monitor::ExtensionMetricsMonitor::disabled()
         };
 
         // Lifecycle invariant: extensions start first, shut down last.
@@ -519,7 +506,6 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
 
         let mut control_senders = ControlSenders::default();
         let mut node_metric_entries: Vec<(usize, NodeMetricHandles)> = Vec::new();
-        let mut node_telemetry_guards: Vec<NodeTelemetryGuard> = Vec::new();
 
         // Build a name->index map from NodeDefs so we can resolve flow_metric
         // config before processors are spawned.
@@ -565,10 +551,8 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 NodeType::Exporter,
                 exporter.control_sender(),
             );
-            let telemetry_guard = exporter.take_telemetry_guard();
-            let node_entity_key = telemetry_guard.as_ref().map(|t| t.entity_key());
-            let telemetry_handle = telemetry_guard.as_ref().map(|t| t.handle());
-            node_telemetry_guards.extend(telemetry_guard);
+            let telemetry_handle = exporter.take_telemetry();
+            let node_entity_key = telemetry_handle.as_ref().map(|t| t.entity_key());
             let completion_emission_metrics =
                 make_completion_emission_metrics(&telemetry_handle, metric_level);
             // Collect per-node metrics for the controller (exporters have no output channels).
@@ -644,10 +628,8 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 NodeType::Processor,
                 processor.control_sender(),
             );
-            let telemetry_guard = processor.take_telemetry_guard();
-            let node_entity_key = telemetry_guard.as_ref().map(|t| t.entity_key());
-            let telemetry_handle = telemetry_guard.as_ref().map(|t| t.handle());
-            node_telemetry_guards.extend(telemetry_guard);
+            let telemetry_handle = processor.take_telemetry();
+            let node_entity_key = telemetry_handle.as_ref().map(|t| t.entity_key());
             let completion_emission_metrics =
                 make_completion_emission_metrics(&telemetry_handle, metric_level);
             // Collect per-node metrics for the controller.
@@ -788,10 +770,8 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                 NodeType::Receiver,
                 receiver.control_sender(),
             );
-            let telemetry_guard = receiver.take_telemetry_guard();
-            let node_entity_key = telemetry_guard.as_ref().map(|t| t.entity_key());
-            let telemetry_handle = telemetry_guard.as_ref().map(|t| t.handle());
-            node_telemetry_guards.extend(telemetry_guard);
+            let telemetry_handle = receiver.take_telemetry();
+            let node_entity_key = telemetry_handle.as_ref().map(|t| t.entity_key());
             // Collect per-node metrics for the controller (receivers have no input data channel).
             node_metric_entries.push((
                 node_id.index,
@@ -943,7 +923,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
         // `EXTENSION_SHUTDOWN_GRACE`). The "extensions stop last"
         // guarantee applies to the normal drain path only; see the
         // `extension_lifecycle` module docs.
-        let result = rt.block_on(async {
+        rt.block_on(async {
             async {
                     let loop_result: Result<Vec<_>, Error> = async {
                         let mut task_results = Vec::new();
@@ -1075,11 +1055,7 @@ impl<PData: 'static + Debug + Clone + ReceivedAtNode + Unwindable + FlowMetricHo
                     Ok(task_results)
                 }
                 .await
-        });
-        drop(wiring);
-        drop(flow_metric_state);
-        drop(node_telemetry_guards);
-        result
+        })
     }
 }
 
@@ -1201,7 +1177,7 @@ mod tests {
     use crate::config::{ExporterConfig, ReceiverConfig};
     use crate::context::ControllerContext;
     use crate::control::{pipeline_completion_msg_channel, runtime_ctrl_msg_channel};
-    use crate::entity_context::{NodeTelemetryGuard, NodeTelemetryHandle};
+    use crate::entity_context::NodeTelemetryHandle;
     use crate::exporter::ExporterWrapper;
     use crate::local::{exporter as local_exporter, receiver as local_receiver};
     use crate::message::ExporterInbox;
@@ -1453,11 +1429,10 @@ mod tests {
         let collector_task = tokio::spawn(metrics_system.collector().run_collection_loop());
 
         let entity_key = registry.register_entity(crate::entities::Engine {}, &[]);
-        let telemetry_handle = NodeTelemetryHandle::new(registry.clone(), entity_key);
-        let telemetry_guard = NodeTelemetryGuard::new(telemetry_handle.clone());
-        let mut metric_set = telemetry_handle
-            .entity_handle()
-            .register_measurement_metric_set_for_entity::<ChannelSenderMetrics>(entity_key);
+        let mut metric_set = registry
+            .register_metric_set_with_measurement_attributes_for_entity::<ChannelSenderMetrics>(
+                entity_key,
+            );
         metric_set
             .with(SignalOutcomeAttributes {
                 signal: SignalType::Logs,
@@ -1483,10 +1458,6 @@ mod tests {
         });
         assert_eq!(message_count, Some(1));
 
-        drop(telemetry_guard);
-        assert_eq!(registry.metric_set_count(), 1);
-        assert_eq!(registry.entity_count(), 1);
-
         let export_batch = registry.drain_metric_export_batch();
         let exported = export_batch
             .metric_sets
@@ -1501,6 +1472,7 @@ mod tests {
             .expect("messages descriptor should exist");
         assert_eq!(exported.values[message_count_index].to_u64_lossy(), 1);
 
+        registry.unregister_tree(entity_key);
         assert_eq!(registry.metric_set_count(), 0);
         assert_eq!(registry.entity_count(), 0);
 

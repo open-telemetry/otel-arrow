@@ -200,6 +200,11 @@ impl EntityRecord {
         &self.relationships
     }
 
+    /// Returns the targets of the `part_of` relationships.
+    pub(super) fn parents(&self) -> impl Iterator<Item = EntityKey> {
+        parents(&self.relationships)
+    }
+
     /// Returns what this entity adds to its own scope and to every scope it is
     /// projected onto.
     fn scope_attributes(&self) -> impl Iterator<Item = (AttributeField, AttributeValue)> {
@@ -246,6 +251,13 @@ impl ScopeDescriptors {
         let _ = descriptors.insert(fields, descriptor);
         descriptor
     }
+}
+
+fn parents(relationships: &[Relationship]) -> impl Iterator<Item = EntityKey> {
+    relationships
+        .iter()
+        .filter(|relationship| relationship.r#type == RelationshipType::PartOf)
+        .map(|relationship| relationship.target)
 }
 
 /// An invalid part of a registration. It is left out, except for a target with an
@@ -387,11 +399,7 @@ impl EntityRegistry {
             }
             true
         });
-        for relationship in &relationships {
-            let retained = self.retain(relationship.target);
-            debug_assert!(retained, "unregistered targets were dropped above");
-        }
-
+        let parents: Vec<_> = parents(&relationships).collect();
         let mut projected = self.project(descriptor, uid, &relationships, &mut rejections);
         let (mut fields, mut scope_values): (Vec<_>, Vec<_>) = projected
             .iter()
@@ -436,16 +444,20 @@ impl EntityRegistry {
             scope = Some(Arc::clone(&attrs));
             EntityEntry {
                 attrs,
-                // The reference of the owner.
-                refs: 1,
                 record,
                 projected,
-                owner_released: false,
+                children: Vec::new(),
             }
         });
+        let key = EntityKey::new(slot, uid);
+        for parent in parents {
+            if let Some(parent) = self.entry_mut(parent) {
+                parent.children.push(key);
+            }
+        }
 
         RegisteredEntity {
-            key: EntityKey::new(slot, uid),
+            key,
             scope: scope.expect("set when the entry is inserted"),
             rejections,
         }

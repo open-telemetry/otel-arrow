@@ -149,8 +149,8 @@ pub use controller_monitor::{
 };
 
 use live_control::{
-    ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment, PipelineEntityOwner,
-    PipelineLaunch, register_group_entity,
+    ControllerRuntime, LaunchedPipelineThread, LogicalPipelineDeployment, PipelineLaunch,
+    register_group_entity, register_pipeline_entity,
 };
 use placement::{CorePlacement, PipelinePlacement, PlacementPlanner, PlacementSnapshot};
 
@@ -1570,10 +1570,9 @@ impl<
         // Create the shared telemetry registry first - it is used by both the
         // observed state store and the internal telemetry system, and by the
         // controller context below.
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(
-            engine.telemetry.metric_unregister_grace_period,
-        );
-        let controller_ctx = ControllerContext::new(telemetry_registry.clone());
+        let telemetry_registry = TelemetryRegistryHandle::new();
+        let controller_ctx = ControllerContext::new(telemetry_registry.clone())
+            .with_entity_delete_grace(engine.telemetry.metric_unregister_grace_period);
         let controller_ctx = match state_directory {
             Some(root) => controller_ctx.with_state_directory(root),
             None => controller_ctx,
@@ -1783,7 +1782,7 @@ impl<
         };
         // The system group is not part of the live configuration, so its entities are owned
         // by this deployment, until the engine shuts down.
-        let observability_entity = PipelineEntityOwner::register(
+        let observability_entity = register_pipeline_entity(
             &controller_ctx,
             register_group_entity(&controller_ctx, &observability_pipeline.pipeline_group_id),
             &observability_pipeline.pipeline_id,
@@ -1890,6 +1889,7 @@ impl<
         // reports them once per engine, rather than duplicating across pipelines.
         let engine_entity_key = controller_ctx.engine_entity();
         let engine_registry = controller_ctx.telemetry_registry();
+        let entity_delete_queue = controller_ctx.entity_delete_queue();
         let engine_reporter = metrics_reporter.clone();
         let engine_metrics_memory_pressure_state = memory_pressure_state.clone();
         #[cfg(test)]
@@ -1932,6 +1932,7 @@ impl<
                                     error = err.to_string()
                                 );
                             }
+                            entity_delete_queue.sweep();
                         }
                     }
                 }
@@ -2270,11 +2271,12 @@ impl<
             let extension_id = extension_id.clone();
             let extension_config = Arc::clone(extension);
             let entity = EntityOwner::register(
-                telemetry_registry.clone(),
+                controller_context.entity_delete_queue(),
                 ControllerExtension {
                     id: extension_id.to_string(),
                     engine: controller_context.engine_entity(),
                 },
+                None,
             );
             let context = ControllerExtensionContext {
                 extension_id: extension_id.clone(),
@@ -3970,6 +3972,110 @@ groups: {}
         let snapshot = context.observed_state.snapshot();
         assert_eq!(snapshot.len(), 1, "only system observability is running");
         assert!(snapshot.values().all(|status| status.is_terminated()));
+        std::process::exit(0);
+    }
+
+    /// Scenario: a stopped pipeline is deleted in an engine with a grace period for entities.
+    /// Its observability pipeline has no metrics exporter, and nothing else stops after that.
+    /// Guarantees: the entity of the pipeline is not deleted before the grace period is over,
+    /// and is deleted after that.
+    #[test]
+    fn stopped_entities_are_deleted_without_a_metrics_exporter() {
+        if std::env::var_os("OTAP_CONSOLE_REPORTING_CHILD").is_none() {
+            run_console_reporting_child(
+                "tests::stopped_entities_are_deleted_without_a_metrics_exporter",
+            );
+            return;
+        }
+        let grace = Duration::from_secs(1);
+        let mut config =
+            admin_shutdown_test_config("127.0.0.1:0".parse().expect("loopback admin address"));
+        config.engine.telemetry.metric_unregister_grace_period = grace;
+        config.engine.telemetry.metrics_sampling_interval = Duration::from_millis(100);
+        config.groups = OtelDataflowSpec::from_yaml(
+            r#"
+version: otel_dataflow/v1
+groups:
+  g1:
+    pipelines:
+      p1:
+        policies:
+          resources:
+            core_allocation: {type: core_count, count: 1}
+        nodes:
+          receiver: {type: "urn:test:receiver:example"}
+          exporter: {type: "urn:test:exporter:example"}
+        connections:
+          - {from: receiver, to: exporter}
+"#,
+        )
+        .expect("pipeline config")
+        .groups;
+        let (options, context_rx) = admin_shutdown_test_options();
+        let controller = thread::spawn(move || {
+            Controller::new(test_pipeline_factory()).run_forever_with_options(config, options)
+        });
+        let context = context_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("controller extension starts");
+        let registry = &context.telemetry_registry;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let wait_for = |description: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(Instant::now() < deadline, "{description}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let pipeline = || {
+            let entities = registry.entities();
+            let mut keys = entities
+                .iter()
+                .filter(|entity| {
+                    entity.entity_type() == "pipeline"
+                        && entity
+                            .attributes()
+                            .any(|(key, value)| key == "id" && value.to_string_value() == "p1")
+                })
+                .map(|entity| entity.key());
+            keys.next()
+        };
+        wait_for("the pipeline should start", &|| pipeline().is_some());
+        let key = pipeline().expect("the pipeline is registered");
+
+        // Stop it first, so that the grace period starts right after the delete request.
+        let shutdown_id = std::cell::OnceCell::new();
+        wait_for("the shutdown should be accepted", &|| {
+            let initiator = otel_arrow_dfe_admin::PipelineShutdownInitiator::AdminApi;
+            let result = context
+                .control_plane
+                .shutdown_pipeline("g1", "p1", 5, initiator);
+            result.is_ok_and(|status| shutdown_id.set(status.shutdown_id).is_ok())
+        });
+        let shutdown_id = shutdown_id.get().expect("the shutdown was accepted");
+        wait_for("the pipeline should stop", &|| {
+            let status = context
+                .control_plane
+                .shutdown_status("g1", "p1", shutdown_id);
+            matches!(status, Ok(Some(status)) if status.state == "succeeded")
+        });
+        let deleted_at = std::cell::Cell::new(Instant::now());
+        wait_for("the pipeline should be deleted", &|| {
+            deleted_at.set(Instant::now());
+            context.control_plane.delete_pipeline("g1", "p1", 5).is_ok()
+        });
+        wait_for("the entity should be deleted", &|| {
+            registry.entity(key).is_none()
+        });
+        assert!(deleted_at.get().elapsed() >= grace);
+
+        context
+            .control_plane
+            .shutdown_all(1)
+            .expect("global shutdown accepted");
+        controller
+            .join()
+            .expect("controller thread finishes")
+            .expect("engine stops cleanly");
         std::process::exit(0);
     }
 

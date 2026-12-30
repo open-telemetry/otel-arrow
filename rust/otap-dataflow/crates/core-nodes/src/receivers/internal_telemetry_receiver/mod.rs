@@ -8,7 +8,7 @@
 //! configuration independently controls which signals are emitted as OTLP
 //! export requests into the observability pipeline. When metrics are disabled,
 //! their export accumulator is still drained without OTLP conversion so that
-//! retired metric sets can be released.
+//! the metric sets of deleted entities can be released.
 //!
 //! Registry-backed metrics can use a receiver-local export interval and a
 //! subset of OpenTelemetry metric views:
@@ -40,6 +40,7 @@ use otel_arrow_dfe_engine::ReceiverFactory;
 use otel_arrow_dfe_engine::config::ReceiverConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::NodeControlMsg;
+use otel_arrow_dfe_engine::entity_delete_queue::{EntityDeleteQueue, ExporterGuard};
 use otel_arrow_dfe_engine::error::Error;
 use otel_arrow_dfe_engine::local::receiver as local;
 use otel_arrow_dfe_engine::node::NodeId;
@@ -123,6 +124,10 @@ pub struct InternalTelemetryReceiver {
     /// Internal telemetry settings obtained from the pipeline context during construction.
     /// Contains the logs receiver channel, pre-encoded resource bytes, and registry handle.
     internal_telemetry: otel_arrow_dfe_telemetry::InternalTelemetrySettings,
+    /// Keeps the entities of stopped components until an export has collected their metrics.
+    /// Attached during construction, because other pipelines can stop before the receiver
+    /// starts.
+    exporter: ExporterGuard,
 }
 
 /// Declares the internal telemetry receiver as a local receiver factory.
@@ -147,7 +152,11 @@ pub static INTERNAL_TELEMETRY_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFac
             let config = InternalTelemetryReceiver::parse_config(&node_config.config)?;
 
             Ok(ReceiverWrapper::local(
-                InternalTelemetryReceiver::new_with_telemetry(config, internal_telemetry),
+                InternalTelemetryReceiver::new_with_telemetry(
+                    config,
+                    internal_telemetry,
+                    &pipeline.entity_delete_queue(),
+                ),
                 node,
                 node_config,
                 receiver_config,
@@ -162,13 +171,15 @@ pub static INTERNAL_TELEMETRY_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFac
 impl InternalTelemetryReceiver {
     /// Create a new receiver with the given configuration and internal telemetry settings.
     #[must_use]
-    pub const fn new_with_telemetry(
+    pub fn new_with_telemetry(
         config: Config,
         internal_telemetry: otel_arrow_dfe_telemetry::InternalTelemetrySettings,
+        entity_delete_queue: &Arc<EntityDeleteQueue>,
     ) -> Self {
         Self {
             config,
             internal_telemetry,
+            exporter: entity_delete_queue.attach_exporter(),
         }
     }
 
@@ -237,7 +248,9 @@ impl local::Receiver<OtapPdata> for InternalTelemetryReceiver {
         mut ctrl_msg_recv: local::ControlChannel<OtapPdata>,
         effect_handler: local::EffectHandler<OtapPdata>,
     ) -> Result<TerminalState, Error> {
-        let internal = self.internal_telemetry.clone();
+        // Declared before the pending export, so that it detaches after that is rolled back.
+        let exporter = self.exporter;
+        let internal = self.internal_telemetry;
         let logs_config = self.config.logs;
         let logs_enabled = self.config.logs_enabled();
         let metrics_enabled = self.config.metrics_enabled();
@@ -267,8 +280,12 @@ impl local::Receiver<OtapPdata> for InternalTelemetryReceiver {
             None
         };
         let mut logs = LogExportState::new(logs_config, logs_enabled, internal.registry.clone());
-        let mut metrics =
-            MetricExportState::new(metrics_interval, internal.registry.clone(), metrics_encoder);
+        let mut metrics = MetricExportState::new(
+            metrics_interval,
+            internal.registry.clone(),
+            Arc::clone(exporter.delete_queue()),
+            metrics_encoder,
+        );
 
         loop {
             tokio::select! {
@@ -309,8 +326,9 @@ impl local::Receiver<OtapPdata> for InternalTelemetryReceiver {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use futures::FutureExt as _;
     use logs::{LOG_BATCH_MAX_BYTES, default_log_batch_otlp, estimate_log_bytes};
-    use metrics::MetricExporter;
+    use metrics::{MetricExportState, MetricExporter};
     use otel_arrow_dfe_channel::mpsc;
     use otel_arrow_dfe_config::observed_state::SendPolicy;
     use otel_arrow_dfe_config::pipeline::telemetry::AttributeValue as ConfigAttributeValue;
@@ -318,9 +336,11 @@ mod tests {
     use otel_arrow_dfe_config::settings::telemetry::logs::{
         LoggingProviders, LogsConfig as TelemetryLogsConfig, ProviderMode,
     };
+    use otel_arrow_dfe_engine::context::ControllerContext;
     use otel_arrow_dfe_engine::control::{
         NodeControlMsg, RuntimeControlMsg, runtime_ctrl_msg_channel,
     };
+    use otel_arrow_dfe_engine::entities::{Engine, EntityOwner};
     use otel_arrow_dfe_engine::local::message::{LocalReceiver, LocalSender};
     use otel_arrow_dfe_engine::local::receiver::Receiver as _;
     use otel_arrow_dfe_engine::message::{Receiver as EngineReceiver, Sender as EngineSender};
@@ -336,7 +356,7 @@ mod tests {
     use otel_arrow_dfe_pdata_codec::PdataEncoding;
     use otel_arrow_dfe_telemetry::event::{LogEvent, ObservedEvent};
     use otel_arrow_dfe_telemetry::instrument::Counter;
-    use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
+    use otel_arrow_dfe_telemetry::registry::{EntityKey, TelemetryRegistryHandle};
     use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
     use otel_arrow_dfe_telemetry::testing::register_test_metric_set;
     use otel_arrow_dfe_telemetry::{
@@ -355,6 +375,60 @@ mod tests {
         /// Number of test events emitted.
         #[metric(unit = "{event}")]
         emitted: Counter<u64>,
+    }
+
+    /// Returns a delete queue with an exporter, and an entity that is queued in it.
+    fn delete_queue_with_entity(
+        registry: &TelemetryRegistryHandle,
+    ) -> (Arc<EntityDeleteQueue>, ExporterGuard, EntityKey) {
+        let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+        let exporter = delete_queue.attach_exporter();
+        let owner = EntityOwner::register(Arc::clone(&delete_queue), Engine {}, None);
+        let queued = owner.key();
+        drop(owner);
+        (delete_queue, exporter, queued)
+    }
+
+    /// Returns an effect handler that sends to the given output.
+    fn metrics_effect_handler(output: mpsc::Sender<OtapPdata>) -> local::EffectHandler<OtapPdata> {
+        let outputs = HashMap::from([("".into(), EngineSender::Local(LocalSender::mpsc(output)))]);
+        let (runtime_ctrl_tx, _) = runtime_ctrl_msg_channel(1);
+        let (_, metrics_reporter) = MetricsReporter::create_new_and_receiver(1);
+        local::EffectHandler::new(
+            test_node("internal_telemetry_receiver"),
+            outputs,
+            None,
+            runtime_ctrl_tx,
+            metrics_reporter,
+            test_pipeline_runtime_services(),
+        )
+    }
+
+    /// Returns the scope name and value of every data point, in the order of the scopes.
+    fn decode_metric_values(pdata: OtapPdata) -> Vec<(String, i64)> {
+        let bytes = pdata
+            .payload()
+            .into_encoded_bytes()
+            .expect("metrics are encoded");
+        let request =
+            ExportMetricsServiceRequest::decode(bytes).expect("valid OTLP metrics request");
+        let mut values = Vec::new();
+        for scope in &request.resource_metrics[0].scope_metrics {
+            let name = &scope.scope.as_ref().expect("scope").name;
+            for metric in &scope.metrics {
+                let Some(metric::Data::Sum(sum)) = &metric.data else {
+                    panic!("expected a sum metric")
+                };
+                for point in &sum.data_points {
+                    assert!(point.start_time_unix_nano <= point.time_unix_nano);
+                    let Some(number_data_point::Value::AsInt(value)) = point.value else {
+                        panic!("expected an integer metric data point")
+                    };
+                    values.push((name.clone(), value));
+                }
+            }
+        }
+        values
     }
 
     fn test_log_event() -> LogEvent {
@@ -382,6 +456,7 @@ mod tests {
                 default_metric_drain_interval: Duration::from_secs(60),
                 log_tap: None,
             },
+            &ControllerContext::new(TelemetryRegistryHandle::new()).entity_delete_queue(),
         )
     }
 
@@ -927,7 +1002,8 @@ mod tests {
     }
 
     /// Scenario: downstream delivery fails after a metric export transaction begins.
-    /// Guarantees: the drained metric values are restored for a later delivery attempt.
+    /// Guarantees: the drained metric values are restored for a later delivery attempt, and
+    /// an entity that was queued for deletion is gone although the delivery failed.
     #[test]
     fn failed_downstream_send_restores_drained_metric_batch() {
         let runtime = setup_test_runtime();
@@ -957,10 +1033,17 @@ mod tests {
                 test_pipeline_runtime_services(),
             );
 
-            let _error = MetricExporter::process_batch(&effect_handler, &registry, Some(&encoder))
-                .await
-                .expect_err("closed downstream must fail delivery");
+            let (delete_queue, _exporter, queued) = delete_queue_with_entity(&registry);
+            let _error = MetricExporter::process_batch(
+                &effect_handler,
+                &registry,
+                &delete_queue,
+                Some(&encoder),
+            )
+            .await
+            .expect_err("closed downstream must fail delivery");
 
+            assert!(registry.entity(queued).is_none());
             let retry = registry.drain_metric_export_batch();
             assert_eq!(retry.metric_sets.len(), 1);
             assert_eq!(
@@ -971,7 +1054,8 @@ mod tests {
     }
 
     /// Scenario: the receiver consumes registry metrics while metric emission is disabled.
-    /// Guarantees: the export accumulator is committed without downstream output or admin loss.
+    /// Guarantees: the export accumulator is committed without downstream output or admin loss,
+    /// and entities queued for deletion before are deleted.
     #[test]
     fn disabled_metrics_are_drained_without_emission() {
         let runtime = setup_test_runtime();
@@ -1000,9 +1084,11 @@ mod tests {
                 test_pipeline_runtime_services(),
             );
 
-            MetricExporter::process_batch(&effect_handler, &registry, None)
+            let (delete_queue, _exporter, queued) = delete_queue_with_entity(&registry);
+            MetricExporter::process_batch(&effect_handler, &registry, &delete_queue, None)
                 .await
                 .expect("disabled metrics must not access the closed downstream");
+            assert!(registry.entity(queued).is_none());
             assert!(
                 registry.drain_metric_export_batch().is_empty(),
                 "disabled metric output must still commit the export accumulator"
@@ -1017,6 +1103,159 @@ mod tests {
                 vec![otel_arrow_dfe_telemetry::metrics::MetricValue::U64(9)],
                 "discarding an ITS export must not consume the admin accumulator"
             );
+        });
+    }
+
+    /// Scenario: a periodic export is blocked downstream after it collected a live metric
+    /// set and one of an entity that was queued for deletion. As at shutdown, it is
+    /// cancelled and followed by the final flush. The live set gets a new value in between.
+    /// Guarantees: the entity is gone while the send is still blocked, and the final flush
+    /// has its last value and the merged live value, each exactly once.
+    #[test]
+    fn final_flush_exports_metrics_of_entities_deleted_by_a_blocked_export() {
+        use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricValue};
+
+        setup_test_runtime().block_on(async move {
+            let registry = TelemetryRegistryHandle::new();
+            let live = register_test_metric_set::<TestMetrics>(&registry, &[]);
+            let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+            let _exporter = delete_queue.attach_exporter();
+            let owner = EntityOwner::register(Arc::clone(&delete_queue), Engine {}, None);
+            let deleted: MetricSet<TestMetrics> =
+                registry.register_metric_set_for_entity(owner.key());
+            let accumulate = |metric_set: &MetricSet<TestMetrics>, value| {
+                registry.accumulate_metric_set_snapshot(
+                    metric_set.metric_set_key(),
+                    0,
+                    &[MetricValue::U64(value)],
+                );
+            };
+            accumulate(&live, 9);
+            accumulate(&deleted, 5);
+            let deleted = owner.key();
+            drop(owner);
+
+            let (output_tx, output_rx) = create_not_send_channel(1);
+            output_tx
+                .send(OtapPdata::new(
+                    Context::default(),
+                    OtlpProtoBytes::ExportMetricsRequest(Bytes::new()).into(),
+                ))
+                .expect("downstream blocker should enqueue");
+            let effect_handler = metrics_effect_handler(output_tx);
+            let mut metrics = MetricExportState::new(
+                Duration::from_millis(1),
+                registry.clone(),
+                Arc::clone(&delete_queue),
+                Some(MetricsOtlpEncoder::new(
+                    &ResourceLogs::default().encode_to_vec(),
+                )),
+            );
+
+            metrics
+                .run_once(&effect_handler)
+                .await
+                .expect("the interval should elapse");
+            assert!(registry.entity(deleted).is_some());
+            assert!(
+                metrics.run_once(&effect_handler).now_or_never().is_none(),
+                "the full output must block the export"
+            );
+            assert!(registry.entity(deleted).is_none());
+            assert_eq!(registry.metric_set_count(), 1);
+
+            accumulate(&live, 2);
+            metrics.cancel_pending();
+            let _blocker = output_rx.try_recv().expect("the blocker is still queued");
+            assert!(output_rx.try_recv().is_err());
+            metrics
+                .flush_until(&effect_handler, StdInstant::now() + Duration::from_secs(60))
+                .await
+                .expect("the output has room for the final flush");
+
+            let batch = output_rx.try_recv().expect("the final flush was sent");
+            assert_eq!(
+                decode_metric_values(batch),
+                [("engine".to_owned(), 5), ("test".to_owned(), 11)]
+            );
+            assert!(registry.drain_metric_export_batch().is_empty());
+        });
+    }
+
+    /// Scenario: the last snapshot of an entity is still queued in the metrics collector
+    /// when the entity is queued for deletion. The first export cannot flush because the
+    /// collector is not running yet, and the second one can.
+    /// Guarantees: a failed flush deletes nothing. The export that deletes the entity has
+    /// the snapshot.
+    #[test]
+    fn deletes_an_entity_only_with_its_queued_snapshot() {
+        use otel_arrow_dfe_telemetry::metrics::MetricSet;
+
+        setup_test_runtime().block_on(async move {
+            let registry = TelemetryRegistryHandle::new();
+            let noop = ProviderMode::Noop;
+            let config = TelemetryConfig {
+                logs: TelemetryLogsConfig {
+                    providers: LoggingProviders {
+                        global: noop,
+                        engine: noop,
+                        internal: noop,
+                        admin: noop,
+                    },
+                    ..TelemetryLogsConfig::default()
+                },
+                ..TelemetryConfig::default()
+            };
+            let telemetry = InternalTelemetrySystem::new(
+                &config,
+                Duration::from_secs(60),
+                registry.clone(),
+                None,
+                SendPolicy::default(),
+                LogContext::new,
+                None,
+            )
+            .expect("ITS telemetry system should start");
+            let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+            let _exporter = delete_queue.attach_exporter();
+            let owner = EntityOwner::register(Arc::clone(&delete_queue), Engine {}, None);
+            let deleted = owner.key();
+            let mut metric_set: MetricSet<TestMetrics> =
+                registry.register_metric_set_for_entity(deleted);
+            metric_set.emitted.add(5);
+            telemetry
+                .reporter()
+                .report(&mut metric_set)
+                .expect("the snapshot should be queued");
+            drop(owner);
+
+            let (output_tx, output_rx) = create_not_send_channel(1);
+            let effect_handler = metrics_effect_handler(output_tx);
+            let encoder = MetricsOtlpEncoder::new(&ResourceLogs::default().encode_to_vec());
+            let export = || {
+                MetricExporter::process_batch(
+                    &effect_handler,
+                    &registry,
+                    &delete_queue,
+                    Some(&encoder),
+                )
+            };
+
+            let _error = export().await.expect_err("the collector is not running");
+            assert!(registry.entity(deleted).is_some());
+
+            let cancel = CancellationToken::new();
+            let collector = tokio::task::spawn_local(telemetry.collector().run(cancel.clone()));
+            export().await.expect("the output has room");
+            assert!(registry.entity(deleted).is_none());
+            let batch = output_rx.try_recv().expect("the batch was sent");
+            assert_eq!(decode_metric_values(batch), [("engine".to_owned(), 5)]);
+
+            cancel.cancel();
+            collector
+                .await
+                .expect("collector task should join")
+                .expect("collector should stop cleanly");
         });
     }
 
@@ -1052,6 +1291,7 @@ mod tests {
                     default_metric_drain_interval: Duration::from_millis(10),
                     log_tap: None,
                 },
+                &ControllerContext::new(registry.clone()).entity_delete_queue(),
             );
 
             let (output_tx, output_rx) = create_not_send_channel(1);
@@ -1262,6 +1502,7 @@ mod tests {
                     logs: LogsConfig::default(),
                 },
                 telemetry.internal_telemetry_settings(),
+                &ControllerContext::new(registry.clone()).entity_delete_queue(),
             );
 
             let (output_tx, output_rx) = create_not_send_channel(4);
@@ -1374,6 +1615,181 @@ mod tests {
                 .expect("collector task should join")
                 .expect("collector should stop cleanly");
             drop(telemetry);
+        });
+    }
+
+    /// Returns a receiver that exports the metrics of the registry every few milliseconds.
+    fn test_metrics_receiver(
+        registry: &TelemetryRegistryHandle,
+        delete_queue: &Arc<EntityDeleteQueue>,
+    ) -> InternalTelemetryReceiver {
+        let interval = Duration::from_millis(5);
+        InternalTelemetryReceiver::new_with_telemetry(
+            Config {
+                signals: vec![InternalTelemetrySignal::Metrics],
+                metrics: MetricsConfig {
+                    interval: Some(interval),
+                    views: Vec::new(),
+                },
+                logs: LogsConfig::default(),
+            },
+            InternalTelemetrySettings {
+                logs_receiver: flume::bounded(1).1,
+                resource_field_bytes: ResourceLogs::default().encode_to_vec().into(),
+                registry: registry.clone(),
+                default_metric_drain_interval: interval,
+                log_tap: None,
+            },
+            delete_queue,
+        )
+    }
+
+    /// Registers an entity that records the given value and stops. Returns its key.
+    fn stop_entity_with_value(
+        registry: &TelemetryRegistryHandle,
+        delete_queue: &Arc<EntityDeleteQueue>,
+        value: u64,
+    ) -> EntityKey {
+        use otel_arrow_dfe_telemetry::metrics::{MetricSet, MetricValue};
+
+        let owner = EntityOwner::register(Arc::clone(delete_queue), Engine {}, None);
+        let metric_set: MetricSet<TestMetrics> =
+            registry.register_metric_set_for_entity(owner.key());
+        registry.accumulate_metric_set_snapshot(
+            metric_set.metric_set_key(),
+            0,
+            &[MetricValue::U64(value)],
+        );
+        owner.key()
+    }
+
+    /// Scenario: an entity stops after the receiver was built but before it is started.
+    /// Guarantees: the first export has the value of the entity, and deletes it.
+    #[test]
+    fn exports_an_entity_that_stopped_before_the_receiver_started() {
+        setup_test_runtime().block_on(async move {
+            let registry = TelemetryRegistryHandle::new();
+            let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+            let receiver = test_metrics_receiver(&registry, &delete_queue);
+            let stopped = stop_entity_with_value(&registry, &delete_queue, 5);
+            assert!(registry.entity(stopped).is_some());
+
+            let (output_tx, output_rx) = create_not_send_channel(1);
+            let (_ctrl_tx, receiver_task) = start_test_receiver(receiver, output_tx);
+            let batch = tokio::time::timeout(Duration::from_secs(30), output_rx.recv())
+                .await
+                .expect("the receiver should export")
+                .expect("the output should be open");
+            assert_eq!(decode_metric_values(batch), [("engine".to_owned(), 5)]);
+            assert!(registry.entity(stopped).is_none());
+            receiver_task.abort();
+        });
+    }
+
+    /// Scenario: a receiver is built and dropped without being started.
+    /// Guarantees: it no longer keeps stopped entities, neither one that stopped before nor
+    /// one that stops after it was dropped.
+    #[test]
+    fn receiver_that_never_started_keeps_no_entities() {
+        let registry = TelemetryRegistryHandle::new();
+        let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+        let receiver = test_metrics_receiver(&registry, &delete_queue);
+        let before = stop_entity_with_value(&registry, &delete_queue, 1);
+        assert!(registry.entity(before).is_some());
+
+        drop(receiver);
+        assert!(registry.entity(before).is_none());
+        let after = stop_entity_with_value(&registry, &delete_queue, 1);
+        assert!(registry.entity(after).is_none());
+    }
+
+    /// Scenario: the receiver ends with an error because its output is closed, while an
+    /// entity is within its grace period. Only the regular sweep runs after that.
+    /// Guarantees: the entity is not deleted before its grace period is over, and is deleted
+    /// after that.
+    #[test]
+    fn grace_period_applies_after_the_receiver_failed() {
+        setup_test_runtime().block_on(async move {
+            let grace = Duration::from_millis(500);
+            let registry = TelemetryRegistryHandle::new();
+            let delete_queue = ControllerContext::new(registry.clone())
+                .with_entity_delete_grace(grace)
+                .entity_delete_queue();
+            let receiver = test_metrics_receiver(&registry, &delete_queue);
+            let stopped_at = StdInstant::now();
+            let stopped = stop_entity_with_value(&registry, &delete_queue, 5);
+
+            let (output_tx, output_rx) = create_not_send_channel(1);
+            drop(output_rx);
+            let (_ctrl_tx, receiver_task) = start_test_receiver(receiver, output_tx);
+            let _error = tokio::time::timeout(Duration::from_secs(30), receiver_task)
+                .await
+                .expect("the receiver should end")
+                .expect("the receiver should not panic")
+                .err()
+                .expect("a closed output should fail the receiver");
+
+            while registry.entity(stopped).is_some() {
+                assert!(stopped_at.elapsed() < Duration::from_secs(30));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                delete_queue.sweep();
+            }
+            assert!(stopped_at.elapsed() >= grace);
+            assert_eq!(registry.metric_set_count(), 0);
+        });
+    }
+
+    /// Scenario: the output is blocked while entities stop one after the other. Then the
+    /// receiver is shut down, and the output accepts messages again.
+    /// Guarantees: what arrives downstream adds up to exactly what the entities recorded,
+    /// and nothing is left in the registry.
+    #[test]
+    fn shutdown_exports_entities_that_stopped_while_the_output_was_blocked() {
+        setup_test_runtime().block_on(async move {
+            let registry = TelemetryRegistryHandle::new();
+            let delete_queue = ControllerContext::new(registry.clone()).entity_delete_queue();
+            let receiver = test_metrics_receiver(&registry, &delete_queue);
+            let (output_tx, output_rx) = create_not_send_channel(1);
+            output_tx
+                .send(OtapPdata::new(
+                    Context::default(),
+                    OtlpProtoBytes::ExportMetricsRequest(Bytes::new()).into(),
+                ))
+                .expect("downstream blocker should enqueue");
+            let first = stop_entity_with_value(&registry, &delete_queue, 1);
+            let (ctrl_tx, receiver_task) = start_test_receiver(receiver, output_tx);
+            // The blocked export deletes the first entity once it has its value.
+            let deadline = StdInstant::now() + Duration::from_secs(30);
+            while registry.entity(first).is_some() {
+                assert!(StdInstant::now() < deadline, "no export started");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            for value in [10, 100, 1000] {
+                let _ = stop_entity_with_value(&registry, &delete_queue, value);
+            }
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline,
+                    reason: "test shutdown".to_owned(),
+                })
+                .expect("shutdown control should enqueue");
+            let _blocker = output_rx.recv().await.expect("the blocker is queued");
+            let mut total = 0;
+            while let Ok(batch) = output_rx.recv().await {
+                total += decode_metric_values(batch)
+                    .iter()
+                    .map(|(_, value)| value)
+                    .sum::<i64>();
+            }
+            let _state = receiver_task
+                .await
+                .expect("the receiver should not panic")
+                .expect("the final flush should succeed");
+            assert_eq!(total, 1111);
+            assert_eq!(registry.metric_set_count(), 0);
+            assert_eq!(registry.entity_count(), 0);
+            assert!(registry.drain_metric_export_batch().is_empty());
         });
     }
 }

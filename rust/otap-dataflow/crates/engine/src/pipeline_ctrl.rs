@@ -37,7 +37,6 @@ use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttribut
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::event::{EngineEvent, ObservedEventReporter};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
-use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry::{otel_debug, otel_warn};
 use std::cell::RefCell;
@@ -163,8 +162,6 @@ fn opt_min<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
 
 /// Per-node metrics handles for recording input/output outcomes.
 pub(crate) struct NodeMetricHandles {
-    /// Registry handle for automatic unregistration on drop.
-    pub(crate) registry: TelemetryRegistryHandle,
     /// Message metrics for the node's input channel.
     pub(crate) input: Option<MeasurementMetricSet<NodeInputMetrics>>,
     /// Completion duration measured from the node's input boundary.
@@ -266,47 +263,6 @@ pub(crate) fn snapshot_node_metrics_with_handles(
         }
     }
     snapshots
-}
-
-impl Drop for NodeMetricHandles {
-    fn drop(&mut self) {
-        if let Some(input) = self.input.take() {
-            let _ = self.registry.unregister_metric_set(input.metric_set_key());
-        }
-        if let Some(input_completion) = self.input_completion.take() {
-            let _ = self
-                .registry
-                .unregister_metric_set(input_completion.metric_set_key());
-        }
-        if let Some(input_items) = self.input_items.take() {
-            let _ = self
-                .registry
-                .unregister_metric_set(input_items.metric_set_key());
-        }
-        if let Some(input_size) = self.input_size.take() {
-            let _ = self
-                .registry
-                .unregister_metric_set(input_size.metric_set_key());
-        }
-        for output in self.outputs.drain(..) {
-            let _ = self.registry.unregister_metric_set(output.metric_set_key());
-        }
-        for output_completion in self.output_completion.drain(..) {
-            let _ = self
-                .registry
-                .unregister_metric_set(output_completion.metric_set_key());
-        }
-        for output_items in self.output_items.drain(..) {
-            let _ = self
-                .registry
-                .unregister_metric_set(output_items.metric_set_key());
-        }
-        for output_size in self.output_size.drain(..) {
-            let _ = self
-                .registry
-                .unregister_metric_set(output_size.metric_set_key());
-        }
-    }
 }
 
 /// Manages runtime-control messages and per-node recurring timers (tick and telemetry).
@@ -3051,7 +3007,6 @@ mod tests {
             node_metric_handles.push(None);
         }
         node_metric_handles[nodes[0].index] = Some(NodeMetricHandles {
-            registry: registry.clone(),
             input: None,
             input_completion: None,
             input_items: None,
@@ -3063,7 +3018,6 @@ mod tests {
             completion_emission: None,
         });
         node_metric_handles[nodes[1].index] = Some(NodeMetricHandles {
-            registry: registry.clone(),
             input: Some(proc_input),
             input_completion: Some(proc_completion),
             input_items: Some(proc_input_items),
@@ -3075,7 +3029,6 @@ mod tests {
             completion_emission: None,
         });
         node_metric_handles[nodes[2].index] = Some(NodeMetricHandles {
-            registry: registry.clone(),
             input: Some(exp_input),
             input_completion: Some(exp_completion),
             input_items: Some(exp_input_items),

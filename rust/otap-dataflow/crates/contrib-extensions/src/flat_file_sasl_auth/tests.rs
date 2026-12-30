@@ -446,7 +446,8 @@ fn factory_honors_startup_timeout_override() {
 }
 
 /// Scenario: Production factory registration emits `extension.auth` under its own URN.
-/// Guarantees: `FLAT_FILE_SASL_AUTH_URN` is recorded as `extension.type` and cleans up on drop.
+/// Guarantees: `FLAT_FILE_SASL_AUTH_URN` is recorded as `extension.type`, and the metric set is
+/// removed with the pipeline instance.
 #[test]
 fn factory_registers_extension_auth_metrics() {
     let directory = test_directory();

@@ -16,7 +16,7 @@ use crate::control::{
     Controllable, NodeControlMsg, PipelineCompletionMsgSender, RuntimeCtrlMsgSender,
 };
 use crate::effect_handler::SourceTagging;
-use crate::entity_context::NodeTelemetryGuard;
+use crate::entity_context::NodeTelemetryHandle;
 use crate::error::{Error, ReceiverErrorKind};
 use crate::local::message::{LocalReceiver, LocalSender};
 use crate::local::receiver as local;
@@ -115,7 +115,7 @@ pub enum ReceiverWrapper<PData> {
         /// A receiver for pdata messages.
         pdata_receiver: Option<LocalReceiver<PData>>,
         /// Telemetry guard for node lifecycle cleanup.
-        telemetry: Option<NodeTelemetryGuard>,
+        telemetry: Option<NodeTelemetryHandle>,
         /// Whether outgoing messages need source node tagging.
         source_tag: SourceTagging,
         /// Pipeline plan for materializing selected composites.
@@ -146,7 +146,7 @@ pub enum ReceiverWrapper<PData> {
         /// A receiver for pdata messages.
         pdata_receiver: Option<SharedReceiver<PData>>,
         /// Telemetry guard for node lifecycle cleanup.
-        telemetry: Option<NodeTelemetryGuard>,
+        telemetry: Option<NodeTelemetryHandle>,
         /// Whether outgoing messages need source node tagging.
         source_tag: SourceTagging,
         /// Pipeline plan for materializing selected composites.
@@ -264,7 +264,7 @@ impl<PData> ReceiverWrapper<PData> {
         }
     }
 
-    pub(crate) fn with_node_telemetry_guard(self, guard: NodeTelemetryGuard) -> Self {
+    pub(crate) fn with_node_telemetry(self, handle: NodeTelemetryHandle) -> Self {
         match self {
             ReceiverWrapper::Local {
                 node_id,
@@ -289,7 +289,7 @@ impl<PData> ReceiverWrapper<PData> {
                 control_receiver,
                 pdata_senders,
                 pdata_receiver,
-                telemetry: Some(guard),
+                telemetry: Some(handle),
                 source_tag,
                 context_materialization_plan,
                 node_bindings,
@@ -318,7 +318,7 @@ impl<PData> ReceiverWrapper<PData> {
                 control_receiver,
                 pdata_senders,
                 pdata_receiver,
-                telemetry: Some(guard),
+                telemetry: Some(handle),
                 source_tag,
                 context_materialization_plan,
                 node_bindings,
@@ -327,7 +327,7 @@ impl<PData> ReceiverWrapper<PData> {
         }
     }
 
-    pub(crate) const fn take_telemetry_guard(&mut self) -> Option<NodeTelemetryGuard> {
+    pub(crate) const fn take_telemetry(&mut self) -> Option<NodeTelemetryHandle> {
         match self {
             ReceiverWrapper::Local { telemetry, .. } => telemetry.take(),
             ReceiverWrapper::Shared { telemetry, .. } => telemetry.take(),

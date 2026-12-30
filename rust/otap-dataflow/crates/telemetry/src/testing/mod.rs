@@ -33,17 +33,14 @@ pub fn register_test_entity(
     registry.register_entity(TestEntity {}, &scope)
 }
 
-/// Registers a metric set that holds the only reference to a new [`TestEntity`] with the
-/// given scope attributes, so the entity is removed together with the metric set.
+/// Registers a metric set on a new [`TestEntity`] with the given scope attributes.
 #[must_use]
 pub fn register_test_metric_set<T: MetricSetHandler + Default + Debug + Send + Sync>(
     registry: &TelemetryRegistryHandle,
     scope: &[(&'static str, &str)],
 ) -> MetricSet<T> {
     let entity = register_test_entity(registry, scope);
-    let metric_set = registry.register_metric_set_for_entity(entity);
-    let _ = registry.unregister_entity(entity);
-    metric_set
+    registry.register_metric_set_for_entity(entity)
 }
 
 /// Registers a metric set with measurement attributes the way release builds do: repeated
@@ -63,47 +60,64 @@ pub fn register_measurement_metric_set_without_debug_checks<
     )
 }
 
-/// Runs `f` and returns its result with the `error` field of every event named
+/// Runs `f` and returns its result with the `error` field of every error named
 /// `event_name` that it logged on this thread.
 #[cfg(test)]
 pub(crate) fn capture_errors<T>(
     event_name: &'static str,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<String>) {
+    capture_events(event_name, tracing::Level::ERROR, "error", f)
+}
+
+/// Runs `f` and returns its result with the given field of every event named
+/// `event_name` that it logged on this thread. All of them must have the given level.
+#[cfg(any(test, feature = "testing"))]
+pub fn capture_events<T>(
+    event_name: &'static str,
+    level: tracing::Level,
+    field: &'static str,
+    f: impl FnOnce() -> T,
+) -> (T, Vec<String>) {
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
     #[derive(Clone)]
-    struct Errors {
+    struct Events {
         event_name: &'static str,
-        messages: Arc<Mutex<Vec<String>>>,
+        level: tracing::Level,
+        field: &'static str,
+        values: Arc<Mutex<Vec<String>>>,
     }
 
-    impl<S: tracing::Subscriber> Layer<S> for Errors {
+    impl<S: tracing::Subscriber> Layer<S> for Events {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-            struct ErrorField<'a>(&'a mut Vec<String>);
-            impl tracing::field::Visit for ErrorField<'_> {
+            struct Field<'a>(&'static str, &'a mut Vec<String>);
+            impl tracing::field::Visit for Field<'_> {
                 fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
-                    if field.name() == "error" {
-                        self.0.push(format!("{value:?}"));
+                    if field.name() == self.0 {
+                        self.1.push(format!("{value:?}"));
                     }
                 }
             }
             if event.metadata().name() == self.event_name {
-                assert_eq!(*event.metadata().level(), tracing::Level::ERROR);
-                event.record(&mut ErrorField(
-                    &mut self.messages.lock().expect("not poisoned"),
+                assert_eq!(*event.metadata().level(), self.level);
+                event.record(&mut Field(
+                    self.field,
+                    &mut self.values.lock().expect("not poisoned"),
                 ));
             }
         }
     }
 
-    let errors = Errors {
+    let events = Events {
         event_name,
-        messages: Arc::default(),
+        level,
+        field,
+        values: Arc::default(),
     };
-    let subscriber = tracing_subscriber::registry().with(errors.clone());
+    let subscriber = tracing_subscriber::registry().with(events.clone());
     let result = tracing::subscriber::with_default(subscriber, f);
-    let messages = errors.messages.lock().expect("not poisoned").clone();
-    (result, messages)
+    let values = events.values.lock().expect("not poisoned").clone();
+    (result, values)
 }

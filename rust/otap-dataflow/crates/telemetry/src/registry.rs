@@ -10,21 +10,19 @@ use crate::entity::{
     Entity, EntityRecord, EntityRegistry, NewEntity, ScopeAttribute, Uid, report_rejections,
 };
 use crate::metrics::{
-    MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch, MetricExportCheckpoint,
-    MetricSet, MetricSetHandler, MetricSetRegistry, MetricSetUnregister, MetricValue,
+    MAX_LEFTOVER_BUCKETS, MeasurementMetricSet, MeasurementMetricSetHandler, MetricExportBatch,
+    MetricExportCheckpoint, MetricSet, MetricSetHandler, MetricSetRegistry, MetricValue,
     MetricsIterator, RegistrationMetricSetHandler,
     report_rejections as report_metric_set_rejections,
 };
-use crate::otel_debug;
 use crate::reporter::MetricsFlushHandle;
 use crate::semconv::SemConvRegistry;
+use crate::{otel_debug, otel_warn};
 use parking_lot::Mutex;
 use slotmap::{Key, new_key_type};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Notify;
 
 new_key_type! {
     /// This key is used to identify a specific entity entry in the entity registry (slotmap index).
@@ -101,8 +99,6 @@ impl Debug for EntityKey {
 pub struct TelemetryRegistryHandle {
     pub(crate) registry: Arc<Mutex<TelemetryRegistry>>,
     metrics_flusher: Arc<Mutex<Option<MetricsFlushHandle>>>,
-    /// Wakes the metrics collector when the first grace deadline is queued.
-    unregister_notify: Arc<Notify>,
 }
 
 /// An owned metrics export that is committed only after downstream delivery.
@@ -111,6 +107,9 @@ pub struct TelemetryRegistryHandle {
 /// values to the registry, merging them with values accumulated while the
 /// export was in flight. Current-value instruments retain their newest value
 /// and are marked dirty so the next export retries them.
+///
+/// Metric sets that were removed since the export started are kept apart from the
+/// registered ones, and the next export contains them unchanged.
 #[derive(Debug)]
 #[must_use = "an uncommitted metrics export is rolled back when dropped"]
 pub struct MetricExportTransaction {
@@ -119,6 +118,8 @@ pub struct MetricExportTransaction {
     batch: Option<MetricExportBatch>,
     /// Parallel to `batch.metric_sets`; maps owned values back to registry entries.
     checkpoints: Vec<MetricExportCheckpoint>,
+    /// See [`MAX_LEFTOVER_BUCKETS`].
+    max_leftover_buckets: usize,
 }
 
 impl MetricExportTransaction {
@@ -131,12 +132,17 @@ impl MetricExportTransaction {
     /// Commits successful delivery and returns the exported batch.
     #[must_use]
     pub fn commit(mut self) -> MetricExportBatch {
-        {
-            let mut reg = self.registry.registry.lock();
-            let TelemetryRegistry {
-                entities, metrics, ..
-            } = &mut *reg;
-            metrics.commit_export_batch(entities, &self.checkpoints);
+        let lost = {
+            let metrics = &mut self.registry.registry.lock().metrics;
+            metrics.commit_export_batch(&self.checkpoints);
+            std::mem::take(&mut metrics.lost_leftovers)
+        };
+        if lost > 0 {
+            otel_warn!(
+                "registry.export.leftovers.recovered",
+                dropped = lost,
+                message = "An export succeeded again; this many metric set buckets of deleted entities were lost"
+            );
         }
         self.checkpoints.clear();
         self.batch.take().expect("export transaction has a batch")
@@ -145,12 +151,24 @@ impl MetricExportTransaction {
 
 impl Drop for MetricExportTransaction {
     fn drop(&mut self) {
-        if let Some(batch) = &self.batch {
-            self.registry
-                .registry
-                .lock()
-                .metrics
-                .rollback_export_batch(batch, &self.checkpoints);
+        let Some(batch) = self.batch.take() else {
+            return;
+        };
+        let checkpoints = std::mem::take(&mut self.checkpoints);
+        let (dropped, first) = {
+            let metrics = &mut self.registry.registry.lock().metrics;
+            metrics.rollback_export_batch(&batch, &checkpoints);
+            let first = metrics.lost_leftovers == 0;
+            let dropped = metrics.keep_leftovers(batch, checkpoints, self.max_leftover_buckets);
+            (dropped, first)
+        };
+        if first && !dropped.is_empty() {
+            otel_warn!(
+                "registry.export.leftovers.dropped",
+                dropped = dropped.len(),
+                limit = self.max_leftover_buckets,
+                message = "Exports keep failing; the oldest metric set buckets of deleted entities are lost until an export succeeds"
+            );
         }
     }
 }
@@ -169,39 +187,17 @@ impl Default for TelemetryRegistryHandle {
 }
 
 impl TelemetryRegistryHandle {
-    /// Creates a new `TelemetryRegistryHandle` with grace retention disabled.
+    /// Creates a new `TelemetryRegistryHandle` .
     #[must_use]
     pub fn new() -> Self {
-        Self::with_unregister_grace(Duration::ZERO)
-    }
-
-    /// Creates a new `TelemetryRegistryHandle` with a fixed unregister grace
-    /// period.
-    ///
-    /// During the grace period an unregistered metric set keeps its entity and
-    /// final values, still accepts late snapshots, and is still reported by
-    /// scrapes. This gives a scraper time to observe the final values of
-    /// components that shut down. `Duration::ZERO` removes metric sets as soon as
-    /// any pending export completes.
-    ///
-    /// The grace period is fixed for the life of the registry so that queued
-    /// grace deadlines stay ordered and the collector can pick its collection
-    /// loop once at startup.
-    #[must_use]
-    pub fn with_unregister_grace(grace: Duration) -> Self {
         Self {
-            registry: Arc::new(Mutex::new(TelemetryRegistry {
-                metrics: MetricSetRegistry::with_unregister_grace(grace),
-                ..Default::default()
-            })),
-            metrics_flusher: Arc::new(Mutex::new(None)),
-            unregister_notify: Arc::new(Notify::new()),
+            registry: Arc::default(),
+            metrics_flusher: Arc::default(),
         }
     }
 
     pub(crate) fn configure_metrics_collector(&self, flusher: MetricsFlushHandle) {
         *self.metrics_flusher.lock() = Some(flusher);
-        self.registry.lock().metrics.set_has_metric_exporter();
     }
 
     /// Flushes snapshots accepted by the internal metrics collector, if one is configured.
@@ -216,9 +212,8 @@ impl TelemetryRegistryHandle {
     /// Registers a new entity and returns its handle.
     ///
     /// Every call creates a distinct entity with a fresh uid, whatever its
-    /// attributes. The caller owns the entity and releases it with
-    /// [`Self::unregister_entity`]. The entity stays registered while metric sets or
-    /// other entities still refer to it.
+    /// attributes. It stays registered until it is removed with [`Self::unregister_tree`],
+    /// alone or as a part of another entity.
     ///
     /// `extra_scope` adds scope attributes to this entity only. Entities related to
     /// it do not inherit them.
@@ -253,8 +248,8 @@ impl TelemetryRegistryHandle {
         let entity = NewEntity::new(&entity, extra_scope);
         let registered = self.registry.lock().entities.register(entity);
         if strict && !registered.rejections.is_empty() {
-            // The caller never receives the key, so nothing else could release it.
-            let _ = self.unregister_entity(registered.key);
+            // The caller never receives the key, so nothing else could remove it.
+            self.unregister_tree(registered.key);
         }
         report_rejections(E::TYPE, registered.key, &registered.rejections, strict);
         otel_debug!(
@@ -283,17 +278,39 @@ impl TelemetryRegistryHandle {
         self.registry.lock().entities.records()
     }
 
-    /// Releases the caller's ownership of an entity. Returns true if this call
-    /// released a reference.
+    /// Removes an entity, all its `part_of` descendants, and all their metric sets,
+    /// including values that no export has collected yet. An export that is in flight
+    /// keeps the values it collected, even if it has to be repeated. Does nothing if the
+    /// entity is not registered.
     ///
-    /// The entity is removed when its last reference is released, which releases its
-    /// relationship targets in turn. The registry lock is held during that, for a time
-    /// proportional to the number of entities removed and their relationships.
+    /// The registry lock is held for a time proportional to the number of entities and
+    /// metric sets removed, and to the number of siblings of the entity. The memory is
+    /// freed after that.
     ///
-    /// Repeated calls for one entity do nothing.
-    #[must_use]
-    pub fn unregister_entity(&self, entity_key: EntityKey) -> bool {
-        self.registry.lock().entities.unregister(entity_key)
+    /// # Panics
+    ///
+    /// With debug assertions, panics if a remaining entity refers to a removed one, unless
+    /// the thread is already panicking. The check looks at every registered entity.
+    pub fn unregister_tree(&self, root: EntityKey) {
+        let mut reg = self.registry.lock();
+        let tree = reg.entities.tree(root);
+        if cfg!(debug_assertions)
+            && !std::thread::panicking()
+            && let Some((source, relationship)) = reg.entities.reference_into(&tree)
+        {
+            drop(reg);
+            panic!(
+                "the `{}` entity {} is still `{}` the entity {}, which is being removed",
+                source.entity_type(),
+                source.key().uid(),
+                relationship.r#type,
+                relationship.target.uid()
+            );
+        }
+        let metric_sets = reg.metrics.remove_all_of(&tree);
+        let entities = reg.entities.remove_tree(&tree);
+        drop(reg);
+        drop((metric_sets, entities));
     }
 
     /// Returns the total number of registered entities.
@@ -333,8 +350,10 @@ impl TelemetryRegistryHandle {
         let registered = if strict && !rejections.is_empty() {
             None
         } else {
-            let retained = registry.entities.retain(entity_key);
-            debug_assert!(retained, "entity key must be registered before metrics");
+            debug_assert!(
+                registry.entities.get(entity_key).is_some(),
+                "entity key must be registered before metrics"
+            );
             Some(register(
                 &mut registry.metrics,
                 entity_key,
@@ -480,83 +499,6 @@ impl TelemetryRegistryHandle {
         )
     }
 
-    /// Returns the configured unregister grace period (`Duration::ZERO` when
-    /// grace retention is disabled).
-    pub(crate) fn metric_unregister_grace(&self) -> Duration {
-        self.registry.lock().metrics.unregister_grace()
-    }
-
-    /// Unregisters a metric set by key.
-    #[must_use]
-    pub fn unregister_metric_set(&self, metrics_key: MetricSetKey) -> bool {
-        self.unregister_metric_set_with(metrics_key, Instant::now)
-    }
-
-    /// Unregisters a metric set using an explicit unregistration time.
-    ///
-    /// Test-only: production callers use [`Self::unregister_metric_set`],
-    /// which samples the time under the registry lock. Tests pass a fixed
-    /// time for determinism.
-    #[cfg(test)]
-    pub(crate) fn unregister_metric_set_at(&self, metrics_key: MetricSetKey, now: Instant) -> bool {
-        self.unregister_metric_set_with(metrics_key, || now)
-    }
-
-    /// Unregisters a metric set, reading the unregistration time from `now`
-    /// while holding the registry lock. Sampling under the lock keeps grace
-    /// deadlines queued in order when several threads unregister concurrently.
-    fn unregister_metric_set_with(
-        &self,
-        metrics_key: MetricSetKey,
-        now: impl FnOnce() -> Instant,
-    ) -> bool {
-        let (found, first_deadline_queued) = {
-            let mut reg = self.registry.lock();
-            let TelemetryRegistry {
-                entities, metrics, ..
-            } = &mut *reg;
-            let had_deadline = metrics.next_unregister_deadline().is_some();
-            let found = match metrics.unregister(metrics_key, now()) {
-                Some(MetricSetUnregister::Removed(entity_key)) => {
-                    let _ = entities.release(entity_key);
-                    true
-                }
-                Some(MetricSetUnregister::Deferred) => true,
-                None => false,
-            };
-            (
-                found,
-                !had_deadline && metrics.next_unregister_deadline().is_some(),
-            )
-        };
-        // Deadlines are queued in order, so only the first one can move the
-        // collector's next wakeup earlier. Notify outside the registry lock.
-        if first_deadline_queued {
-            self.unregister_notify.notify_one();
-        }
-        found
-    }
-
-    /// Notified when a grace deadline is queued while none was pending.
-    pub(crate) fn unregister_notify(&self) -> Arc<Notify> {
-        Arc::clone(&self.unregister_notify)
-    }
-
-    /// Returns the earliest queued unregister grace deadline, if any.
-    pub(crate) fn next_metric_unregister_deadline(&self) -> Option<Instant> {
-        self.registry.lock().metrics.next_unregister_deadline()
-    }
-
-    /// Removes metric sets whose grace deadline is at or before `now` and
-    /// returns the next queued deadline.
-    pub(crate) fn reap_expired_metric_unregisters(&self, now: Instant) -> Option<Instant> {
-        let mut reg = self.registry.lock();
-        let TelemetryRegistry {
-            entities, metrics, ..
-        } = &mut *reg;
-        metrics.reap_expired_unregisters(entities, now)
-    }
-
     /// Adds a new metrics snapshot to the aggregator for the given key and bucket.
     pub fn accumulate_metric_set_snapshot(
         &self,
@@ -663,6 +605,7 @@ impl TelemetryRegistryHandle {
             registry: self.clone(),
             batch: Some(batch),
             checkpoints,
+            max_leftover_buckets: MAX_LEFTOVER_BUCKETS,
         }
     }
 
@@ -836,7 +779,12 @@ mod tests {
         AttributeField, AttributeValueType, AttributesDescriptor, Instrument,
         MeasurementAttributeDescriptor, MetricValueType, MetricsField, Temporality,
     };
-    use crate::testing::{register_test_entity, register_test_metric_set};
+    use crate::metrics::otlp::MetricsOtlpEncoder;
+    use crate::testing::{capture_events, register_test_entity, register_test_metric_set};
+    use otel_arrow_dfe_pdata::OtlpProtoBytes;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{metric, number_data_point};
+    use prost::Message as _;
     use std::fmt::Debug;
 
     // Mock implementations for testing
@@ -966,6 +914,14 @@ mod tests {
         register_test_metric_set(registry, &[("test_key", value)])
     }
 
+    fn scraped_values(registry: &TelemetryRegistryHandle) -> Vec<Vec<MetricValue>> {
+        let mut scraped = Vec::new();
+        registry.visit_current_metrics(|_, _, iter| {
+            scraped.push(iter.map(|(_, value)| value.clone()).collect());
+        });
+        scraped
+    }
+
     #[test]
     fn test_telemetry_registry_new() {
         let telemetry_registry = TelemetryRegistryHandle::new();
@@ -986,342 +942,8 @@ mod tests {
         assert_eq!(telemetry_registry_clone.entity_count(), 1);
     }
 
-    /// Scenario: a dirty metric set is unregistered while deferred unregistration is enabled.
-    /// Guarantees: the last accumulated values are exported exactly once before the registry entry is removed.
-    #[test]
-    fn test_dirty_unregistration_is_retained_until_one_final_export() {
-        let telemetry_registry = TelemetryRegistryHandle::new();
-        telemetry_registry
-            .registry
-            .lock()
-            .metrics
-            .set_has_metric_exporter();
-        let metric_set = register_metric_set(&telemetry_registry, "final");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-        assert_eq!(telemetry_registry.entity_count(), 1);
-
-        let final_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(final_batch.metric_sets.len(), 1);
-        assert_eq!(
-            final_batch.metric_sets[0].values,
-            vec![MetricValue::U64(13), MetricValue::U64(21)]
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-        assert!(
-            telemetry_registry
-                .drain_metric_export_batch_at(u64::MAX)
-                .is_empty(),
-            "a deferred unregister must be exported exactly once"
-        );
-    }
-
-    #[test]
-    fn test_dirty_unregistration_does_not_leak_without_its_export() {
-        let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set = register_metric_set(&telemetry_registry, "final");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    fn scraped_values(registry: &TelemetryRegistryHandle) -> Vec<Vec<MetricValue>> {
-        let mut scraped = Vec::new();
-        registry.visit_current_metrics(|_, _, iter| {
-            scraped.push(iter.map(|(_, value)| value.clone()).collect());
-        });
-        scraped
-    }
-
-    /// Scenario: a metric set is unregistered while an unregister grace period is configured.
-    /// Guarantees: a scraper still sees the final values (and the entity) until the grace
-    /// period ends.
-    #[test]
-    fn test_unregistration_grace_keeps_final_values_scrapeable() {
-        let telemetry_registry =
-            TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(3600));
-        let metric_set = register_metric_set(&telemetry_registry, "grace");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-        assert_eq!(telemetry_registry.entity_count(), 1);
-        assert_eq!(
-            scraped_values(&telemetry_registry),
-            vec![vec![MetricValue::U64(13), MetricValue::U64(21)]]
-        );
-    }
-
-    /// Scenario: a producer's terminal snapshot is accumulated after its metric set was
-    /// unregistered, but within the grace period.
-    /// Guarantees: the late snapshot is counted instead of silently dropped.
-    #[test]
-    fn test_unregistration_grace_accepts_late_snapshots() {
-        let telemetry_registry =
-            TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(3600));
-        let metric_set = register_metric_set(&telemetry_registry, "late");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(1), MetricValue::U64(2)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(10), MetricValue::U64(20)],
-        );
-
-        assert_eq!(
-            scraped_values(&telemetry_registry),
-            vec![vec![MetricValue::U64(11), MetricValue::U64(22)]]
-        );
-    }
-
-    /// Scenario: the grace period of an unregistered metric set elapses.
-    /// Guarantees: a sweep before the deadline keeps it; a sweep at the deadline removes it and
-    /// releases its entity even though its values were never exported (no exporter exists).
-    #[test]
-    fn test_unregistration_grace_expires() {
-        let grace = Duration::from_secs(30);
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let metric_set = register_metric_set(&telemetry_registry, "expired");
-        let metrics_key = metric_set.metric_set_key();
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-
-        let unregistered_at = Instant::now();
-        let deadline = unregistered_at + grace;
-        assert!(telemetry_registry.unregister_metric_set_at(metrics_key, unregistered_at));
-        assert_eq!(
-            telemetry_registry.next_metric_unregister_deadline(),
-            Some(deadline)
-        );
-
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(deadline - Duration::from_millis(1)),
-            Some(deadline)
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(deadline),
-            None
-        );
-        assert!(scraped_values(&telemetry_registry).is_empty());
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: metric sets are unregistered at different times.
-    /// Guarantees: a sweep removes only the expired ones, in deadline order, and reports the
-    /// next deadline.
-    #[test]
-    fn test_unregistration_grace_sweeps_in_deadline_order() {
-        let grace = Duration::from_secs(30);
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let first = register_metric_set(&telemetry_registry, "first");
-        let second = register_metric_set(&telemetry_registry, "second");
-
-        let start = Instant::now();
-        let later = start + Duration::from_secs(10);
-        assert!(telemetry_registry.unregister_metric_set_at(first.metric_set_key(), start));
-        assert!(telemetry_registry.unregister_metric_set_at(second.metric_set_key(), later));
-        // A repeated unregister must not queue a second deadline.
-        assert!(telemetry_registry.unregister_metric_set_at(first.metric_set_key(), later));
-
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(start + grace),
-            Some(later + grace)
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(later + grace),
-            None
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: an exporter exists and an expired metric set still has unexported values.
-    /// Guarantees: the sweep keeps it until the export commit removes it, so the final values
-    /// are exported exactly once.
-    #[test]
-    fn test_unregistration_grace_expired_dirty_waits_for_export() {
-        let grace = Duration::from_secs(30);
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        telemetry_registry
-            .registry
-            .lock()
-            .metrics
-            .set_has_metric_exporter();
-        let metric_set = register_metric_set(&telemetry_registry, "dirty");
-        let metrics_key = metric_set.metric_set_key();
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-
-        // The export commit checks readiness against the wall clock, so the
-        // deadline must already be in the past.
-        let Some(unregistered_at) = Instant::now().checked_sub(grace * 2) else {
-            return;
-        };
-        assert!(telemetry_registry.unregister_metric_set_at(metrics_key, unregistered_at));
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(Instant::now()),
-            None
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-
-        let final_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(
-            final_batch.metric_sets[0].values,
-            vec![MetricValue::U64(13), MetricValue::U64(21)]
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: an export removes an expired metric set before its queued deadline is swept.
-    /// Guarantees: the sweep skips the stale queue entry.
-    #[test]
-    fn test_unregistration_grace_sweep_skips_entries_removed_by_export() {
-        let grace = Duration::from_secs(30);
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        telemetry_registry
-            .registry
-            .lock()
-            .metrics
-            .set_has_metric_exporter();
-        let metric_set = register_metric_set(&telemetry_registry, "stale");
-        let metrics_key = metric_set.metric_set_key();
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        let Some(unregistered_at) = Instant::now().checked_sub(grace * 2) else {
-            return;
-        };
-        assert!(telemetry_registry.unregister_metric_set_at(metrics_key, unregistered_at));
-
-        let _ = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert!(
-            telemetry_registry
-                .next_metric_unregister_deadline()
-                .is_some()
-        );
-
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(Instant::now()),
-            None
-        );
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: several metric sets are unregistered while a grace period is configured.
-    /// Guarantees: only the first queued deadline notifies the collector.
-    #[tokio::test]
-    async fn test_unregistration_grace_notifies_on_first_deadline_only() {
-        let telemetry_registry =
-            TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(30));
-        let notify = telemetry_registry.unregister_notify();
-        let first = register_metric_set(&telemetry_registry, "first");
-        let second = register_metric_set(&telemetry_registry, "second");
-
-        assert!(telemetry_registry.unregister_metric_set(first.metric_set_key()));
-        assert!(telemetry_registry.unregister_metric_set(second.metric_set_key()));
-
-        let wait = Duration::from_millis(10);
-        assert!(
-            tokio::time::timeout(wait, notify.notified()).await.is_ok(),
-            "the first deadline must notify"
-        );
-        assert!(
-            tokio::time::timeout(wait, notify.notified()).await.is_err(),
-            "later deadlines must not notify again"
-        );
-    }
-
-    /// Scenario: deferred ITS export and an unregister grace period are both active.
-    /// Guarantees: committing the final export does not remove the metric set before the grace
-    /// period ends, and the values are exported exactly once.
-    #[test]
-    fn test_unregistration_grace_outlives_final_its_export() {
-        let telemetry_registry =
-            TelemetryRegistryHandle::with_unregister_grace(Duration::from_secs(3600));
-        telemetry_registry
-            .registry
-            .lock()
-            .metrics
-            .set_has_metric_exporter();
-        let metric_set = register_metric_set(&telemetry_registry, "its");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-
-        let final_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(final_batch.metric_sets.len(), 1);
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-        assert_eq!(telemetry_registry.entity_count(), 1);
-        assert!(
-            telemetry_registry
-                .drain_metric_export_batch_at(u64::MAX)
-                .is_empty(),
-            "a retained metric set must not be exported again"
-        );
-        assert_eq!(
-            scraped_values(&telemetry_registry),
-            vec![vec![MetricValue::U64(13), MetricValue::U64(21)]]
-        );
-
-        let after_deadline = Instant::now() + Duration::from_secs(3601);
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(after_deadline),
-            None
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: without an ITS collector, a direct export is in flight when the metric set is
-    /// unregistered, and a newer snapshot arrives before the export commits.
-    /// Guarantees: the commit keeps the metric set so the newer snapshot is exported by the next
-    /// export, which then completes the unregister.
+    /// Scenario: a newer snapshot arrives while an export is in flight, which is then committed.
+    /// Guarantees: the next export contains the newer snapshot.
     #[test]
     fn test_direct_export_commit_keeps_snapshot_reported_during_export() {
         let telemetry_registry = TelemetryRegistryHandle::new();
@@ -1334,7 +956,6 @@ mod tests {
             &[MetricValue::U64(1), MetricValue::U64(2)],
         );
         let export = telemetry_registry.begin_metric_export_batch_at(u64::MAX);
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
         telemetry_registry.accumulate_metric_set_snapshot(
             metrics_key,
             0,
@@ -1345,11 +966,6 @@ mod tests {
             first_batch.metric_sets[0].values,
             vec![MetricValue::U64(1), MetricValue::U64(2)]
         );
-        assert_eq!(
-            telemetry_registry.metric_set_count(),
-            1,
-            "the snapshot reported during the export must not be dropped"
-        );
 
         let final_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
         assert_eq!(final_batch.metric_sets.len(), 1);
@@ -1357,100 +973,6 @@ mod tests {
             final_batch.metric_sets[0].values,
             vec![MetricValue::U64(10), MetricValue::U64(20)]
         );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: without a collector and with no grace period, a one-off export of the metric
-    /// set's values completes, then the set is unregistered while holding newer unexported values.
-    /// Guarantees: matches the pre-grace behavior. A completed export does not switch on retention,
-    /// so the dirty unregister removes the entry and its entity immediately.
-    #[test]
-    fn test_direct_export_does_not_retain_later_dirty_unregistration() {
-        let telemetry_registry = TelemetryRegistryHandle::new();
-        let metric_set = register_metric_set(&telemetry_registry, "standalone");
-        let metrics_key = metric_set.metric_set_key();
-
-        // A one-off export of the set's values completes first; it must not
-        // enable dirty retention for later unregisters.
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(3), MetricValue::U64(5)],
-        );
-        let first_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(
-            first_batch.metric_sets[0].values,
-            vec![MetricValue::U64(3), MetricValue::U64(5)]
-        );
-
-        // A newer snapshot arrives and the set is then unregistered while dirty.
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(13), MetricValue::U64(21)],
-        );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
-    }
-
-    /// Scenario: without a collector and with a grace period, a direct export picks up a set that
-    /// was already deferred for grace, and a newer snapshot arrives before the export commits.
-    /// Guarantees: the export taking the pending unregister keeps the set past the grace deadline
-    /// until the newer snapshot is exported, which then completes the unregister.
-    #[test]
-    fn test_unregistration_grace_export_during_grace_keeps_late_snapshot() {
-        let grace = Duration::from_secs(30);
-        let telemetry_registry = TelemetryRegistryHandle::with_unregister_grace(grace);
-        let metric_set = register_metric_set(&telemetry_registry, "grace");
-        let metrics_key = metric_set.metric_set_key();
-
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(1), MetricValue::U64(2)],
-        );
-
-        // The commit checks readiness against the wall clock, so the deadline
-        // must already be in the past once the export completes.
-        let Some(unregistered_at) = Instant::now().checked_sub(grace * 2) else {
-            return;
-        };
-        assert!(telemetry_registry.unregister_metric_set_at(metrics_key, unregistered_at));
-
-        // A direct export takes the deferred set's values while a newer snapshot
-        // arrives, so the set must survive the already-elapsed grace deadline.
-        let export = telemetry_registry.begin_metric_export_batch_at(u64::MAX);
-        telemetry_registry.accumulate_metric_set_snapshot(
-            metrics_key,
-            0,
-            &[MetricValue::U64(10), MetricValue::U64(20)],
-        );
-        let first_batch = export.commit();
-        assert_eq!(
-            first_batch.metric_sets[0].values,
-            vec![MetricValue::U64(1), MetricValue::U64(2)]
-        );
-        assert_eq!(
-            telemetry_registry.metric_set_count(),
-            1,
-            "the snapshot reported during the export must not be dropped"
-        );
-        assert_eq!(
-            telemetry_registry.reap_expired_metric_unregisters(Instant::now()),
-            None
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
-
-        let final_batch = telemetry_registry.drain_metric_export_batch_at(u64::MAX);
-        assert_eq!(final_batch.metric_sets.len(), 1);
-        assert_eq!(
-            final_batch.metric_sets[0].values,
-            vec![MetricValue::U64(10), MetricValue::U64(20)]
-        );
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
     }
 
     /// Scenario: metric sets with registration attributes, with and without measurement
@@ -1560,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dropped_export_restores_values_and_defers_unregistration() {
+    fn test_dropped_export_restores_values() {
         let telemetry_registry = TelemetryRegistryHandle::new();
         let metric_set = register_metric_set(&telemetry_registry, "retry");
         let metrics_key = metric_set.metric_set_key();
@@ -1583,8 +1105,6 @@ mod tests {
             0,
             &[MetricValue::U64(7), MetricValue::U64(11)],
         );
-        assert!(telemetry_registry.unregister_metric_set(metrics_key));
-        assert_eq!(telemetry_registry.metric_set_count(), 1);
         drop(export);
 
         let retry = telemetry_registry.begin_metric_export_batch_at(u64::MAX);
@@ -1593,8 +1113,253 @@ mod tests {
             vec![MetricValue::U64(10), MetricValue::U64(16)]
         );
         let _ = retry.commit();
-        assert_eq!(telemetry_registry.metric_set_count(), 0);
-        assert_eq!(telemetry_registry.entity_count(), 0);
+    }
+
+    fn values(first: u64, second: u64) -> Vec<MetricValue> {
+        vec![MetricValue::U64(first), MetricValue::U64(second)]
+    }
+
+    fn accumulate(
+        registry: &TelemetryRegistryHandle,
+        metric_set: &MetricSet<MockMetricSet>,
+        first: u64,
+    ) {
+        registry.accumulate_metric_set_snapshot(metric_set.metric_set_key(), 0, &values(first, 0));
+    }
+
+    /// Returns the `test_key` attribute and the first value of every metric set.
+    fn exported(batch: &MetricExportBatch) -> Vec<(String, u64)> {
+        batch
+            .metric_sets
+            .iter()
+            .map(|metric_set| {
+                let name = metric_set
+                    .attributes
+                    .iter_attributes()
+                    .find_map(|(key, value)| (key == "test_key").then(|| value.to_string_value()))
+                    .expect("every test entity has the attribute");
+                (name, metric_set.values[0].to_u64_lossy())
+            })
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, u64)]) -> Vec<(String, u64)> {
+        expected
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), *value))
+            .collect()
+    }
+
+    /// Scenario: an export fails with two metric sets. One was deleted and the other got new
+    /// values while the export was in flight.
+    /// Guarantees: live values merge with the newer ones. Deleted metric sets become
+    /// leftovers with their attributes, values and window start, get the time of the next
+    /// batch, and are in no admin metrics, entities or counts.
+    #[test]
+    fn failed_export_keeps_deleted_metric_sets_as_leftovers() {
+        let registry = TelemetryRegistryHandle::new();
+        let live = register_metric_set(&registry, "live");
+        let deleted = register_metric_set(&registry, "deleted");
+        accumulate(&registry, &live, 3);
+        accumulate(&registry, &deleted, 5);
+
+        let export = registry.begin_metric_export_batch();
+        let first = export.batch().clone();
+        registry.unregister_tree(deleted.entity_key());
+        accumulate(&registry, &live, 4);
+        drop(export);
+
+        assert_eq!(registry.entity_count(), 1);
+        assert_eq!(registry.entities().len(), 1);
+        assert_eq!(registry.metric_set_count(), 1);
+        assert_eq!(scraped_values(&registry), [values(7, 0)]);
+        let mut admin = Vec::new();
+        registry.visit_admin_metrics_and_reset(|_, _, metrics| {
+            admin.push(metrics.map(|(_, value)| value.clone()).collect::<Vec<_>>());
+        });
+        assert_eq!(admin, [values(7, 0)]);
+
+        let retry_time = first.time_unix_nano + 10;
+        let retry = registry.drain_metric_export_batch_at(retry_time);
+        assert_eq!(exported(&retry), pairs(&[("deleted", 5), ("live", 7)]));
+        assert_eq!(retry.time_unix_nano, retry_time);
+        let original = first
+            .metric_sets
+            .iter()
+            .find(|metric_set| metric_set.entity_key == deleted.entity_key())
+            .expect("the first batch has the metric set");
+        let leftover = &retry.metric_sets[0];
+        assert_eq!(leftover.entity_key, original.entity_key);
+        assert!(Arc::ptr_eq(&leftover.attributes, &original.attributes));
+        assert_eq!(leftover.values, original.values);
+        assert_eq!(
+            leftover.delta_start_time_unix_nano,
+            original.delta_start_time_unix_nano
+        );
+        assert_eq!(
+            leftover.cumulative_start_time_unix_nano,
+            original.cumulative_start_time_unix_nano
+        );
+        assert!(
+            registry
+                .drain_metric_export_batch_at(retry_time + 10)
+                .is_empty()
+        );
+    }
+
+    /// Scenario: three exports fail and a fourth succeeds. Between them a live metric set
+    /// gets new values, and another metric set is deleted during each of the first two.
+    /// Guarantees: the successful export has every delta exactly once, with the leftovers
+    /// first and the oldest of them at the front. The next export is empty.
+    #[test]
+    fn repeated_failures_export_every_delta_once() {
+        let registry = TelemetryRegistryHandle::new();
+        // Registered in the opposite order of their deletion.
+        let [live, second, first] =
+            ["live", "second", "first"].map(|name| register_metric_set(&registry, name));
+        accumulate(&registry, &live, 1);
+        accumulate(&registry, &first, 10);
+
+        let export = registry.begin_metric_export_batch();
+        registry.unregister_tree(first.entity_key());
+        drop(export);
+
+        accumulate(&registry, &live, 2);
+        accumulate(&registry, &second, 20);
+        let export = registry.begin_metric_export_batch();
+        registry.unregister_tree(second.entity_key());
+        drop(export);
+
+        accumulate(&registry, &live, 4);
+        let expected = pairs(&[("first", 10), ("second", 20), ("live", 7)]);
+        let export = registry.begin_metric_export_batch();
+        assert_eq!(exported(export.batch()), expected);
+        drop(export);
+
+        accumulate(&registry, &live, 8);
+        let batch = registry.begin_metric_export_batch().commit();
+        let expected = pairs(&[("first", 10), ("second", 20), ("live", 15)]);
+        assert_eq!(exported(&batch), expected);
+        assert!(registry.drain_metric_export_batch().is_empty());
+    }
+
+    /// Scenario: more deleted metric sets than the limit are in failed exports, together
+    /// with a live one.
+    /// Guarantees: the oldest leftovers are dropped first, and live values do not count or
+    /// change. The first loss is logged, the next one is not, and the export that succeeds
+    /// logs the total once. After that, a new loss is logged again.
+    #[test]
+    fn leftover_limit_drops_the_oldest() {
+        let registry = TelemetryRegistryHandle::new();
+        let live = register_metric_set(&registry, "live");
+        accumulate(&registry, &live, 1);
+        let fail_with = |name: &str| {
+            let deleted = register_metric_set(&registry, name);
+            accumulate(&registry, &deleted, 5);
+            let mut export = registry.begin_metric_export_batch();
+            export.max_leftover_buckets = 2;
+            registry.unregister_tree(deleted.entity_key());
+            let ((), warnings) = capture_events(
+                "registry.export.leftovers.dropped",
+                tracing::Level::WARN,
+                "dropped",
+                || drop(export),
+            );
+            warnings
+        };
+
+        assert!(fail_with("a").is_empty());
+        assert!(fail_with("b").is_empty());
+        assert_eq!(fail_with("c"), ["1"]);
+        assert!(fail_with("d").is_empty());
+
+        let succeed = || {
+            capture_events(
+                "registry.export.leftovers.recovered",
+                tracing::Level::WARN,
+                "dropped",
+                || registry.drain_metric_export_batch(),
+            )
+        };
+        let (batch, warnings) = succeed();
+        assert_eq!(exported(&batch), pairs(&[("c", 5), ("d", 5), ("live", 1)]));
+        assert_eq!(warnings, ["2"]);
+        assert!(succeed().1.is_empty());
+
+        assert!(fail_with("e").is_empty());
+        assert!(fail_with("f").is_empty());
+        assert_eq!(fail_with("g"), ["1"]);
+    }
+
+    /// Scenario: a new entity gets the same attributes as a deleted one whose metrics are
+    /// a leftover, and both are in another failed export before one succeeds.
+    /// Guarantees: their values are never merged, and each keeps its own entity. In the
+    /// encoded request each has its own scope, value and window start, although their
+    /// attributes are equal.
+    #[test]
+    fn leftovers_stay_apart_from_equal_live_entities() {
+        let registry = TelemetryRegistryHandle::new();
+        let deleted = register_metric_set(&registry, "same");
+        accumulate(&registry, &deleted, 5);
+        let export = registry.begin_metric_export_batch();
+        registry.unregister_tree(deleted.entity_key());
+        let live = register_metric_set(&registry, "same");
+        drop(export);
+
+        accumulate(&registry, &live, 7);
+        drop(registry.begin_metric_export_batch());
+        assert_eq!(scraped_values(&registry), [values(7, 0)]);
+
+        let batch = registry.drain_metric_export_batch();
+        assert_eq!(exported(&batch), pairs(&[("same", 5), ("same", 7)]));
+        let entities: Vec<_> = batch.metric_sets.iter().map(|set| set.entity_key).collect();
+        assert_eq!(entities, [deleted.entity_key(), live.entity_key()]);
+
+        let encoded = MetricsOtlpEncoder::new(&[])
+            .encode(&batch)
+            .expect("the batch should be valid");
+        let Some(OtlpProtoBytes::ExportMetricsRequest(bytes)) = encoded else {
+            panic!("the batch should be encoded as metrics");
+        };
+        let request = ExportMetricsServiceRequest::decode(bytes).expect("a valid request");
+        let scopes = &request.resource_metrics[0].scope_metrics;
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].scope, scopes[1].scope);
+        for (scope, (exported, value)) in scopes.iter().zip(batch.metric_sets.iter().zip([5, 7])) {
+            let Some(metric::Data::Sum(sum)) = &scope.metrics[0].data else {
+                panic!("the first metric should be a sum");
+            };
+            let [point] = sum.data_points.as_slice() else {
+                panic!("a scope should have one data point: {sum:?}");
+            };
+            assert_eq!(point.value, Some(number_data_point::Value::AsInt(value)));
+            assert_eq!(
+                point.start_time_unix_nano,
+                exported.delta_start_time_unix_nano
+            );
+            assert_eq!(point.time_unix_nano, batch.time_unix_nano);
+        }
+    }
+
+    /// Scenario: the clock goes back before a leftover is exported again, and no live
+    /// metric set is left that could raise the collection time.
+    /// Guarantees: the batch time is not before the window or cumulative start.
+    #[test]
+    fn leftover_window_stays_valid_when_the_clock_goes_back() {
+        let registry = TelemetryRegistryHandle::new();
+        let deleted = register_metric_set(&registry, "deleted");
+        let time = registry
+            .drain_metric_export_batch_at(u64::MAX - 1)
+            .time_unix_nano;
+        accumulate(&registry, &deleted, 5);
+        let export = registry.begin_metric_export_batch_at(u64::MAX);
+        registry.unregister_tree(deleted.entity_key());
+        drop(export);
+
+        let batch = registry.drain_metric_export_batch_at(1);
+        assert_eq!(batch.metric_sets[0].delta_start_time_unix_nano, time);
+        assert_eq!(batch.time_unix_nano, time);
+        assert!(batch.metric_sets[0].cumulative_start_time_unix_nano <= time);
     }
 
     /// Scenario: `try_visit_admin_metrics_and_reset` returns an error on the second

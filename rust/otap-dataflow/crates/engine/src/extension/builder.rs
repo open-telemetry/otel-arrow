@@ -939,7 +939,6 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: None,
                 lifecycle,
                 instance_factory: l.instance_factory,
             }
@@ -966,7 +965,6 @@ impl ExtensionBundleBuilder {
                 name: name.clone(),
                 user_config: user_config.clone(),
                 runtime_config: runtime_config.clone(),
-                telemetry: None,
                 lifecycle,
                 instance_factory: s.instance_factory,
             }

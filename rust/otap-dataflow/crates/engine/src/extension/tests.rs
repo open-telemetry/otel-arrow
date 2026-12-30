@@ -477,9 +477,8 @@ fn test_passive_ctrl_metrics_noop() {
     let (ctx, _) = crate::testing::test_extension_host_ctx();
     let mut cm = ChannelMetricsRegistry::default();
     let key = ctx.register_extension_entity("pm".into(), ExtensionVariant::Shared);
-    let handle = crate::entity_context::EntityTelemetryHandle::new(ctx.metrics_registry(), key);
     let name = w.name();
-    let w = w.with_control_channel_metrics(&name, &handle, &ctx, &mut cm, true);
+    let w = w.with_control_channel_metrics(&name, key, &ctx, &mut cm, true);
     assert!(w.is_passive());
 }
 
@@ -535,9 +534,8 @@ fn test_active_with_control_channel_metrics() {
     let (ctx, _) = crate::testing::test_extension_host_ctx();
     let mut cm = ChannelMetricsRegistry::default();
     let key = ctx.register_extension_entity("acm".into(), ExtensionVariant::Shared);
-    let handle = crate::entity_context::EntityTelemetryHandle::new(ctx.metrics_registry(), key);
     let name = w.name();
-    let w = w.with_control_channel_metrics(&name, &handle, &ctx, &mut cm, true);
+    let w = w.with_control_channel_metrics(&name, key, &ctx, &mut cm, true);
     assert!(!w.is_passive());
     assert!(w.extension_control_sender().is_some());
 }
@@ -688,6 +686,22 @@ fn wire_all_in(
         .collect()
 }
 
+/// Returns the channels whose destination is an extension.
+fn control_channels(
+    registry: &otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle,
+    extension: otel_arrow_dfe_telemetry::registry::EntityKey,
+) -> Vec<Arc<otel_arrow_dfe_telemetry::entity::EntityRecord>> {
+    registry
+        .entities()
+        .into_iter()
+        .filter(|entity| {
+            entity.relationships().iter().any(|related| {
+                related.r#type == RelationshipType::ConnectedTo && related.target == extension
+            })
+        })
+        .collect()
+}
+
 /// Scenario: an extension variant is registered and then unregistered.
 /// Guarantees: it is one `pipeline_extension` entity, which is gone afterwards.
 #[test]
@@ -698,15 +712,14 @@ fn test_register_extension_entity_unregister_roundtrip() {
     assert_eq!(registry.entity_count(), before + 1);
     let entity = registry.entity(key).expect("entity should exist");
     assert_eq!(entity.entity_type(), "pipeline_extension");
-    assert!(registry.unregister_entity(key));
+    registry.unregister_tree(key);
     assert_eq!(registry.entity_count(), before);
 }
 
 /// Scenario: a factory asks for the telemetry of a variant repeatedly, registers two metric sets
 /// with it, and builds the variant under another name. Then the engine wires the variant.
 /// Guarantees: both sets, the wired variant and the destination of its control channel are one
-/// entity, and the channel has the id of the context. All of it is released with the wrapper, not
-/// with the context.
+/// entity, and the channel has the id of the context. All of it outlives the context.
 #[test]
 fn a_variant_has_one_entity_however_often_it_is_asked_for() {
     let (host, registry) = crate::testing::test_extension_host_ctx();
@@ -736,18 +749,16 @@ fn a_variant_has_one_entity_however_often_it_is_asked_for() {
         .shared(TestSharedExt::new(CtrlMsgCounters::new()))
         .build()
         .expect("the bundle is valid");
-    let mut wired = wire_all_in(bundle, &mut ctx, &mut Default::default(), false);
+    let wired = wire_all_in(bundle, &mut ctx, &mut Default::default(), false);
     drop(ctx);
 
-    let [(wrapper, wired_entity)] = &mut wired[..] else {
+    let [(_, wired_entity)] = &wired[..] else {
         panic!("one variant is wired");
     };
     assert_eq!(*wired_entity, entity);
-    let guard = wrapper.take_telemetry_guard().expect("wired");
-    let [channel] = guard.handle().extra_entities()[..] else {
+    let [channel] = &control_channels(&registry, *wired_entity)[..] else {
         panic!("one control channel");
     };
-    let channel = registry.entity(channel).expect("registered");
     let id = channel.attributes().find(|(key, _)| *key == "id");
     assert_eq!(
         id.expect("the channel has an id").1.to_string_value(),
@@ -763,16 +774,10 @@ fn a_variant_has_one_entity_however_often_it_is_asked_for() {
         (registry.entity_count(), registry.metric_set_count()),
         (before.0 + 2, before.1 + 2)
     );
-
-    drop(guard);
-    assert_eq!(
-        (registry.entity_count(), registry.metric_set_count()),
-        before
-    );
 }
 
 /// Scenario: a passive extension is wired.
-/// Guarantees: only the extension itself is registered, and it is released with its wrapper.
+/// Guarantees: only the extension itself is registered.
 #[test]
 fn test_wire_telemetry_passive_registers_only_extension_entity() {
     let (n, u, c) = ext_config("pwt");
@@ -787,18 +792,14 @@ fn test_wire_telemetry_passive_registers_only_extension_entity() {
     let mut cm = ChannelMetricsRegistry::default();
     let before = registry.entity_count();
 
-    let wired = wire_all(bundle, &ctx, &mut cm, true);
+    let _wired = wire_all(bundle, &ctx, &mut cm, true);
 
     // Passive => no control channel entity registered. Only the extension entity.
     assert_eq!(registry.entity_count(), before + 1);
-
-    // Dropping the wrapper drops the guard, which cleans up the extension entity.
-    drop(wired);
-    assert_eq!(registry.entity_count(), before);
 }
 
 /// Scenario: an active extension is wired.
-/// Guarantees: the extension and its control channel are registered and released together.
+/// Guarantees: the extension and its control channel are registered.
 #[test]
 fn test_wire_telemetry_active_registers_extension_and_control_channel() {
     let (n, u, c) = ext_config("awt");
@@ -812,13 +813,10 @@ fn test_wire_telemetry_active_registers_extension_and_control_channel() {
     let mut cm = ChannelMetricsRegistry::default();
     let before = registry.entity_count();
 
-    let wired = wire_all(bundle, &ctx, &mut cm, true);
+    let _wired = wire_all(bundle, &ctx, &mut cm, true);
 
     // Active shared => extension entity + 1 control-channel entity.
     assert_eq!(registry.entity_count(), before + 2);
-
-    drop(wired);
-    assert_eq!(registry.entity_count(), before);
 }
 
 /// Scenario: an active extension with both variants is wired.
@@ -837,13 +835,10 @@ fn test_wire_telemetry_dual_active_registers_both_control_channels() {
     let mut cm = ChannelMetricsRegistry::default();
     let before = registry.entity_count();
 
-    let wired = wire_all(bundle, &ctx, &mut cm, true);
+    let _wired = wire_all(bundle, &ctx, &mut cm, true);
 
     // Dual active => 2 extension entities (local + shared) + 2 control-channel entities.
     assert_eq!(registry.entity_count(), before + 4);
-
-    drop(wired);
-    assert_eq!(registry.entity_count(), before);
 }
 
 /// Scenario: an extension with a local and a shared variant is wired with channel metrics.
@@ -860,7 +855,7 @@ fn extension_control_channels_are_identified_by_the_extension() {
         .unwrap();
     let (ctx, registry) = crate::testing::test_extension_host_ctx();
     let mut cm = ChannelMetricsRegistry::default();
-    let mut wired = wire_all(bundle, &ctx, &mut cm, true);
+    let wired = wire_all(bundle, &ctx, &mut cm, true);
 
     let mut seen = std::collections::BTreeSet::new();
     registry.visit_current_metrics_with_item_attrs(
@@ -882,13 +877,11 @@ fn extension_control_channels_are_identified_by_the_extension() {
         },
         true,
     );
-    for (wrapper, extension) in &mut wired {
-        let guard = wrapper.take_telemetry_guard().expect("wired");
-        let channels = guard.handle().extra_entities();
-        let [channel] = channels[..] else {
+    for (_, extension) in &wired {
+        let channels = control_channels(&registry, *extension);
+        let [channel] = &channels[..] else {
             panic!("one control channel per variant");
         };
-        let channel = registry.entity(channel).expect("registered");
         let destinations: Vec<_> = channel
             .relationships()
             .iter()
@@ -915,9 +908,6 @@ fn extension_control_channels_are_identified_by_the_extension() {
         })
         .collect();
     assert_eq!(seen, expected);
-
-    drop(wired);
-    assert_eq!(registry.metric_set_count(), 0);
 }
 
 /// Scenario: an active extension is wired while channel metrics are disabled.
@@ -938,12 +928,9 @@ fn test_wire_telemetry_disabled_still_registers_channel_entity() {
     let mut cm = ChannelMetricsRegistry::default();
     let before = registry.entity_count();
 
-    let wired = wire_all(bundle, &ctx, &mut cm, false);
+    let _wired = wire_all(bundle, &ctx, &mut cm, false);
 
     assert_eq!(registry.entity_count(), before + 2);
-
-    drop(wired);
-    assert_eq!(registry.entity_count(), before);
 }
 
 // When the host's monitor dispatches `CollectTelemetry { metrics_reporter }`,
@@ -1666,7 +1653,7 @@ fn snapshot_consumed_after_extension_drop_retains_identity() {
 
         // Tear down the registry's entity ownership too, simulating
         // the host releasing the extension after shutdown.
-        let _ = registry.unregister_entity(entity);
+        registry.unregister_tree(entity);
 
         // Now consume the snapshot -- it must still resolve to the same
         // key and carry the recorded value.
@@ -1693,48 +1680,24 @@ fn snapshot_consumed_after_extension_drop_retains_identity() {
     });
 }
 
-/// Scenario: a bundle with both variants is wired and dropped repeatedly.
-/// Guarantees: the variants get distinct entities, and none are left after each cycle.
+/// Scenario: a bundle with both variants is wired.
+/// Guarantees: the variants get distinct entities.
 #[test]
-fn wire_telemetry_dual_returns_distinct_keys_and_releases_all_entities_per_cycle() {
-    // `wire_telemetry` on a dual bundle must mint two distinct entity
-    // keys (one per variant). Re-running the wire/drop cycle must
-    // return entity count to baseline each time -- guards against
-    // partial-cleanup leaks under repeated registration.
-    let (ctx, registry) = crate::testing::test_extension_host_ctx();
-    let baseline = registry.entity_count();
+fn wire_telemetry_dual_returns_distinct_keys() {
+    let (ctx, _registry) = crate::testing::test_extension_host_ctx();
+    let (n, u, c) = ext_config("dual");
+    let bundle = ExtensionWrapper::builder(n, u, &c)
+        .active()
+        .local(std::rc::Rc::new(TestLocalExt::new(CtrlMsgCounters::new())))
+        .shared(TestSharedExt::new(CtrlMsgCounters::new()))
+        .build()
+        .unwrap();
 
-    for cycle in 0..3 {
-        let (n, u, c) = ext_config("dual_cycle");
-        let bundle = ExtensionWrapper::builder(n, u, &c)
-            .active()
-            .local(std::rc::Rc::new(TestLocalExt::new(CtrlMsgCounters::new())))
-            .shared(TestSharedExt::new(CtrlMsgCounters::new()))
-            .build()
-            .unwrap();
-
-        let mut cm = ChannelMetricsRegistry::default();
-        let wired = wire_all(bundle, &ctx, &mut cm, true);
-        let [(_, local_key), (_, shared_key)] = &wired[..] else {
-            panic!("cycle {cycle}: both variants must be wired");
-        };
-        assert_ne!(
-            local_key, shared_key,
-            "cycle {cycle}: local and shared variants must own distinct entity keys"
-        );
-        assert_eq!(
-            registry.entity_count(),
-            baseline + 4,
-            "cycle {cycle}: dual active bundle should register 2 extension + 2 channel entities"
-        );
-
-        drop(wired);
-        assert_eq!(
-            registry.entity_count(),
-            baseline,
-            "cycle {cycle}: dropping the wired variants must release every entity it registered"
-        );
-    }
+    let wired = wire_all(bundle, &ctx, &mut ChannelMetricsRegistry::default(), true);
+    let [(_, local_key), (_, shared_key)] = &wired[..] else {
+        panic!("both variants must be wired");
+    };
+    assert_ne!(local_key, shared_key);
 }
 
 /// `Shutdown` must preempt any backlog on the FIFO control channel --
@@ -2514,25 +2477,26 @@ impl SharedExtension for LifecycleTestAuthExt {
     }
 }
 
-/// Scenario: an extension with its own metric set is built, wired, run and retired, twice on
-/// the same registry, which releases retired sets at once.
+/// Scenario: an extension with its own metric set is built, wired, run and stopped, in two
+/// pipeline instances on the same registry.
 /// Guarantees: wiring keeps the entity and the set that were registered before the extension was
-/// built, and the terminal snapshots are delivered before both are released.
+/// built. Both outlive the task and its terminal snapshots, and are released with the instance.
 #[test]
-fn extension_telemetry_handle_releases_metric_sets_and_entity_across_retire_and_recreate() {
+fn extension_telemetry_outlives_the_task_and_is_released_with_the_instance() {
     use crate::extension_lifecycle::{ExtensionLifecycle, LifecycleEvent};
     use crate::extension_monitor::ExtensionMetricsMonitor;
     use crate::terminal_state::TerminalMetricsDeadline;
 
     let rt = crate::testing::setup_test_runtime();
     rt.block_on(async {
-        // `test_extension_ctx()` creates `TelemetryRegistryHandle::new()`, which
-        // sets unregister grace to `Duration::ZERO`.
-        let (ext_ctx, registry) = crate::testing::test_extension_host_ctx();
-        let baseline_entities = registry.entity_count();
-        let baseline_metrics = registry.metric_set_count();
+        let (pipeline_ctx, registry) = crate::testing::test_pipeline_ctx();
 
         for cycle in 0..2 {
+            let mut pipeline_ctx = pipeline_ctx.clone();
+            let instance = crate::testing::register_test_instance(&mut pipeline_ctx);
+            let ext_ctx = pipeline_ctx.extension_host_context();
+            let baseline_entities = registry.entity_count();
+            let baseline_metrics = registry.metric_set_count();
             let (n, u, c) = ext_config("recreate_auth");
             let mut create_ctx = ExtensionContext::new(ext_ctx.clone(), n.clone());
             let metrics = create_ctx
@@ -2569,6 +2533,7 @@ fn extension_telemetry_handle_releases_metric_sets_and_entity_across_retire_and_
                 "cycle {cycle}: extension metric set registered cleanly"
             );
 
+            let entity = wired[0].1;
             let (snapshot_tx, snapshot_rx) = flume::bounded(8);
             let mut lifecycle = ExtensionLifecycle::spawn(
                 wired,
@@ -2576,7 +2541,7 @@ fn extension_telemetry_handle_releases_metric_sets_and_entity_across_retire_and_
                 MetricsReporter::new(snapshot_tx),
                 TerminalMetricsDeadline::default(),
                 &ext_ctx,
-                ExtensionMetricsMonitor::disabled(ext_ctx.clone()),
+                ExtensionMetricsMonitor::disabled(),
             );
 
             lifecycle
@@ -2602,16 +2567,12 @@ fn extension_telemetry_handle_releases_metric_sets_and_entity_across_retire_and_
                 1,
                 "cycle {cycle}: terminal handoff must deliver recorded snapshot before cleanup"
             );
-            assert_eq!(
-                registry.metric_set_count(),
-                baseline_metrics,
-                "cycle {cycle}: tracked metric set must be unregistered after terminal handoff"
-            );
-            assert_eq!(
-                registry.entity_count(),
-                baseline_entities,
-                "cycle {cycle}: extension entity must be unregistered after terminal handoff"
-            );
+            assert!(registry.entity(entity).is_some(), "cycle {cycle}");
+            assert_eq!(registry.metric_set_count(), baseline_metrics + 1);
+
+            drop(instance);
+            assert!(registry.entity(entity).is_none(), "cycle {cycle}");
+            assert_eq!(registry.metric_set_count(), baseline_metrics);
         }
     });
 }

@@ -32,7 +32,6 @@ use otel_arrow_dfe_state::phase::PipelinePhase;
 use otel_arrow_dfe_state::pipeline_status::{
     PipelineRolloutState, PipelineRolloutSummary, RuntimeInstanceKey,
 };
-use otel_arrow_dfe_telemetry::registry::EntityKey;
 use std::any::Any;
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
@@ -57,8 +56,8 @@ use self::state::{
     TopicRuntimeProfile, is_expired, timestamp_now,
 };
 pub(crate) use self::state::{
-    LogicalPipelineDeployment, PanicReport, PipelineEntityOwner, RuntimeInstanceError,
-    RuntimeInstanceExit, register_group_entity,
+    LogicalPipelineDeployment, PanicReport, RuntimeInstanceError, RuntimeInstanceExit,
+    register_group_entity, register_pipeline_entity,
 };
 
 /// Logical diagnostic thread ID; CPU affinity is selected independently by core ID.
@@ -348,7 +347,7 @@ impl<
         &self,
         group_id: &PipelineGroupId,
         pipeline_id: &PipelineId,
-    ) -> Option<Arc<PipelineEntityOwner>> {
+    ) -> Option<Arc<EntityOwner>> {
         let group = self
             .state
             .lock()
@@ -356,7 +355,7 @@ impl<
             .group_entities
             .get(group_id)
             .cloned()?;
-        Some(PipelineEntityOwner::register(
+        Some(register_pipeline_entity(
             &self.controller_context,
             group,
             pipeline_id,

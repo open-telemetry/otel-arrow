@@ -22,8 +22,9 @@ use crate::channel_metrics::{
     ControlChannelMetricSets, ExtensionChannelAttributes, LocalChannelQueueDepth,
     SharedChannelQueueDepth, node_control_channel_id,
 };
+use crate::context::EntityMetricSetRegistrar;
 use crate::context::{ExtensionHostContext, PipelineContext};
-use crate::entity_context::{EntityTelemetryHandle, current_node_telemetry_handle};
+use crate::entity_context::current_node_telemetry_handle;
 use crate::local::message::{LocalReceiver, LocalSender};
 use crate::shared::message::{SharedReceiver, SharedSender};
 use otel_arrow_dfe_channel::mpsc;
@@ -207,7 +208,7 @@ where
         control_receiver,
         || {
             let telemetry = current_node_telemetry_handle();
-            let key = pipeline_ctx.register_channel_entity(
+            pipeline_ctx.register_channel_entity(
                 node_control_channel_id(name),
                 ChannelKind::Control,
                 M::CHANNEL_MODE,
@@ -217,13 +218,8 @@ where
                     .iter()
                     .map(|telemetry| telemetry.entity_key())
                     .collect(),
-            );
-            if let Some(telemetry) = telemetry {
-                telemetry.track_entity(key);
-            }
-            key
+            )
         },
-        // The registrar tracks the metric sets on the ambient node telemetry handle.
         |channel| {
             ControlChannelMetricSets::register(
                 &pipeline_ctx.metric_set_registrar_for_entity(channel),
@@ -234,13 +230,11 @@ where
 
 /// Wraps an extension-hosted control channel with metrics if enabled.
 ///
-/// Registers the channel entity and tracks both the
-/// entity and the attached metric sets on the provided extension entity handle
-/// so everything is cleaned up with the extension.
+/// Registers the channel entity and attaches the metric sets to it.
 pub(crate) fn wrap_extension_control_channel_metrics<M, Msg>(
     extension_id: Cow<'static, str>,
     variant: crate::extension::wrapper::ExtensionVariant,
-    entity_handle: &EntityTelemetryHandle,
+    extension: EntityKey,
     ext_ctx: &ExtensionHostContext,
     channel_metrics: &mut ChannelMetricsRegistry,
     channel_metrics_enabled: bool,
@@ -258,19 +252,16 @@ where
         control_sender,
         control_receiver,
         || {
-            let key = ext_ctx.register_control_channel_entity(
+            ext_ctx.register_control_channel_entity(
                 extension_id.as_ref(),
-                entity_handle.entity_key(),
+                extension,
                 M::CHANNEL_MODE,
                 M::CHANNEL_IMPL,
-            );
-            entity_handle.track_entity(key);
-            key
+            )
         },
         |channel| {
             ControlChannelMetricSets::register(
-                &entity_handle
-                    .metric_set_registrar_for_entity(channel)
+                &EntityMetricSetRegistrar::for_entity(&ext_ctx.metrics_registry(), channel)
                     .with_registration_attributes(&ExtensionChannelAttributes {
                         extension_id: extension_id.to_string(),
                         variant,

@@ -12,9 +12,7 @@ use crate::{
         ControlSenders, Controllable, NodeControlMsg, PipelineCompletionMsgSender,
         pipeline_completion_msg_channel, runtime_ctrl_msg_channel,
     },
-    entity_context::{
-        EntityTelemetryGuard, NodeTaskContext, NodeTelemetryHandle, instrument_with_node_context,
-    },
+    entity_context::{NodeTaskContext, NodeTelemetryHandle, instrument_with_node_context},
     error::Error,
     flow_metrics::build_flow_metric_state,
     local::message::{LocalReceiver, LocalSender},
@@ -93,7 +91,6 @@ pub struct RunningProcessor<PData> {
     /// Flow and component metric snapshots.
     pub measurements: flume::Receiver<MetricSetSnapshot>,
     node_metrics: Rc<RefCell<Vec<Option<NodeMetricHandles>>>>,
-    _flows: Vec<EntityTelemetryGuard>,
     _pipeline_scope: crate::entity_context::InstanceScope,
 }
 
@@ -189,7 +186,6 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
             .then(|| flow.decision_candidates.get(&node.index))
             .flatten()
             .map(|candidate| candidate.register(&node.name));
-        let flows = std::mem::take(&mut flow._flows);
         let completion_tx = completion.clone();
         let runner = async move {
             let (runtime_tx, _runtime_rx) = runtime_ctrl_msg_channel(8);
@@ -228,7 +224,6 @@ impl<PData: ReceivedAtNode + Unwindable + FlowMetricHook + 'static> RunningProce
             completion,
             measurements,
             node_metrics,
-            _flows: flows,
             _pipeline_scope: pipeline_scope,
         }
     }
