@@ -9,6 +9,7 @@ use crate::EncodeError;
 use crate::primitives::{FRAMING_PATTERN_MAX_BYTES, Writer};
 
 const DOMAIN: &[u8] = b"otel-arrow-filelog-framing-profile-v1\0";
+const CRI_V1_EXTENSION: &[u8] = b"cri-v1\0";
 
 /// Configured source encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +139,8 @@ pub struct FramingProfileParams {
     pub max_multiline_lines: u32,
     /// Idle flush period in milliseconds; zero disables it.
     pub force_flush_period_millis: u64,
+    /// Containerd CRI partial-line and post-CRI framing enabled.
+    pub cri_enabled: bool,
 }
 
 impl FramingProfileParams {
@@ -186,6 +189,11 @@ impl FramingProfileParams {
         out.u8(self.max_log_size_behavior.wire());
         out.u32(self.max_multiline_lines);
         out.u64(self.force_flush_period_millis);
+        // Append a domain-separated CRI marker only when enabled so existing v1
+        // non-CRI framing profile digests remain byte-for-byte unchanged.
+        if self.cri_enabled {
+            out.bytes(CRI_V1_EXTENSION);
+        }
         Ok(out.finish())
     }
 

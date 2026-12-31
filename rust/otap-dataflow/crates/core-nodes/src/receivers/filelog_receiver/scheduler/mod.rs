@@ -265,16 +265,36 @@ impl<I: ReaderIo> Scheduler<I> {
         now: Instant,
     ) -> Result<Self, Fault> {
         let config = inputs.settings();
-        let framing = match inputs.grouping() {
-            Some(mode) => FramingConfig::Multiline(
-                super::multiline::MultilineConfig {
+        let framing = if config.framing.cri.enabled {
+            let (multiline, pattern) = match inputs.grouping() {
+                Some(mode) => (
+                    Some(super::cri::CriMultilineConfig {
+                        max_lines: config.framing.max_multiline_lines,
+                        mode,
+                    }),
+                    Some(inputs.boundary().ok_or(Fault::Configuration)?.clone()),
+                ),
+                None => (None, None),
+            };
+            FramingConfig::Cri(
+                super::cri::CriConfig {
                     line: inputs.line(),
-                    max_lines: config.framing.max_multiline_lines,
-                    mode,
+                    multiline,
                 },
-                inputs.boundary().ok_or(Fault::Configuration)?.clone(),
-            ),
-            None => FramingConfig::Line(inputs.line()),
+                pattern,
+            )
+        } else {
+            match inputs.grouping() {
+                Some(mode) => FramingConfig::Multiline(
+                    super::multiline::MultilineConfig {
+                        line: inputs.line(),
+                        max_lines: config.framing.max_multiline_lines,
+                        mode,
+                    },
+                    inputs.boundary().ok_or(Fault::Configuration)?.clone(),
+                ),
+                None => FramingConfig::Line(inputs.line()),
+            }
         };
         let limits = Limits {
             readers: usize::try_from(config.limits.max_tracked_files)

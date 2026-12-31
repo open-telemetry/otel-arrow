@@ -27,6 +27,7 @@ fn profile() -> FramingProfileParams {
         max_log_size_behavior: MaxLogSizeBehavior::Split,
         max_multiline_lines: 100,
         force_flush_period_millis: 0,
+        cri_enabled: false,
     }
 }
 

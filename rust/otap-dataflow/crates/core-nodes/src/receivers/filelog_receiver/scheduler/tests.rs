@@ -3538,3 +3538,143 @@ fn idle_flush_decode_fail_flushes_open_batch_first() {
     assert_eq!(recovered.record_count, 1);
     assert_eq!(recovered.progress[0].new_committed_offset, 14);
 }
+
+/// Scenario: an incomplete CRI P chunk sits buffered at EOF with eof_interval < force_flush_period.
+/// Guarantees: the CRI P record stays buffered until exact deadline expiry, then flushes with RecordEnding::Idle and releases its slot.
+#[test]
+fn idle_flush_flushes_incomplete_cri_partial_record() {
+    use super::super::{cri::CriConfig, multiline::RecordEnding};
+    let cfg = FramingConfig::Cri(
+        CriConfig {
+            line: line(),
+            multiline: None,
+        },
+        None,
+    );
+    let line_bytes = b"2026-01-02T03:04:05Z stdout P half-line\n";
+    let eof_interval = Duration::from_millis(30);
+    let flush_period = Duration::from_millis(80);
+    let mut s = scheduler_with_timers(
+        &[line_bytes],
+        128,
+        32,
+        1,
+        1,
+        cfg,
+        eof_interval,
+        flush_period,
+    );
+    let mut sink = Sink::default();
+    let t0 = Instant::now();
+    let clock = attach_clock(&mut s, t0);
+
+    while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+    assert!(sink.frames.is_empty());
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t0 + eof_interval)
+    );
+
+    for delta_ms in [30, 60] {
+        let now = t0 + Duration::from_millis(delta_ms);
+        clock.set(now);
+        while !matches!(tick(&mut s, &mut sink, now).reason, Reason::Eof) {}
+        assert!(sink.frames.is_empty());
+    }
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t0 + flush_period)
+    );
+    let before = t0 + Duration::from_millis(79);
+    clock.set(before);
+    assert!(matches!(
+        tick(&mut s, &mut sink, before).reason,
+        Reason::Idle
+    ));
+    assert!(sink.frames.is_empty());
+
+    let t1 = t0 + flush_period;
+    clock.set(t1);
+    while !matches!(tick(&mut s, &mut sink, t1).reason, Reason::Eof) {}
+    assert_eq!(sink.frames.len(), 1);
+    assert_eq!(
+        body(&sink.frames[0]),
+        b"2026-01-02T03:04:05Z stdout P half-line"
+    );
+    assert_eq!(
+        sink.frames[0].frame.range(),
+        super::super::decoder::SourceRange {
+            start: 0,
+            end: line_bytes.len() as u64,
+        }
+    );
+    let Frame::Multiline(ref rf) = sink.frames[0].frame else {
+        panic!("expected CRI frame");
+    };
+    assert_eq!(rf.ending, RecordEnding::Idle);
+    assert_eq!(s.slots, 0);
+    assert_eq!(
+        s.next_deadline(permission(), &sink),
+        Some(t1 + eof_interval)
+    );
+}
+
+/// Scenario: multi-step CRI multiline idle completion pauses mid-flush and enters source drain, with and without handle eviction.
+/// Guarantees: both open and evicted handles drain the remaining buffered frame with Reason::Idle and release their slot without reopening.
+#[test]
+fn idle_flush_cri_multiline_drain_without_reopening_evicted_handle() {
+    use super::super::cri::{CriConfig, CriMultilineConfig};
+    let pat = BoundaryPattern::compile("^START ", PatternMode::Text).unwrap();
+    let cfg = FramingConfig::Cri(
+        CriConfig {
+            line: line(),
+            multiline: Some(CriMultilineConfig {
+                max_lines: 10,
+                mode: GroupingMode::Start,
+            }),
+        },
+        Some(pat),
+    );
+    let data = b"2026-01-02T03:04:05Z stdout F START first\n2026-01-02T03:04:06Z stderr P half";
+    let eof_interval = Duration::from_millis(200);
+    let flush_period = Duration::from_millis(50);
+    let t0 = Instant::now();
+    let t1 = t0 + flush_period;
+
+    for evict in [false, true] {
+        let mut s = scheduler_with_timers(
+            &[data],
+            128,
+            32,
+            1,
+            1,
+            cfg.clone(),
+            eof_interval,
+            flush_period,
+        );
+        let mut sink = Sink {
+            stop_at: Some(1),
+            ..Sink::default()
+        };
+        let clock = attach_clock(&mut s, t0);
+        while !matches!(tick(&mut s, &mut sink, t0).reason, Reason::Eof) {}
+        clock.set(t1);
+        assert!(matches!(tick(&mut s, &mut sink, t1).reason, Reason::Paused));
+        assert_eq!(sink.frames.len(), 1);
+        assert!(s.readers[0].as_ref().unwrap().idle_completing);
+        if evict {
+            s.evict_handle(s.readers[0].as_ref().unwrap().last_service, 0);
+            assert_eq!(s.io.opens.get(), 0);
+        }
+        sink.blocked = false;
+        sink.stop_at = None;
+        s.resume_sink();
+        s.stop_source_reads();
+        assert!(matches!(tick(&mut s, &mut sink, t1).reason, Reason::Idle));
+        assert_eq!(sink.frames.len(), 2);
+        assert_eq!(s.slots, 0);
+        if evict {
+            assert_eq!(s.io.opens.get(), 0);
+        }
+    }
+}
