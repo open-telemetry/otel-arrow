@@ -12,6 +12,33 @@ cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
 
+## What a passing check means
+
+Start with the [change you are making](../../CONTRIBUTING.md#engine-conformance)
+and the outcome an operator can verify. A pass covers the inputs and conditions
+the check exercised. For example, a released configuration can still parse
+after a default changes. To verify the default, omit the setting and observe
+the resulting behavior in a running pipeline.
+
+- A missing fixture or unmet prerequisite leaves behavior **untested**.
+  Describe a feature as **unsupported** only when the component documents
+  that limitation. Check the [support table](live-support.md) for known gaps.
+- In a behavior scenario, use `establish` for the required conditions,
+  `expect` for contractual assertions and `observe` for diagnostics. A missed
+  condition makes the result **inconclusive**. An observed violation takes
+  precedence and makes the result **failed**.
+- When adding a regression test, describe the original failure and link its
+  issue or PR in the YAML next to the fixture or scenario. Explain which
+  condition would expose a recurrence, as in the
+  [fan-out scenario](../../crates/conformance/scenarios/backpressure-fanout.yaml).
+  Before weakening an expectation, explain why the contract should change
+  and what affected operators should do.
+
+Use the [smallest test layer](../testing-guide.md#when-to-use-what) that can
+prove the behavior. Apply the [review instructions](../ai/ai-assisted-pr-review.md)
+and [design principles](../design-principles.md) to assess architecture and
+security. Use benchmarks for performance claims.
+
 ## How the checker works
 
 The full run checks the telemetry registry in parallel with the native suite.
@@ -30,7 +57,6 @@ fixture. Unlinked components, missing fixtures and unmet prerequisites remain
 visible. Controller extensions get startup configuration preflight. The
 [check catalog](checks.yaml) describes each observation. The generated
 [support table](live-support.md) lists known gaps and their required environment.
-See the [regression cases](history.md) for the failures these checks guard against.
 
 Use `--base REF` to compare the current working tree, including uncommitted
 changes, with any revision that resolves locally to a commit. For example,
@@ -110,10 +136,14 @@ from its checked-in assets to the two running pipelines. The generated
 [support table](live-support.md) shows which components have a fixture and
 what each remaining gap needs.
 
-The component fixture checks the behavior specified by its probe. Engine-wide
-scenarios also check that the committed generation keeps serving after an
-invalid graph or an attempt to change startup-owned settings, such as the
-observability pipeline. Controller extensions receive startup checks.
+The [rollout runner](../../crates/conformance/src/live.rs) checks the behavior
+specified by each fixture's probe. For example, the
+[Syslog/CEF receiver fixture](../../crates/conformance/fixtures/fixtures.yaml)
+exercises changes to context declarations during a live rollout. Separately,
+the [rejected-update check](../../crates/conformance/src/reconfiguration.rs)
+verifies that the committed generation keeps serving after an invalid graph
+or an attempt to change startup-owned settings, such as the observability
+pipeline. Controller extensions receive startup checks.
 
 ### Embedded dashboard
 
