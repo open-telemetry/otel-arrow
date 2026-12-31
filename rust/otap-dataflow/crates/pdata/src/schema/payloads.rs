@@ -580,7 +580,10 @@ mod spans {
             },
             Field {
                 name: PARENT_SPAN_ID,
-                data_type: DataType::Simple(FixedSizeBinary(8)),
+                data_type: DataType::Dictionary {
+                    min_key_size: DictKeySize::U8,
+                    value_type: FixedSizeBinary(8),
+                },
                 required: false,
             },
             Field {

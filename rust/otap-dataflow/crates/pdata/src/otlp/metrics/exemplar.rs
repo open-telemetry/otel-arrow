@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::arrays::{
-    FixedSizeBinaryArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor, get_f64_array_opt,
-    get_i64_array_opt, get_required_array, get_timestamp_nanosecond_array_opt, get_u32_array_opt,
+    FixedSizeBinaryArrayAccessor, Int64ArrayAccessor, MaybeDictArrayAccessor, NullableArrayAccessor,
+    get_f64_array_opt, get_required_array, get_timestamp_nanosecond_array_opt, get_u32_array_opt,
 };
 use crate::error::{Error, Result};
 use crate::otlp::{
@@ -17,14 +17,14 @@ use crate::proto::consts::field_num::metrics::{
 };
 use crate::proto::consts::wire_types;
 use crate::schema::consts;
-use arrow::array::{Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray, UInt32Array};
+use arrow::array::{Float64Array, RecordBatch, TimestampNanosecondArray, UInt32Array};
 
 #[allow(missing_docs)]
 pub struct ExemplarArrays<'a> {
     pub id: Option<&'a UInt32Array>,
     pub parent_id: MaybeDictArrayAccessor<'a, UInt32Array>,
     pub time_unix_nano: Option<&'a TimestampNanosecondArray>,
-    pub int_value: Option<&'a Int64Array>,
+    pub int_value: Option<Int64ArrayAccessor<'a>>,
     pub double_value: Option<&'a Float64Array>,
     pub span_id: Option<FixedSizeBinaryArrayAccessor<'a>>,
     pub trace_id: Option<FixedSizeBinaryArrayAccessor<'a>>,
@@ -40,7 +40,11 @@ impl<'a> TryFrom<&'a RecordBatch> for ExemplarArrays<'a> {
             consts::PARENT_ID,
         )?)?;
         let time_unix_nano = get_timestamp_nanosecond_array_opt(rb, consts::TIME_UNIX_NANO)?;
-        let int_value = get_i64_array_opt(rb, consts::INT_VALUE)?;
+        // The OTAP spec allows Dict(u8)/Dict(u16) for the exemplar int_value column.
+        let int_value = rb
+            .column_by_name(consts::INT_VALUE)
+            .map(Int64ArrayAccessor::try_new)
+            .transpose()?;
         let double_value = get_f64_array_opt(rb, consts::DOUBLE_VALUE)?;
         let span_id = rb
             .column_by_name(consts::SPAN_ID)
@@ -96,7 +100,7 @@ pub(crate) fn proto_encode_exemplar(
     }
 
     if !value_is_double
-        && let Some(col) = exemplar_arrays.int_value
+        && let Some(col) = &exemplar_arrays.int_value
         && let Some(val) = col.value_at(index)
     {
         result_buf.encode_field_tag(EXEMPLAR_AS_INT, wire_types::FIXED64)?;

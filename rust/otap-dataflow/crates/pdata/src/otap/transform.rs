@@ -12,7 +12,7 @@ use arrow::array::{
     DictionaryArray, MutableArrayData, PrimitiveArray, PrimitiveBuilder, RecordBatch, StringArray,
     StringBuilder, StructArray, UInt16Array, UInt32Array, make_array,
 };
-use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::kernels::cmp::{eq, gt_eq, lt};
 use arrow::compute::{SortColumn, and, cast, filter, max, not};
 use arrow::datatypes::{
@@ -213,7 +213,7 @@ where
         .ok_or_else(|| Error::ColumnNotFound {
             name: consts::ATTRIBUTE_KEY.into(),
         })?;
-    let key_eq_next = create_next_element_equality_array(keys_arr)?;
+    let key_eq_next = create_next_element_equality_array(keys_arr, false)?;
 
     // compute a bitmap for the type column where subsequent types are equal
     let type_arr = record_batch
@@ -221,7 +221,7 @@ where
         .ok_or_else(|| Error::ColumnNotFound {
             name: consts::ATTRIBUTE_TYPE.into(),
         })?;
-    let types_eq_next = create_next_element_equality_array(type_arr)?;
+    let types_eq_next = create_next_element_equality_array(type_arr, false)?;
 
     let val_str_arr = record_batch.column_by_name(consts::ATTRIBUTE_STR);
     let val_int_arr = record_batch.column_by_name(consts::ATTRIBUTE_INT);
@@ -334,10 +334,10 @@ where
         if let Some((start, end)) = get_type_range(type_value) {
             // sorted case: only compute equality for the range where this type appears
             let sliced = arr.slice(start, end - start);
-            create_next_element_equality_array(&sliced).map(and_validity_bitmap)
+            create_next_element_equality_array(&sliced, false).map(and_validity_bitmap)
         } else {
             // unsorted case: compute for entire column
-            create_next_element_equality_array(arr).map(and_validity_bitmap)
+            create_next_element_equality_array(arr, false).map(and_validity_bitmap)
         }
     };
 
@@ -540,7 +540,7 @@ where
     let mut eq_next: Option<BooleanArray> = None;
     for column_name in equality_column_names {
         if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
+            let eq_next_column = create_next_element_equality_array(column, true)?;
             eq_next = Some(match eq_next {
                 Some(eq_next) => and(&eq_next_column, &eq_next)
                     .expect("can 'and' arrays together of same length"),
@@ -698,17 +698,41 @@ fn replace_materialized_parent_id_column(
     })
 }
 
+/// Adapts a kernel equality array to the OTAP quasi-delta null semantics: two adjacent nulls
+/// are equal (an exemplar without that value), a null next to a value is not, and the value
+/// bits behind null slots are never consulted. The latter matters for dictionary columns,
+/// where the key stored under a null slot is arbitrary (a plain integer null slot only
+/// happens to hold 0, which would also compare equal to a real 0).
+fn apply_quasi_delta_null_semantics(base: &BooleanArray, nulls: &NullBuffer) -> BooleanArray {
+    (0..base.len())
+        .map(|i| {
+            let (curr_null, next_null) = (nulls.is_null(i), nulls.is_null(i + 1));
+            Some(if curr_null || next_null {
+                curr_null && next_null
+            } else {
+                base.value(i)
+            })
+        })
+        .collect()
+}
+
 // Creates a boolean array where an element having value true means that the
 // element at index i of the passed array equals the element at index i + 1.
-// Nulls are always treated as not equal
+// Unless `nulls_equal` is set, nulls are always treated as not equal.
 //
 // For example,
 //    arr = [1, 1, 1, 2, 2,    null, null, 1, 1]
 // result = [T, T, F, T, null, null, null, T]
 //
-pub(crate) fn create_next_element_equality_array(arr: &ArrayRef) -> Result<BooleanArray> {
+/// When `nulls_equal` is set, applies the OTAP quasi-delta null semantics (see
+/// [`apply_quasi_delta_null_semantics`]) instead of treating nulls as never equal; the
+/// adaptation is skipped entirely when the array has no nulls.
+pub(crate) fn create_next_element_equality_array(
+    arr: &ArrayRef,
+    nulls_equal: bool,
+) -> Result<BooleanArray> {
     // if the array is a dictionary, we compare the dictionary keys
-    if let DataType::Dictionary(dict_key_type, _) = arr.data_type() {
+    let base = if let DataType::Dictionary(dict_key_type, _) = arr.data_type() {
         match **dict_key_type {
             DataType::UInt8 => {
                 let dict = arr
@@ -732,6 +756,12 @@ pub(crate) fn create_next_element_equality_array(arr: &ArrayRef) -> Result<Boole
     } else {
         // array is not a dictionary, so just compare the values directly
         Ok(create_next_eq_array_for_array(arr))
+    }?;
+
+    if nulls_equal && let Some(nulls) = arr.logical_nulls() {
+        Ok(apply_quasi_delta_null_semantics(&base, &nulls))
+    } else {
+        Ok(base)
     }
 }
 

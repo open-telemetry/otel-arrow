@@ -1072,7 +1072,7 @@ where
         .ok_or_else(|| Error::ColumnNotFound {
             name: consts::ATTRIBUTE_TYPE.into(),
         })?;
-    let types_eq_next = create_next_element_equality_array(type_arr)?;
+    let types_eq_next = create_next_element_equality_array(type_arr, false)?;
     let type_arr = get_u8_array(record_batch, consts::ATTRIBUTE_TYPE)?;
 
     let val_str_arr = record_batch.column_by_name(consts::ATTRIBUTE_STR);
@@ -1127,7 +1127,7 @@ where
                 // if we have a value array here, we want the parent ID to be delta encoded
                 let range_length = idx + 1 - curr_range_start;
                 let values_range = value_arr.slice(curr_range_start, range_length);
-                let values_eq_next = create_next_element_equality_array(&values_range)?;
+                let values_eq_next = create_next_element_equality_array(&values_range, false)?;
 
                 for batch_idx in (curr_range_start + 1)..=idx {
                     let curr_parent_id = parent_id_arr.value_at_or_default(batch_idx);
@@ -1222,7 +1222,7 @@ where
 
     for column_name in equality_column_names {
         if let Some(column) = record_batch.column_by_name(column_name) {
-            let eq_next_column = create_next_element_equality_array(column)?;
+            let eq_next_column = create_next_element_equality_array(column, true)?;
             eq_next =
                 and(&eq_next_column, &eq_next).expect("can 'and' arrays together of same length")
         }
