@@ -105,6 +105,20 @@ class EntityMapTest(unittest.TestCase):
         self.assertEqual(schema["metrics"]["node.requests"][0],
                          ["attempt", "required", {"type": "enum", "values": ["initial", "retry"]}])
 
+    # Scenario: a metric attribute uses an object-valued conditional requirement level.
+    # Guarantees: the inspector receives a readable level and condition, never a raw object.
+    def test_conditional_requirement_level(self):
+        self.model["metrics"][0]["attributes"] = [{
+            "ref": "protocol",
+            "requirement_level": {"conditionally_required": "If the request failed."},
+        }]
+        result = self.generate()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        svg = ET.parse(self.root / "entity-signal-graph.svg")
+        schema = json.loads(svg.find(".//*[@id='signal-schema']").text)
+        self.assertEqual(schema["metrics"]["node.requests"],
+                         [["protocol", "conditionally_required: If the request failed."]])
+
     # Scenario: an event references a string defined only by a local dependency registry.
     # Guarantees: the inspector shows its upstream metadata without listing unused imported keys.
     def test_imported_event_attribute(self):

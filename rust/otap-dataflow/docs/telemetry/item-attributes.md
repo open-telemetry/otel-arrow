@@ -211,6 +211,58 @@ Measurement buckets are event-driven. A bucket is reported only in intervals
 where the component records through its `with(...)` view. Use a plain or
 registration metric set for continuously sampled gauges and observed values.
 
+### Optional and grouped attributes
+
+An `Option<Enum>` field renders its key only for `Some`. It adds one bucket
+for `None` to the enum's buckets:
+
+```rust
+#[attribute_set(item, measurement)]
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorTypeAttributes {
+    pub error_type: Option<ErrorType>, // None -> no attributes
+}
+```
+
+When only some value combinations are valid, derive `AttributeGroupEnum` on an
+enum whose variants are exactly those combinations, and include it with
+`#[flatten]`. The metric set allocates buckets only for the variants, and
+invalid combinations cannot be constructed. The container lists each key and
+the `AttributeEnum` that owns its values; each variant lists the values it
+renders, and omitted keys are not rendered:
+
+```rust
+#[derive(Debug, Clone, Copy, AttributeGroupEnum)]
+#[attribute_group(outcome = Outcome, error_type = ErrorType)]
+pub enum OutcomeStatus {
+    #[attributes(outcome = "success")]
+    Success,
+    #[attributes(outcome = "failure", error_type = "timeout")]
+    Timeout,
+    // ...
+}
+
+#[attribute_set(item, measurement)]
+#[derive(Debug, Clone, Copy)]
+pub struct SignalStatusAttributes {
+    pub signal: SignalType,
+    #[flatten]
+    pub status: OutcomeStatus,
+}
+// OutcomeStatus::Success -> outcome="success"
+// OutcomeStatus::Timeout -> outcome="failure", error.type="timeout"
+```
+
+Compile-time checks reject values outside a key's enum, two variants that
+render the same attributes, and keys rendered by more than one field.
+`cargo xtask semconv-check` reads the derive to type each key in the registry.
+Sets with optional or flattened fields are measurement-only and do not
+implement `AttributeSetHandler`. Grouping changes only bucket storage: each
+rendered key is still exported as its own attribute, so `outcome` and the
+OpenTelemetry
+[`error.type`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/)
+attribute appear separately on the wire.
+
 ## Combined registration and measurement attributes
 
 A metric set can use fixed context and per-record dimensions together. Supply

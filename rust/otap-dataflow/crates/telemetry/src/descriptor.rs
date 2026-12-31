@@ -144,17 +144,163 @@ pub struct AttributesDescriptor {
     pub fields: &'static [AttributeField],
 }
 
-/// Descriptor for a single per-measurement enum attribute.
+/// Descriptor for one per-measurement field of a measurement attribute set.
 ///
-/// Measurement attributes vary per recorded item. Because the value space is a
-/// closed `enum`, the ordered string forms of every variant are known at compile
-/// time. The number of variants is the attribute's radix in the mixed-radix
+/// Measurement attributes vary per recorded item. Because each field's value
+/// space is closed, the rendered attributes of every variant are known at
+/// compile time. The number of variants is the field's radix in the mixed-radix
 /// bucket index used to address a metric set's items.
 #[derive(Debug, Clone, Copy, Serialize)]
-pub struct MeasurementAttributeDescriptor {
-    /// Attribute key (e.g. "signal").
-    pub key: &'static str,
-    /// Ordered string forms of the enum variants (declaration order).
-    /// `variants.len()` is the attribute's radix.
-    pub variants: &'static [&'static str],
+pub enum MeasurementAttributeDescriptor {
+    /// A closed-set enum rendered as exactly one attribute.
+    Enum {
+        /// Attribute key (e.g. "signal").
+        key: &'static str,
+        /// Ordered string forms of the enum variants (declaration order).
+        variants: &'static [&'static str],
+    },
+    /// A closed set whose variants each render zero or more attributes.
+    ///
+    /// Groups allocate buckets only for valid attribute combinations, such as
+    /// an outcome paired with an error type that is absent on success.
+    Group {
+        /// Keys the group may render, in render order.
+        keys: &'static [&'static str],
+        /// Row-major rendered values: `values[variant * keys.len() + key]`.
+        /// `None` omits that key for the variant.
+        values: &'static [Option<&'static str>],
+    },
+}
+
+impl MeasurementAttributeDescriptor {
+    /// Returns the number of variants, which is this field's mixed-radix digit size.
+    #[must_use]
+    pub const fn radix(&self) -> usize {
+        match self {
+            Self::Enum { variants, .. } => variants.len(),
+            Self::Group { keys, values } => {
+                if keys.is_empty() {
+                    0
+                } else {
+                    values.len() / keys.len()
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if any variant of this field can render `key`.
+    #[must_use]
+    pub const fn renders_key(&self, key: &str) -> bool {
+        match self {
+            Self::Enum { key: own, .. } => const_str_eq(own, key),
+            Self::Group { keys, .. } => {
+                let mut index = 0;
+                while index < keys.len() {
+                    if const_str_eq(keys[index], key) {
+                        return true;
+                    }
+                    index += 1;
+                }
+                false
+            }
+        }
+    }
+
+    /// Returns `true` if this field and `other` can render a common key.
+    #[must_use]
+    pub const fn shares_key_with(&self, other: &Self) -> bool {
+        match self {
+            Self::Enum { key, .. } => other.renders_key(key),
+            Self::Group { keys, .. } => {
+                let mut index = 0;
+                while index < keys.len() {
+                    if other.renders_key(keys[index]) {
+                        return true;
+                    }
+                    index += 1;
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Decodes a dense mixed-radix bucket index into its rendered measurement attributes.
+///
+/// The first descriptor is the low-order digit. Attributes are yielded in
+/// descriptor order, and group keys omitted by a variant are skipped.
+#[must_use]
+pub fn decode_measurement_bucket(
+    descriptors: &[MeasurementAttributeDescriptor],
+    bucket: usize,
+) -> DecodedMeasurementAttributes<'_> {
+    DecodedMeasurementAttributes {
+        descriptors: descriptors.iter(),
+        remaining: bucket,
+        current: None,
+    }
+}
+
+/// Iterator returned by [`decode_measurement_bucket`].
+pub struct DecodedMeasurementAttributes<'a> {
+    descriptors: std::slice::Iter<'a, MeasurementAttributeDescriptor>,
+    remaining: usize,
+    current: Option<(&'a MeasurementAttributeDescriptor, usize, usize)>,
+}
+
+impl<'a> Iterator for DecodedMeasurementAttributes<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((descriptor, variant, next_key)) = &mut self.current {
+                match descriptor {
+                    MeasurementAttributeDescriptor::Enum { key, variants } => {
+                        if *next_key == 0 {
+                            *next_key = 1;
+                            return Some((*key, variants[*variant]));
+                        }
+                    }
+                    MeasurementAttributeDescriptor::Group { keys, values } => {
+                        while *next_key < keys.len() {
+                            let key_index = *next_key;
+                            *next_key += 1;
+                            if let Some(value) = values[*variant * keys.len() + key_index] {
+                                return Some((keys[key_index], value));
+                            }
+                        }
+                    }
+                }
+                self.current = None;
+            }
+            let descriptor = self.descriptors.next()?;
+            let radix = descriptor.radix();
+            debug_assert!(
+                radix > 0,
+                "measurement attribute descriptor must have at least one variant"
+            );
+            if radix == 0 {
+                continue;
+            }
+            let variant = self.remaining % radix;
+            self.remaining /= radix;
+            self.current = Some((descriptor, variant, 0));
+        }
+    }
+}
+
+const fn const_str_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
