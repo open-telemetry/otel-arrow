@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arrow::array::{
-    Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, BooleanBuilder, DictionaryArray,
-    Float64Array, Int64Array, PrimitiveArray, RecordBatch, StringArray, StringArrayType,
-    StructArray, UInt16Array, UInt32Array, downcast_dictionary_array,
+    Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, BooleanBuilder, Float64Array,
+    Int64Array, PrimitiveArray, RecordBatch, StringArray, StringArrayType, StructArray,
+    UInt16Array, UInt32Array, downcast_dictionary_array,
 };
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::{
@@ -13,7 +13,7 @@ use arrow::datatypes::{
 use regex::Regex;
 use roaring::RoaringBitmap;
 
-use crate::arrays::{MaybeDictArrayAccessor, get_required_array};
+use crate::arrays::{MaybeDictArrayAccessor, NullableArrayAccessor, get_required_array};
 use crate::otap::OtapArrowRecords;
 use crate::otap::error::{Error, Result};
 use crate::otap::raw_batch_store::POSITION_LOOKUP;
@@ -31,8 +31,8 @@ pub mod traces;
 const ID_COLUMN_LENGTH_MIN_THRESHOLD: usize = 2000;
 const IDS_PERCENTAGE_MAX_THRESHOLD: f64 = 0.05;
 const ID_SET_MAX_LENGTH_THRESHOLD: usize = 20;
-// For tiny selections, Arrow comparisons avoid the cost of building a lookup.
-const DICTIONARY_ID_SET_MAX_COMPARE_LENGTH: u64 = 4;
+// Bound repeated scans while keeping Arrow comparisons for small native sets.
+const UINT32_ID_MAX_COMPARISONS: u64 = 32;
 
 /// Number of u64 words per page. Each page covers 65,536 IDs (one full u16 range).
 const ID_BITMAP_PAGE_WORDS: usize = 1024;
@@ -719,65 +719,48 @@ pub fn build_uint32_id_filter(
 ) -> Result<BooleanArray> {
     let sparse_selection = id_column.len() >= ID_COLUMN_LENGTH_MIN_THRESHOLD
         && (id_set.len() as f64 / id_column.len() as f64) <= IDS_PERCENTAGE_MAX_THRESHOLD;
-    if (!sparse_selection || id_set.len() > DICTIONARY_ID_SET_MAX_COMPARE_LENGTH)
-        && let DataType::Dictionary(key, value) = id_column.data_type()
-        && value.as_ref() == &DataType::UInt32
-    {
-        match key.as_ref() {
-            DataType::UInt8 => {
-                return build_uint32_dictionary_id_filter::<UInt8Type>(
-                    id_column,
-                    id_set,
-                    sparse_selection,
-                );
-            }
-            DataType::UInt16 => {
-                return build_uint32_dictionary_id_filter::<UInt16Type>(
-                    id_column,
-                    id_set,
-                    sparse_selection,
-                );
-            }
-            _ => {}
-        }
+    if sparse_selection && id_set.is_empty() {
+        return Ok(BooleanArray::from(BooleanBuffer::new_unset(
+            id_column.len(),
+        )));
     }
-    if sparse_selection {
-        compare_uint32_ids(id_column, id_set)
-    } else {
-        match id_column.data_type() {
-            DataType::UInt32 => {
-                let uint32_id_array = id_column
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| Error::ColumnDataTypeMismatch {
-                        name: consts::ID.into(),
-                        actual: id_column.data_type().clone(),
-                        expect: DataType::UInt32,
-                    })?;
-
-                let mut id_filter = BooleanBuilder::with_capacity(uint32_id_array.len());
-                for uint32_id in uint32_id_array {
-                    match uint32_id {
-                        Some(uint32) => {
-                            id_filter.append_value(id_set.contains(uint32));
-                        }
-                        None => {
-                            id_filter.append_value(false);
-                        }
-                    }
-                }
-
-                Ok(id_filter.finish())
-            }
-            _ => Err(Error::InvalidListArray {
-                expect_oneof: vec![
-                    DataType::UInt32,
-                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32)),
-                    DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::UInt32)),
-                ],
-                actual: (id_column.data_type().clone()),
-            }),
+    match id_column.data_type() {
+        DataType::UInt32 if sparse_selection && id_set.len() <= UINT32_ID_MAX_COMPARISONS => {
+            compare_uint32_ids(id_column, id_set)
         }
+        DataType::UInt32 => {
+            let ids = id_column.as_primitive_opt::<UInt32Type>().ok_or_else(|| {
+                Error::ColumnDataTypeMismatch {
+                    name: consts::ID.into(),
+                    actual: id_column.data_type().clone(),
+                    expect: DataType::UInt32,
+                }
+            })?;
+            let mask = BooleanBuffer::collect_bool(ids.len(), |row| {
+                ids.value_at(row).is_some_and(|id| id_set.contains(id))
+            });
+            Ok(BooleanArray::from(mask))
+        }
+        DataType::Dictionary(key, value)
+            if value.as_ref() == &DataType::UInt32
+                && matches!(key.as_ref(), DataType::UInt8 | DataType::UInt16) =>
+        {
+            match build_uint32_dictionary_mask(id_column, key, |id| id_set.contains(id)) {
+                Err(Error::ColumnDataTypeMismatch { .. }) if sparse_selection => {
+                    compare_uint32_ids(id_column, id_set)
+                }
+                result => result,
+            }
+        }
+        _ if sparse_selection => compare_uint32_ids(id_column, id_set),
+        _ => Err(Error::InvalidListArray {
+            expect_oneof: vec![
+                DataType::UInt32,
+                DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32)),
+                DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::UInt32)),
+            ],
+            actual: id_column.data_type().clone(),
+        }),
     }
 }
 
@@ -800,52 +783,47 @@ fn compare_uint32_ids(id_column: &ArrayRef, id_set: &RoaringBitmap) -> Result<Bo
     Ok(filter)
 }
 
-fn build_uint32_dictionary_id_filter<K: ArrowDictionaryKeyType>(
+fn build_uint32_dictionary_mask(
     id_column: &ArrayRef,
-    id_set: &RoaringBitmap,
-    use_lookup: bool,
+    key: &DataType,
+    contains: impl Fn(u32) -> bool,
 ) -> Result<BooleanArray> {
-    let Some(dictionary) = id_column.as_dictionary_opt::<K>() else {
-        if use_lookup {
-            return compare_uint32_ids(id_column, id_set);
-        }
-        return Err(Error::ColumnDataTypeMismatch {
-            name: consts::ID.into(),
-            actual: id_column.data_type().clone(),
-            expect: DataType::Dictionary(Box::new(K::DATA_TYPE), Box::new(DataType::UInt32)),
+    fn typed<K: ArrowDictionaryKeyType>(
+        id_column: &ArrayRef,
+        contains: impl Fn(u32) -> bool,
+    ) -> Result<BooleanArray> {
+        let dictionary =
+            id_column
+                .as_dictionary_opt::<K>()
+                .ok_or_else(|| Error::ColumnDataTypeMismatch {
+                    name: consts::ID.into(),
+                    actual: id_column.data_type().clone(),
+                    expect: DataType::Dictionary(
+                        Box::new(K::DATA_TYPE),
+                        Box::new(DataType::UInt32),
+                    ),
+                })?;
+        let values = dictionary
+            .values()
+            .as_primitive_opt::<UInt32Type>()
+            .ok_or_else(|| Error::ColumnDataTypeMismatch {
+                name: consts::ID.into(),
+                actual: dictionary.data_type().clone(),
+                expect: DataType::UInt32,
+            })?;
+        let mask = BooleanBuffer::collect_bool(dictionary.len(), |row| {
+            dictionary
+                .key(row)
+                .and_then(|key| values.value_at(key))
+                .is_some_and(&contains)
         });
-    };
-    let Some(typed) = dictionary.downcast_dict::<UInt32Array>() else {
-        if use_lookup {
-            return compare_uint32_ids(id_column, id_set);
-        }
-        return Err(Error::ColumnDataTypeMismatch {
-            name: consts::ID.into(),
-            actual: dictionary.data_type().clone(),
-            expect: DataType::UInt32,
-        });
-    };
-    let values = typed.values();
-    // A row slice can retain a much larger dictionary. Scan only its visible
-    // rows instead of allocating a larger lookup or comparing every slot per ID.
-    if !use_lookup || values.len() > dictionary.len().min(usize::from(u16::MAX) + 1) {
-        let mut filter = BooleanBuilder::with_capacity(dictionary.len());
-        for value in typed {
-            filter.append_value(value.is_some_and(|id| id_set.contains(id)));
-        }
-        return Ok(filter.finish());
+        Ok(BooleanArray::from(mask))
     }
-
-    let selected: Vec<bool> = values
-        .iter()
-        .map(|value| value.is_some_and(|id| id_set.contains(id)))
-        .collect();
-    let mask = BooleanBuffer::collect_bool(dictionary.len(), |row| {
-        // Null keys may have out-of-bounds physical slots. Both kinds of
-        // logical null must be false, not null, so the mask can be inverted.
-        dictionary.key(row).is_some_and(|key| selected[key])
-    });
-    Ok(BooleanArray::from(mask))
+    match key {
+        DataType::UInt8 => typed::<UInt8Type>(id_column, contains),
+        DataType::UInt16 => typed::<UInt16Type>(id_column, contains),
+        _ => unreachable!("dictionary key type was checked by the caller"),
+    }
 }
 
 /// build_id_filter() takes a set of ids either u16 or u32 and maps it it's corresponding method
@@ -905,98 +883,19 @@ pub fn build_dict_u32_selection_vec(
     id_column: &ArrayRef,
     id_bitmap: &IdBitmap,
 ) -> Result<BooleanArray> {
-    match id_column.data_type() {
-        DataType::Dictionary(key, val) => match (key.as_ref(), val.as_ref()) {
-            (&DataType::UInt8, &DataType::UInt32) => {
-                let dict_array = id_column
-                    .as_any()
-                    .downcast_ref::<DictionaryArray<UInt8Type>>()
-                    .ok_or_else(|| Error::ColumnDataTypeMismatch {
-                        name: consts::ID.into(),
-                        actual: id_column.data_type().clone(),
-                        expect: DataType::Dictionary(
-                            Box::new(DataType::UInt8),
-                            Box::new(DataType::UInt32),
-                        ),
-                    })?;
-
-                let values = dict_array
-                    .values()
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| Error::ColumnDataTypeMismatch {
-                        name: consts::ID.into(),
-                        actual: dict_array.data_type().clone(),
-                        expect: DataType::UInt32,
-                    })?;
-
-                let mut builder = BooleanBuilder::with_capacity(dict_array.len());
-                for key in dict_array.keys() {
-                    match key {
-                        Some(k) => {
-                            builder.append_value(id_bitmap.contains(values.value(k as usize)));
-                        }
-                        None => {
-                            builder.append_value(false);
-                        }
-                    }
-                }
-
-                Ok(builder.finish())
-            }
-            (&DataType::UInt16, &DataType::UInt32) => {
-                let dict_array = id_column
-                    .as_any()
-                    .downcast_ref::<DictionaryArray<UInt16Type>>()
-                    .ok_or_else(|| Error::ColumnDataTypeMismatch {
-                        name: consts::ID.into(),
-                        actual: id_column.data_type().clone(),
-                        expect: DataType::Dictionary(
-                            Box::new(DataType::UInt16),
-                            Box::new(DataType::UInt32),
-                        ),
-                    })?;
-
-                let values = dict_array
-                    .values()
-                    .as_any()
-                    .downcast_ref::<UInt32Array>()
-                    .ok_or_else(|| Error::ColumnDataTypeMismatch {
-                        name: consts::ID.into(),
-                        actual: dict_array.data_type().clone(),
-                        expect: DataType::UInt32,
-                    })?;
-
-                let mut builder = BooleanBuilder::with_capacity(dict_array.len());
-                for key in dict_array.keys() {
-                    match key {
-                        Some(k) => {
-                            builder.append_value(id_bitmap.contains(values.value(k as usize)));
-                        }
-                        None => {
-                            builder.append_value(false);
-                        }
-                    }
-                }
-
-                Ok(builder.finish())
-            }
-            _ => Err(Error::InvalidListArray {
-                expect_oneof: vec![
-                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32)),
-                    DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::UInt32)),
-                ],
-                actual: id_column.data_type().clone(),
-            }),
-        },
-        _ => Err(Error::InvalidListArray {
-            expect_oneof: vec![
-                DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32)),
-                DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::UInt32)),
-            ],
-            actual: id_column.data_type().clone(),
-        }),
+    if let DataType::Dictionary(key, value) = id_column.data_type()
+        && value.as_ref() == &DataType::UInt32
+        && matches!(key.as_ref(), DataType::UInt8 | DataType::UInt16)
+    {
+        return build_uint32_dictionary_mask(id_column, key, |id| id_bitmap.contains(id));
     }
+    Err(Error::InvalidListArray {
+        expect_oneof: vec![
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::UInt32)),
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::UInt32)),
+        ],
+        actual: id_column.data_type().clone(),
+    })
 }
 
 /// get_ids() takes the id_column from a record batch and the corresponding filter
@@ -1894,14 +1793,14 @@ mod tests {
         }
     }
 
-    /// Scenario: Selections around both cutoffs operate on sliced UInt8
+    /// Scenario: ID masks and child selection operate on sliced UInt8
     /// and UInt16 dictionaries with duplicates, a null slot storing a selected
     /// ID, and out-of-range null keys. ID collection sees these same rows.
-    /// Guarantees: Both mask paths select the same valid IDs, inversion keeps
+    /// Guarantees: Both selectors select the same valid IDs, inversion keeps
     /// nulls and misses, and ID collection ignores nulls even on selected rows.
     #[test]
     fn test_build_uint32_id_filter_sliced_dictionaries() {
-        let len = 8_000;
+        let len = 10;
         let values = UInt32Array::new(
             vec![999, 2, 2, 17, 900, 999].into(),
             Some(NullBuffer::from(vec![true, true, true, false, true, true])),
@@ -1928,27 +1827,33 @@ mod tests {
             values,
         );
         let columns: [ArrayRef; 2] = [Arc::new(narrow.slice(1, len)), Arc::new(wide.slice(1, len))];
-        let disjoint: RoaringBitmap = (1_000..1_399).collect();
         let expected = BooleanArray::from((0..len).map(|i| i % 5 < 2).collect::<Vec<_>>());
+        let parent = RecordBatch::try_from_iter([(
+            consts::ID,
+            Arc::new(UInt32Array::from(vec![2, 17, 900])) as ArrayRef,
+        )])
+        .unwrap();
 
         for column in columns {
-            for count in [4, 5, 399, 401] {
-                let ids = if count <= 5 {
-                    (0..count - 1).chain([17]).collect()
-                } else {
-                    (0..count).collect()
-                };
-                let mask = build_uint32_id_filter(&column, &ids).unwrap();
-                assert_eq!(mask, expected, "{count} selected IDs");
-                assert_eq!(mask.null_count(), 0);
-                let inverted = arrow::compute::not(&mask).unwrap();
-                assert_eq!(inverted.null_count(), 0);
-                assert_eq!(inverted.true_count(), len - expected.true_count());
-            }
-
-            let mask = build_uint32_id_filter(&column, &disjoint).unwrap();
+            let ids = RoaringBitmap::from_iter([2, 17]);
+            let mask = build_uint32_id_filter(&column, &ids).unwrap();
+            assert_eq!(mask, expected);
             assert_eq!(mask.null_count(), 0);
-            assert_eq!(mask.true_count(), 0);
+            let inverted = arrow::compute::not(&mask).unwrap();
+            assert_eq!(inverted.null_count(), 0);
+            assert_eq!(inverted.true_count(), len - expected.true_count());
+
+            let child = RecordBatch::try_from_iter([(consts::PARENT_ID, column.clone())]).unwrap();
+            let mask = selected_child_rows::<UInt32Type>(
+                &parent,
+                &child,
+                ArrowPayloadType::SpanEventAttrs,
+                &BooleanArray::from(vec![true, true, false]),
+                &mut IdBitmap::new(),
+            )
+            .unwrap();
+            assert_eq!(mask, expected);
+            assert_eq!(mask.null_count(), 0);
 
             let collect_mask = BooleanArray::from((0..len).map(|i| i % 5 != 4).collect::<Vec<_>>());
             let IdSet::U32(collected) = get_ids(&column, &collect_mask).unwrap() else {
@@ -1958,44 +1863,29 @@ mod tests {
         }
     }
 
-    /// Scenario: A slice retains more dictionary slots than visible rows, with
-    /// valid hits and misses, null values, and out-of-range physical null keys.
-    /// Guarantees: The mask is non-null and matches only the valid hits even
-    /// when dictionary lookup is skipped for the slice.
+    /// Scenario: Sparse native IDs span the small comparison cap and 5% gate.
+    /// Guarantees: Each mask selects only valid matches, including duplicate
+    /// IDs and a slice with a null row whose physical value would match.
     #[test]
-    fn test_build_uint32_id_filter_retained_dictionary() {
-        let len = ID_COLUMN_LENGTH_MIN_THRESHOLD;
-        let slots = [0u16, 1, 2, u16::MAX]
-            .into_iter()
-            .cycle()
-            .take(len + 1)
-            .collect::<Vec<_>>();
-        let valid = NullBuffer::from(
-            slots
-                .iter()
-                .map(|&slot| slot != u16::MAX)
-                .collect::<Vec<_>>(),
-        );
+    fn test_build_uint32_id_filter_sparse_native() {
+        let len = 2048;
         let values = UInt32Array::new(
-            [2, 1000, 3]
-                .into_iter()
-                .chain(std::iter::repeat_n(0, len))
-                .collect::<Vec<_>>()
-                .into(),
+            (0..=len as u32).map(|i| i / 2).collect::<Vec<_>>().into(),
             Some(NullBuffer::from(
-                (0..len + 3).map(|i| i != 2).collect::<Vec<_>>(),
+                (0..=len).map(|i| i != 1).collect::<Vec<_>>(),
             )),
         );
-        let dict = DictionaryArray::<UInt16Type>::new(
-            UInt16Array::new(slots.into(), Some(valid)),
-            Arc::new(values),
-        );
-        let column: ArrayRef = Arc::new(dict.slice(1, len));
-        let mask = build_uint32_id_filter(&column, &(0..64).collect()).unwrap();
-        assert_eq!(
-            mask,
-            BooleanArray::from((0..len).map(|i| i % 4 == 3).collect::<Vec<_>>())
-        );
+        let column: ArrayRef = Arc::new(values.slice(1, len));
+        for count in [0, 1, 32, 33, 102, 103] {
+            let mask = build_uint32_id_filter(&column, &(0..count).collect()).unwrap();
+            let expected = BooleanArray::from(
+                (1..=len as u32)
+                    .map(|i| i != 1 && i / 2 < count)
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(mask, expected, "{count} selected IDs");
+            assert_eq!(mask.null_count(), 0);
+        }
     }
 
     /// Scenario: A many-ID selection sees signed dictionary keys or wrong

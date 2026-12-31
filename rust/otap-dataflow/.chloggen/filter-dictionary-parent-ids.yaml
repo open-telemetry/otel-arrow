@@ -8,7 +8,7 @@ change_type: enhancement
 component: pdata
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Reduce trace filtering CPU time when a small share of dictionary-encoded parent IDs is selected.
+note: Reduce trace filtering CPU time for sparse selections of event or link IDs.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [1390]
@@ -18,4 +18,4 @@ issues: [1390]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Trace filtering skips unused dictionary values when filtering a small slice of a larger batch and ignores null dictionary IDs when matching or collecting parent IDs.
+subtext: Trace filtering also ignores null dictionary IDs when collecting or pruning event and link attributes.
