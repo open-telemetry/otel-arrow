@@ -158,9 +158,9 @@ impl ClickhouseExporter {
                 effect_handler.notify_ack(AckMsg::new(pdata)).await?;
             }
             Err(error) => {
-                // Insert errors arrive as strings without a usable cause, so
-                // they stay unclassified.
-                self.ch_metrics.record_attempt(attempt, Err(None)).await;
+                self.ch_metrics
+                    .record_attempt(attempt, Err(error.error_type()))
+                    .await;
                 otel_warn!(
                     "clickhouse.exporter.write.error",
                     message = format!("Error writing batch to clickhouse: {error}"),
@@ -383,7 +383,7 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                             "ClickHouse exporter does not support non-empty metrics payloads"
                                 .to_owned();
                         self.ch_metrics
-                            .record_attempt(attempt, Err(Some(ErrorType::Configuration)))
+                            .record_attempt(attempt, Err(ErrorType::Configuration))
                             .await;
                         otel_warn!(
                             "clickhouse.exporter.signal.unsupported",
@@ -413,7 +413,7 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                                 Err(error) if is_invalid_protobuf(&error) => {
                                     let reason = error.to_string();
                                     self.ch_metrics
-                                        .record_attempt(attempt, Err(Some(ErrorType::Decoding)))
+                                        .record_attempt(attempt, Err(ErrorType::Decoding))
                                         .await;
                                     otel_warn!(
                                         "clickhouse.exporter.otlp.invalid_protobuf",
@@ -450,7 +450,7 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                                 let reason =
                                     format!("Failed to convert payload to OtapArrowRecords: {e}");
                                 self.ch_metrics
-                                    .record_attempt(attempt, Err(Some(ErrorType::Decoding)))
+                                    .record_attempt(attempt, Err(ErrorType::Decoding))
                                     .await;
                                 otel_warn!(
                                     "clickhouse.exporter.convert.error",
@@ -466,7 +466,7 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                         if let Err(e) = arrow_records.decode_transport_optimized_ids() {
                             let reason = format!("Failed to decode transport optimized IDs: {e}");
                             self.ch_metrics
-                                .record_attempt(attempt, Err(Some(ErrorType::Decoding)))
+                                .record_attempt(attempt, Err(ErrorType::Decoding))
                                 .await;
                             otel_warn!(
                                 "clickhouse.exporter.decode.error",
@@ -491,7 +491,7 @@ impl Exporter<OtapPdata> for ClickhouseExporter {
                             Err(e) => {
                                 let reason = format!("Error transforming batch for export: {e}");
                                 self.ch_metrics
-                                    .record_attempt(attempt, Err(Some(ErrorType::Encoding)))
+                                    .record_attempt(attempt, Err(ErrorType::Encoding))
                                     .await;
                                 otel_warn!(
                                     "clickhouse.exporter.transform.error",
@@ -776,6 +776,7 @@ mod tests {
                     attempt,
                     result: Err(error::ClickhouseExporterError::InsertResponseError {
                         error: "temporary failure".to_owned(),
+                        error_type: ErrorType::Transport,
                     }),
                 },
                 &effect_handler,

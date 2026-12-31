@@ -36,6 +36,7 @@ use crate::exporters::clickhouse_exporter::{
     error::ClickhouseExporterError,
     tables::{build_payload_destination_table_map, init_table, validate_identifier},
 };
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 
 pub struct ClickHouseWriter {
     client: Client,
@@ -77,6 +78,7 @@ impl ClickHouseWriter {
         let mut insert = self.client.insert_arrow(table_name).map_err(|e| {
             ClickhouseExporterError::InsertRequestError {
                 error: format!("{e}"),
+                error_type: insert_error_type(&e),
             }
         })?;
         insert
@@ -84,12 +86,14 @@ impl ClickHouseWriter {
             .await
             .map_err(|e| ClickhouseExporterError::InsertRequestError {
                 error: format!("{e}"),
+                error_type: insert_error_type(&e),
             })?;
         insert
             .end()
             .await
             .map_err(|e| ClickhouseExporterError::InsertResponseError {
                 error: format!("{e}"),
+                error_type: insert_error_type(&e),
             })?;
         otel_debug!(
             "clickhouse.exporter.batch.written",
@@ -114,6 +118,21 @@ impl ClickHouseWriter {
             written_rows.push((*payload_type, batch.num_rows() as u64));
         }
         Ok(written_rows)
+    }
+}
+
+/// Classifies a ClickHouse client insert error with the shared `error.type`
+/// taxonomy. Server errors arrive as `BadResponse` text without a structured
+/// status, so they cannot be split into refusals and failures and use `_OTHER`.
+fn insert_error_type(error: &clickhouse::error::Error) -> ErrorType {
+    use clickhouse::error::Error;
+    match error {
+        Error::Network(_) => ErrorType::Transport,
+        Error::TimedOut => ErrorType::Timeout,
+        Error::Compression(_) => ErrorType::Encoding,
+        Error::Decompression(_) | Error::InvalidColumnsHeader(_) => ErrorType::Decoding,
+        Error::InvalidParams(_) => ErrorType::Configuration,
+        _ => ErrorType::Other,
     }
 }
 
@@ -362,6 +381,29 @@ mod tests {
         num::NonZeroUsize,
         sync::{Arc, Mutex},
     };
+
+    /// Scenario: a ClickHouse insert fails with a typed client error before the
+    /// error is flattened into a message string.
+    /// Guarantees: network and timeout failures keep distinct shared error types,
+    /// while server responses without a structured status fall back to `_OTHER`.
+    #[test]
+    fn insert_errors_map_to_shared_error_types() {
+        use clickhouse::error::Error;
+        let cases = [
+            (
+                Error::Network(Box::new(std::io::Error::other("reset"))),
+                ErrorType::Transport,
+            ),
+            (Error::TimedOut, ErrorType::Timeout),
+            (
+                Error::BadResponse("Code: 60. Unknown table".to_owned()),
+                ErrorType::Other,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(insert_error_type(&error), expected, "{error}");
+        }
+    }
 
     /// Build a minimal Config for tests that only exercise `build_client`.
     fn test_config_with_tls(endpoint: &str, tls: Option<TlsClientConfig>) -> Config {

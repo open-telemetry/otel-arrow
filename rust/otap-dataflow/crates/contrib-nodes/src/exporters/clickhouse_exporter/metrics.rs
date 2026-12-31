@@ -86,20 +86,13 @@ impl ClickhouseExporterMetrics {
     }
 
     /// Records one completed exporter attempt.
-    ///
-    /// `Err(None)` records a failure that has no shared error type yet.
     pub async fn record_attempt(
         &mut self,
         attempt: ExporterAttempt,
-        result: Result<(), Option<ErrorType>>,
+        result: Result<(), ErrorType>,
     ) {
         let completed = attempt
-            .run(async |attempt| {
-                result.map_err(|error_type| match error_type {
-                    Some(error_type) => attempt.error(error_type, ()),
-                    None => attempt.failed(()),
-                })
-            })
+            .run(async |attempt| result.map_err(|error_type| attempt.error(error_type, ())))
             .await;
         _ = self.boundary.record(completed);
     }
@@ -605,7 +598,7 @@ mod tests {
 
         let attempt_failure = metrics.boundary.attempt(SignalType::Traces);
         metrics
-            .record_attempt(attempt_failure, Err(Some(ErrorType::Encoding)))
+            .record_attempt(attempt_failure, Err(ErrorType::Encoding))
             .await;
 
         let snapshots = metrics.terminal_snapshots();
