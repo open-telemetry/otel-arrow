@@ -51,7 +51,7 @@ pub struct JournaldAcknowledgmentMetrics {
     /// Number of downstream responses.
     #[metric(unit = "{response}")]
     pub responses: Counter<u64>,
-    /// Number of rewinds triggered by NACKs.
+    /// Number of retained-batch replays requested by NACKs.
     #[metric(unit = "{rewind}")]
     pub rewinds: Counter<u64>,
 }

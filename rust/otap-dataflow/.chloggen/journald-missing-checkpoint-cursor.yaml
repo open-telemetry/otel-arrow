@@ -8,7 +8,7 @@ change_type: bug_fix
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Journald now resumes from the oldest retained matching entry when its saved cursor cannot be found, instead of stopping the log pipeline.
+note: Journald resumes at the closest following matching entry when a saved cursor is missing and replays retained NACKed batches without reopening the journal.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [5237]
@@ -18,4 +18,4 @@ issues: [5237]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: Set checkpoint.on_missing_cursor to end to follow only new entries, or fail to keep stopping for manual recovery. NACKs after recovery replay the pending data until acknowledgment.
+subtext: checkpoint.on_missing_cursor defaults to next. Use oldest to replay retained history, end to follow only new entries, or fail to stop. Checkpoints advance only after acknowledgment.

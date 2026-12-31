@@ -131,7 +131,7 @@ Flow:
 6. On Ack, the async task sends `Commit { cursor }` to the worker; the worker
    writes the checkpoint and advances the in-memory committed cursor.
 7. On Nack, the checkpoint is not advanced; depending on `on_nack`, the worker
-   rewinds or the receiver fails.
+   replays the retained batch or the receiver fails.
 8. Drain and shutdown commands flow through the bounded command channel and stop
    the worker without additional journal reads.
 
@@ -227,8 +227,8 @@ flowchart TD
     Ready -->|yes| Send["try_send batch"]
     Send -->|sent| Await["Wait for terminal<br/>Ack/Nack command"]
     Await -->|commit| Next
-    Await -->|rewind| Resume["resume after<br/>committed cursor"]
-    Resume --> Next
+    Await -->|rewind| Resume["replay retained batch<br/>with a fresh delivery ID"]
+    Resume --> Send
     Await -->|shutdown| Stop
     Send -->|full| Hold["Hold batch<br/>do not read more"]
     Hold --> PollShutdown["Poll shutdown command"]
@@ -242,10 +242,10 @@ Ack/Nack and lifecycle control path:
 flowchart TD
     Async["Async receiver task<br/>Ack / Nack / lifecycle"] --> Control["Send worker command"]
     Control -->|commit| Commit["write / fsync / rename"]
-    Control -->|rewind| Reopen["reopen journal<br/>resume after committed cursor"]
+    Control -->|rewind| Replay["replay retained batch<br/>without reopening journal"]
     Control -->|shutdown| Stop["drain and close"]
     Commit --> Continue["read next batch"]
-    Reopen --> Continue
+    Replay --> Await["wait for terminal Ack/Nack"]
     Stop --> Done([Exit])
 ```
 
@@ -291,7 +291,7 @@ Expected completion behavior:
 
 - each emitted batch carries `Interests::ACKS | Interests::NACKS`
 - Ack permits advancing past that batch's `last_cursor`
-- Nack does not advance the cursor and may rewind to the last committed cursor
+- Nack does not advance the cursor and may replay the retained in-flight batch
 - missing completion before shutdown/drain does not advance the checkpoint
 
 Checkpoint resume means **start after the committed cursor**. The committed
@@ -313,12 +313,13 @@ seek_after_committed_cursor(cursor):
 ```
 
 If a saved cursor cannot be found in the journal, `checkpoint.on_missing_cursor`
-controls both startup and Nack-triggered rewind. Rotation is one cause; replacing
+controls startup recovery. Rotation is one cause; replacing
 the journal or changing `journal.root_path` can also invalidate a saved cursor:
 
 | Policy | Behavior |
 | --- | --- |
-| `oldest` (default) | Resume with the oldest matching entry still retained. |
+| `next` (default) | Resume with the closest following matching entry after the missing cursor. |
+| `oldest` | Resume with the oldest matching entry still retained. |
 | `end` | Skip currently retained entries and follow new matching entries. |
 | `fail` | Stop the receiver so an operator can attempt recovery. |
 
@@ -328,6 +329,9 @@ recovery, including errors observed before opening that a later scan no longer
 sees. These checks cannot detect every file-level error hidden by libsystemd.
 `start_at` still applies only when no checkpoint exists. `oldest` can replay
 already acknowledged entries if retained history predates the missing cursor.
+`next` uses `sd_journal_seek_cursor` followed by `sd_journal_next` with the
+configured matches installed, not a parsed timestamp or a seek to the head.
+If no following match exists yet, the receiver waits for a future entry.
 Recovery does not rewrite the saved checkpoint; it advances only after a
 downstream Ack. Until then, subsequent Nacks replay the retained in-flight batch
 without reopening from the stale cursor or reporting the same gap again.
@@ -367,7 +371,7 @@ opposite completions for that batch.
 ```text
 emit range R1
 Ack R1        -> worker commits R1.last_cursor, then reads the next batch
-Nack R1       -> checkpoint does not move; worker rewinds from committed cursor
+Nack R1       -> checkpoint does not move; worker resends retained R1 with a new ID
 Ack then Nack -> first completion wins; late opposite completion is ignored
 ```
 
@@ -376,14 +380,18 @@ Checkpoint commit ownership is split deliberately:
 - async task decides which cursor should be committed and owns checkpoint
   failure state
 - worker only executes blocking checkpoint I/O and returns success or failure
-- in-memory `committed_cursor` advances only after the worker confirms the
-  on-disk write succeeded
+- the in-flight batch is released only after the worker confirms the on-disk
+  write succeeded
 
-If there is no committed cursor yet, `on_nack: rewind` replays the retained
-un-Acked batch instead of reopening at the live tail and silently skipping it.
-This is equivalent to rewinding from a committed cursor once one exists: the
-batch replays until downstream Acks, drain or shutdown ends the receiver, or
-operators choose `on_nack: fail` for terminal failure behavior.
+For compatibility, the option remains named `on_nack: rewind`, but every Nack
+replays the retained un-Acked batch without reopening or seeking the journal.
+This preserves the only remaining copy if journald has vacuumed both the saved
+cursor and those entries. The batch replays until downstream Acks, drain or
+shutdown ends the receiver, or operators choose `on_nack: fail`.
+This does not add a permanent-Nack policy or retry scheduler: those remain
+separate delivery-policy concerns, and whole-batch retries can duplicate records
+that a downstream component already accepted. These fleet-policy contracts are
+tracked in [#5307](https://github.com/open-telemetry/otel-arrow/issues/5307).
 
 ## Checkpoints
 
@@ -512,7 +520,7 @@ groups:
                 directory: "${engine.state_dir}/journald"
                 max_in_flight_batches: 1
                 on_nack: rewind
-                on_missing_cursor: oldest
+                on_missing_cursor: next
                 max_consecutive_failures: 5
 
               wait_timeout: 1s
@@ -612,7 +620,7 @@ Initial severity mapping:
 | cursor vacuumed / stale | report the gap and apply `checkpoint.on_missing_cursor` |
 | checkpoint commit I/O failure | do not advance in-memory cursor; fail the receiver source after the configured consecutive failure threshold |
 | `sd_journal_get_cursor` failure | fail the receiver source |
-| Nack | do not advance checkpoint; rewind or fail according to config |
+| Nack | do not advance checkpoint; replay the retained batch or fail according to config |
 | drain deadline | stop ingress and wait for the pending Ack/Nack until the earlier of engine deadline or `drain_timeout`; uncommitted pending data may replay on restart |
 | shutdown deadline | stop ingress immediately without advancing uncommitted checkpoints |
 | duplicate journal source in same process | process-local lease rejects the second receiver |

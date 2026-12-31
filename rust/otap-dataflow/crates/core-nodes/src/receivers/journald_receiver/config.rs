@@ -64,7 +64,7 @@ pub enum StartAt {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnNack {
-    /// Rewind to the last committed cursor and replay (default).
+    /// Replay the retained batch without reopening the journal (default).
     #[default]
     Rewind,
     /// Fail the receiver source.
@@ -75,8 +75,10 @@ pub enum OnNack {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnMissingCursor {
-    /// Resume at the oldest matching entry still retained.
+    /// Resume at the closest following matching entry.
     #[default]
+    Next,
+    /// Resume at the oldest matching entry still retained.
     Oldest,
     /// Skip retained entries and follow new entries.
     End,
@@ -692,11 +694,15 @@ mod tests {
     }
 
     /// Scenario: A checkpoint config omits the missing-cursor policy or sets it explicitly.
-    /// Guarantees: Omission defaults to oldest, all three policies reach runtime, and unknown policies are rejected.
+    /// Guarantees: Omission defaults to next, all policies reach runtime, and unknown policies are rejected.
     #[test]
     fn checkpoint_missing_cursor_policy_deserializes() {
         for (value, expected) in [
-            (serde_json::json!({}), OnMissingCursor::Oldest),
+            (serde_json::json!({}), OnMissingCursor::Next),
+            (
+                serde_json::json!({"on_missing_cursor": "next"}),
+                OnMissingCursor::Next,
+            ),
             (
                 serde_json::json!({"on_missing_cursor": "oldest"}),
                 OnMissingCursor::Oldest,

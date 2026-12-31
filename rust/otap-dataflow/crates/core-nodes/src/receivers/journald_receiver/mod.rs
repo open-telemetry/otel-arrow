@@ -255,10 +255,8 @@ enum WorkerError {
     },
     #[error("journald receiver event channel closed")]
     EventChannelClosed,
-    #[error("journald worker received an unexpected command while handing off a batch")]
+    #[error("journald worker received an unexpected completion command")]
     UnexpectedCommand,
-    #[error("journald cannot rewind before the first checkpoint is committed")]
-    RewindBeforeCheckpoint,
 }
 
 #[cfg(target_os = "linux")]
@@ -526,16 +524,12 @@ fn worker_loop<R: journal::JournalReader>(
 #[cfg(target_os = "linux")]
 fn open_worker_journal<R: journal::JournalReader>(
     config: &RuntimeConfig,
-    cursor: &mut Option<String>,
-    mode: journal::OpenMode,
+    cursor: Option<&str>,
     event_tx: &tokio::sync::mpsc::Sender<WorkerEvent>,
 ) -> Result<R, WorkerError> {
     let had_checkpoint = cursor.is_some();
     let mut missing = None;
-    let result = R::open(config, cursor.as_deref(), mode, |event| {
-        missing = Some(event)
-    });
-    let recovered = missing.is_some();
+    let result = R::open(config, cursor, |event| missing = Some(event));
     if let Some(event) = missing {
         // Send the observation before propagating a fail policy or positioning error.
         event_tx
@@ -543,11 +537,6 @@ fn open_worker_journal<R: journal::JournalReader>(
             .map_err(|_| WorkerError::EventChannelClosed)?;
     }
     let reader = result?;
-    if recovered {
-        // The durable cursor remains untouched, but it is no longer a usable
-        // rewind anchor. Replay the retained batch until a new Ack is committed.
-        *cursor = None;
-    }
     if !had_checkpoint && reader.took_end_head_recovery() {
         event_tx
             .blocking_send(WorkerEvent::HeadRecovery)
@@ -563,13 +552,8 @@ fn worker_loop_inner<R: journal::JournalReader>(
     event_tx: &tokio::sync::mpsc::Sender<WorkerEvent>,
     cmd_rx: &std::sync::mpsc::Receiver<WorkerCommand>,
 ) -> Result<(), WorkerError> {
-    let mut committed_cursor = checkpoint::read_cursor(&checkpoint_path)?;
-    let mut reader = open_worker_journal::<R>(
-        &config,
-        &mut committed_cursor,
-        journal::OpenMode::Startup,
-        event_tx,
-    )?;
+    let committed_cursor = checkpoint::read_cursor(&checkpoint_path)?;
+    let mut reader = open_worker_journal::<R>(&config, committed_cursor.as_deref(), event_tx)?;
     let mut next_batch_id = 1u64;
     let mut builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
     let mut first_cursor = String::new();
@@ -585,7 +569,6 @@ fn worker_loop_inner<R: journal::JournalReader>(
                 Ok(WorkerCommand::Commit { batch_id, cursor }) => {
                     let result = checkpoint::write_cursor(&checkpoint_path, &cursor);
                     if result.is_ok() {
-                        committed_cursor = Some(cursor.clone());
                         in_flight = None;
                     }
                     // On failure, keep the batch in flight and report the result.
@@ -601,22 +584,9 @@ fn worker_loop_inner<R: journal::JournalReader>(
                     }
                 }
                 Ok(WorkerCommand::Rewind) => {
-                    if committed_cursor.is_some() {
-                        builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
-                        first_cursor.clear();
-                        last_cursor.clear();
-                        dropped_fields = 0;
-                        drop(reader);
-                        reader = open_worker_journal::<R>(
-                            &config,
-                            &mut committed_cursor,
-                            journal::OpenMode::Rewind,
-                            event_tx,
-                        )?;
-                        in_flight = None;
-                    } else if let Some(batch) = in_flight.as_mut() {
-                        // No cursor has been committed yet. Re-opening from start_at=end
-                        // would skip the uncheckpointed batch, so retry the retained batch.
+                    if let Some(batch) = in_flight.as_mut() {
+                        // Journald may have vacuumed the unacknowledged entries.
+                        // Keep the read position and replay the retained copy.
                         // Completion IDs identify deliveries, not just payloads:
                         // an old Ack must not commit a later retry.
                         batch.id = next_batch_id;
@@ -646,9 +616,6 @@ fn worker_loop_inner<R: journal::JournalReader>(
             match cmd {
                 WorkerCommand::Commit { batch_id, cursor } => {
                     let result = checkpoint::write_cursor(&checkpoint_path, &cursor);
-                    if result.is_ok() {
-                        committed_cursor = Some(cursor.clone());
-                    }
                     let _ = event_tx.blocking_send(WorkerEvent::CommitResult {
                         batch_id,
                         cursor,
@@ -659,22 +626,7 @@ fn worker_loop_inner<R: journal::JournalReader>(
                     }
                 }
                 WorkerCommand::Rewind => {
-                    if committed_cursor.is_none() {
-                        // Defense-in-depth: with max_in_flight=1, a valid Nack rewind
-                        // before the first commit is handled by the in-flight arm above.
-                        return Err(WorkerError::RewindBeforeCheckpoint);
-                    }
-                    builder = arrow_records_encoder::JournaldArrowRecordsBuilder::new();
-                    first_cursor.clear();
-                    last_cursor.clear();
-                    dropped_fields = 0;
-                    drop(reader);
-                    reader = open_worker_journal::<R>(
-                        &config,
-                        &mut committed_cursor,
-                        journal::OpenMode::Rewind,
-                        event_tx,
-                    )?;
+                    return Err(WorkerError::UnexpectedCommand);
                 }
                 WorkerCommand::Drain => {
                     draining = true;

@@ -99,8 +99,8 @@ config:
     max_in_flight_batches: 1
     # Behavior on downstream NACK: "rewind" or "fail" (default: rewind).
     on_nack: rewind
-    # Behavior when a saved cursor cannot be found: "oldest", "end", or "fail".
-    on_missing_cursor: oldest
+    # Missing cursor at startup: "next" (default), "oldest", "end", or "fail".
+    on_missing_cursor: next
     # Maximum consecutive checkpoint commit failures (default: 5).
     max_consecutive_failures: 5
 
@@ -149,8 +149,8 @@ config:
 | `extraction.large_field_policy` | enum | `drop_and_count` | Oversized fields are dropped and counted. |
 | `checkpoint.directory` | path | `${engine.state_dir}/journald` | Root directory for durable cursor checkpoints. `${engine.state_dir}` expands to `$OTAP_DF_STATE_DIR` or `.otap-state` when unset. |
 | `checkpoint.max_in_flight_batches` | integer | `1` | Must be `1` in v1. |
-| `checkpoint.on_nack` | enum | `rewind` | Either `rewind` or `fail`. |
-| `checkpoint.on_missing_cursor` | enum | `oldest` | At startup or rewind, resume at the oldest retained matching entry, skip retained entries with `end`, or stop for manual recovery with `fail`. |
+| `checkpoint.on_nack` | enum | `rewind` | `rewind` resends the retained batch without reopening the journal; `fail` stops the source. |
+| `checkpoint.on_missing_cursor` | enum | `next` | At startup, resume at the closest following match with `next`, replay retained history with `oldest`, skip retained entries with `end`, or stop for manual recovery with `fail`. |
 | `checkpoint.max_consecutive_failures` | integer | `5` | Consecutive checkpoint write failures before failing the source. Must be greater than zero; unbounded retries are not supported in v1. |
 | `wait_timeout` | duration | `1s` | Bounds idle wait and shutdown responsiveness. |
 | `drain_timeout` | duration | `5s` | Drain deadline budget; must exceed `wait_timeout`. |
@@ -173,7 +173,7 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
 | `receiver.journald.acknowledgements.responses` | `{response}` | `outcome` | Number of downstream acknowledgement responses (`success`, `refused`). |
-| `receiver.journald.acknowledgements.rewinds` | `{rewind}` | `outcome` | Number of stream rewinds triggered by downstream NACKs (`refused`). |
+| `receiver.journald.acknowledgements.rewinds` | `{rewind}` | `outcome` | Number of retained-batch replay requests triggered by downstream NACKs (`refused`); the name is retained for compatibility. |
 
 #### `receiver.journald.checkpoints`
 
@@ -208,14 +208,19 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 ## Limits
 
+- `checkpoint.on_nack` currently applies to all NACKs. A separate disposition
+  for permanent/partial rejection and fleet retry guarantees are tracked in
+  [#5307](https://github.com/open-telemetry/otel-arrow/issues/5307).
 - A missing cursor can result from rotation, a replaced journal, or a change to
   `journal.root_path`. Recovery uses `checkpoint.on_missing_cursor`, not
-  `start_at`. `oldest` can replay previously acknowledged history; use `fail` to
-  preserve a hard stop. Known access errors from both the initial and recovery
+  `start_at`. `next` resumes at the closest following matching entry; explicit
+  `oldest` can replay acknowledged history. Use `fail` to preserve a hard stop.
+  Known access errors from both the initial and recovery
   checks prevent recovery, but these checks cannot identify every file-level
   error hidden by libsystemd.
-- Recovery leaves the checkpoint file untouched until an Ack. Subsequent NACKs
-  replay the retained batch without repeating recovery. A restart before that
+- Checkpoints advance only after an Ack. Every NACK with `on_nack: rewind`
+  replays the retained batch with a fresh delivery ID, even after journal vacuum,
+  without reopening the reader. A restart before that
   Ack detects the missing cursor again; `end` can then skip uncommitted data.
 - Gap warnings include a first-entry lookup after recovery positioning.
   `wait_timeout` bounds idle waits, not native journal reads or filesystem I/O.
