@@ -95,10 +95,15 @@ channel and is not duplicated by the exporter.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.attempted.messages` | `{message}` | `signal`, `outcome` | Number of component-local OTAP delivery attempts, including preparation failures. |
-| `exporter.attempted.duration` | `s` | `signal`, `outcome` | Attempt time from dequeuing PData through the terminal OTAP export result, including stream queueing and encoding, excluding Ack/Nack notification. Emitted when component duration is enabled. |
-| `exporter.attempted.payload.size` | `By` | `signal`, `outcome` | Encoded `BatchArrowRecords` protobuf payload bytes produced for the attempt before gRPC transport compression. Emitted when size measurement is enabled. |
-| `exporter.attempted.items` | `{item}` | `signal`, `outcome` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Number of component-local OTAP delivery attempts, including preparation failures. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Attempt time from dequeuing PData through the terminal OTAP export result, including stream queueing and encoding, excluding Ack/Nack notification. Emitted when component duration is enabled. |
+| `exporter.attempted.payload.size` | `By` | `signal`, `outcome`, `error.type` | Encoded `BatchArrowRecords` protobuf payload bytes produced for the attempt before gRPC transport compression. Emitted when size measurement is enabled. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome`, `error.type` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+
+On `exporter.attempted.*`, `error.type` is populated using the shared boundary
+taxonomy for classified failures and refusals (omitted on `success` and
+`shutdown`): `payload_conversion` maps to `decoding`, `throttled` maps to
+`resource_exhausted`, and `other` maps to `_OTHER`.
 
 #### `exporter.otap.failures`
 

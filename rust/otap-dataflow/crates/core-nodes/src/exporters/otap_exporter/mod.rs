@@ -3261,14 +3261,19 @@ mod tests {
                 let snapshots =
                     collect_telemetry_snapshots(&control_sender, &metrics_reporter, &metrics_rx)
                         .await;
-                for outcome in ["success", "failure"] {
+                for (outcome, attrs) in [
+                    ("success", &[("signal", "logs"), ("outcome", "success")][..]),
+                    (
+                        "failure",
+                        &[
+                            ("signal", "logs"),
+                            ("outcome", "failure"),
+                            ("error.type", "unavailable"),
+                        ][..],
+                    ),
+                ] {
                     assert_eq!(
-                        metric_snapshot_u64(
-                            &snapshots,
-                            "exporter.attempted",
-                            "messages",
-                            &[("signal", "logs"), ("outcome", outcome)],
-                        ),
+                        metric_snapshot_u64(&snapshots, "exporter.attempted", "messages", attrs),
                         Some(1),
                         "expected exporter.attempted.messages=1 for {outcome}"
                     );
@@ -3277,19 +3282,14 @@ mod tests {
                             &snapshots,
                             "exporter.attempted",
                             "duration",
-                            &[("signal", "logs"), ("outcome", outcome)],
+                            attrs,
                         ),
                         Some(1),
                         "expected exporter.attempted.duration count=1 for {outcome}"
                     );
                     assert!(
-                        metric_snapshot_u64(
-                            &snapshots,
-                            "exporter.attempted",
-                            "items",
-                            &[("signal", "logs"), ("outcome", outcome)],
-                        )
-                        .is_some_and(|items| items > 0),
+                        metric_snapshot_u64(&snapshots, "exporter.attempted", "items", attrs)
+                            .is_some_and(|items| items > 0),
                         "expected exporter.attempted.items > 0 for {outcome}"
                     );
                     assert!(
@@ -3297,7 +3297,7 @@ mod tests {
                             &snapshots,
                             "exporter.attempted",
                             "payload.size",
-                            &[("signal", "logs"), ("outcome", outcome)],
+                            attrs,
                         )
                         .is_some_and(|bytes| bytes > 0),
                         "expected exporter.attempted.payload.size > 0 for {outcome}"
@@ -3536,7 +3536,11 @@ mod tests {
                         &snapshots,
                         "exporter.attempted",
                         "messages",
-                        &[("signal", "logs"), ("outcome", "refused")],
+                        &[
+                            ("signal", "logs"),
+                            ("outcome", "refused"),
+                            ("error.type", "rejected"),
+                        ],
                     ),
                     Some(1)
                 );

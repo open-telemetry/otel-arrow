@@ -7,6 +7,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::StatusCode;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
@@ -94,13 +95,29 @@ impl OtapExporterErrorType {
         )
     }
 
-    /// Whether the destination refused the attempt without an exporter failure.
+    /// Maps this node-specific category to the shared `error.type` taxonomy.
+    ///
+    /// Returns `None` for shutdown because the shared taxonomy does not define
+    /// a shutdown category; those attempts remain unclassified failures on
+    /// `exporter.attempted.*` while `exporter.otap.failures` retains `shutdown`.
     #[must_use]
-    pub(super) const fn is_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::Authentication | Self::Authorization | Self::Throttled | Self::Rejected
-        )
+    pub(super) const fn shared_error_type(self) -> Option<ErrorType> {
+        match self {
+            // `prepare_otap_work` decodes incoming encoded payloads into OTAP records.
+            Self::PayloadConversion => Some(ErrorType::Decoding),
+            Self::Encoding => Some(ErrorType::Encoding),
+            Self::Authentication => Some(ErrorType::Authentication),
+            Self::Authorization => Some(ErrorType::Authorization),
+            Self::Timeout => Some(ErrorType::Timeout),
+            Self::Throttled => Some(ErrorType::ResourceExhausted),
+            Self::Unavailable => Some(ErrorType::Unavailable),
+            Self::Rejected => Some(ErrorType::Rejected),
+            Self::ServerError => Some(ErrorType::ServerError),
+            Self::Transport => Some(ErrorType::Transport),
+            Self::Internal => Some(ErrorType::Internal),
+            Self::Shutdown => None,
+            Self::Other => Some(ErrorType::Other),
+        }
     }
 }
 
@@ -143,15 +160,14 @@ impl OtapExporterMetrics {
         }
     }
 
-    /// Completes an attempt as refused or failed according to the error category.
+    /// Completes an attempt with its shared `error.type` and derived outcome.
     pub(super) fn complete_error_attempt(
         attempt: ExporterAttempt,
         error_type: OtapExporterErrorType,
     ) -> CompletedExporterAttempt<(), OtapExporterErrorType> {
-        let err = if error_type.is_refusal() {
-            attempt.refused(error_type)
-        } else {
-            attempt.failed(error_type)
+        let err = match error_type.shared_error_type() {
+            Some(shared) => attempt.error(shared, error_type),
+            None => attempt.failed(error_type),
         };
         attempt.complete(Err(err))
     }
@@ -329,41 +345,76 @@ mod tests {
         }
     }
 
-    /// Scenario: a classified export failure is classified for shared outcome reporting.
-    /// Guarantees: only access-control, throttling, and rejection errors count as refusals.
+    /// Scenario: a classified export failure is mapped to the shared boundary taxonomy.
+    /// Guarantees: every category maps to the expected `error.type` and derived `Outcome`,
+    /// and shutdown stays an unclassified failure on `exporter.attempted.*`.
     #[test]
-    fn refusal_categories_match_rejected_and_access_control_errors() {
-        for error_type in [
-            OtapExporterErrorType::Authentication,
-            OtapExporterErrorType::Authorization,
-            OtapExporterErrorType::Throttled,
-            OtapExporterErrorType::Rejected,
-        ] {
-            assert!(
-                error_type.is_refusal(),
-                "{error_type:?} must classify as Outcome::Refused"
-            );
-        }
-        for error_type in [
-            OtapExporterErrorType::PayloadConversion,
-            OtapExporterErrorType::Encoding,
-            OtapExporterErrorType::Timeout,
-            OtapExporterErrorType::Unavailable,
-            OtapExporterErrorType::ServerError,
-            OtapExporterErrorType::Transport,
-            OtapExporterErrorType::Internal,
-            OtapExporterErrorType::Shutdown,
-            OtapExporterErrorType::Other,
-        ] {
-            assert!(
-                !error_type.is_refusal(),
-                "{error_type:?} must classify as Outcome::Failure"
-            );
+    fn shared_error_type_mapping_matches_taxonomy_and_outcomes() {
+        use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+
+        let cases = [
+            (
+                OtapExporterErrorType::PayloadConversion,
+                Some((ErrorType::Decoding, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Encoding,
+                Some((ErrorType::Encoding, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Authentication,
+                Some((ErrorType::Authentication, Outcome::Refused)),
+            ),
+            (
+                OtapExporterErrorType::Authorization,
+                Some((ErrorType::Authorization, Outcome::Refused)),
+            ),
+            (
+                OtapExporterErrorType::Timeout,
+                Some((ErrorType::Timeout, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Throttled,
+                Some((ErrorType::ResourceExhausted, Outcome::Refused)),
+            ),
+            (
+                OtapExporterErrorType::Unavailable,
+                Some((ErrorType::Unavailable, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Rejected,
+                Some((ErrorType::Rejected, Outcome::Refused)),
+            ),
+            (
+                OtapExporterErrorType::ServerError,
+                Some((ErrorType::ServerError, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Transport,
+                Some((ErrorType::Transport, Outcome::Failure)),
+            ),
+            (
+                OtapExporterErrorType::Internal,
+                Some((ErrorType::Internal, Outcome::Failure)),
+            ),
+            (OtapExporterErrorType::Shutdown, None),
+            (
+                OtapExporterErrorType::Other,
+                Some((ErrorType::Other, Outcome::Failure)),
+            ),
+        ];
+
+        for (error_type, expected) in cases {
+            let actual = error_type
+                .shared_error_type()
+                .map(|shared| (shared, shared.outcome()));
+            assert_eq!(actual, expected, "unexpected mapping for {error_type:?}");
         }
     }
 
-    /// Scenario: Successful, failed, and refused OTAP exports are recorded.
-    /// Guarantees: Shared outcomes align with success/failure/refused while failures track error.type.
+    /// Scenario: Successful, classified failed/refused, shutdown, and other OTAP exports are recorded.
+    /// Guarantees: Shared outcomes align with `error.type` (absent on success and shutdown, `_OTHER` for other)
+    /// while `exporter.otap.failures` retains node-specific categories.
     #[test]
     fn failure_and_refusal_classifications_pair_with_shared_outcomes() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
@@ -378,21 +429,28 @@ mod tests {
             .record(success)
             .expect("success attempt records");
 
-        let failure_attempt = metrics.boundary.attempt(SignalType::Traces);
-        metrics.record_failed_attempt(
-            SignalType::Traces,
-            failure_attempt,
+        for error_type in [
             OtapExporterErrorType::Encoding,
-        );
-
-        let refused_attempt = metrics.boundary.attempt(SignalType::Traces);
-        metrics.record_failed_attempt(
-            SignalType::Traces,
-            refused_attempt,
             OtapExporterErrorType::Rejected,
-        );
+            OtapExporterErrorType::Shutdown,
+            OtapExporterErrorType::Other,
+        ] {
+            let attempt = metrics.boundary.attempt(SignalType::Traces);
+            metrics.record_failed_attempt(SignalType::Traces, attempt, error_type);
+        }
 
         let snapshots = metrics.terminal_snapshots();
+        let success_snapshot = metric_snapshot(
+            &snapshots,
+            "exporter.attempted",
+            "messages",
+            &[("signal", "traces"), ("outcome", "success")],
+        )
+        .expect("success snapshot");
+        assert_eq!(
+            success_snapshot.measurement_attribute_value("error.type"),
+            None
+        );
         assert_eq!(
             metric_u64(
                 &snapshots,
@@ -407,7 +465,11 @@ mod tests {
                 &snapshots,
                 "exporter.attempted",
                 "messages",
-                &[("signal", "traces"), ("outcome", "failure")],
+                &[
+                    ("signal", "traces"),
+                    ("outcome", "failure"),
+                    ("error.type", "encoding"),
+                ],
             ),
             1
         );
@@ -416,28 +478,48 @@ mod tests {
                 &snapshots,
                 "exporter.attempted",
                 "messages",
-                &[("signal", "traces"), ("outcome", "refused")],
+                &[
+                    ("signal", "traces"),
+                    ("outcome", "refused"),
+                    ("error.type", "rejected"),
+                ],
             ),
             1
         );
         assert_eq!(
             metric_u64(
                 &snapshots,
-                "exporter.otap.failures",
+                "exporter.attempted",
                 "messages",
-                &[("signal", "traces"), ("error.type", "encoding")],
+                &[
+                    ("signal", "traces"),
+                    ("outcome", "failure"),
+                    ("error.type", "_OTHER"),
+                ],
             ),
             1
         );
-        assert_eq!(
-            metric_u64(
-                &snapshots,
-                "exporter.otap.failures",
-                "messages",
-                &[("signal", "traces"), ("error.type", "rejected")],
-            ),
-            1
-        );
+        let shutdown_snapshot = snapshots
+            .iter()
+            .find(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("signal") == Some("traces")
+                    && snapshot.measurement_attribute_value("outcome") == Some("failure")
+                    && snapshot.measurement_attribute_value("error.type").is_none()
+            })
+            .expect("unclassified shutdown failure snapshot");
+        assert_eq!(shutdown_snapshot.get_metrics()[0].to_u64_lossy(), 1);
+        for error_type in ["encoding", "rejected", "shutdown", "other"] {
+            assert_eq!(
+                metric_u64(
+                    &snapshots,
+                    "exporter.otap.failures",
+                    "messages",
+                    &[("signal", "traces"), ("error.type", error_type)],
+                ),
+                1
+            );
+        }
     }
 
     /// Scenario: OTAP exporter boundary metrics run under empty, input-only, and full-detail policies.
