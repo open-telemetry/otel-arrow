@@ -18,6 +18,7 @@ mod pipeline_node;
 mod plan;
 mod reconfiguration;
 mod released;
+mod retry_recovery;
 mod tls;
 // Link the production component registrations exercised by this build.
 use otel_arrow_dfe_contrib_extensions as _;
@@ -38,7 +39,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [flag, binary, output, revision, options @ ..] = args.as_slice() else {
         anyhow::bail!(
-            "usage: conformance --binary PATH OUTPUT.json REVISION [--component FULL_URN | --check embedded-ui] [--with PREREQUISITE]..."
+            "usage: conformance --binary PATH OUTPUT.json REVISION [--component FULL_URN | --check embedded-ui | --check retry-recovery] [--with PREREQUISITE]..."
         );
     };
     ensure!(flag == "--binary", "expected --binary PATH");
@@ -46,7 +47,7 @@ async fn main() -> Result<()> {
     let catalog = fixtures::catalog()?;
     let contracts = contracts()?;
     let mut selected = None;
-    let mut ui_only = false;
+    let mut check = None;
     let mut enabled = BTreeSet::new();
     if cfg!(target_os = "linux") {
         let _ = enabled.insert("linux".to_owned());
@@ -56,11 +57,7 @@ async fn main() -> Result<()> {
             anyhow::bail!("expected --with PREREQUISITE");
         };
         if flag == "--check" {
-            ensure!(
-                !ui_only && name == "embedded-ui",
-                "expected --check embedded-ui"
-            );
-            ui_only = true;
+            ensure!(check.replace(name.as_str()).is_none(), "select one check");
             continue;
         }
         if flag == "--component" {
@@ -76,12 +73,12 @@ async fn main() -> Result<()> {
         );
         let _ = enabled.insert(name.clone());
     }
-    let plan = if ui_only {
+    let plan = if let Some(id) = check {
         ensure!(
             selected.is_none(),
             "--check selects a standalone deployment"
         );
-        ExecutionPlan::embedded_ui(&contracts, &enabled)?
+        ExecutionPlan::standalone(id, &contracts, &enabled)?
     } else {
         ExecutionPlan::new(selected, &contracts, &catalog, &enabled)?
     };

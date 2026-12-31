@@ -629,11 +629,24 @@ pub async fn post_otlp(
     metrics: bool,
     token: Option<&str>,
 ) -> Result<reqwest::Response> {
+    let (signal, bytes) = otlp_payload(marker, phase, metrics);
+    let mut request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/{signal}"))
+        .header("content-type", "application/x-protobuf")
+        .body(bytes);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    Ok(request.send().await?)
+}
+
+/// Encode a single marked record independently of the client's transport policy.
+pub(super) fn otlp_payload(marker: &str, phase: &str, metrics: bool) -> (&'static str, Vec<u8>) {
     let resource = Some(Resource {
         attributes: vec![attribute("service.name", phase)],
         ..Default::default()
     });
-    let (signal, bytes) = if metrics {
+    if metrics {
         let point = NumberDataPoint {
             start_time_unix_nano: 1,
             time_unix_nano: 2,
@@ -680,6 +693,9 @@ pub async fn post_otlp(
                 resource_logs: vec![ResourceLogs {
                     resource,
                     scope_logs: vec![ScopeLogs {
+                        scope: (phase == "retry").then(|| otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::InstrumentationScope {
+                            name: "conformance.retry".into(), ..Default::default()
+                        }),
                         log_records: vec![log],
                         ..Default::default()
                     }],
@@ -688,15 +704,7 @@ pub async fn post_otlp(
             }
             .encode_to_vec(),
         )
-    };
-    let mut request = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/v1/{signal}"))
-        .header("content-type", "application/x-protobuf")
-        .body(bytes);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
     }
-    Ok(request.send().await?)
 }
 
 fn contains(v: &Value, needle: &str) -> bool {

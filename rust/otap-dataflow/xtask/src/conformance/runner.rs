@@ -89,8 +89,8 @@ fn native_command(
     for name in &opt.prerequisites {
         let _ = cmd.args(["--with", name]);
     }
-    if opt.check == Some(Check::EmbeddedUi) {
-        let _ = cmd.args(["--check", "embedded-ui"]);
+    if let Some(Check::Deployment(id)) = &opt.check {
+        let _ = cmd.args(["--check", id]);
     }
     cmd
 }
@@ -145,4 +145,25 @@ pub(super) fn collect(
         ));
     }
     Ok(())
+}
+
+/// Scenario: An author chooses a standalone deployment through the CLI.
+/// Guarantees: The driver receives exactly the requested check and the registry stays idle.
+#[test]
+fn forwards_deployment_selection() {
+    for id in ["retry-recovery", "embedded-ui"] {
+        let opt = super::cli::parse(&["--check".into(), id.into()]).unwrap();
+        assert!(!opt.run_registry());
+        let cmd = native_command(
+            Path::new("driver"),
+            Path::new("engine"),
+            Path::new("result"),
+            "head",
+            &opt,
+        );
+        assert!(
+            cmd.get_args()
+                .eq(["--binary", "engine", "result", "head", "--check", id])
+        );
+    }
 }

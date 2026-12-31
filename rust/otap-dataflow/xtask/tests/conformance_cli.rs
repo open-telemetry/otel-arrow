@@ -31,6 +31,7 @@ fn conformance_is_the_advertised_entry_point() {
             assert!(help.contains("commit SHA"));
         }
         assert!(usage.contains("--check embedded-ui"));
+        assert!(usage.contains("--check retry-recovery"));
         assert!(usage.contains("--check semconv"));
     }
 }
