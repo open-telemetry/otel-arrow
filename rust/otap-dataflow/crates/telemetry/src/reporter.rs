@@ -8,9 +8,12 @@ use crate::metrics::{
     MeasurementMetricSet, MeasurementMetricSetHandler, MetricSet, MetricSetHandler,
     MetricSetSnapshot,
 };
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedRwLockReadGuard, RwLock, oneshot, watch};
+use tokio::sync::{RwLock, oneshot, watch};
 use tokio::time::Instant as TokioInstant;
 
 /// Finite fallback for terminal callers that do not carry a shutdown deadline.
@@ -62,47 +65,44 @@ impl MetricsFlushHandle {
         }
     }
 
-    fn running_status(&self) -> Result<watch::Receiver<MetricsCollectorStatus>, Error> {
-        let mut collector_status = self.collector_status.clone();
-        let status = *collector_status.borrow_and_update();
-        match status {
-            MetricsCollectorStatus::Running => Ok(collector_status),
-            MetricsCollectorStatus::NotStarted | MetricsCollectorStatus::Stopped => {
-                Err(Error::MetricsCollectorNotRunning)
-            }
-        }
-    }
-
     async fn send_message(
         &self,
         message: MetricsCollectionMessage,
-    ) -> Result<
-        (
-            watch::Receiver<MetricsCollectorStatus>,
-            OwnedRwLockReadGuard<()>,
-        ),
-        Error,
-    > {
-        let shutdown_guard = self.shutdown_gate.clone().read_owned().await;
-        let mut collector_status = self.running_status()?;
-        let send_barrier = self.metrics_sender.send_async(message);
-        tokio::pin!(send_barrier);
-
-        loop {
-            tokio::select! {
-                result = &mut send_barrier => {
-                    result.map_err(|_| Error::MetricsChannelClosed)?;
-                    return Ok((collector_status, shutdown_guard));
-                }
-                status = collector_status.changed() => {
-                    if status.is_err()
-                        || *collector_status.borrow_and_update() != MetricsCollectorStatus::Running
-                    {
-                        return Err(Error::MetricsCollectorNotRunning);
+    ) -> Result<watch::Receiver<MetricsCollectorStatus>, Error> {
+        let mut collector_status = self.collector_status.clone();
+        let mut send = pin!(self.metrics_sender.send_async(message));
+        let mut admitted = false;
+        {
+            let mut stopped =
+                pin!(collector_status.wait_for(|s| *s != MetricsCollectorStatus::Running));
+            poll_fn(|cx| {
+                // Flume registers the message on the first poll, even when full.
+                // The final drain can then receive it without another producer poll.
+                let _guard = if admitted {
+                    None
+                } else {
+                    let guard = self
+                        .shutdown_gate
+                        .try_read()
+                        .map_err(|_| Error::MetricsCollectorNotRunning)?;
+                    if *self.collector_status.borrow() != MetricsCollectorStatus::Running {
+                        return Poll::Ready(Err(Error::MetricsCollectorNotRunning));
                     }
+                    admitted = true;
+                    Some(guard)
+                };
+
+                // Observe shutdown before checking completion: a send completed
+                // by the final drain must win over the subsequent stop signal.
+                let stopped = stopped.as_mut().poll(cx).is_ready();
+                match send.as_mut().poll(cx) {
+                    Poll::Pending if stopped => Poll::Ready(Err(Error::MetricsCollectorNotRunning)),
+                    result => result.map_err(|_| Error::MetricsChannelClosed),
                 }
-            }
+            })
+            .await?;
         }
+        Ok(collector_status)
     }
 
     async fn send_snapshot(&self, snapshot: MetricSetSnapshot) -> Result<ReportOutcome, Error> {
@@ -110,7 +110,7 @@ impl MetricsFlushHandle {
         match status {
             MetricsCollectorStatus::NotStarted => self.try_send_snapshot(snapshot),
             MetricsCollectorStatus::Running => {
-                let (_collector_status, _shutdown_guard) = self
+                let _ = self
                     .send_message(MetricsCollectionMessage::Snapshot(snapshot))
                     .await?;
                 Ok(ReportOutcome::Sent)
@@ -144,24 +144,18 @@ impl MetricsFlushHandle {
     /// Waits for the collector to process all snapshots preceding this call.
     pub(crate) async fn flush(&self) -> Result<(), Error> {
         let (ack_sender, mut ack_receiver) = oneshot::channel();
-        let (mut collector_status, _shutdown_guard) = self
+        let mut collector_status = self
             .send_message(MetricsCollectionMessage::Flush(ack_sender))
             .await?;
 
-        loop {
-            tokio::select! {
-                biased;
+        tokio::select! {
+            biased;
 
-                result = &mut ack_receiver => {
-                    return result.map_err(|_| Error::MetricsCollectorNotRunning);
-                }
-                status = collector_status.changed() => {
-                    if status.is_err()
-                        || *collector_status.borrow_and_update() != MetricsCollectorStatus::Running
-                    {
-                        return Err(Error::MetricsCollectorNotRunning);
-                    }
-                }
+            result = &mut ack_receiver => result.map_err(|_| Error::MetricsCollectorNotRunning),
+            _ = collector_status.wait_for(|s| *s != MetricsCollectorStatus::Running) => {
+                // The final drain may have acknowledged the barrier between
+                // polling the ack and observing shutdown.
+                ack_receiver.try_recv().map_err(|_| Error::MetricsCollectorNotRunning)
             }
         }
     }

@@ -64,7 +64,7 @@ impl<
 
     /// Sends shutdown to candidate instances left behind by a panicking rollout worker.
     fn request_rollout_panic_candidate_cleanup(
-        &self,
+        self: &Arc<Self>,
         pipeline_key: &PipelineKey,
         rollout_id: &str,
     ) {
@@ -1193,7 +1193,7 @@ impl<
 
     /// Stops one undesired instance and succeeds once its runtime is confirmed terminal.
     fn cleanup_instance(
-        &self,
+        self: &Arc<Self>,
         key: &DeployedPipelineKey,
         timeout_secs: u64,
         reason: &str,
@@ -1216,7 +1216,7 @@ impl<
     /// how many instances are stuck. Results are returned in input order with
     /// the same success rule as [`Self::cleanup_instance`].
     fn cleanup_instances(
-        &self,
+        self: &Arc<Self>,
         keys: &[DeployedPipelineKey],
         timeout_secs: u64,
         reason: &str,

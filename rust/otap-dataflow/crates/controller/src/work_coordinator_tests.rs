@@ -793,6 +793,90 @@ fn register_coordinated_control(
     rx
 }
 
+/// Scenario: a peer fails while explicit shutdown owns the remaining core's control sender.
+/// Guarantees: a rejected stop is redelivered with the peer failure, but an accepted stop is never duplicated.
+#[tokio::test]
+async fn peer_failure_during_explicit_shutdown_preserves_delivery() {
+    struct FailPeer {
+        runtime: std::sync::Weak<ControllerRuntime<()>>,
+        sender: RuntimeCtrlMsgSender<()>,
+    }
+
+    impl PipelineAdminSender for FailPeer {
+        fn try_send_shutdown(&self, deadline: Instant, reason: String) -> Result<(), EngineError> {
+            if reason == "pipeline shutdown" {
+                self.runtime
+                    .upgrade()
+                    .expect("live runtime")
+                    .note_instance_exit(
+                        deployed_key("g1", "p1", 1, 0),
+                        RuntimeInstanceExit::Error(RuntimeInstanceError::runtime(
+                            "peer failed".into(),
+                        )),
+                    );
+            }
+            self.sender.try_send_shutdown(deadline, reason)
+        }
+    }
+
+    for full in [false, true] {
+        let config = coordinated_config("127.0.0.1:1", 2);
+        let runtime = test_runtime_with_factory(&config, &FACTORY);
+        register_existing_pipeline(&runtime, &config);
+        let key = PipelineKey::new("g1".into(), "p1".into());
+        let owner = Arc::clone(
+            &runtime.state.lock().expect("state").logical_pipelines[&key].work_coordinators,
+        );
+        let _peer = register_coordinated_control(&runtime, &key, 1, false);
+        let (sender, mut queue) = runtime_ctrl_msg_channel(1);
+        if full {
+            sender
+                .try_send(RuntimeControlMsg::CancelTimer { node_id: 7 })
+                .expect("fill queue");
+        }
+        let mut launch = launched_runtime_instance(&runtime, "g1", "p1", 0, 0);
+        let instance = launch.pipeline_key.clone();
+        launch.coordinator_owner = Some(Arc::downgrade(&owner));
+        launch.control_sender = Arc::new(FailPeer {
+            runtime: Arc::downgrade(&runtime),
+            sender,
+        });
+        runtime.register_launched_instance(launch);
+
+        let result = runtime.request_instance_shutdown(&instance, 30, "pipeline shutdown");
+        assert_eq!(result.is_err(), full);
+        assert_eq!(owner.failure.get().map(String::as_str), Some("peer failed"));
+        if full {
+            assert!(matches!(
+                queue.try_recv(),
+                Ok(RuntimeControlMsg::CancelTimer { .. })
+            ));
+        }
+        // The redelivery worker runs on a native thread, outside Tokio's clock.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let RuntimeControlMsg::Shutdown { reason, .. } = queue.recv().await.expect("stop")
+            else {
+                panic!("expected shutdown");
+            };
+            assert_eq!(
+                reason,
+                if full {
+                    "peer failed"
+                } else {
+                    "pipeline shutdown"
+                }
+            );
+            assert!(
+                queue.recv().await.is_err(),
+                "sender released after one stop"
+            );
+        })
+        .await
+        .expect("shutdown delivery and sender release");
+        runtime.note_instance_exit(instance, RuntimeInstanceExit::Success);
+    }
+}
+
 /// Scenario: a committed coordinator fails with a full control queue, and another full instance registers late.
 /// Guarantees: each receives one shutdown with the original cause when space returns, while a ready peer stops immediately and a sibling keeps serving.
 #[tokio::test]
