@@ -1488,4 +1488,100 @@ mod tests {
         assert_eq!(slice.value_kind, vec![0]);
         assert_eq!(slice.value_bits, vec![25]);
     }
+
+    /// Scenario: Two datapoints each carry a `NumberDpExemplars` entry with `NumberDpExemplarAttrs`,
+    /// and a mutation drops row 0 (partial exemplar cascade) and then drops the remaining exemplar-
+    /// bearing datapoint while keeping a plain datapoint.
+    /// Guarantees: `filter_number_children` cascades removal to dropped `NumberDpExemplars` and
+    /// `NumberDpExemplarAttrs`, removing `NumberDpExemplarAttrs` completely when no exemplars survive.
+    #[test]
+    fn mutate_cascades_drops_to_exemplars_and_exemplar_attrs() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::Exemplar;
+
+        let make_ex = |tag: &str, v: i64| {
+            Exemplar::build()
+                .time_unix_nano(1_000u64)
+                .value_int(v)
+                .filtered_attributes(vec![KeyValue::new("ex", AnyValue::new_string(tag))])
+                .finish()
+        };
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("m_ex")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(10)
+                                    .exemplars(vec![make_ex("e0", 1)])
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .time_unix_nano(2_000u64)
+                                    .value_int(20)
+                                    .exemplars(vec![make_ex("e1", 2)])
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .time_unix_nano(3_000u64)
+                                    .value_int(30)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let batch = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut pool = IdBitmapPool::new();
+
+        // Drop row 0: only row 1's exemplar and exemplar attr survive.
+        let plan_partial = NumberPointMutation {
+            row_indices: vec![0, 1, 2],
+            keep: Some(vec![false, true, true]),
+            ..Default::default()
+        };
+        let out_partial =
+            mutate_number_points(batch.clone(), &plan_partial, &mut pool).expect("partial");
+        assert_eq!(
+            out_partial
+                .get(ArrowPayloadType::NumberDpExemplars)
+                .expect("1 exemplar kept")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out_partial
+                .get(ArrowPayloadType::NumberDpExemplarAttrs)
+                .expect("1 exemplar attr kept")
+                .num_rows(),
+            1
+        );
+
+        // Drop rows 0 and 1 (both exemplar-bearing points): exemplar tables are removed completely.
+        let plan_drop_all_ex = NumberPointMutation {
+            row_indices: vec![0, 1, 2],
+            keep: Some(vec![false, false, true]),
+            ..Default::default()
+        };
+        let out_no_ex =
+            mutate_number_points(batch, &plan_drop_all_ex, &mut pool).expect("drop all exemplars");
+        assert_eq!(
+            out_no_ex
+                .get(ArrowPayloadType::NumberDataPoints)
+                .expect("row 2 kept")
+                .num_rows(),
+            1
+        );
+        assert!(out_no_ex.get(ArrowPayloadType::NumberDpExemplars).is_none());
+        assert!(
+            out_no_ex
+                .get(ArrowPayloadType::NumberDpExemplarAttrs)
+                .is_none()
+        );
+    }
 }

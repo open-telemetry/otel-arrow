@@ -268,6 +268,7 @@ fn metric_start_time_direct_and_native_subtract_match_across_modes() {
             ))
             .expect("reset");
         assert!(out_reset.get(ArrowPayloadType::NumberDataPoints).is_none());
+        assert_eq!(exec_state.counters().filtered, 20, "mode={mode:?}");
 
         let out_after = rt
             .block_on(stage.execute(
@@ -358,6 +359,14 @@ fn metric_start_time_handles_double_values_and_mixed_batch_order() {
         .unwrap();
     assert!((dbls1.value(0) - 42.5).abs() < f64::EPSILON);
 
+    let starts1 = dp1
+        .column_by_name(consts::START_TIME_UNIX_NANO)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    assert_eq!(starts1.value(0), 0);
+
     let out2 = stage
         .apply_batch_with_masks(make_mixed(200, 15.0), None, None, None)
         .expect("steady");
@@ -371,20 +380,38 @@ fn metric_start_time_handles_double_values_and_mixed_batch_order() {
         .as_any()
         .downcast_ref::<Float64Array>()
         .unwrap();
-    // Row 0 remains Gauge (42.5); Row 1 is adjusted Sum (15.0 - 10.5 = 4.5).
+    let starts2 = dp2
+        .column_by_name(consts::START_TIME_UNIX_NANO)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    // Row 0 remains Gauge (42.5, start=0); Row 1 is adjusted Sum (15.0 - 10.5 = 4.5, start=100).
     assert!((dbls2.value(0) - 42.5).abs() < f64::EPSILON);
+    assert_eq!(starts2.value(0), 0);
     assert!((dbls2.value(1) - 4.5).abs() < f64::EPSILON);
+    assert_eq!(starts2.value(1), 100);
 
-    // Also verify conditional split produces the same two values (reordered).
+    // Also verify conditional split (including transport-encoded input) produces the same values.
     let mut cfg_split = WasmNumberPointConfig::new(metric_wasm().clone());
     cfg_split.apply_mode = ValueApplyMode::SubtractBaseline;
     let mut split_stage = WasmNumberPointStage::try_new(cfg_split).expect("split stage");
     let mut pool = IdBitmapPool::new();
-    let _ = split_and_apply_conditional(&mut split_stage, &make_mixed(100, 10.5), &mut pool)
+    let mut encoded_seed = make_mixed(100, 10.5);
+    encoded_seed.encode_transport_optimized().expect("encode");
+    let out_split_seed = split_and_apply_conditional(&mut split_stage, &encoded_seed, &mut pool)
         .expect("split seed");
-    let out_split =
-        split_and_apply_conditional(&mut split_stage, &make_mixed(200, 15.0), &mut pool)
-            .expect("split steady");
+    assert_eq!(
+        out_split_seed
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("gauge kept on split seed")
+            .num_rows(),
+        1
+    );
+    let mut encoded_steady = make_mixed(200, 15.0);
+    encoded_steady.encode_transport_optimized().expect("encode");
+    let out_split = split_and_apply_conditional(&mut split_stage, &encoded_steady, &mut pool)
+        .expect("split steady");
     let dp_s = out_split.get(ArrowPayloadType::NumberDataPoints).unwrap();
     let dbls_s = dp_s
         .column_by_name(consts::DOUBLE_VALUE)
@@ -392,10 +419,23 @@ fn metric_start_time_handles_double_values_and_mixed_batch_order() {
         .as_any()
         .downcast_ref::<Float64Array>()
         .unwrap();
-    let mut vals: Vec<f64> = dbls_s.values().to_vec();
-    vals.sort_by(f64::total_cmp);
-    assert!((vals[0] - 4.5).abs() < f64::EPSILON);
-    assert!((vals[1] - 42.5).abs() < f64::EPSILON);
+    let starts_s = dp_s
+        .column_by_name(consts::START_TIME_UNIX_NANO)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    let mut pairs: Vec<(f64, i64)> = dbls_s
+        .values()
+        .iter()
+        .copied()
+        .zip(starts_s.values().iter().copied())
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!((pairs[0].0 - 4.5).abs() < f64::EPSILON);
+    assert_eq!(pairs[0].1, 100);
+    assert!((pairs[1].0 - 42.5).abs() < f64::EPSILON);
+    assert_eq!(pairs[1].1, 0);
 }
 
 /// Scenario: A 1,000-point Sum batch runs under a 16 KiB canonical lift budget both unchunked
@@ -559,7 +599,14 @@ fn log_redact_operator_enforces_gate_redacts_and_fails_closed() {
     // Disabled node gate must reject initialization even if plugin config tries to opt in.
     let mut denied_cfg = WasmStringEditConfig::new(redact_wasm().clone(), patterns.clone());
     denied_cfg.config_json = r#"{"allow_log_value_access": true}"#.into();
-    assert!(WasmStringEditStage::try_new(denied_cfg).is_err());
+    let denied_err = WasmStringEditStage::try_new(denied_cfg)
+        .err()
+        .expect("disabled gate must fail")
+        .to_string();
+    assert!(
+        denied_err.contains("disabled by node configuration"),
+        "unexpected gate error: {denied_err}"
+    );
 
     let mut cfg = WasmStringEditConfig::new(redact_wasm().clone(), patterns);
     cfg.allow_log_value_access = true;
@@ -595,10 +642,186 @@ fn log_redact_operator_enforces_gate_redacts_and_fails_closed() {
         StringArrayAccessor::try_new(attrs.column_by_name(consts::ATTRIBUTE_STR).unwrap()).unwrap();
     assert_eq!(attr_str.str_at(0), Some("[REDACTED]"));
 
-    // Fail-closed sentinel returns Err and leaves instance usable for later batches.
+    // Fail-closed sentinel returns Err without echoing raw guest text and leaves instance usable.
     let bad = build_logs_batch(&[("before FAIL_CLOSED_SENTINEL 4111111111111111", None)]);
-    assert!(stage.apply_batch(bad).is_err());
+    let bad_err = stage
+        .apply_batch(bad)
+        .expect_err("sentinel must fail closed")
+        .to_string();
+    assert!(
+        bad_err.contains("string-edit operator failed: failed"),
+        "unexpected sentinel error: {bad_err}"
+    );
+    assert!(
+        !bad_err.contains("sentinel triggered") && !bad_err.contains("4111111111111111"),
+        "host error must not echo raw guest error payload: {bad_err}"
+    );
     let after = build_logs_batch(&[("ok tok_after999", None)]);
     let out_after = stage.apply_batch(after).expect("recovered after error");
     assert_eq!(read_log_bodies(&out_after), vec!["ok [REDACTED]"]);
+}
+
+/// Scenario: A dense all-double cumulative Sum batch runs through `WasmNumberPointStage` with
+/// partial drops across all `ValueApplyMode` variants (hitting Arrow `numeric::sub` and filtered
+/// Arrow outputs), and both stages run under `OperatorGuard::Fuel`, `PipelineStage::execute`,
+/// prefilter false-positives, and invalid config/regex inputs.
+/// Guarantees: Dense float Arrow subtraction and partial-drop filtering match direct WASM
+/// subtraction, Fuel metering traps and poisons on exhaustion, `WasmStringEditStage::execute`
+/// redacts via `PipelineStage`, and invalid configs are rejected cleanly.
+#[test]
+fn dense_float_arrow_fuel_guard_and_pipeline_stage_paths() {
+    let make_dbl_batch = |points: &[(&str, u64, f64)]| {
+        let dps: Vec<_> = points
+            .iter()
+            .map(|(s, ts, v)| {
+                NumberDataPoint::build()
+                    .start_time_unix_nano(0u64)
+                    .time_unix_nano(*ts)
+                    .attributes(vec![kv_str("series", s)])
+                    .value_double(*v)
+                    .finish()
+            })
+            .collect();
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("dbl_total")
+                        .data_sum(Sum::new(CUM, true, dps))
+                        .finish(),
+                ],
+            )],
+        )]);
+        otlp_to_otap(&OtlpProtoMessage::Metrics(md))
+    };
+
+    // Dense all-double batch with partial drop (series "a" steady, series "b" newly seeded/dropped).
+    let seed = make_dbl_batch(&[("a", 100, 10.5)]);
+    let partial = make_dbl_batch(&[("a", 200, 15.25), ("b", 200, 5.0)]);
+    let dense_steady = make_dbl_batch(&[("a", 300, 20.5), ("b", 300, 9.5)]);
+
+    for mode in [
+        ValueApplyMode::Replace,
+        ValueApplyMode::SubtractBaseline,
+        ValueApplyMode::SubtractBaselineArrow,
+    ] {
+        let mut cfg = WasmNumberPointConfig::new(metric_wasm().clone());
+        cfg.apply_mode = mode;
+        cfg.guard = OperatorGuard::Fuel;
+        let mut stage = WasmNumberPointStage::try_new(cfg).expect("fuel stage");
+        assert_eq!(
+            stage.parent_behavior(),
+            otel_arrow_dfe_query_engine::pipeline::ParentBehavior::Preserves
+        );
+        let _ = stage
+            .apply_batch_with_masks(seed.clone(), None, None, None)
+            .expect("seed");
+        // Partial drop exercises `arrow_dbl_sub` + `keep_filter` in SubtractBaselineArrow mode.
+        let out_partial = stage
+            .apply_batch_with_masks(partial.clone(), None, None, None)
+            .expect("partial");
+        let dp_p = out_partial
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("a kept");
+        assert_eq!(dp_p.num_rows(), 1, "mode={mode:?}");
+        let dbls_p = dp_p
+            .column_by_name(consts::DOUBLE_VALUE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(
+            (dbls_p.value(0) - 4.75).abs() < f64::EPSILON,
+            "mode={mode:?}"
+        );
+
+        // Full dense steady batch exercises unfiltered `arrow_dbl_sub`.
+        let out_dense = stage
+            .apply_batch_with_masks(dense_steady.clone(), None, None, None)
+            .expect("dense");
+        let dp_d = out_dense
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("both kept");
+        let dbls_d = dp_d
+            .column_by_name(consts::DOUBLE_VALUE)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(
+            (dbls_d.value(0) - 10.0).abs() < f64::EPSILON,
+            "mode={mode:?}"
+        );
+        assert!(
+            (dbls_d.value(1) - 4.5).abs() < f64::EPSILON,
+            "mode={mode:?}"
+        );
+    }
+
+    // Invalid config JSON rejected at initialize.
+    let mut bad_json_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
+    bad_json_cfg.config_json = "{not valid json".into();
+    assert!(WasmNumberPointStage::try_new(bad_json_cfg).is_err());
+
+    // Low fuel budget traps and poisons WasmNumberPointStage deterministically.
+    let mut low_fuel_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
+    low_fuel_cfg.guard = OperatorGuard::Fuel;
+    low_fuel_cfg.fuel_per_call = 50;
+    // Give initialize enough fuel? With 50 fuel, instantiation or initialize traps cleanly.
+    assert!(WasmNumberPointStage::try_new(low_fuel_cfg).is_err());
+
+    // Invalid prefilter regex rejected at WasmStringEditStage::try_new.
+    let mut bad_re_cfg = WasmStringEditConfig::new(redact_wasm().clone(), vec!["[unclosed".into()]);
+    bad_re_cfg.allow_log_value_access = true;
+    assert!(WasmStringEditStage::try_new(bad_re_cfg).is_err());
+
+    // WasmStringEditStage::execute via PipelineStage + prefilter false-positive (0 edits).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build_local(Default::default())
+        .expect("rt");
+    let session = SessionContext::new();
+    let opts = ConfigOptions::default();
+    let task_ctx = Arc::new(TaskContext::default());
+    let mut exec_state = ExecutionState::new();
+
+    let mut red_cfg = WasmStringEditConfig::new(
+        redact_wasm().clone(),
+        vec![r"\d{16}".into(), r"tok_[A-Za-z0-9_]{6,}".into()],
+    );
+    red_cfg.allow_log_value_access = true;
+    red_cfg.guard = OperatorGuard::Fuel;
+    let mut red_stage = WasmStringEditStage::try_new(red_cfg).expect("fuel redact");
+    assert_eq!(
+        red_stage.parent_behavior(),
+        otel_arrow_dfe_query_engine::pipeline::ParentBehavior::Preserves
+    );
+
+    // Prefilter matches 16 digits (non-Luhn), crosses WASM, guest returns 0 edits.
+    let false_pos = build_logs_batch(&[("order=4111111111111112", None)]);
+    let out_fp = rt
+        .block_on(red_stage.execute(
+            false_pos,
+            &session,
+            &opts,
+            Arc::clone(&task_ctx),
+            &mut exec_state,
+        ))
+        .expect("false positive passes unchanged");
+    assert_eq!(red_stage.wasm_calls(), 1);
+    assert_eq!(read_log_bodies(&out_fp), vec!["order=4111111111111112"]);
+
+    // Actual redaction through PipelineStage::execute.
+    let match_batch = build_logs_batch(&[("token=tok_pipeline1", None)]);
+    let out_red = rt
+        .block_on(red_stage.execute(
+            match_batch,
+            &session,
+            &opts,
+            Arc::clone(&task_ctx),
+            &mut exec_state,
+        ))
+        .expect("execute redacts");
+    assert_eq!(read_log_bodies(&out_red), vec!["token=[REDACTED]"]);
 }

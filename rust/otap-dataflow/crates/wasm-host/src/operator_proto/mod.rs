@@ -1430,4 +1430,139 @@ mod tests {
             orig_scope_rows
         );
     }
+
+    /// Scenario: `cumulative_missing_start_masks` evaluates delta Sums, non-monotonic cumulative
+    /// Sums, and cumulative monotonic Sums with `start == time`, null `start_time`, and an absent
+    /// `start_time_unix_nano` column.
+    /// Guarantees: Only cumulative monotonic Sums match, and missing-start selection includes
+    /// `start == 0`, `start == time`, null start times, and absent start columns while excluding
+    /// valid non-zero start times.
+    #[test]
+    fn cumulative_missing_start_masks_handles_temporality_monotonicity_and_start_states() {
+        use arrow::array::RecordBatch;
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::Schema;
+
+        // Delta monotonic Sum and cumulative non-monotonic Sum must not match.
+        let excluded = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("delta_sum")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Delta,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(0u64)
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(1)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                    Metric::build()
+                        .name("non_mono_sum")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            false,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(0u64)
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(2)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let excluded_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(excluded));
+        assert!(cumulative_missing_start_masks(&excluded_batch).is_none());
+
+        // Cumulative monotonic Sum with start == time (row 0) and valid preset start (row 1).
+        let eq_md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("cum_sum")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(1_000u64)
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(10)
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .start_time_unix_nano(500u64)
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(20)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let mut batch = otlp_to_otap(&OtlpProtoMessage::Metrics(eq_md));
+        let (_, dp_mask) = cumulative_missing_start_masks(&batch).expect("start == time selected");
+        assert!(dp_mask.value(0));
+        assert!(!dp_mask.value(1));
+
+        // Null start_time on row 1 selects both rows.
+        let dp_rb = batch
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("dp")
+            .clone();
+        let schema = dp_rb.schema();
+        let start_idx = schema.index_of(consts::START_TIME_UNIX_NANO).expect("idx");
+        let tz = dp_rb
+            .column(start_idx)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .and_then(|c| c.timezone().map(Arc::<str>::from));
+        let null_starts = TimestampNanosecondArray::new(
+            arrow::buffer::ScalarBuffer::from(vec![500i64, 500i64]),
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .with_timezone_opt(tz);
+        let mut cols = dp_rb.columns().to_vec();
+        cols[start_idx] = Arc::new(null_starts);
+        batch
+            .set(
+                ArrowPayloadType::NumberDataPoints,
+                RecordBatch::try_new(schema.clone(), cols).expect("rb"),
+            )
+            .expect("set");
+        let (_, null_mask) = cumulative_missing_start_masks(&batch).expect("null start selected");
+        assert!(!null_mask.value(0));
+        assert!(null_mask.value(1));
+
+        // Absent start_time_unix_nano column selects all rows.
+        let mut fields: Vec<_> = schema.fields().iter().cloned().collect();
+        let _ = fields.remove(start_idx);
+        let mut cols_no_start = dp_rb.columns().to_vec();
+        let _ = cols_no_start.remove(start_idx);
+        batch
+            .set(
+                ArrowPayloadType::NumberDataPoints,
+                RecordBatch::try_new(
+                    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+                    cols_no_start,
+                )
+                .expect("rb no start"),
+            )
+            .expect("set");
+        let (_, absent_mask) =
+            cumulative_missing_start_masks(&batch).expect("absent start selects all");
+        assert!(absent_mask.value(0));
+        assert!(absent_mask.value(1));
+    }
 }
