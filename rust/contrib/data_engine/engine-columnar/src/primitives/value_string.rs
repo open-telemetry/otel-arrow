@@ -93,6 +93,59 @@ impl<'a> StringValueOrRef<'a> {
     pub fn new_ref(value: &'a str) -> StringValueOrRef<'a> {
         StringValueOrRef::Ref(value)
     }
+
+    /// Slices by Unicode scalar values, returning the character count if the start is invalid.
+    pub(crate) fn slice(self, start: usize, length: Option<usize>) -> Result<Self, usize> {
+        if self.is_empty() {
+            return Err(0);
+        }
+        if start == 0 && length.is_none() {
+            return Ok(self);
+        }
+        let mut chars = self.char_indices();
+        let skipped = chars.by_ref().take(start).count();
+        let Some((byte_start, first)) = chars.next() else {
+            return Err(skipped);
+        };
+        let length = length.unwrap_or(usize::MAX);
+        if length == 0 {
+            return Ok(Self::Empty);
+        }
+        let mut char_len = 1;
+        let mut byte_end = byte_start + first.len_utf8();
+        for (index, ch) in chars.take(length - 1) {
+            char_len += 1;
+            byte_end = index + ch.len_utf8();
+        }
+
+        if byte_start == 0 && byte_end == self.len() {
+            return Ok(self);
+        }
+        Ok(match self {
+            Self::Ref(value) => Self::Ref(&value[byte_start..byte_end]),
+            // The bounds come from char_indices, so the buffer slice remains UTF-8.
+            Self::Buffer(value) => unsafe {
+                Self::new_utf8_unvalidated(
+                    value
+                        .buffer
+                        .slice_with_length(byte_start, byte_end - byte_start),
+                )
+            },
+            Self::Owned(value) => Self::Slice(StringValueOrRefSlice {
+                value: Self::Owned(value).into(),
+                byte_start_inclusive: byte_start,
+                byte_end_exclusive: byte_end,
+                char_len,
+            }),
+            Self::Slice(value) => Self::Slice(StringValueOrRefSlice {
+                value: value.value,
+                byte_start_inclusive: value.byte_start_inclusive + byte_start,
+                byte_end_exclusive: value.byte_start_inclusive + byte_end,
+                char_len,
+            }),
+            Self::Empty => unreachable!("empty strings were rejected"),
+        })
+    }
 }
 
 impl AsRef<str> for StringValueOrRef<'_> {

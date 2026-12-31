@@ -43,3 +43,7 @@ harness = false
 [[bench]]
 name = "mutate"
 harness = false
+
+[[bench]]
+name = "merge"
+harness = false

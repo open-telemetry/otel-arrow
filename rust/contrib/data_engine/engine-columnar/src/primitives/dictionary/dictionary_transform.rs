@@ -41,7 +41,7 @@ impl<'a> Dictionary<'a> {
     }
 
     /// Transforms value tables eagerly, deferring failures until their source indexes are known to be referenced.
-    /// Failure-free transforms and disabled warnings need no diagnostic key scan or reference bitmap.
+    /// Failure-free transforms and disabled diagnostics need no diagnostic key scan or reference bitmap.
     /// Empty inputs and implicit prefixes never visit retained suffix values; callback errors produce null.
     /// Newly inserted null replacements rejected by key overflow are not retained.
     /// Callbacks can return compact errors implementing `Display`; only enabled, referenced failures are formatted.
@@ -165,6 +165,9 @@ impl<'a> Dictionary<'a> {
                                 ColumnarEngineDiagnosticLevel::Warn,
                                 || e.to_string(),
                             );
+                            if !TResult::EVALUATE_FAILED_CONVERSIONS {
+                                return Dictionary::new_null(data_type.clone(), length);
+                            }
                             ValueOrRef::Null
                         }
                     },
@@ -545,16 +548,41 @@ pub(crate) fn report_referenced_comparison_failures<
     value_count: usize,
     failures: Vec<IndexedFailure<TError>>,
 ) {
-    if failures.is_empty()
-        || !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn)
+    if !diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn) {
+        return;
+    }
+    report_referenced_evaluation_failures(
+        diagnostic_receiver,
+        keys,
+        value_count,
+        failures,
+        ColumnarEngineDiagnosticLevel::Warn,
+        |_| ColumnarEngineDiagnosticLevel::Warn,
+    );
+}
+
+fn report_referenced_evaluation_failures<
+    'a,
+    TDiagnostics: ColumnarEngineDiagnosticReceiver<'a>,
+    TError: Display,
+>(
+    diagnostic_receiver: &ColumnarEngineBoundDiagnosticReceiver<'a, '_, TDiagnostics>,
+    keys: impl Iterator<Item = Option<usize>>,
+    value_count: usize,
+    failures: Vec<IndexedFailure<TError>>,
+    max_diagnostic_level: ColumnarEngineDiagnosticLevel,
+    diagnostic_level: impl Fn(&TError) -> ColumnarEngineDiagnosticLevel,
+) {
+    if failures.is_empty() || !diagnostic_receiver.is_diagnostic_level_enabled(max_diagnostic_level)
     {
         return;
     }
     if let [failure] = failures.as_slice() {
         if keys.flatten().any(|index| index == failure.source_index) {
-            report_comparison_failures(
+            report_evaluation_failures(
                 diagnostic_receiver,
                 failures.into_iter().map(|failure| failure.error),
+                diagnostic_level,
             );
         }
         return;
@@ -564,12 +592,13 @@ pub(crate) fn report_referenced_comparison_failures<
     for index in keys.flatten() {
         referenced.set_bit(index, true);
     }
-    report_comparison_failures(
+    report_evaluation_failures(
         diagnostic_receiver,
         failures
             .into_iter()
             .filter(|failure| referenced.get_bit(failure.source_index))
             .map(|failure| failure.error),
+        diagnostic_level,
     );
 }
 
@@ -673,14 +702,16 @@ where
 
     let value_count = values.len();
     let outcome = values.evaluate_into_set(
-        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        diagnostic_receiver.is_diagnostic_level_enabled(TResult::MAX_DIAGNOSTIC_LEVEL),
         &mut transform,
     );
-    report_referenced_comparison_failures(
+    report_referenced_evaluation_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(|key| key.as_usize())),
         value_count,
         outcome.failures,
+        TResult::MAX_DIAGNOSTIC_LEVEL,
+        TResult::diagnostic_level,
     );
     let (mut transformed_values, value_index_lookup) = outcome.output;
 
@@ -813,14 +844,16 @@ where
 
     let value_count = values.len();
     let outcome = values.evaluate_into_set(
-        diagnostic_receiver.is_diagnostic_level_enabled(ColumnarEngineDiagnosticLevel::Warn),
+        diagnostic_receiver.is_diagnostic_level_enabled(TResult::MAX_DIAGNOSTIC_LEVEL),
         &mut transform,
     );
-    report_referenced_comparison_failures(
+    report_referenced_evaluation_failures(
         diagnostic_receiver,
         keys.iter().map(|key| key.map(usize::from)),
         value_count,
         outcome.failures,
+        TResult::MAX_DIAGNOSTIC_LEVEL,
+        TResult::diagnostic_level,
     );
     let (mut transformed_values, value_index_lookup) = outcome.output;
 
@@ -1050,7 +1083,7 @@ fn transform_any_value<
 ) -> ValueOrRef<'a> {
     transform(value).into_value(|error| {
         diagnostic_receiver
-            .add_diagnostic_if_enabled(ColumnarEngineDiagnosticLevel::Warn, || error.to_string());
+            .add_diagnostic_if_enabled(TResult::diagnostic_level(&error), || error.to_string());
     })
 }
 
