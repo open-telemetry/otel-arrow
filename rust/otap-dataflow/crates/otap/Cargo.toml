@@ -79,6 +79,12 @@ rustls-openssl = { workspace = true, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 rustls-symcrypt = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix.workspace = true
+
 [features]
 test-utils = ["rustls/ring", "otel-arrow-dfe-pdata/testing"]
 crypto-ring = ["rustls/ring", "tokio-rustls/ring"]
