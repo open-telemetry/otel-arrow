@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798664072474,
+  "lastUpdate": 1798676785195,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -120393,6 +120393,148 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/open-telemetry/otel-arrow/commit/ddb7879889ef90084f1039bf662fae1bdea4c2f2"
         },
         "date": 1798664047202,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.47,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.52,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.81,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.7,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.31,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.74,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 112.9,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Drew Relmas",
+            "username": "drewrelmas",
+            "email": "drewrelmas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ddb7879889ef90084f1039bf662fae1bdea4c2f2",
+          "message": "feat(metrics): Use enum attributes in wasm_processor (#5231)\n\n# Change summary\n\nMigrates the WASM processor's flat outcome counters to bounded enum\nattributes (the `wasm_processor` item in #3530), drops the `.pdata`\nsuffix from its metric set, and removes metrics that duplicate\nengine-owned node metrics.\n\n```text\nbefore (processor.wasm_processor.pdata.*)        after (processor.wasm_processor.*)\nguest.process.calls                ┐\nguest.process.errors               ┘ ─────────►  guest.process.calls{outcome=success|failure}\n\nguest.counter.add.calls                ┐\nguest.counter.add.rejected.name.len    │\nguest.counter.add.rejected.cardinality ├─────►   guest.host.service.calls{operation, outcome, reason}\nguest.host.service.calls.rejected      ┘\n\npdata.dropped  (whole messages, no signal) ────► dropped.items{signal}   (matches filter / log_sampling)\n\nrecords.records.in / records.records.out ──────► removed: use node.input.items / node.output.items\n```\n\n| Metric | Semantics |\n| --- | --- |\n| `guest.process.calls{outcome}` | Exactly one outcome per guest call.\n`failure` = guest error, trap, timeout, poisoned instance, or unroutable\noutput port. Downstream send failures after valid outputs stay\nengine/node errors, not guest failures. |\n| `guest.host.service.calls{operation,outcome,reason}` | One count per\nrate-limited host-service call; same `outcome` + `reason` shape as\n`content_router`. See breakdown below. |\n| `dropped.items{signal}` | Input items minus items across all outputs,\nalways on. Covers whole drops and partial filtering.\n`flow.dropped.items` reports the same value when a flow is configured. |\n| Unchanged (renamed only) | `guest.counter.add.value`,\n`guest.log.message.truncated`, `kernel.calls` |\n\n`guest.host.service.calls` breakdown:\n\n| `operation` | `outcome=success` | `outcome=refused` `reason` |\n| --- | --- | --- |\n| `counter_add` | `accepted` | `rate_limit`, `name_too_long`,\n`cardinality_limit` |\n| `log` | `accepted` | `rate_limit` |\n| `get_config` | `accepted` | `rate_limit` |\n| `get_output_info` | `accepted` | `rate_limit`, `unavailable` (no\nwiring during `initialize`) |\n\n## Related issue\n\n* Part of #3530\n\n## Validation\n\nUnit tests\n\n## User-facing changes\n\nBreaking metric rename for the experimental `wasm` feature; see\n`.chloggen/wasm-processor-enum-metrics.yaml`.\n\n| Old | New |\n| --- | --- |\n| `processor.wasm_processor.pdata.*` | `processor.wasm_processor.*` |\n| `...guest.process.errors` | `guest.process.calls{outcome=\"failure\"}` |\n| `...guest.counter.add.calls` |\n`guest.host.service.calls{operation=\"counter_add\",outcome=\"success\"}` |\n| `...guest.counter.add.rejected.*` |\n`guest.host.service.calls{operation=\"counter_add\",outcome=\"refused\",reason=...}`\n|\n| `...guest.host.service.calls.rejected` |\n`guest.host.service.calls{reason=\"rate_limit\"}` (now split by\n`operation`) |\n| `...pdata.dropped` | `dropped.items{signal}` |\n| `...records.records.in` / `.out` | `node.input.items` /\n`node.output.items` (`runtime_metrics: detailed`) |",
+          "timestamp": "2026-12-30T20:11:07Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/ddb7879889ef90084f1039bf662fae1bdea4c2f2"
+        },
+        "date": 1798676759783,
         "tool": "customSmallerIsBetter",
         "benches": [
           {
