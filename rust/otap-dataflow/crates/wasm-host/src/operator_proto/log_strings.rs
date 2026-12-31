@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayData, ArrayRef, AsArray, RecordBatch, StringBuilder, StructArray};
-use arrow::buffer::Buffer;
+use arrow::buffer::{Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Field, Fields, Schema, UInt8Type};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::arrays::StringArrayAccessor;
@@ -68,10 +68,14 @@ pub(crate) fn select_log_strings(
         if !targets.contains(&target) {
             continue;
         }
-        let Some((len, types, keys, strings)) = extract_columns(otap_batch, target)? else {
+        let Some((len, struct_nulls, types, keys, strings)) = extract_columns(otap_batch, target)?
+        else {
             continue;
         };
         for row in 0..len {
+            if struct_nulls.is_some_and(|n| !n.is_valid(row)) {
+                continue;
+            }
             if !types.is_valid(row) || types.value(row) != str_tag {
                 continue;
             }
@@ -111,13 +115,14 @@ fn extract_columns(
 ) -> Result<
     Option<(
         usize,
+        Option<&NullBuffer>,
         &arrow::array::PrimitiveArray<UInt8Type>,
         Option<StringArrayAccessor<'_>>,
         StringArrayAccessor<'_>,
     )>,
     String,
 > {
-    let (len, types, keys, str_col) = match target_payload(target) {
+    let (len, struct_nulls, types, keys, str_col) = match target_payload(target) {
         None => {
             let Some(body) = otap_batch
                 .root_record_batch()
@@ -133,6 +138,7 @@ fn extract_columns(
             };
             (
                 body.len(),
+                body.nulls(),
                 body.column_by_name(consts::ATTRIBUTE_TYPE),
                 None,
                 str_col,
@@ -150,6 +156,7 @@ fn extract_columns(
                 .ok_or_else(|| "log attributes batch missing key column".to_string())?;
             (
                 rb.num_rows(),
+                None,
                 rb.column_by_name(consts::ATTRIBUTE_TYPE),
                 Some(keys),
                 str_col,
@@ -166,7 +173,7 @@ fn extract_columns(
         .map(StringArrayAccessor::try_new)
         .transpose()
         .map_err(|_| "unsupported attribute key column encoding".to_string())?;
-    Ok(Some((len, types, keys, strings)))
+    Ok(Some((len, struct_nulls, types, keys, strings)))
 }
 
 /// Validate sorted, non-overlapping UTF-8 byte-range edits without echoing
@@ -286,7 +293,8 @@ fn rewrite_bodies(
         str_field
             .as_ref()
             .clone()
-            .with_data_type(new_str.data_type().clone()),
+            .with_data_type(new_str.data_type().clone())
+            .with_nullable(str_field.is_nullable() || new_str.null_count() > 0),
     );
     let (_, mut body_cols, body_nulls) = body.into_parts();
     body_cols[str_idx] = new_str;
@@ -325,11 +333,13 @@ fn rewrite_attributes(
 fn replace_column(batch: &RecordBatch, index: usize, col: ArrayRef) -> Result<RecordBatch, String> {
     let schema = batch.schema();
     let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    let is_nullable = fields[index].is_nullable() || col.null_count() > 0;
     fields[index] = Arc::new(
         fields[index]
             .as_ref()
             .clone()
-            .with_data_type(col.data_type().clone()),
+            .with_data_type(col.data_type().clone())
+            .with_nullable(is_nullable),
     );
     let mut cols = batch.columns().to_vec();
     cols[index] = col;
