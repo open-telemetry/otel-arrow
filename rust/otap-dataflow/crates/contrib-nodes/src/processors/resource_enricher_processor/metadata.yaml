@@ -1,0 +1,6 @@
+type: resource_enricher
+status:
+  class: processor
+  codeowners:
+    active:
+      - pritishnahar95

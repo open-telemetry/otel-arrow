@@ -434,6 +434,14 @@ params:
     rust:
       package: otel-arrow-dfe-core-nodes
       type: Metrics
+  - id: processor.resource_enricher
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: ResourceEnricherLookupMetrics
+  - id: processor.resource_enricher.attribute
+    rust:
+      package: otel-arrow-dfe-contrib-nodes
+      type: ResourceEnricherWriteMetrics
   - id: processor.resource_validator
     rust:
       package: otel-arrow-dfe-contrib-nodes

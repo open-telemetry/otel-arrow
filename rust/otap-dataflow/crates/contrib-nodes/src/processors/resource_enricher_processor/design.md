@@ -15,7 +15,7 @@
 **Target extension module (first provider):** `crates/contrib-extensions/src/k8s_metadata/`
 
 This design follows
-[Reference-Informed OTAP-Native Capability Design](ai/reference-informed-otap-native-capability-design.md).
+[Reference-Informed OTAP-Native Capability Design](../../../../../docs/ai/reference-informed-otap-native-capability-design.md).
 
 ## Summary
 
@@ -68,7 +68,7 @@ exists today; however this design will be implemented only once the
 framework provides pipeline-group-scoped and engine-scoped extensions.
 
 Available today (Phase 1 of the extension system; see
-[Extension System Architecture](extension-system-architecture.md)):
+[Extension System Architecture](../../../../../docs/extension-system-architecture.md)):
 
 - typed capability binding via `require_shared()` from a processor. The
   processor calls it once, while its factory builds the node. Capabilities
@@ -89,7 +89,7 @@ Framework work this design depends on:
 
 - **Broader extension scopes -- pipeline-group scope and engine scope.**
   These are Phase 2 in the
-  [extension requirements](extension-requirements.md#phase-2---hierarchical-extensions)
+  [extension requirements](../../../../../docs/extension-requirements.md#phase-2---hierarchical-extensions)
   and are tracked in
   [#5114](https://github.com/open-telemetry/otel-arrow/issues/5114).
   Today nodes can only bind to *pipeline*-scoped extensions, which are
@@ -1111,7 +1111,7 @@ Build, start, and shutdown order is described in [Lifecycle](#lifecycle).
 ## Telemetry
 
 The processor is a single concrete component, so its metrics are fixed.
-Following the [metrics guide](telemetry/metrics-guide.md), outcomes are
+Following the [metrics guide](../../../../../docs/telemetry/metrics-guide.md), outcomes are
 bounded attributes on one counter instead of one counter per outcome. The
 metric sets use `MeasurementMetricSet` and are registered under
 `semconv/registry/metrics/`.
@@ -1179,7 +1179,7 @@ returns `Ok(())`.
 
 The extension does **not** receive `NodeControlMsg::Config`. The
 extension system defines `ExtensionControlMsg::Config`
-([Extension System Architecture](extension-system-architecture.md)), but
+([Extension System Architecture](../../../../../docs/extension-system-architecture.md)), but
 the engine does not send it yet, so extension config changes currently
 need a restart of the scope unit. The two reloads are independent (a
 processor `associations` / `attributes` change never touches the
@@ -1201,7 +1201,7 @@ group for group-scoped, the process for engine-scoped).
 ## Validation Expectations
 
 Per
-[Reference-Informed OTAP-Native Capability Design](ai/reference-informed-otap-native-capability-design.md),
+[Reference-Informed OTAP-Native Capability Design](../../../../../docs/ai/reference-informed-otap-native-capability-design.md),
 validation focuses on user-facing scenarios.
 
 First useful end-to-end scenario (Kubernetes provider):

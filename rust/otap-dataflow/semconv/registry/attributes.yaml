@@ -1632,13 +1632,33 @@ attributes:
       value: failure
       brief: The operation was attempted but did not complete successfully at the measured boundary.
       stability: development
+    - id: hit
+      value: hit
+      brief: A rule was selected and the provider returned a record.
+      stability: development
+    - id: kept
+      value: kept
+      brief: The destination attribute existed and was kept (`keep_existing`).
+      stability: development
     - id: late
       value: late
       brief: Run finished after the next tick.
       stability: development
+    - id: miss
+      value: miss
+      brief: A rule was selected but the provider had no record for the key.
+      stability: development
+    - id: no_rule
+      value: no_rule
+      brief: No rule had all of its sources on the resource, so no lookup ran.
+      stability: development
     - id: on_time
       value: on_time
       brief: Run finished before the next tick.
+      stability: development
+    - id: overwritten
+      value: overwritten
+      brief: The destination attribute existed and was replaced (`overwrite`).
       stability: development
     - id: permanently_rejected
       value: permanently_rejected
@@ -1650,6 +1670,10 @@ attributes:
     - id: success
       value: success
       brief: The operation was accepted and completed at the measured boundary.
+      stability: development
+    - id: written
+      value: written
+      brief: The destination attribute was absent and was added.
       stability: development
   stability: development
   brief: Terminal outcome of the phase.

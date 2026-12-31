@@ -70,6 +70,7 @@ hex = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-msk-iam-sasl-signer = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
+datafusion = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 ahash = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
@@ -135,6 +136,7 @@ contrib-receivers = [
 contrib-processors = [
     "condense-attributes",
     "recordset-kql",
+    "resource-enricher",
     "resource-validator",
 ]
 
@@ -251,6 +253,7 @@ recordset-kql = [
     "dep:regex",
     "dep:chrono",
 ]
+resource-enricher = ["dep:datafusion"]
 resource-validator = []
 
 # Exporters.

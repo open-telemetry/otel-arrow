@@ -9,7 +9,8 @@
 //! [`metadata_lookup`]; the data types it exchanges live in a private `models`
 //! module and are re-exported here.
 //!
-//! See `docs/resource-enricher-processor.md` for the design.
+//! See `crates/contrib-nodes/src/processors/resource_enricher_processor/design.md`
+//! for the design.
 
 mod models;
 
