@@ -1593,7 +1593,8 @@ mod tests {
     }
 
     /// Scenario: A split publication needs refreshed authentication, but no replacement arrives before shutdown expires.
-    /// Guarantees: Waiting respects the original virtual deadline, never submits the next packet, and retryably NACKs the input.
+    /// Guarantees: Waiting respects the original virtual deadline, never submits the next packet, retryably NACKs the input,
+    /// and records the unsent packet as an `outcome=refused,error.type=authentication` attempt.
     #[tokio::test(start_paused = true)]
     async fn shutdown_bounds_wait_for_refreshed_auth() {
         let (mut exporter, _controller) = ready_exporter("http://127.0.0.1:1").await;
@@ -1628,7 +1629,12 @@ mod tests {
         );
         let snapshots = exporter.metrics.terminal_snapshots();
         assert_metric(&snapshots, "success", "messages", 1);
-        assert_metric(&snapshots, "refused", "messages", 1);
+        assert_eq!(
+            attempted_messages(&snapshots, "refused", Some("authentication")),
+            1,
+            "the packet left unsent without a usable credential is an authentication refusal"
+        );
+        assert_eq!(attempted_messages(&snapshots, "failure", None), 0);
     }
 
     /// Scenario: Packet two succeeds or fails, with a third packet pending for HTTP 503, 400, and 413 failures.

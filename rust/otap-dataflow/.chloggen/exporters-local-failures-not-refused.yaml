@@ -8,7 +8,7 @@ change_type: bug_fix
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: "Exporters no longer record local problems as `outcome=refused` on `exporter.attempted.*`; `refused` now means the destination or a policy said no."
+note: "Exporters now record local problems as `outcome=failure` on `exporter.attempted.*`, and missing or rejected credentials as `outcome=refused`."
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [5289]
@@ -18,4 +18,4 @@ issues: [5289]
 # Use pipe (|) for multiline entries. Breaking entries must include a `Migration:`
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
-subtext: "Unsupported signals, malformed input, local size limits, OTLP gRPC context mismatches, and HTTP 408/414 responses now record `outcome=failure`. Dashboards filtering on `outcome=refused` may show lower counts."
+subtext: "Unsupported signals, malformed input, local size limits, OTLP gRPC context mismatches, and HTTP 408/414 now record `failure`. Azure Monitor and Geneva metrics batches dropped for lack of a usable token now record `refused`."

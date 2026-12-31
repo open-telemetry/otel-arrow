@@ -213,10 +213,8 @@ impl Error {
             Error::Auth {
                 kind: AuthErrorKind::Unauthorized,
                 ..
-            } => ErrorType::Authentication,
-            // No usable token is cached locally; no remote party refused the
-            // export, so this is a failure rather than a refusal.
-            Error::NoBearerToken { .. } => ErrorType::Unavailable,
+            }
+            | Error::NoBearerToken { .. } => ErrorType::Authentication,
             Error::Auth {
                 kind: AuthErrorKind::Forbidden,
                 ..
