@@ -1,6 +1,6 @@
 version: otel_dataflow/v1
-# df_engine config that exercises internal events so the
-# `df-engine-events-weaver-live-check` CI job can validate them
+# df_engine config that exercises internal events and metrics so the
+# `df-engine-internal-observability` CI job can validate them
 # end-to-end against the in-tree semantic-conventions registry under
 # `rust/otap-dataflow/semconv/`.
 #
@@ -18,8 +18,8 @@ version: otel_dataflow/v1
 #
 #   engine.observability.pipeline
 #     urn:otel:receiver:internal_telemetry              <-- captures internal
-#           |                                               logs from the
-#           v                                               engine thread
+#           |                                               logs and metrics
+#           v                                               from the engine
 #     urn:otel:exporter:otlp_grpc                       --> 127.0.0.1:4317
 #       :: 127.0.0.1:4317 (plaintext)                       (the weaver
 #                                                           live-check
@@ -32,6 +32,7 @@ engine:
   http_admin:
     bind_address: "127.0.0.1:14319"
   telemetry:
+    reporting_interval: 5s
     logs:
       # `debug` so that DEBUG-level events such as
       # `otlp.exporter.grpc.receive` are captured in addition to the
@@ -48,13 +49,18 @@ engine:
 
   observability:
     pipeline:
+      policies:
+        telemetry:
+          pipeline_metrics: false
+          tokio_metrics: false
+          runtime_metrics: none
       nodes:
         itr:
           type: "urn:otel:receiver:internal_telemetry"
           config:
-            # This job validates internal events only. Keep registry-backed
-            # metrics out of Weaver's event-focused live-check report.
-            signals: [logs]
+            signals: [logs, metrics]
+            metrics:
+              interval: 5s
         otlp_out:
           type: "urn:otel:exporter:otlp_grpc"
           config:
@@ -67,6 +73,11 @@ groups:
   default:
     pipelines:
       main:
+        policies:
+          telemetry:
+            pipeline_metrics: true
+            tokio_metrics: true
+            runtime_metrics: detailed
         nodes:
           otlp_in:
             type: "urn:otel:receiver:otlp"
