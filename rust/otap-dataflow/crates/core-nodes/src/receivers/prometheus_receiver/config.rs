@@ -3,6 +3,8 @@
 
 //! Configuration types for the Prometheus scrape receiver.
 
+use prometheus_expfmt::format::EscapingScheme;
+use prometheus_scrape_manager::scrape::{SchedulingMode, ScrapeConfig};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -28,6 +30,9 @@ const fn default_true() -> bool {
 }
 
 /// Configuration for the Prometheus scrape receiver (`urn:otel:receiver:prometheus`).
+///
+/// Uncompressed scrape response bodies are currently capped at 16 MiB.
+// TODO(bwplotka): #3277 expose max_body_bytes and scrape concurrency options on Config.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -134,6 +139,21 @@ pub(crate) fn normalize_target_url(
     Ok(parsed)
 }
 
+/// Builds the `prometheus-scrape-manager` [`ScrapeConfig`] corresponding to [`Config`].
+pub(crate) fn build_scrape_config(config: &Config, initial_delay: Duration) -> ScrapeConfig {
+    // Keep sequential cycle-tick cadence as the default to preserve immediate scrapes at
+    // `initial_delay` and backwards-compatible receiver behavior until concurrency options are
+    // exposed in `Config`.
+    ScrapeConfig::new(config.job_name.clone())
+        .with_scrape_interval(config.scrape_interval)
+        .with_scrape_timeout(config.scrape_timeout)
+        .with_initial_delay(initial_delay)
+        .with_scheduling(SchedulingMode::sequential())
+        .with_enable_open_metrics(config.enable_open_metrics)
+        .with_escaping_scheme(EscapingScheme::AllowUtf8)
+        .with_max_data_points_per_batch(config.max_data_points_per_batch)
+}
+
 /// Validates a `prometheus_receiver` configuration.
 pub(crate) fn validate_config(config: &Config) -> Result<(), otel_arrow_dfe_config::error::Error> {
     if config.job_name.trim().is_empty() {
@@ -177,5 +197,12 @@ pub(crate) fn validate_config(config: &Config) -> Result<(), otel_arrow_dfe_conf
             });
         }
     }
+    build_scrape_config(config, config.initial_delay)
+        .validate()
+        .map_err(
+            |err| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                error: err.to_string(),
+            },
+        )?;
     Ok(())
 }

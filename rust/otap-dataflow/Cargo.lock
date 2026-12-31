@@ -7990,6 +7990,7 @@ dependencies = [
  "parquet",
  "pretty_assertions",
  "prometheus-expfmt",
+ "prometheus-scrape-manager",
  "prost 0.14.6",
  "prost-types 0.14.6",
  "rand 0.10.4",
@@ -9329,14 +9330,47 @@ dependencies = [
 
 [[package]]
 name = "prometheus-expfmt"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2f02ff140f587ba43154b8e64ff7a8b9cb4ccc22576ae22d78e4f7d99b6e29a"
+checksum = "e5b9b15fcd3a357f977f3a30ed76e6abfc8a8c5e7bb1ba6d0537c15a169bdb9e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-schema",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "prometheus-relabel"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4d1b31d454459a87a54a0c07ae89f761e4a2c6c9f091ccb13c26df4350d2308"
+dependencies = [
+ "md-5 0.11.0",
+ "regex",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "prometheus-scrape-manager"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2cf90929f3505248f914f1b695b18b3200ea11c40690d9ef2c5e7c02b996ca5"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "prometheus-expfmt",
+ "prometheus-relabel",
+ "regex",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]
