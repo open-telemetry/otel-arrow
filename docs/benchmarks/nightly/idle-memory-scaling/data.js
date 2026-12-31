@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798681586426,
+  "lastUpdate": 1798738536282,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Lalit Kumar Bhasin",
-            "username": "lalitb",
-            "email": "lalit_fin@yahoo.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "b163b4888f8faef824a428dae32f4c82c041048b",
-          "message": "[Attributes Processor] Add attribute update action (#3084)\n\n# Change Summary\n\nAdds support for the attributes processor `update` action.\n\n`update` replaces existing attribute values for matching keys without\ninserting missing attributes. This provides the generic primitive needed\nfor redaction-style replacements while preserving existing-only\nsemantics.\n\nThe implementation reuses the existing attribute mutation path and\nhandles transport-optimized attribute batches by materializing\n`parent_id` before value changes that can alter equality runs.\n\n\n## What issue does this PR close?\n\n* Closes #3054 \n\n## How are these changes tested?\n\n - `cargo +1.95 fmt --all`\n  - `cargo +1.95 check -p otap-df-pdata`\n\n## Are there any user-facing changes?\n\nYes. Users can configure a new attributes processor `update` action to\nreplace existing attribute values for matching keys without inserting\nmissing attributes.\n\n```yaml\nprocessors:\n  attributes/update:\n    actions:\n      - action: update\n         key: secret\n         value: \"[MASKED]\"\n```\n\n---------\n\nCo-authored-by: albertlockett <a.lockett@f5.com>",
-          "timestamp": "2026-05-25T20:20:10Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/b163b4888f8faef824a428dae32f4c82c041048b"
-        },
-        "date": 1779761831813,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.12,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.8,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.9971,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 15.45,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=15.9 MiB, error=3.0%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 17.31,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.7 MiB, error=3.4%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 18.79,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.3 MiB, error=2.5%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 20.78,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.5 MiB, error=3.5%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 27.9,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=27.9 MiB, error=0.1%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 40.74,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=40.6 MiB, error=0.2%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 40.19,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.4 MiB, error=0.6%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Pritish Nahar",
+            "username": "pritishnahar95",
+            "email": "pritishnahar@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ce9639da376bb9fcdd98193c88d2c3cf0dad6ea0",
+          "message": "chore(docs): consolidate root TLS docs into the shared TLS doc (#5308)\n\n# Chore Summary\n\nConsolidate the TLS docs into `rust/otap-dataflow/docs/tls.md`, as\n[suggested in\n#5259](https://github.com/open-telemetry/otel-arrow/pull/5259). Remove\n`docs/tls-configuration-guide.md` and `docs/tls-architecture.md`, which\nhad become outdated. For example, they require the removed\n`experimental-tls` feature and say that no exporter can reload\ncertificates.\n\nThe still-useful content moves to `tls.md`: a short architecture\nsection, supported TLS versions, the handshake limit, and\ntroubleshooting steps. The old performance estimates and future ideas\nare not carried over. Documentation only.\n\n## Related issue\n\nFollow-up to #5259. Related to #5250.",
+          "timestamp": "2026-12-31T16:35:08Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/ce9639da376bb9fcdd98193c88d2c3cf0dad6ea0"
+        },
+        "date": 1798738535352,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.7,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.83,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9983,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.71,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.5 MiB, error=1.2%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 14.9,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.4 MiB, error=3.1%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 17.61,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.0 MiB, error=3.3%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 19.91,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.4 MiB, error=2.2%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.2,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.0 MiB, error=0.7%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.29,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.3 MiB, error=0.1%"
           }
         ]
       }
