@@ -609,6 +609,11 @@ pub fn mutate_number_points_with_mode(
         {
             match vk[i] {
                 0 => {
+                    if !old_int.is_some_and(|c| c.is_valid(row)) {
+                        return Err(format!(
+                            "value_kind 0 (int) does not match row {row} value column"
+                        ));
+                    }
                     if let Some(ref mut iv) = new_ints {
                         let v = vb[i] as i64;
                         iv[row] = if use_arrow_sub || mode == ValueApplyMode::Replace {
@@ -619,6 +624,11 @@ pub fn mutate_number_points_with_mode(
                     }
                 }
                 1 => {
+                    if !old_dbl.is_some_and(|c| c.is_valid(row)) {
+                        return Err(format!(
+                            "value_kind 1 (double) does not match row {row} value column"
+                        ));
+                    }
                     if let Some(ref mut dv) = new_dbls {
                         let v = f64::from_bits(vb[i]);
                         dv[row] = if use_arrow_sub || mode == ValueApplyMode::Replace {
@@ -1213,5 +1223,32 @@ mod tests {
         );
         assert!(absent_starts.is_valid(1));
         assert_eq!(absent_starts.value(1), 1_234);
+    }
+
+    /// Scenario: A mutation supplies `value_kind = 1` (double) for rows that only hold valid
+    /// `int_value` entries across all `ValueApplyMode` variants.
+    /// Guarantees: `mutate_number_points_with_mode` returns an error instead of silently zeroing
+    /// or skipping subtraction.
+    #[test]
+    fn mutate_rejects_mismatched_value_kind_for_row_column() {
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            value_kind: Some(vec![1, 1]),
+            value_bits: Some(vec![1.0f64.to_bits(), 2.0f64.to_bits()]),
+            ..Default::default()
+        };
+        for mode in [
+            ValueApplyMode::Replace,
+            ValueApplyMode::SubtractBaseline,
+            ValueApplyMode::SubtractBaselineArrow,
+        ] {
+            let err = mutate_number_points_with_mode(make_two_dp_batch(), &plan, mode, &mut pool)
+                .expect_err("mismatched value_kind must error");
+            assert!(
+                err.contains("does not match row"),
+                "unexpected error for mode={mode:?}: {err}"
+            );
+        }
     }
 }
