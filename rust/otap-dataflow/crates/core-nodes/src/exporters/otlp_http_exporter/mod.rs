@@ -62,6 +62,7 @@ use secrecy::ExposeSecret;
 
 use self::config::Config;
 use self::diagnostics::{NotificationOperation, emit_notification, emit_preparation};
+use self::zstd_encoder::{CompressionError, ZstdEncoder};
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::http::otlp::{
     LOGS_PATH, METRICS_PATH, PROTOBUF_CONTENT_TYPE, RpcStatus, TRACES_PATH,
@@ -75,6 +76,7 @@ use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExt
 mod config;
 mod diagnostics;
 mod metrics;
+mod zstd_encoder;
 
 use self::metrics::{OtlpHttpExporterErrorType, OtlpHttpExporterMetrics};
 
@@ -309,18 +311,12 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
         let encoding_plan =
             effect_handler.resolve_encoding_plan(&PdataEncoding::OTLP, EncodePolicy::default())?;
 
+        use otel_arrow_dfe_otap::compression::CompressionMethod;
+
         let compression = self.config.http.compression();
-        // Buffer to hold compressed bytes. We re-use this scratch space to place
-        // the compressed bytes and then allocate an exact sized Bytes to copy
-        // them into for exporting.
-        //
-        // The rationale is that this buffer will eventually settle on a size
-        // that fits our requests and we won't have to constantly realloc while
-        // compressing. So in theory we always do one alloc + copy.
-        //
-        // We could alternatively create a new buffer every time, but then
-        // we'll do some number of reallocs + copy to find the right final
-        // buffer size.
+        let mut zstd_encoder =
+            (compression == Some(CompressionMethod::Zstd)).then(ZstdEncoder::default);
+        // Reuse scratch capacity, but give each in-flight request its own bytes.
         let mut compressed_buffer: Vec<u8> = Vec::new();
 
         // Consumer-side auth adapter, if a provider is bound. It owns the auth
@@ -502,10 +498,16 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                         match effect_handler
                             .with_encoded(&mut payload, &encoding_plan, |encoded| {
                                 let payload_size = encoded.len();
-                                (
+                                let result = if let Some(encoder) = &mut zstd_encoder {
+                                    compressed_buffer.clear();
+                                    encoder.encode(encoded, &mut compressed_buffer)
+                                } else {
                                     method
                                         .encode(encoded, &mut compressed_buffer)
-                                        .map(|()| Bytes::copy_from_slice(&compressed_buffer)),
+                                        .map_err(CompressionError::from)
+                                };
+                                (
+                                    result.map(|()| Bytes::copy_from_slice(&compressed_buffer)),
                                     payload_size,
                                 )
                             })
@@ -539,10 +541,7 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                     &effect_handler,
                                     &mut self.metrics,
                                     signal_type,
-                                    NackMsg::new_permanent(
-                                        error.to_string(),
-                                        OtapPdata::new(context, payload),
-                                    ),
+                                    compression_nack(error, OtapPdata::new(context, payload)),
                                 )
                                 .await;
                                 continue;
@@ -1140,6 +1139,13 @@ async fn notify_nack_with_diagnostics(
             signal_type,
             NotificationOperation::Nack,
         );
+    }
+}
+
+fn compression_nack(error: CompressionError, pdata: OtapPdata) -> NackMsg<OtapPdata> {
+    match error {
+        CompressionError::ContextAllocation(_) => NackMsg::new(error.to_string(), pdata),
+        CompressionError::Encode(_) => NackMsg::new_permanent(error.to_string(), pdata),
     }
 }
 
