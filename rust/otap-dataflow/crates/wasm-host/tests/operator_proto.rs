@@ -48,6 +48,9 @@ const CUM: AggregationTemporality = AggregationTemporality::Cumulative;
 fn guest_target_dir(toolchain: &str, crate_dir: &std::path::Path) -> PathBuf {
     let out = Command::new("rustup")
         .current_dir(crate_dir)
+        // Clear host coverage `CARGO_TARGET_DIR` overrides so artifact lookup
+        // matches the uninstrumented guest build location.
+        .env_remove("CARGO_TARGET_DIR")
         .args([
             "run",
             toolchain,
@@ -82,8 +85,9 @@ fn build_wasip2_guest(env_var: &str, plugin_dir: &str, artifact_name: &str) -> P
     let toolchain = std::env::var("WASIP2_TOOLCHAIN").unwrap_or_else(|_| "stable".into());
     let status = Command::new("rustup")
         .current_dir(&crate_dir)
-        // Host coverage flags and wrappers must not instrument the WASM
-        // guest, whose target does not provide the profiler runtime.
+        // Host coverage flags, target-dir overrides, and wrappers must not
+        // instrument or relocate the WASM guest build away from CI prebuilds.
+        .env_remove("CARGO_TARGET_DIR")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
@@ -93,6 +97,7 @@ fn build_wasip2_guest(env_var: &str, plugin_dir: &str, artifact_name: &str) -> P
             &toolchain,
             "cargo",
             "build",
+            "--locked",
             "--release",
             "--target",
             "wasm32-wasip2",
