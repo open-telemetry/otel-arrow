@@ -1,0 +1,5 @@
+change_type: enhancement
+component: engine
+note: "Bound InboxCore shutdown progress under sustained periodic timer/control traffic while preserving Ack/Nack ordering."
+issues: [5271]
+subtext: "Skips stale TimerTick/CollectTelemetry controls once pdata is closed and empty, latches Shutdown queued behind periodic controls, and caps closed-pdata non-routine draining to 1s."
