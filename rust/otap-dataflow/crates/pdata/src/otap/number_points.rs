@@ -451,6 +451,11 @@ pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
         let Some(rb) = records.get(pt) else {
             continue;
         };
+        // Empty batches carry no encoded IDs, and `materialize_parent_ids_by_columns`
+        // returns early on 0-row exemplar batches without stamping `PLAIN` metadata.
+        if rb.num_rows() == 0 {
+            continue;
+        }
         let schema = rb.schema_ref();
         for name in [consts::ID, consts::PARENT_ID] {
             if let Ok(idx) = schema.index_of(name)
@@ -524,8 +529,12 @@ pub fn select_number_points<'a>(
     scratch: &mut NumberPointScratch,
 ) -> Result<NumberPointSelection<'a>, PdataError> {
     validate_selection_masks(records, metric_mask, dp_mask)?;
-    let has_both = records.get(ArrowPayloadType::UnivariateMetrics).is_some()
-        && records.get(ArrowPayloadType::NumberDataPoints).is_some();
+    let has_both = records
+        .get(ArrowPayloadType::UnivariateMetrics)
+        .is_some_and(|rb| rb.num_rows() > 0)
+        && records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .is_some_and(|rb| rb.num_rows() > 0);
     let trivially_empty = !has_both
         || metric_mask.is_some_and(|m| m.true_count() == 0)
         || dp_mask.is_some_and(|m| m.true_count() == 0);
@@ -556,7 +565,9 @@ pub fn select_number_points_plain<'a>(
     let Some(dp_rb) = dp_rb else {
         return Ok(NumberPointSelection::empty(records, None));
     };
-    if metric_mask.is_some_and(|m| m.true_count() == 0)
+    if metrics_rb.num_rows() == 0
+        || dp_rb.num_rows() == 0
+        || metric_mask.is_some_and(|m| m.true_count() == 0)
         || dp_mask.is_some_and(|m| m.true_count() == 0)
     {
         return Ok(NumberPointSelection::empty(records, Some(dp_rb)));
@@ -2017,5 +2028,60 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Scenario: A transport-encoded batch includes a 0-row `NumberDpExemplars` table without
+    /// `PLAIN` metadata, and another transport-encoded batch has a 0-row `NumberDataPoints`
+    /// table.
+    /// Guarantees: Empty batches are skipped by `all_number_point_ids_plain` so
+    /// `select_number_points` succeeds after decoding 0-row exemplars, and 0-row datapoint
+    /// batches return an empty selection without decoding or failing closed.
+    #[test]
+    fn empty_batches_do_not_block_plain_check_or_selection() {
+        let mut records = make_two_dp_batch();
+        let empty_ex_schema = Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt32, false),
+            Field::new(consts::ID, DataType::UInt32, true),
+            Field::new(consts::TIME_UNIX_NANO, timestamp_nanosecond_type(), false),
+        ]));
+        let empty_ex = RecordBatch::new_empty(empty_ex_schema);
+        records
+            .set(ArrowPayloadType::NumberDpExemplars, empty_ex)
+            .expect("set empty exemplars");
+        records
+            .encode_transport_optimized()
+            .expect("transport encode");
+        strip_encoding_metadata(&mut records);
+
+        let mut scratch = NumberPointScratch::default();
+        let sel = select_number_points(&mut records, None, None, &mut scratch)
+            .expect("select succeeds with 0-row exemplars");
+        assert_eq!(sel.selected_count(), 2);
+        assert!(all_number_point_ids_plain(sel.records()));
+
+        // A 0-row NumberDataPoints batch short-circuits before plain-ID validation/decoding.
+        let mut empty_dp_records = make_two_dp_batch();
+        let empty_dp = RecordBatch::new_empty(
+            empty_dp_records
+                .get(ArrowPayloadType::NumberDataPoints)
+                .expect("dp")
+                .schema(),
+        );
+        empty_dp_records
+            .set(ArrowPayloadType::NumberDataPoints, empty_dp)
+            .expect("set empty dp");
+        empty_dp_records
+            .encode_transport_optimized()
+            .expect("encode");
+        strip_encoding_metadata(&mut empty_dp_records);
+        assert!(!all_number_point_ids_plain(&empty_dp_records));
+
+        let plain_empty = select_number_points_plain(&empty_dp_records, None, None, &mut scratch)
+            .expect("plain empty select");
+        assert!(plain_empty.is_empty());
+        let decoded_empty = select_number_points(&mut empty_dp_records, None, None, &mut scratch)
+            .expect("lazy empty select");
+        assert!(decoded_empty.is_empty());
+        assert!(!all_number_point_ids_plain(decoded_empty.records()));
     }
 }
