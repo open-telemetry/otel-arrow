@@ -23,6 +23,10 @@ pub mod delivery;
 /// Bounded, namespace-complete opaque bookmark candidates.
 pub mod bookmark;
 
+/// Validation of source-side subscription termination notices.
+pub mod termination;
+use termination::TerminationStatus;
+
 const ENUMERATION: &str = "http://schemas.xmlsoap.org/ws/2004/09/enumeration";
 const EVENTING: &str = "http://schemas.xmlsoap.org/ws/2004/08/eventing";
 const WSMAN: &str = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd";
@@ -74,7 +78,7 @@ impl Action {
 /// the subscription Identifier. [`Self::event_batch`] checks event wrappers;
 /// the event module validates and maps their inner XML. Bookmark extraction
 /// never commits progress. The delivery coordinator handles downstream acceptance;
-/// termination-status validation remains deferred.
+/// termination notices are validated but never change delivery progress.
 pub struct Request<'envelope, 'input> {
     envelope: &'envelope Envelope<'input>,
     action: Action,
@@ -82,6 +86,7 @@ pub struct Request<'envelope, 'input> {
     identifier: Option<String>,
     ack_requested: bool,
     max_response_bytes: usize,
+    termination_status: Option<TerminationStatus>,
 }
 
 impl<'input> Envelope<'input> {
@@ -124,6 +129,7 @@ impl<'input> Envelope<'input> {
             return Err(Error::UnsupportedAction);
         }
         let body = self.body();
+        let mut termination_status = None;
         let mut elements = body.children().filter(Node::is_element);
         if action == Action::End {
             if elements.next().is_some() {
@@ -147,6 +153,8 @@ impl<'input> Envelope<'input> {
                 require_empty(payload)?;
             } else if action == Action::Enumerate {
                 validate_enumeration(payload)?;
+            } else if action == Action::SubscriptionEnd {
+                termination_status = Some(termination::validate(payload)?);
             }
         }
         let header = self
@@ -245,6 +253,7 @@ impl<'input> Envelope<'input> {
             identifier,
             ack_requested: ack.is_some(),
             max_response_bytes,
+            termination_status,
         })
     }
 }
@@ -304,6 +313,12 @@ impl Request<'_, '_> {
         self.action
     }
 
+    /// Return the validated termination classification without retaining source-provided text.
+    #[must_use]
+    pub fn termination_status(&self) -> Option<TerminationStatus> {
+        self.termination_status
+    }
+
     /// Return the subscription reference property, independent of the URL version.
     #[must_use]
     pub fn identifier(&self) -> Option<&str> {
@@ -331,8 +346,8 @@ impl Request<'_, '_> {
     /// Encode an Ack, which must not be sent until the caller has accepted the request.
     ///
     /// Events require whole-batch downstream Ack and bookmark commit first.
-    /// SubscriptionEnd requires termination-body validation first. This utility
-    /// does neither; bytes may be prepared early to check serialization limits,
+    /// SubscriptionEnd bodies are validated by [`Envelope::request`]. This utility
+    /// does not accept deliveries; bytes may be prepared early to check serialization limits,
     /// but must never signal success on enqueue.
     /// The caller supplies a fresh response UUID and uses [`SOAP_CONTENT_TYPE`].
     ///
@@ -348,7 +363,13 @@ impl Request<'_, '_> {
         {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(response_id, false, None)
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
+            response_id,
+            false,
+            None,
+        )
     }
 
     /// Encode an empty, completed optimized enumeration without advertising event delivery.
@@ -360,14 +381,21 @@ impl Request<'_, '_> {
         if self.action != Action::Enumerate {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(response_id, true, None)
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
+            response_id,
+            true,
+            None,
+        )
     }
 
     /// Encode the configured subscription for an authenticated, authorized source.
     ///
     /// The caller supplies the verified client's issuer thumbprint and a fresh
-    /// nested Subscribe message ID. This is serialization only; HTTP serving,
-    /// delivery acceptance, and committed-bookmark integration remain deferred.
+    /// nested Subscribe message ID, and only this source's committed bookmark.
+    /// A bookmark overrides initial-read policy, without changing subscription
+    /// identity or version. This is serialization only, not delivery acceptance.
     ///
     /// # Errors
     ///
@@ -378,31 +406,33 @@ impl Request<'_, '_> {
         advertisement: &Advertisement,
         issuer_thumbprint: &[u8; 20],
         subscribe_id: Uuid,
+        bookmark: Option<&bookmark::Bookmark>,
     ) -> Result<Vec<u8>, Error> {
         if self.action != Action::Enumerate {
             return Err(Error::UnsupportedAction);
         }
-        self.encode_response(
+        Self::encode_response(
+            self.message_id(),
+            self.max_response_bytes,
             response_id,
             true,
-            Some((advertisement, issuer_thumbprint, subscribe_id)),
+            Some((advertisement, issuer_thumbprint, subscribe_id, bookmark)),
         )
     }
 
     fn encode_response(
-        &self,
+        message_id: &str,
+        max_response_bytes: usize,
         response_id: Uuid,
         enumeration: bool,
-        subscription: Option<(&Advertisement, &[u8; 20], Uuid)>,
+        subscription: Option<(&Advertisement, &[u8; 20], Uuid, Option<&bookmark::Bookmark>)>,
     ) -> Result<Vec<u8>, Error> {
         // UTF-8 needs at most three bytes per UTF-16 code unit, which is two
         // bytes on the wire. Bound the intermediate representation to 1.5x
         // the response byte limit, then check the exact wire size.
         let mut writer = Writer::new(BoundedXml {
             bytes: Vec::new(),
-            limit: self
-                .max_response_bytes
-                .saturating_add(self.max_response_bytes / 2),
+            limit: max_response_bytes.saturating_add(max_response_bytes / 2),
         });
         let result = (|| -> io::Result<()> {
             let mut envelope = BytesStart::new("s:Envelope");
@@ -417,7 +447,7 @@ impl Request<'_, '_> {
                 ),
                 ("a:MessageID", &format!("uuid:{response_id}")),
                 ("a:To", ANONYMOUS),
-                ("a:RelatesTo", self.message_id()),
+                ("a:RelatesTo", message_id),
             ] {
                 writer.write_event(Event::Start(BytesStart::new(name)))?;
                 write_escaped_text(writer.get_mut(), value)?;
@@ -431,9 +461,9 @@ impl Request<'_, '_> {
                 response.push_attribute(("xmlns:w", WSMAN));
                 writer.write_event(Event::Start(response))?;
                 writer.write_event(Event::Empty(BytesStart::new("n:EnumerationContext")))?;
-                if let Some((advertisement, thumbprint, subscribe_id)) = subscription {
+                if let Some((advertisement, thumbprint, subscribe_id, bookmark)) = subscription {
                     writer.write_event(Event::Start(BytesStart::new("w:Items")))?;
-                    advertisement.write(&mut writer, thumbprint, subscribe_id)?;
+                    advertisement.write(&mut writer, thumbprint, subscribe_id, bookmark)?;
                     writer.write_event(Event::End(BytesEnd::new("w:Items")))?;
                 } else {
                     writer.write_event(Event::Empty(BytesStart::new("w:Items")))?;
@@ -462,7 +492,7 @@ impl Request<'_, '_> {
             .checked_mul(2)
             .and_then(|size| size.checked_add(2))
             .ok_or(Error::TooLarge)?;
-        if size > self.max_response_bytes {
+        if size > max_response_bytes {
             return Err(Error::TooLarge);
         }
         let mut body = Vec::with_capacity(size);
@@ -576,6 +606,7 @@ mod tests {
     const DELIVERY_HEADERS: &str =
         "<e:Identifier>reference-property</e:Identifier><w:AckRequested/>";
     const OPTIMIZED_ENUMERATE: &str = "<n:Enumerate><w:OptimizeEnumeration/></n:Enumerate>";
+    const TERMINATION: &str = "<e:SubscriptionEnd><e:SubscriptionManager><a:Address>https://source.example/wsman</a:Address><a:ReferenceProperties><e:Identifier>source-owned-id</e:Identifier></a:ReferenceProperties></e:SubscriptionManager><e:Status>http://schemas.xmlsoap.org/ws/2004/08/eventing/SourceShuttingDown</e:Status></e:SubscriptionEnd>";
 
     fn request_xml(action: Action, body: &str, headers: &str) -> String {
         format!(
@@ -616,7 +647,7 @@ mod tests {
             ),
             (
                 Action::SubscriptionEnd,
-                "<e:SubscriptionEnd/>",
+                TERMINATION,
                 DELIVERY_HEADERS.into(),
             ),
         ] {
@@ -643,6 +674,77 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Scenario: termination notices contain standard or extension statuses and localized reasons.
+    /// Guarantees: validated notices can be acknowledged without confusing source and collector identifiers.
+    #[test]
+    fn validates_termination_notices() {
+        for (status, expected) in [
+            (
+                "http://schemas.xmlsoap.org/ws/2004/08/eventing/SourceShuttingDown",
+                TerminationStatus::SourceShuttingDown,
+            ),
+            (
+                "http://schemas.xmlsoap.org/ws/2004/08/eventing/SourceCancelling",
+                TerminationStatus::SourceCancelling,
+            ),
+            (
+                "http://schemas.xmlsoap.org/ws/2004/08/eventing/DeliveryFailure",
+                TerminationStatus::DeliveryFailure,
+            ),
+            ("urn:example:terminated", TerminationStatus::Other),
+        ] {
+            let body = TERMINATION.replace(
+                "http://schemas.xmlsoap.org/ws/2004/08/eventing/SourceShuttingDown", status
+            ).replace("</e:SubscriptionEnd>",
+                "<e:Reason xml:lang=\"en-US\">Stopped &amp; restarted</e:Reason><e:Reason xml:lang=\"de\"/><x:Detail xmlns:x=\"urn:example\"/></e:SubscriptionEnd>");
+            let xml = request_xml(Action::SubscriptionEnd, &body, DELIVERY_HEADERS);
+            let envelope = parse_envelope(&xml);
+            let request = envelope
+                .request(&Route::Delivery { version: "v" }, 4096)
+                .unwrap();
+            assert_eq!(request.termination_status(), Some(expected));
+            assert!(request.encode_ack(Uuid::nil()).is_ok());
+        }
+    }
+
+    /// Scenario: termination fields are missing, duplicated, unqualified, nested, or malformed.
+    /// Guarantees: invalid notices fail request validation before any acknowledgement is encoded.
+    #[test]
+    fn rejects_malformed_termination() {
+        for (from, to) in [
+            (TERMINATION, "<e:SubscriptionEnd/>"),
+            ("<e:Status>", "<e:Status/><e:Status>"),
+            ("<a:Address>", "<a:Address/><a:Address>"),
+            ("https://source.example/wsman", "<a:Nested/>"),
+            ("https://source.example/wsman", "not a URI"),
+            (
+                "SourceShuttingDown</e:Status>",
+                "Source ShuttingDown</e:Status>",
+            ),
+            ("<e:Status>", "<Status>"),
+            ("</e:Status>", "</Status>"),
+            ("<e:SubscriptionEnd>", "<e:SubscriptionEnd>unexpected"),
+            (
+                "</e:SubscriptionEnd>",
+                "<e:Reason><e:Nested/></e:Reason></e:SubscriptionEnd>",
+            ),
+            ("</e:SubscriptionEnd>", "<e:Unknown/></e:SubscriptionEnd>"),
+            ("</e:SubscriptionEnd>", "<Unknown/></e:SubscriptionEnd>"),
+        ] {
+            let body = TERMINATION.replace(from, to);
+            let xml = request_xml(Action::SubscriptionEnd, &body, DELIVERY_HEADERS);
+            let result = Envelope::parse(&xml, 16384, 128);
+            assert!(
+                result.is_err()
+                    || result
+                        .unwrap()
+                        .request(&Route::Delivery { version: "v" }, 4096)
+                        .is_err(),
+                "accepted {body}"
+            );
         }
     }
 
@@ -923,7 +1025,7 @@ mod tests {
             ),
             (
                 Action::SubscriptionEnd,
-                "<e:SubscriptionEnd/>",
+                TERMINATION,
                 DELIVERY_HEADERS.into(),
                 Route::Delivery { version: "v" },
             ),
