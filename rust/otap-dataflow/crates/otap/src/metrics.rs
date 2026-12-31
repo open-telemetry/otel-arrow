@@ -999,6 +999,10 @@ impl ExporterMetrics {
 }
 
 impl ExporterAttempt {
+    pub(crate) const fn signal(&self) -> SignalType {
+        self.signal
+    }
+
     /// Classifies and returns an error from the attempt closure as failed.
     ///
     /// Records no `error.type`. Prefer [`Self::error`] when the failure maps

@@ -8192,6 +8192,7 @@ dependencies = [
  "otel-arrow-dfe-test-net",
  "otel-arrow-dfe-test-tls-certs",
  "parking_lot 0.13.0",
+ "pin-project-lite",
  "pretty_assertions",
  "prost 0.14.6",
  "prost-types 0.14.6",

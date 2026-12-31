@@ -1,0 +1,4 @@
+change_type: bug_fix
+component: pipeline
+note: OTLP HTTP and gRPC exporters now stop waiting for outstanding requests at the shutdown deadline and report unfinished exports as timeouts.
+issues: [2099]

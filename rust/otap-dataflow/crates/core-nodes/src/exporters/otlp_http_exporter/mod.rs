@@ -30,6 +30,7 @@ use linkme::distributed_slice;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_config::error::Error as ConfigError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
+use otel_arrow_dfe_engine::clock;
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
@@ -68,8 +69,8 @@ use otel_arrow_dfe_otap::http::otlp::{
 };
 use otel_arrow_dfe_otap::http::settings::{HttpClientError, HttpClientSettings};
 use otel_arrow_dfe_otap::http_client_auth::*;
-use otel_arrow_dfe_otap::metrics::CompletedExporterAttempt;
-use otel_arrow_dfe_otap::otlp::exporter::InFlightExports;
+use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt};
+use otel_arrow_dfe_otap::otlp::exporter::{InFlightExport, InFlightExports};
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 
 mod config;
@@ -350,10 +351,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
             // dropping) is always correct here.
             let auth_ready = auth.as_ref().is_none_or(|a| a.is_ready());
             self.metrics.record_auth_readiness(auth_ready);
-            let accepting_pdata = auth_ready && inflight_exports.len() < max_in_flight;
+            let full = inflight_exports.len() >= max_in_flight;
 
             // Instant at which a currently-usable auth crosses the usability
-            // margin. Used to wake the loop so `accepting_pdata` re-evaluates
+            // margin. Used to wake the loop so `auth_ready` re-evaluates
             // (and gates) before a near-expiry batch is admitted, since the recv
             // arm below may already be parked when the margin is reached.
             let auth_margin_deadline = auth.as_ref().and_then(|a| a.refresh_deadline());
@@ -410,9 +411,15 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     continue;
                 }
 
-                // Inbound message. Control always flows; pdata is admitted only
-                // when `accepting_pdata` (and force-drained during shutdown).
-                msg = msg_chan.recv_when(accepting_pdata) => {
+                // Observe shutdown even at capacity. Force-drained batches
+                // must wait for a slot before using the current auth header.
+                msg = async {
+                    if full {
+                        msg_chan.recv_while_full().await
+                    } else {
+                        msg_chan.recv_when(auth_ready).await
+                    }
+                } => {
                     let msg = msg?;
                     otel_debug!("otlp.exporter.http.receive");
                     msg
@@ -422,8 +429,8 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
             match msg {
                 Message::Control(NodeControlMsg::Shutdown { deadline, reason }) => {
                     otel_info!("otlp.exporter.http.shutdown", reason = reason);
-                    while !inflight_exports.is_empty() {
-                        if let Some(completed) = inflight_exports.next_completion().await {
+                    let drain = async {
+                        while let Some(completed) = inflight_exports.next_completion().await {
                             let rejected_generation = finalize_completed_export(
                                 completed,
                                 &effect_handler,
@@ -434,6 +441,13 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                             // force-drained request cannot reuse the rejected auth.
                             apply_auth_rejection(&mut auth, rejected_generation);
                         }
+                    };
+                    if clock::timeout_at(deadline, drain).await.is_err() {
+                        inflight_exports.fail_pending(|signal, failure| {
+                            let _ = self.metrics.boundary.record(failure);
+                            self.metrics
+                                .record_failure(signal, OtlpHttpExporterErrorType::Timeout);
+                        });
                     }
                     return Ok(TerminalState::new(
                         deadline,
@@ -450,7 +464,7 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     let (context, mut payload) = pdata.into_parts();
 
                     // We normally only reach here with a usable auth, since intake
-                    // is gated on `accepting_pdata`. The exception is shutdown, which
+                    // is gated on `auth_ready`. The exception is shutdown, which
                     // force-drains buffered pdata even while auth was pending: with no
                     // usable auth we cannot send, so NACK it as retryable -- an auth
                     // may yet arrive, so nothing is dropped.
@@ -637,91 +651,64 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
 
                     let max_response_body_len = self.config.max_response_body_length;
 
-                    // Enforce the in-flight cap on the send path too. Normal
-                    // intake is gated by `accepting_pdata`, but shutdown
-                    // force-drains buffered pdata past that gate, so bound
-                    // concurrency here as well by draining a completion first.
-                    while inflight_exports.len() >= max_in_flight {
-                        match inflight_exports.next_completion().await {
-                            Some(completed) => {
-                                let rejected_generation = finalize_completed_export(
-                                    completed,
-                                    &effect_handler,
-                                    &mut self.metrics,
-                                )
-                                .await;
-                                // Honor a 401 here too, so the next force-drained
-                                // request does not reuse the rejected auth.
-                                apply_auth_rejection(&mut auth, rejected_generation);
-                            }
-                            None => break,
-                        }
-                    }
-
                     let client = client_pool.get_client();
-                    inflight_exports.push(async move {
+                    attempt.set_payload_size_with(|| payload_size);
+                    inflight_exports.push(InFlightExport::new(attempt, async move {
                         let diagnostic_started_at = Instant::now();
-                        let attempt = attempt
-                            .run(async |attempt| {
-                                attempt.set_payload_size_with(|| payload_size);
-                                let result = query_result_to_service_response(
-                                    &signal_type,
-                                    max_response_body_len,
-                                    {
-                                        let mut req = client.post(endpoint.as_str()).body(body);
-                                        if let Some(auth) = auth_header {
-                                            // A per-request header takes precedence over the
-                                            // client's default headers, so the refreshed bearer
-                                            // auth overrides any statically configured
-                                            // `authorization` credential.
-                                            req = req.header(auth.0, auth.1);
-                                        }
-                                        if let Some(method) = compression {
-                                            req = req.header(
-                                                http::header::CONTENT_ENCODING,
-                                                method.as_http_content_encoding(),
-                                            );
-                                        }
-                                        req.send().await
-                                    },
-                                )
-                                .await;
-                                match result {
-                                    Ok(service_response) => {
-                                        match service_response.partial_success {
-                                            Some(partial_success)
-                                                if partial_success.rejected == 0 =>
-                                            {
-                                                otel_debug!(
-                                                    "otlp.exporter.http.zero_partial_rejected",
-                                                    details = partial_success.error_message
-                                                );
-                                                Ok(())
-                                            }
-                                            Some(partial_success) => Err(attempt.refused(
-                                                ServiceRequestError::PartialRejection {
-                                                    rejected: partial_success.rejected,
-                                                    error_message: partial_success.error_message,
-                                                },
-                                            )),
-                                            None => Ok(()),
-                                        }
-                                    }
-                                    Err(error) if error.error_type().is_refusal() => {
-                                        Err(attempt.refused(error))
-                                    }
-                                    Err(error) => Err(attempt.failed(error)),
+                        let result = query_result_to_service_response(
+                            &signal_type,
+                            max_response_body_len,
+                            {
+                                let mut req = client.post(endpoint.as_str()).body(body);
+                                if let Some(auth) = auth_header {
+                                    // A per-request header takes precedence over the
+                                    // client's default headers, so the refreshed bearer
+                                    // auth overrides any statically configured
+                                    // `authorization` credential.
+                                    req = req.header(auth.0, auth.1);
                                 }
-                            })
-                            .await;
-                        CompletedExport {
-                            diagnostic_started_at,
-                            attempt,
-                            delivery,
-                            signal_type,
-                            auth_generation,
+                                if let Some(method) = compression {
+                                    req = req.header(
+                                        http::header::CONTENT_ENCODING,
+                                        method.as_http_content_encoding(),
+                                    );
+                                }
+                                req.send().await
+                            },
+                        )
+                        .await;
+                        move |attempt: ExporterAttempt| {
+                            let result = match result {
+                                Ok(service_response) => match service_response.partial_success {
+                                    Some(partial_success) if partial_success.rejected == 0 => {
+                                        otel_debug!(
+                                            "otlp.exporter.http.zero_partial_rejected",
+                                            details = partial_success.error_message
+                                        );
+                                        Ok(())
+                                    }
+                                    Some(partial_success) => Err(attempt.refused(
+                                        ServiceRequestError::PartialRejection {
+                                            rejected: partial_success.rejected,
+                                            error_message: partial_success.error_message,
+                                        },
+                                    )),
+                                    None => Ok(()),
+                                },
+                                Err(error) if error.error_type().is_refusal() => {
+                                    Err(attempt.refused(error))
+                                }
+                                Err(error) => Err(attempt.failed(error)),
+                            };
+                            CompletedExport {
+                                diagnostic_started_at,
+                                attempt: attempt.complete(result),
+                                delivery,
+                                signal_type,
+                                auth_generation,
+                            }
                         }
-                    })
+                    }));
                 }
                 _ => {
                     // ignore unhandled messages

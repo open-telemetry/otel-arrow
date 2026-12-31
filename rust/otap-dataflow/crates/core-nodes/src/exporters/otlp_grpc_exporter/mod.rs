@@ -25,6 +25,7 @@ use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_config::tls::TlsReloadPolicy;
 use otel_arrow_dfe_engine::ConsumerEffectHandlerExtension;
 use otel_arrow_dfe_engine::ExporterFactory;
+use otel_arrow_dfe_engine::clock;
 use otel_arrow_dfe_engine::config::ExporterConfig;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_engine::control::{AckMsg, NackMsg, NodeControlMsg};
@@ -43,7 +44,7 @@ use otel_arrow_dfe_otap::grpc::otlp::client::{
 };
 use otel_arrow_dfe_otap::grpc::settings::{GrpcClientSettings, GrpcEndpointError};
 use otel_arrow_dfe_otap::metrics::{CompletedExporterAttempt, ExporterAttempt};
-use otel_arrow_dfe_otap::otlp::exporter::{InFlightExports, default_max_in_flight};
+use otel_arrow_dfe_otap::otlp::exporter::{InFlightExport, InFlightExports, default_max_in_flight};
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 #[cfg(test)]
 use otel_arrow_dfe_pdata::OtlpProtoBytes;
@@ -273,7 +274,7 @@ impl LocalTlsReloadTask {
 
     async fn stop(&mut self) {
         self.cancel.cancel();
-        if let Some(handle) = self.handle.take()
+        if let Some(handle) = self.handle.as_mut()
             && let Err(error) = handle.await
             && !error.is_cancelled()
         {
@@ -283,6 +284,9 @@ impl LocalTlsReloadTask {
                 message = "TLS reload task failed during shutdown"
             );
         }
+        // Keep the handle until the join finishes so Drop can still abort
+        // the task if the shutdown deadline interrupts this wait.
+        self.handle = None;
     }
 }
 
@@ -544,18 +548,6 @@ impl Exporter<OtapPdata> for OTLPExporter {
         // event, a completion, or the next message, 3) dispatch work while
         // respecting the in-flight budget.
         loop {
-            // Backpressure guard: when full and a message is parked, only drain completions.
-            if inflight_exports.len() >= max_in_flight && pending_msg.is_some() {
-                if let Some(completed) = inflight_exports.next_completion().await {
-                    let (client, rejected_generation) =
-                        finalize_completed_export(completed, &effect_handler, &mut self.metrics)
-                            .await;
-                    apply_auth_rejection(&mut auth, rejected_generation);
-                    grpc_clients.release(client);
-                }
-                continue;
-            }
-
             // Opportunistically drain completions before we park on a recv.
             while let Some(completed) = inflight_exports.next_completion().now_or_never().flatten()
             {
@@ -590,8 +582,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
             }
 
             // Apply ready TLS/auth updates and completions before dispatching a
-            // parked batch. The capacity guard above also protects shutdown
-            // draining, when recv_when(false) can still yield buffered pdata.
+            // parked batch. Keep reading control even when the parked slot
+            // and all RPC slots are occupied so shutdown can set a deadline.
+            let full = inflight_exports.len() >= max_in_flight;
+            let parked = pending_msg.is_some();
             let msg = tokio::select! {
                     biased;
 
@@ -676,13 +670,19 @@ impl Exporter<OtapPdata> for OTLPExporter {
                     // A batch stays parked while auth is unusable. Shutdown
                     // force-drains and Nacks it if auth never becomes ready.
                     pdata = async { pending_msg.take().expect("parked batch") },
-                        if accepting_pdata && pending_msg.is_some() => {
+                        if !full && accepting_pdata && parked => {
                         Message::PData(pdata)
                     }
 
                     // Inbound message. Control always flows; pdata is admitted only
                     // when `accepting_pdata` (and force-drained during shutdown).
-                    msg = msg_chan.recv_when(accepting_pdata) => {
+                    msg = async {
+                        if full && parked {
+                            msg_chan.recv_while_full().await
+                        } else {
+                            msg_chan.recv_when(accepting_pdata).await
+                        }
+                    } => {
                         let msg = msg?;
                         otel_debug!("otlp.exporter.grpc.receive");
                         msg
@@ -692,31 +692,40 @@ impl Exporter<OtapPdata> for OTLPExporter {
             match msg {
                 Message::Control(NodeControlMsg::Shutdown { deadline, .. }) => {
                     otel_info!("otlp.exporter.grpc.shutdown");
-                    if let Some(task) = tls_reload_task.as_mut() {
-                        task.stop().await;
-                    }
-                    // A batch can only still be parked here because the auth gate
-                    // was shut when it last came up for dispatch: un-parking is
-                    // gated on `accepting_pdata`, and every other `select!` arm
-                    // loops rather than falling through to this match, so reaching
-                    // Shutdown with a parked batch implies a provider is bound and
-                    // its auth is still unusable. Shutdown cannot wait for a
-                    // refresh, so NACK it as retryable -- the same policy the
-                    // force-drained batches get below. Without this the parked batch
-                    // would be dropped silently.
-                    if let Some(pdata) = pending_msg.take() {
-                        debug_assert!(
-                            auth.as_ref().is_some_and(|a| !a.is_ready()),
-                            "a batch stays parked only while a bound auth is unusable"
-                        );
-                        let reason = auth
-                            .as_ref()
-                            .map_or("no usable auth", |a| a.not_ready_reason());
-                        nack_without_usable_auth(pdata, reason, &effect_handler, &mut self.metrics)
-                            .await;
-                    }
-                    while !inflight_exports.is_empty() {
-                        if let Some(completed) = inflight_exports.next_completion().await {
+                    let stop_tls = async {
+                        if let Some(task) = tls_reload_task.as_mut() {
+                            task.stop().await;
+                        }
+                    };
+                    let drain = async {
+                        // A parked batch can outlive its capacity wait only at the
+                        // deadline. Otherwise it is blocked by unavailable auth.
+                        if let Some(mut pdata) = pending_msg.take() {
+                            if full {
+                                let signal = pdata.signal_type();
+                                let mut attempt = self.metrics.boundary.attempt(signal);
+                                attempt.set_item_count_with(|| pdata.num_items() as u64);
+                                let failure = attempt.failed(());
+                                let _ = self
+                                    .metrics
+                                    .boundary
+                                    .record(attempt.complete::<(), _>(Err(failure)));
+                                self.metrics
+                                    .record_failure(signal, OtlpGrpcExporterErrorType::Timeout);
+                            } else {
+                                let reason = auth
+                                    .as_ref()
+                                    .map_or("no usable auth", |a| a.not_ready_reason());
+                                nack_without_usable_auth(
+                                    pdata,
+                                    reason,
+                                    &effect_handler,
+                                    &mut self.metrics,
+                                )
+                                .await;
+                            }
+                        }
+                        while let Some(completed) = inflight_exports.next_completion().await {
                             let (client, rejected_generation) = finalize_completed_export(
                                 completed,
                                 &effect_handler,
@@ -728,6 +737,14 @@ impl Exporter<OtapPdata> for OTLPExporter {
                             apply_auth_rejection(&mut auth, rejected_generation);
                             grpc_clients.release(client);
                         }
+                    };
+                    let shutdown = async { tokio::join!(drain, stop_tls) };
+                    if clock::timeout_at(deadline, shutdown).await.is_err() {
+                        inflight_exports.fail_pending(|signal, failure| {
+                            let _ = self.metrics.boundary.record(failure);
+                            self.metrics
+                                .record_failure(signal, OtlpGrpcExporterErrorType::Timeout);
+                        });
                     }
                     return Ok(TerminalState::new(
                         deadline,
@@ -741,9 +758,7 @@ impl Exporter<OtapPdata> for OTLPExporter {
                 }
                 Message::PData(mut pdata) => {
                     if inflight_exports.len() >= max_in_flight {
-                        // The guard at the top of the loop stops receiving while a
-                        // batch is parked and the budget is full, so parking here
-                        // can never overwrite (and lose) an earlier batch.
+                        // A full exporter with a parked batch accepts only control.
                         debug_assert!(
                             pending_msg.is_none(),
                             "a parked batch must be dispatched before another is parked"
@@ -1273,12 +1288,12 @@ fn append_propagated_grpc_header(
 fn make_export_future(
     prepared: EncodedExport,
     client: PooledSignalClient,
-) -> impl Future<Output = CompletedExport> {
+) -> InFlightExport<impl Future<Output = impl FnOnce(ExporterAttempt) -> CompletedExport>> {
     let EncodedExport {
         bytes,
         delivery,
         signal_type,
-        attempt,
+        mut attempt,
         metadata: RequestMetadata {
             metadata,
             auth_generation,
@@ -1293,65 +1308,63 @@ fn make_export_future(
     let payload_size = request.get_ref().len();
     let PooledSignalClient { generation, client } = client;
 
-    async move {
-        let completed = attempt
-            .run(async |attempt| {
-                attempt.set_payload_size_with(|| payload_size);
-                let result = match client {
-                    SignalClient::Logs(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Logs(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Logs(client),
-                            },
-                        )),
+    attempt.set_payload_size_with(|| payload_size);
+    InFlightExport::new(attempt, async move {
+        let result = match client {
+            SignalClient::Logs(mut client) => match client.export(request).await {
+                Ok(_) => Ok(PooledSignalClient {
+                    generation,
+                    client: SignalClient::Logs(client),
+                }),
+                Err(status) => Err((
+                    (OtlpGrpcExporterErrorType::from_status(&status), status),
+                    PooledSignalClient {
+                        generation,
+                        client: SignalClient::Logs(client),
                     },
-                    SignalClient::Metrics(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Metrics(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Metrics(client),
-                            },
-                        )),
+                )),
+            },
+            SignalClient::Metrics(mut client) => match client.export(request).await {
+                Ok(_) => Ok(PooledSignalClient {
+                    generation,
+                    client: SignalClient::Metrics(client),
+                }),
+                Err(status) => Err((
+                    (OtlpGrpcExporterErrorType::from_status(&status), status),
+                    PooledSignalClient {
+                        generation,
+                        client: SignalClient::Metrics(client),
                     },
-                    SignalClient::Traces(mut client) => match client.export(request).await {
-                        Ok(_) => Ok(PooledSignalClient {
-                            generation,
-                            client: SignalClient::Traces(client),
-                        }),
-                        Err(status) => Err((
-                            (OtlpGrpcExporterErrorType::from_status(&status), status),
-                            PooledSignalClient {
-                                generation,
-                                client: SignalClient::Traces(client),
-                            },
-                        )),
+                )),
+            },
+            SignalClient::Traces(mut client) => match client.export(request).await {
+                Ok(_) => Ok(PooledSignalClient {
+                    generation,
+                    client: SignalClient::Traces(client),
+                }),
+                Err(status) => Err((
+                    (OtlpGrpcExporterErrorType::from_status(&status), status),
+                    PooledSignalClient {
+                        generation,
+                        client: SignalClient::Traces(client),
                     },
-                };
-                match result {
-                    Ok(client) => Ok(client),
-                    Err(error) if (error.0).0.is_refusal() => Err(attempt.refused(error)),
-                    Err(error) => Err(attempt.failed(error)),
-                }
-            })
-            .await;
-        CompletedExport {
-            attempt: completed,
-            delivery,
-            signal_type,
-            auth_generation,
+                )),
+            },
+        };
+        move |attempt: ExporterAttempt| {
+            let result = match result {
+                Ok(client) => Ok(client),
+                Err(error) if (error.0).0.is_refusal() => Err(attempt.refused(error)),
+                Err(error) => Err(attempt.failed(error)),
+            };
+            CompletedExport {
+                attempt: attempt.complete(result),
+                delivery,
+                signal_type,
+                auth_generation,
+            }
         }
-    }
+    })
 }
 
 /// Keeps a small stash of gRPC clients so each export can reuse an existing connection.
