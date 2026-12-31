@@ -21,8 +21,8 @@ metrics:
       metric_set: receiver.etw.events
       availability: all (feature = "etw" , target_os = "windows")
 - name: receiver.etw.events.received
-  brief: Total events produced/received by the session before channel enqueue. This is the ingress denominator
-    and authoritative total.
+  brief: Events received before channel enqueue, excluding EventSource manifest chunks. This is the ingress
+    denominator.
   instrument: counter
   unit: '{event}'
   stability: development

@@ -40,9 +40,8 @@
 //!   version). Set `DOCKER_HOST` to use a non-default engine, and
 //!   `OTAP_ETW_CONTAINER_IMAGE` to override the image.
 //!
-//! Run this test in its own process, separately from other ETW end-to-end
-//! tests: `one_collect` uses a fixed session GUID and a receiver session lives
-//! until its process exits, so two ETW end-to-end tests cannot share a process.
+//! Run this test in its own process, as CI does: the receiver's session
+//! threads live until the process exits.
 //!
 //! ```pwsh
 //! cargo test -p otel-arrow-dfe-contrib-nodes --features etw -- --ignored --exact `
@@ -50,8 +49,8 @@
 //! ```
 
 use super::windows_e2e_tests::{
-    AttrSnapshot, cleanup_stale_otap_etw_sessions, collect_attributes, is_process_elevated,
-    print_running_etw_sessions, string_column, u16_column,
+    AttrSnapshot, SessionCleanup, collect_attributes, is_process_elevated,
+    print_running_etw_sessions, run_then_shutdown, string_column, u16_column,
 };
 use super::*;
 use otel_arrow_dfe_config::node::NodeUserConfig;
@@ -164,9 +163,11 @@ fn etw_receiver_collects_events_from_process_isolated_container_end_to_end() {
     let image = std::env::var(IMAGE_ENV).unwrap_or_else(|_| DEFAULT_IMAGE.to_string());
     let _ = run_docker_checked(&["pull".to_string(), image.clone()], DOCKER_PULL_TIMEOUT);
 
-    cleanup_stale_otap_etw_sessions();
-
     let pid = std::process::id();
+    let session_name = format!("OtapEtwE2E-Silo-{pid}");
+    let _session_cleanup = SessionCleanup {
+        name: session_name.clone(),
+    };
     let run_id = format!(
         "{pid}-{}",
         std::time::SystemTime::now()
@@ -175,7 +176,7 @@ fn etw_receiver_collects_events_from_process_isolated_container_end_to_end() {
             .as_millis()
     );
     let config_json = serde_json::json!({
-        "session_name": format!("OtapEtwE2E-Silo-{pid}"),
+        "session_name": session_name,
         "providers": [
             {
                 "name": DNS_CLIENT_PROVIDER_NAME,
@@ -664,73 +665,52 @@ fn container_scenario(
     run_id: String,
     all_seen: oneshot::Receiver<()>,
 ) -> impl FnOnce(TestContext<OtapPdata>) -> Pin<Box<dyn Future<Output = ()>>> {
-    use futures::FutureExt;
-    use std::panic::AssertUnwindSafe;
-
     move |ctx| {
-        Box::pin(async move {
-            let outcome = AssertUnwindSafe(async move {
-                emit_host_events(&run_id).await;
+        Box::pin(run_then_shutdown(ctx, async move {
+            emit_host_events(&run_id).await;
 
-                // The cleanup guard lives on the blocking thread, so the
-                // container is removed after `docker run` returns, times out,
-                // or panics, without blocking the receiver's runtime thread.
-                let emitter = tokio::task::spawn_blocking(move || {
-                    let _cleanup = ContainerCleanup {
-                        name: container_name,
-                    };
-                    run_docker_checked(&docker_args, DOCKER_RUN_TIMEOUT)
-                })
-                .await;
-                let stdout = match emitter {
-                    Ok(stdout) => stdout,
-                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    Err(e) => panic!("container emitter task failed: {e}"),
+            // The cleanup guard lives on the blocking thread, so the
+            // container is removed after `docker run` returns, times out,
+            // or panics, without blocking the receiver's runtime thread.
+            let emitter = tokio::task::spawn_blocking(move || {
+                let _cleanup = ContainerCleanup {
+                    name: container_name,
                 };
-                let state = parse_container_state(&stdout).unwrap_or_else(|| {
-                    panic!("container emitter did not report provider state; stdout:\n{stdout}")
-                });
-                assert_eq!(
-                    state,
-                    ContainerProviderState {
-                        static_enabled: true,
-                        dynamic_enabled: true,
-                        dynamic_verbose_enabled: false,
-                        control_enabled: false,
-                    },
-                    "inside the container, only providers with enable_in_containers: true must \
-                     be enabled, and only at their configured level; stdout:\n{stdout}"
-                );
-
-                match time::timeout(DELIVERY_TIMEOUT, all_seen).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => panic!("validation ended before observing all expected events"),
-                    Err(_) => {
-                        print_running_etw_sessions();
-                        panic!(
-                            "receiver did not deliver every expected event within \
-                             {DELIVERY_TIMEOUT:?} after the container exited"
-                        );
-                    }
-                }
+                run_docker_checked(&docker_args, DOCKER_RUN_TIMEOUT)
             })
-            .catch_unwind()
             .await;
+            let stdout = match emitter {
+                Ok(stdout) => stdout,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(e) => panic!("container emitter task failed: {e}"),
+            };
+            let state = parse_container_state(&stdout).unwrap_or_else(|| {
+                panic!("container emitter did not report provider state; stdout:\n{stdout}")
+            });
+            assert_eq!(
+                state,
+                ContainerProviderState {
+                    static_enabled: true,
+                    dynamic_enabled: true,
+                    dynamic_verbose_enabled: false,
+                    control_enabled: false,
+                },
+                "inside the container, only providers with enable_in_containers: true must \
+                     be enabled, and only at their configured level; stdout:\n{stdout}"
+            );
 
-            // Always drain and stop the receiver so validation observes a
-            // closed output channel, even when an assertion above failed.
-            let _ = ctx
-                .send_control_msg(NodeControlMsg::DrainIngress {
-                    deadline: Instant::now() + Duration::from_secs(5),
-                    reason: "Test drain".to_owned(),
-                })
-                .await;
-            let _ = ctx.send_shutdown(Instant::now(), "Test").await;
-
-            if let Err(panic) = outcome {
-                std::panic::resume_unwind(panic);
+            match time::timeout(DELIVERY_TIMEOUT, all_seen).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => panic!("validation ended before observing all expected events"),
+                Err(_) => {
+                    print_running_etw_sessions();
+                    panic!(
+                        "receiver did not deliver every expected event within \
+                             {DELIVERY_TIMEOUT:?} after the container exited"
+                    );
+                }
             }
-        })
+        }))
     }
 }
 

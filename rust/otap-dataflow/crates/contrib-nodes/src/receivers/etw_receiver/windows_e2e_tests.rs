@@ -7,7 +7,9 @@
 //! providers, emit TraceLogging events through both the dynamic
 //! (`tracelogging_dynamic`) and static (`tracelogging`) producer crates,
 //! and validate that the receiver decodes them into OTAP Arrow records
-//! with the expected structure and values.
+//! with the expected structure and values. A second test emulates a .NET
+//! manifest-mode `EventSource` (in-band manifest chunks + payload events)
+//! and validates in-band manifest decoding.
 //!
 //! The named dynamic and static providers also set `enable_in_containers:
 //! true`, which requests source-container tracking. This proves Windows
@@ -15,8 +17,13 @@
 //! decoding, and that host events never carry `etw.container.id`.
 //!
 //! The tests are `#[ignore]` because they require Administrator privileges
-//! and create a real-time ETW kernel session. Run locally from an elevated
-//! PowerShell:
+//! and create a real-time ETW kernel session. Each test names its session
+//! after its process ID and stops only that session when it ends, so separate
+//! runs can share a machine. A run that is killed leaves its session running
+//! until `logman stop <session name> -ets` or a reboot.
+//!
+//! Prefer one test per process, as CI does: the receiver's session threads
+//! live until the process exits. Run one locally from an elevated PowerShell:
 //!
 //! ```pwsh
 //! cargo test -p otel-arrow-dfe-contrib-nodes --features etw `
@@ -32,9 +39,13 @@ use otel_arrow_dfe_engine::testing::{receiver::TestRuntime, test_node, test_pipe
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_telemetry::metrics::MetricValue;
+use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::time;
 use tracelogging_dynamic as tld;
 
@@ -65,10 +76,9 @@ const MY_GUID_NAME: &str = "OtapEtwE2E.NestedGuid";
 #[test]
 #[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
 fn etw_receiver_decodes_tracelogging_events_end_to_end() {
-    // Without Administrator rights, `StartTraceA` fails with
-    // ERROR_ACCESS_DENIED on a detached thread -- `subscribe()` still
-    // returns Ok and the only symptom is that `provider.enabled(..)`
-    // never flips true, looking like a generic timeout.
+    // Without Administrator rights the session cannot start, and the receiver
+    // only reports that its startup signal failed. Check first so the reason
+    // is clear.
     assert!(
         is_process_elevated(),
         "ETW receiver e2e test requires Administrator privileges. \
@@ -83,17 +93,9 @@ fn etw_receiver_decodes_tracelogging_events_end_to_end() {
     let dynamic_provider_name = format!("OtapEtwE2E.Dyn.{pid}");
     let guid_dynamic_provider_name = format!("OtapEtwE2E.GuidDyn.{pid}");
     let session_name = format!("OtapEtwE2E-{pid}");
-
-    // Stop every leftover `OtapEtwE2E-*` session on the box.  We can't
-    // narrow this to our own per-PID `session_name`: `EtwSession::new()`
-    // in `one_collect` uses a fixed internal session GUID, so any
-    // session created by a previous run of this test -- regardless of
-    // its name -- occupies that GUID and makes `StartTraceW` fail with
-    // `ERROR_ALREADY_EXISTS` (183).  The same constraint means two
-    // copies of this test physically cannot run concurrently on the
-    // same machine, so the broad cleanup never disrupts a peer that
-    // would otherwise have succeeded.
-    cleanup_stale_otap_etw_sessions();
+    let _session_cleanup = SessionCleanup {
+        name: session_name.clone(),
+    };
 
     // Subscribe to all providers in a single session. Use default
     // batching so we exercise the production flush path; a single event
@@ -143,52 +145,21 @@ fn producer_scenario(
 ) -> impl FnOnce(
     otel_arrow_dfe_engine::testing::receiver::TestContext<OtapPdata>,
 ) -> Pin<Box<dyn Future<Output = ()>>> {
-    use futures::FutureExt;
-    use std::panic::AssertUnwindSafe;
-
     move |ctx| {
-        Box::pin(async move {
-            // Catch panics so we can always send `Shutdown` afterwards.
-            // Without this, a failed assertion would leave the receiver
-            // running (its `parse_until` callback never stops on its own)
-            // and `TestRuntime::run_validation` would hang forever
-            // instead of surfacing the panic.
-            let outcome = AssertUnwindSafe(run_producer_body(
-                &dynamic_provider_name,
-                &guid_dynamic_provider_name,
-            ))
-            .catch_unwind()
-            .await;
+        Box::pin(run_then_shutdown(ctx, async move {
+            run_producer_body(&dynamic_provider_name, &guid_dynamic_provider_name).await;
+        }))
+    }
+}
 
-            // Best-effort cleanup of the static provider: `run_producer_body`
-            // only unregisters on the happy path, so a panic before that
-            // point would otherwise leak the provider registration for the
-            // remainder of the test binary and interfere with any later
-            // tests in the same process.  `unregister()` is idempotent at
-            // the Win32 level, so calling it again on the happy path is a
-            // harmless no-op.
-            let _ = STATIC_PROVIDER.unregister();
+/// Unregisters the static provider when dropped, including during unwinding,
+/// so a failed test cannot leak the registration to later tests in the same
+/// process.
+struct UnregisterStaticProvider;
 
-            // `DrainIngress` first so the receiver flushes any in-flight
-            // ETW events from its MPSC channel and the pending Arrow
-            // batch downstream -- this is what the engine sends in
-            // production before `Shutdown`.  A bare `Shutdown` would
-            // cause the receiver to drop events that arrived but had
-            // not yet been timer-flushed.  Ignore send errors (the
-            // control channel may already be closed).
-            let drain_deadline = Instant::now() + Duration::from_secs(5);
-            let _ = ctx
-                .send_control_msg(NodeControlMsg::DrainIngress {
-                    deadline: drain_deadline,
-                    reason: "Test drain".to_owned(),
-                })
-                .await;
-            let _ = ctx.send_shutdown(Instant::now(), "Test").await;
-
-            if let Err(panic) = outcome {
-                std::panic::resume_unwind(panic);
-            }
-        })
+impl Drop for UnregisterStaticProvider {
+    fn drop(&mut self) {
+        let _ = STATIC_PROVIDER.unregister();
     }
 }
 
@@ -216,11 +187,12 @@ async fn run_producer_body(dynamic_provider_name: &str, guid_dynamic_provider_na
 
     // -- Static provider (`tracelogging`) --------------------------------
     // SAFETY: this is an EXE-style test binary; process exit triggers
-    // `unregister` for any provider still registered.  We also call
-    // `unregister()` at the end of this function on the happy path.
+    // `unregister` for any provider still registered.  `_unregister` below
+    // does so earlier, when this function returns or unwinds.
     #[allow(unsafe_code)]
     let r = unsafe { STATIC_PROVIDER.register() };
     assert_eq!(r, 0, "static Provider::register returned errno {r}");
+    let _unregister = UnregisterStaticProvider;
 
     // Wait for all providers to be enabled by the kernel session. 10s
     // is generous; in practice this flips within a few hundred ms on a
@@ -252,8 +224,6 @@ async fn run_producer_body(dynamic_provider_name: &str, guid_dynamic_provider_na
     // ~1s), not synchronously with `EventBuilder::write`.  5s is
     // conservative.
     time::sleep(Duration::from_secs(5)).await;
-
-    let _ = STATIC_PROVIDER.unregister();
 }
 
 async fn wait_until_enabled(mut check: impl FnMut() -> bool, provider_name: &str) {
@@ -263,16 +233,11 @@ async fn wait_until_enabled(mut check: impl FnMut() -> bool, provider_name: &str
         }
         time::sleep(Duration::from_millis(50)).await;
     }
-    // Snapshot of running ETW sessions tells us whether the kernel
-    // session started and whether a stale one is blocking us.
     print_running_etw_sessions();
     panic!(
-        "ETW provider {provider_name} was not enabled within 10s. Common causes:\n\
-         - the test is not running with Administrator privileges \
-         (StartTraceA / EnableTraceEx2 require elevation);\n\
-         - a stale ETW session is blocking the new one. Check the \
-         `logman query -ets` output above and stop any leftover \
-         `OtapEtwE2E-*` session via `logman stop <name> -ets`."
+        "ETW provider {provider_name} was not enabled within 10s. Another \
+         process may have stopped this test's session: check whether its \
+         `OtapEtwE2E-*` name is in the `logman query -ets` output above."
     );
 }
 
@@ -1263,9 +1228,9 @@ pub(super) fn is_process_elevated() -> bool {
 }
 
 /// Print the list of running ETW sessions to stderr so test failures
-/// can show whether a stale or duplicate `OtapEtwE2E-*` session is
-/// blocking the receiver.  Best-effort: if `logman` is missing or
-/// fails, log a short notice and return.
+/// can show whether the test's own `OtapEtwE2E-*` session is still
+/// running.  Best-effort: if `logman` is missing or fails, log a short
+/// notice and return.
 #[allow(clippy::print_stderr)]
 pub(super) fn print_running_etw_sessions() {
     eprintln!("=== Active ETW sessions (logman query -ets) ===");
@@ -1288,54 +1253,545 @@ pub(super) fn print_running_etw_sessions() {
     eprintln!("=== end of sessions ===");
 }
 
-/// Stop every `OtapEtwE2E-*` ETW session left behind by a previous
-/// run that died without unregistering.  ETW real-time sessions
-/// persist across process exits -- Windows only cleans them up on
-/// reboot or via an explicit `ControlTrace(STOP)` call.
-///
-/// We have to be broad rather than per-PID: `EtwSession::new()` in
-/// `one_collect` uses a fixed internal session GUID, so any leftover
-/// `OtapEtwE2E-*` session -- regardless of the PID suffix in its name
-/// -- occupies that GUID and makes `StartTraceW` fail with
-/// `ERROR_ALREADY_EXISTS` (183).  The same constraint means two copies
-/// of this test physically cannot run concurrently on the same
-/// machine, so this sweep never disrupts a peer that would otherwise
-/// have succeeded.
-#[allow(clippy::print_stderr)]
-pub(super) fn cleanup_stale_otap_etw_sessions() {
-    let output = match std::process::Command::new("logman")
-        .args(["query", "-ets"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("failed to invoke `logman query -ets`: {e}");
-            return;
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        // `logman query -ets` prints `<name>  <type>  <status>` per
-        // session; the name is the first whitespace-delimited token.
-        let Some(name) = line.split_whitespace().next() else {
-            continue;
+/// Stops a test's own ETW session when dropped, including during unwinding.
+/// The receiver never stops its session and Windows keeps it running after the
+/// process exits, so without this even a passing run would leave one behind.
+/// Leftovers add up: at most eight sessions can enable the same provider.
+pub(super) struct SessionCleanup {
+    pub(super) name: String,
+}
+
+impl Drop for SessionCleanup {
+    /// Calls `ControlTraceW` because `logman stop` can fail while other
+    /// sessions on the machine are starting or stopping.
+    #[allow(unsafe_code, clippy::print_stderr)]
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Diagnostics::Etw::{
+            CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
         };
-        if !name.starts_with("OtapEtwE2E-") {
-            continue;
+
+        /// `ControlTraceW` writes the session name back after the properties.
+        #[repr(C)]
+        struct Properties {
+            header: EVENT_TRACE_PROPERTIES,
+            session_name: [u16; 1024],
         }
-        match std::process::Command::new("logman")
-            .args(["stop", name, "-ets"])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                eprintln!("cleaned up stale ETW session {name}");
-            }
-            Ok(_) => {
-                // Session disappeared between query and stop -- fine.
-            }
-            Err(e) => {
-                eprintln!("failed to invoke `logman stop {name}`: {e}");
-            }
+
+        let name: Vec<u16> = self.name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: both fields are plain C data, valid when zeroed.
+        let mut properties: Properties = unsafe { std::mem::zeroed() };
+        properties.header.Wnode.BufferSize = size_of::<Properties>() as u32;
+        properties.header.LoggerNameOffset = std::mem::offset_of!(Properties, session_name) as u32;
+        // SAFETY: `name` is NUL-terminated, and `BufferSize` covers all of
+        // `properties`, which outlives the call.
+        let status = unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                name.as_ptr(),
+                std::ptr::from_mut(&mut properties).cast(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        if status != 0 {
+            let error = std::io::Error::from_raw_os_error(status as i32);
+            eprintln!("failed to stop ETW session {}: {error}", self.name);
         }
+    }
+}
+
+// -- EventSource in-band manifest ----------------------------------------
+//
+// Manifest-mode .NET `EventSource` providers emit their manifest in-band as
+// chunked `Id 0xFFFE / Opcode 0xFE / Task 0xFFFE` events. This test emulates
+// that protocol with raw `EventRegister`/`EventWrite` (exactly the bytes
+// `EventSource.SendManifest` writes), so it needs no .NET runtime.
+
+const ES_SCALARS_EVENT: &str = "EsScalars";
+const ES_BLOB_EVENT: &str = "EsBlob";
+/// Declared with a `task` that differs from its `symbol`, so the test can tell
+/// which of the two names the event.
+const ES_START_EVENT: &str = "RequestStart";
+const ES_START_TASK: &str = "Request";
+const ES_MIXED_TL_EVENT: &str = "EsMixedTl";
+const ES_EXPECTED_EVENTS: [&str; 4] = [
+    ES_SCALARS_EVENT,
+    ES_BLOB_EVENT,
+    ES_START_EVENT,
+    ES_MIXED_TL_EVENT,
+];
+/// `EVENT_DESCRIPTOR.Id` of EventSource manifest chunk events.
+const ES_MANIFEST_EVENT_ID: i64 = 0xFFFE;
+/// Small enough to split the test manifest into several chunk events.
+const ES_MANIFEST_CHUNK_BYTES: usize = 512;
+/// Failure guard for the receiver to deliver every expected event.
+const ES_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Scenario: A GUID-only subscription to a manifest-mode EventSource
+/// provider that is not registered with the OS receives the in-band
+/// manifest, its payload events, and a self-describing (TraceLogging) event
+/// under the same provider GUID.
+/// Guarantees: Payload events decode from the in-band manifest, named by
+/// `symbol` rather than `task`, with typed attributes including `byte[]`. The
+/// provider name comes from each event, so the manifest and TraceLogging names
+/// can differ under one GUID. `received` and `forwarded` count only the
+/// expected events; manifest chunks are counted separately and never forwarded.
+/// No event reports a decode error.
+#[test]
+#[ignore = "requires Administrator privileges and creates a real ETW kernel session; run explicitly with `-- --ignored`"]
+fn etw_receiver_decodes_eventsource_inband_manifest_end_to_end() {
+    assert!(
+        is_process_elevated(),
+        "ETW receiver e2e test requires Administrator privileges."
+    );
+
+    let pid = std::process::id();
+    let provider_name = format!("OtapEtwE2E.EventSource.{pid}");
+    // Distinct from the TraceLogging test's session name: sessions live in a
+    // process-global registry until the process exits.
+    let session_name = format!("OtapEtwE2E-ES-{pid}");
+    let _session_cleanup = SessionCleanup {
+        name: session_name.clone(),
+    };
+
+    // GUID-only and unregistered: the provider name can only come from the
+    // in-band manifest.
+    let provider_guid = one_collect::guid_from_provider_name(&provider_name);
+    let config_json = serde_json::json!({
+        "session_name": session_name,
+        "providers": [
+            { "guid": session::CanonicalGuid::from(provider_guid).to_string(), "level": "verbose" },
+        ],
+    });
+
+    let (pipeline_ctx, _registry) = test_pipeline_ctx();
+    let receiver = EtwReceiver::from_config(pipeline_ctx, &config_json)
+        .expect("EtwReceiver::from_config should succeed (Administrator required)");
+
+    let (reports, reporter) = MetricsReporter::create_new_and_receiver(64);
+    let test_runtime = TestRuntime::<OtapPdata>::new().with_metrics_reporter(reporter);
+    let node_config = Arc::new(NodeUserConfig::new_receiver_config(ETW_RECEIVER_URN));
+    let receiver_wrapper = ReceiverWrapper::local(
+        receiver,
+        test_node(test_runtime.config().name.clone()),
+        node_config,
+        test_runtime.config(),
+    );
+
+    let manifest = eventsource_manifest(
+        &format!("{provider_name}.Manifest"),
+        &session::CanonicalGuid::from(provider_guid).to_string(),
+    );
+    let manifest_chunks = manifest.len().div_ceil(ES_MANIFEST_CHUNK_BYTES) as u64;
+
+    let producer_name = provider_name.clone();
+    let (seen_tx, seen_rx) = watch::channel(BTreeSet::new());
+    test_runtime
+        .set_receiver(receiver_wrapper)
+        .run_test(move |ctx| {
+            Box::pin(run_then_shutdown(ctx, async move {
+                run_eventsource_producer(&producer_name, &manifest, seen_rx).await;
+            })) as Pin<Box<dyn Future<Output = ()>>>
+        })
+        .run_validation_concurrent(eventsource_validation(provider_name, seen_tx));
+
+    // Counters reset on every report, so sum all the snapshots.
+    let snapshots: Vec<_> = reports.try_iter().collect();
+    let total = |set: &str, name: &str| {
+        let values: Vec<u64> = snapshots
+            .iter()
+            .filter(|snapshot| snapshot.descriptor().name == set)
+            .map(|snapshot| {
+                let index = snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|field| field.name == name)
+                    .unwrap_or_else(|| panic!("missing counter {set}.{name}"));
+                let MetricValue::U64(value) = snapshot.get_metrics()[index] else {
+                    panic!("expected unsigned counter {set}.{name}");
+                };
+                value
+            })
+            .collect();
+        assert!(!values.is_empty(), "no {set} metrics were reported");
+        values.into_iter().sum::<u64>()
+    };
+    let expected_events = ES_EXPECTED_EVENTS.len() as u64;
+    assert_eq!(
+        total("receiver.etw.events", "received"),
+        expected_events,
+        "manifest chunks must not count as received events"
+    );
+    assert_eq!(
+        total("receiver.etw.events", "forwarded"),
+        expected_events,
+        "every received event must be forwarded"
+    );
+    assert_eq!(
+        total("receiver.etw.decode", "manifest.chunks"),
+        manifest_chunks,
+        "every manifest chunk must be counted as metadata"
+    );
+    assert_eq!(
+        total("receiver.etw.decode", "errors"),
+        0,
+        "unexpected ETW decode failures"
+    );
+}
+
+/// Runs `body`, then always sends `DrainIngress` + `Shutdown` (re-raising a
+/// panic from `body` afterwards) so a failed assertion cannot leave the
+/// receiver running and hang validation. `DrainIngress` goes first, as in
+/// production: a bare `Shutdown` would drop events that arrived but had not
+/// been flushed yet. Send errors are ignored because the control channel may
+/// already be closed.
+pub(super) async fn run_then_shutdown(
+    ctx: otel_arrow_dfe_engine::testing::receiver::TestContext<OtapPdata>,
+    body: impl Future<Output = ()>,
+) {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
+    let outcome = AssertUnwindSafe(body).catch_unwind().await;
+
+    let _ = ctx
+        .send_control_msg(NodeControlMsg::DrainIngress {
+            deadline: Instant::now() + Duration::from_secs(5),
+            reason: "Test drain".to_owned(),
+        })
+        .await;
+    let _ = ctx.send_shutdown(Instant::now(), "Test").await;
+
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A manifest in the shape `EventSource`'s `ManifestBuilder` emits:
+/// `symbol` names, a parameterless event without `template`, and `byte[]`
+/// as a `<name>Size` u32 followed by `win:Binary length="<name>Size"`.
+fn eventsource_manifest(provider_name: &str, provider_guid: &str) -> String {
+    format!(
+        r#"<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+ <instrumentation xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+  <events xmlns="http://schemas.microsoft.com/win/2004/08/events">
+<provider name="{provider_name}" guid="{{{provider_guid}}}" symbol="OtapEtwE2EEventSource">
+ <tasks>
+  <task name="{ES_SCALARS_EVENT}" value="65533"/>
+  <task name="{ES_BLOB_EVENT}" value="65532"/>
+  <task name="{ES_START_TASK}" value="65531"/>
+ </tasks>
+ <events>
+  <event value="1" version="0" level="win:Informational" symbol="{ES_SCALARS_EVENT}" task="{ES_SCALARS_EVENT}" template="{ES_SCALARS_EVENT}Args"/>
+  <event value="2" version="0" level="win:Informational" symbol="{ES_BLOB_EVENT}" task="{ES_BLOB_EVENT}" template="{ES_BLOB_EVENT}Args"/>
+  <event value="3" version="0" level="win:Informational" symbol="{ES_START_EVENT}" task="{ES_START_TASK}"/>
+ </events>
+ <templates>
+  <template tid="{ES_SCALARS_EVENT}Args">
+   <data name="Count" inType="win:Int32"/>
+   <data name="Big" inType="win:UInt64"/>
+   <data name="Ratio" inType="win:Double"/>
+   <data name="Flag" inType="win:Boolean"/>
+   <data name="Message" inType="win:UnicodeString"/>
+   <data name="After" inType="win:Int32"/>
+  </template>
+  <template tid="{ES_BLOB_EVENT}Args">
+   <data name="before" inType="win:Int32"/>
+   <data name="dataSize" inType="win:UInt32"/>
+   <data name="data" inType="win:Binary" length="dataSize"/>
+   <data name="after" inType="win:Int32"/>
+  </template>
+ </templates>
+</provider>
+</events>
+</instrumentation>
+</instrumentationManifest>"#
+    )
+}
+
+/// Raw ETW registration that writes EventSource-protocol events.
+struct EventSourceEmitter {
+    handle: i64,
+}
+
+impl EventSourceEmitter {
+    #[allow(unsafe_code)]
+    fn register(guid: one_collect::Guid) -> Self {
+        use windows_sys::Win32::System::Diagnostics::Etw::EventRegister;
+
+        let guid = windows_sys::core::GUID {
+            data1: guid.data1,
+            data2: guid.data2,
+            data3: guid.data3,
+            data4: guid.data4,
+        };
+        let mut handle: i64 = 0;
+        // SAFETY: `guid` and `handle` outlive the call; no enable callback.
+        let status = unsafe { EventRegister(&guid, None, std::ptr::null(), &mut handle) };
+        assert_eq!(status, 0, "EventRegister returned {status}");
+        Self { handle }
+    }
+
+    /// Whether a session has enabled this registration at the level and
+    /// keywords [`Self::write_event`] uses.
+    #[allow(unsafe_code)]
+    fn is_enabled(&self) -> bool {
+        use windows_sys::Win32::System::Diagnostics::Etw::EventProviderEnabled;
+
+        // SAFETY: live registration; the call only reads its enable state.
+        unsafe { EventProviderEnabled(self.handle, 4, 0xF000_0000_0000) != 0 }
+    }
+
+    #[allow(unsafe_code)]
+    fn write(&self, id: u16, level: u8, opcode: u8, task: u16, keyword: u64, payload: &[u8]) {
+        use windows_sys::Win32::System::Diagnostics::Etw::{
+            EVENT_DATA_DESCRIPTOR, EVENT_DESCRIPTOR, EventWrite,
+        };
+
+        let desc = EVENT_DESCRIPTOR {
+            Id: id,
+            Version: if id == 0xFFFE { 1 } else { 0 },
+            Channel: 0,
+            Level: level,
+            Opcode: opcode,
+            Task: task,
+            Keyword: keyword,
+        };
+        let data = EVENT_DATA_DESCRIPTOR {
+            Ptr: payload.as_ptr() as u64,
+            Size: payload.len() as u32,
+            // SAFETY: the reserved union must be zero-initialised.
+            Anonymous: unsafe { std::mem::zeroed() },
+        };
+        // SAFETY: live registration; `desc`, `data` and `payload` outlive
+        // the call.
+        let status = unsafe { EventWrite(self.handle, &desc, 1, &data) };
+        assert_eq!(status, 0, "EventWrite(id={id}) returned {status}");
+    }
+
+    /// Writes `manifest` exactly as `EventSource.SendManifest` does: one
+    /// event per chunk, each prefixed by the 8-byte `ManifestEnvelope`.
+    fn write_manifest(&self, manifest: &[u8], chunk_size: usize) {
+        let total = manifest.len().div_ceil(chunk_size) as u16;
+        for (n, chunk) in manifest.chunks(chunk_size).enumerate() {
+            let mut payload = vec![1u8, 1, 0, 0x5B];
+            payload.extend_from_slice(&total.to_le_bytes());
+            payload.extend_from_slice(&(n as u16).to_le_bytes());
+            payload.extend_from_slice(chunk);
+            self.write(0xFFFE, 0, 0xFE, 0xFFFE, 0x00FF_FFFF_FFFF_FFFF, &payload);
+        }
+    }
+
+    /// Writes a payload event the way EventSource does (Informational).
+    fn write_event(&self, id: u16, task: u16, payload: &[u8]) {
+        self.write(id, 4, 0, task, 0xF000_0000_0000, payload);
+    }
+}
+
+impl Drop for EventSourceEmitter {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `handle` came from a successful `EventRegister`.
+        let _ =
+            unsafe { windows_sys::Win32::System::Diagnostics::Etw::EventUnregister(self.handle) };
+    }
+}
+
+fn utf16z(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Writes the manifest and every expected event once, then waits until
+/// validation has seen all of [`ES_EXPECTED_EVENTS`].
+async fn run_eventsource_producer(
+    provider_name: &str,
+    manifest: &str,
+    mut seen: watch::Receiver<BTreeSet<&'static str>>,
+) {
+    let provider_guid = one_collect::guid_from_provider_name(provider_name);
+
+    // A TraceLogging registration under the same name has the same GUID
+    // (the EventSource name hash) and writes the mixed-mode self-describing
+    // event.
+    let tl_provider = Box::pin(tld::Provider::new(provider_name, &tld::Provider::options()));
+    // SAFETY: pinned for the rest of this function; unregisters on drop.
+    #[allow(unsafe_code)]
+    let r = unsafe { tl_provider.as_ref().register() };
+    assert_eq!(r, 0, "tld Provider::register returned errno {r}");
+    let emitter = EventSourceEmitter::register(provider_guid);
+
+    wait_until_enabled(
+        || tl_provider.enabled(tld::Level::Verbose, 0),
+        provider_name,
+    )
+    .await;
+    wait_until_enabled(|| emitter.is_enabled(), provider_name).await;
+
+    let mut scalars = Vec::new();
+    scalars.extend_from_slice(&(-7i32).to_le_bytes());
+    scalars.extend_from_slice(&1_000_000_000_001u64.to_le_bytes());
+    scalars.extend_from_slice(&2.5f64.to_le_bytes());
+    scalars.extend_from_slice(&1i32.to_le_bytes()); // win:Boolean (4-byte BOOL)
+    scalars.extend(utf16z("hello-eventsource"));
+    scalars.extend_from_slice(&77i32.to_le_bytes());
+
+    let mut blob = 7i32.to_le_bytes().to_vec();
+    blob.extend_from_slice(&5u32.to_le_bytes());
+    blob.extend_from_slice(&[1, 2, 3, 4, 5]);
+    blob.extend_from_slice(&9i32.to_le_bytes());
+
+    // Like EventSource on enable: the manifest first, then payload events.
+    emitter.write_manifest(manifest.as_bytes(), ES_MANIFEST_CHUNK_BYTES);
+    emitter.write_event(1, 65533, &scalars);
+    emitter.write_event(2, 65532, &blob);
+    emitter.write_event(3, 65531, &[]);
+    let r = tld::EventBuilder::new()
+        .reset(ES_MIXED_TL_EVENT, tld::Level::Informational, 0x1, 0)
+        .add_i32("Value", 4242, tld::OutType::Default, 0)
+        .write(&tl_provider, None, None);
+    assert_eq!(r, 0, "tld EventBuilder::write returned errno {r}");
+
+    let all_seen = seen.wait_for(|seen| seen.len() == ES_EXPECTED_EVENTS.len());
+    let outcome = time::timeout(ES_DELIVERY_TIMEOUT, all_seen)
+        .await
+        .map(|seen| seen.is_ok());
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => panic!("validation ended before observing every expected event"),
+        Err(_) => {
+            print_running_etw_sessions();
+            panic!(
+                "receiver did not deliver every expected event within {ES_DELIVERY_TIMEOUT:?}: \
+                 expected {ES_EXPECTED_EVENTS:?}, saw {:?}",
+                *seen.borrow()
+            );
+        }
+    }
+}
+
+/// Collects receiver output until the channel closes after shutdown,
+/// reporting each expected event through `seen` as it arrives, then asserts on
+/// everything the receiver forwarded.
+fn eventsource_validation(
+    provider_name: String,
+    seen: watch::Sender<BTreeSet<&'static str>>,
+) -> impl FnOnce(
+    otel_arrow_dfe_engine::testing::receiver::NotSendValidateContext<OtapPdata>,
+) -> Pin<Box<dyn Future<Output = ()>>> {
+    move |mut ctx| {
+        Box::pin(async move {
+            let mut batches: Vec<OtapArrowRecords> = Vec::new();
+            let our_pid = std::process::id();
+
+            // `run_then_shutdown` always stops the receiver, which closes
+            // this channel once its last batch has been read.
+            while let Ok(pdata) = ctx.recv().await {
+                let records = pdata
+                    .payload_ref()
+                    .otap_ref()
+                    .expect("expected native OTAP payload from ETW receiver");
+                seen.send_modify(|seen| {
+                    seen.extend(
+                        ES_EXPECTED_EVENTS
+                            .into_iter()
+                            .filter(|event| find_event_row(records, event, our_pid).is_some()),
+                    );
+                });
+                batches.push(records.clone());
+            }
+
+            let provider_id =
+                session::CanonicalGuid::from(one_collect::guid_from_provider_name(&provider_name))
+                    .to_string();
+
+            // In-band manifest events: event id, provider identity (name
+            // learned from the manifest), and typed attributes.
+            let check_inband = |event: &str, event_id: i64| {
+                let (records, row) = locate_event(&batches, event, our_pid);
+                let mut attrs = collect_attributes(
+                    records.get(ArrowPayloadType::LogAttrs).expect("LogAttrs"),
+                    u16_column(
+                        records.get(ArrowPayloadType::Logs).expect("Logs"),
+                        consts::ID,
+                    )[row]
+                        .expect("log id"),
+                );
+                assert_attr_int(&attrs, "etw.event.id", event_id);
+                assert_attr_str(&attrs, "etw.provider.id", &provider_id);
+                assert_attr_str(
+                    &attrs,
+                    "etw.provider.name",
+                    &format!("{provider_name}.Manifest"),
+                );
+                attrs.retain(|(k, _)| !k.starts_with("etw."));
+                attrs
+            };
+
+            let attrs = check_inband(ES_SCALARS_EVENT, 1);
+            assert_attr_int(&attrs, "Count", -7);
+            assert_attr_int(&attrs, "Big", 1_000_000_000_001);
+            assert_attr_double(&attrs, "Ratio", 2.5);
+            assert_attr_int(&attrs, "Flag", 1);
+            assert_attr_str(&attrs, "Message", "hello-eventsource");
+            assert_attr_int(&attrs, "After", 77);
+
+            let attrs = check_inband(ES_BLOB_EVENT, 2);
+            assert_attr_int(&attrs, "before", 7);
+            // `byte[]` decodes to Bytes, which the encoder renders as hex.
+            assert_attr_str(&attrs, "data", "0102030405");
+            assert_attr_int(&attrs, "after", 9);
+            assert!(
+                !attrs.iter().any(|(k, _)| k == "dataSize"),
+                "the byte[] length field is folded into `data`"
+            );
+
+            let attrs = check_inband(ES_START_EVENT, 3);
+            assert!(
+                attrs.is_empty(),
+                "parameterless event has no attributes: {attrs:?}"
+            );
+
+            // Mixed mode: the self-describing event under the same GUID.
+            let (records, row) = locate_event(&batches, ES_MIXED_TL_EVENT, our_pid);
+            let attrs = collect_attributes(
+                records.get(ArrowPayloadType::LogAttrs).expect("LogAttrs"),
+                u16_column(
+                    records.get(ArrowPayloadType::Logs).expect("Logs"),
+                    consts::ID,
+                )[row]
+                    .expect("log id"),
+            );
+            assert_attr_int(&attrs, "Value", 4242);
+            assert_attr_str(&attrs, "etw.provider.name", &provider_name);
+
+            // Manifest chunks are metadata and must never be forwarded.
+            let forwarded_chunks = batches
+                .iter()
+                .flat_map(|records| {
+                    let logs = records.get(ArrowPayloadType::Logs);
+                    let attrs = records.get(ArrowPayloadType::LogAttrs);
+                    logs.zip(attrs)
+                        .map(|(logs, attrs)| {
+                            u16_column(logs, consts::ID)
+                                .into_iter()
+                                .flatten()
+                                .map(|id| collect_attributes(attrs, id))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .filter(|attrs| {
+                    attrs.iter().any(|(k, v)| {
+                        k == "etw.event.id" && *v == AttrSnapshot::Int(ES_MANIFEST_EVENT_ID)
+                    })
+                })
+                .count();
+            assert_eq!(
+                forwarded_chunks, 0,
+                "manifest chunk events must not be forwarded"
+            );
+        })
     }
 }

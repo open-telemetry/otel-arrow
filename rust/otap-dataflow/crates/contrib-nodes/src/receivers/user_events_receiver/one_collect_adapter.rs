@@ -237,25 +237,38 @@ impl OneCollectUserEventsSession {
                     .format()
                     .fields()
                     .iter()
-                    .map(|field| TracefsField {
-                        name: field.name.clone(),
-                        type_name: field.type_name.clone(),
-                        location: match field.location {
-                            LocationType::Static => TracefsFieldLocation::Static,
-                            LocationType::StaticString => TracefsFieldLocation::StaticString,
-                            LocationType::DynRelative => TracefsFieldLocation::DynRelative,
-                            LocationType::DynAbsolute => TracefsFieldLocation::DynAbsolute,
-                            LocationType::StaticLenPrefixArray => {
-                                TracefsFieldLocation::StaticLenPrefixArray
-                            }
-                            LocationType::StaticUTF16String => {
-                                TracefsFieldLocation::StaticUtf16String
-                            }
-                        },
-                        offset: field.offset,
-                        size: field.size,
+                    .map(|field| {
+                        Ok(TracefsField {
+                            name: field.name.clone(),
+                            type_name: field.type_name.clone(),
+                            location: match field.location {
+                                LocationType::Static => TracefsFieldLocation::Static,
+                                LocationType::StaticString => TracefsFieldLocation::StaticString,
+                                LocationType::DynRelative => TracefsFieldLocation::DynRelative,
+                                LocationType::DynAbsolute => TracefsFieldLocation::DynAbsolute,
+                                LocationType::StaticLenPrefixArray => {
+                                    TracefsFieldLocation::StaticLenPrefixArray
+                                }
+                                LocationType::StaticUTF16String => {
+                                    TracefsFieldLocation::StaticUtf16String
+                                }
+                                // one_collect only uses this for Windows
+                                // EventSource manifests, never for tracefs.
+                                LocationType::StaticLenPrefix32Array => {
+                                    return Err(CollectInitError::Io(io::Error::new(
+                                        io::ErrorKind::Unsupported,
+                                        format!(
+                                            "tracepoint `{}` field `{}` has an unsupported layout",
+                                            subscription.tracepoint, field.name
+                                        ),
+                                    )));
+                                }
+                            },
+                            offset: field.offset,
+                            size: field.size,
+                        })
                     })
-                    .collect::<Vec<_>>(),
+                    .collect::<Result<Vec<_>, _>>()?,
             );
             let user_data_offset = fields
                 .iter()
