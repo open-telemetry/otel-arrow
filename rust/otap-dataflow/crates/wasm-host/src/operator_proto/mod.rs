@@ -734,21 +734,36 @@ pub fn split_and_apply_conditional(
     if mask.true_count() == mask.len() {
         return stage.apply_batch_with_masks(otap_batch.clone(), None, None, None);
     }
+    // `filter_otap_batch` and `reindex: false` concatenation require plain IDs;
+    // decode once before splitting so delta chains stay intact across branches.
+    let decoded;
+    let plain_batch = if number_points::all_number_point_ids_plain(otap_batch) {
+        otap_batch
+    } else {
+        let mut cloned = otap_batch.clone();
+        cloned
+            .decode_transport_optimized_ids()
+            .map_err(|e| QueryError::ExecutionError {
+                cause: format!("failed to decode OTAP ids: {e}"),
+            })?;
+        decoded = cloned;
+        &decoded
+    };
     let inv = arrow::compute::not(&mask).map_err(|e| QueryError::ExecutionError {
         cause: format!("failed to invert metric mask: {e}"),
     })?;
-    let matching = filter_otap_batch(&mask, otap_batch, bitmap_pool).map_err(|e| {
+    let matching = filter_otap_batch(&mask, plain_batch, bitmap_pool).map_err(|e| {
         QueryError::ExecutionError {
             cause: format!("failed to filter matching branch: {e}"),
         }
     })?;
-    let rest = filter_otap_batch(&inv, otap_batch, bitmap_pool).map_err(|e| {
+    let rest = filter_otap_batch(&inv, plain_batch, bitmap_pool).map_err(|e| {
         QueryError::ExecutionError {
             cause: format!("failed to filter default branch: {e}"),
         }
     })?;
     let processed = stage.apply_batch_with_masks(matching, None, None, None)?;
-    concatenate_two_metrics(otap_batch, processed, rest, bitmap_pool)
+    concatenate_two_metrics(plain_batch, processed, rest, bitmap_pool)
 }
 
 fn concatenate_two_metrics(
