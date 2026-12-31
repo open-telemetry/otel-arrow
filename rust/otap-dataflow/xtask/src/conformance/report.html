@@ -64,7 +64,8 @@
 {% set focused = focused|default({}) %}
 {% set dashboard = dashboard|default({}) %}
 {% set dashboard_only = checks|length == 1 and checks[0].name == 'embedded-ui' %}
-{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Engine conformance' %}
+{% set registry_only = checks|length == 1 and checks[0].name == 'semconv' %}
+{% set scope = 'Component conformance' if component else 'Embedded UI conformance' if dashboard_only else 'Semantic-convention preflight' if registry_only else 'Engine conformance' %}
 {% set gaps = checks|selectattr('gap')|list %}
 <!doctype html>
 <html lang="en">
@@ -155,7 +156,11 @@
       {% set preflights = checks|selectattr('status', 'equalto', 'preflight passed')|list|length %}
       {% call panel('Conformance checks', checks|length - gaps|length, tested ~ ' tested in deployment' ~ (' · ' ~ preflights ~ ' preflight passed' if preflights else '')) %}
         {% for check in checks if not check.gap %}
-          {{ check_row(check.name, check.status, check.error) }}
+          {% if check.registry %}
+            {{ check_row(check.name, check.status, check.registry.metrics ~ ' metrics, ' ~ check.registry.attribute_sets ~ ' attribute sets, ' ~ check.registry.events ~ ' events') }}
+          {% else %}
+            {{ check_row(check.name, check.status, check.error) }}
+          {% endif %}
         {% endfor %}
       {% endcall %}
     {% endif %}

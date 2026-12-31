@@ -303,6 +303,9 @@ summary {
   border: 0;
 }
 
+.check-guide .detail, .row-check .detail {
+  white-space: pre-wrap;
+}
 .row-check .detail {
   grid-column: 1/-1;
 }

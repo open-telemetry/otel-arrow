@@ -26,16 +26,38 @@ const METRIC_SET_CATALOG: &str = "semconv-codegen/metric-sets.yaml";
 
 /// Checks the checked-in semantic conventions against production Rust declarations.
 pub fn check() -> Result<()> {
-    let inventory = Inventory::discover(Path::new("."))?;
-    let metric_sets = MetricSetCatalog::load(Path::new(METRIC_SET_CATALOG))?;
-    Registry::load(Path::new(SEMCONV_DIR))?.check(&inventory, &metric_sets)?;
-    println!(
-        "Semantic-convention registry matches {} metrics, {} attribute sets, and {} events.",
-        inventory.metrics.len(),
-        inventory.attribute_sets.len(),
-        inventory.events.len()
-    );
+    println!("{}", check_registry(Path::new("."))?);
     Ok(())
+}
+
+/// Production declarations matched by a successful source check.
+#[derive(Serialize)]
+pub(crate) struct RegistrySummary {
+    pub metrics: usize,
+    pub attribute_sets: usize,
+    pub events: usize,
+}
+
+impl std::fmt::Display for RegistrySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Semantic-convention registry matches {} metrics, {} attribute sets, and {} events.",
+            self.metrics, self.attribute_sets, self.events
+        )
+    }
+}
+
+/// Shared by semconv-check and conformance. This only inspects source declarations.
+pub(crate) fn check_registry(workspace: &Path) -> Result<RegistrySummary> {
+    let inventory = Inventory::discover(workspace)?;
+    let metric_sets = MetricSetCatalog::load(&workspace.join(METRIC_SET_CATALOG))?;
+    Registry::load(&workspace.join(SEMCONV_DIR))?.check(&inventory, &metric_sets)?;
+    Ok(RegistrySummary {
+        metrics: inventory.metrics.len(),
+        attribute_sets: inventory.attribute_sets.len(),
+        events: inventory.events.len(),
+    })
 }
 
 /// Prints the source inventory used by the drift checker.

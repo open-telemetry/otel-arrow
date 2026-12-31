@@ -109,10 +109,24 @@ pub(super) fn component_context(report: &ComponentReport, passed: bool) -> Value
     )
 }
 
+/// The source preflight belongs to xtask. Keep its guide under the same
+/// link and function checks as the deployment catalog.
+fn guides() -> Result<otel_arrow_dfe_conformance_model::Catalog> {
+    let mut guides = catalog()?;
+    let _ = guides.insert("semconv".into(), otel_arrow_dfe_conformance_model::Contract {
+        contract: "The checked-in semantic-convention registry agrees with production Rust telemetry declarations.".into(),
+        method: "The source preflight compares Rust declarations and the metric-set catalog with the Weaver v2 registry. The embedded-ui deployment separately checks emitted signals.".into(),
+        source: "xtask/src/semconv.rs".into(),
+        functions: vec!["check_registry".into()],
+        components: vec![], roles: vec![], focused_only: false, gap: None, scenario: None,
+    });
+    Ok(guides)
+}
+
 fn render(root: &Path, data: Value) -> Result<String> {
     let root = root.to_owned();
     let mut env = Environment::new();
-    let mut guides = catalog()?;
+    let mut guides = guides()?;
     for guide in guides.values_mut() {
         guide.source = format!("{}/{}", super::DFE, guide.source);
     }
@@ -281,7 +295,7 @@ mod tests {
     /// Guarantees: every entry documents its scope and links to an existing source and any named probe functions.
     #[test]
     fn each_registered_check_has_a_guide_and_test_source() {
-        let guides = catalog().unwrap();
+        let guides = guides().unwrap();
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         for (id, guide) in guides {
             assert!(

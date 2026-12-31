@@ -4,12 +4,14 @@ From `rust/otap-dataflow`, run the candidate on your working tree:
 
 ```sh
 cargo xtask conformance --open
+cargo xtask conformance --check semconv
 cargo xtask conformance --component urn:otel:receiver:syslog_cef
 cargo xtask conformance --base origin/main --metrics target/live.json --html target/live.html
 ```
 
 ## How the checker works
 
+The full run checks the telemetry registry in parallel with the native suite.
 The validation library starts a native engine. The conformance driver discovers
 registered factories through linkme and selects the same YAML rollout fixture
 for a full run or a single URN. Each fixture changes a running pipeline and
@@ -45,6 +47,29 @@ for temporary checkpoints. Set `OTAP_STATE_DIR_TEST_PARENT` if the default
 
 The Linux coverage job runs this same native suite alongside the workspace
 tests so Codecov includes the paths exercised by a live deployment.
+
+### Telemetry registry
+
+Run the source preflight alone with `cargo xtask conformance --check semconv`.
+It calls the same [Rust checker](../../xtask/src/semconv.rs) as
+`cargo xtask semconv-check`. It reads production declarations, the
+[metric-set catalog](../../semconv-codegen/metric-sets.yaml) and the
+[Weaver v2 registry](../../semconv/registry/). It needs neither a running engine
+nor the Weaver executable. The [observability workflow][observability] continues
+to run the standalone check and its own Weaver validation.
+
+For example, renaming `channel.sender.messages` only in the registry produces
+a missing definition for the old name and a stale definition for the new one.
+Drift fails the command. The full run still completes its deployment checks
+and writes the requested reports. A successful `semconv` row shows
+`preflight passed` and the counts of metrics, attribute sets and events.
+In JSON these counts appear under `registry` on that row in `checks`.
+
+Only the [dashboard deployment](#embedded-dashboard) checks whether the UI
+can observe its signals. Both checks run by default and with `--base`.
+Component runs and support table generation skip the registry scan.
+
+[observability]: ../../../../.github/workflows/df-engine-internal-observability.yml
 
 ### Checking one component
 
