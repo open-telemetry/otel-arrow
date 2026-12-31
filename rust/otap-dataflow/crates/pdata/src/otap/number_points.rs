@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, Float64Array,
-    Int64Array, RecordBatch, StructArray, TimestampNanosecondArray, UInt16Array,
+    Int64Array, RecordBatch, StructArray, TimestampNanosecondArray, UInt16Array, UInt32Array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
@@ -23,15 +23,17 @@ use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
 use crate::OtapArrowRecords;
 use crate::arrays::{
     NullableArrayAccessor, get_f64_array_opt, get_i64_array_opt,
-    get_timestamp_nanosecond_array_opt, get_u16_array, get_u16_array_opt,
+    get_timestamp_nanosecond_array_opt, get_u16_array, get_u16_array_opt, get_u32_array_opt,
 };
 use crate::error::Error as PdataError;
 use crate::otap::attr_hash::{AttrHasher, MetricIdentityHasher, mix_series_hash};
 use crate::otap::filter::{ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool};
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+use crate::proto::opentelemetry::metrics::v1::DataPointFlags;
 use crate::schema::{UTC_TIME_ZONE, consts, timestamp_nanosecond_type};
 
 const MAX_DENSE_METRIC_ID: usize = 65_536;
+const NO_RECORDED_VALUE_MASK: u32 = DataPointFlags::NoRecordedValueMask as u32;
 
 /// Bitmask of typed fields to materialize from selected `NumberDataPoints` rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,6 +248,16 @@ impl<'a> NumberPointSelection<'a> {
     pub fn double_value(&self) -> Result<Option<&'a Float64Array>, PdataError> {
         self.dp_batch
             .map(|rb| get_f64_array_opt(rb, consts::DOUBLE_VALUE))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// Borrow the `flags` column directly from `NumberDataPoints`.
+    // TODO(bwplotka): expose flags projection/mutation in NumberPointSlice and
+    // NumberPointMutation once RFC #5243 settles the ABI.
+    pub fn flags(&self) -> Result<Option<&'a UInt32Array>, PdataError> {
+        self.dp_batch
+            .map(|rb| get_u32_array_opt(rb, consts::FLAGS))
             .transpose()
             .map(Option::flatten)
     }
@@ -731,7 +743,7 @@ pub fn mutate_number_points(
 
     // Validate batch presence, column types, row bounds, and value kinds against
     // an immutable borrow before decoding IDs or mutating `records`.
-    let (num_rows, start_tz, keep_flags, new_starts, new_ints, new_dbls) = {
+    let (num_rows, start_tz, keep_flags, new_starts, new_ints, new_dbls, new_flags) = {
         let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
             return Err(PdataError::RecordBatchNotFound {
                 payload_type: ArrowPayloadType::NumberDataPoints,
@@ -742,6 +754,7 @@ pub fn mutate_number_points(
         let old_start = get_timestamp_nanosecond_array_opt(dp_rb, consts::START_TIME_UNIX_NANO)?;
         let old_int = get_i64_array_opt(dp_rb, consts::INT_VALUE)?;
         let old_dbl = get_f64_array_opt(dp_rb, consts::DOUBLE_VALUE)?;
+        let old_flags = get_u32_array_opt(dp_rb, consts::FLAGS)?;
         // Preserve an existing column timezone; default newly synthesized
         // `start_time_unix_nano` columns to UTC per OTAP spec section 5.5.2.
         let start_tz = match old_start {
@@ -783,6 +796,7 @@ pub fn mutate_number_points(
                 (vals, valid)
             })
         });
+        let mut new_flags: Option<(Vec<u32>, Vec<bool>)> = None;
 
         for i in 0..n_edits {
             let row = plan.row_indices[i] as usize;
@@ -864,12 +878,26 @@ pub fn mutate_number_points(
                             });
                         }
                     }
+                    // Clear `NO_RECORDED_VALUE` lazily when writing a concrete value so a
+                    // mutated point never carries both a value and a staleness flag.
+                    if let Some(fc) = old_flags
+                        && fc.is_valid(row)
+                        && (fc.value(row) & NO_RECORDED_VALUE_MASK) != 0
+                    {
+                        let (vals, _) = new_flags.get_or_insert_with(|| {
+                            (
+                                fc.values().to_vec(),
+                                (0..num_rows).map(|r| fc.is_valid(r)).collect(),
+                            )
+                        });
+                        vals[row] &= !NO_RECORDED_VALUE_MASK;
+                    }
                 }
             }
         }
 
         (
-            num_rows, start_tz, keep_flags, new_starts, new_ints, new_dbls,
+            num_rows, start_tz, keep_flags, new_starts, new_ints, new_dbls, new_flags,
         )
     };
 
@@ -932,6 +960,14 @@ pub fn mutate_number_points(
         None => None,
     };
 
+    let flags_arr: Option<ArrayRef> = match new_flags {
+        Some((vals, valid)) => {
+            let full = UInt32Array::new(ScalarBuffer::from(vals), opt_null_buffer(valid));
+            Some(filter_or_arc(Arc::new(full), keep_filter.as_ref())?)
+        }
+        None => None,
+    };
+
     let Some(dp_rb) = records.get(ArrowPayloadType::NumberDataPoints) else {
         return Err(PdataError::RecordBatchNotFound {
             payload_type: ArrowPayloadType::NumberDataPoints,
@@ -953,6 +989,7 @@ pub fn mutate_number_points(
             consts::START_TIME_UNIX_NANO => start_arr.as_ref(),
             consts::INT_VALUE => int_arr.as_ref(),
             consts::DOUBLE_VALUE => dbl_arr.as_ref(),
+            consts::FLAGS => flags_arr.as_ref(),
             _ => None,
         };
         if let Some(arr) = replacement {
@@ -2699,5 +2736,81 @@ mod tests {
         mutate_number_points(&mut records2, &drop_m0, &mut pool).expect("mutate2");
         assert!(records2.get(ArrowPayloadType::ResourceAttrs).is_none());
         assert!(records2.get(ArrowPayloadType::ScopeAttrs).is_none());
+    }
+
+    /// Scenario: A `NumberDataPoints` batch carries a `flags` column with `NoRecordedValueMask`
+    /// set on row 0 (alongside another flag bit) and unset on row 1; row 0 is updated with a
+    /// concrete value, then row 1 is updated while `NoRecordedValueMask` is absent.
+    /// Guarantees: `NumberPointSelection::flags()` borrows the flags column directly, writing a
+    /// value clears `NoRecordedValueMask` while preserving other bits and untouched rows, and
+    /// writing to rows without `NoRecordedValueMask` shares the `flags` column via `Arc::ptr_eq`.
+    #[test]
+    fn flags_accessor_and_lazy_clear_of_no_recorded_value_mask() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+
+        let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        let mut fields: Vec<Arc<Field>> = orig_dp.schema().fields().iter().cloned().collect();
+        let mut cols: Vec<ArrayRef> = orig_dp.columns().to_vec();
+        if let Some(pos) = fields.iter().position(|f| f.name() == consts::FLAGS) {
+            cols[pos] = Arc::new(UInt32Array::from(vec![
+                Some(NO_RECORDED_VALUE_MASK | 0b10),
+                Some(0),
+            ]));
+        } else {
+            fields.push(Arc::new(Field::new(consts::FLAGS, DataType::UInt32, true)));
+            cols.push(Arc::new(UInt32Array::from(vec![
+                Some(NO_RECORDED_VALUE_MASK | 0b10),
+                Some(0),
+            ])));
+        }
+        records
+            .set(
+                ArrowPayloadType::NumberDataPoints,
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).expect("dp with flags"),
+            )
+            .expect("set dp");
+
+        let mut scratch = NumberPointScratch::default();
+        let sel = select_number_points_plain(&records, None, None, &mut scratch).expect("select");
+        let flags_col = sel.flags().expect("flags").expect("flags col");
+        assert_eq!(flags_col.value(0), NO_RECORDED_VALUE_MASK | 0b10);
+        assert_eq!(flags_col.value(1), 0);
+
+        let mut pool = IdBitmapPool::new();
+        let write_row0 = NumberPointMutation {
+            row_indices: vec![0],
+            value_kind: Some(vec![0]),
+            value_bits: Some(vec![7]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &write_row0, &mut pool).expect("mutate row 0");
+        let flags_after = records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("dp")
+            .column_by_name(consts::FLAGS)
+            .expect("flags")
+            .clone();
+        let flags_u32 = flags_after
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .expect("u32");
+        assert_eq!(flags_u32.value(0), 0b10);
+        assert_eq!(flags_u32.value(1), 0);
+
+        // Mutating row 1 (which has no NoRecordedValueMask bit) shares the flags Arc without copying.
+        let write_row1 = NumberPointMutation {
+            row_indices: vec![1],
+            value_kind: Some(vec![0]),
+            value_bits: Some(vec![99]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &write_row1, &mut pool).expect("mutate row 1");
+        let flags_after2 = records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("dp")
+            .column_by_name(consts::FLAGS)
+            .expect("flags");
+        assert!(Arc::ptr_eq(&flags_after, flags_after2));
     }
 }
