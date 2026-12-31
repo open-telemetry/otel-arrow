@@ -134,18 +134,12 @@ fn is_plain_field(f: &Field) -> bool {
         .is_some_and(|v| v == consts::metadata::encodings::PLAIN)
 }
 
-/// Return `true` when all metric and number-datapoint ID/parent-ID columns are
-/// already plain-encoded (requiring no transport decoding).
+/// Return `true` when all present payload ID/parent-ID columns (including
+/// `resource.id` and `scope.id` on metric root batches) are already
+/// plain-encoded (requiring no transport decoding).
 #[must_use]
 pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
-    for pt in [
-        ArrowPayloadType::UnivariateMetrics,
-        ArrowPayloadType::ResourceAttrs,
-        ArrowPayloadType::NumberDataPoints,
-        ArrowPayloadType::NumberDpAttrs,
-        ArrowPayloadType::NumberDpExemplars,
-        ArrowPayloadType::NumberDpExemplarAttrs,
-    ] {
+    for &pt in records.allowed_payload_types() {
         let Some(rb) = records.get(pt) else {
             continue;
         };
@@ -157,13 +151,19 @@ pub fn all_number_point_ids_plain(records: &OtapArrowRecords) -> bool {
                 return false;
             }
         }
-        if pt == ArrowPayloadType::UnivariateMetrics
-            && let Ok(idx) = schema.index_of(consts::RESOURCE)
-            && let DataType::Struct(fields) = schema.field(idx).data_type()
-            && let Some(id_f) = fields.iter().find(|f| f.name() == consts::ID)
-            && !is_plain_field(id_f)
-        {
-            return false;
+        if matches!(
+            pt,
+            ArrowPayloadType::UnivariateMetrics | ArrowPayloadType::MultivariateMetrics
+        ) {
+            for struct_name in [consts::RESOURCE, consts::SCOPE] {
+                if let Ok(idx) = schema.index_of(struct_name)
+                    && let DataType::Struct(fields) = schema.field(idx).data_type()
+                    && let Some(id_f) = fields.iter().find(|f| f.name() == consts::ID)
+                    && !is_plain_field(id_f)
+                {
+                    return false;
+                }
+            }
         }
     }
     true
