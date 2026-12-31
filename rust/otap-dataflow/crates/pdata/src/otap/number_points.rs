@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, FixedSizeBinaryArray, FixedSizeBinaryBuilder, Float64Array,
-    Int64Array, RecordBatch, TimestampNanosecondArray, UInt16Array,
+    Int64Array, RecordBatch, StructArray, TimestampNanosecondArray, UInt16Array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
@@ -1206,18 +1206,75 @@ fn prune_empty_metrics(
         if records.get(child_pt).is_none() {
             continue;
         }
-        let Some(parent_ids) = UInt16Type::get_id_col_from_parent(&surviving_metrics, child_pt)?
-        else {
-            let _ = records.remove(child_pt);
-            continue;
-        };
         let mut bitmap = bitmap_pool.acquire();
-        bitmap.populate(parent_ids.iter().flatten().map(u32::from));
-        let res = filter_child_in_place::<UInt16Type>(records, child_pt, &bitmap);
+        let res = populate_surviving_parent_ids(&surviving_metrics, child_pt, &mut bitmap)
+            .and_then(|has_id_col| {
+                if has_id_col {
+                    filter_child_in_place::<UInt16Type>(records, child_pt, &bitmap)
+                } else {
+                    let _ = records.remove(child_pt);
+                    Ok(())
+                }
+            });
         bitmap_pool.release(bitmap);
         res?;
     }
     Ok(())
+}
+
+/// Populate `bitmap` with non-null parent IDs from `parent_rb` for `child_pt`.
+///
+/// For `ResourceAttrs` and `ScopeAttrs`, masks child `id` entries with the outer
+/// `StructArray` null buffer so null struct rows cannot keep stale IDs alive.
+/// Returns `Ok(false)` when the parent ID column (or enclosing struct) is absent.
+fn populate_surviving_parent_ids(
+    parent_rb: &RecordBatch,
+    child_pt: ArrowPayloadType,
+    bitmap: &mut IdBitmap,
+) -> Result<bool, PdataError> {
+    match child_pt {
+        ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs => {
+            let struct_name = if child_pt == ArrowPayloadType::ResourceAttrs {
+                consts::RESOURCE
+            } else {
+                consts::SCOPE
+            };
+            let Some(struct_arr) = parent_rb
+                .column_by_name(struct_name)
+                .and_then(|c| c.as_any().downcast_ref::<StructArray>())
+            else {
+                return Ok(false);
+            };
+            let Some(id_col) = struct_arr.column_by_name(consts::ID) else {
+                return Ok(false);
+            };
+            let id_arr = id_col
+                .as_any()
+                .downcast_ref::<UInt16Array>()
+                .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
+                    name: consts::ID.into(),
+                    actual: id_col.data_type().clone(),
+                    expect: DataType::UInt16,
+                })?;
+            for row in 0..id_arr.len() {
+                if struct_arr.is_valid(row) && id_arr.is_valid(row) {
+                    bitmap.insert(u32::from(id_arr.value(row)));
+                }
+            }
+            Ok(true)
+        }
+        _ => {
+            let Some(id_arr) = get_u16_array_opt(parent_rb, consts::ID)? else {
+                return Ok(false);
+            };
+            for row in 0..id_arr.len() {
+                if id_arr.is_valid(row) {
+                    bitmap.insert(u32::from(id_arr.value(row)));
+                }
+            }
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1231,7 +1288,6 @@ mod tests {
     };
     use crate::proto::opentelemetry::resource::v1::Resource;
     use crate::testing::round_trip::otlp_to_otap;
-    use arrow::array::StructArray;
     use arrow::datatypes::{Fields, TimeUnit};
     use std::collections::HashMap;
 
@@ -2487,5 +2543,161 @@ mod tests {
                 .num_rows(),
             1
         );
+    }
+
+    /// Scenario: Metric 0 has valid `resource`/`scope` structs with ID 0, while Metric 1 has
+    /// null `resource`/`scope` structs whose underlying child `id` buffers still contain `0`;
+    /// Metric 0's datapoint is dropped.
+    /// Guarantees: `prune_empty_metrics` masks child `id` values with the outer `StructArray`
+    /// null buffer and removes orphaned `ResourceAttrs` and `ScopeAttrs`, and also removes them
+    /// when `resource`/`scope` columns are absent.
+    #[test]
+    fn mutate_prune_respects_outer_struct_nulls_and_absent_resource_scope() {
+        use crate::schema::FieldExt;
+        use arrow::array::UInt8Array;
+
+        let id_field = Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding();
+        let res_fields: Fields = vec![id_field.clone()].into();
+        let scope_fields: Fields = vec![id_field.clone()].into();
+        let struct_nulls = NullBuffer::from(vec![true, false]);
+        let res_struct = StructArray::try_new(
+            res_fields.clone(),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 0])) as ArrayRef],
+            Some(struct_nulls.clone()),
+        )
+        .expect("res struct");
+        let scope_struct = StructArray::try_new(
+            scope_fields.clone(),
+            vec![Arc::new(UInt16Array::from(vec![0u16, 0])) as ArrayRef],
+            Some(struct_nulls),
+        )
+        .expect("scope struct");
+
+        let metrics_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(consts::METRIC_TYPE, DataType::UInt8, false),
+                Field::new(consts::NAME, DataType::Utf8, false),
+                Field::new(consts::RESOURCE, DataType::Struct(res_fields), true),
+                Field::new(consts::SCOPE, DataType::Struct(scope_fields), true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(UInt8Array::from(vec![
+                    crate::otlp::metrics::MetricType::Sum as u8,
+                    crate::otlp::metrics::MetricType::Sum as u8,
+                ])),
+                Arc::new(arrow::array::StringArray::from(vec!["m0", "m1"])),
+                Arc::new(res_struct),
+                Arc::new(scope_struct),
+            ],
+        )
+        .expect("metrics rb");
+
+        let dp_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(consts::INT_VALUE, DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            ],
+        )
+        .expect("dp rb");
+
+        let attr_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+                Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+                Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16])),
+                Arc::new(arrow::array::StringArray::from(vec!["k"])),
+                Arc::new(UInt8Array::from(vec![
+                    crate::otlp::attributes::AttributeValueType::Str as u8,
+                ])),
+                Arc::new(arrow::array::StringArray::from(vec!["drop"])),
+            ],
+        )
+        .expect("attr rb");
+
+        let mut records = OtapArrowRecords::Metrics(crate::otap::Metrics::default());
+        records
+            .set(ArrowPayloadType::UnivariateMetrics, metrics_rb)
+            .expect("set metrics");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, dp_rb)
+            .expect("set dp");
+        records
+            .set(ArrowPayloadType::ResourceAttrs, attr_rb.clone())
+            .expect("set res attrs");
+        records
+            .set(ArrowPayloadType::ScopeAttrs, attr_rb.clone())
+            .expect("set scope attrs");
+
+        let mut pool = IdBitmapPool::new();
+        let drop_m0 = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &drop_m0, &mut pool).expect("mutate");
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::UnivariateMetrics)
+                .expect("m1 survives")
+                .num_rows(),
+            1
+        );
+        assert!(records.get(ArrowPayloadType::ResourceAttrs).is_none());
+        assert!(records.get(ArrowPayloadType::ScopeAttrs).is_none());
+
+        // Also verify absent resource/scope columns on UnivariateMetrics remove orphaned attr tables.
+        let m_no_structs = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(consts::METRIC_TYPE, DataType::UInt8, false),
+                Field::new(consts::NAME, DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(UInt8Array::from(vec![
+                    crate::otlp::metrics::MetricType::Sum as u8,
+                    crate::otlp::metrics::MetricType::Sum as u8,
+                ])),
+                Arc::new(arrow::array::StringArray::from(vec!["m0", "m1"])),
+            ],
+        )
+        .expect("metrics without structs");
+        let dp_rb2 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(consts::INT_VALUE, DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(UInt16Array::from(vec![0u16, 1])),
+                Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+            ],
+        )
+        .expect("dp2");
+        let mut records2 = OtapArrowRecords::Metrics(crate::otap::Metrics::default());
+        records2
+            .set(ArrowPayloadType::UnivariateMetrics, m_no_structs)
+            .expect("set m");
+        records2
+            .set(ArrowPayloadType::NumberDataPoints, dp_rb2)
+            .expect("set dp2");
+        records2
+            .set(ArrowPayloadType::ResourceAttrs, attr_rb.clone())
+            .expect("set res");
+        records2
+            .set(ArrowPayloadType::ScopeAttrs, attr_rb)
+            .expect("set scope");
+        mutate_number_points(&mut records2, &drop_m0, &mut pool).expect("mutate2");
+        assert!(records2.get(ArrowPayloadType::ResourceAttrs).is_none());
+        assert!(records2.get(ArrowPayloadType::ScopeAttrs).is_none());
     }
 }
