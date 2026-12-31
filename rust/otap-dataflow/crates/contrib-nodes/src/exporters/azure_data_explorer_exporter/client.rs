@@ -267,18 +267,17 @@ impl AzureDataExplorerClient {
                     ),
                 )
                 .await
-                .map_err(|_| {
+                .unwrap_or_else(|_| {
                     self.metrics
                         .borrow_mut()
                         .record_http_response(HttpResponse::NetworkError);
-                    Error::OperationTimeout {
+                    Err(Error::OperationTimeout {
                         timeout: self.timeout,
-                    }
-                })?;
+                    })
+                });
                 match result {
                     Ok(duration) => Ok(duration),
-                    Err(error) if error.is_refusal() => Err(attempt_metrics.refused(error)),
-                    Err(error) => Err(attempt_metrics.failed(error)),
+                    Err(error) => Err(attempt_metrics.error(error.error_type(), error)),
                 }
             })
             .await;
@@ -897,7 +896,7 @@ mod tests {
     }
 
     /// Scenario: ADX returns 429 or 500 with no retries configured.
-    /// Guarantees: exhaustion reports one attempt and preserves refusal/failure classification in errors and metrics.
+    /// Guarantees: exhaustion reports one attempt and preserves refusal/failure classification and `error.type` in errors and metrics.
     #[tokio::test]
     async fn classifies_shared_attempt_outcomes() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -952,6 +951,16 @@ mod tests {
                 payload.len() as u64
             );
             assert!(attempted_recorded(&snapshots, outcome, "duration"));
+        }
+        for (outcome, error_type) in [
+            ("refused", "resource_exhausted"),
+            ("failure", "server_error"),
+        ] {
+            assert!(snapshots.iter().any(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                    && snapshot.measurement_attribute_value("error.type") == Some(error_type)
+            }));
         }
     }
 
@@ -1101,7 +1110,7 @@ mod tests {
     }
 
     /// Scenario: an ADX request remains in flight until the operation deadline.
-    /// Guarantees: the timed-out physical attempt records one failed attempt and one network-error response.
+    /// Guarantees: the timed-out physical attempt records one `failure` / `timeout` attempt and one network-error response.
     #[tokio::test]
     async fn request_deadline_records_http_response_outcome() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -1143,6 +1152,11 @@ mod tests {
             attempted_metric(&snapshots, Outcome::Failure, "messages"),
             1
         );
+        assert!(snapshots.iter().any(|snapshot| {
+            snapshot.descriptor().name == "exporter.attempted"
+                && snapshot.measurement_attribute_value("outcome") == Some("failure")
+                && snapshot.measurement_attribute_value("error.type") == Some("timeout")
+        }));
         assert_eq!(http_response_metric(&snapshots, "network_error"), 1);
     }
 

@@ -9,6 +9,7 @@ use otel_arrow_dfe_engine::context::PipelineContext;
 #[cfg(test)]
 use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
 use otel_arrow_dfe_otap::metrics::ExporterMetrics;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 #[cfg(test)]
 use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
@@ -30,6 +31,19 @@ pub(super) enum ConsoleExportErrorType {
     Formatting,
     /// The rendered output could not be written to stdout.
     Write,
+}
+
+impl From<ConsoleExportErrorType> for ErrorType {
+    fn from(error_type: ConsoleExportErrorType) -> Self {
+        match error_type {
+            ConsoleExportErrorType::OtlpViewCreation | ConsoleExportErrorType::OtapViewCreation => {
+                Self::Decoding
+            }
+            ConsoleExportErrorType::UnsupportedSignal => Self::Configuration,
+            ConsoleExportErrorType::Formatting => Self::Encoding,
+            ConsoleExportErrorType::Write => Self::Io,
+        }
+    }
 }
 
 /// Fixed output-format context for console exporter failure metrics.
@@ -178,7 +192,10 @@ mod tests {
             .attempt(SignalType::Logs)
             .run(async |attempt| {
                 attempt.set_item_count_with(|| 0);
-                Err::<(), _>(attempt.failed(ConsoleExportErrorType::OtlpViewCreation))
+                Err::<(), _>(attempt.error(
+                    ConsoleExportErrorType::OtlpViewCreation.into(),
+                    ConsoleExportErrorType::OtlpViewCreation,
+                ))
             })
             .await;
         let result = metrics.boundary.record(completed);
@@ -189,7 +206,10 @@ mod tests {
             .attempt(SignalType::Metrics)
             .run(async |attempt| {
                 attempt.set_item_count_with(|| 0);
-                Err::<(), _>(attempt.failed(ConsoleExportErrorType::UnsupportedSignal))
+                Err::<(), _>(attempt.error(
+                    ConsoleExportErrorType::UnsupportedSignal.into(),
+                    ConsoleExportErrorType::UnsupportedSignal,
+                ))
             })
             .await;
         let result = metrics.boundary.record(completed);
@@ -247,7 +267,10 @@ mod tests {
             .attempt(SignalType::Traces)
             .run(async |attempt| {
                 attempt.set_item_count_with(|| 0);
-                Err::<(), _>(attempt.failed(ConsoleExportErrorType::UnsupportedSignal))
+                Err::<(), _>(attempt.error(
+                    ConsoleExportErrorType::UnsupportedSignal.into(),
+                    ConsoleExportErrorType::UnsupportedSignal,
+                ))
             })
             .await;
         let result = metrics.boundary.record(completed);

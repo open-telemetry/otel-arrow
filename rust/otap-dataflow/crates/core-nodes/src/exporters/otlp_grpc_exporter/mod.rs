@@ -50,6 +50,7 @@ use otel_arrow_dfe_pdata::OtlpProtoBytes;
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{EncodePolicy, PdataEncoding};
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -802,9 +803,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
                         Err(error) => {
                             let completed = attempt
                                 .run(async |attempt| {
-                                    Err::<(), _>(
-                                        attempt.refused(OtlpGrpcExporterErrorType::Context),
-                                    )
+                                    Err::<(), _>(attempt.error(
+                                        OtlpGrpcExporterErrorType::Context.into(),
+                                        OtlpGrpcExporterErrorType::Context,
+                                    ))
                                 })
                                 .await;
                             let error_type = self
@@ -840,9 +842,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
                         Err(error) => {
                             let completed = attempt
                                 .run(async |attempt| {
-                                    Err::<(), _>(
-                                        attempt.failed(OtlpGrpcExporterErrorType::Encoding),
-                                    )
+                                    Err::<(), _>(attempt.error(
+                                        OtlpGrpcExporterErrorType::Encoding.into(),
+                                        OtlpGrpcExporterErrorType::Encoding,
+                                    ))
                                 })
                                 .await;
                             let error_type = self
@@ -1097,7 +1100,10 @@ async fn nack_without_usable_auth(
     attempt.set_item_count_with(|| pdata.num_items() as u64);
     let completed = attempt
         .run(async |attempt| {
-            Err::<(), _>(attempt.refused(OtlpGrpcExporterErrorType::Authentication))
+            Err::<(), _>(attempt.error(
+                ErrorType::Authentication,
+                OtlpGrpcExporterErrorType::Authentication,
+            ))
         })
         .await;
     let error_type = metrics
@@ -1340,8 +1346,7 @@ fn make_export_future(
                 };
                 match result {
                     Ok(client) => Ok(client),
-                    Err(error) if (error.0).0.is_refusal() => Err(attempt.refused(error)),
-                    Err(error) => Err(attempt.failed(error)),
+                    Err(error) => Err(attempt.error((error.0).0.into(), error)),
                 }
             })
             .await;
@@ -3630,13 +3635,16 @@ mod tests {
         };
         let attempt = runtime.block_on(metrics.boundary.attempt(SignalType::Logs).run(
             async |attempt| {
-                Err(attempt.refused((
+                Err(attempt.error(
+                    ErrorType::Authentication,
                     (
-                        OtlpGrpcExporterErrorType::Authentication,
-                        tonic::Status::unauthenticated("token rejected"),
+                        (
+                            OtlpGrpcExporterErrorType::Authentication,
+                            tonic::Status::unauthenticated("token rejected"),
+                        ),
+                        client,
                     ),
-                    client,
-                )))
+                ))
             },
         ));
         let completed = CompletedExport {

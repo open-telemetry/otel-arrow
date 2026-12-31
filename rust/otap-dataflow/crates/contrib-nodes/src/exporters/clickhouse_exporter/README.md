@@ -414,9 +414,15 @@ Input PData message volume is reported by the engine through
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.attempted.messages` | `{message}` | `signal`, `outcome` | Number of ClickHouse export attempts, including preparation-only outcomes. |
-| `exporter.attempted.duration` | `s` | `signal`, `outcome` | Attempt time through the terminal ClickHouse write result, excluding Ack/Nack notification. Emitted when component duration is enabled. |
-| `exporter.attempted.items` | `{item}` | `signal`, `outcome` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Number of ClickHouse export attempts, including preparation-only outcomes. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Attempt time through the terminal ClickHouse write result, excluding Ack/Nack notification. Emitted when component duration is enabled. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome`, `error.type` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
 
 #### `exporter.clickhouse`
 

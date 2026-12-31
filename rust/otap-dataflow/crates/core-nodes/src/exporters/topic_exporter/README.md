@@ -57,9 +57,15 @@ tracked separately. Duration and item accounting follow the node telemetry polic
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.attempted.messages` | `{message}` | `signal`, `outcome` | Number of topic admission attempts. |
-| `exporter.attempted.duration` | `s` | `signal`, `outcome` | Time spent preparing and admitting a batch. |
-| `exporter.attempted.items` | `{item}` | `signal`, `outcome` | Signal items belonging to the attempted publish. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Number of topic admission attempts. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Time spent preparing and admitting a batch. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome`, `error.type` | Signal items belonging to the attempted publish. |
+
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
 
 #### `exporter.topic.rejections`
 

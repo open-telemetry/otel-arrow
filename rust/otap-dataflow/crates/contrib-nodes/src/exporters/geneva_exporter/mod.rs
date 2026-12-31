@@ -74,7 +74,7 @@ use prost::Message as ProstMessage;
 // Use crate-relative paths since we're now a module within otap
 use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
-use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome};
 
 mod agent_fed_source;
 mod gcs_token_provider;
@@ -82,7 +82,9 @@ mod metrics;
 
 use agent_fed_source::AgentFedGenevaSource;
 use gcs_token_provider::GenevaGcsTokenProvider;
-use metrics::{GenevaExporterErrorType, GenevaExporterMetrics, GenevaExporterSkipReason};
+use metrics::{
+    GenevaExporterErrorType, GenevaExporterMetrics, GenevaExporterSkipReason, upload_error_type,
+};
 use otel_arrow_dfe_engine::capability::ExtensionCapability;
 use otel_arrow_dfe_engine::capability::auth::agent_fed_credential_provider::AgentFedCredentialProvider as AgentFedCredentialProviderCap;
 use otel_arrow_dfe_engine::capability::auth::bearer_token_provider::BearerTokenProvider as BearerTokenProviderCap;
@@ -1198,7 +1200,10 @@ enum GenevaExportError {
     /// Failed before any upload attempt (decode/convert/encode/unsupported
     /// signal). These are always caused by the payload itself, so retrying
     /// the identical bytes can never succeed.
-    Preparation { message: String, outcome: Outcome },
+    Preparation {
+        message: String,
+        error_type: GenevaExporterErrorType,
+    },
     /// Failed during upload; the outcome was already recorded against the
     /// exporter-attempt metrics boundary.
     AttemptAlreadyRecorded(GenevaUploadFailure),
@@ -1243,23 +1248,18 @@ impl GenevaUploadFailure {
 }
 
 impl GenevaExportError {
-    fn failed(message: String) -> Self {
+    fn preparation(error_type: GenevaExporterErrorType, message: String) -> Self {
         Self::Preparation {
             message,
-            outcome: Outcome::Failure,
+            error_type,
         }
     }
 
-    fn refused(message: String) -> Self {
-        Self::Preparation {
-            message,
-            outcome: Outcome::Refused,
-        }
-    }
-
-    const fn unsubmitted_outcome(&self) -> Option<Outcome> {
+    /// Returns the shared error type of a failure that never reached an
+    /// upload attempt, or `None` when the upload attempt was already recorded.
+    fn unsubmitted_error_type(&self) -> Option<ErrorType> {
         match self {
-            Self::Preparation { outcome, .. } => Some(*outcome),
+            Self::Preparation { error_type, .. } => Some((*error_type).into()),
             Self::AttemptAlreadyRecorded(_) => None,
         }
     }
@@ -1316,11 +1316,7 @@ async fn upload_batch_attempt(
                 .map_err(|error| {
                     let error_type = GenevaExporterErrorType::from_upload_error(&error);
                     let failure = GenevaUploadFailure::new(&error, signal, agent_fed);
-                    if error_type.is_refusal() {
-                        attempt.refused((error_type, failure))
-                    } else {
-                        attempt.failed((error_type, failure))
-                    }
+                    attempt.error(upload_error_type(&error), (error_type, failure))
                 })
                 .map(|()| batch.row_count as u64)
         })
@@ -1411,9 +1407,10 @@ impl GenevaExporter {
                     .record_encoding(signal, Outcome::Failure, started_at);
                 self.metrics
                     .record_failure(signal, GenevaExporterErrorType::Encoding);
-                Err(GenevaExportError::failed(format!(
-                    "Failed to encode {signal:?}: {error}"
-                )))
+                Err(GenevaExportError::preparation(
+                    GenevaExporterErrorType::Encoding,
+                    format!("Failed to encode {signal:?}: {error}"),
+                ))
             }
         }
     }
@@ -1535,7 +1532,10 @@ impl GenevaExporter {
                 .map_err(|error| {
                     self.metrics
                         .record_failure(signal_type, GenevaExporterErrorType::Conversion);
-                    GenevaExportError::failed(error.to_string())
+                    GenevaExportError::preparation(
+                        GenevaExporterErrorType::Conversion,
+                        error.to_string(),
+                    )
                 })?;
             match otap_records {
                 mut otap_records @ OtapArrowRecords::Logs(_) => {
@@ -1549,16 +1549,19 @@ impl GenevaExporter {
                             SignalType::Logs,
                             GenevaExporterErrorType::TransportDecoding,
                         );
-                        GenevaExportError::failed(format!(
-                            "Failed to decode OTAP transport-optimized log IDs: {}",
-                            e
-                        ))
+                        GenevaExportError::preparation(
+                            GenevaExporterErrorType::TransportDecoding,
+                            format!("Failed to decode OTAP transport-optimized log IDs: {}", e),
+                        )
                     })?;
 
                     let logs_view = OtapLogsView::try_from(&otap_records).map_err(|e| {
                         self.metrics
                             .record_failure(SignalType::Logs, GenevaExporterErrorType::Conversion);
-                        GenevaExportError::failed(format!("Failed to build OTAP logs view: {}", e))
+                        GenevaExportError::preparation(
+                            GenevaExporterErrorType::Conversion,
+                            format!("Failed to build OTAP logs view: {}", e),
+                        )
                     })?;
 
                     let batches = self.encode_batches(SignalType::Logs, |client| {
@@ -1597,9 +1600,10 @@ impl GenevaExporter {
                                 SignalType::Traces,
                                 GenevaExporterErrorType::Conversion,
                             );
-                            GenevaExportError::failed(format!(
-                                "Failed to convert OTAP to OTLP: {e:?}"
-                            ))
+                            GenevaExportError::preparation(
+                                GenevaExporterErrorType::Conversion,
+                                format!("Failed to convert OTAP to OTLP: {e:?}"),
+                            )
                         })?;
 
                     // Decode OTLP bytes to ResourceSpans
@@ -1609,10 +1613,10 @@ impl GenevaExporter {
                                 SignalType::Traces,
                                 GenevaExporterErrorType::ProtobufDecoding,
                             );
-                            GenevaExportError::failed(format!(
-                                "Failed to decode traces request: {}",
-                                e
-                            ))
+                            GenevaExportError::preparation(
+                                GenevaExporterErrorType::ProtobufDecoding,
+                                format!("Failed to decode traces request: {}", e),
+                            )
                         })?;
 
                     // Encode and compress using Geneva client
@@ -1637,7 +1641,8 @@ impl GenevaExporter {
                         SignalType::Metrics,
                         GenevaExporterErrorType::UnsupportedSignal,
                     );
-                    Err(GenevaExportError::refused(
+                    Err(GenevaExportError::preparation(
+                        GenevaExporterErrorType::UnsupportedSignal,
                         "Geneva exporter does not support metrics signal".to_string(),
                     ))
                 }
@@ -1661,7 +1666,10 @@ impl GenevaExporter {
                             SignalType::Logs,
                             GenevaExporterErrorType::ProtobufDecoding,
                         );
-                        GenevaExportError::failed(format!("Failed to decode logs request: {}", e))
+                        GenevaExportError::preparation(
+                            GenevaExporterErrorType::ProtobufDecoding,
+                            format!("Failed to decode logs request: {}", e),
+                        )
                     })?;
 
                     // Encode and compress using Geneva client
@@ -1695,10 +1703,10 @@ impl GenevaExporter {
                                 SignalType::Traces,
                                 GenevaExporterErrorType::ProtobufDecoding,
                             );
-                            GenevaExportError::failed(format!(
-                                "Failed to decode traces request: {}",
-                                e
-                            ))
+                            GenevaExportError::preparation(
+                                GenevaExporterErrorType::ProtobufDecoding,
+                                format!("Failed to decode traces request: {}", e),
+                            )
                         })?;
 
                     // Encode and compress using Geneva client
@@ -1723,7 +1731,8 @@ impl GenevaExporter {
                         SignalType::Metrics,
                         GenevaExporterErrorType::UnsupportedSignal,
                     );
-                    Err(GenevaExportError::refused(
+                    Err(GenevaExportError::preparation(
+                        GenevaExporterErrorType::UnsupportedSignal,
                         "Geneva exporter does not support metrics signal".to_string(),
                     ))
                 }
@@ -1835,10 +1844,7 @@ impl Exporter<OtapPdata> for GenevaExporter {
                         Ok(batches_uploaded) => {
                             if batches_uploaded == 0 {
                                 self.metrics
-                                    .record_unsubmitted_attempt(
-                                        unsubmitted_attempt,
-                                        Outcome::Success,
-                                    )
+                                    .record_unsubmitted_attempt(unsubmitted_attempt, Ok(()))
                                     .await;
                             }
                             effect_handler
@@ -1846,9 +1852,12 @@ impl Exporter<OtapPdata> for GenevaExporter {
                                 .await?;
                         }
                         Err(error) => {
-                            if let Some(outcome) = error.unsubmitted_outcome() {
+                            if let Some(error_type) = error.unsubmitted_error_type() {
                                 self.metrics
-                                    .record_unsubmitted_attempt(unsubmitted_attempt, outcome)
+                                    .record_unsubmitted_attempt(
+                                        unsubmitted_attempt,
+                                        Err(error_type),
+                                    )
                                     .await;
                             }
                             otel_info!(
@@ -2470,7 +2479,7 @@ mod tests {
                     agent_fed,
                 ));
                 assert_eq!(error.is_permanent(), permanent);
-                assert_eq!(error.unsubmitted_outcome(), None);
+                assert_eq!(error.unsubmitted_error_type(), None);
                 let nack =
                     error.into_nack(OtapPdata::new_default(OtapPayload::empty(SignalType::Logs)));
                 assert_eq!(nack.permanent, permanent);

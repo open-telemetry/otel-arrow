@@ -61,6 +61,7 @@ use otel_arrow_dfe_otap::OTAP_EXPORTER_FACTORIES;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 #[cfg(test)]
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -330,7 +331,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                         Ok(arrow_pdata) => arrow_pdata,
                         Err(error) => {
                             if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
-                                let err = attempt.failed(error.to_string());
+                                let err = attempt.error(ErrorType::Decoding, error.to_string());
                                 let completed = attempt.complete::<(), String>(Err(err));
                                 _ = io.boundary.record(completed);
                             }
@@ -348,7 +349,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                     // to unvalidated parquet records
                     if let Err(e) = otap_batch.decode_transport_optimized_ids() {
                         if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
-                            let err = attempt.failed(e.to_string());
+                            let err = attempt.error(ErrorType::Decoding, e.to_string());
                             let completed = attempt.complete::<(), String>(Err(err));
                             _ = io.boundary.record(completed);
                         }
@@ -368,7 +369,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                     let id_gen_result = id_generator.generate_unique_ids(&mut otap_batch);
                     if let Err(e) = id_gen_result {
                         if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
-                            let err = attempt.failed(e.to_string());
+                            let err = attempt.error(ErrorType::Internal, e.to_string());
                             let completed = attempt.complete::<(), String>(Err(err));
                             _ = io.boundary.record(completed);
                         }
@@ -388,7 +389,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                     // ensure the batches has the schema the parquet writer expects
                     if let Err(e) = transform_to_known_schema(&mut otap_batch) {
                         if let (Some(io), Some(attempt)) = (self.io_metrics.as_mut(), attempt) {
-                            let err = attempt.failed(e.to_string());
+                            let err = attempt.error(ErrorType::Encoding, e.to_string());
                             let completed = attempt.complete::<(), String>(Err(err));
                             _ = io.boundary.record(completed);
                         }
@@ -437,7 +438,7 @@ impl Exporter<OtapPdata> for ParquetExporter {
                             if let Some(io) = self.io_metrics.as_mut() {
                                 record_io_metrics(io, e.stats);
                                 if let Some(attempt) = attempt {
-                                    let err = attempt.failed(e.to_string());
+                                    let err = attempt.error(ErrorType::Io, e.to_string());
                                     let completed = attempt.complete::<(), String>(Err(err));
                                     _ = io.boundary.record(completed);
                                 }

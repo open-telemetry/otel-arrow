@@ -7,7 +7,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalAttributes};
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, SignalAttributes};
 use otel_arrow_dfe_telemetry::error::Error;
 use otel_arrow_dfe_telemetry::instrument::Counter;
 use otel_arrow_dfe_telemetry::metrics::MeasurementMetricSet;
@@ -86,13 +86,13 @@ impl ClickhouseExporterMetrics {
     }
 
     /// Records one completed exporter attempt.
-    pub async fn record_attempt(&mut self, attempt: ExporterAttempt, outcome: Outcome) {
+    pub async fn record_attempt(
+        &mut self,
+        attempt: ExporterAttempt,
+        result: Result<(), ErrorType>,
+    ) {
         let completed = attempt
-            .run(async |attempt| match outcome {
-                Outcome::Success => Ok(()),
-                Outcome::Failure => Err(attempt.failed(())),
-                Outcome::Refused => Err(attempt.refused(())),
-            })
+            .run(async |attempt| result.map_err(|error_type| attempt.error(error_type, ())))
             .await;
         _ = self.boundary.record(completed);
     }
@@ -594,13 +594,11 @@ mod tests {
         let mut metrics = ClickhouseExporterMetrics::new(&pipeline_ctx);
 
         let attempt_success = metrics.boundary.attempt(SignalType::Logs);
-        metrics
-            .record_attempt(attempt_success, Outcome::Success)
-            .await;
+        metrics.record_attempt(attempt_success, Ok(())).await;
 
         let attempt_failure = metrics.boundary.attempt(SignalType::Traces);
         metrics
-            .record_attempt(attempt_failure, Outcome::Failure)
+            .record_attempt(attempt_failure, Err(ErrorType::Encoding))
             .await;
 
         let snapshots = metrics.terminal_snapshots();

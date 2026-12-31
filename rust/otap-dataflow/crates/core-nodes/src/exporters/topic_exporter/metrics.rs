@@ -6,6 +6,7 @@
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::ExporterMetrics;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, Gauge};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet, MetricSetSnapshot};
@@ -21,6 +22,17 @@ pub(super) enum TopicRejectionReason {
     OutcomeCapacity,
     /// Shutdown interrupted the publish before topic admission.
     Shutdown,
+}
+
+impl TopicRejectionReason {
+    /// Returns the shared error type, or `None` for shutdown, which has no
+    /// shared error type yet and stays unclassified.
+    pub(super) const fn error_type(self) -> Option<ErrorType> {
+        match self {
+            Self::QueueFull | Self::OutcomeCapacity => Some(ErrorType::ResourceExhausted),
+            Self::Shutdown => None,
+        }
+    }
 }
 
 /// Bounded result observed for an admitted tracked publish.
@@ -186,7 +198,10 @@ mod tests {
     }
 
     /// Scenario: Topic publishes succeed and are refused for distinct bounded reasons.
-    /// Guarantees: Shared outcomes and topic-specific rejection reasons remain consistently partitioned.
+    /// Guarantees: Queue-full and outcome-capacity refusals carry
+    /// `error.type=resource_exhausted`, shutdown stays an unclassified refusal,
+    /// success has no `error.type`, and topic-specific rejection reasons remain
+    /// partitioned.
     #[tokio::test]
     async fn attempts_and_rejections_use_bounded_outcome_buckets() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
@@ -210,7 +225,12 @@ mod tests {
             let completed = metrics
                 .boundary
                 .attempt(SignalType::Logs)
-                .run(async |attempt| Err::<(), _>(attempt.refused(reason)))
+                .run(async |attempt| {
+                    Err::<(), _>(match reason.error_type() {
+                        Some(error_type) => attempt.error(error_type, reason),
+                        None => attempt.refused(reason),
+                    })
+                })
                 .await;
             let result = metrics.boundary.record(completed);
             assert_eq!(result, Err(reason));
@@ -218,24 +238,21 @@ mod tests {
         }
 
         let snapshots = metrics.terminal_snapshots();
-        assert_eq!(
-            metric_value(
-                &snapshots,
-                "exporter.attempted",
-                "messages",
-                &[("signal", "logs"), ("outcome", "success")],
-            ),
-            1
-        );
-        assert_eq!(
-            metric_value(
-                &snapshots,
-                "exporter.attempted",
-                "messages",
-                &[("signal", "logs"), ("outcome", "refused")],
-            ),
-            3
-        );
+        let attempted = |outcome: &str, error_type: Option<&str>| {
+            snapshots
+                .iter()
+                .filter(|snapshot| {
+                    snapshot.descriptor().name == "exporter.attempted"
+                        && snapshot.measurement_attribute_value("signal") == Some("logs")
+                        && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                        && snapshot.measurement_attribute_value("error.type") == error_type
+                })
+                .map(|snapshot| snapshot.get_metrics()[0].to_u64_lossy())
+                .sum::<u64>()
+        };
+        assert_eq!(attempted("success", None), 1);
+        assert_eq!(attempted("refused", Some("resource_exhausted")), 2);
+        assert_eq!(attempted("refused", None), 1);
         for reason in ["queue_full", "outcome_capacity", "shutdown"] {
             assert_eq!(
                 metric_value(

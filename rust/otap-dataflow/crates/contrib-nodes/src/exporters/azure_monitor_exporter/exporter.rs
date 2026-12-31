@@ -34,7 +34,7 @@ use super::state::AzureMonitorExporterState;
 use super::transformer::Transformer;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 
-use otel_arrow_dfe_telemetry::common_attributes::{HttpResponse, Outcome};
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, HttpResponse, Outcome};
 
 use bytes::Bytes;
 use std::cell::RefCell;
@@ -233,8 +233,7 @@ impl AzureMonitorExporter {
     ) -> Result<(), EngineError> {
         // Export failed - Nack ALL messages in this batch, remove entirely
         let failed_messages = self.state.remove_batch_failure(batch_id);
-        // A 4xx client-error status is a backend refusal, not an exporter
-        // failure; classify the terminal batch outcome the same way the shared
+        // Classify the terminal batch outcome the same way the shared
         // per-attempt metrics do. `is_refusal` unwraps the retry-exhausted
         // `ExportFailed` wrapper so a non-retryable 4xx still reports `refused`.
         let outcome = if error.is_refusal() {
@@ -285,7 +284,9 @@ impl AzureMonitorExporter {
             let completed = attempt
                 .run(async |attempt| {
                     attempt.set_item_count_with(|| pending_batch.row_count);
-                    Err::<std::time::Duration, _>(attempt.failed(Error::NoBearerToken { reason }))
+                    Err::<std::time::Duration, _>(
+                        attempt.error(ErrorType::Authentication, Error::NoBearerToken { reason }),
+                    )
                 })
                 .await;
             let _ = self.metrics.borrow_mut().boundary.record(completed);
@@ -1100,9 +1101,8 @@ mod tests {
             exporter.state.batch_to_msg.is_empty(),
             "the undispatchable batch must be failed, not stranded"
         );
-        // The reaped 401 is a 4xx backend refusal, so its terminal batch lands
-        // in the `refused` bucket. The batch that could not be stamped failed
-        // locally with no bearer token, so it lands in the `failure` bucket.
+        // The reaped 401 and the batch that could not be stamped for lack of a
+        // usable bearer token are both `authentication` refusals.
         assert_eq!(
             exporter
                 .metrics
@@ -1110,8 +1110,8 @@ mod tests {
                 .batch_for(Outcome::Refused)
                 .batches
                 .get(),
-            1,
-            "the 401-completed batch must be recorded as refused"
+            2,
+            "the 401-completed and unstamped batches must be recorded as refused"
         );
         assert_eq!(
             exporter
@@ -1120,8 +1120,8 @@ mod tests {
                 .batch_for(Outcome::Failure)
                 .batches
                 .get(),
-            1,
-            "the batch that could not be stamped must be recorded as failed"
+            0,
+            "no authentication batch may be recorded as failed"
         );
     }
 
@@ -1171,12 +1171,12 @@ mod tests {
 
     /// Scenario: a finalized batch is ready to export but no usable bearer token
     /// is cached, so the exporter drops it before reaching the HTTP client.
-    /// Guarantees: the pre-submission preparation failure still records exactly
-    /// one shared `exporter.attempted` observation in the `failure` bucket, so
-    /// attempt accounting stays aligned with the terminal batch outcome even
+    /// Guarantees: the drop still records exactly one shared `exporter.attempted`
+    /// observation as `outcome=refused,error.type=authentication`, so attempt
+    /// accounting stays aligned with the refused terminal batch outcome even
     /// though no HTTP request is sent.
     #[tokio::test]
-    async fn no_bearer_token_drop_records_a_failed_shared_attempt() {
+    async fn no_bearer_token_drop_records_an_authentication_refusal() {
         let mut exporter = exporter_with_interests(
             "http://localhost".to_string(),
             Interests::NODE_INPUT_METRICS,
@@ -1202,22 +1202,30 @@ mod tests {
             exporter
                 .metrics
                 .borrow()
-                .batch_for(Outcome::Failure)
+                .batch_for(Outcome::Refused)
                 .batches
                 .get(),
             1,
-            "the dropped batch must be recorded as a failed terminal batch"
+            "the dropped batch must be recorded as a refused terminal batch"
         );
         let snapshots = exporter.metrics.borrow_mut().terminal_snapshots();
         assert_eq!(
-            attempted_messages(&snapshots, Outcome::Failure),
+            attempted_messages(&snapshots, Outcome::Refused),
             1,
-            "the no-token drop must record one failed shared attempt"
+            "the no-token drop must record one refused shared attempt"
         );
         assert_eq!(
             attempted_messages(&snapshots, Outcome::Success),
             0,
             "the no-token drop must not record a successful attempt"
+        );
+        assert!(
+            snapshots.iter().any(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("outcome") == Some("refused")
+                    && snapshot.measurement_attribute_value("error.type") == Some("authentication")
+            }),
+            "missing credentials are classified as `authentication`"
         );
     }
 

@@ -18,6 +18,7 @@ use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
 use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_otap::testing::TestCallData;
 use otel_arrow_dfe_pdata::OtlpProtoBytes;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::diagnostics::SignalSet;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use serde_json::{Map, Value, json};
@@ -333,13 +334,7 @@ fn delivery_retryability_matches_auth_aware_nacks() {
                         let attempt = metrics
                             .boundary
                             .attempt(SignalType::Logs)
-                            .run(async |attempt| {
-                                Err(if category.is_refusal() {
-                                    attempt.refused(error)
-                                } else {
-                                    attempt.failed(error)
-                                })
-                            })
+                            .run(async |attempt| Err(attempt.error(category.into(), error)))
                             .await;
                         let rejected = finalize_completed_export(
                             CompletedExport {
@@ -429,10 +424,13 @@ fn notification_failure_does_not_redefine_delivery() {
                         .attempt(SignalType::Logs)
                         .run(async |attempt| {
                             if rejected {
-                                Err(attempt.refused(ServiceRequestError::PartialRejection {
-                                    rejected: 1,
-                                    error_message: "partial rejection".into(),
-                                }))
+                                Err(attempt.error(
+                                    ErrorType::Rejected,
+                                    ServiceRequestError::PartialRejection {
+                                        rejected: 1,
+                                        error_message: "partial rejection".into(),
+                                    },
+                                ))
                             } else {
                                 Ok::<_, ErrorWithOutcome<ServiceRequestError>>(())
                             }

@@ -7,6 +7,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::http_client_auth::HttpClientAuthProvider;
 use otel_arrow_dfe_otap::metrics::ExporterMetrics;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, UpDownCounter};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet, MetricSetSnapshot};
@@ -62,14 +63,25 @@ impl OtlpGrpcExporterErrorType {
             Code::Ok => Self::Other,
         }
     }
+}
 
-    /// Returns whether the destination refused the attempt without an exporter failure.
-    #[must_use]
-    pub(super) const fn is_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::Authentication | Self::Authorization | Self::Throttled | Self::Rejected
-        )
+impl From<OtlpGrpcExporterErrorType> for ErrorType {
+    fn from(error_type: OtlpGrpcExporterErrorType) -> Self {
+        match error_type {
+            OtlpGrpcExporterErrorType::Encoding => Self::Encoding,
+            // The PData context does not match this exporter's compiled
+            // propagation; no remote party refused the request.
+            OtlpGrpcExporterErrorType::Context => Self::Configuration,
+            OtlpGrpcExporterErrorType::Authentication => Self::Authentication,
+            OtlpGrpcExporterErrorType::Authorization => Self::Authorization,
+            OtlpGrpcExporterErrorType::Timeout => Self::Timeout,
+            OtlpGrpcExporterErrorType::Throttled => Self::ResourceExhausted,
+            OtlpGrpcExporterErrorType::Unavailable => Self::Unavailable,
+            OtlpGrpcExporterErrorType::Rejected => Self::Rejected,
+            OtlpGrpcExporterErrorType::ServerError => Self::ServerError,
+            OtlpGrpcExporterErrorType::Transport => Self::Transport,
+            OtlpGrpcExporterErrorType::Other => Self::Other,
+        }
     }
 }
 
@@ -205,6 +217,7 @@ mod tests {
     use otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests;
     use otel_arrow_dfe_otap::http_client_auth::test_support::MockHttpClientAuthProvider;
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
+    use otel_arrow_dfe_telemetry::common_attributes::Outcome;
 
     fn new_metrics() -> OtlpGrpcExporterMetrics {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
@@ -288,8 +301,79 @@ mod tests {
         }
     }
 
-    /// Scenario: One successful and one failed OTLP gRPC export are recorded.
-    /// Guarantees: The failure has one matching error bucket while success has none.
+    /// Scenario: Every OTLP gRPC exporter failure category is mapped to the shared taxonomy.
+    /// Guarantees: Destination refusals stay refused, while a local context
+    /// mismatch is a `configuration` failure rather than a refusal.
+    #[test]
+    fn exporter_error_types_map_to_shared_error_types() {
+        let cases = [
+            (OtlpGrpcExporterErrorType::Encoding, ErrorType::Encoding),
+            (OtlpGrpcExporterErrorType::Context, ErrorType::Configuration),
+            (
+                OtlpGrpcExporterErrorType::Authentication,
+                ErrorType::Authentication,
+            ),
+            (
+                OtlpGrpcExporterErrorType::Authorization,
+                ErrorType::Authorization,
+            ),
+            (OtlpGrpcExporterErrorType::Timeout, ErrorType::Timeout),
+            (
+                OtlpGrpcExporterErrorType::Throttled,
+                ErrorType::ResourceExhausted,
+            ),
+            (
+                OtlpGrpcExporterErrorType::Unavailable,
+                ErrorType::Unavailable,
+            ),
+            (OtlpGrpcExporterErrorType::Rejected, ErrorType::Rejected),
+            (
+                OtlpGrpcExporterErrorType::ServerError,
+                ErrorType::ServerError,
+            ),
+            (OtlpGrpcExporterErrorType::Transport, ErrorType::Transport),
+            (OtlpGrpcExporterErrorType::Other, ErrorType::Other),
+        ];
+
+        for (error_type, expected) in cases {
+            assert_eq!(ErrorType::from(error_type), expected);
+        }
+        assert_eq!(
+            ErrorType::from(OtlpGrpcExporterErrorType::Context).outcome(),
+            Outcome::Failure
+        );
+    }
+
+    fn attempted_messages(
+        snapshots: &[MetricSetSnapshot],
+        outcome: &str,
+        error_type: Option<&str>,
+    ) -> u64 {
+        snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("signal") == Some("logs")
+                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                    && snapshot.measurement_attribute_value("error.type") == error_type
+            })
+            .filter_map(|snapshot| {
+                snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|metric| metric.name == "messages")
+                    .map(|index| snapshot.get_metrics()[index].to_u64_lossy())
+            })
+            .sum()
+    }
+
+    /// Scenario: One OTLP gRPC export succeeds, one fails with `Unavailable`,
+    /// one is refused for authentication, and one hits a local context mismatch.
+    /// Guarantees: Success has no `error.type`; each classified attempt records
+    /// the shared `error.type` with its fixed outcome, the context mismatch is
+    /// `outcome=failure,error.type=configuration`, and the legacy failure set
+    /// still counts the node-specific category.
     #[test]
     fn failure_classification_is_paired_with_the_terminal_outcome() {
         let mut metrics = new_metrics();
@@ -300,35 +384,56 @@ mod tests {
                 .run(async |_| Ok::<_, ErrorWithOutcome<OtlpGrpcExporterErrorType>>(())),
         );
         metrics.boundary.record(completed).unwrap();
-        let completed =
-            futures::executor::block_on(metrics.boundary.attempt(SignalType::Logs).run(
-                async |attempt| {
-                    Err::<(), _>(attempt.failed(OtlpGrpcExporterErrorType::Unavailable))
-                },
-            ));
-        let error_type = metrics.boundary.record(completed).unwrap_err();
-        metrics.record_failure(SignalType::Logs, error_type);
+        for error_type in [
+            OtlpGrpcExporterErrorType::Unavailable,
+            OtlpGrpcExporterErrorType::Authentication,
+            OtlpGrpcExporterErrorType::Context,
+        ] {
+            let completed =
+                futures::executor::block_on(metrics.boundary.attempt(SignalType::Logs).run(
+                    async |attempt| Err::<(), _>(attempt.error(error_type.into(), error_type)),
+                ));
+            let error_type = metrics.boundary.record(completed).unwrap_err();
+            metrics.record_failure(SignalType::Logs, error_type);
+        }
 
         let snapshots = metrics.boundary.terminal_snapshots();
-        for outcome in ["success", "failure"] {
-            assert!(snapshots.iter().any(|snapshot| {
-                snapshot.descriptor().name == "exporter.attempted"
-                    && snapshot.measurement_attribute_value("signal") == Some("logs")
-                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
-                    && snapshot
-                        .descriptor()
-                        .metrics
-                        .iter()
-                        .position(|metric| metric.name == "messages")
-                        .is_some_and(|index| snapshot.get_metrics()[index].to_u64_lossy() == 1)
-            }));
-        }
+        assert_eq!(attempted_messages(&snapshots, "success", None), 1);
+        assert_eq!(
+            attempted_messages(&snapshots, "failure", Some("unavailable")),
+            1
+        );
+        assert_eq!(
+            attempted_messages(&snapshots, "refused", Some("authentication")),
+            1
+        );
+        assert_eq!(
+            attempted_messages(&snapshots, "failure", Some("configuration")),
+            1
+        );
+        assert_eq!(
+            attempted_messages(&snapshots, "refused", Some("configuration")),
+            0
+        );
+        assert_eq!(attempted_messages(&snapshots, "failure", None), 0);
+        assert_eq!(attempted_messages(&snapshots, "refused", None), 0);
         assert_eq!(
             metrics
                 .failures
                 .get(OtlpGrpcFailureAttributes {
                     signal: SignalType::Logs,
                     error_type: OtlpGrpcExporterErrorType::Unavailable,
+                })
+                .messages
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .failures
+                .get(OtlpGrpcFailureAttributes {
+                    signal: SignalType::Logs,
+                    error_type: OtlpGrpcExporterErrorType::Context,
                 })
                 .messages
                 .get(),

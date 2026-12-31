@@ -212,12 +212,19 @@ preparation, or produces no uploadable batch, records one attempt instead.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.attempted.messages` | `{message}` | `signal`, `outcome` | Number of Geneva delivery attempts, including preparation-only outcomes. |
-| `exporter.attempted.duration` | `s` | `signal`, `outcome` | Time from identifying an encoded batch through its terminal backend result, including concurrency queueing. Emitted when component duration is enabled. |
-| `exporter.attempted.payload.size` | `By` | `signal`, `outcome` | LZ4 chunk-compressed Geneva application-payload bytes submitted to the uploader. Emitted when size measurement is enabled. |
-| `exporter.attempted.items` | `{item}` | `signal`, `outcome` | Log records or spans carried by the attempted batch. Emitted when item counting is enabled. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Number of Geneva delivery attempts, including preparation-only outcomes. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Time from identifying an encoded batch through its terminal backend result, including concurrency queueing. Emitted when component duration is enabled. |
+| `exporter.attempted.payload.size` | `By` | `signal`, `outcome`, `error.type` | LZ4 chunk-compressed Geneva application-payload bytes submitted to the uploader. Emitted when size measurement is enabled. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome`, `error.type` | Log records or spans carried by the attempted batch. Emitted when item counting is enabled. |
 
-All fields use `signal` and `outcome`. Duration, payload size, and item counts
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
+
+All fields use `signal`, `outcome`, and `error.type` as described above.
+Duration, payload size, and item counts
 are emitted only when their corresponding component telemetry is enabled.
 The default `runtime_metrics: basic` omits these metrics. Set
 `runtime_metrics: normal` for attempted messages or `detailed` for all

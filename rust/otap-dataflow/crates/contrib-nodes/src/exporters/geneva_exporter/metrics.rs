@@ -7,8 +7,9 @@ use geneva_uploader::client::UploadError;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
+use otel_arrow_dfe_otap::error_type::from_http_status_code;
 use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
-use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttributes};
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome, SignalOutcomeAttributes};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramNormal};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
@@ -56,11 +57,40 @@ impl GenevaExporterErrorType {
             UploadError::HttpStatus { .. } | UploadError::Other(_) => Self::Other,
         }
     }
+}
 
-    /// Returns whether the failure explicitly rejected the attempted payload.
-    #[must_use]
-    pub(super) const fn is_refusal(self) -> bool {
-        matches!(self, Self::Throttled | Self::Client)
+impl From<GenevaExporterErrorType> for ErrorType {
+    fn from(error_type: GenevaExporterErrorType) -> Self {
+        match error_type {
+            GenevaExporterErrorType::TransportDecoding
+            | GenevaExporterErrorType::ProtobufDecoding => Self::Decoding,
+            GenevaExporterErrorType::Conversion | GenevaExporterErrorType::Encoding => {
+                Self::Encoding
+            }
+            GenevaExporterErrorType::Throttled => Self::ResourceExhausted,
+            GenevaExporterErrorType::Client => Self::Rejected,
+            GenevaExporterErrorType::Server => Self::ServerError,
+            GenevaExporterErrorType::Transport => Self::Transport,
+            GenevaExporterErrorType::AccountRouting
+            | GenevaExporterErrorType::UnsupportedSignal => Self::Configuration,
+            GenevaExporterErrorType::Other => Self::Other,
+        }
+    }
+}
+
+/// Classifies a Geneva upload failure with the shared `error.type` taxonomy.
+///
+/// HTTP 414 means the upload URL this exporter built was too long, so it is a
+/// local encoding failure rather than a destination refusal. Other statuses
+/// use the shared HTTP status classifier.
+#[must_use]
+pub(super) fn upload_error_type(error: &UploadError) -> ErrorType {
+    match error {
+        UploadError::HttpStatus { status: 414, .. } => ErrorType::Encoding,
+        UploadError::HttpStatus { status, .. } => from_http_status_code(*status),
+        UploadError::Transport(_) => ErrorType::Transport,
+        UploadError::AccountGroupNotResolved { .. } => ErrorType::Configuration,
+        UploadError::Other(_) => ErrorType::Other,
     }
 }
 
@@ -203,17 +233,14 @@ impl GenevaExporterMetrics {
     pub(super) async fn record_unsubmitted_attempt(
         &mut self,
         attempt: ExporterAttempt,
-        outcome: Outcome,
+        result: Result<(), ErrorType>,
     ) {
+        let expect_success = result.is_ok();
         let completed = attempt
-            .run(async |attempt| match outcome {
-                Outcome::Success => Ok(()),
-                Outcome::Failure => Err(attempt.failed(())),
-                Outcome::Refused => Err(attempt.refused(())),
-            })
+            .run(async |attempt| result.map_err(|error_type| attempt.error(error_type, ())))
             .await;
         let result = self.boundary.record(completed);
-        debug_assert_eq!(result.is_ok(), outcome == Outcome::Success);
+        debug_assert_eq!(result.is_ok(), expect_success);
     }
 
     /// Reports every touched Geneva exporter metric bucket.
@@ -370,25 +397,43 @@ mod tests {
     }
 
     /// Scenario: Geneva processing terminates before producing an uploadable batch.
-    /// Guarantees: Success, failure, and refusal still emit one shared attempted message with the matching outcome.
+    /// Guarantees: Success, a decoding failure, and an authentication refusal each emit one shared
+    /// attempted message with the outcome and `error.type` implied by the shared error type.
     #[tokio::test]
     async fn unsubmitted_attempts_record_their_terminal_outcome() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
         let mut metrics = GenevaExporterMetrics::register(&pipeline_ctx);
 
-        for outcome in [Outcome::Success, Outcome::Failure, Outcome::Refused] {
+        for result in [
+            Ok(()),
+            Err(ErrorType::Decoding),
+            Err(ErrorType::Authentication),
+        ] {
             let attempt = metrics.boundary.attempt(SignalType::Logs);
-            metrics.record_unsubmitted_attempt(attempt, outcome).await;
+            metrics.record_unsubmitted_attempt(attempt, result).await;
         }
 
         let snapshots = metrics.terminal_snapshots();
-        for outcome in ["success", "failure", "refused"] {
+        assert_eq!(
+            metric_value(
+                &snapshots,
+                "exporter.attempted",
+                "messages",
+                &[("signal", "logs"), ("outcome", "success")],
+            ),
+            1
+        );
+        for (outcome, error_type) in [("failure", "decoding"), ("refused", "authentication")] {
             assert_eq!(
                 metric_value(
                     &snapshots,
                     "exporter.attempted",
                     "messages",
-                    &[("signal", "logs"), ("outcome", outcome)],
+                    &[
+                        ("signal", "logs"),
+                        ("outcome", outcome),
+                        ("error.type", error_type),
+                    ],
                 ),
                 1
             );
@@ -465,23 +510,43 @@ mod tests {
         }
     }
 
-    /// Scenario: Geneva uploader failures are assigned a shared exporter outcome.
-    /// Guarantees: Capacity and client rejections are refused while routing, transport, and server errors are failures.
+    /// Scenario: Geneva uploader failures are assigned a shared error type.
+    /// Guarantees: Destination statuses follow the shared HTTP classifier, an
+    /// oversized upload URL (414) is a local encoding failure, and transport,
+    /// routing, and unknown failures are failures.
     #[test]
-    fn upload_error_outcomes_match_shared_attempt_semantics() {
-        for error_type in [
-            GenevaExporterErrorType::Throttled,
-            GenevaExporterErrorType::Client,
-        ] {
-            assert!(error_type.is_refusal());
+    fn upload_errors_map_to_shared_error_types() {
+        let status = |status| UploadError::HttpStatus {
+            status,
+            retry_after: None,
+            message: String::new(),
+        };
+        let cases = [
+            (status(401), ErrorType::Authentication),
+            (status(403), ErrorType::Authorization),
+            (status(408), ErrorType::Timeout),
+            (status(413), ErrorType::Rejected),
+            (status(414), ErrorType::Encoding),
+            (status(429), ErrorType::ResourceExhausted),
+            (status(400), ErrorType::Rejected),
+            (status(500), ErrorType::ServerError),
+            (status(503), ErrorType::Unavailable),
+            (
+                UploadError::Transport("connection reset".to_owned()),
+                ErrorType::Transport,
+            ),
+            (
+                UploadError::AccountGroupNotResolved {
+                    requested: "group".to_owned(),
+                    available: Vec::new(),
+                },
+                ErrorType::Configuration,
+            ),
+            (UploadError::Other("internal".to_owned()), ErrorType::Other),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(upload_error_type(&error), expected, "{error}");
         }
-        for error_type in [
-            GenevaExporterErrorType::AccountRouting,
-            GenevaExporterErrorType::Server,
-            GenevaExporterErrorType::Transport,
-            GenevaExporterErrorType::Other,
-        ] {
-            assert!(!error_type.is_refusal());
-        }
+        assert_eq!(upload_error_type(&status(414)).outcome(), Outcome::Failure);
     }
 }

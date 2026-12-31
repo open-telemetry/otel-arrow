@@ -3,6 +3,8 @@
 
 use http::StatusCode;
 use http::header::InvalidHeaderValue;
+use otel_arrow_dfe_otap::error_type::from_http_status;
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome};
 
 /// Error definitions for azure monitor exporter.
 #[derive(thiserror::Error, Debug)]
@@ -195,27 +197,58 @@ impl Error {
         )
     }
 
-    /// Returns true if the backend explicitly refused this export attempt.
+    /// Classifies this error with the shared `error.type` taxonomy.
     ///
-    /// Any 4xx client-error status is treated as a backend refusal: the request
-    /// reached the ingestion endpoint and was rejected, so it is not an exporter
-    /// failure and retrying the same payload will not help. Transport and 5xx
-    /// errors remain failures.
+    /// Destination HTTP statuses use the shared HTTP status classifier, so
+    /// the outcome follows the category: authentication, authorization,
+    /// throttling, and other 4xx responses are refusals; timeouts (including
+    /// 408), 5xx responses, and local errors are failures.
+    #[must_use]
+    pub fn error_type(&self) -> ErrorType {
+        match self {
+            Error::Config(_)
+            | Error::ConfigDuplicateColumns { .. }
+            | Error::UnknownLogRecordField { .. }
+            | Error::InvalidFieldMapping { .. } => ErrorType::Configuration,
+            Error::Auth {
+                kind: AuthErrorKind::Unauthorized,
+                ..
+            }
+            | Error::NoBearerToken { .. } => ErrorType::Authentication,
+            Error::Auth {
+                kind: AuthErrorKind::Forbidden,
+                ..
+            } => ErrorType::Authorization,
+            Error::Network {
+                kind: NetworkErrorKind::Timeout,
+                ..
+            } => ErrorType::Timeout,
+            Error::Network { .. } => ErrorType::Transport,
+            Error::PayloadTooLarge => ErrorType::Rejected,
+            Error::RateLimited { .. } => ErrorType::ResourceExhausted,
+            Error::ServerError { status, .. } | Error::UnexpectedStatus { status, .. } => {
+                from_http_status(*status)
+            }
+            Error::ExportFailed { last_error, .. } => last_error.error_type(),
+            Error::LogEntryTooLarge | Error::BatchPushFailed(_) | Error::BatchFinalizeFailed(_) => {
+                ErrorType::Encoding
+            }
+            Error::LogsViewCreationFailed { .. } => ErrorType::Decoding,
+            Error::CreateClient(_)
+            | Error::InvalidHeader(_)
+            | Error::ChannelRecv(_)
+            | Error::ClientPoolInit(_) => ErrorType::Internal,
+        }
+    }
+
+    /// Returns true if the shared outcome for this error is `refused`.
     ///
-    /// Note: this classification is independent of [`Self::is_retryable`]. A
-    /// 429 is both a refusal (the backend rejected this attempt) and retryable
-    /// (a later attempt with the same payload may succeed after backoff), so
-    /// every retried attempt records `outcome=refused` on the shared
-    /// `exporter.attempted.*` metrics. See `telemetry.md` for the outcome
-    /// contract.
+    /// This classification is independent of [`Self::is_retryable`]. A 429 is
+    /// both a refusal (the backend rejected this attempt) and retryable (a
+    /// later attempt with the same payload may succeed after backoff).
     #[must_use]
     pub fn is_refusal(&self) -> bool {
-        match self {
-            Error::Auth { .. } | Error::PayloadTooLarge | Error::RateLimited { .. } => true,
-            Error::UnexpectedStatus { status, .. } => status.is_client_error(),
-            Error::ExportFailed { last_error, .. } => last_error.is_refusal(),
-            _ => false,
-        }
+        self.error_type().outcome() == Outcome::Refused
     }
 
     /// Returns true if this error was caused by an HTTP 401 response.

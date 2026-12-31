@@ -55,6 +55,7 @@ use otel_arrow_dfe_pdata::proto::opentelemetry::collector::trace::v1::{
 #[cfg(test)]
 use otel_arrow_dfe_pdata_codec::OtapPayload;
 use otel_arrow_dfe_pdata_codec::{EncodePolicy, PdataEncoding};
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::diagnostics::DiagnosticErrorKind;
 use prost::Message as _;
 use reqwest::{Client, Response};
@@ -459,9 +460,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     {
                         let completed = attempt
                             .run(async |attempt| {
-                                Err::<(), _>(
-                                    attempt.refused(OtlpHttpExporterErrorType::Authentication),
-                                )
+                                Err::<(), _>(attempt.error(
+                                    OtlpHttpExporterErrorType::Authentication.into(),
+                                    OtlpHttpExporterErrorType::Authentication,
+                                ))
                             })
                             .await;
                         let error_type = self
@@ -516,9 +518,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                 let completed = attempt
                                     .run(async |attempt| {
                                         attempt.set_payload_size_with(|| payload_size);
-                                        Err::<(), _>(
-                                            attempt.failed(OtlpHttpExporterErrorType::Compression),
-                                        )
+                                        Err::<(), _>(attempt.error(
+                                            OtlpHttpExporterErrorType::Compression.into(),
+                                            OtlpHttpExporterErrorType::Compression,
+                                        ))
                                     })
                                     .await;
                                 let error_type = self
@@ -550,9 +553,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                             Err(error) => {
                                 let completed = attempt
                                     .run(async |attempt| {
-                                        Err::<(), _>(
-                                            attempt.failed(OtlpHttpExporterErrorType::Encoding),
-                                        )
+                                        Err::<(), _>(attempt.error(
+                                            OtlpHttpExporterErrorType::Encoding.into(),
+                                            OtlpHttpExporterErrorType::Encoding,
+                                        ))
                                     })
                                     .await;
                                 let error_type = self
@@ -594,9 +598,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                             Err(error) => {
                                 let completed = attempt
                                     .run(async |attempt| {
-                                        Err::<(), _>(
-                                            attempt.failed(OtlpHttpExporterErrorType::Encoding),
-                                        )
+                                        Err::<(), _>(attempt.error(
+                                            OtlpHttpExporterErrorType::Encoding.into(),
+                                            OtlpHttpExporterErrorType::Encoding,
+                                        ))
                                     })
                                     .await;
                                 let error_type = self
@@ -698,7 +703,8 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                                 );
                                                 Ok(())
                                             }
-                                            Some(partial_success) => Err(attempt.refused(
+                                            Some(partial_success) => Err(attempt.error(
+                                                ErrorType::Rejected,
                                                 ServiceRequestError::PartialRejection {
                                                     rejected: partial_success.rejected,
                                                     error_message: partial_success.error_message,
@@ -707,10 +713,9 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                             None => Ok(()),
                                         }
                                     }
-                                    Err(error) if error.error_type().is_refusal() => {
-                                        Err(attempt.refused(error))
+                                    Err(error) => {
+                                        Err(attempt.error(error.error_type().into(), error))
                                     }
-                                    Err(error) => Err(attempt.failed(error)),
                                 }
                             })
                             .await;
@@ -1708,10 +1713,13 @@ mod test {
 
         let attempt = runtime.block_on(metrics.boundary.attempt(SignalType::Logs).run(
             async |attempt| {
-                Err(attempt.refused(ServiceRequestError::RequestError {
-                    err: error,
-                    detail: String::new(),
-                }))
+                Err(attempt.error(
+                    ErrorType::Authentication,
+                    ServiceRequestError::RequestError {
+                        err: error,
+                        detail: String::new(),
+                    },
+                ))
             },
         ));
         let completed = CompletedExport {
@@ -3003,8 +3011,8 @@ mod test {
         }
     }
 
-    /// Scenario: An OTLP HTTP export finishes with a terminal service-request error.
-    /// Guarantees: Finalization records one paired failure count and duration for the signal.
+    /// Scenario: An OTLP HTTP export fails because the response exceeds the exporter's own body limit.
+    /// Guarantees: Finalization records one `outcome=failure,error.type=internal` attempt and the legacy `response_too_large` diagnostic.
     #[test]
     fn failed_export_finalization_records_one_terminal_outcome() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
@@ -3019,10 +3027,13 @@ mod test {
         let runtime = Runtime::new().unwrap();
         let attempt = runtime.block_on(metrics.boundary.attempt(SignalType::Logs).run(
             async |attempt| {
-                Err(attempt.failed(ServiceRequestError::BodyTooLarge {
-                    body_size: 2,
-                    max_size: 1,
-                }))
+                Err(attempt.error(
+                    ErrorType::Internal,
+                    ServiceRequestError::BodyTooLarge {
+                        body_size: 2,
+                        max_size: 1,
+                    },
+                ))
             },
         ));
         let completed = CompletedExport {
@@ -3047,6 +3058,7 @@ mod test {
             snapshot.descriptor().name == "exporter.attempted"
                 && snapshot.measurement_attribute_value("signal") == Some("logs")
                 && snapshot.measurement_attribute_value("outcome") == Some("failure")
+                && snapshot.measurement_attribute_value("error.type") == Some("internal")
                 && snapshot
                     .descriptor()
                     .metrics
@@ -3068,7 +3080,7 @@ mod test {
     }
 
     /// Scenario: A successful HTTP response rejects part of an OTLP logs request.
-    /// Guarantees: The existing permanent Nack is preserved while shared metrics record one refused attempt and the bounded partial-rejection diagnostic.
+    /// Guarantees: The existing permanent Nack is preserved while shared metrics record one `outcome=refused,error.type=rejected` attempt and the bounded partial-rejection diagnostic.
     #[test]
     fn partial_rejection_preserves_nack_and_records_refused_attempt() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
@@ -3093,10 +3105,13 @@ mod test {
         let runtime = Runtime::new().unwrap();
         let attempt = runtime.block_on(metrics.boundary.attempt(SignalType::Logs).run(
             async |attempt| {
-                Err(attempt.refused(ServiceRequestError::PartialRejection {
-                    rejected: 1,
-                    error_message: "partial success error".to_owned(),
-                }))
+                Err(attempt.error(
+                    ErrorType::Rejected,
+                    ServiceRequestError::PartialRejection {
+                        rejected: 1,
+                        error_message: "partial success error".to_owned(),
+                    },
+                ))
             },
         ));
         let completed = CompletedExport {
@@ -3132,6 +3147,7 @@ mod test {
             snapshot.descriptor().name == "exporter.attempted"
                 && snapshot.measurement_attribute_value("signal") == Some("logs")
                 && snapshot.measurement_attribute_value("outcome") == Some("refused")
+                && snapshot.measurement_attribute_value("error.type") == Some("rejected")
                 && snapshot
                     .descriptor()
                     .metrics
@@ -3180,10 +3196,13 @@ mod test {
                         .boundary
                         .attempt(SignalType::Logs)
                         .run(async |attempt| {
-                            Err(attempt.refused(ServiceRequestError::PartialRejection {
-                                rejected: 1,
-                                error_message: "refused record".to_owned(),
-                            }))
+                            Err(attempt.error(
+                                ErrorType::Rejected,
+                                ServiceRequestError::PartialRejection {
+                                    rejected: 1,
+                                    error_message: "refused record".to_owned(),
+                                },
+                            ))
                         })
                         .await;
                     let completed = CompletedExport {

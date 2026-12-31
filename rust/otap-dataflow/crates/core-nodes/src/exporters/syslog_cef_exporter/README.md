@@ -110,7 +110,13 @@ delivery confirmation, and UDP may drop datagrams after a successful local send.
 The exporter emits the standard `exporter.attempted` boundary metrics for each
 external message submission:
 
-- `exporter.attempted.messages`: delivery attempts with an `outcome` attribute (`success`, `failure`, or `refused`).
+- `exporter.attempted.messages`: delivery attempts with an `outcome` attribute (`success`, `failure`, or `refused`) and, for failures and refusals, `error.type`.
 - `exporter.attempted.duration`: duration of each export attempt, including backend latency.
 - `exporter.attempted.payload.size`: application payload bytes submitted per attempt.
 - `exporter.attempted.items`: number of signal items handled per attempt (1 item per submitted message).
+
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
