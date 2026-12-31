@@ -181,6 +181,16 @@ impl<'a> NumberPointSelection<'a> {
         self.selected_count
     }
 
+    /// Borrow the underlying [`OtapArrowRecords`] batch store.
+    ///
+    /// Useful when a selection was created via [`select_number_points`], which
+    /// holds a mutable borrow of the caller's batch while the selection is live.
+    #[inline]
+    #[must_use]
+    pub const fn records(&self) -> &'a OtapArrowRecords {
+        self.records
+    }
+
     /// Borrow the underlying `NumberDataPoints` [`RecordBatch`], if present.
     #[inline]
     #[must_use]
