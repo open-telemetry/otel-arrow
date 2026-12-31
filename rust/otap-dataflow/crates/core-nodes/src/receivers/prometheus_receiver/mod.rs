@@ -42,9 +42,8 @@ use prometheus_expfmt::format::{
     ScrapeProtocol, accept_header, resolve_scrape_format,
 };
 use prometheus_scrape_manager::scrape::{
-    ArrowScrapeSink, BodyBufferPool, FetchedScrape, SchedulingMode, ScrapeConfig, ScrapeControl,
-    ScrapeError, ScrapeManager, ScrapeReport, ScrapeTarget, TargetFetcher,
-    format_scrape_timeout_seconds,
+    ArrowScrapeSink, BodyBufferPool, FetchedScrape, ScrapeConfig, ScrapeControl, ScrapeError,
+    ScrapeManager, ScrapeReport, ScrapeTarget, TargetFetcher, format_scrape_timeout_seconds,
 };
 use reqwest::Url;
 use reqwest::header::{
@@ -63,7 +62,7 @@ use tokio::time::{Instant, sleep_until};
 mod config;
 
 pub use config::Config;
-use config::{normalize_target_url, validate_config};
+use config::{build_scrape_config, normalize_target_url, validate_config};
 
 /// The URN for the Prometheus scrape receiver.
 pub const PROMETHEUS_RECEIVER_URN: &str = "urn:otel:receiver:prometheus";
@@ -1024,6 +1023,20 @@ where
     }
 }
 
+fn advance_next_due(next_due: Instant, now: Instant, interval: Duration) -> Instant {
+    let elapsed = now.saturating_duration_since(next_due);
+    let interval_nanos = interval.as_nanos().max(1);
+    let steps = elapsed.as_nanos() / interval_nanos + 1;
+    let advanced = u32::try_from(steps)
+        .ok()
+        .and_then(|n| interval.checked_mul(n))
+        .and_then(|delta| next_due.checked_add(delta));
+    match advanced {
+        Some(due) if due > now => due,
+        _ => now.checked_add(interval).unwrap_or(now),
+    }
+}
+
 #[async_trait(?Send)]
 impl local::Receiver<OtapPdata> for PrometheusReceiver {
     async fn start(
@@ -1039,61 +1052,16 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
 
         let receiver_id = effect_handler.receiver_id();
         let has_dns = !discovery.dns_sd_targets.is_empty();
-        // When `dns_sd_targets` are configured, wait `initial_delay` before running the first
-        // lookup and then hand `Duration::ZERO` to `ScrapeManager` so the first scrape starts
-        // immediately after resolution.
-        let (initial_targets, manager_initial_delay) = if has_dns {
-            if !config.initial_delay.is_zero()
-                && let ControlFlow::Break(exit) = poll_with_control(
-                    sleep_until(Instant::now() + config.initial_delay),
-                    &mut ctrl_msg_recv,
-                    &effect_handler,
-                    &mut metrics,
-                )
-                .await
-            {
-                return exit;
-            }
-            let urls = match poll_with_control(
-                discovery.resolve_targets(),
-                &mut ctrl_msg_recv,
-                &effect_handler,
-                &mut metrics,
-            )
-            .await
-            {
-                ControlFlow::Continue(urls) => urls,
-                ControlFlow::Break(exit) => return exit,
-            };
-            (
-                urls.into_iter().map(ScrapeTarget::new).collect(),
-                Duration::ZERO,
-            )
+        // Construct the scrape config, HTTP fetcher, and manager before waiting on `initial_delay`
+        // or DNS resolution so configuration and client errors fail fast at startup.
+        let manager_initial_delay = if has_dns {
+            Duration::ZERO
         } else {
-            (
-                discovery
-                    .static_urls
-                    .iter()
-                    .cloned()
-                    .map(ScrapeTarget::new)
-                    .collect(),
-                config.initial_delay,
-            )
+            config.initial_delay
         };
-
-        // Keep sequential cycle-tick cadence as the default to preserve immediate scrapes at
-        // `initial_delay` and backwards-compatible receiver behavior until concurrency options are
-        // exposed in `Config`.
-        let scrape_config = ScrapeConfig::new(config.job_name.clone())
-            .with_scrape_interval(config.scrape_interval)
-            .with_scrape_timeout(config.scrape_timeout)
-            .with_initial_delay(manager_initial_delay)
-            .with_scheduling(SchedulingMode::sequential())
-            .with_enable_open_metrics(config.enable_open_metrics)
-            .with_max_data_points_per_batch(config.max_data_points_per_batch);
-
+        let scrape_config = build_scrape_config(&config, manager_initial_delay);
         let state = Rc::new(RefCell::new(SharedReceiverState {
-            metrics,
+            metrics: None,
             attempts: HashMap::new(),
             admitted_scrapes: 0,
             drain_deadline: None,
@@ -1107,6 +1075,47 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                 error: err.to_string(),
                 source_detail: String::new(),
             })?;
+
+        // When `dns_sd_targets` are configured, wait `initial_delay` before running the first
+        // lookup and then hand `Duration::ZERO` to `ScrapeManager` so the first scrape starts
+        // immediately after resolution.
+        let initial_targets = if has_dns {
+            if !config.initial_delay.is_zero() {
+                let first_due = Instant::now()
+                    .checked_add(config.initial_delay)
+                    .unwrap_or_else(Instant::now);
+                if let ControlFlow::Break(exit) = poll_with_control(
+                    sleep_until(first_due),
+                    &mut ctrl_msg_recv,
+                    &effect_handler,
+                    &mut metrics,
+                )
+                .await
+                {
+                    return exit;
+                }
+            }
+            let urls = match poll_with_control(
+                discovery.resolve_targets(),
+                &mut ctrl_msg_recv,
+                &effect_handler,
+                &mut metrics,
+            )
+            .await
+            {
+                ControlFlow::Continue(urls) => urls,
+                ControlFlow::Break(exit) => return exit,
+            };
+            urls.into_iter().map(ScrapeTarget::new).collect()
+        } else {
+            discovery
+                .static_urls
+                .iter()
+                .cloned()
+                .map(ScrapeTarget::new)
+                .collect()
+        };
+        state.borrow_mut().metrics = metrics;
 
         // Subtract 1s from scraper creation time so the first scrape at `initial_delay = 0s`
         // strictly satisfies `start_time_unix_nano < time_unix_nano` on cumulative metrics.
@@ -1126,17 +1135,11 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         let mut run_fut = Box::pin(manager.run_arrow(initial_targets, scrape_ctrl_rx, &sink));
         let mut dns_done = !has_dns;
         let mut dns_fut = Box::pin(async {
-            let mut next_refresh = Instant::now() + scrape_interval;
+            let now = Instant::now();
+            let mut next_refresh = now.checked_add(scrape_interval).unwrap_or(now);
             loop {
                 sleep_until(next_refresh).await;
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(next_refresh);
-                let missed = elapsed.as_nanos() / scrape_interval.as_nanos() + 1;
-                next_refresh +=
-                    scrape_interval.saturating_mul(u32::try_from(missed).unwrap_or(u32::MAX));
-                if next_refresh <= now {
-                    next_refresh = now + scrape_interval;
-                }
+                next_refresh = advance_next_due(next_refresh, Instant::now(), scrape_interval);
                 let updated: Vec<ScrapeTarget> = discovery
                     .resolve_targets()
                     .await
@@ -1317,6 +1320,36 @@ mod tests {
         let config = Config::default();
         assert!(matches!(
             validate_config(&config),
+            Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
+        ));
+    }
+
+    /// Scenario: configuration specifies `scrape_interval` or `initial_delay` exceeding
+    /// `prometheus-scrape-manager`'s 365-day scheduling bound.
+    /// Guarantees: `validate_config` rejects oversized schedule durations upfront instead of
+    /// failing later during `start()`.
+    #[test]
+    fn rejects_schedule_durations_exceeding_scrape_manager_limit() {
+        let over_year = Duration::from_secs(366 * 24 * 60 * 60);
+
+        let oversized_interval = Config {
+            scrape_interval: over_year,
+            scrape_timeout: Duration::from_secs(10),
+            targets: vec!["127.0.0.1:9001".to_owned()],
+            ..Config::default()
+        };
+        assert!(matches!(
+            validate_config(&oversized_interval),
+            Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
+        ));
+
+        let oversized_delay = Config {
+            initial_delay: over_year,
+            dns_sd_targets: vec!["127.0.0.1:9001".to_owned()],
+            ..Config::default()
+        };
+        assert!(matches!(
+            validate_config(&oversized_delay),
             Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig { .. })
         ));
     }
