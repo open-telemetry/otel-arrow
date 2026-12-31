@@ -47,7 +47,9 @@ use prometheus_scrape_manager::scrape::{
     format_scrape_timeout_seconds,
 };
 use reqwest::Url;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue,
+};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -565,12 +567,35 @@ fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> ScrapeError {
     }
 }
 
+fn validate_identity_encoding(headers: &HeaderMap) -> Result<(), ScrapeError> {
+    for raw_header in headers.get_all(CONTENT_ENCODING) {
+        let Ok(raw_str) = raw_header.to_str() else {
+            return Err(ScrapeError::UnsupportedEncoding {
+                encoding: "non-ascii".to_owned(),
+            });
+        };
+        for token in raw_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !token.eq_ignore_ascii_case("identity") {
+                let trimmed = raw_str.trim();
+                let mut end = trimmed.len().min(64);
+                while !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return Err(ScrapeError::UnsupportedEncoding {
+                    encoding: trimmed[..end].to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Local HTTP [`TargetFetcher`] reusing `prometheus-scrape-manager`'s [`BodyBufferPool`] while
 /// preserving `prometheus-expfmt` format negotiation, OpenMetrics 2.0 support, fallback warnings,
 /// and typed semconv error events.
-// TODO(bwplotka): Replace with `prometheus_scrape_manager::scrape::ReqwestFetcher` once
-// https://github.com/prometheus/scrape.rs/pull/124 (plus an OpenMetrics 2.0 toggle) ships in a
-// published `prometheus-scrape-manager` release.
+// TODO(bwplotka): Replace with `prometheus_scrape_manager::scrape::ReqwestFetcher` (which adds
+// bounded streaming gzip decompression) once https://github.com/prometheus/scrape.rs/pull/124
+// (plus an OpenMetrics 2.0 toggle) ships in a published `prometheus-scrape-manager` release.
 struct OtelTargetFetcher {
     client: reqwest::Client,
     accept_header: HeaderValue,
@@ -594,7 +619,14 @@ impl OtelTargetFetcher {
             error: msg,
             source_detail: String::new(),
         };
+        // Disable automatic `reqwest` decompression even when workspace feature unification
+        // enables `gzip`/`deflate`/`zstd`, preventing unpooled 128 MiB zstd window allocations
+        // past `max_body_bytes` and keeping `wire_bytes` exact.
         let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .build()
             .map_err(|err| config_err(format!("failed to build HTTP scrape client: {err}")))?;
         let accept_header = HeaderValue::from_str(&build_accept_header(config.enable_open_metrics))
@@ -673,6 +705,7 @@ impl TargetFetcher for OtelTargetFetcher {
             .client
             .get(target_url.clone())
             .header(ACCEPT, self.accept_header.clone())
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("identity"))
             .header(SCRAPE_TIMEOUT_HEADER, self.timeout_header.clone());
 
         let mut response = match tokio::time::timeout(timeout, req.send()).await {
@@ -702,6 +735,24 @@ impl TargetFetcher for OtelTargetFetcher {
             return Err(ScrapeError::UnexpectedStatus { status });
         }
 
+        if let Err(err) = validate_identity_encoding(response.headers()) {
+            return Err(self.fail_body_error(target_url, target_id.as_str(), err));
+        }
+
+        let content_length = response.content_length();
+        if self.max_body_bytes > 0
+            && let Some(len) = content_length
+            && len > u64::try_from(self.max_body_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(self.fail_body_error(
+                target_url,
+                target_id.as_str(),
+                ScrapeError::BodyTooLarge {
+                    limit_bytes: self.max_body_bytes,
+                },
+            ));
+        }
+
         let resolved = resolve_response_format(
             response
                 .headers()
@@ -727,11 +778,13 @@ impl TargetFetcher for OtelTargetFetcher {
             ));
         }
 
-        let cap_hint = response
-            .content_length()
+        let mut cap_hint = content_length
             .and_then(|len| usize::try_from(len).ok())
             .unwrap_or(0)
             .min(256 * 1024);
+        if self.max_body_bytes > 0 {
+            cap_hint = cap_hint.min(self.max_body_bytes);
+        }
         // Acquire the pooled buffer outside `scrape_timeout` so pool backpressure does not time
         // out healthy HTTP targets.
         let mut body = pool.acquire(cap_hint).await;
