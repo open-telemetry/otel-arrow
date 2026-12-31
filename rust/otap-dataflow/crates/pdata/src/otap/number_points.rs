@@ -1712,24 +1712,26 @@ mod tests {
         }
     }
 
-    /// Scenario: A mutation switches row 0 of an int-only NumberDataPoints batch to a double
-    /// value, sets start_time_unix_nano only on row 1, and preserves custom Arrow schema metadata.
-    /// Guarantees: The oneof invariant holds (int_value null on row 0, double_value synthesized
-    /// and non-null only on row 0), untouched start_time_unix_nano nullness and schema metadata
-    /// are preserved, and invalid mutation plans return PdataError.
+    /// Scenario: A mutation switches row 0 of an int-only NumberDataPoints batch (without
+    /// `start_time_unix_nano` or `double_value` columns) to a double value, sets
+    /// `start_time_unix_nano` only on row 0, and preserves custom Arrow schema metadata.
+    /// Guarantees: The oneof invariant holds (`int_value` null on row 0, `double_value`
+    /// synthesized and non-null only on row 0), untouched columns are shared via `Arc::ptr_eq`,
+    /// untouched `start_time_unix_nano` nullness and schema metadata are preserved, and invalid
+    /// mutation plans return `PdataError`.
     #[test]
     fn mutate_preserves_oneof_validity_metadata_and_validates_plans() {
         let mut records = make_two_dp_batch();
         ensure_plain_number_point_ids(&mut records).expect("plain");
 
-        // Attach schema metadata and drop start_time_unix_nano to verify column synthesis.
+        // Attach schema metadata and drop start_time_unix_nano + double_value to verify synthesis.
         let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
         let mut meta = HashMap::new();
         let _ = meta.insert("custom_key".to_string(), "custom_val".to_string());
         let mut kept_fields = Vec::new();
         let mut kept_cols = Vec::new();
         for (i, f) in orig_dp.schema().fields().iter().enumerate() {
-            if f.name() != consts::START_TIME_UNIX_NANO {
+            if f.name() != consts::START_TIME_UNIX_NANO && f.name() != consts::DOUBLE_VALUE {
                 kept_fields.push(Arc::clone(f));
                 kept_cols.push(Arc::clone(orig_dp.column(i)));
             }
@@ -1739,6 +1741,13 @@ mod tests {
             kept_cols,
         )
         .expect("meta batch");
+        assert!(dp_with_meta.column_by_name(consts::DOUBLE_VALUE).is_none());
+        let orig_time_col = Arc::clone(
+            dp_with_meta
+                .column_by_name(consts::TIME_UNIX_NANO)
+                .expect("time"),
+        );
+        let orig_pid_col = Arc::clone(dp_with_meta.column_by_name(consts::PARENT_ID).expect("pid"));
         records
             .set(ArrowPayloadType::NumberDataPoints, dp_with_meta)
             .expect("set");
@@ -1756,6 +1765,14 @@ mod tests {
         let mut out = records.clone();
         mutate_number_points(&mut out, &plan, &mut pool).expect("mutate");
         let dp_rb = out.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        assert!(Arc::ptr_eq(
+            &orig_time_col,
+            dp_rb.column_by_name(consts::TIME_UNIX_NANO).expect("time"),
+        ));
+        assert!(Arc::ptr_eq(
+            &orig_pid_col,
+            dp_rb.column_by_name(consts::PARENT_ID).expect("pid"),
+        ));
         assert_eq!(
             dp_rb
                 .schema()
@@ -2127,12 +2144,14 @@ mod tests {
         assert_eq!(metric_names.str_at(0), Some("m1"));
     }
 
-    /// Scenario: A three-row batch mixes valid zero values with null timestamps and a null
-    /// numeric oneof, plus an explicit non-UTC offset timezone (`+00:00`) on `start_time_unix_nano`.
-    /// Guarantees: `materialize` distinguishes valid zeroes from nulls via `*_valid` masks,
-    /// leaves unrequested validity vectors empty, `mutate_number_points` clears cells where
-    /// `*_valid` is `false` while preserving the existing timezone, and invalid validity masks
-    /// return `PdataError`.
+    /// Scenario: A five-row batch mixes valid zero values, negative int64 and non-zero f64
+    /// values, null timestamps, and a null numeric oneof, plus an explicit non-UTC offset
+    /// timezone (`+00:00`) on `start_time_unix_nano`.
+    /// Guarantees: `materialize` distinguishes valid zeroes from nulls via `*_valid` masks and
+    /// preserves exact bit patterns for negative `i64` and non-zero `f64`, leaves unrequested
+    /// validity vectors empty, `mutate_number_points` clears cells where `*_valid` is `false`
+    /// while preserving the existing timezone, and invalid validity/value masks return
+    /// `PdataError::Format`.
     #[test]
     fn explicit_validity_distinguishes_zero_from_null_and_clears_on_mutate() {
         let mut records = make_two_dp_batch();
@@ -2162,17 +2181,35 @@ mod tests {
         let dp_rb = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(UInt16Array::from(vec![0u16, 0, 0])),
+                Arc::new(UInt16Array::from(vec![0u16, 0, 0, 0, 0])),
                 Arc::new(
-                    TimestampNanosecondArray::from(vec![Some(0), None, Some(500)])
-                        .with_timezone(UTC_TIME_ZONE),
+                    TimestampNanosecondArray::from(vec![
+                        Some(0),
+                        None,
+                        Some(500),
+                        Some(600),
+                        Some(700),
+                    ])
+                    .with_timezone(UTC_TIME_ZONE),
                 ),
                 Arc::new(
-                    TimestampNanosecondArray::from(vec![None, Some(0), Some(100)])
-                        .with_timezone("+00:00"),
+                    TimestampNanosecondArray::from(vec![
+                        None,
+                        Some(0),
+                        Some(100),
+                        Some(200),
+                        Some(300),
+                    ])
+                    .with_timezone("+00:00"),
                 ),
-                Arc::new(Int64Array::from(vec![Some(0), None, None])),
-                Arc::new(Float64Array::from(vec![None, Some(0.0), None])),
+                Arc::new(Int64Array::from(vec![Some(0), None, None, Some(-42), None])),
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(0.0),
+                    None,
+                    None,
+                    Some(-3.25),
+                ])),
             ],
         )
         .expect("dp batch");
@@ -2191,13 +2228,22 @@ mod tests {
             &mut scratch,
         )
         .expect("project");
-        assert_eq!(slice.time_unix_nano, vec![0, 0, 500]);
-        assert_eq!(slice.time_unix_nano_valid, vec![true, false, true]);
-        assert_eq!(slice.start_time_unix_nano, vec![0, 0, 100]);
-        assert_eq!(slice.start_time_unix_nano_valid, vec![false, true, true]);
-        assert_eq!(slice.value_kind, vec![0, 1, 0]);
-        assert_eq!(slice.value_bits, vec![0, 0, 0]);
-        assert_eq!(slice.value_valid, vec![true, true, false]);
+        assert_eq!(slice.time_unix_nano, vec![0, 0, 500, 600, 700]);
+        assert_eq!(
+            slice.time_unix_nano_valid,
+            vec![true, false, true, true, true]
+        );
+        assert_eq!(slice.start_time_unix_nano, vec![0, 0, 100, 200, 300]);
+        assert_eq!(
+            slice.start_time_unix_nano_valid,
+            vec![false, true, true, true, true]
+        );
+        assert_eq!(slice.value_kind, vec![0, 1, 0, 0, 1]);
+        assert_eq!(
+            slice.value_bits,
+            vec![0, 0, 0, (-42i64) as u64, (-3.25f64).to_bits()]
+        );
+        assert_eq!(slice.value_valid, vec![true, true, false, true, true]);
 
         let time_only = project_number_points_with_masks(
             &mut records,
@@ -2297,6 +2343,32 @@ mod tests {
                     value_kind: Some(vec![0]),
                     value_bits: Some(vec![1]),
                     value_valid: Some(vec![true, false]),
+                    ..Default::default()
+                },
+                &mut pool,
+            ),
+            Err(PdataError::Format { .. })
+        ));
+        assert!(matches!(
+            mutate_number_points(
+                &mut records,
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    value_kind: None,
+                    value_bits: Some(vec![1]),
+                    ..Default::default()
+                },
+                &mut pool,
+            ),
+            Err(PdataError::Format { .. })
+        ));
+        assert!(matches!(
+            mutate_number_points(
+                &mut records,
+                &NumberPointMutation {
+                    row_indices: vec![0],
+                    value_kind: Some(vec![0, 1]),
+                    value_bits: Some(vec![1]),
                     ..Default::default()
                 },
                 &mut pool,
@@ -3289,5 +3361,92 @@ mod tests {
         let _ = orphan_dps.remove(ArrowPayloadType::UnivariateMetrics);
         mutate_number_points(&mut orphan_dps, &drop_all, &mut pool).expect("drop without metrics");
         assert!(orphan_dps.get(ArrowPayloadType::NumberDataPoints).is_none());
+    }
+
+    /// Scenario: A double-only `NumberDataPoints` batch (absent `int_value`, non-nullable
+    /// `double_value` and `start_time_unix_nano` with `None` timezone) switches row 0 from
+    /// double to negative int64, clears row 1's non-null double and start timestamp, and keeps
+    /// all rows via `keep: Some([true, true, true])`.
+    /// Guarantees: `int_value` is synthesized with exact values/nulls, `double_value` and
+    /// `start_time_unix_nano` are promoted from `nullable: false` to `nullable: true` with row
+    /// 0/1 cleared and `None` timezone preserved, and untouched `parent_id` shares its `Arc`.
+    #[test]
+    fn mutate_double_to_int_synthesis_non_nullable_promotion_and_none_tz() {
+        use crate::schema::FieldExt;
+
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+
+        let pid_arr: ArrayRef = Arc::new(UInt16Array::from(vec![0u16, 0, 0]));
+        let dp_rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(consts::PARENT_ID, DataType::UInt16, false).with_plain_encoding(),
+                Field::new(
+                    consts::START_TIME_UNIX_NANO,
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    false,
+                ),
+                Field::new(consts::DOUBLE_VALUE, DataType::Float64, false),
+            ])),
+            vec![
+                Arc::clone(&pid_arr),
+                Arc::new(TimestampNanosecondArray::from(vec![100, 200, 300])),
+                Arc::new(Float64Array::from(vec![1.5, 2.5, 3.5])),
+            ],
+        )
+        .expect("double-only dp");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, dp_rb)
+            .expect("set dp");
+
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            keep: Some(vec![true, true]),
+            start_time_unix_nano: Some(vec![111, 999]),
+            start_time_unix_nano_valid: Some(vec![true, false]),
+            value_kind: Some(vec![0, 1]),
+            value_bits: Some(vec![(-7i64) as u64, 0]),
+            value_valid: Some(vec![true, false]),
+        };
+        mutate_number_points(&mut records, &plan, &mut pool).expect("mutate");
+
+        let out_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        assert!(Arc::ptr_eq(
+            &pid_arr,
+            out_dp.column_by_name(consts::PARENT_ID).expect("pid"),
+        ));
+
+        let start_field = out_dp
+            .schema_ref()
+            .field_with_name(consts::START_TIME_UNIX_NANO)
+            .expect("start field");
+        assert!(start_field.is_nullable());
+        let starts = get_timestamp_nanosecond_array_opt(out_dp, consts::START_TIME_UNIX_NANO)
+            .expect("start col")
+            .expect("some start");
+        assert_eq!(starts.timezone(), None);
+        assert_eq!(starts.value(0), 111);
+        assert!(starts.is_null(1));
+        assert_eq!(starts.value(2), 300);
+
+        let dbl_field = out_dp
+            .schema_ref()
+            .field_with_name(consts::DOUBLE_VALUE)
+            .expect("dbl field");
+        assert!(dbl_field.is_nullable());
+        let dbls = get_f64_array_opt(out_dp, consts::DOUBLE_VALUE)
+            .expect("dbl col")
+            .expect("some dbl");
+        assert!(dbls.is_null(0));
+        assert!(dbls.is_null(1));
+        assert!((dbls.value(2) - 3.5).abs() < f64::EPSILON);
+
+        let ints = get_i64_array_opt(out_dp, consts::INT_VALUE)
+            .expect("int col")
+            .expect("synthesized int_value");
+        assert_eq!(ints.value(0), -7);
+        assert!(ints.is_null(1));
+        assert!(ints.is_null(2));
     }
 }
