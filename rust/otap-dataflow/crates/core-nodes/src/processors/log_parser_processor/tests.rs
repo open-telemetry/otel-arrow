@@ -2978,3 +2978,141 @@ fn test_oversized_batch_split_first_chunk_send_failure_is_transient() {
         })
         .validate(|_ctx| async {});
 }
+
+/// Scenario: A batch exceeds `limits.max_batch_attribute_bytes` mid-batch, followed by a second valid batch on the same processor.
+/// Guarantees: Exceeding records stay atomically preserved under `on_error: preserve` with `limit` metrics while fitting records transform and the processor keeps running for subsequent batches.
+#[test]
+fn test_max_batch_attribute_bytes_preserves_exceeding_records_and_keeps_processor_running() {
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let registry = runtime.metrics_registry();
+    let reporter = runtime.metrics_reporter();
+    let mut config = json_msg_config(json!({"unpack_all": true}));
+    config["severity"] = json!({"source": "/sev", "mapping": {"INFO": 9}});
+    config["limits"]["max_batch_attribute_bytes"] = json!(512);
+    let processor = try_create_with_config(config, &runtime).unwrap();
+
+    let raw_fit = format!(
+        r#"{{"msg":"parsed-0","sev":"INFO","payload":"{}"}}"#,
+        "a".repeat(120)
+    );
+    let raw_over = format!(
+        r#"{{"msg":"preserved-1","sev":"INFO","payload":"{}"}}"#,
+        "b".repeat(400)
+    );
+    let raw_next_batch = r#"{"msg":"batch-2","sev":"INFO","ok":"yes"}"#;
+
+    let make_record = |raw: &str| {
+        let mut record = LogRecord::build().body(AnyValue::new_string(raw)).finish();
+        record.attributes = vec![KeyValue::new(
+            "log.file.path",
+            AnyValue::new_string("/var/log/app.log"),
+        )];
+        record
+    };
+
+    let raw_fit_expected = raw_fit.clone();
+    let raw_over_expected = raw_over.clone();
+    runtime
+        .set_processor(processor)
+        .run_test(move |mut ctx| async move {
+            let batch1 = to_otap_logs(vec![make_record(&raw_fit), make_record(&raw_over)]);
+            ctx.process(Message::PData(OtapPdata::new_default(batch1.into())))
+                .await
+                .unwrap();
+
+            let batch2 = to_otap_logs(vec![make_record(raw_next_batch)]);
+            ctx.process(Message::PData(OtapPdata::new_default(batch2.into())))
+                .await
+                .unwrap();
+
+            let outputs = ctx.drain_pdata().await;
+            assert_eq!(outputs.len(), 2);
+
+            let codec = CodecService::new().unwrap();
+            let OtlpProtoMessage::Logs(out1) =
+                otap_to_otlp(&outputs[0].clone().payload().try_into_otap(&codec).unwrap())
+            else {
+                panic!("expected logs output 1");
+            };
+            let records1 = &out1.resource_logs[0].scope_logs[0].log_records;
+            assert_eq!(records1.len(), 2);
+            assert_eq!(records1[0].body, Some(AnyValue::new_string("parsed-0")));
+            assert_eq!(records1[0].severity_number, 9);
+            let attrs0: BTreeMap<_, _> = records1[0]
+                .attributes
+                .iter()
+                .map(|kv| (kv.key.as_str(), kv.value.as_ref()))
+                .collect();
+            assert_eq!(
+                attrs0.get("log.file.path").copied(),
+                Some(Some(&AnyValue::new_string("/var/log/app.log")))
+            );
+            assert_eq!(
+                attrs0.get("payload").copied(),
+                Some(Some(&AnyValue::new_string("a".repeat(120))))
+            );
+
+            // Second record exceeded max_batch_attribute_bytes and must remain untouched.
+            assert_ne!(raw_fit_expected, raw_over_expected);
+            assert_eq!(
+                records1[1].body,
+                Some(AnyValue::new_string(raw_over_expected))
+            );
+            assert_eq!(records1[1].severity_number, 0);
+            assert_eq!(
+                records1[1].attributes,
+                vec![KeyValue::new(
+                    "log.file.path",
+                    AnyValue::new_string("/var/log/app.log"),
+                )]
+            );
+
+            // Second batch must still parse normally on the same processor.
+            let OtlpProtoMessage::Logs(out2) =
+                otap_to_otlp(&outputs[1].clone().payload().try_into_otap(&codec).unwrap())
+            else {
+                panic!("expected logs output 2");
+            };
+            let records2 = &out2.resource_logs[0].scope_logs[0].log_records;
+            assert_eq!(records2.len(), 1);
+            assert_eq!(records2[0].body, Some(AnyValue::new_string("batch-2")));
+            assert_eq!(records2[0].severity_number, 9);
+            assert!(
+                records2[0]
+                    .attributes
+                    .iter()
+                    .any(|kv| kv.key == "ok" && kv.value == Some(AnyValue::new_string("yes")))
+            );
+
+            ctx.process(Message::Control(NodeControlMsg::CollectTelemetry {
+                metrics_reporter: reporter,
+            }))
+            .await
+            .unwrap();
+        })
+        .validate(move |_ctx| async move {
+            registry.flush_pending_metrics().await.unwrap();
+            let points = parsing_metric_points(&registry);
+            assert_eq!(
+                parser_metric_value(
+                    &points,
+                    "records",
+                    &[("format", "json"), ("reason", "limit")]
+                ),
+                Some(1)
+            );
+            let operations = parser_metric_points(&registry);
+            assert_eq!(
+                parser_metric_value(
+                    &operations,
+                    "operations",
+                    &[("signal", "logs"), ("outcome", "success")],
+                ),
+                Some(2)
+            );
+            assert!(
+                operations.iter().all(|p| p.field != "failures"),
+                "exceeding max_batch_attribute_bytes must not record processor failures"
+            );
+        });
+}

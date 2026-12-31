@@ -3,13 +3,11 @@
 
 //! Bounded JSON storage and duplicate-aware extraction.
 
-use super::ExtractedStr;
+use super::{AttrInterner, AttrValue, ExtractedStr};
 use hashbrown::HashTable;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use smallvec::SmallVec;
 use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher, io::Write, ops::Range};
-
-use super::AttrValue;
 
 #[derive(Debug)]
 enum Value {
@@ -223,15 +221,14 @@ impl<'input> Document<'input> {
             .map(|value| value.as_str(self.input)))
     }
 
-    pub(super) fn lookup_attr_with<S, B>(
+    pub(super) fn lookup_attr_with<I: AttrInterner>(
         &self,
         tokens: &[String],
         scratch_buf: &mut Vec<u8>,
-        intern_str: &mut impl FnMut(&str) -> S,
-        intern_bytes: &mut impl FnMut(&[u8]) -> B,
-    ) -> Option<AttrValue<S, B>> {
+        interner: &mut I,
+    ) -> Option<AttrValue<I::Str, I::Bytes>> {
         self.lookup_index(tokens)
-            .and_then(|index| self.node_to_attr_with(index, scratch_buf, intern_str, intern_bytes))
+            .and_then(|index| self.node_to_attr_with(index, scratch_buf, interner))
     }
 
     pub(super) fn top_level_entries(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
@@ -243,38 +240,41 @@ impl<'input> Document<'input> {
             .map(|(index, node)| (&self.text[node.key.clone()], index))
     }
 
-    pub(super) fn node_to_attr_with<S, B>(
+    pub(super) fn node_to_attr_with<I: AttrInterner>(
         &self,
         index: usize,
         scratch_buf: &mut Vec<u8>,
-        intern_str: &mut impl FnMut(&str) -> S,
-        intern_bytes: &mut impl FnMut(&[u8]) -> B,
-    ) -> Option<AttrValue<S, B>> {
+        interner: &mut I,
+    ) -> Option<AttrValue<I::Str, I::Bytes>> {
         match &self.nodes[index].value {
             Value::Null => None,
             Value::Bool(v) => Some(AttrValue::Bool(*v)),
             Value::Int(v) => Some(AttrValue::Int(*v)),
-            Value::UInt(v) => Some(i64::try_from(*v).map(AttrValue::Int).unwrap_or_else(|_| {
-                scratch_buf.clear();
-                let _ = write!(scratch_buf, "{v}");
-                AttrValue::Str(intern_str(
-                    std::str::from_utf8(scratch_buf).expect("u64 formatting is ASCII"),
-                ))
-            })),
-            Value::Float(v) => Some(AttrValue::Double(*v)),
-            Value::BorrowedString(range) => {
-                Some(AttrValue::Str(intern_str(&self.input[range.clone()])))
+            Value::UInt(v) => {
+                Some(i64::try_from(*v).map(AttrValue::Int).unwrap_or_else(|_| {
+                    scratch_buf.clear();
+                    let _ = write!(scratch_buf, "{v}");
+                    AttrValue::Str(interner.intern_str(
+                        std::str::from_utf8(scratch_buf).expect("u64 formatting is ASCII"),
+                    ))
+                }))
             }
-            Value::String(range) => Some(AttrValue::Str(intern_str(&self.text[range.clone()]))),
+            Value::Float(v) => Some(AttrValue::Double(*v)),
+            Value::BorrowedString(range) => Some(AttrValue::Str(
+                interner.intern_str(&self.input[range.clone()]),
+            )),
+            Value::String(range) => Some(AttrValue::Str(
+                interner.intern_str(&self.text[range.clone()]),
+            )),
             Value::Object => {
                 scratch_buf.clear();
                 let _ = self.write_cbor_node(index, scratch_buf);
-                Some(AttrValue::Map(intern_bytes(scratch_buf)))
+                Some(AttrValue::Map(interner.intern_bytes(scratch_buf)))
             }
             Value::Array => {
                 scratch_buf.clear();
                 let _ = self.write_cbor_node(index, scratch_buf);
-                Some(AttrValue::Slice(intern_bytes(scratch_buf)))
+                Some(AttrValue::Slice(interner.intern_bytes(scratch_buf)))
             }
         }
     }
@@ -842,7 +842,7 @@ mod tests {
             .map(|(k, i)| {
                 (
                     k,
-                    doc.node_to_attr_with(i, &mut buf, &mut str::to_owned, &mut <[u8]>::to_vec),
+                    doc.node_to_attr_with(i, &mut buf, &mut super::super::OwnedAttrInterner),
                 )
             })
             .collect();
@@ -925,7 +925,7 @@ mod tests {
         let mut buf = Vec::new();
         let lookup = |path: &[&str], buf: &mut Vec<u8>| {
             let tokens: Vec<String> = path.iter().map(|s| (*s).into()).collect();
-            doc.lookup_attr_with(&tokens, buf, &mut str::to_owned, &mut <[u8]>::to_vec)
+            doc.lookup_attr_with(&tokens, buf, &mut super::super::OwnedAttrInterner)
         };
 
         let Some(AttrValue::Map(root_cbor)) = lookup(&[], &mut buf) else {

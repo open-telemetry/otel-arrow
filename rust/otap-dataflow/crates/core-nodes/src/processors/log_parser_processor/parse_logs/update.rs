@@ -3,7 +3,9 @@
 
 //! Staged native OTAP field updates.
 
-use super::{AttrValue, DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser};
+use super::{
+    AttrInterner, AttrValue, DataError, ExtractedStr, ParsedTemplate, ParsedTimestamp, Parser,
+};
 use arrow::{
     array::{
         Array, ArrayRef, BinaryBuilder, BooleanArray, BooleanBuilder, DictionaryArray,
@@ -172,15 +174,146 @@ fn staged_attrs_list_bytes(attrs: &StagedAttributes) -> usize {
     staged_attrs_list_bytes_for_capacity(attrs.entries.capacity())
 }
 
-fn charge_attr_bytes(staged_attr_bytes: &mut usize, add: usize, limit: usize) -> Result<()> {
-    let next = staged_attr_bytes.saturating_add(add);
-    if next > limit {
-        return Err(compute_err(
-            "log parser staged attributes exceed max_batch_attribute_bytes",
-        ));
+/// Batch-scoped interner for attribute strings and CBOR byte blobs with atomic per-row rollback.
+///
+/// Tracks newly interned allocations per row so a record that exceeds `max_batch_attribute_bytes`
+/// can be rolled back and preserved under `on_error: preserve` without retaining leaked entries.
+struct AttrStagingPool {
+    max_bytes: usize,
+    committed_bytes: usize,
+    row_bytes: usize,
+    row_overflowed: bool,
+    strings: HashSet<Rc<str>>,
+    bytes: HashSet<Rc<[u8]>>,
+    row_new_strings: Vec<Rc<str>>,
+    row_new_bytes: Vec<Rc<[u8]>>,
+    // Lazily allocated sentinel values returned after overflow so the happy path stays allocation-free.
+    empty_str: Option<Rc<str>>,
+    empty_bytes: Option<Rc<[u8]>>,
+}
+
+impl AttrStagingPool {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            committed_bytes: 0,
+            row_bytes: 0,
+            row_overflowed: false,
+            strings: HashSet::new(),
+            bytes: HashSet::new(),
+            row_new_strings: Vec::new(),
+            row_new_bytes: Vec::new(),
+            empty_str: None,
+            empty_bytes: None,
+        }
     }
-    *staged_attr_bytes = next;
-    Ok(())
+
+    fn empty_str(&mut self) -> Rc<str> {
+        Rc::clone(self.empty_str.get_or_insert_with(|| Rc::from("")))
+    }
+
+    fn empty_bytes(&mut self) -> Rc<[u8]> {
+        Rc::clone(self.empty_bytes.get_or_insert_with(|| Rc::from(&[][..])))
+    }
+
+    fn commit_row(&mut self, list_bytes: usize) -> bool {
+        let next = self
+            .committed_bytes
+            .saturating_add(self.row_bytes)
+            .saturating_add(list_bytes);
+        if self.row_overflowed || next > self.max_bytes {
+            self.rollback_row();
+            return false;
+        }
+        self.committed_bytes = next;
+        self.row_bytes = 0;
+        self.row_new_strings.clear();
+        self.row_new_bytes.clear();
+        true
+    }
+
+    fn rollback_row(&mut self) {
+        for shared in self.row_new_strings.drain(..) {
+            let _ = self.strings.remove(&shared);
+        }
+        for shared in self.row_new_bytes.drain(..) {
+            let _ = self.bytes.remove(&shared);
+        }
+        self.row_bytes = 0;
+        self.row_overflowed = false;
+    }
+}
+
+impl AttrInterner for AttrStagingPool {
+    type Str = Rc<str>;
+    type Bytes = Rc<[u8]>;
+
+    fn intern_str(&mut self, value: &str) -> Rc<str> {
+        if self.row_overflowed {
+            return self.empty_str();
+        }
+        if let Some(shared) = self.strings.get(value) {
+            return Rc::clone(shared);
+        }
+        let add = value.len().saturating_add(size_of::<Rc<str>>() * 2);
+        if self
+            .committed_bytes
+            .saturating_add(self.row_bytes)
+            .saturating_add(add)
+            > self.max_bytes
+        {
+            self.row_overflowed = true;
+            return self.empty_str();
+        }
+        let shared: Rc<str> = Rc::from(value);
+        let _ = self.strings.insert(Rc::clone(&shared));
+        self.row_new_strings.push(Rc::clone(&shared));
+        self.row_bytes = self.row_bytes.saturating_add(add);
+        shared
+    }
+
+    fn intern_bytes(&mut self, value: &[u8]) -> Rc<[u8]> {
+        if self.row_overflowed {
+            return self.empty_bytes();
+        }
+        if let Some(shared) = self.bytes.get(value) {
+            return Rc::clone(shared);
+        }
+        let add = value.len().saturating_add(size_of::<Rc<[u8]>>() * 2);
+        if self
+            .committed_bytes
+            .saturating_add(self.row_bytes)
+            .saturating_add(add)
+            > self.max_bytes
+        {
+            self.row_overflowed = true;
+            return self.empty_bytes();
+        }
+        let shared: Rc<[u8]> = Rc::from(value);
+        let _ = self.bytes.insert(Rc::clone(&shared));
+        self.row_new_bytes.push(Rc::clone(&shared));
+        self.row_bytes = self.row_bytes.saturating_add(add);
+        shared
+    }
+
+    fn overflowed(&self) -> bool {
+        self.row_overflowed
+    }
+
+    fn fits_entries(&self, capacity: usize, is_empty: bool) -> bool {
+        if self.row_overflowed {
+            return false;
+        }
+        let list_bytes = if is_empty {
+            0
+        } else {
+            staged_attrs_list_bytes_for_capacity(capacity)
+        };
+        self.committed_bytes
+            .saturating_add(self.row_bytes)
+            .saturating_add(list_bytes)
+            <= self.max_bytes
+    }
 }
 
 #[derive(Clone)]
@@ -653,37 +786,7 @@ impl Parser {
         let mut updated = UpdatedFields::default();
         // Use HashSet<Rc<str>> / HashSet<Rc<[u8]>> so attribute keys, repeated string values,
         // and CBOR map/slice bytes are interned once per batch without per-row allocations on hits.
-        let max_batch_attr_bytes = self.max_batch_attribute_bytes();
-        let mut staged_attr_bytes = 0usize;
-        let interned_delta = std::cell::Cell::new(0usize);
-        let mut staged_strings = HashSet::<Rc<str>>::new();
-        let mut intern_str = |value: &str| -> Rc<str> {
-            if let Some(shared) = staged_strings.get(value) {
-                return Rc::clone(shared);
-            }
-            let shared: Rc<str> = Rc::from(value);
-            let _ = staged_strings.insert(Rc::clone(&shared));
-            interned_delta.set(
-                interned_delta
-                    .get()
-                    .saturating_add(value.len().saturating_add(size_of::<Rc<str>>() * 2)),
-            );
-            shared
-        };
-        let mut staged_bytes = HashSet::<Rc<[u8]>>::new();
-        let mut intern_bytes = |value: &[u8]| -> Rc<[u8]> {
-            if let Some(shared) = staged_bytes.get(value) {
-                return Rc::clone(shared);
-            }
-            let shared: Rc<[u8]> = Rc::from(value);
-            let _ = staged_bytes.insert(Rc::clone(&shared));
-            interned_delta.set(
-                interned_delta
-                    .get()
-                    .saturating_add(value.len().saturating_add(size_of::<Rc<[u8]>>() * 2)),
-            );
-            shared
-        };
+        let mut attr_pool = AttrStagingPool::new(self.max_batch_attribute_bytes());
         let mut arena = BodyArena::default();
         // Cache parsed templates per dictionary key so repeated dictionary values are parsed
         // at most once per distinct key, while bounding cache memory to O(min(rows, distinct_keys))
@@ -721,13 +824,12 @@ impl Parser {
             } else {
                 0
             };
-            let mut list_delta = 0usize;
             let outcome = match input {
                 None => Err(DataError::UnsupportedBody),
                 Some((Some(dict_key), text)) if !dict_cache.is_disabled() => {
                     let can_fallback = event_ts != 0 || observed_ts != 0;
                     let template = dict_cache.get_or_stage(dict_key, can_fallback, || {
-                        self.parse_with(
+                        match self.parse_with(
                             text,
                             None,
                             |extracted, timestamp| {
@@ -743,43 +845,58 @@ impl Parser {
                                 can_fallback
                                     || !matches!(timestamp, ParsedTimestamp::ObservedFallback)
                             },
-                            &mut intern_str,
-                            &mut intern_bytes,
-                        )
-                        .map(|parsed| {
-                            let cached = CachedTemplate::from_parsed(parsed);
-                            if let CachedAttrs::Ready(Some(attrs)) = &cached.attributes {
-                                list_delta =
-                                    list_delta.saturating_add(staged_attrs_list_bytes(attrs));
+                            &mut attr_pool,
+                        ) {
+                            Ok(parsed) => {
+                                let cached = CachedTemplate::from_parsed(parsed);
+                                let list_bytes = match &cached.attributes {
+                                    CachedAttrs::Ready(Some(attrs)) => {
+                                        staged_attrs_list_bytes(attrs)
+                                    }
+                                    _ => 0,
+                                };
+                                if attr_pool.commit_row(list_bytes) {
+                                    Ok(cached)
+                                } else {
+                                    Err(DataError::Limit)
+                                }
                             }
-                            cached
-                        })
+                            Err(err) => {
+                                attr_pool.rollback_row();
+                                Err(err)
+                            }
+                        }
                     });
                     template.and_then(|template| template.resolve(event_ts, observed_ts))
                 }
-                Some((_, text)) => self
-                    .parse_with(
-                        text,
-                        Some((event_ts, observed_ts)),
-                        |extracted, _| arena.stage(extracted),
-                        |_| true,
-                        &mut intern_str,
-                        &mut intern_bytes,
-                    )
-                    .and_then(|template| {
-                        let (body, timestamp, severity, fallback, attrs, explicit_attrs) =
-                            template.resolve(event_ts, observed_ts)?;
-                        let wrapped = wrap_staged_attrs(attrs, explicit_attrs);
-                        if let Some(attrs) = &wrapped {
-                            list_delta = list_delta.saturating_add(staged_attrs_list_bytes(attrs));
+                Some((_, text)) => match self.parse_with(
+                    text,
+                    Some((event_ts, observed_ts)),
+                    |extracted, _| arena.stage(extracted),
+                    |_| true,
+                    &mut attr_pool,
+                ) {
+                    Ok(template) => match template.resolve(event_ts, observed_ts) {
+                        Ok((body, timestamp, severity, fallback, attrs, explicit_attrs)) => {
+                            let wrapped = wrap_staged_attrs(attrs, explicit_attrs);
+                            let list_bytes = wrapped.as_deref().map_or(0, staged_attrs_list_bytes);
+                            if attr_pool.commit_row(list_bytes) {
+                                Ok((body, timestamp, severity, fallback, wrapped))
+                            } else {
+                                Err(DataError::Limit)
+                            }
                         }
-                        Ok((body, timestamp, severity, fallback, wrapped))
-                    }),
+                        Err(err) => {
+                            attr_pool.rollback_row();
+                            Err(err)
+                        }
+                    },
+                    Err(err) => {
+                        attr_pool.rollback_row();
+                        Err(err)
+                    }
+                },
             };
-            let attr_delta = interned_delta.replace(0).saturating_add(list_delta);
-            if attr_delta > 0 {
-                charge_attr_bytes(&mut staged_attr_bytes, attr_delta, max_batch_attr_bytes)?;
-            }
             match outcome {
                 Ok((body, timestamp, severity, fallback, attributes)) => {
                     if fallback {
@@ -812,11 +929,11 @@ impl Parser {
                 }
             }
         }
-        for shared in staged_strings {
+        for shared in attr_pool.strings {
             budget.consume(1, 0).await;
             drop(shared);
         }
-        for shared in staged_bytes {
+        for shared in attr_pool.bytes {
             budget.consume(1, 0).await;
             drop(shared);
         }
@@ -3863,8 +3980,8 @@ mod tests {
         );
     }
 
-    /// Scenario: A batch stages wide JSON attributes both via a dictionary-shared body across 4,096 rows and via distinct native rows exceeding `max_batch_attribute_bytes`.
-    /// Guarantees: Dictionary-shared rows share one `Rc<StagedAttributes>` under a tight batch budget, while distinct rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+    /// Scenario: A batch stages wide JSON attributes via dictionary-shared bodies, mixed fitting/oversized dictionary keys, distinct native rows exceeding `max_batch_attribute_bytes`, and sparse mostly-null objects.
+    /// Guarantees: Dictionary-shared rows share one `Rc<StagedAttributes>` under a tight batch budget, while rows exceeding `max_batch_attribute_bytes` (including reserved `Vec` capacity) are preserved with `DataError::Limit` without aborting the batch or poisoning cached keys.
     #[tokio::test(flavor = "current_thread")]
     async fn stage_candidates_enforces_batch_attribute_memory_limit() {
         let field_count = 512usize;
@@ -3939,7 +4056,8 @@ mod tests {
             "dictionary-shared rows must share one StagedAttributes allocation"
         );
 
-        // Distinct native rows exceeding `max_batch_attribute_bytes` abort staging cleanly.
+        // Distinct native rows exceeding `max_batch_attribute_bytes` preserve over-budget rows
+        // under `on_error: preserve` and record `DataError::Limit` without aborting the batch.
         let native_rows = 32usize;
         let native_inputs: Vec<String> = (0..native_rows)
             .map(|r| format!(r#"{{"row":"r{r}","payload":"{}"}}"#, "x".repeat(256)))
@@ -3956,7 +4074,7 @@ mod tests {
         ]);
         let native_times = TimestampNanosecondArray::from(vec![0; native_rows]);
         let tight_parser = make_parser(1024);
-        let err = tight_parser
+        let (staged, counts, updated) = tight_parser
             .stage_candidates(
                 &native_body,
                 &native_times,
@@ -3965,15 +4083,66 @@ mod tests {
                 &mut CooperativeBudget::default(),
             )
             .await
-            .err()
-            .expect("exceeding max_batch_attribute_bytes must fail staging");
-        assert!(
-            err.to_string().contains("max_batch_attribute_bytes"),
-            "unexpected error: {err}"
+            .unwrap();
+        assert!(updated.attributes);
+        let parsed_count = staged
+            .candidates
+            .iter()
+            .filter(|c| c.has_attributes())
+            .count();
+        let limit_count = counts.0[DataError::Limit as usize] as usize;
+        assert!(parsed_count > 0 && parsed_count < native_rows);
+        assert_eq!(parsed_count + limit_count, native_rows);
+        assert!(staged.candidates[0].has_attributes());
+        assert!(!staged.candidates[native_rows - 1].has_attributes());
+
+        // Dictionary-backed rows with one fitting key and one oversized key preserve every
+        // occurrence of the oversized key while reusing the fitting cached key across rows.
+        let small_json = r#"{"ok":"yes"}"#;
+        let big_json = format!(r#"{{"big":"{}"}}"#, "z".repeat(2048));
+        let mixed_dict = DictionaryArray::<UInt16Type>::try_new(
+            UInt16Array::from(vec![0u16, 1, 0, 1]),
+            Arc::new(StringArray::from(vec![small_json, big_json.as_str()])),
+        )
+        .unwrap();
+        let mixed_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8; 4])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    consts::ATTRIBUTE_STR,
+                    mixed_dict.data_type().clone(),
+                    true,
+                )),
+                Arc::new(mixed_dict) as ArrayRef,
+            ),
+        ]);
+        let mixed_times = TimestampNanosecondArray::from(vec![0; 4]);
+        let (staged, counts, updated) = tight_parser
+            .stage_candidates(
+                &mixed_body,
+                &mixed_times,
+                &mixed_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .unwrap();
+        assert!(updated.attributes);
+        assert_eq!(counts.0[DataError::Limit as usize], 2);
+        assert!(staged.candidates[0].has_attributes());
+        assert!(!staged.candidates[1].has_attributes());
+        assert!(staged.candidates[2].has_attributes());
+        assert!(!staged.candidates[3].has_attributes());
+        assert_eq!(
+            staged.candidates[0].attributes.as_ref().map(Rc::as_ptr),
+            staged.candidates[2].attributes.as_ref().map(Rc::as_ptr),
         );
 
         // Mostly-null wide JSON reserves capacity for every top-level field even when only one
-        // entry survives; capacity accounting must catch that retained Vec allocation.
+        // entry survives; capacity accounting must preserve that row as a limit error.
         let mut sparse_obj: serde_json::Map<String, serde_json::Value> = (0..field_count)
             .map(|i| (format!("n{i:04}"), serde_json::Value::Null))
             .collect();
@@ -3990,7 +4159,7 @@ mod tests {
             ),
         ]);
         let sparse_times = TimestampNanosecondArray::from(vec![0]);
-        let err = tight_parser
+        let (staged, counts, updated) = tight_parser
             .stage_candidates(
                 &sparse_body,
                 &sparse_times,
@@ -3999,11 +4168,9 @@ mod tests {
                 &mut CooperativeBudget::default(),
             )
             .await
-            .err()
-            .expect("reserved Vec capacity for skipped null fields must exceed tight budget");
-        assert!(
-            err.to_string().contains("max_batch_attribute_bytes"),
-            "unexpected error: {err}"
-        );
+            .unwrap();
+        assert!(!updated.attributes);
+        assert_eq!(counts.0[DataError::Limit as usize], 1);
+        assert!(!staged.candidates[0].has_attributes());
     }
 }
