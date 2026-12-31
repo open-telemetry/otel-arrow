@@ -28,7 +28,7 @@ use otel_arrow_dfe_pdata::arrays::{
 use otel_arrow_dfe_pdata::error::Error as PdataError;
 use otel_arrow_dfe_pdata::otap::filter::{ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool};
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_pdata::schema::{UTC_TIME_ZONE, consts};
 
 const MAX_DENSE_METRIC_ID: usize = 65_536;
 
@@ -685,7 +685,10 @@ pub fn mutate_number_points_with_mode(
     }
 
     let keep_filter = any_dropped.then(|| BooleanArray::new(BooleanBuffer::from(keep_flags), None));
-    let start_tz = old_start.and_then(|c| c.timezone().map(Arc::<str>::from));
+    let start_tz: Option<Arc<str>> = match old_start {
+        Some(c) => c.timezone().map(Arc::<str>::from),
+        None => Some(Arc::from(UTC_TIME_ZONE)),
+    };
 
     let start_arr: Option<ArrayRef> = match new_starts {
         Some(vals) => {
@@ -785,8 +788,11 @@ pub fn mutate_number_points_with_mode(
         cols.push(a);
     }
 
-    let new_dp_rb =
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| e.to_string())?;
+    let new_dp_rb = RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        cols,
+    )
+    .map_err(|e| e.to_string())?;
     records
         .set(ArrowPayloadType::NumberDataPoints, new_dp_rb)
         .map_err(|e| e.to_string())?;
@@ -1278,6 +1284,7 @@ mod tests {
         );
         assert!(absent_starts.is_valid(1));
         assert_eq!(absent_starts.value(1), 1_234);
+        assert_eq!(absent_starts.timezone(), Some(UTC_TIME_ZONE));
     }
 
     /// Scenario: A mutation supplies `value_kind = 1` (double) for rows that only hold valid
