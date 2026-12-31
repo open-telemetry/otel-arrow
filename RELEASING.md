@@ -78,7 +78,8 @@ calculated independently, and the scheduled run is not a dry run:
 1. Generate pending dependency-bot changelog entries for each component.
 2. Calculate the next Go and Rust versions independently.
 3. Exit if neither component has pending entries.
-4. Render and consume entries only for components with changes.
+4. Validate Rust feature builds if Rust has changes, then render and consume
+   entries only for components with changes.
 5. For a Rust release, bump the workspace versions, regenerate `Cargo.lock`,
    and run `cargo xtask crates-publish check`.
 6. Commit `.github/release-plan.json` with the reviewed release metadata.
@@ -91,6 +92,26 @@ additional entries.
 Preparation also refuses to start while component tags or published GitHub
 releases from the previous plan are missing. Approve or recover the pending
 Push Release before preparing another train.
+
+## Rust feature validation
+
+For a pending Rust release, including a dry run, Prepare Release uses
+`cargo metadata` to find crates.io packages and their features. Each crate
+builds in release mode with defaults disabled, with defaults, with all features,
+and with each feature alone and defaults disabled. Separate Cargo invocations
+prevent feature unification across packages. They share the runner's target
+directory. A failure stops preparation before `cargo xtask crates-publish check`
+and prints the Cargo command to reproduce it from `rust/otap-dataflow`.
+
+Run `python ../../.github/workflows/scripts/check_release_features.py` from
+that directory on Linux. Windows runs the same command with `--platform-only`
+after installing SymCrypt. Only exceptions belong under
+`[workspace.metadata.release-features.<crate>]` in the workspace manifest.
+A feature can specify `os` (`linux` or `windows`), `env` (an SDK environment
+variable that must be set), or `requires` (companion features in the same
+crate, such as a required provider). These rules apply to individual builds.
+Use a companion only for a documented prerequisite, since adding an unrelated
+feature can hide the missing dependency the check is meant to catch.
 
 ## Manual and urgent preparation
 

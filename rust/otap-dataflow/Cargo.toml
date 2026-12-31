@@ -13,6 +13,21 @@ exclude = [
 ]
 resolver = "2"
 
+# The release workflow builds portable features on Linux. See RELEASING.md.
+[workspace.metadata.release-features.otel-arrow-dfe-contrib-nodes]
+etw = { os = "windows" }
+windows-perf-counters = { os = "windows" }
+user-events = { os = "linux" }
+
+[workspace.metadata.release-features.otel-arrow-dfe-otap]
+crypto-symcrypt = { os = "windows", env = "SYMCRYPT_LIB_PATH" }
+
+[workspace.metadata.release-features.otel-arrow-dfe-admin-api]
+crypto-symcrypt = { os = "windows", env = "SYMCRYPT_LIB_PATH" }
+
+[workspace.metadata.release-features.otel-arrow-dfe-contrib-extensions]
+crypto-symcrypt = { os = "windows", env = "SYMCRYPT_LIB_PATH" }
+
 [workspace.package]
 version = "0.71.0"
 authors = ["OpenTelemetry"]
