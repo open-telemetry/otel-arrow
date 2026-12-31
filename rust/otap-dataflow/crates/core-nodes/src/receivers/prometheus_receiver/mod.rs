@@ -1079,7 +1079,11 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                         .into_iter()
                         .map(ScrapeTarget::new)
                         .collect();
-                    if manager_ref.run_once_arrow(&targets, sink_ref).await.is_break() {
+                    if manager_ref
+                        .run_once_arrow(&targets, sink_ref)
+                        .await
+                        .is_break()
+                    {
                         break;
                     }
                     let finish_now = Instant::now();
@@ -1252,10 +1256,7 @@ mod tests {
         runtime_ctrl_rx: otel_arrow_dfe_engine::control::RuntimeCtrlMsgReceiver<OtapPdata>,
     }
 
-    async fn read_http_request_headers(
-        socket: &mut tokio::net::TcpStream,
-        limit: usize,
-    ) -> String {
+    async fn read_http_request_headers(socket: &mut tokio::net::TcpStream, limit: usize) -> String {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 512];
         while buf.len() < limit {
@@ -2464,7 +2465,10 @@ mod tests {
                     .get(target.url())
                     .is_some_and(|a| a.fetch_logged_error)
             );
-            let _ = server.await;
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server joins");
         });
     }
 
@@ -2833,6 +2837,515 @@ mod tests {
                 .await
                 .expect("server stops")
                 .expect("server joins");
+        });
+    }
+
+    /// Scenario: `OtelTargetFetcher` encounters HTTP 500, unsupported `Content-Encoding`,
+    /// oversized `Content-Length` (before leasing a pool buffer), oversized streaming body
+    /// without `Content-Length`, and a header timeout.
+    /// Guarantees: each failure maps to the expected `ScrapeError` variant, sets
+    /// `fetch_logged_error`, and leaves zero leased pool buffers.
+    #[test]
+    fn fetcher_handles_status_encoding_body_limit_and_timeout_errors() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let responses = [
+                (
+                    "http_500",
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                (
+                    "zstd_encoding",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Encoding: zstd\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+                ),
+                (
+                    "content_length_precheck",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: 32\r\nConnection: close\r\n\r\nmetric_name 12345678901234567890",
+                ),
+                (
+                    "streaming_body_too_large",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nConnection: close\r\n\r\nmetric_name 12345678901234567890\n",
+                ),
+            ];
+
+            for (case, raw_response) in responses {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind local test listener");
+                let addr = listener.local_addr().expect("listener address");
+                let raw_response = raw_response.to_owned();
+
+                let server = tokio::task::spawn_local(async move {
+                    if let Ok((mut socket, _)) = listener.accept().await {
+                        let _ = read_http_request_headers(&mut socket, 4096).await;
+                        let _ = socket.write_all(raw_response.as_bytes()).await;
+                    }
+                });
+
+                let config = Config {
+                    scrape_interval: Duration::from_secs(60),
+                    scrape_timeout: Duration::from_secs(5),
+                    targets: vec![addr.to_string()],
+                    ..Config::default()
+                };
+                let scrape_config = ScrapeConfig::new("test").with_max_body_bytes(16);
+                let state = Rc::new(RefCell::new(SharedReceiverState {
+                    metrics: None,
+                    attempts: HashMap::new(),
+                    admitted_scrapes: 0,
+                    drain_deadline: None,
+                }));
+                let node_id = NodeId {
+                    index: 0,
+                    name: "prometheus".into(),
+                };
+                let fetcher =
+                    OtelTargetFetcher::new(&config, &scrape_config, Rc::clone(&state), &node_id)
+                        .expect("fetcher builds");
+                let pool = BodyBufferPool::new(std::num::NonZeroUsize::MIN, 1024);
+                let target =
+                    ScrapeTarget::parse(&format!("http://{addr}/metrics")).expect("valid target");
+
+                let err = fetcher
+                    .fetch(&target, &pool)
+                    .await
+                    .expect_err("expected fetch error");
+                match case {
+                    "http_500" => assert!(
+                        matches!(err, ScrapeError::UnexpectedStatus { status: 500 }),
+                        "case={case} err={err:?}"
+                    ),
+                    "zstd_encoding" => assert!(
+                        matches!(err, ScrapeError::UnsupportedEncoding { .. }),
+                        "case={case} err={err:?}"
+                    ),
+                    "content_length_precheck" => {
+                        assert!(
+                            matches!(err, ScrapeError::BodyTooLarge { limit_bytes: 16 }),
+                            "case={case} err={err:?}"
+                        );
+                        assert_eq!(
+                            pool.total_buffers_created(),
+                            0,
+                            "Content-Length pre-check must reject before pool.acquire"
+                        );
+                    }
+                    "streaming_body_too_large" => assert!(
+                        matches!(err, ScrapeError::BodyTooLarge { limit_bytes: 16 }),
+                        "case={case} err={err:?}"
+                    ),
+                    other => panic!("unexpected case {other}"),
+                }
+                assert_eq!(pool.active_leases(), 0, "case={case}");
+                assert!(
+                    state
+                        .borrow()
+                        .attempts
+                        .get(target.url())
+                        .is_some_and(|a| a.fetch_logged_error),
+                    "case={case}"
+                );
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("server stops")
+                    .expect("server joins");
+            }
+
+            // Header timeout case (real loopback TCP I/O with stalled server).
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
+                    let _ = release_rx.await;
+                }
+            });
+
+            let config = Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_millis(50),
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            };
+            let scrape_config = ScrapeConfig::new("test")
+                .with_scrape_interval(Duration::from_secs(60))
+                .with_scrape_timeout(Duration::from_millis(50));
+            let state = Rc::new(RefCell::new(SharedReceiverState {
+                metrics: None,
+                attempts: HashMap::new(),
+                admitted_scrapes: 0,
+                drain_deadline: None,
+            }));
+            let node_id = NodeId {
+                index: 0,
+                name: "prometheus".into(),
+            };
+            let fetcher =
+                OtelTargetFetcher::new(&config, &scrape_config, Rc::clone(&state), &node_id)
+                    .expect("fetcher builds");
+            let pool = BodyBufferPool::new(std::num::NonZeroUsize::MIN, 1024);
+            let target =
+                ScrapeTarget::parse(&format!("http://{addr}/metrics")).expect("valid target");
+
+            let err = tokio::time::timeout(Duration::from_secs(2), fetcher.fetch(&target, &pool))
+                .await
+                .expect("fetch times out before guard")
+                .expect_err("stalled headers must time out");
+            assert!(
+                matches!(err, ScrapeError::TimedOut { .. }),
+                "unexpected timeout error: {err:?}"
+            );
+            assert_eq!(pool.active_leases(), 0);
+            assert!(
+                state
+                    .borrow()
+                    .attempts
+                    .get(target.url())
+                    .is_some_and(|a| a.fetch_logged_error)
+            );
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server joins");
+        });
+    }
+
+    /// Scenario: `PrometheusReceiver` scrapes one healthy target and one target returning HTTP
+    /// 200 with a malformed OpenMetrics payload missing `# EOF`.
+    /// Guarantees: `PrometheusReceiverMetrics` records accurate `scrapes.started`,
+    /// `scrapes.completed`, `scrapes.failed`, `data.points.decoded`, `batches.sent`, and
+    /// `scrape.duration.ns` across both outcomes.
+    #[test]
+    fn records_metrics_for_successful_and_malformed_scrapes() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let good_payload = "# TYPE good_metric counter\ngood_metric 1\n";
+            let bad_payload = "# TYPE broken_om counter\nbroken_om 1\n";
+
+            let good_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind good listener");
+            let good_addr = good_listener.local_addr().expect("good addr");
+            let bad_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind bad listener");
+            let bad_addr = bad_listener.local_addr().expect("bad addr");
+
+            let good_server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = good_listener.accept().await {
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        good_payload.len(),
+                        good_payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            let bad_server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = bad_listener.accept().await {
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/openmetrics-text; version=1.0.0; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        bad_payload.len(),
+                        bad_payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let mut receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                initial_delay: Duration::ZERO,
+                targets: vec![good_addr.to_string(), bad_addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+            let _registry = attach_test_metrics(&mut receiver);
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                runtime_ctrl_rx: _runtime_ctrl_rx,
+            } = build_test_harness(4);
+
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            let mut pdata = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .expect("good batch arrives")
+                .expect("downstream open");
+            assert_eq!(pdata.num_items(), 1);
+            tokio::time::timeout(Duration::from_secs(2), good_server)
+                .await
+                .expect("good server stops")
+                .expect("good server joins");
+            tokio::time::timeout(Duration::from_secs(2), bad_server)
+                .await
+                .expect("bad server stops")
+                .expect("bad server joins");
+
+            let mut started = 0;
+            let mut completed = 0;
+            let mut failed = 0;
+            let mut decoded = 0;
+            let mut sent = 0;
+            let mut saw_duration = false;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while completed + failed < 2 {
+                    let (reports_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(4);
+                    ctrl_tx
+                        .send(NodeControlMsg::CollectTelemetry { metrics_reporter })
+                        .expect("send collect telemetry");
+                    if let Ok(Ok(snap)) =
+                        tokio::time::timeout(Duration::from_millis(50), reports_rx.recv_async())
+                            .await
+                    {
+                        let slice = [snap];
+                        started += counter_value(&slice, "scrapes.started");
+                        completed += counter_value(&slice, "scrapes.completed");
+                        failed += counter_value(&slice, "scrapes.failed");
+                        decoded += counter_value(&slice, "data.points.decoded");
+                        sent += counter_value(&slice, "batches.sent");
+                        saw_duration |= find_metric(&slice, "scrape.duration.ns")
+                            .is_some_and(|v| !v.is_zero());
+                    }
+                }
+            })
+            .await
+            .expect("both scrapes complete before timeout");
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(1),
+                    reason: "done".to_owned(),
+                })
+                .expect("send shutdown");
+            let terminal = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver stops")
+                .expect("task joins")
+                .expect("clean exit");
+            let rem = terminal.metrics();
+            started += counter_value(rem, "scrapes.started");
+            completed += counter_value(rem, "scrapes.completed");
+            failed += counter_value(rem, "scrapes.failed");
+            decoded += counter_value(rem, "data.points.decoded");
+            sent += counter_value(rem, "batches.sent");
+            saw_duration |= find_metric(rem, "scrape.duration.ns").is_some_and(|v| !v.is_zero());
+
+            assert_eq!(started, 2);
+            assert_eq!(completed, 1);
+            assert_eq!(failed, 1);
+            assert_eq!(decoded, 1);
+            assert_eq!(sent, 1);
+            assert!(saw_duration, "expected non-zero scrape.duration.ns");
+        });
+    }
+
+    /// Scenario: the downstream channel is closed before a multi-chunk scrape (`2` metrics with
+    /// `max_data_points_per_batch = 1`) emits its first batch.
+    /// Guarantees: chunk 1 records one `send.failures` and one `data.points.decoded`, chunk 2 is
+    /// short-circuited without incrementing either counter again, and `on_scrape_complete` counts
+    /// the scrape as `scrapes.failed == 1` (`scrapes.completed == 0`).
+    #[test]
+    fn short_circuits_remaining_chunks_on_closed_downstream_channel() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = concat!(
+                "# TYPE closed_metric_0 counter\nclosed_metric_0 1\n",
+                "# TYPE closed_metric_1 counter\nclosed_metric_1 2\n",
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let mut receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                initial_delay: Duration::ZERO,
+                max_data_points_per_batch: 1,
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+            let _registry = attach_test_metrics(&mut receiver);
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                runtime_ctrl_rx: _runtime_ctrl_rx,
+            } = build_test_harness(1);
+            // Drop downstream receiver so sends fail with `SendError::Closed`.
+            drop(out_rx);
+
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server joins");
+
+            let mut send_failures = 0;
+            let mut decoded = 0;
+            let mut batches_sent = 0;
+            let mut failed = 0;
+            let mut completed = 0;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while failed < 1 {
+                    let (reports_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(4);
+                    ctrl_tx
+                        .send(NodeControlMsg::CollectTelemetry { metrics_reporter })
+                        .expect("send collect telemetry");
+                    if let Ok(Ok(snap)) =
+                        tokio::time::timeout(Duration::from_millis(50), reports_rx.recv_async())
+                            .await
+                    {
+                        let slice = [snap];
+                        send_failures += counter_value(&slice, "send.failures");
+                        decoded += counter_value(&slice, "data.points.decoded");
+                        batches_sent += counter_value(&slice, "batches.sent");
+                        failed += counter_value(&slice, "scrapes.failed");
+                        completed += counter_value(&slice, "scrapes.completed");
+                    }
+                }
+            })
+            .await
+            .expect("failed scrape completes before timeout");
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(1),
+                    reason: "done".to_owned(),
+                })
+                .expect("send shutdown");
+            let terminal = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver stops")
+                .expect("task joins")
+                .expect("clean exit");
+            let rem = terminal.metrics();
+            send_failures += counter_value(rem, "send.failures");
+            decoded += counter_value(rem, "data.points.decoded");
+            batches_sent += counter_value(rem, "batches.sent");
+            failed += counter_value(rem, "scrapes.failed");
+            completed += counter_value(rem, "scrapes.completed");
+
+            assert_eq!(send_failures, 1);
+            assert_eq!(decoded, 1);
+            assert_eq!(batches_sent, 0);
+            assert_eq!(failed, 1);
+            assert_eq!(completed, 0);
+        });
+    }
+
+    /// Scenario: `Shutdown` with a long deadline arrives while the receiver is parked awaiting
+    /// downstream capacity on chunk 2 of a multi-chunk scrape.
+    /// Guarantees: the receiver exits immediately without waiting for the shutdown deadline and
+    /// does not emit `RuntimeControlMsg::ReceiverDrained`.
+    #[test]
+    fn shutdown_exits_immediately_under_backpressure_without_receiver_drained() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = concat!(
+                "# TYPE shutdown_metric_0 counter\nshutdown_metric_0 1\n",
+                "# TYPE shutdown_metric_1 counter\nshutdown_metric_1 2\n",
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+
+            let receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                initial_delay: Duration::ZERO,
+                max_data_points_per_batch: 1,
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                mut runtime_ctrl_rx,
+            } = build_test_harness(1);
+
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server completes")
+                .expect("server joins");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while out_rx.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("first chunk fills downstream channel");
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(30),
+                    reason: "immediate shutdown under backpressure".to_owned(),
+                })
+                .expect("send shutdown");
+
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver exits immediately on Shutdown")
+                .expect("task joins")
+                .expect("clean exit");
+            assert!(
+                runtime_ctrl_rx.try_recv().is_err(),
+                "Shutdown must not emit ReceiverDrained"
+            );
         });
     }
 }

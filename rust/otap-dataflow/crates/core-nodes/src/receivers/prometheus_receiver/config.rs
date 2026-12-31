@@ -199,8 +199,10 @@ pub(crate) fn validate_config(config: &Config) -> Result<(), otel_arrow_dfe_conf
     }
     build_scrape_config(config, config.initial_delay)
         .validate()
-        .map_err(|err| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
-            error: err.to_string(),
-        })?;
+        .map_err(
+            |err| otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                error: err.to_string(),
+            },
+        )?;
     Ok(())
 }
