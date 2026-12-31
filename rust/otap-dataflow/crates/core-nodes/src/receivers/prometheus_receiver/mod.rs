@@ -240,6 +240,7 @@ struct ScrapeAttemptState {
     fetch_logged_error: bool,
     admitted: bool,
     send_failed: bool,
+    dropped_for_drain: bool,
 }
 
 impl Default for ScrapeAttemptState {
@@ -249,6 +250,7 @@ impl Default for ScrapeAttemptState {
             fetch_logged_error: false,
             admitted: false,
             send_failed: false,
+            dropped_for_drain: false,
         }
     }
 }
@@ -857,7 +859,13 @@ impl ArrowScrapeSink for ReceiverSink<'_> {
             let mut state = self.state.borrow_mut();
             let draining = state.drain_deadline.is_some();
             let attempt = state.attempts.entry(target_url.clone()).or_default();
-            if attempt.send_failed || (draining && !attempt.admitted) {
+            // TODO(bwplotka): https://github.com/prometheus/scrape.rs/issues/133 abort remaining
+            // chunks of a failed scrape without stopping `ScrapeManager`.
+            if attempt.send_failed {
+                return ControlFlow::Continue(());
+            }
+            if draining && !attempt.admitted {
+                attempt.dropped_for_drain = true;
                 return ControlFlow::Continue(());
             }
             if !attempt.admitted {
@@ -959,7 +967,7 @@ impl ArrowScrapeSink for ReceiverSink<'_> {
             );
         }
         if let Some(metrics) = state.metrics.as_mut() {
-            if report.up && !attempt.send_failed {
+            if report.up && !attempt.send_failed && !attempt.dropped_for_drain {
                 metrics.scrapes_completed.add(1);
             } else {
                 metrics.scrapes_failed.add(1);
