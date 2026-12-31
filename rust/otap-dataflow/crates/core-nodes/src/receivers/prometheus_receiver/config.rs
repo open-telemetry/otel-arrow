@@ -30,6 +30,9 @@ const fn default_true() -> bool {
 }
 
 /// Configuration for the Prometheus scrape receiver (`urn:otel:receiver:prometheus`).
+///
+/// Uncompressed scrape response bodies are currently capped at 16 MiB.
+// TODO(bwplotka): #3277 expose max_body_bytes and scrape concurrency options on Config.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
