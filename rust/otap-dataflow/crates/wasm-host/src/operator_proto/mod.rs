@@ -55,6 +55,10 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 mod attr_hash;
 mod log_strings;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../plugins/metric-start-time-p2-udo/core/src/lib.rs"]
+mod metric_start_time_core_tests;
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 mod number_points;
 

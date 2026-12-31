@@ -95,7 +95,6 @@ name = "metric-start-time-p2-udo-guest"
 version = "0.1.0"
 dependencies = [
  "metric-start-time-core",
- "serde",
  "serde_json",
  "wit-bindgen",
 ]

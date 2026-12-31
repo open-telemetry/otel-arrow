@@ -7,9 +7,11 @@ members = [
 ]
 exclude = [
     # Standalone WASM guest plugins, built on demand for wasm-host tests and
-    # compiled for the stable wasm32-wasip3 target only.
+    # compiled for the stable wasm32-wasip3 / wasm32-wasip2 targets only.
     "crates/wasm-host/plugins/severity-filter",
     "crates/wasm-host/plugins/test-plugin",
+    "crates/wasm-host/plugins/metric-start-time-p2-udo",
+    "crates/wasm-host/plugins/log-redact-p2-udo",
 ]
 resolver = "2"
 
