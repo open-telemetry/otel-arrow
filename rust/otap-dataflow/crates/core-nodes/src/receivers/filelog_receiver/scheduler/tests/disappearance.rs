@@ -437,3 +437,65 @@ fn next_eof_recheck_deadline_tracks_confirmation_backoff_and_reappearance() {
     assert!(!f.readers.disappearance(key).unwrap().is_confirmed_missing());
     assert_eq!(f.readers.next_eof_recheck_deadline(key, &f.rotation), None);
 }
+
+/// Scenario: A resident reader holds buffered `part` at EOF while the file is overwritten in place with longer content (`new\nfull-line\n`), and discovery observes the changed fingerprint without evicting the descriptor.
+/// Guarantees: `observe_discovery` arms handle revalidation and wakes the parked resident reader so the next turn reports `Transition::Changed` instead of reading past the old offset and combining `part` with `-line`.
+#[test]
+fn resident_discovery_fingerprint_mismatch_arms_revalidation() {
+    let mut f = Fixture::with_file(b"old\npart", Duration::from_secs(60));
+    let key = ReaderKey(0, 0);
+    assert_eq!(f.sink.frames.len(), 1);
+    assert_eq!(body(&f.sink.frames[0]), b"old");
+    f.readers.readers[0].as_mut().unwrap().evidence.fingerprint = b"old\npart".to_vec();
+
+    // Overwrite in place with longer content without closing/evicting the resident handle.
+    f.readers.io.files[0].bytes = b"new\nfull-line\n".to_vec();
+    let app = std::path::Path::new("/logs/app.log");
+    let locator = f.readers.io.files[0].locator;
+    for pass in 0..2u64 {
+        f.begin(pass * 3);
+        let observation = Observation {
+            path: app.to_path_buf(),
+            locator: Some(locator),
+            size: Some(14),
+            modified: None,
+            fingerprint: b"new\nfull-line\n".to_vec(),
+            reason: None,
+            errno: None,
+        };
+        f.scan
+            .observe(
+                f.generation,
+                &observation,
+                Duration::from_millis(pass * 3 + 1),
+                |event| {
+                    let _ = f.readers.observe_discovery(key, ID, &event, app).unwrap();
+                },
+            )
+            .unwrap();
+        f.observations += 1;
+        let _ = f
+            .scan
+            .finish(
+                ScanCompletion {
+                    generation: f.generation,
+                    observations: f.observations,
+                    complete: true,
+                    cancelled: false,
+                },
+                Duration::from_millis(pass * 3 + 2),
+                |event| {
+                    let _ = f.readers.observe_discovery(key, ID, &event, app).unwrap();
+                },
+            )
+            .unwrap();
+    }
+
+    // Revalidation must catch the overwrite immediately and emit no corrupted combined frame.
+    let now = f.clock.get();
+    assert!(matches!(
+        f.turn_at(now),
+        Reason::Transition(Transition::Changed)
+    ));
+    assert_eq!(f.sink.frames.len(), 1);
+}

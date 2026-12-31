@@ -211,13 +211,13 @@ impl OwnedEvidence {
                 at_live_reader_binding,
             } => Self::Validated {
                 file: *file,
-                // Disappearance tracking inspects only path, locator, and size; skip fingerprint copy.
+                // Preserve the validated prefix so resident readers can detect in-place overwrites.
                 observation: Observation {
                     path: observation.path.clone(),
                     locator: observation.locator,
                     size: observation.size,
                     modified: None,
-                    fingerprint: Vec::new(),
+                    fingerprint: observation.fingerprint.clone(),
                     reason: None,
                     errno: None,
                 },

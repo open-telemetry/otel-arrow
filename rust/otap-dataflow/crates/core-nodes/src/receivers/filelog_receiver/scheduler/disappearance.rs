@@ -233,6 +233,8 @@ impl<I: ReaderIo> Scheduler<I> {
     /// Forward ordered discovery evidence with the current path used by this
     /// reader's opener. Full evidence for an unchanged Live binding can resume
     /// the reader without publishing a new path or writing its checkpoint.
+    /// When discovery observes a fingerprint or size mismatch for a resident
+    /// reader's locator, arm handle revalidation before the next read.
     pub(crate) fn observe_discovery(
         &mut self,
         key: ReaderKey,
@@ -251,15 +253,28 @@ impl<I: ReaderIo> Scheduler<I> {
         let Evidence::Validated {
             file,
             observation,
-            at_live_reader_binding: true,
+            at_live_reader_binding,
         } = evidence
         else {
             return Ok(false);
         };
-        if *file != id
-            || observation.locator != Some(reader.lease.locator())
-            || observation.path.as_os_str() != opener_path.as_os_str()
+        if *file != id || observation.locator != Some(reader.lease.locator()) {
+            return Ok(false);
+        }
+        let wake_for_revalidation = if reader.handle.is_some()
+            && discovery_continuity_mismatch(&reader.evidence, &reader.window, observation)
         {
+            reader.validation = Some(super::Validation::default());
+            reader.failures == 0
+        } else {
+            false
+        };
+        let resume_live =
+            *at_live_reader_binding && observation.path.as_os_str() == opener_path.as_os_str();
+        if wake_for_revalidation {
+            self.wake_reader(key);
+        }
+        if !resume_live {
             return Ok(false);
         }
         self.resume_awaiting_discovery(key)
@@ -378,4 +393,50 @@ impl<I: ReaderIo> Scheduler<I> {
             lease,
         })
     }
+}
+
+/// Returns whether a validated discovery observation for the same locator conflicts with
+/// the reader's cached prefix fingerprint, size frontier, or overlapping provisional window.
+fn discovery_continuity_mismatch(
+    evidence: &super::Evidence,
+    window: &super::Window,
+    observation: &super::super::discovery::Observation,
+) -> bool {
+    let observed = &observation.fingerprint;
+    if !evidence.fingerprint.is_empty() {
+        let expected_end = evidence
+            .fingerprint_offset
+            .saturating_add(evidence.fingerprint.len() as u64);
+        if observation.size.is_some_and(|size| size < expected_end) {
+            return true;
+        }
+        if !observed.is_empty() && !observed.starts_with(&evidence.fingerprint) {
+            return true;
+        }
+    }
+    if observation.size.is_some_and(|size| {
+        size < window
+            .end
+            .max(evidence.applied_offset)
+            .max(evidence.resume_end)
+    }) {
+        return true;
+    }
+    if !observed.is_empty() && window.end > 0 {
+        let win_bytes = window.bytes();
+        let win_start = window.end - win_bytes.len() as u64;
+        let fp_start = evidence.fingerprint_offset;
+        let fp_end = fp_start.saturating_add(observed.len() as u64);
+        let overlap_start = win_start.max(fp_start);
+        let overlap_end = window.end.min(fp_end);
+        if overlap_start < overlap_end {
+            let win_off = (overlap_start - win_start) as usize;
+            let fp_off = (overlap_start - fp_start) as usize;
+            let len = (overlap_end - overlap_start) as usize;
+            if win_bytes[win_off..win_off + len] != observed[fp_off..fp_off + len] {
+                return true;
+            }
+        }
+    }
+    false
 }

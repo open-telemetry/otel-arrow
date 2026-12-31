@@ -4635,6 +4635,83 @@ fn transition_changed_in_place_overwrite_obeys_truncate_policy() {
     assert_eq!(fixture_fail.saved_offset(), 8);
 }
 
+/// Scenario: a resident reader buffers `part` after acknowledging `old\n`, then the same file is overwritten in place with longer content (`new\nfull-line\n`) without descriptor eviction.
+/// Guarantees: discovery's changed fingerprint triggers resident handle revalidation so `on_truncate: read_new` resets to epoch 2 and emits `new` and `full-line` (never `part-line`), while `on_truncate: fail` stops fail-closed with `Transition(Changed)`.
+#[test]
+fn resident_in_place_overwrite_regrowth_obeys_truncate_policy() {
+    use std::io::{Seek, SeekFrom};
+
+    // Case 1: on_truncate=read_new resets without forced eviction and never mixes old partial bytes with new bytes.
+    let mut fixture_read_new = Fixture::new(b"old\npart");
+    fixture_read_new.config["rotation"] = serde_json::json!({"on_truncate": "read_new"});
+    fixture_read_new.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture_read_new.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture_read_new, None);
+
+    pipeline.next("old").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF with buffered partial before resident overwrite");
+
+    // Overwrite in place with longer content while the descriptor remains resident (no Command::Evict).
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_read_new.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"new\nfull-line\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    assert_eq!(
+        pipeline
+            .truncated_reset
+            .recv_timeout(LIMIT)
+            .expect("resident overwrite triggers truncate reset"),
+        2
+    );
+    let rows = collect_rows(&pipeline, 2);
+    let bodies: Vec<&str> = rows.iter().map(|(body, _)| body.as_str()).collect();
+    assert_eq!(bodies, vec!["new", "full-line"]);
+
+    pipeline.shutdown();
+    pipeline.join();
+    let store = fixture_read_new.open_store();
+    let record = store.state().unwrap().records().next().unwrap().clone();
+    assert_eq!(record.file_epoch, 2);
+    assert_eq!(record.committed_offset, 14);
+
+    // Case 2: on_truncate=fail stops fail-closed without forced eviction.
+    let mut fixture_fail = Fixture::new(b"old\npart");
+    fixture_fail.config["reader"] = serde_json::json!({"eof_reprobe_interval": "1h"});
+    fixture_fail.config["discovery"] = serde_json::json!({"reconcile_interval": "100ms"});
+    let pipeline = Pipeline::start(&fixture_fail, None);
+
+    pipeline.next("old").reply.send(true).unwrap();
+    assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 4);
+    pipeline
+        .eof
+        .recv_timeout(LIMIT)
+        .expect("EOF with buffered partial before resident overwrite");
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fixture_fail.path)
+        .unwrap();
+    let _ = file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(b"new\nfull-line\n").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let error = pipeline
+        .join_result()
+        .expect_err("on_truncate=fail must stop on resident overwrite");
+    assert!(error.contains("Transition(Changed)"), "{error}");
+    assert_eq!(fixture_fail.saved_offset(), 4);
+}
+
 /// Scenario: in-place truncation happens while an open batch holds a split fragment (`Continuation`) and speculative partial bytes remain buffered.
 /// Guarantees: `Truncating` seals and drains the open batch first, discards speculative continuation state, resets to epoch 2 with `FramingResume::Clean`, and delivers post-truncate lines.
 #[test]
