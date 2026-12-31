@@ -58,6 +58,7 @@ pub struct TlsConfig {
     /// certificate/key pairing before startup or reload activation, and reject
     /// X.509 v1/v2 leaves. Defaults to false for compatibility.
     /// Does not change peer verification or disable active identities at expiry.
+    /// The separate admin HTTP client rejects this option when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_identity_validation: bool,
     // TODO: Implement these fields

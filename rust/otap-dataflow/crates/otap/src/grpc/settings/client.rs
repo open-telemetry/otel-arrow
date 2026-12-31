@@ -629,6 +629,21 @@ impl GrpcClientSettings {
         })
     }
 
+    /// Rejects an invalid strict HTTPS proxy client identity without connecting.
+    ///
+    /// Exporters call this once at startup, because their lazy channels only read the proxy
+    /// identity when they connect. Channel rebuilds for a backend TLS reload do not call it,
+    /// so a proxy identity problem cannot block a backend certificate update.
+    pub async fn check_strict_proxy_identity(&self) -> Result<(), GrpcEndpointError> {
+        // An endpoint that does not parse is reported when its channel is built.
+        if let Ok(uri) = self.grpc_endpoint.trim().parse::<http::Uri>() {
+            self.effective_proxy_config()
+                .check_strict_client_identity(&uri)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn prepare_connection(
         &self,
         timeout_override: Option<Duration>,
@@ -1939,5 +1954,88 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    /// Builds settings whose HTTPS proxy has a proxy.tls client identity that pairs a
+    /// certificate with an unrelated key.
+    fn settings_with_mismatched_proxy_identity(
+        grpc_endpoint: &str,
+        tls: Option<TlsClientConfig>,
+        strict: bool,
+    ) -> GrpcClientSettings {
+        let identity = tls_certs::generate_self_signed_cert("client", Some("client"), false);
+        let other = tls_certs::generate_self_signed_cert("other", Some("other"), false);
+        GrpcClientSettings {
+            grpc_endpoint: grpc_endpoint.into(),
+            tls,
+            proxy: Some(ProxyConfig {
+                http_proxy: Some("https://127.0.0.1:9".into()),
+                https_proxy: Some("https://127.0.0.1:9".into()),
+                no_proxy: Some(String::new()),
+                tls: Some(TlsClientConfig {
+                    config: TlsConfig {
+                        cert_pem: Some(identity.cert_pem),
+                        key_pem: Some(other.key_pem),
+                        strict_identity_validation: strict,
+                        ..TlsConfig::default()
+                    },
+                    ..TlsClientConfig::default()
+                }),
+                ..ProxyConfig::default()
+            }),
+            ..GrpcClientSettings::default()
+        }
+    }
+
+    /// Scenario: exporters check the strict HTTPS proxy client identity at startup.
+    /// Guarantees: an invalid identity is rejected without connecting, only when strict.
+    #[tokio::test]
+    async fn startup_proxy_check_rejects_invalid_identity_only_when_strict() {
+        crate::crypto::ensure_crypto_provider();
+        for strict in [false, true] {
+            let settings = settings_with_mismatched_proxy_identity(
+                "http://collector.invalid:4317",
+                None,
+                strict,
+            );
+            let result = settings.check_strict_proxy_identity().await;
+            assert_eq!(
+                result.is_err(),
+                strict,
+                "strict={strict}: {:?}",
+                result.err()
+            );
+        }
+    }
+
+    /// Scenario: the exporter rebuilds its channels for a new backend TLS generation while the
+    /// strict HTTPS proxy client identity is invalid.
+    /// Guarantees: the proxy identity does not block the backend TLS update; it is checked at
+    /// startup and on each proxy connection instead.
+    #[tokio::test]
+    async fn tls_reload_channels_do_not_check_proxy_identity() {
+        crate::crypto::ensure_crypto_provider();
+        let ca = tls_certs::generate_self_signed_cert("ca", Some("collector.invalid"), false);
+        let tls = TlsClientConfig {
+            ca_pem: Some(ca.cert_pem),
+            include_system_ca_certs_pool: Some(false),
+            ..TlsClientConfig::default()
+        };
+        let settings = settings_with_mismatched_proxy_identity(
+            "https://collector.invalid:4317",
+            Some(tls),
+            true,
+        );
+        let material =
+            tls_utils::load_client_tls_material(settings.tls.as_ref(), &settings.grpc_endpoint)
+                .await
+                .expect("Load backend TLS material")
+                .expect("Backend TLS is enabled");
+
+        let channels = settings
+            .connect_channels_lazy_with_tls_material(None, &material, 2)
+            .await
+            .expect("A backend TLS update must not depend on the proxy identity");
+        assert_eq!(channels.len(), 2);
     }
 }
