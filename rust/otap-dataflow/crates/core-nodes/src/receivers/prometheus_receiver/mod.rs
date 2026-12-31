@@ -827,6 +827,8 @@ impl TargetFetcher for OtelTargetFetcher {
     }
 }
 
+/// Streams decoded OTAP batches directly downstream without staging for per-scrape rollback
+/// (matching the receiver's pre-existing streaming behavior when `max_data_points_per_batch > 0`).
 struct ReceiverSink<'a> {
     job_name: String,
     honor_timestamps: bool,
@@ -1011,6 +1013,13 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         }));
         let fetcher =
             OtelTargetFetcher::new(&config, &scrape_config, Rc::clone(&state), &receiver_id)?;
+        // Verified `prometheus-scrape-manager` 0.3.0 runtime assumptions:
+        // - `BodyBufferPool`/`DecoderPool` use `Arc`/`Mutex`/`Semaphore` internally (locks never
+        //   held across `.await`), which stay strictly uncontended because this receiver enforces
+        //   `num_cores() == 1` and `SchedulingMode::sequential()`.
+        // - `ScrapeManager` spawns no background threads or tasks, does not retry internally,
+        //   retains at most 4 MiB per idle body/decoder buffer, and yields cooperatively per
+        //   `DecodeBudget::default()` (1,024 entries / 64 KiB / 1 ms).
         let manager =
             ScrapeManager::new(scrape_config, fetcher).map_err(|err| Error::ReceiverError {
                 receiver: receiver_id,
@@ -1070,6 +1079,9 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                 .cloned()
                 .map(ScrapeTarget::new)
                 .collect();
+            // Keep `scrape_ctrl` alive explicitly for the lifetime of `run_arrow`; dropping it
+            // closes `scrape_ctrl_rx` (unbounded channel carrying zero messages in static mode)
+            // and causes `run_arrow` to exit immediately.
             let (scrape_ctrl, scrape_ctrl_rx) = ScrapeControl::channel();
             let manager_ref = &manager;
             let sink_ref = &sink;
