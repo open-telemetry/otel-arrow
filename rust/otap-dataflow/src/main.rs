@@ -384,6 +384,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ))]
 mod filelog_validate_topic;
 
+#[cfg(all(test, feature = "core-nodes", feature = "dev-tools"))]
+mod example_configs_validate;
+
 #[cfg(test)]
 mod tests {
     use super::*;
