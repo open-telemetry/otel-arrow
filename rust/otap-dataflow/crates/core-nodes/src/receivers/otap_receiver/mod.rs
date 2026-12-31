@@ -941,6 +941,17 @@ mod tests {
         error
     }
 
+    /// Scenario: an OTAP receiver registers its metric sets.
+    /// Guarantees: no two of its metric sets have a metric in common, because registering a
+    /// duplicate panics.
+    #[test]
+    fn metric_sets_are_not_duplicates() {
+        let pipeline_ctx = test_pipeline_context();
+        let _metrics = otel_arrow_dfe_engine::testing::with_test_node_scope(&pipeline_ctx, || {
+            OtapReceiverMetrics::register(&pipeline_ctx)
+        });
+    }
+
     /// Scenario: The OTAP receiver starts without a compiled arrival binding.
     /// Guarantees: startup fails with a configuration error before listening,
     /// instead of accepting requests whose context cannot be formed.

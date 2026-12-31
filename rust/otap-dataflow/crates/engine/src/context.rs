@@ -1567,6 +1567,29 @@ mod tests {
         assert_eq!(registry.entity_count(), before);
     }
 
+    /// Scenario: the same metric set is registered twice in one test node scope.
+    /// Guarantees: the second registration panics, so tests of nodes detect duplicates.
+    #[test]
+    #[should_panic(expected = "test.duplicate")]
+    fn test_node_scope_detects_duplicate_metric_sets() {
+        use otel_arrow_dfe_telemetry::instrument::Counter;
+        use otel_arrow_dfe_telemetry_macros::metric_set;
+
+        #[metric_set(name = "test.duplicate")]
+        #[derive(Debug, Default)]
+        struct Duplicate {
+            /// Items.
+            #[metric(unit = "{item}")]
+            items: Counter<u64>,
+        }
+
+        let (ctx, _registry) = crate::testing::test_pipeline_ctx();
+        crate::testing::with_test_node_scope(&ctx, || {
+            let _first = Duplicate::register(&ctx);
+            let _second = Duplicate::register(&ctx);
+        });
+    }
+
     /// Scenario: metric sets with and without their own registration attributes are
     /// registered on the current node through `with_registration_attributes`, called twice, and one is
     /// registered without it.

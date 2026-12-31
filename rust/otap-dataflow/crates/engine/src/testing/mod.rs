@@ -23,6 +23,8 @@ use crate::control::NodeControlMsg;
 use crate::entities::Flow;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::entities::{EntityOwner, InstanceOwner, Pipeline, PipelineGroup};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::entity_context::{NodeTelemetryHandle, with_node_telemetry_handle};
 use crate::runtime::build_local_runtime;
 use crate::runtime_services::PipelineRuntimeServices;
 use otel_arrow_dfe_channel::mpsc;
@@ -238,6 +240,17 @@ pub fn test_pipeline_ctx_with_interests_and_duration_distribution(
     ctx.set_node_interests(interests);
     ctx.set_node_duration_distribution(duration_distribution);
     (ctx, registry)
+}
+
+/// Registers one node entity and calls `register` in its scope, as the engine does when it
+/// creates a node.
+///
+/// Without a scope, tests register every metric set on a node entity of its own, so duplicate
+/// metric sets are not detected.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn with_test_node_scope<R>(ctx: &PipelineContext, register: impl FnOnce() -> R) -> R {
+    let handle = NodeTelemetryHandle::new(ctx.metrics_registry(), ctx.register_node_entity());
+    with_node_telemetry_handle(handle, register)
 }
 
 /// Compiles and installs bindings for one test pipeline.

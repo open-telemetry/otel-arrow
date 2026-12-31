@@ -105,6 +105,17 @@ impl FanoutMetrics {
 mod tests {
     use super::*;
 
+    /// Scenario: a fan-out processor with two destinations registers its metric sets on one node.
+    /// Guarantees: no two of its metric sets have a metric in common, because registering a
+    /// duplicate panics.
+    #[test]
+    fn metric_sets_are_not_duplicates() {
+        let (pipeline_ctx, _) = otel_arrow_dfe_engine::testing::test_pipeline_ctx();
+        let _metrics = otel_arrow_dfe_engine::testing::with_test_node_scope(&pipeline_ctx, || {
+            FanoutMetrics::register(&pipeline_ctx, 0, ["primary".into(), "backup".into()])
+        });
+    }
+
     /// Scenario: a fan-out processor with two destinations registers its metric sets.
     /// Guarantees: timeouts are reported once per destination, under its output port id.
     #[test]

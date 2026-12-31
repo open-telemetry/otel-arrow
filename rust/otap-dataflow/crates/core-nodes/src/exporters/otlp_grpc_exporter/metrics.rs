@@ -205,7 +205,7 @@ mod tests {
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::testing::{
         test_pipeline_ctx_with_interests,
-        test_pipeline_ctx_with_interests_and_duration_distribution,
+        test_pipeline_ctx_with_interests_and_duration_distribution, with_test_node_scope,
     };
     use otel_arrow_dfe_otap::http_client_auth::test_support::MockHttpClientAuthProvider;
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
@@ -229,7 +229,9 @@ mod tests {
             let (pipeline_ctx, _) =
                 test_pipeline_ctx_with_interests_and_duration_distribution(Interests::all(), tier);
             let auth = MockHttpClientAuthProvider::new(http::header::AUTHORIZATION, Vec::new());
-            let metrics = OtlpGrpcExporterMetrics::register(&pipeline_ctx, Some(&auth));
+            let metrics = with_test_node_scope(&pipeline_ctx, || {
+                OtlpGrpcExporterMetrics::register(&pipeline_ctx, Some(&auth))
+            });
             assert!(metrics.auth.is_some());
         }
     }

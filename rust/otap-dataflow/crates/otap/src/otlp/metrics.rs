@@ -252,7 +252,7 @@ mod tests {
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::testing::{
         test_pipeline_ctx_with_interests,
-        test_pipeline_ctx_with_interests_and_duration_distribution,
+        test_pipeline_ctx_with_interests_and_duration_distribution, with_test_node_scope,
     };
 
     fn new_test_metrics() -> OtlpReceiverMetrics {
@@ -273,7 +273,9 @@ mod tests {
         ] {
             let (pipeline_ctx, _) =
                 test_pipeline_ctx_with_interests_and_duration_distribution(Interests::all(), tier);
-            let _metrics = OtlpReceiverMetrics::register(&pipeline_ctx);
+            let _metrics = with_test_node_scope(&pipeline_ctx, || {
+                OtlpReceiverMetrics::register(&pipeline_ctx)
+            });
         }
     }
 

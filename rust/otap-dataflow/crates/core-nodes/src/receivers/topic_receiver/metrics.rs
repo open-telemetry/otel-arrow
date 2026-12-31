@@ -275,7 +275,7 @@ mod tests {
     use otel_arrow_dfe_engine::context::ControllerContext;
     use otel_arrow_dfe_engine::testing::{
         test_pipeline_ctx_with_interests,
-        test_pipeline_ctx_with_interests_and_duration_distribution,
+        test_pipeline_ctx_with_interests_and_duration_distribution, with_test_node_scope,
     };
     use otel_arrow_dfe_otap::metrics::ErrorWithOutcome;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
@@ -363,6 +363,24 @@ mod tests {
                     .position(|metric| metric.name == "messages")
                     .is_some_and(|index| snapshot.get_metrics()[index].to_u64_lossy() == 1)
         }));
+    }
+
+    /// Scenario: a topic receiver registers every optional metric set, at each duration level.
+    /// Guarantees: no two of its metric sets have a metric in common, because registering a
+    /// duplicate panics.
+    #[test]
+    fn optional_metric_sets_are_not_duplicates() {
+        for tier in [
+            DistributionTier::Basic,
+            DistributionTier::Normal,
+            DistributionTier::Detailed,
+        ] {
+            let (pipeline_ctx, _) =
+                test_pipeline_ctx_with_interests_and_duration_distribution(Interests::all(), tier);
+            let _metrics = with_test_node_scope(&pipeline_ctx, || {
+                TopicReceiverMetrics::register(&pipeline_ctx, "test-topic".into())
+            });
+        }
     }
 
     /// Scenario: A topic receiver waits for downstream capacity with each duration tier enabled.
