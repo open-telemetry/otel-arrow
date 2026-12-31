@@ -91,12 +91,19 @@ Input PData message volume is reported by the engine through
 `channel.receiver.messages` with its `signal` attribute on the PData input
 channel and is not duplicated by the exporter.
 
-#### `exporter.exports`
+#### `exporter.attempted`
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.exports.messages` | `{message}` | `signal`, `outcome` | Number of PData messages whose export reached a terminal outcome. |
-| `exporter.exports.duration` | `s` | `signal`, `outcome` | Time from dequeuing PData through the terminal OTAP export result, including stream queueing and encoding but excluding Ack/Nack notification. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Number of component-local OTAP delivery attempts, including preparation failures. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Attempt time from dequeuing PData through the terminal OTAP export result, including stream queueing and encoding, excluding Ack/Nack notification. Emitted when component duration is enabled. |
+| `exporter.attempted.payload.size` | `By` | `signal`, `outcome`, `error.type` | Encoded `BatchArrowRecords` protobuf payload bytes produced for the attempt before gRPC transport compression. Emitted when size measurement is enabled. |
+| `exporter.attempted.items` | `{item}` | `signal`, `outcome`, `error.type` | Signal items handled by the attempt. Emitted when item counting is enabled. |
+
+On `exporter.attempted.*`, `error.type` is populated using the shared boundary
+taxonomy for classified failures and refusals (omitted on `success` and
+`shutdown`): `payload_conversion` maps to `decoding`, `throttled` maps to
+`resource_exhausted`, and `other` maps to `_OTHER`.
 
 #### `exporter.otap.failures`
 
