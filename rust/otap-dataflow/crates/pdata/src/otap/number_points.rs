@@ -1043,15 +1043,26 @@ fn filter_number_children(
     };
     let Some(dp_ids) = UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs)?
     else {
+        let _ = records.remove(ArrowPayloadType::NumberDpAttrs);
+        let _ = records.remove(ArrowPayloadType::NumberDpExemplars);
+        let _ = records.remove(ArrowPayloadType::NumberDpExemplarAttrs);
         return Ok(());
     };
 
     let mut dp_bitmap = bitmap_pool.acquire();
     dp_bitmap.populate(dp_ids.iter().flatten());
 
-    filter_child_in_place::<UInt32Type>(records, ArrowPayloadType::NumberDpAttrs, &dp_bitmap)?;
-    filter_child_in_place::<UInt32Type>(records, ArrowPayloadType::NumberDpExemplars, &dp_bitmap)?;
+    let dp_res =
+        filter_child_in_place::<UInt32Type>(records, ArrowPayloadType::NumberDpAttrs, &dp_bitmap)
+            .and_then(|()| {
+                filter_child_in_place::<UInt32Type>(
+                    records,
+                    ArrowPayloadType::NumberDpExemplars,
+                    &dp_bitmap,
+                )
+            });
     bitmap_pool.release(dp_bitmap);
+    dp_res?;
 
     if let Some(ex_rb) = records.get(ArrowPayloadType::NumberDpExemplars)
         && let Some(ex_ids) =
@@ -1059,12 +1070,13 @@ fn filter_number_children(
     {
         let mut ex_bitmap = bitmap_pool.acquire();
         ex_bitmap.populate(ex_ids.iter().flatten());
-        filter_child_in_place::<UInt32Type>(
+        let ex_res = filter_child_in_place::<UInt32Type>(
             records,
             ArrowPayloadType::NumberDpExemplarAttrs,
             &ex_bitmap,
-        )?;
+        );
         bitmap_pool.release(ex_bitmap);
+        ex_res?;
     } else {
         let _ = records.remove(ArrowPayloadType::NumberDpExemplarAttrs);
     }
@@ -2283,5 +2295,48 @@ mod tests {
             .expect("lazy empty select");
         assert!(decoded_empty.is_empty());
         assert!(!all_number_point_ids_plain(decoded_empty.records()));
+    }
+
+    /// Scenario: A `NumberDataPoints` batch lacks the optional `id` column while `NumberDpAttrs`
+    /// is present, and a mutation drops one of the two datapoints.
+    /// Guarantees: `filter_number_children` removes orphaned `NumberDpAttrs` instead of leaving
+    /// them behind when the parent batch has no `id` column.
+    #[test]
+    fn mutate_drop_removes_child_tables_when_number_points_lacks_id_column() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+        assert!(records.get(ArrowPayloadType::NumberDpAttrs).is_some());
+
+        let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        let mut fields = Vec::new();
+        let mut cols = Vec::new();
+        for (i, f) in orig_dp.schema().fields().iter().enumerate() {
+            if f.name() != consts::ID {
+                fields.push(Arc::clone(f));
+                cols.push(Arc::clone(orig_dp.column(i)));
+            }
+        }
+        records
+            .set(
+                ArrowPayloadType::NumberDataPoints,
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).expect("dp without id"),
+            )
+            .expect("set dp");
+
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &plan, &mut pool).expect("mutate");
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::NumberDataPoints)
+                .expect("dp")
+                .num_rows(),
+            1
+        );
+        assert!(records.get(ArrowPayloadType::NumberDpAttrs).is_none());
     }
 }
