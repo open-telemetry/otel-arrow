@@ -1,84 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798652031855,
+  "lastUpdate": 1798681586426,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Jake Dern",
-            "username": "JakeDern",
-            "email": "33842784+JakeDern@users.noreply.github.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "dae17d6eedbb715a81942cb8616a761ec45eeae3",
-          "message": "perf: Box inner raw_batch_store record batch slices (#3077)\n\n# Change Summary\n\nBoxes raw_batch_store record batch slices. Attached issue explains the\nrationale, but basically, we have very a very large enum variant for\notap metrics (almost 1k) which is penalizing a lot of data structures.\n\nThis penalty is more visible when queues are larger and/or saturated,\nwhen batches are smaller in size, or when there are many processing\nstages.\n\n## What issue does this PR close?\n\n* Closes #3076\n\n## How are these changes tested?\n\nAd-hoc perf testing and also the manual pipelineperf run for the\nstandard continuous bench set.\n\n## Are there any user-facing changes?\n\nNo.",
-          "timestamp": "2026-05-24T17:52:44Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/dae17d6eedbb715a81942cb8616a761ec45eeae3"
-        },
-        "date": 1779733617816,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "idle_memory_constant_overhead_mib",
-            "value": 15.11,
-            "unit": "MiB",
-            "extra": "Constant memory overhead (C in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_per_core_overhead_mib",
-            "value": 0.77,
-            "unit": "MiB",
-            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
-          },
-          {
-            "name": "idle_memory_r_squared",
-            "value": 0.9973,
-            "unit": "",
-            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
-          },
-          {
-            "name": "idle_memory_1core_mib",
-            "value": 16.04,
-            "unit": "MiB",
-            "extra": "Idle memory at 1 core(s); predicted=15.9 MiB, error=1.0%"
-          },
-          {
-            "name": "idle_memory_2core_mib",
-            "value": 16.37,
-            "unit": "MiB",
-            "extra": "Idle memory at 2 core(s); predicted=16.7 MiB, error=1.8%"
-          },
-          {
-            "name": "idle_memory_4core_mib",
-            "value": 17.68,
-            "unit": "MiB",
-            "extra": "Idle memory at 4 core(s); predicted=18.2 MiB, error=2.9%"
-          },
-          {
-            "name": "idle_memory_8core_mib",
-            "value": 21.56,
-            "unit": "MiB",
-            "extra": "Idle memory at 8 core(s); predicted=21.3 MiB, error=1.3%"
-          },
-          {
-            "name": "idle_memory_16core_mib",
-            "value": 28.21,
-            "unit": "MiB",
-            "extra": "Idle memory at 16 core(s); predicted=27.5 MiB, error=2.6%"
-          },
-          {
-            "name": "idle_memory_32core_mib",
-            "value": 39.46,
-            "unit": "MiB",
-            "extra": "Idle memory at 32 core(s); predicted=39.8 MiB, error=0.9%"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -7600,6 +7524,82 @@ window.BENCHMARK_DATA = {
             "value": 40.52,
             "unit": "MiB",
             "extra": "Idle memory at 32 core(s); predicted=40.4 MiB, error=0.3%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Drew Relmas",
+            "username": "drewrelmas",
+            "email": "drewrelmas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "e117b4d94b86b80f602b725ef8270b9805e7ec2d",
+          "message": "feat(telemetry): shared error.type attribute on boundary metrics (#5292)\n\n# Change summary\n\nShared receiver and exporter metrics can now carry one bounded\n`error.type` next to `outcome`, so failures can be broken down the same\nway across nodes. Each of the 14 categories has a fixed outcome (refused\n= another party said no; failure = everything else), and `error.type` is\nabsent on success and on failures a node has not classified yet.\n`receiver.received.*` also gains an optional `signal`, so requests\nrefused or failed before their signal is known (admission, auth,\nundecodable) are counted there instead of in per-receiver rejection\nmetrics.\n\nExisting `failed()` / `refused()` calls are unchanged, so no production\nnode changes behavior here; `exporter:error` (dev node) adopts it as the\nproof point.\n\n```text\nexporter.attempted.messages{signal, outcome, error.type?}\n\noutcome=success                         (no error.type)\noutcome=refused  [error.type=resource_exhausted] (refused categories only)\noutcome=failure  [error.type=timeout]   (failure categories only)\n```\n\nTelemetry macros gain `#[derive(AttributeGroupEnum)]` (each variant\nlists the attributes it renders via `#[attributes(...)]`, included in a\nset with `#[flatten]`) and native `Option<Enum>` fields, so invalid\n`outcome`/`error.type` pairs cannot be constructed. On the wire,\n`outcome` and `error.type` stay two separate semconv attributes;\ninternally they share one bucket axis for performance, because\nmeasurement sets preallocate a dense bucket per attribute combination\nand per node.\n\n### Taxonomy\n\n| Outcome | `error.type` |\n| --- | --- |\n| refused | `authentication`, `authorization`, `resource_exhausted`,\n`rejected` |\n| failure | `encoding`, `decoding`, `timeout`, `unavailable`,\n`transport`, `server_error`, `configuration`, `io`, `internal`, `_OTHER`\n|\n\n<details><summary>Attribute group declaration</summary>\n\nEach variant is one valid `outcome`/`error.type` pair, so invalid pairs\ncannot be constructed. Compile-time checks reject values outside a key's\nenum, duplicate rows, and keys rendered by more than one field.\n\n```rust\n#[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeGroupEnum)]\n#[attribute_group(outcome = Outcome, error_type = ErrorType)]\npub enum OutcomeStatus {\n    #[attributes(outcome = \"success\")]\n    Success,\n    #[attributes(outcome = \"refused\")]\n    UnclassifiedRefusal,\n    #[attributes(outcome = \"failure\")]\n    UnclassifiedFailure,\n    #[attributes(outcome = \"refused\", error_type = \"authentication\")]\n    Authentication,\n    // ... one variant per error type\n    #[attributes(outcome = \"failure\", error_type = \"_OTHER\")]\n    Other,\n}\n\n#[attribute_set(item, measurement)]\npub struct SignalStatusAttributes {\n    pub signal: SignalType,       // 3 buckets\n    #[flatten]\n    pub status: OutcomeStatus,    // 17 buckets -> outcome + optional error.type\n}\n\n#[attribute_set(item, measurement)]\npub struct ErrorTypeAttributes {\n    pub error_type: Option<ErrorType>, // None renders no attribute\n}\n```\n\n</details>\n\n<details><summary>Why combine the buckets</summary>\n\nMeasurement sets store one preallocated bucket per attribute\ncombination, indexed by a dense number. Normally each attribute field is\nits own axis and buckets are the cross product. Here `outcome` and\n`error.type` are instead modeled as one field (`OutcomeStatus`) whose\nvariants each render one valid pair:\n\n```text\nIndependent axes (cross product)          Combined axis (one field)\noutcome x error.type                      OutcomeStatus\n---------------------------------         ---------------------------------\nsuccess  x {none, 14 types}  = 15         0  success          -> outcome=success\nrefused  x {none, 14 types}  = 15         1  UnclassifiedRefusal -> outcome=refused\nfailure  x {none, 14 types}  = 15         2  UnclassifiedFailure -> outcome=failure\n                               --         3  Authentication\n                               45         5  ResourceExhausted\n                                             -> outcome=refused, error.type=resource_exhausted\n                                          .. one per remaining error type\n                                          16 Other\n                                                              = 17\n```\n\nEach error type has a fixed outcome, so only its valid pair gets a\nbucket. The wire output is still two attributes; only the internal\nbucket index is shared.\n\n| Modeling | Status buckets | With `signal` (x3) |\n| --- | --- | --- |\n| Independent `outcome` (3) x optional `error.type` (15) | 45, of which\n28 can never be recorded (e.g. `success` + `timeout`, `refused` +\n`encoding`) | 135 |\n| Combined group (`success`, unclassified `refused`/`failure`, 14 typed)\n| 17, all reachable | 51 |\n\nEach bucket holds counters and, for `*.duration`, a histogram,\npreallocated in both the node and the telemetry registry, so the\ncombined axis avoids ~2.6x memory per node. Reporting is unaffected\nbecause only touched buckets are reported.\n\nCompared with today's 9 buckets (3 signals x 3 outcomes), each node\nstill preallocates 51 per shared set (68 for `receiver.received`, which\nadds an absent-signal row) whether or not it classifies errors yet; this\nbounded cost (tens of KB per node with detailed histograms) is the price\nof the attribute.\n\n</details>\n\n## Related issue\n\n* Part of #5289\n* Part of #5294\n\n## Validation\n\n- Unit and semconv tests\n\n</details>\n\n## User-facing changes\n\n- New optional `error.type` attribute on shared receiver/exporter\nmetrics; buckets appear only once nodes adopt it.\n- `exporter:error` emits `exporter.attempted.*` and accepts\n`error_type`.",
+          "timestamp": "2026-12-31T00:08:35Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/e117b4d94b86b80f602b725ef8270b9805e7ec2d"
+        },
+        "date": 1798681585457,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "idle_memory_constant_overhead_mib",
+            "value": 13.9,
+            "unit": "MiB",
+            "extra": "Constant memory overhead (C in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_per_core_overhead_mib",
+            "value": 0.83,
+            "unit": "MiB",
+            "extra": "Per-core memory overhead (R in Memory = C + N*R)"
+          },
+          {
+            "name": "idle_memory_r_squared",
+            "value": 0.9976,
+            "unit": "",
+            "extra": "Linear fit quality (R²); 1.0 = perfect linear scaling"
+          },
+          {
+            "name": "idle_memory_1core_mib",
+            "value": 14.24,
+            "unit": "MiB",
+            "extra": "Idle memory at 1 core(s); predicted=14.7 MiB, error=3.4%"
+          },
+          {
+            "name": "idle_memory_2core_mib",
+            "value": 15.57,
+            "unit": "MiB",
+            "extra": "Idle memory at 2 core(s); predicted=15.6 MiB, error=0.1%"
+          },
+          {
+            "name": "idle_memory_4core_mib",
+            "value": 16.91,
+            "unit": "MiB",
+            "extra": "Idle memory at 4 core(s); predicted=17.2 MiB, error=1.8%"
+          },
+          {
+            "name": "idle_memory_8core_mib",
+            "value": 21.4,
+            "unit": "MiB",
+            "extra": "Idle memory at 8 core(s); predicted=20.5 MiB, error=4.1%"
+          },
+          {
+            "name": "idle_memory_16core_mib",
+            "value": 27.3,
+            "unit": "MiB",
+            "extra": "Idle memory at 16 core(s); predicted=27.2 MiB, error=0.5%"
+          },
+          {
+            "name": "idle_memory_32core_mib",
+            "value": 40.19,
+            "unit": "MiB",
+            "extra": "Idle memory at 32 core(s); predicted=40.4 MiB, error=0.6%"
           }
         ]
       }
