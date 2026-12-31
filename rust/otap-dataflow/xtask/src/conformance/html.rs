@@ -4,7 +4,7 @@
 //! Standalone HTML output shared by the full and focused runs.
 use anyhow::{Context, Result, ensure};
 use minijinja::{Environment, Value};
-use otel_arrow_dfe_conformance_model::{ComponentReport, Rollout, catalog};
+use otel_arrow_dfe_conformance_model::{ComponentReport, Rollout, UiSignal, catalog};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,6 +39,33 @@ fn href(root: &Path, value: &str) -> Option<String> {
     let mut url = Url::from_file_path(root.join(path)).ok()?;
     url.set_fragment((!fragment.is_empty()).then_some(fragment));
     Some(url.into())
+}
+
+/// Keep individual wire diagnostics visible even when their parent check has
+/// already contributed its single blocking finding to the verdict.
+#[derive(Default, Serialize)]
+pub(super) struct DashboardRows<'a> {
+    failed: Vec<&'a UiSignal>,
+    unobserved: Vec<&'a UiSignal>,
+    passed: Vec<&'a UiSignal>,
+    inapplicable: Vec<&'a UiSignal>,
+}
+
+impl<'a> From<&'a [UiSignal]> for DashboardRows<'a> {
+    fn from(rows: &'a [UiSignal]) -> Self {
+        let mut dashboard = Self::default();
+        for row in rows {
+            match row.result.as_str() {
+                "observed" | "declared and observed" => dashboard.passed.push(row),
+                _ if row.missed_pending() => dashboard.unobserved.push(row),
+                result if result.starts_with("platform-inapplicable (") => {
+                    dashboard.inapplicable.push(row);
+                }
+                _ => dashboard.failed.push(row),
+            }
+        }
+        dashboard
+    }
 }
 
 /// Group identical rollout diagnoses while keeping the gate's original finding count.
@@ -188,6 +215,66 @@ mod tests {
         let (overview, _) = page.split_once("<section id=\"evidence\"").unwrap();
         assert!(overview.contains("rejected-update") && overview.contains("missing record 7"));
         assert!(!overview.contains("<details"));
+    }
+
+    /// Scenario: a dashboard deployment reports one failure among successful and platform-specific rows.
+    /// Guarantees: the initial view names the failing signal and reason, and secondary observations remain available offline.
+    #[test]
+    fn dashboard_diagnostics_precede_collapsed_successes_and_exclusions() {
+        let rows = [
+            ("good counter", "declared and observed"),
+            ("good event", "observed"),
+            (
+                "broken counter",
+                "unexpected sample unit: expected s, got ms",
+            ),
+            ("windows memory", "platform-inapplicable (windows)"),
+        ]
+        .map(|(signal, result)| UiSignal {
+            consumer: "Runtime charts".into(),
+            signal: signal.into(),
+            result: result.into(),
+        });
+        let page = render(Path::new("/"), context!(
+            passed => false, findings => ["embedded-ui: metrics mismatch"],
+            checks => [json!({"name":"embedded-ui","status":"failed","error":"metrics mismatch"})],
+            dashboard => DashboardRows::from(rows.as_slice()),
+        )).unwrap();
+        let (overview, details) = page.split_once("<section id=\"evidence\"").unwrap();
+        assert!(overview.contains("Runtime charts") && overview.contains("broken counter"));
+        assert!(overview.contains("unexpected sample unit") && !overview.contains("<details"));
+        for signal in ["good counter", "good event", "windows memory"] {
+            assert!(!overview.contains(signal) && details.contains(signal));
+        }
+        assert!(!details.contains("broken counter") && !details.contains("<details open"));
+        assert!(details.contains("Passing dashboard observations <span class=\"count\">2"));
+        assert!(details.contains("Platform-inapplicable observations <span class=\"count\">1"));
+    }
+
+    /// Scenario: the first HTTP snapshot already contains the new pipeline's runtime.
+    /// Guarantees: the HTML report separates a missed transition from passes and failures.
+    #[test]
+    fn missed_pending_is_informational() {
+        use otel_arrow_dfe_conformance_model::ui::{PENDING, PENDING_NOT_OBSERVED};
+
+        let rows = [UiSignal {
+            consumer: "Status overlay".into(),
+            signal: PENDING.into(),
+            result: PENDING_NOT_OBSERVED.into(),
+        }];
+        let page = render(
+            Path::new("/"),
+            context!(
+                passed => true,
+                checks => [json!({"name":"embedded-ui","status":"tested"})],
+                dashboard => DashboardRows::from(rows.as_slice()),
+            ),
+        )
+        .unwrap();
+        assert!(page.contains("Transient states not observed"));
+        assert!(page.contains(PENDING) && page.contains(PENDING_NOT_OBSERVED));
+        assert!(!page.contains("Passing dashboard observations"));
+        assert!(!page.contains("Blocking findings"));
     }
 
     /// Scenario: a catalog entry is added or its referenced source moves.

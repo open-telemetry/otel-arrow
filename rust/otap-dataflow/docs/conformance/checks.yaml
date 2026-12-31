@@ -8,6 +8,12 @@ factory-validation:
   method: The validator probe passes the same invalid string to every selected factory. The full suite also requires entries in all five registries, including controller extensions.
   source: crates/validation/src/factory_validators.rs
   functions: [observations]
+embedded-ui:
+  scenario: embedded-ui
+  contract: The embedded dashboard can fetch its assets and consume the admin data that powers its views.
+  method: The probe fetches dashboard assets and compares their API references and explicit telemetry reads with the endpoints and YAML catalog. It verifies metric metadata, data and control channels, and two-core sums and means on both metrics routes against telemetry-signals.yaml. It requires Ready, Unhealthy, lifecycle events and recovery of missed logs using the WebSocket lag cursor. It validates Pending whenever visible and reports a missed transition as informational. Separate deployments check the disabled log tap and a receiver bind failure. Every deployment must shut down cleanly.
+  source: crates/conformance/src/dashboard.rs
+  functions: [check, check_disabled_tap]
 reconfiguration-consistency:
   scenario: reconfiguration-consistency
   contract: An identical update keeps the serving generation. A replacement that fails to start leaves the committed pipeline serving.

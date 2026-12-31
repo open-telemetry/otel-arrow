@@ -1581,6 +1581,52 @@ fn terminal_shutdown_record(
     shutdown
 }
 
+/// Scenario: the controller registers a new pipeline before its first runtime event.
+/// Guarantees: the status snapshot exposes zero cores and two renderable unknown conditions.
+#[test]
+fn create_rollout_publishes_pending_status_before_runtime_start() {
+    let runtime = test_runtime(&empty_pipeline_group_config());
+    let plan = runtime
+        .prepare_rollout_plan(
+            "g1",
+            "p1",
+            &ReconfigureRequest {
+                pipeline: rollback_test_pipeline_config(1, false),
+                step_timeout_secs: 5,
+                drain_timeout_secs: 5,
+            },
+        )
+        .expect("plan a new pipeline");
+    assert_eq!(plan.action, RolloutAction::Create);
+    let state = &runtime.observed_state_handle;
+    assert!(state.pipeline_status(&plan.pipeline_key).is_none());
+
+    // Publish the rollout without spawning its worker. This is the snapshot
+    // used by /api/v1/status before StartRequested creates the first instance.
+    runtime
+        .insert_rollout_plan(&plan)
+        .expect("register rollout");
+    let snapshot = serde_json::to_value(state.snapshot()).expect("serialize pipeline statuses");
+    let pipeline = &snapshot["g1:p1"];
+    assert_eq!(pipeline["runningCores"], 0);
+    assert_eq!(pipeline["totalCores"], 0);
+    let conditions = pipeline["conditions"].as_array().expect("conditions");
+    for kind in ["Accepted", "Ready"] {
+        let condition = conditions
+            .iter()
+            .find(|c| c["type"] == kind)
+            .unwrap_or_else(|| panic!("missing {kind} condition"));
+        assert_eq!(condition["status"], "Unknown", "{kind}");
+        assert_eq!(condition["reason"], "NoPipelineRuntime", "{kind}");
+        assert!(
+            condition["message"]
+                .as_str()
+                .is_some_and(|m| !m.trim().is_empty()),
+            "missing {kind} message"
+        );
+    }
+}
+
 /// Scenario: a reconfigure request changes only the effective core
 /// allocation from one assigned core to two.
 /// Guarantees: rollout planning classifies the change as a resize, starts only
