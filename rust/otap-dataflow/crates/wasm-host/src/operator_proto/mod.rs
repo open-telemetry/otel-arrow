@@ -611,65 +611,55 @@ impl WasmNumberPointStage {
         }
 
         let chunk_size = self.max_chunk_rows.unwrap_or(total).max(1);
-        let mut merger = ChunkMutationMerger::new(total);
-
-        for start in (0..total).step_by(chunk_size) {
-            let end = (start + chunk_size).min(total);
-            let chunk_len = end - start;
+        let (dropped, mutation) = if chunk_size >= total {
             let wit_slice = number_bindings::exports::otel::otap_dataflow_operator::number_point_operator::NumberPointSlice {
-                series_hash_lo: slice.series_hash_lo[start..end].to_vec(),
-                series_hash_hi: slice.series_hash_hi[start..end].to_vec(),
-                time_unix_nano: slice.time_unix_nano[start..end].to_vec(),
-                value_kind: slice.value_kind[start..end].to_vec(),
-                value_bits: slice.value_bits[start..end].to_vec(),
+                series_hash_lo: slice.series_hash_lo,
+                series_hash_hi: slice.series_hash_hi,
+                time_unix_nano: slice.time_unix_nano,
+                value_kind: slice.value_kind,
+                value_bits: slice.value_bits,
             };
-
-            arm_guard(
-                &mut self.store,
-                self.guard,
-                self.fuel_per_call,
-                self.epoch_ticks,
-            )?;
-            self.poisoned = true;
-            self.wasm_calls += 1;
-            let guest = self
-                .instance
-                .otel_otap_dataflow_operator_number_point_operator();
-            let call_res = match self.apply_mode {
-                ValueApplyMode::Replace => guest.call_apply_direct(&mut self.store, &wit_slice),
-                ValueApplyMode::SubtractBaseline | ValueApplyMode::SubtractBaselineArrow => {
-                    guest.call_apply_baselines(&mut self.store, &wit_slice)
-                }
+            let out = self.call_number_point_guest(&wit_slice, true)?;
+            validate_single_chunk_output(total, &out)?;
+            let dropped = out
+                .keep
+                .as_ref()
+                .map_or(0, |k| k.iter().filter(|&&b| !b).count());
+            let mutation = number_points::NumberPointMutation {
+                row_indices: slice.row_indices,
+                keep: out.keep,
+                start_time_unix_nano: out.start_time_unix_nano,
+                start_time_mask: None,
+                value_kind: out.value_kind,
+                value_bits: out.value_bits,
+                value_mask: None,
             };
-            let out = call_res
-                .map_err(|e| QueryError::ExecutionError {
-                    cause: format!("number-point operator trapped: {e}"),
-                })?
-                .map_err(|e| {
-                    // Only the first chunk has not committed partial guest state;
-                    // mid-batch errors leave the stateful instance poisoned.
-                    if start == 0 {
-                        self.poisoned = false;
-                    }
-                    QueryError::ExecutionError {
-                        cause: format!(
-                            "number-point operator returned error: {}",
-                            format_number_point_error(&e)
-                        ),
-                    }
-                })?;
+            (dropped, mutation)
+        } else {
+            let mut merger = ChunkMutationMerger::new(total);
+            for start in (0..total).step_by(chunk_size) {
+                let end = (start + chunk_size).min(total);
+                let chunk_len = end - start;
+                let wit_slice = number_bindings::exports::otel::otap_dataflow_operator::number_point_operator::NumberPointSlice {
+                    series_hash_lo: slice.series_hash_lo[start..end].to_vec(),
+                    series_hash_hi: slice.series_hash_hi[start..end].to_vec(),
+                    time_unix_nano: slice.time_unix_nano[start..end].to_vec(),
+                    value_kind: slice.value_kind[start..end].to_vec(),
+                    value_bits: slice.value_bits[start..end].to_vec(),
+                };
+                let out = self.call_number_point_guest(&wit_slice, start == 0)?;
+                merger.merge_chunk(
+                    start,
+                    chunk_len,
+                    out.keep.as_deref(),
+                    out.start_time_unix_nano.as_deref(),
+                    out.value_kind.as_deref(),
+                    out.value_bits.as_deref(),
+                )?;
+            }
+            merger.into_mutation(slice.row_indices)
+        };
 
-            merger.merge_chunk(
-                start,
-                chunk_len,
-                out.keep.as_deref(),
-                out.start_time_unix_nano.as_deref(),
-                out.value_kind.as_deref(),
-                out.value_bits.as_deref(),
-            )?;
-        }
-
-        let (dropped, mutation) = merger.into_mutation(slice.row_indices);
         let out = number_points::mutate_number_points_with_mode(
             otap_batch,
             &mutation,
@@ -687,6 +677,90 @@ impl WasmNumberPointStage {
         }
         Ok(out)
     }
+
+    fn call_number_point_guest(
+        &mut self,
+        wit_slice: &number_bindings::exports::otel::otap_dataflow_operator::number_point_operator::NumberPointSlice,
+        is_first_chunk: bool,
+    ) -> QueryResult<
+        number_bindings::exports::otel::otap_dataflow_operator::number_point_operator::NumberPointOutput,
+    >{
+        arm_guard(
+            &mut self.store,
+            self.guard,
+            self.fuel_per_call,
+            self.epoch_ticks,
+        )?;
+        self.poisoned = true;
+        self.wasm_calls += 1;
+        let guest = self
+            .instance
+            .otel_otap_dataflow_operator_number_point_operator();
+        let call_res = match self.apply_mode {
+            ValueApplyMode::Replace => guest.call_apply_direct(&mut self.store, wit_slice),
+            ValueApplyMode::SubtractBaseline | ValueApplyMode::SubtractBaselineArrow => {
+                guest.call_apply_baselines(&mut self.store, wit_slice)
+            }
+        };
+        call_res
+            .map_err(|e| QueryError::ExecutionError {
+                cause: format!("number-point operator trapped: {e}"),
+            })?
+            .map_err(|e| {
+                // Only the first chunk has not committed partial guest state;
+                // mid-batch errors leave the stateful instance poisoned.
+                if is_first_chunk {
+                    self.poisoned = false;
+                }
+                QueryError::ExecutionError {
+                    cause: format!(
+                        "number-point operator returned error: {}",
+                        format_number_point_error(&e)
+                    ),
+                }
+            })
+    }
+}
+
+fn validate_single_chunk_output(
+    expected_len: usize,
+    out: &number_bindings::exports::otel::otap_dataflow_operator::number_point_operator::NumberPointOutput,
+) -> QueryResult<()> {
+    if let Some(ref k) = out.keep
+        && k.len() != expected_len
+    {
+        return Err(QueryError::ExecutionError {
+            cause: "mismatched keep mask length from operator".into(),
+        });
+    }
+    if let Some(ref s) = out.start_time_unix_nano
+        && s.len() != expected_len
+    {
+        return Err(QueryError::ExecutionError {
+            cause: "mismatched start_time length from operator".into(),
+        });
+    }
+    match (&out.value_kind, &out.value_bits) {
+        (Some(vk), Some(vb)) => {
+            if vk.len() != expected_len {
+                return Err(QueryError::ExecutionError {
+                    cause: "mismatched value_kind length from operator".into(),
+                });
+            }
+            if vb.len() != expected_len {
+                return Err(QueryError::ExecutionError {
+                    cause: "mismatched value_bits length from operator".into(),
+                });
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(QueryError::ExecutionError {
+                cause: "value_kind and value_bits must both be present or absent in output".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[async_trait(?Send)]
@@ -1074,7 +1148,10 @@ impl WasmStringEditStage {
             .map_err(|e| {
                 self.poisoned = false;
                 QueryError::ExecutionError {
-                    cause: format!("string-edit operator failed: {}", string_edit_error_kind(&e)),
+                    cause: format!(
+                        "string-edit operator failed: {}",
+                        string_edit_error_kind(&e)
+                    ),
                 }
             })?;
 
