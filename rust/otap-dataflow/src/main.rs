@@ -385,6 +385,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod filelog_validate_topic;
 
 #[cfg(test)]
+mod example_configs_validate;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
