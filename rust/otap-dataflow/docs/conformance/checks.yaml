@@ -68,6 +68,34 @@ retry-recovery:
   method: Send a marked OTLP log once. The local backend refuses the first attempt with HTTP 503 and then accepts the same log. Check the processor's scheduled and recovered counters and count accepted records after pipeline shutdown.
   source: crates/conformance/src/retry_recovery.rs
   functions: [run]
+backpressure-fanout:
+  scenario: backpressure-fanout
+  components: [urn:otel:processor:fanout]
+  contract: Reaching the fan-out in-flight limit pauses admission and avoids spurious upstream NACKs.
+  method: Hold one OTLP backend until the configured limit is reached with input still waiting. Verify throttling, paused admission, control progress and delivery to the healthy backend. Release the response and check both gauges return to zero and both destinations receive every ID once.
+  source: crates/conformance/src/backpressure.rs
+  functions: [run, saturated]
+backpressure-content-router:
+  scenario: backpressure-content-router
+  components: [urn:otel:processor:content_router]
+  contract: Under the backpressure policy, a full selected content route pauses admission while the router remains responsive to control messages.
+  method: Hold an export until the selected queue fills with input still waiting. Check that control messages advance while admission pauses, the other route stays idle and ingress neither acknowledges nor refuses early. Release the response and verify all requests succeed and every ID arrives once on the selected route.
+  source: crates/conformance/src/backpressure.rs
+  functions: [run, saturated]
+backpressure-type-router:
+  scenario: backpressure-type-router
+  components: [urn:otel:processor:type_router]
+  contract: Under the backpressure policy, a full selected signal route pauses admission even when another signal route is writable.
+  method: Hold an export until the selected queue fills with input still waiting. Check that control messages advance while admission pauses, the other route stays idle and ingress neither acknowledges nor refuses early. Release the response and verify all requests succeed and every ID arrives once on the selected route.
+  source: crates/conformance/src/backpressure.rs
+  functions: [run, saturated]
+wire-fidelity:
+  scenario: wire-fidelity
+  components: [urn:otel:receiver:otap, urn:otel:exporter:otap]
+  contract: Structured logs preserve typed bodies, array order, attributes, resource and scope across the OTAP wire.
+  method: Send a mixed OTLP batch through an OTAP exporter and receiver over loopback gRPC. Compare decoded records by ID after shutdown, allowing map and record reordering and rejecting missing or duplicate IDs.
+  source: crates/conformance/src/wire_fidelity.rs
+  functions: [run, verify]
 reconfiguration-planning:
   gap:
     owner: OTAP Dataflow maintainers and component owners

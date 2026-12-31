@@ -11,18 +11,25 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
     let mut extended = yaml.clone();
     extended["services"]["backend"]["responses"] = json!([429, 503, 200]);
     extended["traffic"]["records"] = json!(2);
-    let parsed = Recipe::parse(&extended.to_string())?;
-    assert_eq!(parsed.responses, [429, 503, 200]);
+    let parsed = Recipe::parse(&extended.to_string(), &mut Trace::default())?;
+    assert_eq!(parsed.statuses, [429, 503, 200]);
     assert_eq!(parsed.records, 2);
+    assert_eq!(
+        parsed.counters,
+        [
+            ("processor.retry.messages.recovered", 2),
+            ("processor.retry.retries.scheduled", 4)
+        ]
+    );
     for (path, value) in [
         ("/traffic/client_retries", json!(true)),
         ("/traffic/records", json!(0)),
-        ("/expect/0/same_record", json!(false)),
+        ("/expect/recovered/0/same_record", json!(false)),
         ("/services/backend/responses", json!([200])),
         ("/services/backend/responses", json!([400, 200])),
-        ("/expect/1/delivery", json!("any")),
+        ("/expect/recovered/2/delivery", json!("any")),
         (
-            "/expect/2/name",
+            "/expect/recovered/3/name",
             json!("processor.retry.messages.recovered"),
         ),
         (
@@ -32,11 +39,14 @@ fn recipe_preserves_the_recovery_contract() -> Result<()> {
     ] {
         let mut changed = yaml.clone();
         *changed.pointer_mut(path).unwrap() = value;
-        assert!(Recipe::parse(&changed.to_string()).is_err(), "{path}");
+        assert!(
+            Recipe::parse(&changed.to_string(), &mut Trace::default()).is_err(),
+            "{path}"
+        );
     }
     let mut changed = yaml;
     changed["traffic"]["typo"] = json!(true);
-    assert!(Recipe::parse(&changed.to_string()).is_err());
+    assert!(Recipe::parse(&changed.to_string(), &mut Trace::default()).is_err());
     Ok(())
 }
 

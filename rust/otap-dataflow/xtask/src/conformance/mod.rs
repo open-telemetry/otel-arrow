@@ -5,6 +5,7 @@
 mod cli;
 mod coverage;
 mod evidence;
+mod experiment;
 mod html;
 mod report;
 mod runner;
