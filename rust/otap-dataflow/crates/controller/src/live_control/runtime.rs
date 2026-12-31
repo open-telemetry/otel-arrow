@@ -29,6 +29,11 @@ enum RecoveryReadyError {
     Failed(String),
 }
 
+enum ShutdownDispatch {
+    Complete,
+    AwaitExit,
+}
+
 /// Roll back admission if coordinator setup or thread creation fails or unwinds.
 struct UnspawnedLaunch<F: FnOnce()>(Option<F>);
 
@@ -638,6 +643,15 @@ impl<
                     }
                     (exit, _) => exit,
                 };
+                if active && state.global_shutdown_requested {
+                    let outcome = match &exit {
+                        RuntimeInstanceExit::Success => Ok(()),
+                        RuntimeInstanceExit::Error(error) => Err(error.message.clone()),
+                    };
+                    _ = state
+                        .global_shutdown_exits
+                        .insert(pipeline_key.clone(), outcome);
+                }
                 let should_compact =
                     if let Some(instance) = state.launching_instances.get_mut(&pipeline_key) {
                         if active {
@@ -2095,6 +2109,9 @@ impl<
         let mut next_retry = Instant::now();
         loop {
             if !state.pending_instance_failures.contains(deployed_key) {
+                if let Some(outcome) = state.global_shutdown_exits.get(deployed_key) {
+                    return outcome.clone();
+                }
                 match state.runtime_instance(deployed_key) {
                     None
                     | Some(RuntimeInstanceRecord {
@@ -2172,18 +2189,28 @@ impl<
         sender: Arc<dyn PipelineAdminSender>,
         deadline: Instant,
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Result<ShutdownDispatch, String> {
         let Err(error) = sender.try_send_shutdown(deadline, reason.to_owned()) else {
-            return Ok(());
+            return Ok(ShutdownDispatch::Complete);
         };
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(outcome) = state.global_shutdown_exits.get(key) {
+            return outcome.clone().map(|()| ShutdownDispatch::Complete);
+        }
         if let Some(instance) = state.runtime_instances.get_mut(key) {
             match &instance.lifecycle {
-                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => return Ok(()),
+                RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Success) => {
+                    return Ok(ShutdownDispatch::Complete);
+                }
                 RuntimeInstanceLifecycle::Exited(RuntimeInstanceExit::Error(exit)) => {
                     return Err(exit.message.clone());
                 }
                 RuntimeInstanceLifecycle::Active => {}
+            }
+            // The receiver can drop before the pipeline thread publishes its exit.
+            // Never retry a closed channel or delay dispatch to the other producers.
+            if matches!(error, EngineError::ChannelSendError { closed: true, .. }) {
+                return Ok(ShutdownDispatch::AwaitExit);
             }
             let observability = key.pipeline_group_id.as_ref() == SYSTEM_PIPELINE_GROUP_ID
                 && key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
@@ -2263,7 +2290,6 @@ impl<
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let coordinator_active = state.global_shutdown_coordinators > 0;
-            let mut producer_senders: Vec<_> = state.producer_shutdown_retries.drain().collect();
             let mut observability_senders = Vec::new();
 
             for (deployed_key, instance) in &mut state.runtime_instances {
@@ -2274,17 +2300,22 @@ impl<
                 let is_observability = deployed_key.pipeline_group_id.as_ref()
                     == SYSTEM_PIPELINE_GROUP_ID
                     && deployed_key.pipeline_id.as_ref() == SYSTEM_OBSERVABILITY_PIPELINE_ID;
-                if is_observability {
-                    if !coordinator_active && let Some(sender) = instance.control_sender.take() {
-                        // Taking the sender is the idempotence marker for the
-                        // asynchronous observability-shutdown coordinator.
-                        observability_senders.push((deployed_key.clone(), sender));
-                    }
-                } else if let Some(sender) = instance.control_sender.take() {
-                    producer_senders.push((deployed_key.clone(), sender));
+                if is_observability
+                    && !coordinator_active
+                    && let Some(sender) = instance.control_sender.take()
+                {
+                    observability_senders.push((deployed_key.clone(), sender));
                 }
             }
             let producer_keys: Vec<_> = state.active_producer_keys().cloned().collect();
+            let producer_senders: Vec<_> = producer_keys
+                .iter()
+                .filter_map(|key| {
+                    state
+                        .take_shutdown_sender(key)
+                        .map(|sender| (key.clone(), sender))
+                })
+                .collect();
 
             let coordinator_reserved = !coordinator_active
                 && (!producer_keys.is_empty() || !observability_senders.is_empty());
@@ -2327,13 +2358,23 @@ impl<
         observability_senders.sort_by_key(|(deployed_key, _)| sort_key(deployed_key));
 
         let mut failures: HashMap<DeployedPipelineKey, String> = HashMap::new();
+        let mut closed = Vec::new();
         for (key, sender) in producer_senders {
-            if let Err(error) = self.send_global_shutdown(&key, sender, deadline, "global shutdown")
-            {
+            match self.send_global_shutdown(&key, sender, deadline, "global shutdown") {
+                Ok(ShutdownDispatch::Complete) => {}
+                Ok(ShutdownDispatch::AwaitExit) => closed.push(key),
+                Err(error) => {
+                    _ = failures.insert(key, error);
+                }
+            }
+        }
+        let completion_deadline = pipeline_shutdown_completion_deadline(deadline);
+        for key in closed {
+            if let Err(error) = self.wait_for_global_shutdown_exit(&key, completion_deadline) {
                 _ = failures.insert(key, error);
             }
         }
-        self.wait_for_cancelled_recoveries(pipeline_shutdown_completion_deadline(deadline));
+        self.wait_for_cancelled_recoveries(completion_deadline);
 
         if coordinator_reserved {
             let restore_senders = observability_senders.clone();
