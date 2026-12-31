@@ -735,7 +735,13 @@ impl<'a> FlatAttrsEditor<'a> {
         matches!(self.overlay.get(&(pid, key)), Some(Some(_)))
     }
 
-    fn set_flat(&mut self, pid: u16, key: &'a str, val: ScalarValue, mode: WriteMode) -> bool {
+    fn set_flat(
+        &mut self,
+        pid: u16,
+        key: &'a str,
+        val: Cow<'_, ScalarValue>,
+        mode: WriteMode,
+    ) -> bool {
         if !mode.allows(self.contains_flat(pid, key)) {
             return false;
         }
@@ -743,7 +749,9 @@ impl<'a> FlatAttrsEditor<'a> {
         if let Some(Some(AttrEntry::OrigRow { row, moved: false })) = self.overlay.get(&k) {
             self.orig_superseded.insert(*row as u32);
         }
-        let _ = self.overlay.insert(k, Some(AttrEntry::Owned(val)));
+        let _ = self
+            .overlay
+            .insert(k, Some(AttrEntry::Owned(val.into_owned())));
         self.dirty = true;
         true
     }
@@ -1069,7 +1077,7 @@ impl<'a> TransformState<'a> {
                     return self
                         .attrs_editor
                         .as_mut()
-                        .is_some_and(|ed| ed.set_flat(pid, key, val.into_owned(), mode));
+                        .is_some_and(|ed| ed.set_flat(pid, key, val, mode));
                 }
                 // Missing `log.id` implies no existing attributes; never allocate an ID for update-only.
                 if matches!(mode, WriteMode::UpdateExistingOnly) {
@@ -1080,7 +1088,7 @@ impl<'a> TransformState<'a> {
                 };
                 self.attrs_editor
                     .as_mut()
-                    .is_some_and(|ed| ed.set_flat(pid, key, val.into_owned(), mode))
+                    .is_some_and(|ed| ed.set_flat(pid, key, val, mode))
             }
             LogTargetSelector::RecordField(_)
             | LogTargetSelector::LogAttribute(_)
