@@ -21,8 +21,8 @@ use arrow::datatypes::{
 };
 use arrow::row::{RowConverter, SortField};
 use arrow::util::bit_iterator::{BitIndexIterator, BitSliceIterator};
-use datafusion::logical_expr::ColumnarValue;
-use datafusion::scalar::ScalarValue;
+use datafusion_common::ScalarValue;
+use datafusion_expr_common::columnar_value::ColumnarValue;
 use sha2::{Digest, Sha256};
 
 use crate::OtapArrowRecords;
