@@ -19,6 +19,9 @@ use crate::encode::record::array::{
 use super::dictionary::{self, DictionaryArrayAppend};
 use super::{ArrayBuilder, ArrayBuilderConstructor, ArrayLen};
 
+/// Item and byte capacity used by Arrow's `BinaryDictionaryBuilder::new`.
+const ARROW_DEFAULT_CAPACITY: usize = 1024;
+
 impl ArrayAppend for BinaryBuilder {
     type Native = Vec<u8>;
 
@@ -104,6 +107,15 @@ where
 
     fn new(_args: Self::Args) -> Self {
         Self::new()
+    }
+
+    fn with_entries_hint(_args: Self::Args, entries: usize) -> Self {
+        if entries <= ARROW_DEFAULT_CAPACITY {
+            return Self::new();
+        }
+        // Sizes the keys, value offsets and dedup table. Value bytes keep Arrow's default
+        // capacity and growth: a distinct count says nothing about value lengths.
+        Self::with_capacity(entries, entries, ARROW_DEFAULT_CAPACITY)
     }
 }
 

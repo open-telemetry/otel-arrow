@@ -828,3 +828,62 @@ fn multi_in_flight_retained_files_rejects_epoch_and_resume_mismatches() {
         BatchError::Progress
     );
 }
+
+/// Scenario: Batches with unique, few and repeated messages are sealed while every earlier batch stays in flight, then released in order.
+/// Guarantees: Dictionary sizing from the previous batch never alters a retained payload, a repeated delivery read, or per-batch checkpoint progress.
+#[test]
+fn changing_cardinality_keeps_retained_batches_independent() {
+    let batches: Vec<Vec<String>> = vec![
+        (0..2000).map(|i| format!("a{i}")).collect(),
+        vec!["b".into(), String::new(), "b".into()],
+        vec!["c".into(); 2000],
+        (0..2000).map(|i| format!("d{i}")).collect(),
+    ];
+    let mut config = config(2000, 1024 * 1024);
+    config.batch.max_in_flight = batches.len() as u64;
+    let inputs = config
+        .compile(
+            "g",
+            "p",
+            "filelog",
+            Path::new(if cfg!(windows) { "C:\\" } else { "/" }),
+        )
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut builder = BatchBuilder::new(&inputs);
+    let now = Instant::now();
+    let mut offset = 0;
+    let mut ends = Vec::new();
+    for bodies in &batches {
+        for body in bodies {
+            let _ = builder.offer(record(1, offset, body), now).unwrap();
+            offset += body.len() as u64 + 1;
+        }
+        builder.seal().unwrap();
+        ends.push(offset);
+    }
+    assert_eq!(builder.retained_len(), batches.len());
+
+    let mut start = 0;
+    for (bodies, end) in batches.iter().zip(ends) {
+        let batch = builder.retained().unwrap();
+        for _attempt in 0..2 {
+            let request = decode(batch);
+            let decoded: Vec<_> = request.resource_logs[0].scope_logs[0]
+                .log_records
+                .iter()
+                .map(|log| log.body.as_ref().unwrap().value.clone().unwrap())
+                .collect();
+            let expected: Vec<_> = bodies.iter().cloned().map(Value::StringValue).collect();
+            assert_eq!(decoded, expected);
+        }
+        let applied = batch.progress.clone();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].expected_committed_offset, start);
+        assert_eq!(applied[0].new_committed_offset, end);
+        builder.release_applied(&applied, now).unwrap();
+        start = end;
+    }
+    assert_eq!(builder.retained_len(), 0);
+}
