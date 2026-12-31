@@ -160,13 +160,16 @@ fn wrap_staged_attrs(
     }
 }
 
-fn staged_attrs_list_bytes(attrs: &StagedAttributes) -> usize {
+fn staged_attrs_list_bytes_for_capacity(capacity: usize) -> usize {
     size_of::<StagedAttributes>().saturating_add(
-        attrs
-            .entries
-            .len()
-            .saturating_mul(size_of::<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>()),
+        capacity.saturating_mul(size_of::<(Rc<str>, AttrValue<Rc<str>, Rc<[u8]>>)>()),
     )
+}
+
+fn staged_attrs_list_bytes(attrs: &StagedAttributes) -> usize {
+    // Charge reserved Vec capacity rather than len() because extraction reserves for all
+    // top-level fields before skipping null, excluded, or consumed entries.
+    staged_attrs_list_bytes_for_capacity(attrs.entries.capacity())
 }
 
 fn charge_attr_bytes(staged_attr_bytes: &mut usize, add: usize, limit: usize) -> Result<()> {
@@ -3964,6 +3967,40 @@ mod tests {
             .await
             .err()
             .expect("exceeding max_batch_attribute_bytes must fail staging");
+        assert!(
+            err.to_string().contains("max_batch_attribute_bytes"),
+            "unexpected error: {err}"
+        );
+
+        // Mostly-null wide JSON reserves capacity for every top-level field even when only one
+        // entry survives; capacity accounting must catch that retained Vec allocation.
+        let mut sparse_obj: serde_json::Map<String, serde_json::Value> = (0..field_count)
+            .map(|i| (format!("n{i:04}"), serde_json::Value::Null))
+            .collect();
+        let _ = sparse_obj.insert("keep".into(), serde_json::json!("v"));
+        let sparse_json = serde_json::to_string(&sparse_obj).unwrap();
+        let sparse_body = StructArray::from(vec![
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false)),
+                Arc::new(UInt8Array::from(vec![1u8])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec![sparse_json.as_str()])) as ArrayRef,
+            ),
+        ]);
+        let sparse_times = TimestampNanosecondArray::from(vec![0]);
+        let err = tight_parser
+            .stage_candidates(
+                &sparse_body,
+                &sparse_times,
+                &sparse_times,
+                None,
+                &mut CooperativeBudget::default(),
+            )
+            .await
+            .err()
+            .expect("reserved Vec capacity for skipped null fields must exceed tight budget");
         assert!(
             err.to_string().contains("max_batch_attribute_bytes"),
             "unexpected error: {err}"
