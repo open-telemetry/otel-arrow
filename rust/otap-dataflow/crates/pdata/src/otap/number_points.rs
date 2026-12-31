@@ -887,12 +887,21 @@ pub fn mutate_number_points(
     };
 
     if kept_count == 0 {
+        let mut dropped_metrics = bitmap_pool.acquire();
+        let has_dropped = records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .is_some_and(|rb| collect_dropped_metric_ids(rb, None, &mut dropped_metrics));
         let _ = records.remove(ArrowPayloadType::NumberDataPoints);
         let _ = records.remove(ArrowPayloadType::NumberDpAttrs);
         let _ = records.remove(ArrowPayloadType::NumberDpExemplars);
         let _ = records.remove(ArrowPayloadType::NumberDpExemplarAttrs);
-        prune_empty_metrics(records, bitmap_pool)?;
-        return Ok(());
+        let res = if has_dropped {
+            prune_empty_metrics(records, &dropped_metrics, bitmap_pool)
+        } else {
+            Ok(())
+        };
+        bitmap_pool.release(dropped_metrics);
+        return res;
     }
 
     let keep_filter = any_dropped.then(|| BooleanArray::new(BooleanBuffer::from(keep_flags), None));
@@ -994,14 +1003,51 @@ pub fn mutate_number_points(
             reason: format!("failed to construct mutated NumberDataPoints batch: {source}"),
         }
     })?;
-    records.set(ArrowPayloadType::NumberDataPoints, new_dp_rb)?;
-
-    if any_dropped {
-        filter_number_children(records, bitmap_pool)?;
-        prune_empty_metrics(records, bitmap_pool)?;
+    if !any_dropped {
+        records.set(ArrowPayloadType::NumberDataPoints, new_dp_rb)?;
+        return Ok(());
     }
 
-    Ok(())
+    let mut dropped_metrics = bitmap_pool.acquire();
+    let has_dropped = records
+        .get(ArrowPayloadType::NumberDataPoints)
+        .is_some_and(|rb| {
+            collect_dropped_metric_ids(rb, keep_filter.as_ref(), &mut dropped_metrics)
+        });
+    let res = records
+        .set(ArrowPayloadType::NumberDataPoints, new_dp_rb)
+        .and_then(|()| filter_number_children(records, bitmap_pool))
+        .and_then(|()| {
+            if has_dropped {
+                prune_empty_metrics(records, &dropped_metrics, bitmap_pool)
+            } else {
+                Ok(())
+            }
+        });
+    bitmap_pool.release(dropped_metrics);
+    res
+}
+
+fn collect_dropped_metric_ids(
+    dp_rb: &RecordBatch,
+    keep_filter: Option<&BooleanArray>,
+    out: &mut IdBitmap,
+) -> bool {
+    let Some(pids) = dp_rb
+        .column_by_name(consts::PARENT_ID)
+        .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+    else {
+        return false;
+    };
+    let mut any = false;
+    for row in 0..pids.len() {
+        let dropped = keep_filter.is_none_or(|f| !f.value(row));
+        if dropped && pids.is_valid(row) {
+            out.insert(u32::from(pids.value(row)));
+            any = true;
+        }
+    }
+    any
 }
 
 fn filter_child_in_place<T: ChildBatchFilterIdHelper>(
@@ -1085,6 +1131,7 @@ fn filter_number_children(
 
 fn prune_empty_metrics(
     records: &mut OtapArrowRecords,
+    dropped_metrics: &IdBitmap,
     bitmap_pool: &mut IdBitmapPool,
 ) -> Result<(), PdataError> {
     let Some(m_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
@@ -1121,7 +1168,13 @@ fn prune_empty_metrics(
     let mut any_drop = false;
     let mut any_keep = false;
     for i in 0..m_ids.len() {
-        let k = m_ids.is_valid(i) && live_metrics.contains(u32::from(m_ids.value(i)));
+        // Only prune metrics that actually lost `NumberDataPoints` rows and now
+        // have no surviving datapoints, preserving pre-existing empty metrics.
+        let dropped_and_empty = m_ids.is_valid(i) && {
+            let id = u32::from(m_ids.value(i));
+            dropped_metrics.contains(id) && !live_metrics.contains(id)
+        };
+        let k = !dropped_and_empty;
         keep.push(k);
         any_keep |= k;
         any_drop |= !k;
@@ -2338,5 +2391,101 @@ mod tests {
             1
         );
         assert!(records.get(ArrowPayloadType::NumberDpAttrs).is_none());
+    }
+
+    /// Scenario: A batch contains a `Sum` metric with one `NumberDataPoint` alongside an
+    /// unrelated pre-existing empty `Histogram` metric (zero datapoints) carrying its own
+    /// resource, scope, and metric attributes; the `Sum` datapoint is dropped.
+    /// Guarantees: Only the metric whose datapoints were dropped is pruned; the untouched
+    /// pre-existing empty metric and its attributes are preserved.
+    #[test]
+    fn mutate_drop_preserves_unrelated_preexisting_empty_metrics() {
+        let md = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("dropped"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build().name("scope-drop").finish(),
+                    vec![
+                        Metric::build()
+                            .name("dropped_sum")
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![
+                                    NumberDataPoint::build()
+                                        .time_unix_nano(1_000u64)
+                                        .value_int(5)
+                                        .finish(),
+                                ],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("empty"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("scope-empty")
+                        .attributes(vec![KeyValue::new("sk", AnyValue::new_string("keep"))])
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("preexisting_empty_hist")
+                            .metadata(vec![KeyValue::new("mk", AnyValue::new_string("keep"))])
+                            .data_histogram(Histogram::new(
+                                AggregationTemporality::Cumulative,
+                                vec![],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &plan, &mut pool).expect("mutate");
+
+        assert!(records.get(ArrowPayloadType::NumberDataPoints).is_none());
+        let metrics_rb = records
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("empty metric preserved");
+        assert_eq!(metrics_rb.num_rows(), 1);
+        let names = crate::arrays::StringArrayAccessor::try_new(
+            metrics_rb.column_by_name(consts::NAME).expect("name col"),
+        )
+        .expect("name accessor");
+        assert_eq!(names.str_at(0), Some("preexisting_empty_hist"));
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::ResourceAttrs)
+                .expect("res attrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::ScopeAttrs)
+                .expect("scope attrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::MetricAttrs)
+                .expect("metric attrs")
+                .num_rows(),
+            1
+        );
     }
 }
