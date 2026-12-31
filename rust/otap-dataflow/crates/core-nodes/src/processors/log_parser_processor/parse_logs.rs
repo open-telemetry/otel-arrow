@@ -8,7 +8,11 @@ use regex_automata::{Anchored, Input, PatternID, meta, nfa::thompson, util::capt
 use serde::Deserialize;
 #[cfg(any(test, feature = "bench"))]
 use std::borrow::Cow;
-use std::{cell::RefCell, collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+};
 
 mod json;
 mod update;
@@ -23,6 +27,49 @@ pub(super) enum DataError {
     Severity,
     UnsupportedBody,
     ObservedFallback,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum AttrValue<S = String, B = Vec<u8>> {
+    Str(S),
+    Int(i64),
+    Double(f64),
+    Bool(bool),
+    Map(B),
+    Slice(B),
+}
+
+pub(super) trait AttrInterner {
+    type Str;
+    type Bytes;
+
+    fn intern_str(&mut self, value: &str) -> Self::Str;
+    fn intern_bytes(&mut self, value: &[u8]) -> Self::Bytes;
+
+    fn overflowed(&self) -> bool {
+        false
+    }
+
+    fn fits_entries(&self, _capacity: usize, _is_empty: bool) -> bool {
+        true
+    }
+}
+
+#[cfg(any(test, feature = "bench"))]
+pub(super) struct OwnedAttrInterner;
+
+#[cfg(any(test, feature = "bench"))]
+impl AttrInterner for OwnedAttrInterner {
+    type Str = String;
+    type Bytes = Vec<u8>;
+
+    fn intern_str(&mut self, value: &str) -> String {
+        value.to_owned()
+    }
+
+    fn intern_bytes(&mut self, value: &[u8]) -> Vec<u8> {
+        value.to_vec()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,20 +96,37 @@ pub(super) enum ParsedTimestamp {
     Value(u64),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ParsedTemplate<'parser, B> {
+#[derive(Debug, Clone)]
+pub(super) struct ParsedTemplate<'parser, B, S = String, Bytes = Vec<u8>> {
     pub body: Option<B>,
     pub timestamp: ParsedTimestamp,
     /// Deferred until timestamp fallback checks run so missing-timestamp errors preserve priority.
     pub severity: Result<Option<(&'parser str, u8)>, DataError>,
+    pub attributes: Vec<(S, AttrValue<S, Bytes>)>,
+    /// Number of leading `attributes` entries produced by explicit `attributes.mapping`
+    /// rules (which overwrite existing attributes). Remaining entries come from
+    /// `attributes.unpack_all` and preserve existing attributes on key collision.
+    pub explicit_attrs: usize,
+    /// True when attribute extraction was skipped because the first cached row failed `ObservedFallback`.
+    pub attrs_deferred: bool,
 }
 
-impl<'parser, B> ParsedTemplate<'parser, B> {
+impl<'parser, B, S, Bytes> ParsedTemplate<'parser, B, S, Bytes> {
     pub(super) fn resolve(
         self,
         event: u64,
         observed: u64,
-    ) -> Result<(Option<B>, Option<u64>, Option<(&'parser str, u8)>, bool), DataError> {
+    ) -> Result<
+        (
+            Option<B>,
+            Option<u64>,
+            Option<(&'parser str, u8)>,
+            bool,
+            Vec<(S, AttrValue<S, Bytes>)>,
+            usize,
+        ),
+        DataError,
+    > {
         let (timestamp, fallback) = match self.timestamp {
             ParsedTimestamp::None => (None, false),
             ParsedTimestamp::Value(value) => (Some(value), false),
@@ -75,18 +139,33 @@ impl<'parser, B> ParsedTemplate<'parser, B> {
             }
         };
         let severity = self.severity?;
-        Ok((self.body, timestamp, severity, fallback))
+        Ok((
+            self.body,
+            timestamp,
+            severity,
+            fallback,
+            self.attributes,
+            self.explicit_attrs,
+        ))
     }
 }
 
 #[cfg(any(test, feature = "bench"))]
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub(super) struct Candidate<'parser, 'input> {
     pub body: Option<Cow<'input, str>>,
     pub timestamp: Option<u64>,
     pub severity: Option<(&'parser str, u8)>,
     pub fallback: bool,
+    pub attributes: Vec<(String, AttrValue)>,
+    /// Number of leading `attributes` entries produced by explicit `attributes.mapping`
+    /// rules (which overwrite existing attributes). Remaining entries come from
+    /// `attributes.unpack_all` and preserve existing attributes on key collision.
+    pub explicit_attrs: usize,
 }
+
+/// Default batch-level cap on staged attribute memory (64 MiB).
+pub(super) const DEFAULT_MAX_BATCH_ATTRIBUTE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Lazy DFA cache capacity for non-onepass regex patterns.
 const HYBRID_CACHE_CAPACITY: usize = 128 * 1024;
@@ -103,6 +182,11 @@ pub(super) struct Parser {
     regex_workspace: RefCell<Option<(meta::Cache, Captures)>>,
     csv_workspace: RefCell<Option<Box<CsvWorkspace>>>,
     sources: Vec<Vec<String>>,
+    regex_attr_groups: Vec<(usize, String)>,
+    regex_explicit_attr_count: usize,
+    json_attr_mappings: Vec<(Vec<String>, String)>,
+    json_unpack_all: bool,
+    json_skip_keys: HashSet<String>,
     #[cfg(test)]
     pub(super) fail_after: Option<usize>,
 }
@@ -127,31 +211,88 @@ impl Parser {
         } else {
             (None, 0)
         };
+        let mut regex_attr_groups = Vec::new();
+        let mut regex_explicit_attr_count = 0;
         if let Some(regex) = &regex {
+            let group_info = regex.group_info();
+            let group_index = |name: &str| {
+                group_info
+                    .to_index(PatternID::ZERO, name)
+                    .ok_or_else(|| "unknown regex capture".to_owned())
+            };
             for source in config.sources() {
-                if regex
-                    .group_info()
-                    .to_index(PatternID::ZERO, source)
-                    .is_none()
-                {
-                    return Err("unknown regex capture".into());
+                let _ = group_index(source)?;
+            }
+            if let Some(attrs) = &config.attributes {
+                for (source, target) in &attrs.mapping {
+                    regex_attr_groups.push((group_index(source)?, target.clone()));
+                }
+                regex_explicit_attr_count = regex_attr_groups.len();
+                for excluded in &attrs.exclude {
+                    let _ = group_index(excluded)?;
+                }
+                if attrs.unpack_all {
+                    let mut skip: HashSet<&str> = attrs
+                        .exclude
+                        .iter()
+                        .chain(attrs.mapping.keys())
+                        .chain(attrs.mapping.values())
+                        .map(String::as_str)
+                        .collect();
+                    if attrs.skip_consumed.unwrap_or(true) {
+                        skip.extend(config.sources());
+                    }
+                    for (idx, name) in group_info.pattern_names(PatternID::ZERO).enumerate() {
+                        if let Some(name) = name.filter(|name| !skip.contains(name)) {
+                            regex_attr_groups.push((idx, name.to_owned()));
+                        }
+                    }
                 }
             }
         }
-        let sources = config
+        let sources: Vec<Vec<String>> = config
             .sources()
             .map(|source| {
                 if config.format == Format::Json {
-                    source
-                        .split('/')
-                        .skip(1)
-                        .map(|token| token.replace("~1", "/").replace("~0", "~"))
-                        .collect()
+                    parse_json_pointer(source)
                 } else {
                     vec![source.to_owned()]
                 }
             })
             .collect();
+        let mut json_attr_mappings = Vec::new();
+        let mut json_unpack_all = false;
+        let mut json_skip_keys = HashSet::new();
+        if config.format == Format::Json
+            && let Some(attrs) = &config.attributes
+        {
+            for (source, target) in &attrs.mapping {
+                let tokens = parse_json_pointer(source);
+                if attrs.unpack_all {
+                    if tokens.len() == 1 {
+                        let _ = json_skip_keys.insert(tokens[0].clone());
+                    }
+                    // Reserve explicit mapping targets consistently with regex `mapped_targets`.
+                    let _ = json_skip_keys.insert(target.clone());
+                }
+                json_attr_mappings.push((tokens, target.clone()));
+            }
+            if attrs.unpack_all {
+                json_unpack_all = true;
+                for excluded in &attrs.exclude {
+                    if let Some(key) = parse_json_pointer(excluded).into_iter().next() {
+                        let _ = json_skip_keys.insert(key);
+                    }
+                }
+                if attrs.skip_consumed.unwrap_or(true) {
+                    for source_tokens in &sources {
+                        if source_tokens.len() == 1 {
+                            let _ = json_skip_keys.insert(source_tokens[0].clone());
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
             config,
             regex,
@@ -159,6 +300,11 @@ impl Parser {
             regex_workspace: RefCell::new(None),
             csv_workspace: RefCell::new(None),
             sources,
+            regex_attr_groups,
+            regex_explicit_attr_count,
+            json_attr_mappings,
+            json_unpack_all,
+            json_skip_keys,
             #[cfg(test)]
             fail_after: None,
         })
@@ -166,6 +312,13 @@ impl Parser {
 
     pub(super) fn format(&self) -> Format {
         self.config.format
+    }
+
+    pub(super) fn max_batch_attribute_bytes(&self) -> usize {
+        self.config
+            .limits
+            .max_batch_attribute_bytes
+            .map_or(DEFAULT_MAX_BATCH_ATTRIBUTE_BYTES, NonZeroUsize::get)
     }
 
     pub(super) fn scratch_bound(&self, input: &str) -> Result<usize, DataError> {
@@ -202,8 +355,53 @@ impl Parser {
             Format::Regex => self.regex.as_ref().map(|_| self.regex_scratch_bound),
         }
         .and_then(|amount| amount.checked_add(extra))
+        .and_then(|amount| amount.checked_add(self.attributes_scratch_bound(input.len())?))
         .ok_or(DataError::Limit)?;
         Ok(scratch)
+    }
+
+    fn attributes_scratch_bound(&self, input_len: usize) -> Option<usize> {
+        if self.config.attributes.is_none() {
+            return Some(0);
+        }
+        let slot_size = size_of::<(String, AttrValue)>().max(size_of::<(
+            std::rc::Rc<str>,
+            AttrValue<std::rc::Rc<str>, std::rc::Rc<[u8]>>,
+        )>());
+        fn sum_key_lens<T>(items: &[(T, String)]) -> Option<usize> {
+            items
+                .iter()
+                .try_fold(0usize, |acc, (_, k)| acc.checked_add(k.len()))
+        }
+        match self.config.format {
+            Format::Json => {
+                let entries = self.config.limits.max_entries.get().min(input_len);
+                let mappings = self.json_attr_mappings.len();
+                let slots = mappings.checked_add(if self.json_unpack_all { entries } else { 0 })?;
+                let keys = sum_key_lens(&self.json_attr_mappings)?;
+                // Each JSON node encoded to CBOR adds at most 9 bytes for float64 plus a
+                // key/string length header (<= 7 bytes over JSON quotes), bounded by 24 bytes/entry.
+                let node_exp = entries.checked_mul(24)?;
+                let passes = mappings.checked_add(usize::from(self.json_unpack_all))?;
+                let output = passes.checked_mul(input_len.checked_add(node_exp)?)?;
+                // Cover reusable CBOR scratch buffer growth while keeping 1 MiB unpack_all
+                // configs within the 8 MiB default scratch budget.
+                let buf_overhead = node_exp.checked_mul(2 * usize::from(passes > 0))?;
+                slots
+                    .checked_mul(slot_size)?
+                    .checked_add(keys)?
+                    .checked_add(output)?
+                    .checked_add(buf_overhead)
+            }
+            Format::Regex => {
+                let count = self.regex_attr_groups.len();
+                let keys = sum_key_lens(&self.regex_attr_groups)?;
+                count
+                    .checked_mul(slot_size.checked_add(input_len)?)?
+                    .checked_add(keys)
+            }
+            Format::Csv => Some(0),
+        }
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -213,27 +411,39 @@ impl Parser {
         event: u64,
         observed: u64,
     ) -> Result<Candidate<'parser, 'input>, DataError> {
-        let template = self.parse_with(input, Some((event, observed)), |extracted, _| {
-            Ok(match extracted {
-                ExtractedStr::Input { start, len } => Cow::Borrowed(&input[start..start + len]),
-                ExtractedStr::Borrowed(value) => Cow::Owned(value.to_owned()),
-            })
-        })?;
-        let (body, timestamp, severity, fallback) = template.resolve(event, observed)?;
+        let mut interner = OwnedAttrInterner;
+        let template = self.parse_with(
+            input,
+            Some((event, observed)),
+            |extracted, _| {
+                Ok(match extracted {
+                    ExtractedStr::Input { start, len } => Cow::Borrowed(&input[start..start + len]),
+                    ExtractedStr::Borrowed(value) => Cow::Owned(value.to_owned()),
+                })
+            },
+            |_| true,
+            &mut interner,
+        )?;
+        let (body, timestamp, severity, fallback, attributes, explicit_attrs) =
+            template.resolve(event, observed)?;
         Ok(Candidate {
             body,
             timestamp,
             severity,
             fallback,
+            attributes,
+            explicit_attrs,
         })
     }
 
-    pub(super) fn parse_with<'parser, B>(
+    pub(super) fn parse_with<'parser, B, I: AttrInterner>(
         &'parser self,
         input: &str,
         row_times: Option<(u64, u64)>,
         store_body: impl FnOnce(ExtractedStr<'_>, ParsedTimestamp) -> Result<B, DataError>,
-    ) -> Result<ParsedTemplate<'parser, B>, DataError> {
+        should_extract_attrs: impl FnOnce(ParsedTimestamp) -> bool,
+        interner: &mut I,
+    ) -> Result<ParsedTemplate<'parser, B, I::Str, I::Bytes>, DataError> {
         if input.len() > self.config.limits.max_input_bytes.get() {
             return Err(DataError::Limit);
         }
@@ -256,12 +466,38 @@ impl Parser {
                         DataError::Extraction
                     }
                 })?;
-                self.map(
-                    input,
-                    row_times,
-                    |index| document.lookup_extracted(&self.sources[index]),
-                    store_body,
-                )
+                let (raw_body, timestamp, severity) =
+                    self.map_fields(input, row_times, |index| {
+                        document.lookup_extracted(&self.sources[index])
+                    })?;
+                let mut attributes = Vec::new();
+                let mut explicit_attrs = 0;
+                let mut attrs_deferred = false;
+                if severity.is_ok() && (!self.json_attr_mappings.is_empty() || self.json_unpack_all)
+                {
+                    if should_extract_attrs(timestamp) {
+                        self.extract_json_attributes(
+                            &document,
+                            &mut attributes,
+                            &mut explicit_attrs,
+                            interner,
+                        );
+                        if !interner.fits_entries(attributes.capacity(), attributes.is_empty()) {
+                            return Err(DataError::Limit);
+                        }
+                    } else {
+                        attrs_deferred = true;
+                    }
+                }
+                let body = stage_mapped_body(raw_body, timestamp, &severity, store_body)?;
+                Ok(ParsedTemplate {
+                    body,
+                    timestamp,
+                    severity,
+                    attributes,
+                    explicit_attrs,
+                    attrs_deferred,
+                })
             }
             Format::Regex => {
                 let regex = self.regex.as_ref().ok_or(DataError::Extraction)?;
@@ -276,19 +512,55 @@ impl Parser {
                 if !captures.is_match() {
                     return Err(DataError::Extraction);
                 }
-                self.map(
-                    input,
-                    row_times,
-                    |index| {
+                let (raw_body, timestamp, severity) =
+                    self.map_fields(input, row_times, |index| {
                         Ok(captures
                             .get_group_by_name(&self.sources[index][0])
                             .map(|span| ExtractedStr::Input {
                                 start: span.start,
                                 len: span.end - span.start,
                             }))
-                    },
-                    store_body,
-                )
+                    })?;
+                let mut attributes = Vec::new();
+                let mut explicit_attrs = 0;
+                let mut attrs_deferred = false;
+                if severity.is_ok() && !self.regex_attr_groups.is_empty() {
+                    if should_extract_attrs(timestamp) {
+                        attributes.reserve(self.regex_attr_groups.len());
+                        for (idx, (group_index, target_key)) in
+                            self.regex_attr_groups.iter().enumerate()
+                        {
+                            if interner.overflowed() {
+                                break;
+                            }
+                            if let Some(span) = captures.get_group(*group_index) {
+                                attributes.push((
+                                    interner.intern_str(target_key.as_str()),
+                                    AttrValue::Str(
+                                        interner.intern_str(&input[span.start..span.end]),
+                                    ),
+                                ));
+                                if idx < self.regex_explicit_attr_count {
+                                    explicit_attrs += 1;
+                                }
+                            }
+                        }
+                        if !interner.fits_entries(attributes.capacity(), attributes.is_empty()) {
+                            return Err(DataError::Limit);
+                        }
+                    } else {
+                        attrs_deferred = true;
+                    }
+                }
+                let body = stage_mapped_body(raw_body, timestamp, &severity, store_body)?;
+                Ok(ParsedTemplate {
+                    body,
+                    timestamp,
+                    severity,
+                    attributes,
+                    explicit_attrs,
+                    attrs_deferred,
+                })
             }
             Format::Csv => {
                 let columns = self.config.columns.as_ref().ok_or(DataError::Extraction)?;
@@ -299,12 +571,19 @@ impl Parser {
                     .ok_or(DataError::Extraction)?
                     .as_bytes()[0];
                 if input.is_empty() && columns.len() == 1 {
-                    return self.map(
-                        input,
-                        row_times,
-                        |_| Ok(Some(ExtractedStr::Input { start: 0, len: 0 })),
-                        store_body,
-                    );
+                    let (raw_body, timestamp, severity) =
+                        self.map_fields(input, row_times, |_| {
+                            Ok(Some(ExtractedStr::Input { start: 0, len: 0 }))
+                        })?;
+                    let body = stage_mapped_body(raw_body, timestamp, &severity, store_body)?;
+                    return Ok(ParsedTemplate {
+                        body,
+                        timestamp,
+                        severity,
+                        attributes: Vec::new(),
+                        explicit_attrs: 0,
+                        attrs_deferred: false,
+                    });
                 }
                 let fields = validate_csv(input, delimiter)?;
                 if fields > self.config.limits.max_entries.get() {
@@ -345,30 +624,42 @@ impl Parser {
                 }
                 let text =
                     std::str::from_utf8(&output[..written]).map_err(|_| DataError::Extraction)?;
-                self.map(
-                    input,
-                    row_times,
-                    |index| {
+                let (raw_body, timestamp, severity) =
+                    self.map_fields(input, row_times, |index| {
                         let column = columns
                             .iter()
                             .position(|column| column == &self.sources[index][0])
                             .ok_or(())?;
                         let start = if column == 0 { 0 } else { ends[column - 1] };
                         Ok(Some(ExtractedStr::Borrowed(&text[start..ends[column]])))
-                    },
-                    store_body,
-                )
+                    })?;
+                let body = stage_mapped_body(raw_body, timestamp, &severity, store_body)?;
+                Ok(ParsedTemplate {
+                    body,
+                    timestamp,
+                    severity,
+                    attributes: Vec::new(),
+                    explicit_attrs: 0,
+                    attrs_deferred: false,
+                })
             }
         }
     }
 
-    fn map<'parser, 'tmp, B>(
+    #[allow(clippy::type_complexity)]
+    fn map_fields<'parser, 'tmp>(
         &'parser self,
         input: &str,
         row_times: Option<(u64, u64)>,
         mut lookup: impl FnMut(usize) -> Result<Option<ExtractedStr<'tmp>>, ()>,
-        store_body: impl FnOnce(ExtractedStr<'tmp>, ParsedTimestamp) -> Result<B, DataError>,
-    ) -> Result<ParsedTemplate<'parser, B>, DataError> {
+    ) -> Result<
+        (
+            Option<ExtractedStr<'tmp>>,
+            ParsedTimestamp,
+            Result<Option<(&'parser str, u8)>, DataError>,
+        ),
+        DataError,
+    > {
         let mut index = 0;
         let raw_body = if self.config.body.is_some() {
             let value = lookup(index)
@@ -419,28 +710,63 @@ impl Parser {
         };
         if row_times.is_some() {
             let severity = severity?;
-            let body = raw_body
-                .map(|raw_body| store_body(raw_body, timestamp))
-                .transpose()?;
-            return Ok(ParsedTemplate {
-                body,
-                timestamp,
-                severity: Ok(severity),
-            });
+            return Ok((raw_body, timestamp, Ok(severity)));
         }
-        // Only stage body bytes when severity succeeded; otherwise every row fails atomically.
-        let body = if severity.is_ok() {
-            raw_body
-                .map(|raw_body| store_body(raw_body, timestamp))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(ParsedTemplate {
-            body,
-            timestamp,
-            severity,
-        })
+        Ok((raw_body, timestamp, severity))
+    }
+
+    fn extract_json_attributes<I: AttrInterner>(
+        &self,
+        document: &json::Document<'_>,
+        attributes: &mut Vec<(I::Str, AttrValue<I::Str, I::Bytes>)>,
+        explicit_attrs: &mut usize,
+        interner: &mut I,
+    ) {
+        attributes.reserve(
+            self.json_attr_mappings.len()
+                + document.top_level_count * usize::from(self.json_unpack_all),
+        );
+        let mut scratch_buf = Vec::new();
+        for (tokens, target_key) in &self.json_attr_mappings {
+            if interner.overflowed() {
+                return;
+            }
+            if let Some(value) = document.lookup_attr_with(tokens, &mut scratch_buf, interner) {
+                attributes.push((interner.intern_str(target_key.as_str()), value));
+            }
+        }
+        *explicit_attrs = attributes.len();
+        if self.json_unpack_all {
+            for (key, node_index) in document.top_level_entries() {
+                if interner.overflowed() {
+                    return;
+                }
+                if key.is_empty() || self.json_skip_keys.contains(key) {
+                    continue;
+                }
+                if let Some(value) =
+                    document.node_to_attr_with(node_index, &mut scratch_buf, interner)
+                {
+                    attributes.push((interner.intern_str(key), value));
+                }
+            }
+        }
+    }
+}
+
+/// Only stage body bytes when severity and attribute checks succeeded; otherwise the row fails atomically.
+fn stage_mapped_body<'parser, 'tmp, B>(
+    raw_body: Option<ExtractedStr<'tmp>>,
+    timestamp: ParsedTimestamp,
+    severity: &Result<Option<(&'parser str, u8)>, DataError>,
+    store_body: impl FnOnce(ExtractedStr<'tmp>, ParsedTimestamp) -> Result<B, DataError>,
+) -> Result<Option<B>, DataError> {
+    if severity.is_ok() {
+        raw_body
+            .map(|raw_body| store_body(raw_body, timestamp))
+            .transpose()
+    } else {
+        Ok(None)
     }
 }
 
@@ -661,8 +987,22 @@ pub(super) struct ParseConfig {
     pub body: Option<Source>,
     pub timestamp: Option<Timestamp>,
     pub severity: Option<Severity>,
+    pub attributes: Option<AttributesConfig>,
     pub on_error: ErrorPolicy,
     pub limits: Limits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttributesConfig {
+    #[serde(default)]
+    pub unpack_all: bool,
+    #[serde(default)]
+    pub mapping: BTreeMap<String, String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub skip_consumed: Option<bool>,
 }
 
 #[derive(
@@ -730,6 +1070,8 @@ pub(super) struct Limits {
     pub max_compiled_regex_bytes: NonZeroUsize,
     pub max_json_depth: NonZeroUsize,
     pub max_entries: NonZeroUsize,
+    #[serde(default)]
+    pub max_batch_attribute_bytes: Option<NonZeroUsize>,
 }
 
 impl ParseConfig {
@@ -797,6 +1139,57 @@ impl ParseConfig {
         {
             return Err("severity mapping requires numbers in 1..=24".into());
         }
+        if let Some(attrs) = &self.attributes {
+            if self.format == Format::Csv {
+                return Err(
+                    "attributes extraction is only supported for json and regex formats".into(),
+                );
+            }
+            if !attrs.unpack_all && attrs.mapping.is_empty() {
+                return Err("attributes requires unpack_all or a non-empty mapping".into());
+            }
+            if !attrs.unpack_all && !attrs.exclude.is_empty() {
+                return Err("attributes.exclude requires unpack_all".into());
+            }
+            if !attrs.unpack_all && attrs.skip_consumed.is_some() {
+                return Err("attributes.skip_consumed requires unpack_all".into());
+            }
+            let mut excluded_keys = HashSet::with_capacity(attrs.exclude.len());
+            for excluded in &attrs.exclude {
+                let key = if self.format == Format::Json {
+                    if !valid_pointer(excluded) {
+                        return Err("invalid JSON pointer".into());
+                    }
+                    let mut tokens = parse_json_pointer(excluded);
+                    if tokens.len() != 1 || tokens[0].is_empty() {
+                        return Err(
+                            "JSON attributes.exclude must be a non-empty top-level JSON pointer"
+                                .into(),
+                        );
+                    }
+                    tokens.swap_remove(0)
+                } else if excluded.is_empty() {
+                    return Err("attributes.exclude entry cannot be empty".into());
+                } else {
+                    excluded.clone()
+                };
+                if !excluded_keys.insert(key) {
+                    return Err("duplicate attributes.exclude entry".into());
+                }
+            }
+            let mut targets = HashSet::with_capacity(attrs.mapping.len());
+            for (source, target) in &attrs.mapping {
+                if target.is_empty() {
+                    return Err("attribute target key cannot be empty".into());
+                }
+                if !targets.insert(target.as_str()) {
+                    return Err("duplicate attribute target key".into());
+                }
+                if self.format == Format::Json && !valid_pointer(source) {
+                    return Err("invalid JSON pointer".into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -807,6 +1200,14 @@ impl ParseConfig {
             .chain(self.timestamp.iter().map(|mapping| mapping.source.as_str()))
             .chain(self.severity.iter().map(|mapping| mapping.source.as_str()))
     }
+}
+
+fn parse_json_pointer(source: &str) -> Vec<String> {
+    source
+        .split('/')
+        .skip(1)
+        .map(|token| token.replace("~1", "/").replace("~0", "~"))
+        .collect()
 }
 
 fn valid_pointer(source: &str) -> bool {
@@ -914,6 +1315,8 @@ mod tests {
                     timestamp: Some(2_000_000_000),
                     severity: Some(severity),
                     fallback: false,
+                    attributes: Vec::new(),
+                    explicit_attrs: 0,
                 }),
                 "{format}"
             );
@@ -1454,5 +1857,193 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(value), None, "{value}");
         }
+    }
+
+    /// Scenario: JSON attributes use mapping-only mode, top-level renames, target collisions, escaped pointers, empty keys, and nested consumed body pointers.
+    /// Guarantees: Mapping-only skips unmapped keys, mapping targets reserve keys consistently, escaped pointers unescape cleanly, and empty top-level keys are omitted.
+    #[test]
+    fn json_attributes_mapping_only_precedence_escaped_and_empty_keys() {
+        let mut mapping_only = config("json");
+        mapping_only["attributes"] = serde_json::json!({
+            "mapping": {"/arr/0": "first", "/missing": "absent", "/nil": "null_target"}
+        });
+        let parser = Parser::new(serde_json::from_value(mapping_only).unwrap()).unwrap();
+        assert_eq!(
+            parser
+                .parse(r#"{"arr":[7,8],"nil":null,"extra":"ignored"}"#, 0, 0)
+                .unwrap()
+                .attributes,
+            vec![("first".into(), AttrValue::Int(7))]
+        );
+
+        let mut combined = config("json");
+        combined["body"] = serde_json::json!({"source": "/nested/msg"});
+        combined["attributes"] = serde_json::json!({
+            "unpack_all": true,
+            "exclude": ["/c~0d"],
+            "mapping": {"/src": "dst", "/a~1b": "slash.key", "/nested/foo": "foo"}
+        });
+        let parser = Parser::new(serde_json::from_value(combined).unwrap()).unwrap();
+        let present = parser
+            .parse(
+                r#"{"src":"renamed","a/b":"val","c~d":"drop","":"empty","foo":"top","nested":{"msg":"hi","foo":"mapped"},"keep":true}"#,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(present.body.as_deref(), Some("hi"));
+        assert_eq!(present.explicit_attrs, 3);
+        let present_map: BTreeMap<_, _> = present.attributes.into_iter().collect();
+        assert_eq!(
+            present_map.get("dst"),
+            Some(&AttrValue::Str("renamed".into()))
+        );
+        assert_eq!(
+            present_map.get("foo"),
+            Some(&AttrValue::Str("mapped".into()))
+        );
+        assert_eq!(present_map.get("keep"), Some(&AttrValue::Bool(true)));
+        assert_eq!(
+            present_map.get("slash.key"),
+            Some(&AttrValue::Str("val".into()))
+        );
+        let Some(AttrValue::Map(nested_cbor)) = present_map.get("nested") else {
+            panic!("expected native Map for nested object: {present_map:?}");
+        };
+        assert_eq!(present_map.len(), 5);
+        assert!(!nested_cbor.is_empty());
+        // Absent mapped pointer keeps target key "foo" reserved (matching regex) and skips null "src".
+        let absent = parser
+            .parse(
+                r#"{"src":null,"foo":"top","nested":{"msg":"hi"},"keep":1}"#,
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(absent.explicit_attrs, 0);
+        let absent_map: BTreeMap<_, _> = absent.attributes.into_iter().collect();
+        assert_eq!(absent_map.get("keep"), Some(&AttrValue::Int(1)));
+        assert!(matches!(absent_map.get("nested"), Some(AttrValue::Map(_))));
+        assert_eq!(absent_map.len(), 2);
+    }
+
+    /// Scenario: Regex combines unpack_all, skip_consumed=false, and explicit mapping colliding with another named capture.
+    /// Guarantees: Consumed captures emit when skip_consumed=false, mapped sources are not duplicated, and mapping targets stay reserved when optional captures miss.
+    #[test]
+    fn regex_attributes_unpack_all_with_mapping_and_skip_consumed_false() {
+        let mut cfg = config("regex");
+        cfg["pattern"] = r"(?:(?P<a>\w+) )?(?P<b>\w+) (?P<c>\w+) (?P<message>.*)".into();
+        cfg["body"] = serde_json::json!({"source": "message"});
+        cfg["attributes"] = serde_json::json!({
+            "unpack_all": true,
+            "skip_consumed": false,
+            "mapping": {"a": "b", "c": "renamed_c"}
+        });
+        let parser = Parser::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let matched = parser.parse("alpha beta gamma hello", 0, 0).unwrap();
+        assert_eq!(matched.body.as_deref(), Some("hello"));
+        assert_eq!(matched.explicit_attrs, 2);
+        assert_eq!(
+            matched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("b".into(), AttrValue::Str("alpha".into())),
+                ("message".into(), AttrValue::Str("hello".into())),
+                ("renamed_c".into(), AttrValue::Str("gamma".into())),
+            ])
+        );
+        let unmatched = parser.parse("beta gamma world", 0, 0).unwrap();
+        assert_eq!(unmatched.explicit_attrs, 1);
+        assert_eq!(
+            unmatched.attributes.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("message".into(), AttrValue::Str("world".into())),
+                ("renamed_c".into(), AttrValue::Str("gamma".into())),
+            ])
+        );
+    }
+
+    /// Scenario: Timestamp, severity, or batch attribute budget fails after body extraction.
+    /// Guarantees: `parse_with` does not stage body bytes for failed rows.
+    #[test]
+    fn failed_mapping_does_not_intern_body() {
+        struct CountingInterner {
+            interned: usize,
+            reject_attrs: bool,
+        }
+
+        impl AttrInterner for CountingInterner {
+            type Str = String;
+            type Bytes = Vec<u8>;
+
+            fn intern_str(&mut self, value: &str) -> String {
+                self.interned += 1;
+                value.to_owned()
+            }
+
+            fn intern_bytes(&mut self, value: &[u8]) -> Vec<u8> {
+                self.interned += 1;
+                value.to_vec()
+            }
+
+            fn fits_entries(&self, _capacity: usize, _is_empty: bool) -> bool {
+                !self.reject_attrs
+            }
+        }
+
+        let parser = Parser::new(serde_json::from_value(parser_config("json")).unwrap()).unwrap();
+        for input in [
+            r#"{"message":"drop-me-ts","ts":"bad","sev":"INFO"}"#,
+            r#"{"message":"drop-me-sev","ts":"1970-01-01T00:00:02Z","sev":"UNKNOWN"}"#,
+        ] {
+            let mut staged_body = 0usize;
+            let mut interner = CountingInterner {
+                interned: 0,
+                reject_attrs: false,
+            };
+            assert!(
+                parser
+                    .parse_with(
+                        input,
+                        Some((0, 0)),
+                        |extracted, _| {
+                            staged_body += 1;
+                            Ok(extracted.as_str(input).to_owned())
+                        },
+                        |_| true,
+                        &mut interner,
+                    )
+                    .is_err()
+            );
+            assert_eq!(staged_body + interner.interned, 0, "{input}");
+        }
+
+        let mut cfg = parser_config("json");
+        cfg["attributes"] = serde_json::json!({"unpack_all": true});
+        let attr_parser = Parser::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let input = r#"{"message":"drop-me-limit\nescaped","ts":"1970-01-01T00:00:02Z","sev":"INFO","k":"v"}"#;
+        let mut staged_body = 0usize;
+        let mut interner = CountingInterner {
+            interned: 0,
+            reject_attrs: true,
+        };
+        assert_eq!(
+            attr_parser
+                .parse_with(
+                    input,
+                    Some((0, 0)),
+                    |extracted, _| {
+                        staged_body += 1;
+                        Ok(extracted.as_str(input).to_owned())
+                    },
+                    |_| true,
+                    &mut interner,
+                )
+                .unwrap_err(),
+            DataError::Limit
+        );
+        assert_eq!(
+            staged_body, 0,
+            "body must not be staged when attrs exceed limit"
+        );
     }
 }
