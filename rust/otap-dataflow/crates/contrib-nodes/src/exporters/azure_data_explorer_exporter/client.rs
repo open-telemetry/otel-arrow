@@ -267,14 +267,14 @@ impl AzureDataExplorerClient {
                     ),
                 )
                 .await
-                .map_err(|_| {
+                .unwrap_or_else(|_| {
                     self.metrics
                         .borrow_mut()
                         .record_http_response(HttpResponse::NetworkError);
-                    Error::OperationTimeout {
+                    Err(Error::OperationTimeout {
                         timeout: self.timeout,
-                    }
-                })?;
+                    })
+                });
                 match result {
                     Ok(duration) => Ok(duration),
                     Err(error) => Err(attempt_metrics.error(error.error_type(), error)),
@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     /// Scenario: an ADX request remains in flight until the operation deadline.
-    /// Guarantees: the timed-out physical attempt records one failed attempt and one network-error response.
+    /// Guarantees: the timed-out physical attempt records one `failure` / `timeout` attempt and one network-error response.
     #[tokio::test]
     async fn request_deadline_records_http_response_outcome() {
         otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
@@ -1152,6 +1152,11 @@ mod tests {
             attempted_metric(&snapshots, Outcome::Failure, "messages"),
             1
         );
+        assert!(snapshots.iter().any(|snapshot| {
+            snapshot.descriptor().name == "exporter.attempted"
+                && snapshot.measurement_attribute_value("outcome") == Some("failure")
+                && snapshot.measurement_attribute_value("error.type") == Some("timeout")
+        }));
         assert_eq!(http_response_metric(&snapshots, "network_error"), 1);
     }
 

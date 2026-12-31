@@ -500,7 +500,12 @@ impl SyslogCefExporter {
             NackMsg::new_permanent_with_cause(reason, pdata, NackCause::Refused)
         } else {
             self.transports.reset();
-            let failed = attempt.error(ErrorType::Transport, error);
+            let error_type = if error.kind() == io::ErrorKind::TimedOut {
+                ErrorType::Timeout
+            } else {
+                ErrorType::Transport
+            };
+            let failed = attempt.error(error_type, error);
             _ = self
                 .metrics
                 .boundary

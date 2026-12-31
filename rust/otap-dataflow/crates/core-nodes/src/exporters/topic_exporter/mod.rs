@@ -271,15 +271,14 @@ impl TopicExporter {
         attempt.set_item_count_with(|| original.num_items() as u64);
         let data = delivery.with_payload(original);
         let reason = error.to_string();
+        let error_type = codec_error_type(error.operation_cause());
         let failure = match error.operation_cause() {
             CodecError::InvalidInput { .. } => attempt.error(
-                ErrorType::Decoding,
+                error_type,
                 NackMsg::new_permanent_with_cause(reason, data, NackCause::Refused),
             ),
-            CodecError::ServiceBusy => {
-                attempt.error(ErrorType::Unavailable, NackMsg::new(reason, data))
-            }
-            _ => attempt.failed(NackMsg::new_permanent(reason, data)),
+            CodecError::ServiceBusy => attempt.error(error_type, NackMsg::new(reason, data)),
+            _ => attempt.error(error_type, NackMsg::new_permanent(reason, data)),
         };
         metrics
             .boundary
@@ -370,6 +369,26 @@ impl TopicExporter {
             Ok(Ok(admission)) => AdmissionStep::Complete(Ok(admission)),
             Err(error) => AdmissionStep::Complete(Err(TopicAttemptError::Runtime(error))),
         }
+    }
+}
+
+/// Classifies a codec failure that prevented publishing with the shared
+/// `error.type` taxonomy.
+fn codec_error_type(error: &CodecError) -> ErrorType {
+    match error {
+        CodecError::InvalidInput { .. } => ErrorType::Decoding,
+        CodecError::ServiceBusy => ErrorType::Unavailable,
+        CodecError::Configuration { .. }
+        | CodecError::Registry(_)
+        | CodecError::UnsupportedCodecOperation { .. }
+        | CodecError::Unsupported { .. } => ErrorType::Configuration,
+        CodecError::EncodedSizeLimitExceeded { .. } => ErrorType::Encoding,
+        CodecError::InvalidConstruction { .. }
+        | CodecError::InvalidBatch { .. }
+        | CodecError::SignalChanged { .. }
+        | CodecError::ServicePoisoned => ErrorType::Internal,
+        // The codec's own failure is opaque.
+        CodecError::Operation { .. } => ErrorType::Other,
     }
 }
 
@@ -1453,5 +1472,27 @@ mod tests {
                 .expect("exporter task should join");
             assert!(exporter_result.is_ok(), "exporter should stop cleanly");
         });
+    }
+
+    /// Scenario: topic publication fails while decoding the payload for a codec
+    /// cause other than malformed input or a busy codec service.
+    /// Guarantees: each codec failure records a shared `error.type`, so failed
+    /// topic attempts are never left unclassified.
+    #[test]
+    fn codec_failures_map_to_shared_error_types() {
+        use super::{CodecError, ErrorType, codec_error_type};
+        let cases = [
+            (CodecError::configuration("bad"), ErrorType::Configuration),
+            (CodecError::invalid_batch("bad"), ErrorType::Internal),
+            (CodecError::ServicePoisoned, ErrorType::Internal),
+            (CodecError::ServiceBusy, ErrorType::Unavailable),
+            (
+                CodecError::invalid_input(std::io::Error::other("bad")),
+                ErrorType::Decoding,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(codec_error_type(&error), expected, "{error}");
+        }
     }
 }

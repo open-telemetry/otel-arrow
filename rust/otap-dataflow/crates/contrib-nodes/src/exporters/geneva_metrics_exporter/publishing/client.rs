@@ -114,11 +114,11 @@ impl PublishError {
     /// Classifies this error with the shared `error.type` taxonomy.
     pub(crate) fn error_type(&self) -> ErrorType {
         match self {
-            // Missing credentials are an authentication problem regardless of
-            // where they were detected.
-            Self::SourceTokenUnavailable => ErrorType::Authentication,
-            // The cached token cannot be used to build a request header.
-            Self::InvalidPublicationToken => ErrorType::Internal,
+            // Missing or unusable credentials are authentication problems
+            // regardless of where they were detected.
+            Self::SourceTokenUnavailable | Self::InvalidPublicationToken => {
+                ErrorType::Authentication
+            }
             Self::DeadlineExceeded => ErrorType::Timeout,
             Self::Request(error) | Self::TokenExchangeRequest(error) => {
                 if error.is_timeout() {
@@ -541,13 +541,12 @@ mod tests {
     /// Scenario: publication fails locally before any destination response
     /// (no source token, an unusable token, an invalid endpoint, or an oversized
     /// token-exchange response).
-    /// Guarantees: a missing source token is an `authentication` refusal that
-    /// stays retryable, so its Nack is unchanged; the other local errors are
+    /// Guarantees: missing or unusable tokens are `authentication` refusals that
+    /// stay retryable, so their Nacks are unchanged; the other local errors are
     /// shared `failure`s that `is_refusal()` never marks as refusals.
     #[test]
     fn local_publish_errors_keep_their_nack_classification() {
         for (error, expected) in [
-            (PublishError::InvalidPublicationToken, ErrorType::Internal),
             (
                 PublishError::InvalidPublicationEndpoint("bad".to_owned()),
                 ErrorType::Configuration,
@@ -561,9 +560,13 @@ mod tests {
             assert_eq!(error.error_type().outcome(), Outcome::Failure, "{error}");
             assert!(!error.is_refusal(), "{error}");
         }
-        let missing = PublishError::SourceTokenUnavailable;
-        assert_eq!(missing.error_type(), ErrorType::Authentication);
-        assert!(missing.is_refusal());
-        assert!(missing.is_retryable(), "the Nack stays retryable");
+        for credential in [
+            PublishError::SourceTokenUnavailable,
+            PublishError::InvalidPublicationToken,
+        ] {
+            assert_eq!(credential.error_type(), ErrorType::Authentication);
+            assert!(credential.is_refusal(), "{credential}");
+            assert!(credential.is_retryable(), "the Nack stays retryable");
+        }
     }
 }
