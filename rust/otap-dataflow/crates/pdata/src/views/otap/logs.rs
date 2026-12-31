@@ -13,8 +13,10 @@ use arrow::array::{Array, RecordBatch, UInt16Array};
 #[cfg(test)]
 use arrow::array::{TimestampNanosecondArray, UInt32Array};
 
+use crate::DecodedOtapArrowRecords;
 use crate::arrays::NullableArrayAccessor;
 use crate::error::Error;
+#[cfg(test)]
 use crate::otap::OtapArrowRecords;
 use crate::otlp::attributes::{Attribute16Arrays, AttributeValueType};
 use crate::otlp::common::{ResourceArrays, ScopeArrays};
@@ -89,7 +91,7 @@ pub struct OtapLogsView<'a> {
 impl<'a> OtapLogsView<'a> {
     /// Create a new OTAP logs view from Arrow RecordBatches
     #[inline]
-    pub(crate) fn new(
+    fn new(
         logs_batch: Option<&'a RecordBatch>,
         resource_attrs: Option<&'a RecordBatch>,
         scope_attrs: Option<&'a RecordBatch>,
@@ -149,10 +151,11 @@ impl<'a> OtapLogsView<'a> {
     }
 }
 
-impl<'a> TryFrom<&'a OtapArrowRecords> for OtapLogsView<'a> {
+impl<'a> TryFrom<&'a DecodedOtapArrowRecords<'_>> for OtapLogsView<'a> {
     type Error = Error;
 
-    fn try_from(records: &'a OtapArrowRecords) -> Result<Self, Self::Error> {
+    fn try_from(records: &'a DecodedOtapArrowRecords<'_>) -> Result<Self, Self::Error> {
+        let records = records.as_ref();
         let logs_batch = records.get(ArrowPayloadType::Logs);
 
         let resource_attrs = records.get(ArrowPayloadType::ResourceAttrs);
@@ -1101,7 +1104,9 @@ mod tests {
             .unwrap();
 
         // Test TryFrom implementation
-        let logs_view = OtapLogsView::try_from(&otap_records)
+        let view_records =
+            DecodedOtapArrowRecords::try_from(&otap_records).expect("decode OTAP IDs");
+        let logs_view = OtapLogsView::try_from(&view_records)
             .expect("Should build logs view from OtapArrowRecords");
 
         // Verify the view is usable by counting logs
@@ -1115,6 +1120,108 @@ mod tests {
         }
 
         assert_eq!(log_count, 3, "Expected 3 logs through view");
+    }
+
+    /// Scenario: Each of three resources has three scopes with one distinct log each.
+    /// Guarantees: Transport decoding preserves all resource boundaries and one log per scope.
+    #[test]
+    fn transport_encoded_logs_preserve_resource_and_scope_groups() {
+        use crate::proto::opentelemetry::logs::v1::{LogsData, ResourceLogs, ScopeLogs};
+        let input = LogsData {
+            resource_logs: (0..3)
+                .map(|r| ResourceLogs {
+                    scope_logs: (0..3)
+                        .map(|s| ScopeLogs {
+                            log_records: vec![LogRecord {
+                                event_name: format!("{r}.{s}"),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let mut encoded = crate::encode::encode_logs_otap_batch(&input).unwrap();
+        encoded.encode_transport_optimized().unwrap();
+        let decoded = DecodedOtapArrowRecords::try_from(&encoded).unwrap();
+        let view = OtapLogsView::try_from(&decoded).unwrap();
+        let mut groups = Vec::new();
+        for resource in view.resources() {
+            let mut events = Vec::new();
+            for scope in resource.scopes() {
+                let mut logs = scope.log_records();
+                events.push(
+                    String::from_utf8(logs.next().unwrap().event_name().unwrap().to_vec()).unwrap(),
+                );
+                assert!(logs.next().is_none());
+            }
+            events.sort();
+            groups.push(events);
+        }
+        groups.sort();
+        assert_eq!(
+            groups,
+            [
+                ["0.0", "0.1", "0.2"],
+                ["1.0", "1.1", "1.2"],
+                ["2.0", "2.1", "2.2"]
+            ]
+        );
+    }
+
+    /// Scenario: A logs view reads a batch whose IDs were encoded for transport.
+    /// Guarantees: Each log retains its own order.id attribute.
+    #[test]
+    fn test_transport_encoded_logs_preserve_log_attributes() {
+        let mut encoded = to_otap_logs(
+            [("accepted", 10), ("declined", 11), ("retried", 12)]
+                .into_iter()
+                .map(|(event, order_id)| {
+                    LogRecord::build()
+                        .event_name(event)
+                        .attributes(vec![KeyValue::new("order.id", AnyValue::new_int(order_id))])
+                        .finish()
+                })
+                .collect(),
+        );
+        encoded.encode_transport_optimized().unwrap();
+
+        let read_attributes = |records: &OtapArrowRecords| {
+            let view_records = DecodedOtapArrowRecords::try_from(records).expect("decode OTAP IDs");
+            let view = OtapLogsView::try_from(&view_records).expect("build logs view");
+            let mut observed = Vec::new();
+            for resource in view.resources() {
+                for scope in resource.scopes() {
+                    for log in scope.log_records() {
+                        let event = log.event_name().expect("event name").to_vec();
+                        let order_ids: Vec<_> = log
+                            .attributes()
+                            .filter(|attr| attr.key() == b"order.id")
+                            .map(|attr| attr.value().unwrap().as_int64().unwrap())
+                            .collect();
+                        observed.push((event, order_ids));
+                    }
+                }
+            }
+            observed.sort();
+            observed
+        };
+
+        let expected = vec![
+            (b"accepted".to_vec(), vec![10]),
+            (b"declined".to_vec(), vec![11]),
+            (b"retried".to_vec(), vec![12]),
+        ];
+        let mut decoded = encoded.clone();
+        decoded.decode_transport_optimized_ids().unwrap();
+        assert_eq!(read_attributes(&decoded), expected, "decoded control");
+        assert_eq!(
+            read_attributes(&encoded),
+            expected,
+            "transport-encoded logs"
+        );
     }
 
     /// Scenario: A log record whose body is a KeyValueList, encoded through the real OTAP path.
@@ -1135,7 +1242,8 @@ mod tests {
             ..Default::default()
         };
         let otap = to_otap_logs(vec![log]);
-        let view = OtapLogsView::try_from(&otap).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&otap).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
 
         let mut checked = 0;
         for resource_logs in view.resources() {
@@ -1175,7 +1283,8 @@ mod tests {
             ..Default::default()
         };
         let otap = to_otap_logs(vec![log]);
-        let view = OtapLogsView::try_from(&otap).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&otap).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
 
         let mut checked = 0;
         for resource_logs in view.resources() {
@@ -1269,7 +1378,8 @@ mod tests {
             from_record_messages::<Logs>(record_messages).expect("rebuild OTAP logs"),
         );
 
-        let view = OtapLogsView::try_from(&decoded).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&decoded).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
         let mut map_count = 0;
         let mut array_count = 0;
         for resource in view.resources() {
@@ -1342,8 +1452,10 @@ mod tests {
         // valid view that iterates over 0 resources/scopes/records.
         let otap_records = OtapArrowRecords::Logs(Default::default());
 
+        let view_records =
+            DecodedOtapArrowRecords::try_from(&otap_records).expect("decode OTAP IDs");
         let logs_view =
-            OtapLogsView::try_from(&otap_records).expect("missing root should yield an empty view");
+            OtapLogsView::try_from(&view_records).expect("missing root should yield an empty view");
 
         assert!(
             logs_view.columns.is_none(),
@@ -1830,7 +1942,8 @@ mod tests {
             ..Default::default()
         };
         let otap = to_otap_logs(vec![log]);
-        let view = OtapLogsView::try_from(&otap).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&otap).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
 
         let mut checked = 0;
         for resource_logs in view.resources() {

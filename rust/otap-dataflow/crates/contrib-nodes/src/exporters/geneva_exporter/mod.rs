@@ -49,12 +49,13 @@ use otel_arrow_dfe_engine::message::{ExporterInbox, Message};
 use otel_arrow_dfe_engine::node::NodeId;
 use otel_arrow_dfe_engine::terminal_state::TerminalState;
 
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::views::otap::OtapLogsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::logs::RawLogsData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_codec::{EncodePolicy, EncodingPlan, OtapPayload, PdataEncoding};
 use serde::{Deserialize, Deserializer};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1538,24 +1539,24 @@ impl GenevaExporter {
                     GenevaExportError::failed(error.to_string())
                 })?;
             match otap_records {
-                mut otap_records @ OtapArrowRecords::Logs(_) => {
+                otap_records @ OtapArrowRecords::Logs(_) => {
                     otel_info!(
                         "geneva_exporter.upload",
                         message = "Uploading log batches to Geneva using OTAP record views"
                     );
 
-                    otap_records.decode_transport_optimized_ids().map_err(|e| {
+                    let decode_error = |e| {
                         self.metrics.record_failure(
                             SignalType::Logs,
                             GenevaExporterErrorType::TransportDecoding,
                         );
                         GenevaExportError::failed(format!(
-                            "Failed to decode OTAP transport-optimized log IDs: {}",
-                            e
+                            "Failed to decode OTAP transport-optimized log IDs: {e}"
                         ))
-                    })?;
-
-                    let logs_view = OtapLogsView::try_from(&otap_records).map_err(|e| {
+                    };
+                    let decoded = DecodedOtapArrowRecords::try_from(Cow::Owned(otap_records))
+                        .map_err(decode_error)?;
+                    let logs_view = OtapLogsView::try_from(&decoded).map_err(|e| {
                         self.metrics
                             .record_failure(SignalType::Logs, GenevaExporterErrorType::Conversion);
                         GenevaExportError::failed(format!("Failed to build OTAP logs view: {}", e))
@@ -2335,7 +2336,8 @@ mod tests {
         records
             .set(ArrowPayloadType::Logs, create_test_logs_batch())
             .expect("logs batch");
-        let view = OtapLogsView::try_from(&records).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
         let batches = client
             .encode_and_compress_logs(&view)
             .expect("encoded logs");
@@ -2725,11 +2727,9 @@ mod tests {
             .set(ArrowPayloadType::Logs, logs_batch)
             .expect("set logs batch");
 
-        // This is what the Geneva exporter does internally after transport decode.
-        otap_records
-            .decode_transport_optimized_ids()
-            .expect("decode transport IDs");
-        let logs_view = OtapLogsView::try_from(&otap_records)
+        let view_records =
+            DecodedOtapArrowRecords::try_from(Cow::Owned(otap_records)).expect("decode OTAP IDs");
+        let logs_view = OtapLogsView::try_from(&view_records)
             .expect("Geneva exporter should create view from OTAP records");
 
         // Verify the view can be used (basic sanity check)
@@ -3134,7 +3134,8 @@ mod tests {
         records
             .set(ArrowPayloadType::Logs, create_test_logs_batch())
             .expect("logs batch");
-        let view = OtapLogsView::try_from(&records).expect("logs view");
+        let view_records = DecodedOtapArrowRecords::try_from(&records).expect("decode OTAP IDs");
+        let view = OtapLogsView::try_from(&view_records).expect("logs view");
         let batches = client
             .encode_and_compress_logs(&view)
             .expect("encoded logs");

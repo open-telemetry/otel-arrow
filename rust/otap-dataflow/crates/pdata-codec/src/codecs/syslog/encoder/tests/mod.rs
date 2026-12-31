@@ -402,7 +402,8 @@ fn syslog_encoder_borrows_fields_and_formats_integers() {
         integer("spt", 0),
     ]);
     let batch = records(vec![input], vec![]);
-    let view = OtapLogsView::try_from(&batch).unwrap();
+    let view_records = DecodedOtapArrowRecords::try_from(&batch).expect("decode OTAP IDs");
+    let view = OtapLogsView::try_from(&view_records).unwrap();
     let resource = view.resources().next().unwrap();
     let scope = resource.scopes().next().unwrap();
     let log = scope.log_records().next().unwrap();
@@ -1342,8 +1343,8 @@ fn syslog_encoder_maps_native_fields_and_decodes() {
     let mut payload: OtapPayload = plan.codec().admit(SignalType::Logs, bytes).unwrap().into();
     assert_eq!(payload.num_items(), 1);
     let mut decoded = payload.try_into_otap(&codecs).unwrap();
-    decoded.decode_transport_optimized_ids().unwrap();
-    let view = OtapLogsView::try_from(&decoded).unwrap();
+    let view_records = DecodedOtapArrowRecords::try_from(&mut decoded).expect("decode OTAP IDs");
+    let view = OtapLogsView::try_from(&view_records).unwrap();
     let resource = view.resources().next().unwrap();
     let scope = resource.scopes().next().unwrap();
     let log = scope.log_records().next().unwrap();

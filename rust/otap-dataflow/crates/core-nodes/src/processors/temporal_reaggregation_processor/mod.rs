@@ -40,9 +40,9 @@ use otel_arrow_dfe_otap::OTAP_PROCESSOR_FACTORIES;
 use otel_arrow_dfe_otap::accessory::slots::{Key as SlotKey, State as SlotState};
 use otel_arrow_dfe_otap::pdata::{Context, OtapPdata, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata::OtapPayloadHelpers;
-use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::views::otap::OtapMetricsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
+use otel_arrow_dfe_pdata::{DecodedOtapArrowRecords, OtapArrowRecords};
 use otel_arrow_dfe_pdata_codec::{AcceptedEncodings, OtapPayload, PdataEncoding, PdataView};
 use otel_arrow_dfe_pdata_views::views::common::InstrumentationScopeView;
 use otel_arrow_dfe_pdata_views::views::metrics::{
@@ -73,6 +73,9 @@ use self::telemetry::{
 /// Errors that can occur during view processing.
 #[derive(thiserror::Error, Debug)]
 enum ProcessingError {
+    #[error("Failed to create view: {0}")]
+    ViewCreation(#[from] otel_arrow_dfe_pdata::error::Error),
+
     #[error("Engine: {source:?}")]
     Engine {
         #[source]
@@ -650,6 +653,16 @@ impl TemporalReaggregationProcessor {
         }
     }
 
+    async fn process_native(
+        &mut self,
+        effect_handler: &mut local::EffectHandler<OtapPdata>,
+        records: std::borrow::Cow<'_, OtapArrowRecords>,
+    ) -> Result<AggregationResult, ProcessingError> {
+        let decoded = DecodedOtapArrowRecords::try_from(records)?;
+        let view = OtapMetricsView::try_from(&decoded)?;
+        self.process_view(effect_handler, &view).await
+    }
+
     /// Parse and process a metrics pdata payload.
     ///
     /// # Returns
@@ -679,20 +692,7 @@ impl TemporalReaggregationProcessor {
             }
         };
         let result = match view {
-            PdataView::Native(records) => match OtapMetricsView::try_from(records.as_ref()) {
-                Ok(view) => self.process_view(effect_handler, &view).await,
-                Err(e) => {
-                    otel_warn!(telemetry::VIEW_CREATION_FAILED_EVENT, error = %e);
-                    // local failure, not a downstream refusal
-                    self.metrics.record_failure(ErrorType::ViewCreation);
-                    let msg = format!("Failed to create view: {:#}", e);
-                    effect_handler
-                        .notify_nack(NackMsg::new_permanent(msg, pdata))
-                        .await?;
-
-                    return Ok(());
-                }
-            },
+            PdataView::Native(records) => self.process_native(effect_handler, records).await,
             PdataView::Encoded(view) => {
                 let view = RawMetricsData::new(view.bytes());
                 self.process_view(effect_handler, &view).await
@@ -807,6 +807,16 @@ impl TemporalReaggregationProcessor {
             Err(proc_err) => match proc_err {
                 // Engine errors are fatal, we propagate those up the stack
                 ProcessingError::Engine { source } => Err(source),
+
+                ProcessingError::ViewCreation(error) => {
+                    otel_warn!(telemetry::VIEW_CREATION_FAILED_EVENT, error = %error);
+                    self.metrics.record_failure(ErrorType::ViewCreation);
+                    let msg = format!("Failed to create view: {error:#}");
+                    effect_handler
+                        .notify_nack(NackMsg::new_permanent(msg, pdata))
+                        .await?;
+                    Ok(())
+                }
 
                 // Classic "bad data" case: even after flushing the current batch
                 // and retrying, the input is still too large to aggregate.
