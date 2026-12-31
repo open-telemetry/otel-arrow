@@ -375,6 +375,20 @@ pub fn project_number_points_with_masks(
         if dp_mask.is_some_and(|m| !m.is_valid(row) || !m.value(row)) {
             continue;
         }
+        let val = if want_value {
+            if let Some(d) = dbl_col.filter(|c| c.is_valid(row)) {
+                Some((1u8, d.value(row).to_bits()))
+            } else if let Some(v) = int_col.filter(|c| c.is_valid(row)) {
+                Some((0u8, v.value(row) as u64))
+            } else {
+                // Skip rows with no recorded numeric value (such as OTLP
+                // NO_RECORDED_VALUE staleness markers) so operators do not see a
+                // fabricated zero value.
+                continue;
+            }
+        } else {
+            None
+        };
 
         row_indices.push(row as u32);
         if want_hash {
@@ -398,15 +412,7 @@ pub fn project_number_points_with_masks(
                 .map_or(0, |c| c.value(row));
             start_time_unix_nano.push(s);
         }
-        if want_value {
-            let (kind, bits) = if let Some(d) = dbl_col.filter(|c| c.is_valid(row)) {
-                (1u8, d.value(row).to_bits())
-            } else {
-                let v = int_col
-                    .filter(|c| c.is_valid(row))
-                    .map_or(0i64, |c| c.value(row));
-                (0u8, v as u64)
-            };
+        if let Some((kind, bits)) = val {
             value_kind.push(kind);
             value_bits.push(bits);
         }
@@ -1428,5 +1434,40 @@ mod tests {
         let out_all = mutate_number_points(all_batch, &plan, &mut pool).expect("full prune");
         assert!(out_all.get(ArrowPayloadType::UnivariateMetrics).is_none());
         assert!(out_all.get(ArrowPayloadType::MetricAttrs).is_none());
+    }
+
+    /// Scenario: A `NumberDataPoints` batch contains one row with a valid integer value and one
+    /// row with null numeric values (matching an OTLP `NO_RECORDED_VALUE` staleness marker).
+    /// Guarantees: `project_number_points_with_masks` skips the null-value row instead of
+    /// projecting a fabricated `int = 0`.
+    #[test]
+    fn project_skips_rows_without_recorded_numeric_value() {
+        let mut records = make_two_dp_batch();
+        let dp_rb = records
+            .get(ArrowPayloadType::NumberDataPoints)
+            .expect("dp")
+            .clone();
+        let schema = dp_rb.schema();
+        let int_idx = schema.index_of(consts::INT_VALUE).expect("int_value");
+        let nullable_ints = Int64Array::from(vec![None, Some(25)]);
+        let mut cols = dp_rb.columns().to_vec();
+        cols[int_idx] = Arc::new(nullable_ints);
+        let updated = RecordBatch::try_new(schema, cols).expect("updated dp");
+        records
+            .set(ArrowPayloadType::NumberDataPoints, updated)
+            .expect("set dp");
+
+        let mut scratch = NumberPointScratch::default();
+        let slice = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH | NumberPointFields::VALUE,
+            &mut scratch,
+        )
+        .expect("project");
+        assert_eq!(slice.row_indices, vec![1]);
+        assert_eq!(slice.value_kind, vec![0]);
+        assert_eq!(slice.value_bits, vec![25]);
     }
 }
