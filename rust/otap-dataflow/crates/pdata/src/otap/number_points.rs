@@ -755,15 +755,19 @@ pub fn mutate_number_points(
             Vec::new()
         };
 
+        let mut seen_rows = if n_edits > 1 {
+            vec![0u64; num_rows.div_ceil(64)]
+        } else {
+            Vec::new()
+        };
+
         let mut new_starts: Option<(Vec<i64>, Vec<bool>)> =
-            plan.start_time_unix_nano.as_ref().map(|_| {
-                if let Some(sc) = old_start {
+            plan.start_time_unix_nano.as_ref().and_then(|_| {
+                old_start.map(|sc| {
                     let vals = sc.values().to_vec();
                     let valid = (0..num_rows).map(|r| sc.is_valid(r)).collect();
                     (vals, valid)
-                } else {
-                    (vec![0i64; num_rows], vec![false; num_rows])
-                }
+                })
             });
         let mut new_ints: Option<(Vec<i64>, Vec<bool>)> = plan.value_bits.as_ref().and_then(|_| {
             old_int.map(|c| {
@@ -787,6 +791,15 @@ pub fn mutate_number_points(
                     error: format!("row index {row} out of bounds ({num_rows})"),
                 });
             }
+            if !seen_rows.is_empty() {
+                let (word, bit) = (row / 64, 1u64 << (row % 64));
+                if (seen_rows[word] & bit) != 0 {
+                    return Err(PdataError::Format {
+                        error: format!("duplicate row index {row} in NumberPointMutation"),
+                    });
+                }
+                seen_rows[word] |= bit;
+            }
             if let Some(ref keep) = plan.keep
                 && !keep[i]
             {
@@ -795,14 +808,20 @@ pub fn mutate_number_points(
                 }
                 continue;
             }
-            if let (Some((vals, valid)), Some(src)) = (&mut new_starts, &plan.start_time_unix_nano)
-            {
+            if let Some(src) = &plan.start_time_unix_nano {
                 let is_valid = plan
                     .start_time_unix_nano_valid
                     .as_ref()
                     .is_none_or(|v| v[i]);
-                valid[row] = is_valid;
-                vals[row] = if is_valid { src[i] } else { 0 };
+                if is_valid {
+                    let (vals, valid) = new_starts
+                        .get_or_insert_with(|| (vec![0i64; num_rows], vec![false; num_rows]));
+                    valid[row] = true;
+                    vals[row] = src[i];
+                } else if let Some((vals, valid)) = &mut new_starts {
+                    valid[row] = false;
+                    vals[row] = 0;
+                }
             }
             if let (Some(vk), Some(vb)) = (&plan.value_kind, &plan.value_bits) {
                 let is_valid = plan.value_valid.as_ref().is_none_or(|v| v[i]);
@@ -2151,6 +2170,64 @@ mod tests {
         ));
         assert_eq!(records, missing_dp_orig);
         assert!(!all_number_point_ids_plain(&records));
+    }
+
+    /// Scenario: `mutate_number_points` receives duplicate `row_indices` and also runs
+    /// dropped/invalid `start_time_unix_nano` edits against a batch lacking that column.
+    /// Guarantees: Duplicate row indices return `PdataError::Format` leaving `records` untouched,
+    /// and absent `start_time_unix_nano` columns are not synthesized when no kept row writes a
+    /// valid start timestamp.
+    #[test]
+    fn mutate_rejects_duplicate_row_indices_and_avoids_all_null_start_synthesis() {
+        let mut records = make_two_dp_batch();
+        ensure_plain_number_point_ids(&mut records).expect("plain");
+        let orig_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        let mut kept_fields = Vec::new();
+        let mut kept_cols = Vec::new();
+        for (i, f) in orig_dp.schema().fields().iter().enumerate() {
+            if f.name() != consts::START_TIME_UNIX_NANO {
+                kept_fields.push(Arc::clone(f));
+                kept_cols.push(Arc::clone(orig_dp.column(i)));
+            }
+        }
+        records
+            .set(
+                ArrowPayloadType::NumberDataPoints,
+                RecordBatch::try_new(Arc::new(Schema::new(kept_fields)), kept_cols).expect("dp"),
+            )
+            .expect("set dp");
+
+        let mut pool = IdBitmapPool::new();
+        let orig = records.clone();
+        let dup_plan = NumberPointMutation {
+            row_indices: vec![0, 0],
+            keep: Some(vec![false, true]),
+            value_kind: Some(vec![0, 1]),
+            value_bits: Some(vec![0, 3.5f64.to_bits()]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            mutate_number_points(&mut records, &dup_plan, &mut pool),
+            Err(PdataError::Format { .. })
+        ));
+        assert_eq!(records, orig);
+
+        // Dropping row 0 and writing invalid start_time on row 1 must not synthesize the column.
+        let no_start_plan = NumberPointMutation {
+            row_indices: vec![0, 1],
+            keep: Some(vec![false, true]),
+            start_time_unix_nano: Some(vec![123, 456]),
+            start_time_unix_nano_valid: Some(vec![true, false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &no_start_plan, &mut pool).expect("mutate");
+        let out_dp = records.get(ArrowPayloadType::NumberDataPoints).expect("dp");
+        assert_eq!(out_dp.num_rows(), 1);
+        assert!(
+            out_dp
+                .column_by_name(consts::START_TIME_UNIX_NANO)
+                .is_none()
+        );
     }
 
     /// Scenario: A transport-encoded batch includes a 0-row `NumberDpExemplars` table without
