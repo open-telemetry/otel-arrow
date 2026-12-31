@@ -8241,6 +8241,7 @@ dependencies = [
  "criterion",
  "datafusion",
  "dhat",
+ "hashbrown 0.17.2",
  "hex",
  "itertools 0.16.0",
  "libtest-mimic",
@@ -8269,6 +8270,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-prost",
+ "xxhash-rust",
 ]
 
 [[package]]
