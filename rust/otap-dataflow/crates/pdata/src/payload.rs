@@ -277,6 +277,7 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
                 let mut data_position = 0;
 
                 let mut data_count = 0;
+                let mut last_data_field = None;
 
                 while let Some((field, wire_type, data_bytes)) =
                     next_field(metrics_bytes, &mut data_position)?
@@ -285,8 +286,13 @@ fn count_metrics_data_points(bytes: &[u8]) -> Result<usize, Error> {
                         continue;
                     }
 
-                    // Reset count for each found `oneof` message (under the `data` field) to keep the last one only
-                    data_count = 0;
+                    // A different oneof member replaces the previous metric type
+                    // (protobuf last-one-wins). Repeating the same member merges
+                    // nested messages, so keep accumulating those data points.
+                    if last_data_field != Some(field) {
+                        data_count = 0;
+                        last_data_field = Some(field);
+                    }
                     let mut data_point_position = 0;
 
                     while let Some((field, wire_type, _data_point_bytes)) =
@@ -717,5 +723,40 @@ mod test {
             let parsed_bytes = OtlpProtoBytes::ExportMetricsRequest(proto.into_bytes());
             assert_eq!(parsed_bytes.num_items(), expected_num_items);
         }
+    }
+
+    /// Scenario: One Metric repeats its gauge field, and each occurrence carries one data point.
+    /// Guarantees: Byte-backed item counting matches a strict protobuf decode of the merged gauge.
+    #[test]
+    fn repeated_gauge_field_counts_merged_data_points() {
+        use crate::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
+        use crate::proto::opentelemetry::metrics::v1::metric::Data;
+
+        // Issue #4905: one metric named "temperature" with two gauge occurrences.
+        let bytes = Bytes::from(
+            hex::decode(concat!(
+                "0a3d123b12390a0b74656d7065726174757265",
+                "2a140a12190100000000000000310100000000000000",
+                "2a140a12190200000000000000310200000000000000",
+            ))
+            .expect("issue 4905 fixture is valid hex"),
+        );
+
+        let decoded = ExportMetricsServiceRequest::decode(bytes.clone())
+            .expect("strict protobuf decode of the fixture");
+        let decoded_points = decoded
+            .resource_metrics
+            .iter()
+            .flat_map(|resource| &resource.scope_metrics)
+            .flat_map(|scope| &scope.metrics)
+            .map(|metric| match &metric.data {
+                Some(Data::Gauge(gauge)) => gauge.data_points.len(),
+                other => panic!("expected a gauge metric, got {other:?}"),
+            })
+            .sum::<usize>();
+        assert_eq!(decoded_points, 2);
+
+        let otlp_bytes = OtlpProtoBytes::ExportMetricsRequest(bytes);
+        assert_eq!(otlp_bytes.num_items(), decoded_points);
     }
 }
