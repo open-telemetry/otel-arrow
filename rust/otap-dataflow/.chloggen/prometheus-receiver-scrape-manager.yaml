@@ -8,7 +8,7 @@ change_type: enhancement
 component: pipeline
 
 # A brief description of the change.  Surround your text with quotes ("") if it needs to start with a backtick (`).
-note: Adopt `prometheus-scrape-manager` 0.3.0 in `prometheus_receiver` for scrape scheduling, pooled buffers and decoders, and cooperative Arrow decoding.
+note: Enforce a 16 MiB scrape response limit, send X-Prometheus-Scrape-Timeout-Seconds, and decode large scrapes cooperatively in the Prometheus receiver.
 
 # Mandatory: One or more tracking issues related to the change. You can use the PR number here if no issue exists.
 issues: [3277]
@@ -19,4 +19,4 @@ issues: [3277]
 # section with the specific action consumers must take. Keep notes to 200
 # characters and subtext to 300 characters.
 subtext: |
-  Uses `ScrapeManager` with sequential cycle-tick scheduling, a 16 MiB default body cap, and `X-Prometheus-Scrape-Timeout-Seconds`. Keeps a thin `TargetFetcher` preserving OpenMetrics 2.0 and fallback warnings until upstream `ReqwestFetcher` supports them.
+  Reuses bounded response and decoder buffers, yields cooperatively during large payload decodes to keep the pipeline responsive, and preserves OpenMetrics 2.0 and Content-Type fallback handling.
