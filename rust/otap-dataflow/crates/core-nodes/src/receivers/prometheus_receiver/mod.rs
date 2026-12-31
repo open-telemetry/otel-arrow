@@ -14,7 +14,7 @@ otel_arrow_dfe_telemetry::otel_component_scope!(
 
 use async_trait::async_trait;
 use linkme::distributed_slice;
-use otel_arrow_dfe_channel::error::{RecvError, SendError};
+use otel_arrow_dfe_channel::error::SendError;
 use otel_arrow_dfe_config::node::NodeUserConfig;
 use otel_arrow_dfe_engine::MessageSourceLocalEffectHandlerExtension;
 use otel_arrow_dfe_engine::ReceiverFactory;
@@ -966,63 +966,6 @@ impl ArrowScrapeSink for ReceiverSink<'_> {
     }
 }
 
-async fn handle_control_msg(
-    msg: Result<NodeControlMsg<OtapPdata>, RecvError>,
-    effect_handler: &local::EffectHandler<OtapPdata>,
-    metrics: &mut Option<MetricSet<PrometheusReceiverMetrics>>,
-) -> ControlFlow<Result<TerminalState, Error>> {
-    match msg {
-        Ok(NodeControlMsg::CollectTelemetry {
-            mut metrics_reporter,
-        }) => {
-            if let Some(metrics) = metrics.as_mut() {
-                let _ = metrics_reporter.report(metrics);
-            }
-            ControlFlow::Continue(())
-        }
-        Ok(NodeControlMsg::DrainIngress { deadline, .. }) => {
-            otel_info!("prometheus_receiver.drain_ingress");
-            if let Err(err) = effect_handler.notify_receiver_drained().await {
-                return ControlFlow::Break(Err(err));
-            }
-            ControlFlow::Break(Ok(terminal_state(deadline, metrics)))
-        }
-        Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
-            otel_info!("prometheus_receiver.shutdown");
-            ControlFlow::Break(Ok(terminal_state(deadline, metrics)))
-        }
-        Err(err) => ControlFlow::Break(Err(Error::ChannelRecvError(err))),
-        Ok(_) => ControlFlow::Continue(()),
-    }
-}
-
-async fn poll_with_control<F, T>(
-    fut: F,
-    ctrl_msg_recv: &mut local::ControlChannel<OtapPdata>,
-    effect_handler: &local::EffectHandler<OtapPdata>,
-    metrics: &mut Option<MetricSet<PrometheusReceiverMetrics>>,
-) -> ControlFlow<Result<TerminalState, Error>, T>
-where
-    F: Future<Output = T>,
-{
-    let mut fut = std::pin::pin!(fut);
-    loop {
-        tokio::select! {
-            biased;
-
-            msg = ctrl_msg_recv.recv() => {
-                if let ControlFlow::Break(exit) =
-                    handle_control_msg(msg, effect_handler, metrics).await
-                {
-                    return ControlFlow::Break(exit);
-                }
-            }
-
-            output = &mut fut => return ControlFlow::Continue(output),
-        }
-    }
-}
-
 fn advance_next_due(next_due: Instant, now: Instant, interval: Duration) -> Instant {
     let elapsed = now.saturating_duration_since(next_due);
     let interval_nanos = interval.as_nanos().max(1);
@@ -1047,7 +990,7 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         let PrometheusReceiver {
             config,
             discovery,
-            mut metrics,
+            metrics,
         } = *self;
 
         let receiver_id = effect_handler.receiver_id();
@@ -1061,7 +1004,7 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         };
         let scrape_config = build_scrape_config(&config, manager_initial_delay);
         let state = Rc::new(RefCell::new(SharedReceiverState {
-            metrics: None,
+            metrics,
             attempts: HashMap::new(),
             admitted_scrapes: 0,
             drain_deadline: None,
@@ -1076,47 +1019,6 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                 source_detail: String::new(),
             })?;
 
-        // When `dns_sd_targets` are configured, wait `initial_delay` before running the first
-        // lookup and then hand `Duration::ZERO` to `ScrapeManager` so the first scrape starts
-        // immediately after resolution.
-        let initial_targets = if has_dns {
-            if !config.initial_delay.is_zero() {
-                let first_due = Instant::now()
-                    .checked_add(config.initial_delay)
-                    .unwrap_or_else(Instant::now);
-                if let ControlFlow::Break(exit) = poll_with_control(
-                    sleep_until(first_due),
-                    &mut ctrl_msg_recv,
-                    &effect_handler,
-                    &mut metrics,
-                )
-                .await
-                {
-                    return exit;
-                }
-            }
-            let urls = match poll_with_control(
-                discovery.resolve_targets(),
-                &mut ctrl_msg_recv,
-                &effect_handler,
-                &mut metrics,
-            )
-            .await
-            {
-                ControlFlow::Continue(urls) => urls,
-                ControlFlow::Break(exit) => return exit,
-            };
-            urls.into_iter().map(ScrapeTarget::new).collect()
-        } else {
-            discovery
-                .static_urls
-                .iter()
-                .cloned()
-                .map(ScrapeTarget::new)
-                .collect()
-        };
-        state.borrow_mut().metrics = metrics;
-
         // Subtract 1s from scraper creation time so the first scrape at `initial_delay = 0s`
         // strictly satisfies `start_time_unix_nano < time_unix_nano` on cumulative metrics.
         let start_timestamp_ns = current_timestamp_ms()
@@ -1129,28 +1031,55 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
             effect_handler: &effect_handler,
             state: Rc::clone(&state),
         };
-        let (scrape_ctrl, scrape_ctrl_rx) = ScrapeControl::channel();
         let scrape_interval = config.scrape_interval;
+        let initial_delay = config.initial_delay;
 
-        let mut run_fut = Box::pin(manager.run_arrow(initial_targets, scrape_ctrl_rx, &sink));
-        let mut dns_done = !has_dns;
-        let mut dns_fut = Box::pin(async {
-            let now = Instant::now();
-            let mut next_refresh = now.checked_add(scrape_interval).unwrap_or(now);
-            loop {
-                sleep_until(next_refresh).await;
-                next_refresh = advance_next_due(next_refresh, Instant::now(), scrape_interval);
-                let updated: Vec<ScrapeTarget> = discovery
-                    .resolve_targets()
-                    .await
-                    .into_iter()
-                    .map(ScrapeTarget::new)
-                    .collect();
-                if !scrape_ctrl.update_targets(updated) {
-                    break;
+        // For `dns_sd_targets`, resolve targets right before each sequential tick via
+        // `run_once_arrow` so DNS changes apply on the current tick (never lagging behind a
+        // parallel timer) and no lookups fire while draining. Static targets run directly on
+        // `ScrapeManager::run_arrow`.
+        let mut run_fut: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = if has_dns {
+            let discovery_ref = &discovery;
+            let manager_ref = &manager;
+            let sink_ref = &sink;
+            Box::pin(async move {
+                let start_now = Instant::now();
+                let mut next_due = start_now.checked_add(initial_delay).unwrap_or(start_now);
+                loop {
+                    sleep_until(next_due).await;
+                    next_due = advance_next_due(next_due, Instant::now(), scrape_interval);
+                    let targets: Vec<ScrapeTarget> = discovery_ref
+                        .resolve_targets()
+                        .await
+                        .into_iter()
+                        .map(ScrapeTarget::new)
+                        .collect();
+                    if manager_ref.run_once_arrow(&targets, sink_ref).await.is_break() {
+                        break;
+                    }
+                    let finish_now = Instant::now();
+                    if finish_now >= next_due {
+                        next_due = advance_next_due(next_due, finish_now, scrape_interval);
+                    }
                 }
-            }
-        });
+            })
+        } else {
+            let initial_targets: Vec<ScrapeTarget> = discovery
+                .static_urls
+                .iter()
+                .cloned()
+                .map(ScrapeTarget::new)
+                .collect();
+            let (scrape_ctrl, scrape_ctrl_rx) = ScrapeControl::channel();
+            let manager_ref = &manager;
+            let sink_ref = &sink;
+            Box::pin(async move {
+                let _keep_ctrl_open = scrape_ctrl;
+                manager_ref
+                    .run_arrow(initial_targets, scrape_ctrl_rx, sink_ref)
+                    .await;
+            })
+        };
 
         let exit_result = loop {
             let active_drain = state.borrow().drain_deadline;
@@ -1195,10 +1124,6 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                     }
                 }
 
-                () = dns_fut.as_mut(), if !dns_done => {
-                    dns_done = true;
-                }
-
                 () = run_fut.as_mut() => {
                     let drain = state.borrow().drain_deadline;
                     break Ok((drain.unwrap_or_else(StdInstant::now), drain.is_some()));
@@ -1207,7 +1132,6 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         };
 
         drop(run_fut);
-        drop(dns_fut);
         drop(sink);
 
         match exit_result {
