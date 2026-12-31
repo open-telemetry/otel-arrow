@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, UInt32Array};
-use arrow::compute::kernels::cast;
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StructArray, UInt32Array};
 use arrow::compute::kernels::numeric::add;
-use arrow::compute::max;
-use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
+use arrow::compute::{cast, max};
+use arrow::datatypes::{DataType, Schema, UInt16Type, UInt32Type};
+use arrow::error::ArrowError;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::{consts, update_schema_metadata};
 use uuid::Uuid;
@@ -30,12 +30,31 @@ use super::records::OtapParquetRecords;
 pub struct PartitionSequenceIdGenerator {
     part_id: Uuid,
 
-    // current max ID. New batches will have their ID columns incremented by at least
-    // this value to maintain unique IDs within the partition
+    // First available ID in the current partition.
     curr_max: u32,
 }
 
 pub const PARTITION_METADATA_KEY: &str = "_part_id";
+
+const NESTED_IDS: [&str; 2] = [consts::RESOURCE, consts::SCOPE];
+
+fn invalid_batch(error: ArrowError) -> ParquetExporterError {
+    ParquetExporterError::InvalidRecordBatch {
+        error: error.to_string(),
+    }
+}
+
+fn max_id(ids: &ArrayRef) -> Result<u32, ParquetExporterError> {
+    match ids.data_type() {
+        DataType::UInt16 => Ok(u32::from(
+            max(ids.as_primitive::<UInt16Type>()).unwrap_or(0),
+        )),
+        DataType::UInt32 => Ok(max(ids.as_primitive::<UInt32Type>()).unwrap_or(0)),
+        other => Err(ParquetExporterError::InvalidRecordBatch {
+            error: format!("unexpected ID type {other}"),
+        }),
+    }
+}
 
 impl Default for PartitionSequenceIdGenerator {
     fn default() -> Self {
@@ -63,72 +82,63 @@ impl PartitionSequenceIdGenerator {
     ) -> Result<(), ParquetExporterError> {
         let payload_types = otap_batch.allowed_payload_types();
 
-        // find the max ID in any of the record batches. We'll use this later on to increment
-        // curr_max and also check for overflows before incrementing all the IDs
-        let mut max_id = 0;
-        for payload_type in payload_types {
-            if let Some(id_column) = otap_batch
-                .get(*payload_type)
-                .and_then(|rb| rb.column_by_name(consts::ID))
+        // Resources and scopes have independent ID spaces. A log without
+        // attributes can have both of those IDs and no ID of its own.
+        let mut batch_max = 0;
+        for &ty in payload_types {
+            let Some(rb) = otap_batch.get(ty) else {
+                continue;
+            };
+            if let Some(ids) = rb.column_by_name(consts::ID) {
+                batch_max = batch_max.max(max_id(ids)?);
+            }
+            // An empty resource or scope can contribute attributes but no root rows.
+            if matches!(
+                ty,
+                ArrowPayloadType::ResourceAttrs | ArrowPayloadType::ScopeAttrs
+            ) && let Some(ids) = rb.column_by_name(consts::PARENT_ID)
             {
-                let record_batch_max_id = match id_column.data_type() {
-                    DataType::UInt16 => max::<UInt16Type>(
-                        id_column
-                            .as_any()
-                            .downcast_ref()
-                            .expect("can downcast to UInt16Array"),
-                    )
-                    .map(|max| max as u32),
-                    DataType::UInt32 => max::<UInt32Type>(
-                        id_column
-                            .as_any()
-                            .downcast_ref()
-                            .expect("can downcast to UInt32Array"),
-                    ),
-                    _ => None,
-                };
-                if let Some(record_batch_max_id) = record_batch_max_id {
-                    max_id = max_id.max(record_batch_max_id)
+                batch_max = batch_max.max(max_id(ids)?);
+            }
+            for name in NESTED_IDS {
+                if let Some(column) = rb.column_by_name(name) {
+                    let group = column.as_struct_opt().ok_or_else(|| {
+                        ParquetExporterError::InvalidRecordBatch {
+                            error: format!("expected a struct for {name}"),
+                        }
+                    })?;
+                    if let Some(ids) = group.column_by_name(consts::ID) {
+                        batch_max = batch_max.max(max_id(ids)?);
+                    }
                 }
             }
         }
 
-        // check if we'll overflow when we increment the IDs
-        if max_id.checked_add(self.curr_max).is_none() {
-            // if adding curr_max to some record batch would cause the id sequence to overflow,
-            // re-init self to begin writing to new partition
+        if batch_max.checked_add(self.curr_max).is_none() {
             self.init();
         }
 
         // update IDs for all record batch types
-        for payload_type in payload_types {
-            if let Some(rb) = otap_batch.get(*payload_type) {
-                let rb = self.add_offset_to_column(consts::ID, rb)?;
-                let rb = self.add_offset_to_column(consts::PARENT_ID, &rb)?;
-                otap_batch.set(*payload_type, rb);
-            }
-
-            // update the schema metadata with the partition key on the main record batch
-            match payload_type {
+        for &payload_type in payload_types {
+            let Some(rb) = otap_batch.get(payload_type) else {
+                continue;
+            };
+            let rb = self.offset_batch(rb)?;
+            let rb = match payload_type {
                 ArrowPayloadType::Logs
                 | ArrowPayloadType::UnivariateMetrics
-                | ArrowPayloadType::Spans => {
-                    if let Some(main_rb) = otap_batch.get(*payload_type) {
-                        otap_batch.set(
-                            *payload_type,
-                            update_schema_metadata(
-                                main_rb,
-                                PARTITION_METADATA_KEY.into(),
-                                format!("{}", self.part_id),
-                            ),
-                        );
-                    }
-                }
-                _ => {}
-            }
+                | ArrowPayloadType::MultivariateMetrics
+                | ArrowPayloadType::Spans => update_schema_metadata(
+                    &rb,
+                    PARTITION_METADATA_KEY.into(),
+                    self.part_id.to_string(),
+                ),
+                _ => rb,
+            };
+            otap_batch.set(payload_type, rb);
         }
 
-        self.curr_max += max_id;
+        self.curr_max += batch_max;
         // try incrementing curr_max by 1 so the next batch won't have
         // any overlapping IDs (batch IDs could start at 0)
         match self.curr_max.checked_add(1) {
@@ -143,72 +153,49 @@ impl PartitionSequenceIdGenerator {
         Ok(())
     }
 
-    fn add_offset_to_column(
-        &self,
-        column_name: &str,
-        record_batch: &RecordBatch,
-    ) -> Result<RecordBatch, ParquetExporterError> {
-        let schema = record_batch.schema_ref();
-        let id_column_index = match schema.index_of(column_name) {
-            Ok(index) => index,
-            Err(_) => {
-                // column doesn't exist, nothing to do
-                return Ok(record_batch.clone());
-            }
-        };
-        let id_column = record_batch.column(id_column_index);
+    fn offset_ids(&self, ids: &ArrayRef) -> Result<ArrayRef, ParquetExporterError> {
+        let ids = cast(ids, &DataType::UInt32).map_err(invalid_batch)?;
+        if self.curr_max == 0 {
+            return Ok(ids);
+        }
+        add(&UInt32Array::new_scalar(self.curr_max), &ids).map_err(invalid_batch)
+    }
 
-        // cast ID column to type of self.curr_offset and add offset
-        let id_column = match cast(id_column, &DataType::UInt32) {
-            Ok(id_col) => id_col,
-            Err(err) => {
-                return Err(ParquetExporterError::InvalidRecordBatch {
-                    error: format!("could not cast ID column to UInt32: {err}"),
-                });
-            }
-        };
-        let new_id_col = match add(&UInt32Array::new_scalar(self.curr_max), &id_column) {
-            Ok(col) => col,
-            Err(e) => {
-                return Err(ParquetExporterError::UnknownError {
-                    error: format!("{e}"),
-                });
-            }
-        };
-
-        // construct new record batch
-        let new_columns = record_batch
-            .columns()
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if i == id_column_index {
-                    new_id_col.clone()
-                } else {
-                    col.clone()
+    fn offset_batch(&self, rb: &RecordBatch) -> Result<RecordBatch, ParquetExporterError> {
+        if rb.num_columns() == 0 {
+            return Ok(rb.clone());
+        }
+        let mut fields = rb.schema_ref().fields().to_vec();
+        let mut columns = rb.columns().to_vec();
+        for (field, column) in fields.iter_mut().zip(&mut columns) {
+            *column = match field.name().as_str() {
+                consts::ID | consts::PARENT_ID => self.offset_ids(column)?,
+                name if NESTED_IDS.contains(&name) => {
+                    let group = column.as_struct();
+                    let Some((index, id)) = group.fields().find(consts::ID) else {
+                        continue;
+                    };
+                    let mut children = group.columns().to_vec();
+                    children[index] = self.offset_ids(&children[index])?;
+                    let mut child_fields = group.fields().to_vec();
+                    child_fields[index] =
+                        Arc::new(id.as_ref().clone().with_data_type(DataType::UInt32));
+                    Arc::new(
+                        StructArray::try_new(child_fields.into(), children, group.nulls().cloned())
+                            .map_err(invalid_batch)?,
+                    )
                 }
-            })
-            .collect::<Vec<_>>();
-
-        let new_fields = schema
-            .fields()
-            .into_iter()
-            .enumerate()
-            .map(|(i, field)| {
-                if i == id_column_index {
-                    Arc::new(Field::new(column_name, DataType::UInt32, true))
-                } else {
-                    field.clone()
-                }
-            })
-            .collect::<Vec<_>>();
-
-        // safety: this call should succeed based on how we're constructing the record batch
-        // e.g. using the same fields/columns, except for replacing ID with the correct type
-        Ok(
-            RecordBatch::try_new(Arc::new(Schema::new(new_fields)), new_columns)
-                .expect("can construct record batch"),
-        )
+                _ => continue,
+            };
+            *field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(column.data_type().clone()),
+            );
+        }
+        let schema = Schema::new_with_metadata(fields, rb.schema_ref().metadata().clone());
+        RecordBatch::try_new(Arc::new(schema), columns).map_err(invalid_batch)
     }
 }
 
@@ -217,12 +204,12 @@ pub mod test {
     use std::collections::HashMap;
 
     use arrow::array::UInt16Array;
+    use arrow::datatypes::Field;
     use otel_arrow_dfe_pdata::Consumer;
     use otel_arrow_dfe_pdata::otap::{
         Metrics, OtapArrowRecords, Traces, from_record_messages, testing::complete_batch,
     };
     use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-    use otel_arrow_dfe_pdata::schema::consts::metadata;
     use otel_arrow_dfe_pdata::schema::get_schema_metadata;
 
     use crate::exporters::parquet_exporter::fixtures::{
@@ -316,6 +303,226 @@ pub mod test {
         }
     }
 
+    /// Scenario: Two producers send logs, traces with span events and links,
+    /// and metrics with exemplars, each numbering its IDs from zero.
+    /// Guarantees: Within one Parquet partition, every child `parent_id`
+    /// (attributes, events, links, data points, exemplars, and the nested
+    /// resource and scope IDs) joins to a parent row of its own batch only.
+    #[test]
+    fn parent_joins_survive_partition_id_remapping() {
+        use crate::exporters::parquet_exporter::schema::transform_to_known_schema;
+        use ArrowPayloadType as P;
+        use otel_arrow_dfe_pdata::encode::{
+            encode_logs_otap_batch, encode_metrics_otap_batch, encode_spans_otap_batch,
+        };
+        use otel_arrow_dfe_pdata::proto::opentelemetry::{
+            common::v1::{AnyValue, InstrumentationScope, KeyValue},
+            logs::v1::{LogRecord, LogsData, ResourceLogs, ScopeLogs},
+            metrics::v1::{
+                AggregationTemporality, Exemplar, Metric, MetricsData, NumberDataPoint,
+                ResourceMetrics, ScopeMetrics, Sum,
+            },
+            resource::v1::Resource,
+            trace::v1::{
+                ResourceSpans, ScopeSpans, Span, TracesData,
+                span::{Event, Link},
+            },
+        };
+
+        fn kv(key: &str, producer: &str) -> Vec<KeyValue> {
+            vec![KeyValue::new(key, AnyValue::new_string(producer))]
+        }
+        fn resource(p: &str) -> Resource {
+            Resource::build().attributes(kv("service.name", p)).finish()
+        }
+        fn scope(p: &str) -> InstrumentationScope {
+            InstrumentationScope::build()
+                .attributes(kv("worker", p))
+                .finish()
+        }
+        fn logs(p: &str) -> OtapArrowRecords {
+            let log = LogRecord::build().attributes(kv("log", p)).finish();
+            let scopes = vec![ScopeLogs::new(scope(p), vec![log])];
+            encode_logs_otap_batch(&LogsData::new(vec![ResourceLogs::new(resource(p), scopes)]))
+                .unwrap()
+        }
+        fn traces(p: &str) -> OtapArrowRecords {
+            let span = Span {
+                trace_id: vec![1; 16],
+                span_id: vec![1; 8],
+                attributes: kv("span", p),
+                events: vec![Event {
+                    attributes: kv("event", p),
+                    ..Default::default()
+                }],
+                links: vec![Link {
+                    trace_id: vec![2; 16],
+                    span_id: vec![2; 8],
+                    attributes: kv("link", p),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let scopes = vec![ScopeSpans::new(scope(p), vec![span])];
+            encode_spans_otap_batch(&TracesData::new(vec![ResourceSpans::new(
+                resource(p),
+                scopes,
+            )]))
+            .unwrap()
+        }
+        fn metrics(p: &str) -> OtapArrowRecords {
+            let point = NumberDataPoint {
+                attributes: kv("point", p),
+                exemplars: vec![Exemplar {
+                    filtered_attributes: kv("exemplar", p),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let sum = Sum::new(AggregationTemporality::Cumulative, true, vec![point]);
+            let metric = Metric::build().name("m").data_sum(sum).finish();
+            let scopes = vec![ScopeMetrics::new(scope(p), vec![metric])];
+            encode_metrics_otap_batch(&MetricsData::new(vec![ResourceMetrics::new(
+                resource(p),
+                scopes,
+            )]))
+            .unwrap()
+        }
+        // IDs of a top-level column, or of `id` inside a struct column.
+        fn ids(rb: &RecordBatch, name: &str) -> Vec<Option<u32>> {
+            let column = rb.column_by_name(name).unwrap();
+            let column = match column.as_struct_opt() {
+                Some(group) => group.column_by_name(consts::ID).unwrap(),
+                None => column,
+            };
+            let column = cast(column, &DataType::UInt32).unwrap();
+            column.as_primitive::<UInt32Type>().iter().collect()
+        }
+
+        let shared = |root| {
+            [
+                (root, consts::RESOURCE, P::ResourceAttrs),
+                (root, consts::SCOPE, P::ScopeAttrs),
+            ]
+        };
+        let signals: [(fn(&str) -> OtapArrowRecords, Vec<_>); 3] = [
+            (logs, vec![(P::Logs, consts::ID, P::LogAttrs)]),
+            (
+                traces,
+                vec![
+                    (P::Spans, consts::ID, P::SpanAttrs),
+                    (P::Spans, consts::ID, P::SpanEvents),
+                    (P::Spans, consts::ID, P::SpanLinks),
+                    (P::SpanEvents, consts::ID, P::SpanEventAttrs),
+                    (P::SpanLinks, consts::ID, P::SpanLinkAttrs),
+                ],
+            ),
+            (
+                metrics,
+                vec![
+                    (P::UnivariateMetrics, consts::ID, P::NumberDataPoints),
+                    (P::NumberDataPoints, consts::ID, P::NumberDpAttrs),
+                    (P::NumberDataPoints, consts::ID, P::NumberDpExemplars),
+                    (P::NumberDpExemplars, consts::ID, P::NumberDpExemplarAttrs),
+                ],
+            ),
+        ];
+        for (encode, mut edges) in signals {
+            edges.extend(shared(edges[0].0));
+            let mut generator = PartitionSequenceIdGenerator::new();
+            let mut previous: HashMap<_, Vec<_>> = HashMap::new();
+            for producer in ["first", "second"] {
+                let mut records = encode(producer);
+                records.decode_transport_optimized_ids().unwrap();
+                let mut batch = OtapParquetRecords::from(records);
+                generator.generate_unique_ids(&mut batch).unwrap();
+                transform_to_known_schema(&mut batch).unwrap();
+                let mut current = HashMap::new();
+                for &(parent, column, child) in &edges {
+                    // Parents may lack an ID; every child row must name a parent.
+                    let parents: Vec<u32> = ids(batch.get(parent).unwrap(), column)
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    let children = ids(batch.get(child).unwrap(), consts::PARENT_ID);
+                    let earlier = previous.get(&(parent, column));
+                    assert!(
+                        !children.is_empty()
+                            && children
+                                .iter()
+                                .all(|id| id.is_some_and(|id| parents.contains(&id)))
+                            && earlier.is_none_or(|e| {
+                                children.iter().flatten().all(|id| !e.contains(id))
+                            }),
+                        "{producer} {child:?}.parent_id {children:?} must join only to \
+                         {parent:?}.{column} {parents:?} of the same batch"
+                    );
+                    let _ = current.insert((parent, column), parents);
+                }
+                previous = current;
+            }
+        }
+    }
+
+    /// Scenario: Sparse nested IDs exceed the top-level ID range near a partition boundary.
+    /// Guarantees: Nested keys widen without losing nulls, reserve space in the
+    /// current partition, and cause rollover before the next batch would overflow.
+    #[test]
+    fn nested_ids_determine_partition_rollover() {
+        let group = |value| {
+            Arc::new(StructArray::from(vec![(
+                Arc::new(Field::new(consts::ID, DataType::UInt16, true)),
+                Arc::new(UInt16Array::from(vec![Some(value), None])) as ArrayRef,
+            )])) as ArrayRef
+        };
+        let root = RecordBatch::try_from_iter([
+            (
+                consts::ID,
+                Arc::new(UInt16Array::from(vec![0, 1])) as ArrayRef,
+            ),
+            (consts::RESOURCE, group(4)),
+            (consts::SCOPE, group(7)),
+        ])
+        .unwrap();
+        let mut generator = PartitionSequenceIdGenerator::new();
+        let initial_partition = generator.part_id.to_string();
+        let start = u32::MAX - 9;
+        generator.curr_max = start;
+
+        for (records, ty, offset) in [
+            (
+                OtapArrowRecords::Traces(Traces::default()),
+                ArrowPayloadType::Spans,
+                start,
+            ),
+            (
+                OtapArrowRecords::Metrics(Metrics::default()),
+                ArrowPayloadType::UnivariateMetrics,
+                0,
+            ),
+        ] {
+            let mut batch = OtapParquetRecords::from(records);
+            batch.set(ty, root.clone());
+            generator.generate_unique_ids(&mut batch).unwrap();
+            let result = batch.get(ty).unwrap();
+            let partition =
+                get_schema_metadata(result.schema_ref(), PARTITION_METADATA_KEY).unwrap();
+            if offset == start {
+                assert_eq!(partition, initial_partition);
+            } else {
+                assert_ne!(partition, initial_partition);
+            }
+            for (name, value) in [(consts::RESOURCE, 4), (consts::SCOPE, 7)] {
+                let group = result.column_by_name(name).unwrap().as_struct();
+                let ids = group.column_by_name(consts::ID).unwrap();
+                assert_eq!(
+                    ids.as_primitive::<UInt32Type>(),
+                    &UInt32Array::from(vec![Some(offset + value), None])
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_partition_sequence_id_generator_logs_with_overflow() {
         let mut id_generator = PartitionSequenceIdGenerator::new();
@@ -398,76 +605,6 @@ pub mod test {
                 .unwrap();
             assert_eq!(parent_id_col, &expected_ids);
         }
-    }
-
-    #[test]
-    fn test_can_handle_u32_ids() {
-        use otel_arrow_dfe_pdata::otap::raw_batch_store::RawTracesStore;
-
-        let span_events = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(consts::PARENT_ID, DataType::UInt16, false).with_metadata(
-                    HashMap::from_iter(vec![(
-                        metadata::COLUMN_ENCODING.into(),
-                        metadata::encodings::PLAIN.into(),
-                    )]),
-                ),
-                Field::new(consts::ID, DataType::UInt32, true).with_metadata(HashMap::from_iter(
-                    vec![(
-                        metadata::COLUMN_ENCODING.into(),
-                        metadata::encodings::PLAIN.into(),
-                    )],
-                )),
-            ])),
-            vec![
-                Arc::new(UInt16Array::from_iter_values(vec![0, 0, 0])),
-                Arc::new(UInt32Array::from_iter_values(vec![1, 2, 3])),
-            ],
-        )
-        .unwrap();
-
-        let span_event_attrs = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new(consts::PARENT_ID, DataType::UInt32, true).with_metadata(
-                    HashMap::from_iter(vec![(
-                        metadata::COLUMN_ENCODING.into(),
-                        metadata::encodings::PLAIN.into(),
-                    )]),
-                ),
-            ])),
-            vec![Arc::new(UInt32Array::from_iter_values(vec![1, 2, 3]))],
-        )
-        .unwrap();
-
-        // Use RawTracesStore directly since these batches have non-spec types
-        let mut raw_store = RawTracesStore::new();
-        raw_store.set(ArrowPayloadType::SpanEvents, span_events);
-        raw_store.set(ArrowPayloadType::SpanEventAttrs, span_event_attrs);
-        let mut traces_batch = OtapParquetRecords::Traces(raw_store);
-
-        let mut id_generator = PartitionSequenceIdGenerator::new();
-        id_generator.curr_max = 2;
-        id_generator.generate_unique_ids(&mut traces_batch).unwrap();
-
-        let spans_events_result = traces_batch.get(ArrowPayloadType::SpanEvents).unwrap();
-        let id_column = spans_events_result
-            .column_by_name(consts::ID)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap();
-        let expected_ids = UInt32Array::from_iter_values(vec![3, 4, 5]);
-        assert_eq!(id_column, &expected_ids);
-
-        let span_events_attrs_result = traces_batch.get(ArrowPayloadType::SpanEventAttrs).unwrap();
-        let parent_id_column = span_events_attrs_result
-            .column_by_name(consts::PARENT_ID)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap();
-        let expected_parent_ids = UInt32Array::from_iter_values(vec![3, 4, 5]);
-        assert_eq!(parent_id_column, &expected_parent_ids);
     }
 
     #[test]
