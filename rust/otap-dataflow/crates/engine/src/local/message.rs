@@ -9,6 +9,7 @@ use crate::channel_metrics::{
     ChannelSenderMetricsState, LocalChannelQueueDepth, LocalChannelReceiverMetricsHandle,
     LocalChannelSenderMetricsHandle,
 };
+use crate::message::{FanIn, Receiver};
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
 use otel_arrow_dfe_channel::{mpmc, mpsc};
 use otel_arrow_dfe_config::SignalType;
@@ -179,6 +180,7 @@ impl<T> LocalSender<T> {
 }
 
 enum LocalReceiverInner<T> {
+    Multiple(FanIn<Receiver<T>>),
     Mpsc(mpsc::Receiver<T>),
     Mpmc(mpmc::Receiver<T>),
 }
@@ -192,6 +194,29 @@ pub struct LocalReceiver<T> {
 }
 
 impl<T> LocalReceiver<T> {
+    pub(crate) fn add_input(slot: &mut Option<Receiver<T>>, input: Receiver<T>) {
+        match slot.take() {
+            None => *slot = Some(input),
+            Some(mut current) => {
+                if let Receiver::Local(Self {
+                    inner: LocalReceiverInner::Multiple(inputs),
+                    ..
+                }) = &mut current
+                {
+                    inputs.0.push_back(input);
+                    *slot = Some(current);
+                } else {
+                    *slot = Some(Receiver::Local(Self {
+                        inner: LocalReceiverInner::Multiple(FanIn([current, input].into())),
+                        metrics: None,
+                        queue_depth: None,
+                        signal: None,
+                    }));
+                }
+            }
+        }
+    }
+
     /// Creates a new local MPSC receiver.
     #[must_use]
     pub const fn mpsc(receiver: mpsc::Receiver<T>) -> Self {
@@ -267,8 +292,8 @@ impl<T> LocalReceiver<T> {
         } = self;
         match inner {
             LocalReceiverInner::Mpsc(receiver) => Ok(receiver),
-            LocalReceiverInner::Mpmc(receiver) => Err(Self {
-                inner: LocalReceiverInner::Mpmc(receiver),
+            inner => Err(Self {
+                inner,
                 metrics,
                 queue_depth,
                 signal,
@@ -279,6 +304,7 @@ impl<T> LocalReceiver<T> {
     /// Receives a message from the channel.
     pub async fn recv(&mut self) -> Result<T, RecvError> {
         let result = match &mut self.inner {
+            LocalReceiverInner::Multiple(inputs) => return inputs.recv().await,
             LocalReceiverInner::Mpsc(receiver) => receiver.recv().await,
             LocalReceiverInner::Mpmc(receiver) => receiver.recv().await,
         };
@@ -302,6 +328,7 @@ impl<T> LocalReceiver<T> {
     /// Tries to receive a message from the channel.
     pub fn try_recv(&mut self) -> Result<T, RecvError> {
         let result = match &mut self.inner {
+            LocalReceiverInner::Multiple(inputs) => return inputs.try_recv(),
             LocalReceiverInner::Mpsc(receiver) => receiver.try_recv(),
             LocalReceiverInner::Mpmc(receiver) => receiver.try_recv(),
         };
@@ -326,6 +353,7 @@ impl<T> LocalReceiver<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match &self.inner {
+            LocalReceiverInner::Multiple(inputs) => inputs.is_empty(),
             LocalReceiverInner::Mpsc(receiver) => receiver.is_empty(),
             LocalReceiverInner::Mpmc(receiver) => receiver.is_empty(),
         }
@@ -336,6 +364,7 @@ impl<T> LocalReceiver<T> {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         match &self.inner {
+            LocalReceiverInner::Multiple(inputs) => inputs.is_closed(),
             LocalReceiverInner::Mpsc(receiver) => receiver.is_closed(),
             LocalReceiverInner::Mpmc(receiver) => receiver.is_closed(),
         }

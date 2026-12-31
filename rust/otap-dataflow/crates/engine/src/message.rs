@@ -11,6 +11,7 @@ use crate::shared::message::{SharedReceiver, SharedSender};
 use crate::{Interests, ReceivedAtNode};
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
 use otel_arrow_dfe_channel::mpsc;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Add;
 use std::time::{Duration, Instant};
@@ -204,7 +205,7 @@ impl<T> Receiver<T> {
 /// receiver flavor, the core is generic over this minimal interface. The trait
 /// stays private because it is an implementation detail of the channel split,
 /// not part of the engine's public channel API.
-trait ChannelReceiver<T> {
+pub(crate) trait ChannelReceiver<T> {
     fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> + '_;
 
     fn try_recv(&mut self) -> Result<T, RecvError>;
@@ -247,6 +248,79 @@ impl<T> ChannelReceiver<T> for SharedReceiver<T> {
 
     fn is_closed(&self) -> bool {
         SharedReceiver::is_closed(self)
+    }
+}
+
+/// Independent bounded inputs for one destination. No forwarding task or
+/// intermediate queue: admission, backpressure and metrics stay per channel.
+pub(crate) struct FanIn<R>(pub(crate) VecDeque<R>);
+
+impl<R> FanIn<R> {
+    pub(crate) async fn recv<T>(&mut self) -> Result<T, RecvError>
+    where
+        R: ChannelReceiver<T>,
+    {
+        loop {
+            // Buffered try_recv bypasses Tokio's cooperative receive budget.
+            tokio::task::consume_budget().await;
+            // Avoid allocating waiters when any input is already readable.
+            match self.try_recv() {
+                Err(RecvError::Empty) => {}
+                result => return result,
+            }
+            // Only the winning future consumes a message. Drop the other
+            // waiters before rotating, including when a control message wins.
+            let (result, index, _) =
+                futures::future::select_all(self.0.iter_mut().map(|rx| Box::pin(rx.recv()))).await;
+            match result {
+                Ok(value) => {
+                    self.0.rotate_left(index + 1);
+                    return Ok(value);
+                }
+                Err(RecvError::Closed) => {
+                    _ = self.0.remove(index);
+                }
+                Err(RecvError::Empty) => continue,
+            }
+        }
+    }
+
+    pub(crate) fn try_recv<T>(&mut self) -> Result<T, RecvError>
+    where
+        R: ChannelReceiver<T>,
+    {
+        for _ in 0..self.0.len() {
+            let input = self.0.front_mut().expect("one input per iteration");
+            match input.try_recv() {
+                Ok(value) => {
+                    self.0.rotate_left(1);
+                    return Ok(value);
+                }
+                Err(RecvError::Empty) => self.0.rotate_left(1),
+                Err(RecvError::Closed) => {
+                    _ = self.0.pop_front();
+                }
+            }
+        }
+        Err(if self.0.is_empty() {
+            RecvError::Closed
+        } else {
+            RecvError::Empty
+        })
+    }
+
+    pub(crate) fn is_empty<T>(&self) -> bool
+    where
+        R: ChannelReceiver<T>,
+    {
+        self.0.iter().all(ChannelReceiver::is_empty)
+    }
+
+    pub(crate) fn is_closed<T>(&self) -> bool
+    where
+        R: ChannelReceiver<T>,
+    {
+        self.0.iter().all(ChannelReceiver::is_closed)
     }
 }
 
@@ -898,6 +972,81 @@ mod tests {
     use crate::testing::TestMsg;
     use otel_arrow_dfe_channel::mpsc;
     use std::time::Duration;
+
+    /// Scenario: a shared fan-in has buffered data but its task has spent its budget.
+    /// Guarantees: the task yields before taking the next message.
+    #[tokio::test]
+    async fn fan_in_respects_cooperative_budget() {
+        tokio::spawn(async {
+            let (tx, first) = tokio::sync::mpsc::channel(1);
+            let (_other, second) = tokio::sync::mpsc::channel(1);
+            let mut inputs =
+                FanIn([SharedReceiver::mpsc(first), SharedReceiver::mpsc(second)].into());
+            tx.try_send(42).unwrap();
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            let mut recv = std::pin::pin!(inputs.recv());
+            assert!(futures::poll!(&mut recv).is_pending());
+            assert_eq!(recv.await.unwrap(), 42);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Scenario: a dedicated input wins while a peer waits on the balanced input.
+    /// Guarantees: the peer wakes even if the balanced send races with cancellation.
+    #[tokio::test]
+    async fn fan_in_cancellation_wakes_balanced_peer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        for send_before_cancel in [false, true] {
+            let (a, dedicated) = mpsc::Channel::new(1);
+            let (b, balanced) =
+                otel_arrow_dfe_channel::mpmc::Channel::new(std::num::NonZeroUsize::new(1).unwrap());
+            let peer = balanced.clone();
+            let mut inputs = FanIn(
+                [
+                    Receiver::Local(LocalReceiver::mpsc(dedicated)),
+                    Receiver::Local(LocalReceiver::mpmc(balanced)),
+                ]
+                .into(),
+            );
+            let signal = Arc::new(Signal::default());
+            let waker = Waker::from(signal.clone());
+            let mut peer_recv = std::pin::pin!(peer.recv());
+            {
+                let mut recv = std::pin::pin!(inputs.recv());
+                assert!(futures::poll!(&mut recv).is_pending());
+                assert!(
+                    peer_recv
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                a.send(1).unwrap();
+                if send_before_cancel {
+                    b.send(2).unwrap();
+                }
+                assert_eq!(recv.await.unwrap(), 1);
+            }
+            if !send_before_cancel {
+                b.send(2).unwrap();
+            }
+            assert!(signal.0.load(Ordering::Relaxed));
+            assert_eq!(peer_recv.await.unwrap(), 2);
+        }
+    }
 
     fn local_processor_inbox(
         wakeup_capacity: usize,

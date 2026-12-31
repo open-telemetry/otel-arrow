@@ -9,6 +9,7 @@ use crate::channel_metrics::{
     ChannelSenderMetricsState, SharedChannelQueueDepth, SharedChannelReceiverMetricsHandle,
     SharedChannelSenderMetricsHandle,
 };
+use crate::message::FanIn;
 use otel_arrow_dfe_channel::error::{RecvError, SendError};
 use otel_arrow_dfe_config::SignalType;
 use std::sync::{Arc, Mutex};
@@ -188,6 +189,7 @@ impl<T> SharedSender<T> {
 }
 
 enum SharedReceiverInner<T> {
+    Multiple(FanIn<SharedReceiver<T>>),
     Mpsc(tokio::sync::mpsc::Receiver<T>),
     Mpmc(flume::Receiver<T>),
 }
@@ -201,6 +203,29 @@ pub struct SharedReceiver<T> {
 }
 
 impl<T> SharedReceiver<T> {
+    pub(crate) fn add_input(slot: &mut Option<SharedReceiver<T>>, input: SharedReceiver<T>) {
+        match slot.take() {
+            None => *slot = Some(input),
+            Some(mut current) => {
+                if let Self {
+                    inner: SharedReceiverInner::Multiple(inputs),
+                    ..
+                } = &mut current
+                {
+                    inputs.0.push_back(input);
+                    *slot = Some(current);
+                } else {
+                    *slot = Some(Self {
+                        inner: SharedReceiverInner::Multiple(FanIn([current, input].into())),
+                        metrics: None,
+                        queue_depth: None,
+                        signal: None,
+                    });
+                }
+            }
+        }
+    }
+
     /// Creates a new shared MPSC receiver.
     #[must_use]
     pub const fn mpsc(receiver: tokio::sync::mpsc::Receiver<T>) -> Self {
@@ -276,8 +301,8 @@ impl<T> SharedReceiver<T> {
         } = self;
         match inner {
             SharedReceiverInner::Mpsc(receiver) => Ok(receiver),
-            SharedReceiverInner::Mpmc(receiver) => Err(Self {
-                inner: SharedReceiverInner::Mpmc(receiver),
+            inner => Err(Self {
+                inner,
                 metrics,
                 queue_depth,
                 signal,
@@ -288,6 +313,7 @@ impl<T> SharedReceiver<T> {
     /// Receives a message from the channel.
     pub async fn recv(&mut self) -> Result<T, RecvError> {
         let result = match &mut self.inner {
+            SharedReceiverInner::Multiple(inputs) => return inputs.recv().await,
             SharedReceiverInner::Mpsc(receiver) => receiver.recv().await.ok_or(RecvError::Closed),
             SharedReceiverInner::Mpmc(receiver) => {
                 receiver.recv_async().await.map_err(|_| RecvError::Closed)
@@ -312,6 +338,7 @@ impl<T> SharedReceiver<T> {
     /// Tries to receive a message from the channel.
     pub fn try_recv(&mut self) -> Result<T, RecvError> {
         let result = match &mut self.inner {
+            SharedReceiverInner::Multiple(inputs) => return inputs.try_recv(),
             SharedReceiverInner::Mpsc(receiver) => receiver.try_recv().map_err(|e| match e {
                 tokio::sync::mpsc::error::TryRecvError::Empty => RecvError::Empty,
                 tokio::sync::mpsc::error::TryRecvError::Disconnected => RecvError::Closed,
@@ -341,6 +368,7 @@ impl<T> SharedReceiver<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         match &self.inner {
+            SharedReceiverInner::Multiple(inputs) => inputs.is_empty(),
             SharedReceiverInner::Mpsc(receiver) => receiver.is_empty(),
             SharedReceiverInner::Mpmc(receiver) => receiver.is_empty(),
         }
@@ -351,6 +379,7 @@ impl<T> SharedReceiver<T> {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         match &self.inner {
+            SharedReceiverInner::Multiple(inputs) => inputs.is_closed(),
             SharedReceiverInner::Mpsc(receiver) => receiver.is_closed(),
             SharedReceiverInner::Mpmc(receiver) => receiver.is_disconnected(),
         }
