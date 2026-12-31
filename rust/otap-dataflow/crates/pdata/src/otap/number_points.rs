@@ -18,16 +18,19 @@ use arrow::array::{
     Int64Array, RecordBatch, TimestampNanosecondArray, UInt16Array,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt16Type, UInt32Type};
+use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
 use arrow::error::ArrowError;
 
 use crate::OtapArrowRecords;
-use crate::arrays::{NullableArrayAccessor, get_required_array};
+use crate::arrays::{
+    NullableArrayAccessor, get_f64_array_opt, get_i64_array_opt,
+    get_timestamp_nanosecond_array_opt, get_u16_array, get_u16_array_opt,
+};
 use crate::error::Error as PdataError;
 use crate::otap::attr_hash::{AttrHasher, MetricIdentityHasher, mix_series_hash};
 use crate::otap::filter::{ChildBatchFilterIdHelper, IdBitmap, IdBitmapPool};
 use crate::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-use crate::schema::{UTC_TIME_ZONE, consts};
+use crate::schema::{UTC_TIME_ZONE, consts, timestamp_nanosecond_type};
 
 const MAX_DENSE_METRIC_ID: usize = 65_536;
 
@@ -200,50 +203,42 @@ impl<'a> NumberPointSelection<'a> {
 
     /// Borrow the `parent_id` column directly from `NumberDataPoints`.
     pub fn parent_ids(&self) -> Result<Option<&'a UInt16Array>, PdataError> {
-        let Some(rb) = self.dp_batch else {
-            return Ok(None);
-        };
-        downcast_optional_col::<UInt16Array>(rb, consts::PARENT_ID, DataType::UInt16)
+        self.dp_batch
+            .map(|rb| get_u16_array_opt(rb, consts::PARENT_ID))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Borrow the `time_unix_nano` column directly from `NumberDataPoints`.
     pub fn time_unix_nano(&self) -> Result<Option<&'a TimestampNanosecondArray>, PdataError> {
-        let Some(rb) = self.dp_batch else {
-            return Ok(None);
-        };
-        downcast_optional_col::<TimestampNanosecondArray>(
-            rb,
-            consts::TIME_UNIX_NANO,
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
-        )
+        self.dp_batch
+            .map(|rb| get_timestamp_nanosecond_array_opt(rb, consts::TIME_UNIX_NANO))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Borrow the `start_time_unix_nano` column directly from `NumberDataPoints`.
     pub fn start_time_unix_nano(&self) -> Result<Option<&'a TimestampNanosecondArray>, PdataError> {
-        let Some(rb) = self.dp_batch else {
-            return Ok(None);
-        };
-        downcast_optional_col::<TimestampNanosecondArray>(
-            rb,
-            consts::START_TIME_UNIX_NANO,
-            DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
-        )
+        self.dp_batch
+            .map(|rb| get_timestamp_nanosecond_array_opt(rb, consts::START_TIME_UNIX_NANO))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Borrow the `int_value` column directly from `NumberDataPoints`.
     pub fn int_value(&self) -> Result<Option<&'a Int64Array>, PdataError> {
-        let Some(rb) = self.dp_batch else {
-            return Ok(None);
-        };
-        downcast_optional_col::<Int64Array>(rb, consts::INT_VALUE, DataType::Int64)
+        self.dp_batch
+            .map(|rb| get_i64_array_opt(rb, consts::INT_VALUE))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Borrow the `double_value` column directly from `NumberDataPoints`.
     pub fn double_value(&self) -> Result<Option<&'a Float64Array>, PdataError> {
-        let Some(rb) = self.dp_batch else {
-            return Ok(None);
-        };
-        downcast_optional_col::<Float64Array>(rb, consts::DOUBLE_VALUE, DataType::Float64)
+        self.dp_batch
+            .map(|rb| get_f64_array_opt(rb, consts::DOUBLE_VALUE))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// Compute an aligned 16-byte Arrow [`FixedSizeBinaryArray`] of 128-bit
@@ -272,7 +267,7 @@ impl<'a> NumberPointSelection<'a> {
             .dp_attr_hasher
             .populate::<UInt32Type>(self.records.get(ArrowPayloadType::NumberDpAttrs))?;
 
-        let parent_ids = require_u16_col(dp_rb, consts::PARENT_ID)?;
+        let parent_ids = get_u16_array(dp_rb, consts::PARENT_ID)?;
         let dp_ids = UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs)?;
 
         let mut bytes = [0u8; 16];
@@ -320,7 +315,7 @@ impl<'a> NumberPointSelection<'a> {
         let want_value = fields.contains(NumberPointFields::VALUE);
 
         let parent_ids = want_hash
-            .then(|| require_u16_col(dp_rb, consts::PARENT_ID))
+            .then(|| get_u16_array(dp_rb, consts::PARENT_ID))
             .transpose()?;
         let dp_ids = want_hash
             .then(|| UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs))
@@ -366,8 +361,8 @@ impl<'a> NumberPointSelection<'a> {
 
         for row in self.selected_row_indices() {
             row_indices.push(row as u32);
-            if want_hash {
-                let pid = parent_ids.expect("populated when want_hash").value(row);
+            if let Some(parent_ids) = parent_ids {
+                let pid = parent_ids.value(row);
                 let metric_hash = scratch.metric_hasher.get(pid).unwrap_or([0, 0]);
                 let dp_hash = dp_ids
                     .as_ref()
@@ -414,35 +409,6 @@ impl<'a> NumberPointSelection<'a> {
             value_valid,
         })
     }
-}
-
-fn downcast_optional_col<'a, T: Array + 'static>(
-    rb: &'a RecordBatch,
-    name: &str,
-    expect: DataType,
-) -> Result<Option<&'a T>, PdataError> {
-    rb.column_by_name(name)
-        .map(|col| {
-            col.as_any()
-                .downcast_ref::<T>()
-                .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
-                    name: name.into(),
-                    actual: col.data_type().clone(),
-                    expect,
-                })
-        })
-        .transpose()
-}
-
-fn require_u16_col<'a>(rb: &'a RecordBatch, name: &str) -> Result<&'a UInt16Array, PdataError> {
-    let col = get_required_array(rb, name)?;
-    col.as_any()
-        .downcast_ref::<UInt16Array>()
-        .ok_or_else(|| PdataError::ColumnDataTypeMismatch {
-            name: name.into(),
-            actual: col.data_type().clone(),
-            expect: DataType::UInt16,
-        })
 }
 
 // Require an explicit PLAIN marker to match `schema::is_id_plain_encoded` and
@@ -591,7 +557,7 @@ pub fn select_number_points_plain<'a>(
     }
 
     scratch.clear_slots();
-    let m_ids = require_u16_col(metrics_rb, consts::ID)?;
+    let m_ids = get_u16_array(metrics_rb, consts::ID)?;
     for row in 0..metrics_rb.num_rows() {
         let metric_ok = metric_mask.is_none_or(|m| m.is_valid(row) && m.value(row));
         if !metric_ok || !m_ids.is_valid(row) {
@@ -610,7 +576,7 @@ pub fn select_number_points_plain<'a>(
         return Ok(NumberPointSelection::empty(records, Some(dp_rb)));
     }
 
-    let parent_ids = require_u16_col(dp_rb, consts::PARENT_ID)?;
+    let parent_ids = get_u16_array(dp_rb, consts::PARENT_ID)?;
     let num_rows = dp_rb.num_rows();
     let eligible = scratch.eligible_slots.as_slice();
     let selection_buf = BooleanBuffer::collect_bool(num_rows, |row| {
@@ -750,14 +716,9 @@ pub fn mutate_number_points(
     };
     let num_rows = dp_rb.num_rows();
 
-    let old_start = downcast_optional_col::<TimestampNanosecondArray>(
-        dp_rb,
-        consts::START_TIME_UNIX_NANO,
-        DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC_TIME_ZONE.into())),
-    )?;
-    let old_int = downcast_optional_col::<Int64Array>(dp_rb, consts::INT_VALUE, DataType::Int64)?;
-    let old_dbl =
-        downcast_optional_col::<Float64Array>(dp_rb, consts::DOUBLE_VALUE, DataType::Float64)?;
+    let old_start = get_timestamp_nanosecond_array_opt(dp_rb, consts::START_TIME_UNIX_NANO)?;
+    let old_int = get_i64_array_opt(dp_rb, consts::INT_VALUE)?;
+    let old_dbl = get_f64_array_opt(dp_rb, consts::DOUBLE_VALUE)?;
 
     let mut keep_flags = if any_dropped {
         vec![true; num_rows]
@@ -943,7 +904,7 @@ pub fn mutate_number_points(
     if !has_start_col && let Some(a) = start_arr {
         fields.push(Arc::new(Field::new(
             consts::START_TIME_UNIX_NANO,
-            DataType::Timestamp(TimeUnit::Nanosecond, start_tz),
+            timestamp_nanosecond_type(),
             true,
         )));
         cols.push(a);
@@ -1102,6 +1063,7 @@ fn prune_empty_metrics(
     let filter = BooleanArray::new(BooleanBuffer::from(keep), None);
     let filtered = arrow::compute::filter_record_batch(m_rb, &filter)
         .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+    let surviving_metrics = filtered.clone();
     records.set(ArrowPayloadType::UnivariateMetrics, filtered)?;
 
     // Cascade pruning from surviving `UnivariateMetrics` rows to metric, resource,
@@ -1114,10 +1076,8 @@ fn prune_empty_metrics(
         if records.get(child_pt).is_none() {
             continue;
         }
-        let parent_rb = records
-            .get(ArrowPayloadType::UnivariateMetrics)
-            .expect("set above");
-        let Some(parent_ids) = UInt16Type::get_id_col_from_parent(parent_rb, child_pt)? else {
+        let Some(parent_ids) = UInt16Type::get_id_col_from_parent(&surviving_metrics, child_pt)?
+        else {
             let _ = records.remove(child_pt);
             continue;
         };
@@ -1142,7 +1102,7 @@ mod tests {
     use crate::proto::opentelemetry::resource::v1::Resource;
     use crate::testing::round_trip::otlp_to_otap;
     use arrow::array::StructArray;
-    use arrow::datatypes::Fields;
+    use arrow::datatypes::{Fields, TimeUnit};
     use std::collections::HashMap;
 
     fn make_two_dp_batch() -> OtapArrowRecords {
