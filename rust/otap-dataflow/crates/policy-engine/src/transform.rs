@@ -1,17 +1,20 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Masked `LogTransformPolicy` execution (`Add -> Redact`) over OTAP `OtapArrowRecords` for
-//! first-class log record fields (`body`, `severity_text`, `severity_number`, `event_name`),
-//! using sparse overlay editors and `pdata` adaptive builders while preserving untouched CBOR
-//! `Map` / `Slice` body payloads byte-for-byte.
+//! Masked 4-stage `LogTransformPolicy` execution (`1. Rename -> 2. Add -> 3. Remove -> 4. Redact`)
+//! over OTAP `OtapArrowRecords` for first-class log record fields and flat 1-segment log
+//! attributes, using sparse overlay editors and `pdata` adaptive builders while preserving
+//! untouched CBOR `Map` / `Slice` payloads byte-for-byte.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ahash::AHashMap;
-use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchOptions, StructArray};
-use arrow_schema::{Field, Schema};
+use ahash::{AHashMap, AHashSet};
+use arrow_array::{
+    Array, ArrayRef, Int32Array, RecordBatch, RecordBatchOptions, StringArray, StructArray,
+    UInt16Array,
+};
+use arrow_schema::{DataType, Field, Schema};
 use otel_arrow_dfe_pdata::arrays::{
     MaybeDictArrayAccessor, NullableArrayAccessor, StringArrayAccessor,
 };
@@ -20,29 +23,59 @@ use otel_arrow_dfe_pdata::encode::record::array::{
     ArrayAppend, ArrayAppendNulls, ArrayAppendStr, ArrayOptions, Int32ArrayBuilder,
     StringArrayBuilder, dictionary::DictionaryOptions,
 };
+use otel_arrow_dfe_pdata::encode::record::attributes::{
+    AnyValuesRecordsBuilder, StrKeysAttributesRecordBatchBuilder,
+};
 use otel_arrow_dfe_pdata::encode::record::logs::LogsBodyBuilder;
 use otel_arrow_dfe_pdata::otap::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otlp::attributes::AttributeValueType;
 use otel_arrow_dfe_pdata::otlp::common::AnyValueArrays;
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
-use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_pdata::schema::{FieldExt, consts};
 use regex_automata::meta::Regex as MetaRegex;
 
 use crate::bitset::DenseBitset;
 use crate::model::{
-    LogAdd, LogRecordField, LogTargetSelector, PolicyError, ScalarValue,
-    apply_regex_redaction_with_caps,
+    AttributePath, LogAdd, LogAttributeSelector, LogRecordField, LogRemove, LogRename,
+    LogTargetSelector, PolicyError, ScalarValue, apply_regex_redaction_with_caps,
 };
 #[cfg(test)]
 use crate::model::{LogTransformPolicy, compile_redact_regex};
+use crate::otap_ops::ParentIdColumn;
 
-/// Pre-compiled transform policy stage operations ready for global execution (`Add -> Redact`).
+/// Pre-compiled transform policy stage operations ready for global 4-stage execution.
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledTransformPolicy {
+    /// Stage 1: Rename operations.
+    pub(crate) rename: Vec<LogRename>,
     /// Stage 2: Add operations.
     pub(crate) add: Vec<LogAdd>,
+    /// Stage 3: Remove operations.
+    pub(crate) remove: Vec<LogRemove>,
     /// Stage 4: Redact operations with pre-compiled optional `MetaRegex`.
     pub(crate) redact: Vec<CompiledLogRedact>,
+}
+
+impl CompiledTransformPolicy {
+    /// Returns `true` if any operation in this transform policy reads or writes `LogAttrs`.
+    #[must_use]
+    pub(crate) fn touches_log_attributes(&self) -> bool {
+        self.rename.iter().any(|op| {
+            matches!(op.from, LogAttributeSelector::LogAttribute(_))
+                || matches!(op.to, LogAttributeSelector::LogAttribute(_))
+        }) || self
+            .remove
+            .iter()
+            .any(|op| matches!(op.target, LogAttributeSelector::LogAttribute(_)))
+            || self
+                .add
+                .iter()
+                .any(|op| matches!(op.target, LogTargetSelector::LogAttribute(_)))
+            || self
+                .redact
+                .iter()
+                .any(|op| matches!(op.target, LogTargetSelector::LogAttribute(_)))
+    }
 }
 
 /// Pre-compiled `LogRedact` operation.
@@ -77,7 +110,9 @@ impl CompiledTransformPolicy {
             });
         }
         Ok(Self {
+            rename: tx.rename.clone(),
             add: tx.add.clone(),
+            remove: tx.remove.clone(),
             redact,
         })
     }
@@ -466,15 +501,486 @@ impl<'a> RootSevNumEditor<'a> {
     }
 }
 
-/// Mutable columnar working state across root log record-field transform stages.
+fn append_scalar_to_any_values(builder: &mut AnyValuesRecordsBuilder, val: &ScalarValue) {
+    match val {
+        ScalarValue::String(s) => builder.append_str(s.as_bytes()),
+        ScalarValue::Int(i) => builder.append_int(*i),
+        ScalarValue::Double(d) => builder.append_double(*d),
+        ScalarValue::Bool(b) => builder.append_bool(*b),
+        ScalarValue::Bytes(b) => builder.append_bytes(b),
+    }
+}
+
+/// Streams an unmodified row directly from borrowed `AnyValueArrays` into `AnyValuesRecordsBuilder`
+/// without intermediate `String` or `Vec<u8>` allocations, preserving `Empty` and CBOR `Map` /
+/// `Slice` payloads byte-for-byte.
+fn append_anyval_from_arrays(
+    builder: &mut AnyValuesRecordsBuilder,
+    arrays: &AnyValueArrays<'_>,
+    row: usize,
+) {
+    if !arrays.attr_type.is_valid(row) {
+        builder.append_empty();
+        return;
+    }
+    match AttributeValueType::try_from(arrays.attr_type.value(row)) {
+        Ok(AttributeValueType::Str) => {
+            let s = arrays
+                .attr_str
+                .as_ref()
+                .and_then(|c| c.str_at(row))
+                .unwrap_or("");
+            builder.append_str(s.as_bytes());
+        }
+        Ok(AttributeValueType::Int) => {
+            let i = arrays
+                .attr_int
+                .as_ref()
+                .and_then(|c| c.value_at(row))
+                .unwrap_or(0);
+            builder.append_int(i);
+        }
+        Ok(AttributeValueType::Double) => {
+            let d = arrays
+                .attr_double
+                .and_then(|da| da.is_valid(row).then(|| da.value(row)))
+                .unwrap_or(0.0);
+            builder.append_double(d);
+        }
+        Ok(AttributeValueType::Bool) => {
+            if let Some(ba) = arrays.attr_bool
+                && ba.is_valid(row)
+            {
+                builder.append_bool(ba.value(row));
+            } else {
+                builder.append_empty();
+            }
+        }
+        Ok(AttributeValueType::Bytes) => {
+            let b = arrays
+                .attr_bytes
+                .as_ref()
+                .and_then(|c| c.slice_at(row))
+                .unwrap_or(&[]);
+            builder.append_bytes(b);
+        }
+        Ok(AttributeValueType::Map) => {
+            if let Some(raw) = arrays.attr_ser.as_ref().and_then(|c| c.slice_at(row)) {
+                builder.append_map(raw);
+            } else {
+                builder.append_empty();
+            }
+        }
+        Ok(AttributeValueType::Slice) => {
+            if let Some(raw) = arrays.attr_ser.as_ref().and_then(|c| c.slice_at(row)) {
+                builder.append_slice(raw);
+            } else {
+                builder.append_empty();
+            }
+        }
+        Ok(AttributeValueType::Empty) | Err(_) => builder.append_empty(),
+    }
+}
+
+/// Entry stored in `FlatAttrsEditor`'s overlay for a touched `(parent_id, key)` pair.
+enum AttrEntry {
+    /// Points to an existing unmodified row in `orig_rb` (zero value cloning).
+    /// When `moved == false`, the row is still emitted in-place during the `orig_rb` pass.
+    /// When `moved == true`, `row` was marked superseded (flat-renamed to a new key) and is
+    /// streamed from the overlay under its new key.
+    OrigRow { row: usize, moved: bool },
+    /// Newly added or mutated scalar value.
+    Owned(ScalarValue),
+}
+
+struct OrigAttrs<'a> {
+    rb: &'a RecordBatch,
+    parent_ids: ParentIdColumn<'a>,
+    keys: StringArrayAccessor<'a>,
+    arrays: AnyValueArrays<'a>,
+}
+
+/// Sparse overlay editor for flat 1-segment `LogAttrs` backed by `pdata`'s adaptive
+/// `StrKeysAttributesRecordBatchBuilder<u16>`.
+///
+/// Keys the overlay by `(u16, &'a str)` borrowed directly from `orig_rb` and `transforms` so
+/// flat attribute operations incur zero key `String` allocations. Untouched attributes (including
+/// `Empty` and CBOR `Map` / `Slice` payloads) stream directly from the input `RecordBatch`.
+struct FlatAttrsEditor<'a> {
+    orig: Option<OrigAttrs<'a>>,
+    orig_superseded: DenseBitset,
+    overlay: AHashMap<(u16, &'a str), Option<AttrEntry>>,
+    dirty: bool,
+}
+
+impl<'a> FlatAttrsEditor<'a> {
+    fn try_new(
+        rb_opt: Option<&'a RecordBatch>,
+        touched_pids: &DenseBitset,
+        touched_keys: &AHashSet<&'a str>,
+    ) -> Result<Self, PolicyError> {
+        let Some(rb) = rb_opt else {
+            return Ok(Self::empty());
+        };
+        let key_col = rb.column_by_name(consts::ATTRIBUTE_KEY).ok_or_else(|| {
+            PolicyError::Evaluation("LogAttrs batch is missing required 'key' column".into())
+        })?;
+        let keys = StringArrayAccessor::try_new(key_col)
+            .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+        let parent_ids = ParentIdColumn::from_batch(rb).ok_or_else(|| {
+            PolicyError::Evaluation(
+                "LogAttrs batch is missing or has invalid 'parent_id' column".into(),
+            )
+        })?;
+        let arrays =
+            AnyValueArrays::try_from(rb).map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+
+        let mut orig_superseded = DenseBitset::new();
+        let mut overlay: AHashMap<(u16, &'a str), Option<AttrEntry>> = AHashMap::new();
+
+        if !touched_pids.is_empty() && !touched_keys.is_empty() {
+            // Fast dictionary pre-filter: when key_col is dictionary-encoded and scanning the
+            // dictionary is cheap relative to the batch size, check touched_keys once per
+            // dictionary entry instead of hashing every attribute row.
+            let dict_watched: Option<(&'a StringArray, Vec<bool>)> = keys
+                .dict_values()
+                .filter(|vals| vals.len() <= 256 || vals.len() <= rb.num_rows())
+                .map(|vals| {
+                    let flags = (0..vals.len())
+                        .map(|i| vals.is_valid(i) && touched_keys.contains(vals.value(i)))
+                        .collect();
+                    (vals, flags)
+                });
+            let any_watched = dict_watched
+                .as_ref()
+                .is_none_or(|(_, flags)| flags.iter().any(|&hit| hit));
+
+            if any_watched {
+                for r in 0..rb.num_rows() {
+                    let k: &'a str = if let Some((vals, ref watched)) = dict_watched {
+                        let Some(di) = keys.valid_dict_idx(r) else {
+                            continue;
+                        };
+                        if !watched[di] {
+                            continue;
+                        }
+                        vals.value(di)
+                    } else {
+                        let Some(s) = keys.str_at(r) else {
+                            continue;
+                        };
+                        if !touched_keys.contains(s) {
+                            continue;
+                        }
+                        s
+                    };
+                    let Some(pid) = parent_ids.value_at(r) else {
+                        continue;
+                    };
+                    if !touched_pids.contains(u32::from(pid)) {
+                        continue;
+                    }
+                    if let Some(Some(AttrEntry::OrigRow { row: prev_r, .. })) = overlay.insert(
+                        (pid, k),
+                        Some(AttrEntry::OrigRow {
+                            row: r,
+                            moved: false,
+                        }),
+                    ) {
+                        // Duplicate key for the same parent_id: supersede earlier row (last-write-wins).
+                        orig_superseded.insert(prev_r as u32);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            orig: Some(OrigAttrs {
+                rb,
+                parent_ids,
+                keys,
+                arrays,
+            }),
+            orig_superseded,
+            overlay,
+            dirty: false,
+        })
+    }
+
+    fn empty() -> Self {
+        Self {
+            orig: None,
+            orig_superseded: DenseBitset::new(),
+            overlay: AHashMap::new(),
+            dirty: false,
+        }
+    }
+
+    /// Populates `used` with all `parent_id` values currently present in `orig` or `overlay` so
+    /// newly allocated `log.id` values never collide with existing attribute rows.
+    fn collect_used_parent_ids(&self, used: &mut DenseBitset) {
+        if let Some(ref orig) = self.orig {
+            for r in 0..orig.rb.num_rows() {
+                if let Some(pid) = orig.parent_ids.value_at(r) {
+                    used.insert(u32::from(pid));
+                }
+            }
+        }
+        for &(pid, _) in self.overlay.keys() {
+            used.insert(u32::from(pid));
+        }
+    }
+
+    fn contains_flat(&self, pid: u16, key: &'a str) -> bool {
+        matches!(self.overlay.get(&(pid, key)), Some(Some(_)))
+    }
+
+    fn set_flat(
+        &mut self,
+        pid: u16,
+        key: &'a str,
+        val: Cow<'_, ScalarValue>,
+        mode: WriteMode,
+    ) -> bool {
+        if !mode.allows(self.contains_flat(pid, key)) {
+            return false;
+        }
+        let k = (pid, key);
+        if let Some(Some(AttrEntry::OrigRow { row, moved: false })) = self.overlay.get(&k) {
+            self.orig_superseded.insert(*row as u32);
+        }
+        let _ = self
+            .overlay
+            .insert(k, Some(AttrEntry::Owned(val.into_owned())));
+        self.dirty = true;
+        true
+    }
+
+    fn remove_flat(&mut self, pid: u16, key: &'a str) -> bool {
+        let Some(prev) = self.overlay.get_mut(&(pid, key)).and_then(Option::take) else {
+            return false;
+        };
+        if let AttrEntry::OrigRow { row, moved: false } = prev {
+            self.orig_superseded.insert(row as u32);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Zero-copy flat-to-flat rename: preserves unmodified `OrigRow` values without cloning strings
+    /// or CBOR buffers.
+    fn rename_flat(&mut self, pid: u16, from_key: &'a str, to_key: &'a str, upsert: bool) {
+        if from_key == to_key || !self.contains_flat(pid, from_key) {
+            return;
+        }
+        if !upsert && self.contains_flat(pid, to_key) {
+            return;
+        }
+        let Some(src_entry) = self
+            .overlay
+            .get_mut(&(pid, from_key))
+            .and_then(Option::take)
+        else {
+            return;
+        };
+        let moved_entry = match src_entry {
+            AttrEntry::OrigRow { row, .. } => {
+                self.orig_superseded.insert(row as u32);
+                AttrEntry::OrigRow { row, moved: true }
+            }
+            other => other,
+        };
+        let tk = (pid, to_key);
+        if let Some(Some(AttrEntry::OrigRow { row, moved: false })) = self.overlay.get(&tk) {
+            self.orig_superseded.insert(*row as u32);
+        }
+        let _ = self.overlay.insert(tk, Some(moved_entry));
+        self.dirty = true;
+    }
+
+    fn get_flat_str(&self, pid: u16, key: &'a str) -> Option<Cow<'_, str>> {
+        let entry = self.overlay.get(&(pid, key))?.as_ref()?;
+        match entry {
+            AttrEntry::Owned(ScalarValue::String(s)) => Some(Cow::Borrowed(s.as_str())),
+            AttrEntry::Owned(_) => None,
+            AttrEntry::OrigRow { row, .. } => {
+                let arrays = &self.orig.as_ref()?.arrays;
+                if !arrays.attr_type.is_valid(*row)
+                    || arrays.attr_type.value(*row) != AttributeValueType::Str as u8
+                {
+                    return None;
+                }
+                let s = arrays
+                    .attr_str
+                    .as_ref()
+                    .and_then(|c| c.str_at(*row))
+                    .unwrap_or("");
+                Some(Cow::Borrowed(s))
+            }
+        }
+    }
+
+    /// Streams surviving untouched original rows and mutated/moved overlay entries into `pdata`'s
+    /// `StrKeysAttributesRecordBatchBuilder<u16>`. Preserves original schema metadata while
+    /// removing `SORT_COLUMNS`. Returns `Ok(None)` when every attribute was removed (so the caller
+    /// removes `LogAttrs` instead of attaching an empty 0-row batch).
+    fn finish_record_batch(self) -> Result<Option<RecordBatch>, PolicyError> {
+        let mut dirty_overlay: Vec<(u16, &str, &AttrEntry)> = self
+            .overlay
+            .iter()
+            .filter_map(|(&(pid, key), opt)| match opt {
+                Some(entry @ (AttrEntry::Owned(_) | AttrEntry::OrigRow { moved: true, .. })) => {
+                    Some((pid, key, entry))
+                }
+                _ => None,
+            })
+            .collect();
+        dirty_overlay.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+        let mut builder = StrKeysAttributesRecordBatchBuilder::<u16>::new();
+        let mut emitted_rows = 0usize;
+
+        if let Some(ref orig) = self.orig {
+            for r in 0..orig.rb.num_rows() {
+                if self.orig_superseded.contains(r as u32) {
+                    continue;
+                }
+                let Some(pid) = orig.parent_ids.value_at(r) else {
+                    continue;
+                };
+                let Some(k) = orig.keys.str_at(r) else {
+                    continue;
+                };
+                builder.append_parent_id(&pid);
+                builder.append_key(k);
+                append_anyval_from_arrays(&mut builder.any_values_builder, &orig.arrays, r);
+                emitted_rows += 1;
+            }
+        }
+
+        for (pid, key, entry) in dirty_overlay {
+            builder.append_parent_id(&pid);
+            builder.append_key(key);
+            match entry {
+                AttrEntry::Owned(val) => {
+                    append_scalar_to_any_values(&mut builder.any_values_builder, val);
+                }
+                AttrEntry::OrigRow { row, .. } => {
+                    if let Some(ref orig) = self.orig {
+                        append_anyval_from_arrays(
+                            &mut builder.any_values_builder,
+                            &orig.arrays,
+                            *row,
+                        );
+                    } else {
+                        builder.any_values_builder.append_empty();
+                    }
+                }
+            }
+            emitted_rows += 1;
+        }
+
+        if emitted_rows == 0 {
+            return Ok(None);
+        }
+
+        let rb = builder
+            .finish()
+            .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+
+        let mut metadata = self
+            .orig
+            .as_ref()
+            .map(|o| o.rb.schema().metadata().clone())
+            .unwrap_or_default();
+        let _ = metadata.remove(consts::metadata::SORT_COLUMNS);
+        let rb = if metadata.is_empty() {
+            rb
+        } else {
+            RecordBatch::try_new(
+                Arc::new(Schema::new_with_metadata(
+                    rb.schema().fields().clone(),
+                    metadata,
+                )),
+                rb.columns().to_vec(),
+            )
+            .map_err(|e| PolicyError::Evaluation(e.to_string()))?
+        };
+        Ok(Some(rb))
+    }
+}
+
+/// Mutable columnar working state across all 4 transform stages on one `Logs` batch.
 struct TransformState<'a> {
+    num_rows: usize,
     body_editor: Option<BodyEditor<'a>>,
     sev_text_editor: Option<RootStrEditor<'a>>,
     sev_num_editor: Option<RootSevNumEditor<'a>>,
     event_name_editor: Option<RootStrEditor<'a>>,
+    attrs_editor: Option<FlatAttrsEditor<'a>>,
+    existing_log_ids: Option<&'a UInt16Array>,
+    mut_log_ids: Option<Vec<Option<u16>>>,
+    used_log_ids: Option<DenseBitset>,
+    next_log_id_candidate: u32,
 }
 
 impl<'a> TransformState<'a> {
+    #[inline]
+    fn get_log_id(&self, row: usize) -> Option<u16> {
+        if let Some(ref ids) = self.mut_log_ids {
+            ids[row]
+        } else {
+            self.existing_log_ids
+                .and_then(|a| a.is_valid(row).then(|| a.value(row)))
+        }
+    }
+
+    fn get_or_alloc_log_id(&mut self, row: usize) -> Option<u16> {
+        if let Some(id) = self.get_log_id(row) {
+            return Some(id);
+        }
+        // Find a free u16 ID before materializing `mut_log_ids` so exhaustion never dirties the root batch.
+        let used = self.used_log_ids.get_or_insert_with(|| {
+            let mut bm = DenseBitset::new();
+            if let Some(arr) = self.existing_log_ids {
+                for i in 0..self.num_rows {
+                    if arr.is_valid(i) {
+                        bm.insert(u32::from(arr.value(i)));
+                    }
+                }
+            }
+            if let Some(ref editor) = self.attrs_editor {
+                editor.collect_used_parent_ids(&mut bm);
+            }
+            bm
+        });
+        while self.next_log_id_candidate <= u32::from(u16::MAX)
+            && used.contains(self.next_log_id_candidate)
+        {
+            self.next_log_id_candidate += 1;
+        }
+        if self.next_log_id_candidate > u32::from(u16::MAX) {
+            return None;
+        }
+        let new_id = self.next_log_id_candidate as u16;
+        used.insert(self.next_log_id_candidate);
+        self.next_log_id_candidate += 1;
+
+        let num_rows = self.num_rows;
+        let existing_log_ids = self.existing_log_ids;
+        let ids = self.mut_log_ids.get_or_insert_with(|| {
+            if let Some(arr) = existing_log_ids {
+                (0..num_rows)
+                    .map(|i| arr.is_valid(i).then(|| arr.value(i)))
+                    .collect()
+            } else {
+                vec![None; num_rows]
+            }
+        });
+        ids[row] = Some(new_id);
+        Some(new_id)
+    }
+
     fn get_str_for_redact(
         &self,
         row: usize,
@@ -494,6 +1000,9 @@ impl<'a> TransformState<'a> {
                 .as_ref()?
                 .get_str(row)
                 .map(Cow::Borrowed),
+            LogTargetSelector::LogAttribute(AttributePath { path }) if path.len() == 1 => self
+                .get_log_id(row)
+                .and_then(|pid| self.attrs_editor.as_ref()?.get_flat_str(pid, &path[0])),
             LogTargetSelector::RecordField(_)
             | LogTargetSelector::LogAttribute(_)
             | LogTargetSelector::BodyField(_) => None,
@@ -562,9 +1071,63 @@ impl<'a> TransformState<'a> {
                 e.set(row, s);
                 true
             }
+            LogTargetSelector::LogAttribute(AttributePath { path }) if path.len() == 1 => {
+                let key = path[0].as_str();
+                if let Some(pid) = self.get_log_id(row) {
+                    return self
+                        .attrs_editor
+                        .as_mut()
+                        .is_some_and(|ed| ed.set_flat(pid, key, val, mode));
+                }
+                // Missing `log.id` implies no existing attributes; never allocate an ID for update-only.
+                if matches!(mode, WriteMode::UpdateExistingOnly) {
+                    return false;
+                }
+                let Some(pid) = self.get_or_alloc_log_id(row) else {
+                    return false;
+                };
+                self.attrs_editor
+                    .as_mut()
+                    .is_some_and(|ed| ed.set_flat(pid, key, val, mode))
+            }
             LogTargetSelector::RecordField(_)
             | LogTargetSelector::LogAttribute(_)
             | LogTargetSelector::BodyField(_) => false,
+        }
+    }
+
+    fn apply_rename_stage(
+        &mut self,
+        transforms: &'a [CompiledTransformPolicy],
+        policy_matches: &[DenseBitset],
+    ) {
+        for (tx, mask) in transforms.iter().zip(policy_matches.iter()) {
+            if mask.is_empty() || tx.rename.is_empty() {
+                continue;
+            }
+            for op in &tx.rename {
+                let (
+                    LogAttributeSelector::LogAttribute(AttributePath { path: from_path }),
+                    LogAttributeSelector::LogAttribute(AttributePath { path: to_path }),
+                ) = (&op.from, &op.to)
+                else {
+                    continue;
+                };
+                if from_path.len() != 1 || to_path.len() != 1 || from_path == to_path {
+                    continue;
+                }
+                let from_key = from_path[0].as_str();
+                let to_key = to_path[0].as_str();
+                for row_u32 in mask.iter() {
+                    let row = row_u32 as usize;
+                    let Some(pid) = self.get_log_id(row) else {
+                        continue;
+                    };
+                    if let Some(ref mut ed) = self.attrs_editor {
+                        ed.rename_flat(pid, from_key, to_key, op.upsert);
+                    }
+                }
+            }
         }
     }
 
@@ -586,6 +1149,35 @@ impl<'a> TransformState<'a> {
                         Cow::Borrowed(&op.value),
                         mode,
                     );
+                }
+            }
+        }
+    }
+
+    fn apply_remove_stage(
+        &mut self,
+        transforms: &'a [CompiledTransformPolicy],
+        policy_matches: &[DenseBitset],
+    ) {
+        for (tx, mask) in transforms.iter().zip(policy_matches.iter()) {
+            if mask.is_empty() || tx.remove.is_empty() {
+                continue;
+            }
+            for op in &tx.remove {
+                let LogAttributeSelector::LogAttribute(AttributePath { path }) = &op.target else {
+                    continue;
+                };
+                if path.len() != 1 {
+                    continue;
+                }
+                let key = path[0].as_str();
+                for row_u32 in mask.iter() {
+                    let Some(pid) = self.get_log_id(row_u32 as usize) else {
+                        continue;
+                    };
+                    if let Some(ref mut ed) = self.attrs_editor {
+                        let _ = ed.remove_flat(pid, key);
+                    }
                 }
             }
         }
@@ -654,8 +1246,12 @@ impl<'a> TransformState<'a> {
         }
     }
 
-    /// Rebuilds the root `Logs` `RecordBatch` in a single pass if any root column changed.
-    fn rebuild_root_batch(&self, root: &RecordBatch) -> Result<Option<RecordBatch>, PolicyError> {
+    /// Rebuilds the root `Logs` `RecordBatch` in a single pass if any root column or `log.id`
+    /// changed, moving owned `mut_log_ids` without cloning.
+    fn rebuild_root_batch(
+        &mut self,
+        root: &RecordBatch,
+    ) -> Result<Option<RecordBatch>, PolicyError> {
         enum ColumnUpdate {
             Replace(Arc<Field>, ArrayRef),
             Remove,
@@ -663,6 +1259,16 @@ impl<'a> TransformState<'a> {
 
         let schema = root.schema();
         let mut updates: Vec<(&'static str, ColumnUpdate)> = Vec::new();
+        if let Some(ids) = self.mut_log_ids.take() {
+            updates.push((
+                consts::ID,
+                ColumnUpdate::Replace(
+                    Arc::new(Field::new(consts::ID, DataType::UInt16, true).with_plain_encoding()),
+                    Arc::new(UInt16Array::from(ids)),
+                ),
+            ));
+        }
+
         let mut record_update = |col_name: &'static str, opt_arr: Option<ArrayRef>| {
             if let Some(arr) = opt_arr {
                 updates.push((
@@ -742,9 +1348,10 @@ impl<'a> TransformState<'a> {
     }
 }
 
-/// Executes matching `CompiledTransformPolicy` operations (`Add -> Redact`) directly on
-/// `OtapArrowRecords` for first-class record fields without splitting and re-concatenating
-/// batches.
+/// Executes all matching `CompiledTransformPolicy` stages in official `opentelemetry-proto#865`
+/// order (`1. Rename -> 2. Add -> 3. Remove -> 4. Redact`) directly on `OtapArrowRecords` for
+/// first-class record fields and flat 1-segment log attributes without splitting and
+/// re-concatenating batches.
 ///
 /// `policy_matches` must be aligned with `transforms` (which are pre-sorted by ascending
 /// `policy_id`).
@@ -768,10 +1375,27 @@ pub(crate) fn apply_spec_transforms_masked(
     let mut touches_sev_text = false;
     let mut touches_sev_num = false;
     let mut touches_event_name = false;
+    let mut touches_log_attrs = false;
+    let mut touched_attr_keys: AHashSet<&str> = AHashSet::new();
+    let mut touched_attr_rows = DenseBitset::new();
 
     for (tx, mask) in transforms.iter().zip(policy_matches.iter()) {
         if mask.is_empty() {
             continue;
+        }
+        let mut policy_touches_attrs = false;
+        for sel in tx
+            .rename
+            .iter()
+            .flat_map(|op| [&op.from, &op.to])
+            .chain(tx.remove.iter().map(|op| &op.target))
+        {
+            if let LogAttributeSelector::LogAttribute(p) = sel
+                && p.path.len() == 1
+            {
+                let _ = touched_attr_keys.insert(p.path[0].as_str());
+                policy_touches_attrs = true;
+            }
         }
         for (target, is_redact) in tx
             .add
@@ -790,12 +1414,51 @@ pub(crate) fn apply_spec_transforms_masked(
                 LogTargetSelector::RecordField(LogRecordField::EventName) => {
                     touches_event_name = true;
                 }
+                LogTargetSelector::LogAttribute(p) if p.path.len() == 1 => {
+                    let _ = touched_attr_keys.insert(p.path[0].as_str());
+                    policy_touches_attrs = true;
+                }
                 LogTargetSelector::RecordField(_)
                 | LogTargetSelector::LogAttribute(_)
                 | LogTargetSelector::BodyField(_) => {}
             }
         }
+        if policy_touches_attrs {
+            touches_log_attrs = true;
+            touched_attr_rows.or_assign(mask);
+        }
     }
+
+    // Read existing log ID column directly without allocating a Vec copy up front.
+    let existing_log_ids: Option<&UInt16Array> = if touches_log_attrs {
+        match root.column_by_name(consts::ID) {
+            None => None,
+            Some(c) => Some(c.as_any().downcast_ref::<UInt16Array>().ok_or_else(|| {
+                PolicyError::Evaluation(format!(
+                    "unsupported logs.id column data type: {:?}",
+                    c.data_type()
+                ))
+            })?),
+        }
+    } else {
+        None
+    };
+
+    let mut touched_pids = DenseBitset::new();
+    if touches_log_attrs && let Some(id_arr) = existing_log_ids {
+        for row_u32 in touched_attr_rows.iter() {
+            let r = row_u32 as usize;
+            if r < id_arr.len() && id_arr.is_valid(r) {
+                touched_pids.insert(u32::from(id_arr.value(r)));
+            }
+        }
+    }
+
+    let orig_log_attrs = if touches_log_attrs {
+        batch.get(ArrowPayloadType::LogAttrs).cloned()
+    } else {
+        None
+    };
 
     let body_editor = if touches_root_body {
         Some(BodyEditor::try_new(&root, num_rows)?)
@@ -825,21 +1488,53 @@ pub(crate) fn apply_spec_transforms_masked(
     } else {
         None
     };
+    let attrs_editor = if touches_log_attrs {
+        Some(FlatAttrsEditor::try_new(
+            orig_log_attrs.as_ref(),
+            &touched_pids,
+            &touched_attr_keys,
+        )?)
+    } else {
+        None
+    };
 
     let mut state = TransformState {
+        num_rows,
         body_editor,
         sev_text_editor,
         sev_num_editor,
         event_name_editor,
+        attrs_editor,
+        existing_log_ids,
+        mut_log_ids: None,
+        used_log_ids: None,
+        next_log_id_candidate: 0,
     };
 
+    state.apply_rename_stage(transforms, policy_matches);
     state.apply_add_stage(transforms, policy_matches);
+    state.apply_remove_stage(transforms, policy_matches);
     state.apply_redact_stage(transforms, policy_matches);
 
     if let Some(new_root) = state.rebuild_root_batch(&root)? {
         batch
             .set(ArrowPayloadType::Logs, new_root)
             .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+    }
+
+    if let Some(editor) = state.attrs_editor
+        && editor.dirty
+    {
+        match editor.finish_record_batch()? {
+            None => {
+                let _ = batch.remove(ArrowPayloadType::LogAttrs);
+            }
+            Some(rb) => {
+                batch
+                    .set(ArrowPayloadType::LogAttrs, rb)
+                    .map_err(|e| PolicyError::Evaluation(e.to_string()))?;
+            }
+        }
     }
 
     Ok(())
@@ -861,6 +1556,30 @@ pub(crate) fn validate_root_editors_for_test(
     }
     if check_sev_num {
         let _ = RootSevNumEditor::try_new(root, consts::SEVERITY_NUMBER, num_rows)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn validate_attr_editor_for_test(
+    root: &RecordBatch,
+    attrs: Option<&RecordBatch>,
+    check_log_id: bool,
+    check_attrs: bool,
+) -> Result<(), PolicyError> {
+    if check_log_id
+        && let Some(c) = root.column_by_name(consts::ID)
+        && c.as_any().downcast_ref::<UInt16Array>().is_none()
+    {
+        return Err(PolicyError::Evaluation(format!(
+            "unsupported logs.id column data type: {:?}",
+            c.data_type()
+        )));
+    }
+    if check_attrs {
+        let empty_pids = DenseBitset::new();
+        let empty_keys = AHashSet::new();
+        let _ = FlatAttrsEditor::try_new(attrs, &empty_pids, &empty_keys)?;
     }
     Ok(())
 }
