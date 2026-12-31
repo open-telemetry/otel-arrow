@@ -350,16 +350,27 @@ fn replace_column(batch: &RecordBatch, index: usize, col: ArrayRef) -> Result<Re
     .map_err(|e| e.to_string())
 }
 
+const MAX_STRING_COL_BYTES: usize = i32::MAX as usize;
+
 fn rebuild_string_column(
     old_col: &ArrayRef,
     edits: &[(usize, &ValueEdit)],
 ) -> Result<ArrayRef, String> {
+    rebuild_string_column_with_limit(old_col, edits, MAX_STRING_COL_BYTES)
+}
+
+fn rebuild_string_column_with_limit(
+    old_col: &ArrayRef,
+    edits: &[(usize, &ValueEdit)],
+    max_bytes: usize,
+) -> Result<ArrayRef, String> {
     let strings = StringArrayAccessor::try_new(old_col)
         .map_err(|_| "unsupported string column encoding".to_string())?;
     let len = old_col.len();
-    let mut builder = StringBuilder::with_capacity(len, len * 16);
+    let mut builder = StringBuilder::with_capacity(len, len.saturating_mul(16));
     let mut scratch = String::new();
     let mut next_edit = 0;
+    let mut total_bytes: usize = 0;
 
     for row in 0..len {
         let Some(text) = strings.str_at(row) else {
@@ -371,6 +382,10 @@ fn rebuild_string_column(
             next_edit += 1;
         }
         if first == next_edit {
+            total_bytes = total_bytes
+                .checked_add(text.len())
+                .filter(|&n| n <= max_bytes)
+                .ok_or_else(|| "rewritten string column exceeds byte limit".to_string())?;
             builder.append_value(text);
             continue;
         }
@@ -389,6 +404,10 @@ fn rebuild_string_column(
             pos = end;
         }
         scratch.push_str(&text[pos..]);
+        total_bytes = total_bytes
+            .checked_add(scratch.len())
+            .filter(|&n| n <= max_bytes)
+            .ok_or_else(|| "rewritten string column exceeds byte limit".to_string())?;
         builder.append_value(&scratch);
     }
 
