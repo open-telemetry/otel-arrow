@@ -40,6 +40,14 @@ pub mod auth {
     }
 }
 
+/// Metadata capabilities (shared `Send + Sync` trait variants).
+pub mod metadata {
+    /// Shared (Send + Sync) trait variant of the metadata-lookup capability.
+    pub mod metadata_lookup {
+        pub use crate::capability::metadata::metadata_lookup::shared::MetadataLookup;
+    }
+}
+
 /// Shared (Send + Sync) trait variant of the vendor-bundle capability.
 pub mod vendor_bundle {
     pub use crate::capability::vendor_bundle::shared::VendorBundle;

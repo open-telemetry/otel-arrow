@@ -1,0 +1,25 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Each live component fixture starts two pipelines in the same engine from this
+# template. The runner supplies a separate input_address and output_file for each.
+#
+# In main, the runner adds, reconfigures, and removes the component under test.
+# To detect disruption to an unrelated pipeline, it sends marked records through
+# observer after submission and again after commit, checking its generation.
+# The separate observer-continuity scenario holds a replacement open until
+# observer has delivered a record on its original generation.
+nodes:
+  input:
+    type: receiver:syslog_cef
+    config:
+      batch: { max_size: 1 }
+      protocol:
+        tcp: { listening_addr: '{{ input_address }}' }
+  out:
+    type: exporter:file
+    config:
+      path: '{{ output_file }}'
+connections:
+  - from: input
+    to: out

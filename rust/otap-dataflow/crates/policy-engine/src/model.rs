@@ -3,9 +3,6 @@
 
 //! Data model for `opentelemetry.proto.policies.v1development` (`open-telemetry/opentelemetry-proto#865`).
 
-// Crate-internal helpers are exercised by unit tests until the evaluation engine is implemented.
-#![allow(dead_code)]
-
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt::Write as _;

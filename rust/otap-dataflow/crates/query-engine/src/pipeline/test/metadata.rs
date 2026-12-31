@@ -27,6 +27,7 @@ use otel_arrow_dfe_engine::testing::context::ContextFixture;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::*;
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::*;
+use otel_arrow_dfe_pdata::proto::opentelemetry::resource::v1::*;
 use otel_arrow_dfe_pdata::testing::round_trip::{otap_to_otlp, otlp_to_otap, to_logs_data};
 use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 use otel_arrow_dfe_query_engine_languages::opl::parser::OplParser;
@@ -661,6 +662,92 @@ async fn test_filter_by_is_transport_header_string() {
     assert!(result.is_empty());
 }
 
+/// Scenario: assign the value of asserting that the transport header value is null the resource
+/// attribute in the case where the resource IDs are not aligned with the log IDs. This is a
+/// regression against a case where if the value of the source expression had the wrong scope,
+/// it could be joined to the resource using the wrong ID space
+/// Guarantees: header value properly assigned to attribute
+#[tokio::test]
+async fn test_assign_resource_attribute_from_metadata_null_assertion_with_ids_not_aligned() {
+    let header_name = "foo";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
+    let pipeline_options = PipelineOptions {
+        node_bindings: context.node_bindings(),
+        ..Default::default()
+    };
+
+    let mut logs_data1 = to_logs_data(vec![
+        LogRecord::build()
+            .event_name("hello.world")
+            .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+            .finish(),
+        LogRecord::build()
+            .event_name("hello.world")
+            .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+            .finish(),
+        LogRecord::build()
+            .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+            .event_name("hello.world")
+            .finish(),
+    ]);
+
+    logs_data1.resource_logs[0].resource = Some(
+        Resource::build()
+            .attributes(vec![KeyValue::new("x", AnyValue::new_string("baz1"))])
+            .finish(),
+    );
+    let mut logs_data2 = to_logs_data(vec![
+        LogRecord::build()
+            .event_name("hello.world")
+            .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+            .finish(),
+        LogRecord::build()
+            .attributes(vec![KeyValue::new("foo", AnyValue::new_string("baz"))])
+            .event_name("hello.world")
+            .finish(),
+    ]);
+
+    logs_data2.resource_logs[0].resource = Some(
+        Resource::build()
+            .attributes(vec![KeyValue::new("x", AnyValue::new_string("baz2"))])
+            .finish(),
+    );
+    let batch = LogsData {
+        resource_logs: vec![
+            logs_data1.resource_logs.pop().unwrap(),
+            logs_data2.resource_logs.pop().unwrap(),
+        ],
+    };
+
+    let batch = otlp_to_otap(&OtlpProtoMessage::Logs(batch));
+
+    let query = r#"signals | 
+        // filter out some logs to cause an possible Id misalignment
+        where resource.attributes["x"] == "baz2" |
+        // assign what should result to "true" because the header doesn't exist
+        set resource.attributes["missing"] = transport_header_string_value("foo") == null"#;
+
+    let result =
+        execute_pipeline(query, pipeline_options.clone(), batch, Metadata::default()).await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("wrong signal type")
+    };
+
+    assert_eq!(result.resource_logs.len(), 1);
+
+    for resource_log in result.resource_logs {
+        let header = resource_log
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes
+            .iter()
+            .find(|attr| attr == &&KeyValue::new("missing", AnyValue::new_bool(true)));
+        assert!(header.is_some())
+    }
+}
+
 // -- transport_header_string_value tests --
 
 /// Scenario: transport_header_string_value returns the string value when a text header is present
@@ -713,6 +800,68 @@ async fn test_transport_header_string_value_returns_value() {
 
     for log_record in log_records {
         let attr = &log_record.attributes[0];
+        assert_eq!(
+            attr,
+            &KeyValue::new("hdr_val", AnyValue::new_string("my-header-value"))
+        );
+    }
+}
+
+/// Scenario: transport_header_string_value returns the string that is assigned to a resource
+/// attribute
+/// Guarantees: correctly assigns the value to this attribute
+#[tokio::test]
+async fn test_assign_transport_header_value_to_resource_attr() {
+    let header_name = "foo";
+    let header_val = "my-header-value";
+    let context = HeaderContext::text(header_name, ContextEntryTake::All);
+    let pipeline_options = PipelineOptions {
+        node_bindings: context.node_bindings(),
+        ..Default::default()
+    };
+
+    let metadata = context.with_text(&[header_val]);
+
+    let query =
+        "signals | set resource.attributes[\"hdr_val\"] = transport_header_string_value(\"foo\")";
+
+    let result = execute_pipeline(
+        query,
+        pipeline_options.clone(),
+        create_single_row_log_batch(Default::default()),
+        metadata.clone(),
+    )
+    .await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("wrong signal type")
+    };
+    let attr = &result.resource_logs[0]
+        .resource
+        .as_ref()
+        .unwrap()
+        .attributes[0];
+    assert_eq!(
+        attr,
+        &KeyValue::new("hdr_val", AnyValue::new_string("my-header-value"))
+    );
+
+    // test it also works when the batch has multiple rows
+    let result = execute_pipeline(
+        query,
+        pipeline_options.clone(),
+        create_multi_row_log_batch(3),
+        metadata.clone(),
+    )
+    .await;
+
+    let OtlpProtoMessage::Logs(result) = otap_to_otlp(&result) else {
+        panic!("wrong signal type")
+    };
+    assert_eq!(result.resource_logs.len(), 1);
+
+    for resource_log in result.resource_logs {
+        let attr = &resource_log.resource.as_ref().unwrap().attributes[0];
         assert_eq!(
             attr,
             &KeyValue::new("hdr_val", AnyValue::new_string("my-header-value"))

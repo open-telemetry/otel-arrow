@@ -10,34 +10,59 @@ use std::{
 };
 
 use ahash::AHashMap;
+use arrow::{array::BooleanArray, compute::FilterBuilder};
 use otel_arrow_contrib_data_engine_expressions::*;
+use roaring::RoaringBitmap;
 
 use crate::{engine_diagnostic::*, resolved_value::ResolvedSingleOrDictionaryValue, *};
+
+pub(crate) type VariableMap<'pipeline> =
+    AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>;
 
 pub struct ExecutionContext<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>> {
     diagnostics: ColumnarEngineDiagnosticReceiverImpl<'a, 'pipeline>,
     pipeline: &'pipeline PipelineExpression,
     variables: ExecutionContextVariables<'a, 'pipeline>,
     records: Option<TRecords>,
+    /// Rows the current operation may affect; `None` selects every row.
+    key_filter: Option<RoaringBitmap>,
 }
 
 impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
     ExecutionContext<'a, 'pipeline, TRecords>
 {
-    pub(crate) fn new(
+    /// Creates a pipeline context whose variable reads and writes use shared globals.
+    pub(crate) fn new_root(
         diagnostic_level: ColumnarEngineDiagnosticLevel,
         diagnostics: &'a RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
         pipeline: &'pipeline PipelineExpression,
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
         records: Option<TRecords>,
     ) -> ExecutionContext<'a, 'pipeline, TRecords> {
         Self {
             diagnostics: ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, diagnostics),
             pipeline,
-            variables: ExecutionContextVariables::new(global_variables),
+            variables: ExecutionContextVariables::new_root(global_variables),
             records,
+            key_filter: None,
+        }
+    }
+
+    /// Creates a context with private local writes and local-first reads that fall back to globals.
+    pub(crate) fn new_scope(
+        diagnostic_level: ColumnarEngineDiagnosticLevel,
+        diagnostics: &'a RefCell<Vec<ColumnarEngineDiagnostic<'pipeline>>>,
+        pipeline: &'pipeline PipelineExpression,
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
+        local_variables: Option<RefCell<VariableMap<'pipeline>>>,
+        records: Option<TRecords>,
+    ) -> ExecutionContext<'a, 'pipeline, TRecords> {
+        Self {
+            diagnostics: ColumnarEngineDiagnosticReceiverImpl::new(diagnostic_level, diagnostics),
+            pipeline,
+            variables: ExecutionContextVariables::new_scope(global_variables, local_variables),
+            records,
+            key_filter: None,
         }
     }
 
@@ -45,6 +70,22 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         &self,
     ) -> &ColumnarEngineDiagnosticReceiverImpl<'a, 'pipeline> {
         &self.diagnostics
+    }
+
+    /// Creates a context over a copy of this context's records. The copy owns copies of the
+    /// locals and every open branch scope (its writes never reach this context), shares the
+    /// globals, and starts without a key filter.
+    pub(crate) fn new_copy<TCopy: ColumnarRecords<'pipeline>>(
+        &self,
+        records: TCopy,
+    ) -> ExecutionContext<'a, 'pipeline, TCopy> {
+        ExecutionContext {
+            diagnostics: self.diagnostics.clone(),
+            pipeline: self.pipeline,
+            variables: self.variables.copy(),
+            records: Some(records),
+            key_filter: None,
+        }
     }
 
     pub fn is_diagnostic_level_enabled(
@@ -79,6 +120,16 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         &self.variables
     }
 
+    /// Starts a nested variable scope whose writes shadow outer variables until
+    /// [`Self::end_branch_scope`] discards it.
+    pub(crate) fn begin_branch_scope(&mut self) {
+        self.variables.begin_branch_scope();
+    }
+
+    pub(crate) fn end_branch_scope(&mut self) {
+        self.variables.end_branch_scope();
+    }
+
     pub fn get_records(&self) -> Option<&TRecords> {
         self.records.as_ref()
     }
@@ -87,8 +138,53 @@ impl<'a, 'pipeline, TRecords: ColumnarRecords<'pipeline>>
         self.records.as_mut()
     }
 
-    pub fn into_parts(self) -> Option<TRecords> {
-        self.records
+    pub fn get_key_filter(&self) -> Option<&RoaringBitmap> {
+        self.key_filter.as_ref()
+    }
+
+    pub(crate) fn replace_key_filter(
+        &mut self,
+        key_filter: Option<RoaringBitmap>,
+    ) -> Option<RoaringBitmap> {
+        std::mem::replace(&mut self.key_filter, key_filter)
+    }
+
+    pub(crate) fn get_records_mut_and_key_filter(
+        &mut self,
+    ) -> (Option<&mut TRecords>, Option<&RoaringBitmap>) {
+        (self.records.as_mut(), self.key_filter.as_ref())
+    }
+
+    pub(crate) fn filter_local_variables(
+        &mut self,
+        expression: &'pipeline dyn Expression,
+        keep_rows: &BooleanArray,
+    ) {
+        let mut predicate = None;
+        let scopes = self
+            .variables
+            .local_variables
+            .iter_mut()
+            .chain(self.variables.branch_scopes.iter_mut());
+        for (name, value) in scopes.flat_map(RefCell::get_mut) {
+            let ResolvedSingleOrDictionaryValue::Dictionary(dictionary) = value else {
+                continue;
+            };
+            let predicate = predicate.get_or_insert_with(|| FilterBuilder::new(keep_rows).build());
+            if let Err(error) = dictionary.filter_rows(keep_rows, predicate) {
+                self.diagnostics.add_diagnostic_if_enabled(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    expression,
+                    || format!("Could not filter local variable '{name}': {error}"),
+                );
+                *value = ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Null);
+            }
+        }
+    }
+
+    pub fn into_parts(self) -> (Option<TRecords>, Option<RefCell<VariableMap<'pipeline>>>) {
+        debug_assert!(self.variables.branch_scopes.is_empty());
+        (self.records, self.variables.local_variables)
     }
 }
 
@@ -106,55 +202,107 @@ impl<'pipeline, TRecords: ColumnarRecords<'pipeline>> Display
 }
 
 pub struct ExecutionContextVariables<'a, 'pipeline> {
-    global_variables: &'a RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
-    local_variables: RefCell<AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>>,
+    global_variables: &'a RefCell<VariableMap<'pipeline>>,
+    local_variables: Option<RefCell<VariableMap<'pipeline>>>,
+    /// Nested branch scopes, innermost last. They shadow the locals and globals and are
+    /// discarded when their branch ends.
+    branch_scopes: Vec<RefCell<VariableMap<'pipeline>>>,
 }
 
 impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
-    pub(crate) fn new(
-        global_variables: &'a RefCell<
-            AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>,
-        >,
-    ) -> Self {
+    pub(crate) fn new_root(global_variables: &'a RefCell<VariableMap<'pipeline>>) -> Self {
         Self {
             global_variables,
-            local_variables: RefCell::new(AHashMap::new()),
+            local_variables: None,
+            branch_scopes: Vec::new(),
         }
     }
 
+    pub(crate) fn new_scope(
+        global_variables: &'a RefCell<VariableMap<'pipeline>>,
+        local_variables: Option<RefCell<VariableMap<'pipeline>>>,
+    ) -> Self {
+        Self {
+            global_variables,
+            local_variables: Some(local_variables.unwrap_or_else(|| RefCell::new(AHashMap::new()))),
+            branch_scopes: Vec::new(),
+        }
+    }
+
+    fn begin_branch_scope(&mut self) {
+        self.branch_scopes.push(RefCell::new(AHashMap::new()));
+    }
+
+    fn end_branch_scope(&mut self) {
+        self.branch_scopes.pop().expect("branch scope was started");
+    }
+
+    fn get_innermost_variables(&self) -> &RefCell<VariableMap<'pipeline>> {
+        self.branch_scopes
+            .last()
+            .or(self.local_variables.as_ref())
+            .unwrap_or(self.global_variables)
+    }
+
+    /// Copies the locals and branch scopes so writes to the copy never reach this instance.
+    /// Globals stay shared.
+    fn copy(&self) -> Self {
+        let copy = |vars: &RefCell<VariableMap<'pipeline>>| RefCell::new(vars.borrow().clone());
+        Self {
+            global_variables: self.global_variables,
+            local_variables: self.local_variables.as_ref().map(copy),
+            branch_scopes: self.branch_scopes.iter().map(copy).collect(),
+        }
+    }
+
+    /// Reads a variable from the innermost scope which defines it.
     pub fn get_global_or_local_variable(
         &self,
         name: &str,
     ) -> Option<Ref<'_, ResolvedSingleOrDictionaryValue<'pipeline>>> {
-        let vars = self.local_variables.borrow();
-
-        let var = Ref::filter_map(vars, |v| v.get(name));
-
-        if let Ok(v) = var {
-            return Some(v);
+        for vars in self
+            .branch_scopes
+            .iter()
+            .rev()
+            .chain(self.local_variables.as_ref())
+        {
+            if let Ok(v) = Ref::filter_map(vars.borrow(), |v| v.get(name)) {
+                return Some(v);
+            }
         }
 
         Ref::filter_map(self.global_variables.borrow(), |v| v.get(name)).ok()
     }
 
-    #[cfg(test)]
-    pub fn get_local_variables(
+    /// Borrows a variable for an in-place update. A variable defined only in an outer scope
+    /// is first copied into the writable scope so the outer value is never changed.
+    pub fn get_variable_for_update(
         &self,
-    ) -> Ref<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>> {
-        self.local_variables.borrow()
+        name: &str,
+    ) -> Option<RefMut<'_, ResolvedSingleOrDictionaryValue<'pipeline>>> {
+        let innermost = self.get_innermost_variables();
+        if !innermost.borrow().contains_key(name) {
+            let value = self.get_global_or_local_variable(name)?.clone();
+            innermost.borrow_mut().insert(name.into(), value);
+        }
+
+        RefMut::filter_map(innermost.borrow_mut(), |v| v.get_mut(name)).ok()
     }
 
-    pub fn get_local_variables_mut(
-        &self,
-    ) -> RefMut<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>> {
-        self.local_variables.borrow_mut()
+    #[cfg(test)]
+    pub fn get_local_variables(&self) -> Option<Ref<'_, VariableMap<'pipeline>>> {
+        self.local_variables.as_ref().map(RefCell::borrow)
     }
 
     #[cfg(test)]
-    pub fn get_global_variables(
-        &self,
-    ) -> Ref<'_, AHashMap<Box<str>, ResolvedSingleOrDictionaryValue<'pipeline>>> {
+    pub fn get_global_variables(&self) -> Ref<'_, VariableMap<'pipeline>> {
         self.global_variables.borrow()
+    }
+
+    /// Borrows the writable map: the innermost branch scope, else the locals in a scope,
+    /// else the globals at the root.
+    pub fn get_variables_mut(&self) -> RefMut<'_, VariableMap<'pipeline>> {
+        self.get_innermost_variables().borrow_mut()
     }
 }
 
@@ -162,37 +310,41 @@ impl<'a, 'pipeline> ExecutionContextVariables<'a, 'pipeline> {
 mod tests {
     use super::*;
 
-    /// Scenario: Local and global maps contain distinct names, and lookup also requests an unknown name.
-    /// Guarantees: Local values resolve, missing local names fall back to globals, and names absent from both scopes return None.
+    /// Scenario: A root context writes a variable and a new root context uses the same global map.
+    /// Guarantees: Root writes are visible after context reconstruction and unknown names return None.
     #[test]
-    fn test_variable_lookup_resolves_scopes_and_missing_names() {
-        let globals = RefCell::new(AHashMap::from([(
+    fn test_root_context_reads_and_writes_shared_globals() {
+        let globals = RefCell::new(AHashMap::new());
+        let diagnostics = RefCell::new(Vec::new());
+        let pipeline = PipelineExpression::default();
+        let root = || {
+            ExecutionContext::<EmptyRecords>::new_root(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                &globals,
+                None,
+            )
+        };
+        root().get_variables().get_variables_mut().insert(
             "global".into(),
-            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
-        )]));
-        let variables = ExecutionContextVariables::new(&globals);
-        variables.get_local_variables_mut().insert(
-            "local".into(),
             ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(42)),
         );
 
-        assert!(matches!(
-            variables.get_global_or_local_variable("local").as_deref(),
-            Some(ResolvedSingleOrDictionaryValue::Single(
-                ValueOrRef::Integer(42)
-            )),
-        ));
+        let context = root();
+        let variables = context.get_variables();
+        assert!(variables.get_local_variables().is_none());
         assert!(matches!(
             variables.get_global_or_local_variable("global").as_deref(),
             Some(ResolvedSingleOrDictionaryValue::Single(
-                ValueOrRef::Integer(7)
+                ValueOrRef::Integer(42)
             )),
         ));
         assert!(variables.get_global_or_local_variable("missing").is_none());
     }
 
-    /// Scenario: A local integer or null shadows a same-named global integer, then the local override is removed.
-    /// Guarantees: Present locals always win, including nulls, and removing the override reveals the unchanged global value.
+    /// Scenario: One scoped context shadows a global with an integer or null while another scope shares the globals.
+    /// Guarantees: Scoped writes are private, and removing the local override reveals the unchanged global.
     #[test]
     fn test_local_variables_shadow_globals() {
         for local in [ValueOrRef::Integer(42), ValueOrRef::Null] {
@@ -200,8 +352,21 @@ mod tests {
                 "shared".into(),
                 ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
             )]));
-            let variables = ExecutionContextVariables::new(&globals);
-            variables.get_local_variables_mut().insert(
+            let diagnostics = RefCell::new(Vec::new());
+            let pipeline = PipelineExpression::default();
+            let scope = || {
+                ExecutionContext::<EmptyRecords>::new_scope(
+                    ColumnarEngineDiagnosticLevel::Warn,
+                    &diagnostics,
+                    &pipeline,
+                    &globals,
+                    None,
+                    None,
+                )
+            };
+            let context = scope();
+            let variables = context.get_variables();
+            variables.get_variables_mut().insert(
                 "shared".into(),
                 ResolvedSingleOrDictionaryValue::Single(local.clone()),
             );
@@ -213,9 +378,18 @@ mod tests {
                 ),
                 "expected local override {local:?}",
             );
+            assert!(matches!(
+                scope()
+                    .get_variables()
+                    .get_global_or_local_variable("shared")
+                    .as_deref(),
+                Some(ResolvedSingleOrDictionaryValue::Single(
+                    ValueOrRef::Integer(7)
+                )),
+            ));
 
             variables
-                .get_local_variables_mut()
+                .get_variables_mut()
                 .remove("shared")
                 .expect("local override exists");
 
@@ -226,5 +400,52 @@ mod tests {
                 )),
             ));
         }
+    }
+
+    /// Scenario: A scope is taken apart with into_parts and its locals are passed to a new scope.
+    /// Guarantees: Locals survive context reconstruction, keep shadowing globals, and never leak into the global map.
+    #[test]
+    fn test_scope_locals_survive_context_reconstruction() {
+        let globals = RefCell::new(AHashMap::from([(
+            "shared".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(7)),
+        )]));
+        let diagnostics = RefCell::new(Vec::new());
+        let pipeline = PipelineExpression::default();
+        let scope = |locals| {
+            ExecutionContext::<EmptyRecords>::new_scope(
+                ColumnarEngineDiagnosticLevel::Warn,
+                &diagnostics,
+                &pipeline,
+                &globals,
+                locals,
+                None,
+            )
+        };
+        let context = scope(None);
+        context.get_variables().get_variables_mut().insert(
+            "shared".into(),
+            ResolvedSingleOrDictionaryValue::Single(ValueOrRef::Integer(42)),
+        );
+
+        let (records, locals) = context.into_parts();
+        assert!(records.is_none());
+        let context = scope(locals);
+
+        assert!(matches!(
+            context
+                .get_variables()
+                .get_global_or_local_variable("shared")
+                .as_deref(),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(42)
+            )),
+        ));
+        assert!(matches!(
+            globals.borrow().get("shared"),
+            Some(ResolvedSingleOrDictionaryValue::Single(
+                ValueOrRef::Integer(7)
+            )),
+        ));
     }
 }

@@ -88,12 +88,14 @@ Current experimental behavior is intentionally narrow:
   silently treated as no-ops.
 - Record-scope filtering preserves OTAP parent/child relationships by applying
   the same selection to root and child batches.
-- The processor reports minimal telemetry on `CollectTelemetry` for guest
-  process calls, guest process errors, guest-driven drops, kernel invocation
-  counters, per-signal `records_in`/`records_out`, and guest host-service
-  activity (`counter-add` accepted/rejected, rate-limiter rejections, log
-  truncations). The same tick emits the guest's cumulative per-name counter
-  totals.
+- The processor reports minimal telemetry on `CollectTelemetry` under the
+  `processor.wasm_processor` metric set: guest `process` calls by `outcome`,
+  per-signal `dropped.items`, kernel invocation counters, and guest
+  `host-services` calls by `operation`, `outcome`, and `reason`, plus log
+  truncations and the accepted `counter-add` value total. Input and output
+  item counts come
+  from the engine's `node.input.items` and `node.output.items`. The same tick
+  emits the guest's cumulative per-name counter totals.
 - The guest fetches its own config from within `initialize` by calling
   `host-services.get-config`, rather than receiving it as a function
   parameter, so the "host services" import remains the single mechanism for
@@ -180,27 +182,31 @@ see "Deferred to later phases" for what a real limits design still owes.
   canonical lifting budget also applies before allocating returned lists and
   port strings. Output counts do not bound kernel latency.
 
-Where the host silently drops a guest request, it always counts it, so
-"the plugin is quiet" is distinguishable from "the plugin is being
-throttled":
+Every rate-limited `host-services` call (`get-config`, `get-output-info`,
+`log`, `counter-add`) increments `guest.host.service.calls` once, with
+`operation` set to the import. Served calls use `outcome=success`,
+`reason=accepted`; where the host silently drops or declines a request, it
+uses `outcome=refused`, so "the plugin is quiet" is distinguishable from
+"the plugin is being throttled":
 
-- Name too long: call ignored; increments
-  `guest_counter_add_rejected_name_len`.
-- Too many names: call ignored; increments
-  `guest_counter_add_rejected_cardinality`.
-- No tokens: call ignored, and `get-config` returns `""`; increments
-  `guest_host_service_calls_rejected`.
+- Name too long: `counter-add` ignored; `reason=name_too_long`.
+- Too many names: `counter-add` ignored; `reason=cardinality_limit`.
+- No tokens: call ignored, `get-config` returns `""`, and `get-output-info`
+  returns `throttled`; `reason=rate_limit`.
+- No wiring yet: `get-output-info` returns `unavailable`;
+  `reason=unavailable`.
 - Log too long: message truncated and emitted; increments
-  `guest_log_message_truncated`.
+  `guest.log.message.truncated`.
 - Kernel call cap reached: guest call traps; increments
-  `guest_process_errors`.
+  `guest.process.calls` with `outcome=failure`.
 - Live pdata cap or native allocation budget exceeded: guest call traps;
-  increments `guest_process_errors`.
+  increments `guest.process.calls` with `outcome=failure`.
 
 Copy-limit traps fail construction during `initialize`, or fail the node
-during `process` and increment `guest_process_errors`. Host-services ABI
-version 2 introduces these limits; plugins checking the ABI must accept
-version 2 and keep control strings and aggregate copy work within the bounds.
+during `process` and increment `guest.process.calls` with `outcome=failure`.
+Host-services ABI version 2 introduces these limits; plugins checking the ABI
+must accept version 2 and keep control strings and aggregate copy work within
+the bounds.
 
 Counter values accumulate with saturation, so a guest cannot overflow or wrap
 host telemetry. `guest.counter.add.value` is reported as a cumulative total
@@ -304,10 +310,10 @@ automatically replaying successful deliveries.
 Original input bytes/records are retained only when `RETURN_DATA` requests them.
 Decode failures still recover the exact original input.
 
-`records_out` counts rows produced by the guest across all outputs, including
-intentional duplicates, before routing or delivery. Engine metrics measure the
-subsequent sends and completions. Upstream flow-compute time is divided equally
-among outputs, with any remainder assigned in list order.
+A guest `process` call succeeds once its outputs pass port validation; later
+send failures are reported by engine metrics, not as guest failures. Upstream
+flow-compute time is divided equally among outputs, with any remainder assigned
+in list order.
 
 The guest can retain bounded local state between calls, but not host pdata.
 Completion handling is host-owned; there are no guest completion or shutdown
@@ -316,8 +322,9 @@ outputs settle, including single-output calls (#2477; receiver-side work: #3849)
 Cancellation and terminal failure can also prevent completion; teardown releases
 resources without sending Ack/Nack.
 
-When enabled, flow `dropped.items` reports the net item-count reduction across
-the guest's returned outputs. An empty list drops every input item; duplicated
+`processor.wasm_processor.dropped.items` always reports the net item-count
+reduction across the guest's returned outputs; when enabled, flow
+`dropped.items` reports the same value. An empty list drops every input item; duplicated
 fanout rows can mask filtering in other outputs. `flow.compute.duration` measures
 engine send-boundary timing, not synchronous `processor.compute.duration`.
 

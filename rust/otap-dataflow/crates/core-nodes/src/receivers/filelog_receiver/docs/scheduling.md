@@ -163,9 +163,13 @@ to the read/checkpoint worker in order. Admission still needs a policy for a
 file that disappears before the first scheduler open, including readers
 resuming from a checkpoint.
 
-Idle partial flush is not wired: this scheduler does not service a nonzero
-`framing.force_flush_period`. Receiver integration also needs source checks for
-idle flush, startup descriptor-budget checks, and admission pauses during global
+When `framing.force_flush_period` is nonzero, an EOF-gated idle timer arms from
+the reader's most recent post-read source activity while pending bytes remain
+buffered and drives `complete_partial(PartialCompletion::Idle)` once the
+deadline expires at EOF; new bytes cancel the timer. Under textual
+`on_decode_error: fail`, idle expiry flushes any open batch before starting
+idle completion so earlier valid records resolve first. Receiver integration
+still needs startup descriptor-budget checks and admission pauses during global
 descriptor backoff.
 
 Before enabling frequent retirement, measure cleanup latency with many tracked

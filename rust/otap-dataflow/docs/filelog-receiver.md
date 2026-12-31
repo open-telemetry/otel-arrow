@@ -627,6 +627,32 @@ implementation:
   are distinct. A crash may duplicate Acked data that was not yet durable; it
   never authorizes skipping unacknowledged bytes.
 
+#### Shared checkpoint sync
+
+By default, the same worker reads files and syncs each acknowledged
+batch's checkpoint to disk. During [shared-disk testing][disk-test],
+median sync time rose from 3.4 ms to 246 ms during writeback. Each sync
+stopped the reader.
+
+[Shared sync][shared-sync] lets several batches share one disk flush
+while keeping their checkpoint transactions separate. Reading still stops
+during the flush. Larger batches also reduce sync frequency, but can delay
+delivery at low log rates and increase the amount retried.
+
+Grouping only batches already acknowledged avoids intentional delay.
+With a fast exporter, the worker may have only one ready batch before it
+needs to read again. A short hold lets it use free slots to collect more.
+Multiple in-flight batches can increase memory use and allow downstream
+delivery out of order, even within one file.
+
+For future [WorkCoordinator](../rfcs/0009-work-coordinator.md) integration,
+keep the sync policy independent of the Phase 1 worker so a `ProgressWriter`
+can apply it. Cooperative revocation stops new work. Release ownership only
+after outstanding work settles and required syncs succeed.
+
+[disk-test]: https://github.com/open-telemetry/otel-arrow/issues/5220#issuecomment-7883742829
+[shared-sync]: filelog-receiver-phase1-spec.md#shared-checkpoint-sync
+
 ### Rotation, recovery, and operations
 
 - Move/create keeps the old identity and replacement independent. A recognized

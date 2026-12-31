@@ -34,7 +34,7 @@ impl Fixture {
         let now = Instant::now();
         let clock = Rc::new(Cell::new(now));
         let eof_clock = Rc::clone(&clock);
-        readers.eof_clock = Box::new(move || eof_clock.get());
+        readers.monotonic_clock = Box::new(move || eof_clock.get());
         park_at_eof(&mut readers, &mut sink, 1, now);
         let mut scan = Reconciler::new(ReconcileLimits {
             tracked: 1,

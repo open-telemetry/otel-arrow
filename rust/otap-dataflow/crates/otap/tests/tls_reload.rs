@@ -73,6 +73,7 @@ mod tests {
             config: TlsConfig {
                 cert_file: Some(cert_path.clone()),
                 key_file: Some(key_path.clone()),
+                strict_identity_validation: false,
                 reload_interval: Some(Duration::from_secs(1)),
                 cert_pem: None,
                 key_pem: None,

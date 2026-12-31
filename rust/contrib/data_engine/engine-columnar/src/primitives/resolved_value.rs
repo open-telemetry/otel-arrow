@@ -129,6 +129,9 @@ impl Display for ResolvedScalarValue<'_, '_> {
 #[derive(Debug)]
 pub(crate) enum ResolvedLogicalValue {
     Single(Option<bool>),
+    /// Results from `execute_logical_expression` are never uniform: all-true,
+    /// all-false, and all-null arrays fold to `Single`. A false/null mix may
+    /// still contain no true rows.
     Array {
         data_type: DictionaryKeyType,
         values: BooleanArray,
@@ -210,6 +213,21 @@ impl From<ResolvedLogicalValue> for ResolvedScalarValue<'_, '_> {
 pub enum ResolvedSingleOrDictionaryValue<'a> {
     Single(ValueOrRef<'a>),
     Dictionary(Dictionary<'a>),
+}
+
+impl<'a> ResolvedSingleOrDictionaryValue<'a> {
+    pub fn into_dictionary(
+        self,
+        key_data_type: DictionaryKeyType,
+        key_count: usize,
+    ) -> Dictionary<'a> {
+        match self {
+            ResolvedSingleOrDictionaryValue::Single(v) => {
+                v.into_dictionary(key_data_type, key_count)
+            }
+            ResolvedSingleOrDictionaryValue::Dictionary(d) => d,
+        }
+    }
 }
 
 impl<'a> From<ResolvedSingleOrDictionaryValue<'a>> for ResolvedScalarValue<'a, '_> {

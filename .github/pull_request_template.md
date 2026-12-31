@@ -2,7 +2,10 @@
 
 > Chore PR? Open **Preview**, then [use the chore template](?template=chore.md).
 
-<!--Replace with a brief summary of the change in this PR-->
+<!--
+Replace with a 1 to 2 paragraph summary of the change.
+Put long tables, logs, or benchmarks in <details> blocks.
+-->
 
 ## Related issue
 

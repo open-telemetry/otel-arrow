@@ -3169,6 +3169,49 @@ events:
         - crates/contrib-nodes/src/receivers/kafka_receiver/receiver.rs
         availability:
         - feature = "kafka"
+- name: mysql.tls.native_roots_ignored
+  brief: Emitted by OTAP Dataflow as `mysql.tls.native_roots_ignored`.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: count
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/mysql_receiver/session.rs
+        availability:
+        - feature = "mysql"
+- name: mysql.worker.owner_dropped
+  brief: Emitted by OTAP Dataflow as `mysql.worker.owner_dropped`.
+  stability: development
+  requirement_level: recommended
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-contrib-nodes
+        severity_levels:
+        - error
+        sources:
+        - crates/contrib-nodes/src/receivers/mysql_receiver/worker.rs
+        availability:
+        - feature = "mysql"
 - name: recordset_kql_processor.failure
   brief: The recordset_kql_processor.failure internal telemetry event occurred.
   stability: development

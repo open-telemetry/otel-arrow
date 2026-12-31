@@ -8,6 +8,7 @@ body:
       value: |
         Thank you for suggesting an improvement!
         Please describe the feature you'd like to see and how it would help your use case.
+        Keep the issue concise (1 to 2 paragraphs per section, using `<details>` for extra context). For large designs or specifications, open a design PR and link a brief tracking issue instead. Use `rust/otap-dataflow/rfcs/` for OTAP-Dataflow RFCs, `docs/` or the relevant component directory for other designs, or an OTEP for cross-SIG spec changes. See [CONTRIBUTING.md](https://github.com/open-telemetry/otel-arrow/blob/main/CONTRIBUTING.md#keep-issues-pr-descriptions-and-comments-concise).
 
   - type: checkboxes
     id: searched

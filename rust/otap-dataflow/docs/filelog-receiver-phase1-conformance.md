@@ -627,7 +627,8 @@ schedules and injected lookup failures. Operator limitations are described in
 | Configuration | Reconciliation jitter outside `0..=25` or jitter arithmetic overflow | Rejected |
 | Configuration | EOF reprobe interval outside `10ms..=1h` | Rejected |
 | Configuration | Either interval causing clock overflow | Rejected before startup |
-| Configuration | Nonzero checkpoint sync interval with unrepresentable duration or deadline | Rejected before startup |
+| Configuration | Checkpoint sync interval or hold with unrepresentable duration or deadline | Rejected before startup |
+| Configuration | Positive `checkpoint.max_sync_hold` with nonzero `checkpoint.sync_interval` or `batch.max_in_flight: 1` | Rejected before startup |
 | Configuration | Checkpoint retention outside zero or representable positive `u64` nanoseconds | Rejected before startup |
 | Configuration | `checkpoint.compact_after_bytes == WAL_MAX_TX_FRAME_BYTES` | Accepted |
 | Configuration | `checkpoint.compact_after_bytes < WAL_MAX_TX_FRAME_BYTES` | Rejected before startup |
@@ -1589,6 +1590,33 @@ the checkpoint stays at offset 5.
   receiver skips `zero` and replays both the unresolved head (`one`) and the
   already-Acked tail (`two`) from surviving source bytes even under
   `checkpoint.sync_interval: 0s`.
+
+### Example 45: Shared checkpoint sync
+
+Use the [shared sync example](filelog-receiver-phase1-spec.md#shared-checkpoint-sync).
+Batches 1, 2 and 4 are acknowledged when the hold ends. Batch 3 is still
+waiting for an Ack.
+
+- For ordinary progress, write separate transactions for 1 and 2 and sync
+  once before releasing either slot. Batch 4 waits for batch 3. Compaction,
+  recovery and rotation finalization keep their existing sync requirements.
+- If reading stops or registration needs an empty window, end the hold
+  immediately. An Ack for batch 3 after writing starts cannot join the group.
+- If the sync fails, stop without releasing either slot.
+- After a crash before sync, recovery may find no new progress, batch 1
+  alone, or both 1 and 2. Preserve earlier durable progress. Never skip
+  batch 3. A corrupt complete frame still blocks recovery.
+
+Additional cases:
+
+- With free slots and continued reading, later Acks cannot move the
+  original 50 ms deadline. With `batch.max_flush_period: 20ms`, the
+  deadline is 20 ms from the first hold decision.
+- If compaction makes batch 1 durable before batch 2 is appended, batch 2
+  still needs a successful sync in the new generation before release.
+- With `retry.max_attempts: 1` and `on_retry_exhaustion: drop_and_continue`,
+  a first-attempt Nack for batch 3 during the hold exhausts its budget.
+  End the hold, record the loss and commit batch 3 before batch 4.
 
 ## Follow-up qualification: framing-profile migration
 

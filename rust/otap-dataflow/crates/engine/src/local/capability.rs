@@ -40,6 +40,14 @@ pub mod auth {
     }
 }
 
+/// Metadata capabilities (local `!Send` trait variants).
+pub mod metadata {
+    /// Local (!Send) trait variant of the metadata-lookup capability.
+    pub mod metadata_lookup {
+        pub use crate::capability::metadata::metadata_lookup::local::MetadataLookup;
+    }
+}
+
 /// Local (!Send) trait variant of the vendor-bundle capability.
 pub mod vendor_bundle {
     pub use crate::capability::vendor_bundle::local::VendorBundle;

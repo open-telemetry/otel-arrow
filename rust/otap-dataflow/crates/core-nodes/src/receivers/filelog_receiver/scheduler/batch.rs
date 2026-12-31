@@ -61,7 +61,8 @@ pub(crate) trait BatchSink {
     fn failed(&self) -> bool {
         false
     }
-    /// Descriptor pressure must resolve an open batch before pinned handles can be reclaimed.
+    /// Descriptor pressure and fail-policy idle completion must resolve an open
+    /// batch before pinned handles are reclaimed or a decode failure halts work.
     fn flush(&mut self) -> Flow {
         Flow::Continue
     }

@@ -30,7 +30,7 @@ impl<'pipeline> BenchmarkContext<'pipeline> {
         diagnostic_level: ColumnarEngineDiagnosticLevel,
         records: TestRecords<'pipeline>,
     ) -> ExecutionContext<'pipeline, 'pipeline, TestRecords<'pipeline>> {
-        ExecutionContext::new(
+        ExecutionContext::new_root(
             diagnostic_level,
             &self.diagnostics,
             &self.pipeline,

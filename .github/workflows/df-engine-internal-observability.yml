@@ -63,12 +63,20 @@ jobs:
       - name: Check semantic conventions against production Rust telemetry
         run: cargo xtask semconv-check
         working-directory: ./rust/otap-dataflow
-      - name: Verify Weaver entity map
+      # The map is not checked in; render it to catch template or registry
+      # errors and publish it as an artifact for review.
+      - name: Render Weaver entity map
         working-directory: ./rust/otap-dataflow
         run: |
           python3 semconv-codegen/tests/test_entity_map.py
-          cargo xtask semconv-graph "$RUNNER_TEMP/entity-signal-graph.svg"
-          cmp semconv/entity-signal-graph.svg "$RUNNER_TEMP/entity-signal-graph.svg"
+          mkdir -p "$RUNNER_TEMP/entity-map"
+          cargo xtask semconv-graph "$RUNNER_TEMP/entity-map/entity-signal-graph.svg"
+      - name: Upload entity map
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semconv-entity-map
+          path: ${{ runner.temp }}/entity-map/entity-signal-graph.svg
+          if-no-files-found: error
       - name: Generate self-signed TLS cert
         run: |
           set -euo pipefail
