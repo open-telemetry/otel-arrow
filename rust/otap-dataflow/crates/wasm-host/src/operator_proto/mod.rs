@@ -21,9 +21,8 @@
 #![allow(missing_docs)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, BooleanArray, Int32Array, TimestampNanosecondArray, UInt8Array};
@@ -145,33 +144,52 @@ pub enum OperatorGuard {
     Fuel,
 }
 
-/// RAII handle that stops the background epoch ticker when dropped.
+/// RAII handle that wakes and joins the background epoch ticker when dropped.
 struct EpochTickerGuard {
-    stop: Arc<AtomicBool>,
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl EpochTickerGuard {
     fn spawn(engine: Engine) -> QueryResult<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let _ = thread::Builder::new()
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let state_bg = Arc::clone(&state);
+        let handle = thread::Builder::new()
             .name("wasm-p2-epoch-ticker".into())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                    engine.increment_epoch();
+                let (lock, cvar) = &*state_bg;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    let (guard, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(EPOCH_TICK_MS))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
+                    if !*stopped {
+                        engine.increment_epoch();
+                    }
                 }
             })
             .map_err(|e| QueryError::ExecutionError {
                 cause: format!("failed to spawn epoch ticker: {e}"),
             })?;
-        Ok(Self { stop })
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
     }
 }
 
 impl Drop for EpochTickerGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.state;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        cvar.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -260,10 +278,6 @@ fn build_sync_engine_and_store(
     let engine = Engine::new(&cfg).map_err(|e| QueryError::ExecutionError {
         cause: format!("failed to build wasmtime engine: {e}"),
     })?;
-    let ticker = match guard {
-        OperatorGuard::Epoch => Some(EpochTickerGuard::spawn(engine.clone())?),
-        OperatorGuard::Fuel => None,
-    };
     let component =
         Component::from_file(&engine, wasm_path).map_err(|e| QueryError::ExecutionError {
             cause: format!("failed to load wasm component {wasm_path:?}: {e}"),
@@ -272,6 +286,10 @@ fn build_sync_engine_and_store(
     wasi_sync::add_sync_wasi_p2_stubs(&mut linker).map_err(|e| QueryError::ExecutionError {
         cause: format!("failed to link sync WASI P2 stubs: {e}"),
     })?;
+    let ticker = match guard {
+        OperatorGuard::Epoch => Some(EpochTickerGuard::spawn(engine.clone())?),
+        OperatorGuard::Fuel => None,
+    };
 
     let mut store = Store::new(&engine, OperatorHostState::new(max_memory_bytes));
     store.set_hostcall_fuel(max_hostcall_bytes);
