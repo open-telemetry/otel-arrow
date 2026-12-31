@@ -12,8 +12,8 @@
 //!   tracking per-predicate CBOR read errors separately so malformed payloads fail open per policy
 //!   even under `negate: true`.
 //! - Orchestrates filter short-circuiting (`ACTION_KEEP` overriding `ACTION_DROP`), exact
-//!   per-policy match statistics, and masked log record-field transforms (`Add -> Redact`) in this
-//!   module.
+//!   per-policy match statistics, and global 4-stage masked transforms (`1. Rename -> 2. Add ->
+//!   3. Remove -> 4. Redact`) in this module.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -303,7 +303,11 @@ impl PolicyEngine {
     pub fn compile(policies: &[Policy]) -> Result<CompileOutput, PolicyError> {
         let compiled = compile_policies(policies)?;
         let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
-        let transform_uses_attributes = compiled.transform_plan.uses_attributes();
+        let transform_uses_attributes = compiled.transform_plan.uses_attributes()
+            || compiled
+                .compiled_transforms
+                .iter()
+                .any(CompiledTransformPolicy::touches_log_attributes);
         Ok(CompileOutput {
             engine: Self {
                 engine_id,

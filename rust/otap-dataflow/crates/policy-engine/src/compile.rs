@@ -468,11 +468,18 @@ fn validate_log_matcher(
     }
 }
 
-fn validate_unsupported_log_attr(loc: &str, path: &AttributePath, policy_errors: &mut Vec<String>) {
+fn validate_flat_transform_attr_path(
+    loc: &str,
+    path: &AttributePath,
+    policy_errors: &mut Vec<String>,
+) {
+    let prev_len = policy_errors.len();
     validate_attr_path(loc, "log_attribute", path, policy_errors);
-    policy_errors.push(format!(
-        "{loc}: log_attribute targets in transforms are not yet supported"
-    ));
+    if policy_errors.len() == prev_len && path.path.len() > 1 {
+        policy_errors.push(format!(
+            "{loc}: nested log_attribute paths in transforms are not yet supported"
+        ));
+    }
 }
 
 fn validate_unsupported_body_field(
@@ -489,7 +496,7 @@ fn validate_unsupported_body_field(
 fn validate_attr_selector(loc: &str, sel: &LogAttributeSelector, policy_errors: &mut Vec<String>) {
     match sel {
         LogAttributeSelector::LogAttribute(p) => {
-            validate_unsupported_log_attr(loc, p, policy_errors);
+            validate_flat_transform_attr_path(loc, p, policy_errors);
         }
         LogAttributeSelector::BodyField(p) => {
             validate_unsupported_body_field(loc, p, policy_errors);
@@ -528,7 +535,7 @@ fn validate_log_add(idx: usize, op: &LogAdd, policy_errors: &mut Vec<String>) {
         }
         LogTargetSelector::RecordField(LogRecordField::Body) => {}
         LogTargetSelector::LogAttribute(p) => {
-            validate_unsupported_log_attr(&format!("{loc}.target"), p, policy_errors);
+            validate_flat_transform_attr_path(&format!("{loc}.target"), p, policy_errors);
         }
         LogTargetSelector::BodyField(p) => {
             validate_unsupported_body_field(&format!("{loc}.target"), p, policy_errors);
@@ -560,7 +567,7 @@ fn validate_and_compile_redact(
             LogRecordField::Body | LogRecordField::SeverityText | LogRecordField::EventName,
         ) => {}
         LogTargetSelector::LogAttribute(p) => {
-            validate_unsupported_log_attr(&format!("{loc}.target"), p, policy_errors);
+            validate_flat_transform_attr_path(&format!("{loc}.target"), p, policy_errors);
         }
         LogTargetSelector::BodyField(p) => {
             validate_unsupported_body_field(&format!("{loc}.target"), p, policy_errors);
@@ -709,7 +716,9 @@ pub(crate) fn compile_policies(policies: &[Policy]) -> Result<CompiledPolicies, 
                     validate_and_compile_transform(tx, &mut regex_cache, &mut policy_errors);
                 if policy_errors.is_empty() {
                     let compiled_tx = CompiledTransformPolicy {
+                        rename: tx.rename.clone(),
                         add: tx.add.clone(),
+                        remove: tx.remove.clone(),
                         redact: compiled_redacts,
                     };
                     validated_transforms.push((policy.id.clone(), tx, compiled_tx));

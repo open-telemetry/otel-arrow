@@ -31,12 +31,14 @@ use crate::model::{
 };
 use crate::otap_ops::{ExtractedValue, LogsBatchView};
 use crate::transform::{
-    CompiledTransformPolicy, apply_spec_transforms_masked, validate_root_editors_for_test,
+    CompiledTransformPolicy, apply_spec_transforms_masked, validate_attr_editor_for_test,
+    validate_root_editors_for_test,
 };
 use crate::{EvaluationScratch, PolicyEngine, PolicyMatchCount};
 
 use super::helpers::{
-    build_custom_test_batch, compile_engine, decode_otlp_logs, encode_cbor, encode_otlp_logs,
+    build_attr_batch, build_custom_test_batch, compile_engine, decode_otlp_logs, encode_cbor,
+    encode_otlp_logs,
 };
 
 fn tx(id: &str, matches: Vec<LogMatcher>, add: Vec<LogAdd>, redact: Vec<LogRedact>) -> Policy {
@@ -547,7 +549,7 @@ fn test_absent_body_and_non_string_redact_semantics() {
 }
 
 /// Scenario: Compile invalid and not-yet-supported transform policies alongside one valid record-field transform, and invoke `apply_spec_transforms_masked` directly with read-only targets.
-/// Guarantees: Invalid ops, read-only fields, `LogAttribute`/`BodyField` targets, and `rename`/`remove` ops are rejected atomically at compile time while valid policies still execute; runtime guards treat read-only/non-finite ops as safe no-ops.
+/// Guarantees: Invalid ops, read-only fields, nested `LogAttribute` (`path.len() > 1`), and `BodyField` targets are rejected atomically at compile time while valid policies still execute; runtime guards treat read-only/non-finite ops as safe no-ops.
 #[test]
 fn test_compile_validation_unsupported_targets_and_runtime_guards() {
     use LogRecordField::*;
@@ -621,16 +623,6 @@ fn test_compile_validation_unsupported_targets_and_runtime_guards() {
             vec![redact_rec(Body, Some("(unclosed"), None)],
         ),
         tx(
-            "add_flat_attr",
-            vec![],
-            vec![LogAdd {
-                target: LogTargetSelector::LogAttribute(AttributePath::single("env")),
-                value: ScalarValue::String("prod".into()),
-                upsert: true,
-            }],
-            vec![],
-        ),
-        tx(
             "add_nested_attr",
             vec![],
             vec![LogAdd {
@@ -651,12 +643,12 @@ fn test_compile_validation_unsupported_targets_and_runtime_guards() {
             }],
         ),
         Policy::log_transform(
-            "rename_attr",
+            "rename_nested_attr",
             LogTransformPolicy {
                 matches: vec![],
                 rename: vec![LogRename {
-                    from: LogAttributeSelector::LogAttribute(AttributePath::single("a")),
-                    to: LogAttributeSelector::LogAttribute(AttributePath::single("b")),
+                    from: LogAttributeSelector::LogAttribute(AttributePath::nested(["a", "b"])),
+                    to: LogAttributeSelector::LogAttribute(AttributePath::single("c")),
                     upsert: false,
                 }],
                 add: vec![],
@@ -665,13 +657,13 @@ fn test_compile_validation_unsupported_targets_and_runtime_guards() {
             },
         ),
         Policy::log_transform(
-            "remove_attr",
+            "remove_body_field",
             LogTransformPolicy {
                 matches: vec![],
                 rename: vec![],
                 add: vec![],
                 remove: vec![LogRemove {
-                    target: LogAttributeSelector::LogAttribute(AttributePath::single("a")),
+                    target: LogAttributeSelector::BodyField(AttributePath::single("x")),
                 }],
                 redact: vec![],
             },
@@ -704,11 +696,10 @@ fn test_compile_validation_unsupported_targets_and_runtime_guards() {
         "redact_sev_num",
         "redact_trace",
         "bad_regex",
-        "add_flat_attr",
         "add_nested_attr",
         "redact_body_field",
-        "rename_attr",
-        "remove_attr",
+        "rename_nested_attr",
+        "remove_body_field",
     ] {
         assert!(err_ids.contains(&bad), "missing compile error for {bad}");
     }
@@ -1219,4 +1210,664 @@ fn test_root_str_builder_omits_all_null_column_and_upgrades_dict_width() {
     );
     assert_str(&hi_out, EventName, 0, "REDACTED");
     assert_str(&hi_out, EventName, 299, "evt_299");
+}
+
+fn tx4(
+    id: &str,
+    matches: Vec<LogMatcher>,
+    rename: Vec<LogRename>,
+    add: Vec<LogAdd>,
+    remove: Vec<LogRemove>,
+    redact: Vec<LogRedact>,
+) -> Policy {
+    Policy::log_transform(
+        id,
+        LogTransformPolicy {
+            matches,
+            rename,
+            add,
+            remove,
+            redact,
+        },
+    )
+}
+
+fn rename_attr(from: &str, to: &str, upsert: bool) -> LogRename {
+    LogRename {
+        from: LogAttributeSelector::LogAttribute(AttributePath::single(from)),
+        to: LogAttributeSelector::LogAttribute(AttributePath::single(to)),
+        upsert,
+    }
+}
+
+fn add_attr_val(key: &str, value: ScalarValue, upsert: bool) -> LogAdd {
+    LogAdd {
+        target: LogTargetSelector::LogAttribute(AttributePath::single(key)),
+        value,
+        upsert,
+    }
+}
+
+fn add_attr(key: &str, s: &str, upsert: bool) -> LogAdd {
+    add_attr_val(key, ScalarValue::String(s.into()), upsert)
+}
+
+fn remove_attr(key: &str) -> LogRemove {
+    LogRemove {
+        target: LogAttributeSelector::LogAttribute(AttributePath::single(key)),
+    }
+}
+
+fn redact_attr(key: &str, regex: Option<&str>, replacement: Option<&str>) -> LogRedact {
+    LogRedact {
+        target: LogTargetSelector::LogAttribute(AttributePath::single(key)),
+        regex: regex.map(str::to_owned),
+        replacement: replacement.map(str::to_owned),
+    }
+}
+
+fn attr_at<'a>(records: &'a OtapArrowRecords, key: &str, row: usize) -> Option<ExtractedValue<'a>> {
+    LogsBatchView::try_new(records)
+        .unwrap()
+        .unwrap()
+        .extract_field_at_row(
+            &LogFieldSelector::LogAttribute(AttributePath::single(key)),
+            row,
+        )
+}
+
+fn assert_attr_str(records: &OtapArrowRecords, key: &str, row: usize, expected: &str) {
+    assert_eq!(
+        attr_at(records, key, row),
+        Some(ExtractedValue::Str(expected.into()))
+    );
+}
+
+fn assert_attr_none(records: &OtapArrowRecords, key: &str, row: usize) {
+    assert_eq!(attr_at(records, key, row), None);
+}
+
+/// Scenario: Run competing flat-attribute transform policies passed in reverse `Policy.id` order (`z_policy` before `a_policy`) across all 4 stages (`Rename -> Add -> Remove -> Redact`).
+/// Guarantees: Global stage order executes Stage 1 Rename before Stage 2 Add, Stage 2 Add before Stage 3 Remove, and Stage 3 Remove before Stage 4 Redact across policies, while ascending `Policy.id` deterministically breaks same-stage ties.
+#[test]
+fn test_global_4stage_order_and_policy_id_tiebreaking_for_flat_attrs() {
+    let batch = build_custom_test_batch(
+        vec![Some("login user=alice ok")],
+        vec![9],
+        vec!["INFO"],
+        vec![[1u8; 16]],
+        vec![[1u8; 8]],
+        vec![
+            (0, "a", ScalarValue::String("orig_a".into())),
+            (0, "src_a", ScalarValue::String("from_a".into())),
+            (0, "src_z", ScalarValue::String("from_z".into())),
+            (
+                0,
+                "gone_before_redact",
+                ScalarValue::String("pii=123".into()),
+            ),
+            (0, "chain", ScalarValue::String("secret=abc".into())),
+        ],
+        vec![],
+    );
+
+    let policies = vec![
+        tx4(
+            "z_policy",
+            vec![],
+            vec![
+                rename_attr("a", "b", false),
+                rename_attr("src_z", "tie_ren", false),
+            ],
+            vec![
+                add_attr("tie_add_no", "from_z", false),
+                add_attr("tie_add_yes", "from_z", true),
+                add_attr("add_then_del", "ephemeral", true),
+            ],
+            vec![remove_attr("gone_before_redact")],
+            vec![redact_attr(
+                "chain",
+                Some("MASKED:([a-z]+)"),
+                Some("FINAL:$1"),
+            )],
+        ),
+        tx4(
+            "a_policy",
+            vec![],
+            vec![rename_attr("src_a", "tie_ren", false)],
+            vec![
+                add_attr("b", "added_b", false),
+                add_attr("tie_add_no", "from_a", false),
+                add_attr("tie_add_yes", "from_a", true),
+            ],
+            vec![remove_attr("add_then_del")],
+            vec![
+                redact_attr("gone_before_redact", None, Some("SHOULD_NOT_INSERT")),
+                redact_attr("chain", Some("secret=([a-z]+)"), Some("MASKED:$1")),
+                redact_rec(
+                    LogRecordField::Body,
+                    Some("user=([a-z]+)"),
+                    Some("user=[MASKED:$1]"),
+                ),
+            ],
+        ),
+    ];
+
+    let out = eval_ok(&compile_engine(&policies), &batch);
+    assert_str(
+        &out,
+        LogRecordField::Body,
+        0,
+        "login user=[MASKED:alice] ok",
+    );
+    // Stage 1 Rename (`z_policy`: a -> b) ran before Stage 2 Add (`a_policy`: b = "added_b", upsert=false).
+    assert_attr_none(&out, "a", 0);
+    assert_attr_str(&out, "b", 0, "orig_a");
+    // Ascending Policy.id tiebreak: `a_policy` won upsert=false Rename/Add; `z_policy` won upsert=true Add.
+    assert_attr_none(&out, "src_a", 0);
+    assert_attr_str(&out, "src_z", 0, "from_z");
+    assert_attr_str(&out, "tie_ren", 0, "from_a");
+    assert_attr_str(&out, "tie_add_no", 0, "from_a");
+    assert_attr_str(&out, "tie_add_yes", 0, "from_z");
+    // Stage 2 Add -> Stage 3 Remove removed `add_then_del`; Stage 3 Remove -> Stage 4 Redact skipped removed key.
+    assert_attr_none(&out, "add_then_del", 0);
+    assert_attr_none(&out, "gone_before_redact", 0);
+    // Stage 4 chained regex Redact: `a_policy` then `z_policy`.
+    assert_attr_str(&out, "chain", 0, "FINAL:abc");
+}
+
+/// Scenario: Write all 5 `ScalarValue` types to flat `LogAttribute`s, flat-rename a CBOR `Map` attribute, preserve untouched CBOR `Map`/`Slice` and `Empty` attributes, and round-trip through OTLP decoding.
+/// Guarantees: All scalar types round-trip cleanly, renamed and untouched CBOR payloads keep exact bytes, rebuilt `LogAttrs` uses adaptive dictionary encoding on `key` and `PLAIN` encoding on `parent_id`, and `Empty` attributes survive.
+#[test]
+fn test_flat_attrs_all_scalars_cbor_rename_and_dictionary_encoding() {
+    let map_val = ciborium::Value::Map(vec![(
+        ciborium::Value::Text("nested".into()),
+        ciborium::Value::Integer(42.into()),
+    )]);
+    let slice_val = ciborium::Value::Array(vec![ciborium::Value::Text("elem".into())]);
+    let map_bytes = encode_cbor(&map_val);
+    let slice_bytes = encode_cbor(&slice_val);
+
+    let mut batch = build_custom_test_batch(
+        vec![Some("m0"), Some("m1")],
+        vec![9, 9],
+        vec!["INFO", "INFO"],
+        vec![[1u8; 16]; 2],
+        vec![[1u8; 8]; 2],
+        vec![],
+        vec![],
+    );
+    // Build a 4-row LogAttrs batch containing Str, CBOR Map, CBOR Slice, and Empty attributes.
+    let attrs_rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+            Field::new(consts::ATTRIBUTE_STR, DataType::Utf8, true),
+            Field::new(consts::ATTRIBUTE_SER, DataType::Binary, true),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16, 0, 0, 1])),
+            Arc::new(StringArray::from(vec![
+                "keep",
+                "old_map",
+                "untouched_slice",
+                "empty_attr",
+            ])),
+            Arc::new(UInt8Array::from(vec![
+                AttributeValueType::Str as u8,
+                AttributeValueType::Map as u8,
+                AttributeValueType::Slice as u8,
+                AttributeValueType::Empty as u8,
+            ])),
+            Arc::new(StringArray::from(vec![Some("ok"), None, None, None])),
+            Arc::new(BinaryArray::from_opt_vec(vec![
+                None,
+                Some(map_bytes.as_slice()),
+                Some(slice_bytes.as_slice()),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    batch.set(ArrowPayloadType::LogAttrs, attrs_rb).unwrap();
+
+    let eng = compile_engine(&[tx4(
+        "scalars_and_cbor_rename",
+        vec![],
+        vec![rename_attr("old_map", "new_map", true)],
+        vec![
+            add_attr("a_str", "hello", true),
+            add_attr_val("a_int", ScalarValue::Int(-7), true),
+            add_attr_val("a_dbl", ScalarValue::Double(1.25), true),
+            add_attr_val("a_bool", ScalarValue::Bool(true), true),
+            add_attr_val("a_bytes", ScalarValue::Bytes(vec![0xab, 0xcd]), true),
+        ],
+        vec![],
+        vec![],
+    )]);
+
+    let out = eval_ok(&eng, &batch);
+    assert_attr_str(&out, "keep", 0, "ok");
+    assert_attr_str(&out, "a_str", 0, "hello");
+    assert_eq!(attr_at(&out, "a_int", 0), Some(ExtractedValue::Int(-7)));
+    assert_eq!(
+        attr_at(&out, "a_dbl", 0),
+        Some(ExtractedValue::Double(1.25))
+    );
+    assert_eq!(attr_at(&out, "a_bool", 0), Some(ExtractedValue::Bool(true)));
+    assert_eq!(
+        attr_at(&out, "a_bytes", 0),
+        Some(ExtractedValue::Bytes(Cow::Borrowed(&[0xab, 0xcd])))
+    );
+    assert_attr_none(&out, "old_map", 0);
+
+    // Verify exact CBOR bytes on renamed `new_map` and untouched `untouched_slice`, plus adaptive dict key and PLAIN parent_id.
+    let out_attrs = out.get(ArrowPayloadType::LogAttrs).unwrap();
+    let out_schema = out_attrs.schema();
+    let pid_field = out_schema.field_with_name(consts::PARENT_ID).unwrap();
+    assert_eq!(
+        pid_field
+            .metadata()
+            .get(consts::metadata::COLUMN_ENCODING)
+            .map(String::as_str),
+        Some(consts::metadata::encodings::PLAIN)
+    );
+    assert_eq!(
+        out_attrs
+            .column_by_name(consts::ATTRIBUTE_KEY)
+            .unwrap()
+            .data_type(),
+        &DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8))
+    );
+    let keys_acc = otel_arrow_dfe_pdata::arrays::StringArrayAccessor::try_new(
+        out_attrs.column_by_name(consts::ATTRIBUTE_KEY).unwrap(),
+    )
+    .unwrap();
+    let ser_acc =
+        ByteArrayAccessor::try_new(out_attrs.column_by_name(consts::ATTRIBUTE_SER).unwrap())
+            .unwrap();
+    let mut saw_new_map = false;
+    let mut saw_slice = false;
+    let mut saw_empty = false;
+    let type_arr = out_attrs
+        .column_by_name(consts::ATTRIBUTE_TYPE)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt8Array>()
+        .unwrap();
+    for r in 0..out_attrs.num_rows() {
+        match keys_acc.str_at(r) {
+            Some("new_map") => {
+                assert_eq!(ser_acc.slice_at(r), Some(map_bytes.as_slice()));
+                saw_new_map = true;
+            }
+            Some("untouched_slice") => {
+                assert_eq!(ser_acc.slice_at(r), Some(slice_bytes.as_slice()));
+                saw_slice = true;
+            }
+            Some("empty_attr") => {
+                assert_eq!(type_arr.value(r), AttributeValueType::Empty as u8);
+                saw_empty = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_new_map && saw_slice && saw_empty);
+
+    // Round-trip through OTLP decoding succeeds cleanly.
+    let decoded = decode_otlp_logs(out);
+    assert_eq!(decoded.resource_logs[0].scope_logs[0].log_records.len(), 2);
+}
+
+/// Scenario: Exercise duplicate input attribute keys, `Rename` no-ops/overwrites, `Redact` on non-string/missing/empty-replacement flat attrs, and regex expansion overflow on a flat attribute.
+/// Guarantees: Duplicate keys follow last-write-wins dedup, `Rename(upsert=false)` preserves source on collision, `Redact` never inserts missing keys, `replacement=""` writes `""` without deleting the attribute, and expansion overflow fails open per row.
+#[test]
+fn test_flat_attrs_dedup_rename_and_redact_edge_cases() {
+    let huge_val = "a".repeat(5_000);
+    let huge_repl = "X".repeat(200);
+    let batch = build_custom_test_batch(
+        vec![Some("r0"), Some("r1")],
+        vec![9, 9],
+        vec!["INFO", "INFO"],
+        vec![[1u8; 16]; 2],
+        vec![[1u8; 8]; 2],
+        vec![
+            (0, "dup", ScalarValue::String("old".into())),
+            (0, "dup", ScalarValue::String("latest".into())),
+            (0, "same", ScalarValue::String("stay".into())),
+            (0, "src_keep", ScalarValue::String("s".into())),
+            (0, "dst_keep", ScalarValue::String("d".into())),
+            (0, "src_over", ScalarValue::String("s2".into())),
+            (0, "dst_over", ScalarValue::String("d2".into())),
+            (0, "num_attr", ScalarValue::Int(7)),
+            (0, "clear_me", ScalarValue::String("secret".into())),
+            (0, "overflow", ScalarValue::String(huge_val.clone())),
+            (1, "overflow", ScalarValue::String("a".into())),
+        ],
+        vec![],
+    );
+
+    let eng = compile_engine(&[tx4(
+        "edges",
+        vec![],
+        vec![
+            rename_attr("same", "same", true),
+            rename_attr("missing_src", "never_created", true),
+            rename_attr("src_keep", "dst_keep", false),
+            rename_attr("src_over", "dst_over", true),
+            rename_attr("dup", "dup_renamed", true),
+        ],
+        vec![],
+        vec![],
+        vec![
+            redact_attr("missing_redact", None, Some("NOPE")),
+            redact_attr("num_attr", Some(".*"), Some("NOPE")),
+            redact_attr("clear_me", None, Some("")),
+            redact_attr("overflow", Some("a"), Some(&huge_repl)),
+        ],
+    )]);
+
+    let out = eval_ok(&eng, &batch);
+    assert_attr_none(&out, "dup", 0);
+    assert_attr_str(&out, "dup_renamed", 0, "latest");
+    assert_attr_str(&out, "same", 0, "stay");
+    assert_attr_none(&out, "never_created", 0);
+    assert_attr_str(&out, "src_keep", 0, "s");
+    assert_attr_str(&out, "dst_keep", 0, "d");
+    assert_attr_none(&out, "src_over", 0);
+    assert_attr_str(&out, "dst_over", 0, "s2");
+    assert_attr_none(&out, "missing_redact", 0);
+    assert_eq!(attr_at(&out, "num_attr", 0), Some(ExtractedValue::Int(7)));
+    // Empty replacement writes `""` on flat LogAttribute without deleting the key.
+    assert_attr_str(&out, "clear_me", 0, "");
+    // Expansion overflow fails open on row 0 while row 1 redacts normally.
+    assert_attr_str(&out, "overflow", 0, &huge_val);
+    assert_attr_str(&out, "overflow", 1, &huge_repl);
+}
+
+/// Scenario: Add/redact flat attributes on rows with null `logs.id`, missing `logs.id` column, colliding existing `LogAttrs.parent_id`, and exhausted `u16` ID space (all 65,536 IDs occupied).
+/// Guarantees: `Add` allocates unused `u16` IDs without colliding, `Redact` (`UpdateExistingOnly`) never allocates an ID for a null-ID row, and `u16` exhaustion fails open without dirtying `logs.id`.
+#[test]
+fn test_flat_attrs_u16_log_id_allocation_and_exhaustion_fail_open() {
+    // 1. Null `logs.id` avoids collision with orphan `parent_id = 0` in `LogAttrs`, and Redact does not allocate an ID.
+    let root_with_null_id = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::ID, DataType::UInt16, true),
+            Field::new(consts::SEVERITY_TEXT, DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![None, Some(1), None])),
+            Arc::new(StringArray::from(vec![
+                Some("ADD"),
+                Some("KEEP"),
+                Some("REDACT"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut batch = logs_from_rb(root_with_null_id);
+    batch
+        .set(
+            ArrowPayloadType::LogAttrs,
+            build_attr_batch(vec![(0, "orphan", ScalarValue::String("x".into()))], vec![]),
+        )
+        .unwrap();
+
+    let eng = compile_engine(&[
+        tx4(
+            "add_on_add",
+            vec![eq_str(
+                LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                "ADD",
+            )],
+            vec![],
+            vec![add_attr("added", "yes", true)],
+            vec![],
+            vec![],
+        ),
+        tx4(
+            "redact_on_redact",
+            vec![eq_str(
+                LogFieldSelector::RecordField(LogRecordField::SeverityText),
+                "REDACT",
+            )],
+            vec![],
+            vec![],
+            vec![],
+            vec![redact_attr("missing", None, Some("MASK"))],
+        ),
+    ]);
+    let out = eval_ok(&eng, &batch);
+    let out_ids = out
+        .get(ArrowPayloadType::Logs)
+        .unwrap()
+        .column_by_name(consts::ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt16Array>()
+        .unwrap();
+    assert_eq!(out_ids.value(0), 2);
+    assert_eq!(out_ids.value(1), 1);
+    assert!(
+        out_ids.is_null(2),
+        "UpdateExistingOnly redact must not allocate a log ID"
+    );
+    assert_attr_str(&out, "added", 0, "yes");
+
+    // 2. Missing `logs.id` column allocates ID 0 cleanly when adding an attribute.
+    let no_id_batch = logs_from_rb(
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                consts::SEVERITY_TEXT,
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![Some("INFO")]))],
+        )
+        .unwrap(),
+    );
+    let add_eng = compile_engine(&[tx4(
+        "add_all",
+        vec![],
+        vec![],
+        vec![add_attr("k", "v", true)],
+        vec![],
+        vec![],
+    )]);
+    let no_id_out = eval_ok(&add_eng, &no_id_batch);
+    assert_attr_str(&no_id_out, "k", 0, "v");
+
+    // 3. Exhausted `u16` ID space (0..=65535 all used) + extra null-ID row fails open without dirtying `logs.id`.
+    let mut full_ids: Vec<Option<u16>> = (0..=u16::MAX).map(Some).collect();
+    full_ids.push(None);
+    let full_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            consts::ID,
+            DataType::UInt16,
+            true,
+        )])),
+        vec![Arc::new(UInt16Array::from(full_ids))],
+    )
+    .unwrap();
+    let mut full_batch = logs_from_rb(full_root);
+    let raw_tx = CompiledTransformPolicy::compile(
+        "add_exhausted".into(),
+        &LogTransformPolicy {
+            matches: vec![],
+            rename: vec![],
+            add: vec![add_attr("k", "v", true)],
+            remove: vec![],
+            redact: vec![],
+        },
+    )
+    .unwrap();
+    let mut mask = DenseBitset::new();
+    mask.insert(u32::from(u16::MAX) + 1);
+    apply_spec_transforms_masked(&mut full_batch, &[raw_tx], &[mask]).unwrap();
+    let ids_after = full_batch
+        .get(ArrowPayloadType::Logs)
+        .unwrap()
+        .column_by_name(consts::ID)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt16Array>()
+        .unwrap();
+    assert!(ids_after.is_null(usize::from(u16::MAX) + 1));
+    assert!(full_batch.get(ArrowPayloadType::LogAttrs).is_none());
+}
+
+/// Scenario: Remove all attributes from `LogAttrs`, and mutate a subset of attributes on a `LogAttrs` batch carrying `SORT_COLUMNS` plus custom schema metadata.
+/// Guarantees: Removing every attribute removes `ArrowPayloadType::LogAttrs` entirely, while partial mutation strips `SORT_COLUMNS` and preserves other schema metadata.
+#[test]
+fn test_flat_attrs_remove_all_drops_payload_and_strips_sort_columns() {
+    let mut batch = build_custom_test_batch(
+        vec![Some("m0")],
+        vec![9],
+        vec!["INFO"],
+        vec![[1u8; 16]],
+        vec![[1u8; 8]],
+        vec![(0, "only", ScalarValue::String("bye".into()))],
+        vec![],
+    );
+    let remove_all_eng = compile_engine(&[tx4(
+        "rm_only",
+        vec![],
+        vec![],
+        vec![],
+        vec![remove_attr("only")],
+        vec![],
+    )]);
+    let empty_out = eval_ok(&remove_all_eng, &batch);
+    assert!(empty_out.get(ArrowPayloadType::LogAttrs).is_none());
+
+    // Partial mutation strips SORT_COLUMNS while preserving custom schema metadata.
+    let attrs = batch.get(ArrowPayloadType::LogAttrs).unwrap();
+    let mut meta = HashMap::new();
+    let _ = meta.insert(consts::metadata::SORT_COLUMNS.to_owned(), "key".to_owned());
+    let _ = meta.insert("custom_meta".to_owned(), "keep_me".to_owned());
+    let tagged_attrs = RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            attrs.schema().fields().clone(),
+            meta,
+        )),
+        attrs.columns().to_vec(),
+    )
+    .unwrap();
+    batch.set(ArrowPayloadType::LogAttrs, tagged_attrs).unwrap();
+
+    let add_eng = compile_engine(&[tx4(
+        "add_second",
+        vec![],
+        vec![],
+        vec![add_attr("second", "v2", true)],
+        vec![],
+        vec![],
+    )]);
+    let partial_out = eval_ok(&add_eng, &batch);
+    let out_meta = partial_out
+        .get(ArrowPayloadType::LogAttrs)
+        .unwrap()
+        .schema()
+        .metadata()
+        .clone();
+    assert!(!out_meta.contains_key(consts::metadata::SORT_COLUMNS));
+    assert_eq!(
+        out_meta.get("custom_meta").map(String::as_str),
+        Some("keep_me")
+    );
+}
+
+/// Scenario: Run a root-only matcher with flat `LogAttribute` transforms against an `encode_transport_optimized()` batch, and validate malformed `logs.id` / `LogAttrs` schemas.
+/// Guarantees: `touches_log_attributes()` forces `decode_transport_optimized_ids()` so transformed attributes match plain OTLP output identically, and invalid `logs.id` / `LogAttrs` schemas return `PolicyError::Evaluation`.
+#[test]
+fn test_flat_attrs_transport_optimized_parity_and_schema_errors() {
+    let logs_data = LogsData {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: (0..4)
+                    .map(|i| {
+                        LogRecord::build()
+                            .severity_number(9)
+                            .severity_text("INFO")
+                            .body(AnyValue::new_string(format!("log-{i}")))
+                            .attributes(vec![
+                                KeyValue::new("old_k", AnyValue::new_string(format!("v{i}"))),
+                                KeyValue::new("drop_k", AnyValue::new_string("bye")),
+                            ])
+                            .finish()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let plain = encode_otlp_logs(&logs_data);
+    let mut transport = plain.clone();
+    transport.encode_transport_optimized().unwrap();
+    assert_eq!(
+        id_encoding(&transport).as_deref(),
+        Some(consts::metadata::encodings::DELTA)
+    );
+
+    // Empty matcher (no attribute predicates), but ops mutate LogAttrs -> must decode transport IDs!
+    let eng = compile_engine(&[tx4(
+        "attr_ops_only",
+        vec![],
+        vec![rename_attr("old_k", "new_k", true)],
+        vec![add_attr("added", "ok", true)],
+        vec![remove_attr("drop_k")],
+        vec![redact_attr("new_k", Some("v([0-9]+)"), Some("m$1"))],
+    )]);
+    let plain_summary = otlp_summary(&decode_otlp_logs(eval_ok(&eng, &plain)));
+    let trans_summary = otlp_summary(&decode_otlp_logs(eval_ok(&eng, &transport)));
+    assert_eq!(trans_summary, plain_summary);
+    assert!(trans_summary.iter().all(|(_, _, _, _, attrs)| {
+        attrs.iter().any(|(k, _)| k == "new_k")
+            && attrs.iter().any(|(k, _)| k == "added")
+            && attrs.iter().all(|(k, _)| k != "old_k" && k != "drop_k")
+    }));
+
+    // Malformed `logs.id` and `LogAttrs` schemas rejected cleanly.
+    let bad_id_root = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            consts::ID,
+            DataType::Int32,
+            false,
+        )])),
+        vec![Arc::new(Int32Array::from(vec![0]))],
+    )
+    .unwrap();
+    assert!(validate_attr_editor_for_test(&bad_id_root, None, true, false).is_err());
+
+    let missing_key_attrs = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::PARENT_ID, DataType::UInt16, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+        ])),
+        vec![
+            Arc::new(UInt16Array::from(vec![0u16])),
+            Arc::new(UInt8Array::from(vec![AttributeValueType::Empty as u8])),
+        ],
+    )
+    .unwrap();
+    assert!(
+        validate_attr_editor_for_test(&bad_id_root, Some(&missing_key_attrs), false, true).is_err()
+    );
+
+    let missing_pid_attrs = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(consts::ATTRIBUTE_KEY, DataType::Utf8, false),
+            Field::new(consts::ATTRIBUTE_TYPE, DataType::UInt8, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["k"])),
+            Arc::new(UInt8Array::from(vec![AttributeValueType::Empty as u8])),
+        ],
+    )
+    .unwrap();
+    assert!(
+        validate_attr_editor_for_test(&bad_id_root, Some(&missing_pid_attrs), false, true).is_err()
+    );
 }
