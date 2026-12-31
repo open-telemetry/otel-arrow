@@ -52,11 +52,6 @@ fn compile(
     node: &str,
 ) -> Result<CompiledConfig, ConfigError> {
     let config = Config::from_json(value.clone()).map_err(invalid)?;
-    if config.rotation.on_truncate == super::config::TruncatePolicy::ReadNew {
-        return Err(invalid(
-            "experimental filelog supports only rotation.on_truncate: fail; restarting a truncated file at a new epoch is unsupported",
-        ));
-    }
     let compiled = config
         .compile(group, pipeline, node, Path::new(""))
         .map_err(invalid)?;
@@ -376,7 +371,7 @@ impl local::Receiver<OtapPdata> for Receiver {
 }
 
 /// Scenario: the experimental factory validates idle-flush and truncate settings for a literal file.
-/// Guarantees: default, explicit zero, and valid nonzero idle flush are accepted, while invalid idle flush or unsupported truncate names the offending setting.
+/// Guarantees: default, explicit zero, and valid nonzero idle flush and both truncate policies are accepted, while invalid idle flush names the offending setting.
 #[cfg(test)]
 #[test]
 fn experimental_config_rejects_unsupported_behavior() {
@@ -396,10 +391,7 @@ fn experimental_config_rejects_unsupported_behavior() {
     );
     value["framing"]["force_flush_period"] = "0s".into();
     value["rotation"] = serde_json::json!({"on_truncate":"read_new"});
-    assert!(
-        validate(&value)
-            .unwrap_err()
-            .to_string()
-            .contains("rotation.on_truncate: fail")
-    );
+    validate(&value).unwrap();
+    value["rotation"] = serde_json::json!({"on_truncate":"fail"});
+    validate(&value).unwrap();
 }

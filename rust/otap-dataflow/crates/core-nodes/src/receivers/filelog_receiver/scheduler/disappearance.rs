@@ -74,6 +74,26 @@ impl Disappearance {
         self.eof = None;
     }
 
+    /// Carry disappearance evidence into a reset generation (such as `on_truncate: read_new`),
+    /// clearing the old-epoch EOF interval so `rotate_wait` must elapse fresh on the new stream.
+    pub(crate) fn into_reset_generation(mut self, locator: Option<FileLocator>) -> Self {
+        self.eof = None;
+        match locator {
+            Some(locator) => {
+                self.validated_locator = Some(locator);
+                self.evicted = false;
+                self.rebound_since_open = false;
+                self.absent_since = None;
+            }
+            None => {
+                if self.validated_locator.is_some() {
+                    self.set_evicted(true);
+                }
+            }
+        }
+        self
+    }
+
     /// Feed synchronous reconciler callbacks in order. The lifecycle owner maps
     /// this reader to its lifetime-unique discovery ID and forwards global events
     /// as well as this ID's events, including those from an unfinished pass.
@@ -166,6 +186,37 @@ impl Disappearance {
                     .is_some_and(|idle| idle >= rotation.rotate_wait)
             })
     }
+
+    /// Returns whether disappearance tracking currently holds pending or confirmed missing evidence.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.confirm_after.is_some()
+    }
+
+    /// Returns whether two qualifying missing passes have confirmed disappearance.
+    pub(crate) fn is_confirmed_missing(&self) -> bool {
+        self.confirmed_missing
+    }
+
+    /// Returns whether the reader's descriptor is currently evicted.
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.evicted
+    }
+
+    /// Returns whether a closed-handle reader has recorded complete-pass absence.
+    pub(crate) fn has_closed_handle_absence(&self) -> bool {
+        self.evicted && self.absent_since.is_some()
+    }
+
+    /// Earliest monotonic instant at which a serialized EOF recheck can satisfy
+    /// `rotation.rotate_wait` after disappearance is confirmed.
+    pub(crate) fn eof_recheck_deadline(&self, rotation: &Rotation) -> Option<Instant> {
+        if !self.confirmed_missing {
+            return None;
+        }
+        self.eof
+            .as_ref()
+            .and_then(|interval| interval.first_observed.checked_add(rotation.rotate_wait))
+    }
 }
 
 /// High-severity lifecycle report. The absence clock starts at reconciliation
@@ -182,6 +233,8 @@ impl<I: ReaderIo> Scheduler<I> {
     /// Forward ordered discovery evidence with the current path used by this
     /// reader's opener. Full evidence for an unchanged Live binding can resume
     /// the reader without publishing a new path or writing its checkpoint.
+    /// When discovery observes a fingerprint or size mismatch for a resident
+    /// reader's locator, arm handle revalidation before the next read.
     pub(crate) fn observe_discovery(
         &mut self,
         key: ReaderKey,
@@ -200,15 +253,28 @@ impl<I: ReaderIo> Scheduler<I> {
         let Evidence::Validated {
             file,
             observation,
-            at_live_reader_binding: true,
+            at_live_reader_binding,
         } = evidence
         else {
             return Ok(false);
         };
-        if *file != id
-            || observation.locator != Some(reader.lease.locator())
-            || observation.path.as_os_str() != opener_path.as_os_str()
+        if *file != id || observation.locator != Some(reader.lease.locator()) {
+            return Ok(false);
+        }
+        let wake_for_revalidation = if reader.handle.is_some()
+            && discovery_continuity_mismatch(&reader.evidence, &reader.window, observation)
         {
+            reader.validation = Some(super::Validation::default());
+            reader.failures == 0
+        } else {
+            false
+        };
+        let resume_live =
+            *at_live_reader_binding && observation.path.as_os_str() == opener_path.as_os_str();
+        if wake_for_revalidation {
+            self.wake_reader(key);
+        }
+        if !resume_live {
             return Ok(false);
         }
         self.resume_awaiting_discovery(key)
@@ -257,6 +323,33 @@ impl<I: ReaderIo> Scheduler<I> {
         Ok(true)
     }
 
+    /// Returns the earliest `rotate_wait` EOF recheck deadline for a running reader
+    /// currently parked on an EOF timer (not on an error retry backoff) whose
+    /// disappearance has been confirmed by discovery.
+    pub(crate) fn next_eof_recheck_deadline(
+        &self,
+        key: ReaderKey,
+        rotation: &Rotation,
+    ) -> Option<Instant> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        let id = usize::try_from(key.0).ok()?;
+        let reader = self.readers.get(id)?.as_ref()?;
+        if reader.key != key
+            || reader.read_state != super::ReadState::Running
+            || reader.failures != 0
+        {
+            return None;
+        }
+        // Check O(1) rotation eligibility before scanning `deadlines` so idle non-rotating readers stay O(1).
+        let deadline = reader.disappearance.eof_recheck_deadline(rotation)?;
+        self.deadlines
+            .iter()
+            .any(|(_, entry)| *entry == id)
+            .then_some(deadline)
+    }
+
     /// Sample after forwarding discovery callbacks, with source turns paused.
     /// The lifecycle owner reports this limitation and explicitly releases the lease.
     pub(crate) fn contain_disappearance<C: Fn() -> Instant>(
@@ -300,4 +393,50 @@ impl<I: ReaderIo> Scheduler<I> {
             lease,
         })
     }
+}
+
+/// Returns whether a validated discovery observation for the same locator conflicts with
+/// the reader's cached prefix fingerprint, size frontier, or overlapping provisional window.
+fn discovery_continuity_mismatch(
+    evidence: &super::Evidence,
+    window: &super::Window,
+    observation: &super::super::discovery::Observation,
+) -> bool {
+    let observed = &observation.fingerprint;
+    if !evidence.fingerprint.is_empty() {
+        let expected_end = evidence
+            .fingerprint_offset
+            .saturating_add(evidence.fingerprint.len() as u64);
+        if observation.size.is_some_and(|size| size < expected_end) {
+            return true;
+        }
+        if !observed.is_empty() && !observed.starts_with(&evidence.fingerprint) {
+            return true;
+        }
+    }
+    if observation.size.is_some_and(|size| {
+        size < window
+            .end
+            .max(evidence.applied_offset)
+            .max(evidence.resume_end)
+    }) {
+        return true;
+    }
+    if !observed.is_empty() && window.end > 0 {
+        let win_bytes = window.bytes();
+        let win_start = window.end - win_bytes.len() as u64;
+        let fp_start = evidence.fingerprint_offset;
+        let fp_end = fp_start.saturating_add(observed.len() as u64);
+        let overlap_start = win_start.max(fp_start);
+        let overlap_end = window.end.min(fp_end);
+        if overlap_start < overlap_end {
+            let win_off = (overlap_start - win_start) as usize;
+            let fp_off = (overlap_start - fp_start) as usize;
+            let len = (overlap_end - overlap_start) as usize;
+            if win_bytes[win_off..win_off + len] != observed[fp_off..fp_off + len] {
+                return true;
+            }
+        }
+    }
+    false
 }
