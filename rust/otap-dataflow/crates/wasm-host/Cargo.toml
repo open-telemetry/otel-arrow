@@ -16,9 +16,14 @@ rust-version.workspace = true
 # the binary plugin system is in development.
 default = []
 wasm = [
+    "dep:datafusion",
+    "dep:hashbrown",
+    "dep:otel-arrow-dfe-query-engine",
     "dep:otel-arrow-dfe-wasm-guest-sdk",
+    "dep:regex",
     "dep:wasmtime",
     "dep:wasmtime-wasi",
+    "dep:xxhash-rust",
 ]
 
 [dependencies]
@@ -27,12 +32,17 @@ otel-arrow-dfe-engine.workspace = true
 otel-arrow-dfe-otap.workspace = true
 otel-arrow-dfe-pdata.workspace = true
 otel-arrow-dfe-pdata-codec.workspace = true
+otel-arrow-dfe-query-engine = { workspace = true, optional = true }
 otel-arrow-dfe-telemetry.workspace = true
 otel-arrow-dfe-telemetry-macros.workspace = true
 otel-arrow-dfe-wasm-guest-sdk = { workspace = true, optional = true }
 arrow.workspace = true
 arrow-cast.workspace = true
 arrow-select.workspace = true
+datafusion = { workspace = true, optional = true }
+hashbrown = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+xxhash-rust = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
 wasmtime-wasi = { workspace = true, optional = true }
 async-trait.workspace = true
@@ -44,6 +54,7 @@ serde_json.workspace = true
 slotmap.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 otel-arrow-dfe-channel.workspace = true
 otel-arrow-dfe-engine = { workspace = true, features = ["test-utils"] }
 otel-arrow-dfe-pdata = { workspace = true, features = ["testing"] }
@@ -59,6 +70,16 @@ tempfile.workspace = true
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+required-features = ["wasm"]
+
+[[test]]
+name = "operator_proto"
+path = "tests/operator_proto.rs"
+required-features = ["wasm"]
+
+[[bench]]
+name = "operator_proto_bench"
+harness = false
 required-features = ["wasm"]
 
 [lints]
