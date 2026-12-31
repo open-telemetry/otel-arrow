@@ -362,6 +362,30 @@ mod test {
         )
     }
 
+    /// Scenario: a nested pipeline tests the record type of an attribute.
+    /// Guarantees: planning rejects parent signal and metric subtype checks even without rows.
+    #[test]
+    fn test_nested_attrs_reject_record_type_checks() {
+        let planner = logs_planner();
+        let session = Pipeline::create_session_context();
+        let batch = OtapArrowRecords::Logs(Logs::default());
+        for query in [
+            "logs | apply attributes { where is Log }",
+            r#"logs | apply resource.attributes { where key == "a" or is Span }"#,
+            "logs | apply attributes { set value = is Metric }",
+            "logs | apply attributes { where is Gauge }",
+            r#"logs | apply attributes { if (is Log) { set value = "x" } }"#,
+        ] {
+            let pipeline = OplParser::parse(query).unwrap().pipeline;
+            let result = planner.plan_stages(&pipeline, &session, &batch);
+            assert!(
+                matches!(&result, Err(crate::error::Error::NotYetSupportedError { message }) if message.contains("attribute")),
+                "{query} returned {:?}",
+                result.err()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_removing_resource_attributes() {
         let logs_data = LogsData::new(vec![ResourceLogs::new(

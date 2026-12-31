@@ -10,7 +10,6 @@
 use datafusion::scalar::ScalarValue;
 
 use otel_arrow_dfe_config::SignalType;
-use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use crate::error::Result;
 use crate::pipeline::expr::eval::EvalContext;
@@ -21,10 +20,10 @@ pub(crate) mod metadata;
 ///
 /// Results are uniform across all rows, so the evaluation produces a [`ScalarValue`].
 pub(crate) trait BatchEval: std::fmt::Debug {
-    /// Evaluate against the entire batch.
+    /// Attribute rows have access to batch metadata but have no signal type.
     fn evaluate(
         &self,
-        otap_batch: &OtapArrowRecords,
+        signal_type: Option<SignalType>,
         eval_ctx: &EvalContext<'_>,
     ) -> Result<Option<ScalarValue>>;
 }
@@ -44,11 +43,11 @@ impl SignalTypePredicate {
 impl BatchEval for SignalTypePredicate {
     fn evaluate(
         &self,
-        otap_batch: &OtapArrowRecords,
+        signal_type: Option<SignalType>,
         _eval_ctx: &EvalContext<'_>,
     ) -> Result<Option<ScalarValue>> {
         Ok(Some(ScalarValue::Boolean(Some(
-            otap_batch.signal_type() == self.signal_type,
+            signal_type == Some(self.signal_type),
         ))))
     }
 }

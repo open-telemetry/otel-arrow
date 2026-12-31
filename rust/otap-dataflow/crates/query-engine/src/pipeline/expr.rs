@@ -385,13 +385,13 @@ pub(crate) enum ScopedExpr {
         short_circuit: Option<ShortCircuitStrategy>,
     },
 
-    /// Combine two boolean-producing children via IdMask bitmap intersection (AND).
+    /// Intersect ID masks, or row predicates in a nested attribute pipeline (AND).
     BitmapAnd(Box<ScopedExpr>, Box<ScopedExpr>),
 
-    /// Combine two boolean-producing children via IdMask bitmap union (OR).
+    /// Union ID masks, or row predicates in a nested attribute pipeline (OR).
     BitmapOr(Box<ScopedExpr>, Box<ScopedExpr>),
 
-    /// Negate a boolean-producing child via IdMask bitmap inversion (NOT).
+    /// Invert an ID mask, or a row predicate in a nested attribute pipeline (NOT).
     BitmapNot(Box<ScopedExpr>),
 }
 
@@ -558,6 +558,7 @@ mod test {
     use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
     use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
+    use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
     use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
     use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord;
     use otel_arrow_dfe_pdata::schema::consts;
@@ -748,6 +749,45 @@ mod test {
 
         // should have parent_ids
         assert!(result.parent_ids.is_some());
+    }
+
+    /// Scenario: two true scalar predicates are combined and cast over multiple attributes.
+    /// Guarantees: both the conjunction and its cast stay scalar until a row consumer needs them.
+    #[test]
+    fn test_nested_attrs_scalar_predicate_and_cast() {
+        let otap = test_logs_data();
+        let attrs = otap.get(ArrowPayloadType::LogAttrs).unwrap();
+        assert!(attrs.num_rows() > 1);
+        let session = Pipeline::create_session_context();
+        let state = ExecutionState::default();
+        let ctx = EvalContext::new(&session, &state);
+        let mut predicate = ScopedExpr::BitmapAnd(
+            Box::new(root_eval(lit(true))),
+            Box::new(root_eval(lit(true))),
+        );
+        assert!(matches!(
+            predicate.evaluate_on_attrs_batch(attrs, &ctx).unwrap(),
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+        ));
+
+        let mut cast = ScopedExpr::JoinAndEval {
+            children: vec![predicate],
+            eval: LeafEval::new_df_expr(
+                datafusion::logical_expr::cast(
+                    col(arg_column_name(0)),
+                    arrow::datatypes::DataType::Utf8,
+                ),
+                false,
+            )
+            .unwrap(),
+            default_null_children: false,
+            align_children_to_record: false,
+            short_circuit: None,
+        };
+        assert!(matches!(
+            cast.evaluate_on_attrs_batch(attrs, &ctx).unwrap(),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) if s == "true"
+        ));
     }
 
     #[test]

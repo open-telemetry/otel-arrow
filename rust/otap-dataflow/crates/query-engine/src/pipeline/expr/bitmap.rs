@@ -13,9 +13,9 @@ use arrow::util::bit_iterator::BitSliceIterator;
 use datafusion::common::cast::as_boolean_array;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::scalar::ScalarValue;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmap, IdBitmapPool};
 use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::eval::EvalContext;
@@ -148,7 +148,7 @@ fn execute_eval_as_id_mask(
 ) -> Result<ScopedIdMask> {
     let (mask, scope) = match eval {
         LeafEval::BatchEval(eval) => {
-            let eval_result = eval.evaluate(otap_batch, eval_ctx)?;
+            let eval_result = eval.evaluate(Some(otap_batch.signal_type()), eval_ctx)?;
             match eval_result {
                 None => (
                     IdMask::None, // missing data, nothing matches

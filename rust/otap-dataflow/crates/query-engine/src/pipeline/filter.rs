@@ -123,10 +123,18 @@ impl PipelineStage for FilterPipelineStage {
             &EvalContext::new(session_context, exec_state),
         )?;
 
-        let selection_vec = scoped_value_to_boolean_array(result, attrs_record_batch.num_rows())?;
-        let new_batch = filter_record_batch(&attrs_record_batch, &selection_vec)?;
-
-        Ok(new_batch)
+        // A batch predicate selects all rows or none without a per-row selection vector.
+        match result {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => Ok(attrs_record_batch),
+            ColumnarValue::Scalar(ScalarValue::Boolean(_) | ScalarValue::Null) => {
+                Ok(RecordBatch::new_empty(attrs_record_batch.schema()))
+            }
+            _ => {
+                let selection =
+                    scoped_value_to_boolean_array(result, attrs_record_batch.num_rows())?;
+                Ok(filter_record_batch(&attrs_record_batch, &selection)?)
+            }
+        }
     }
 
     async fn execute_on_metric_data_points(

@@ -1,0 +1,9 @@
+change_type: bug_fix
+component: query-engine
+note: Support transport header functions in nested attribute filters, conditions, and assignments.
+issues: [4719]
+subtext: |
+  A missing string header matches only null attributes. Missing columns allow
+  other OR operands to match. Negated comparisons keep non-matching attributes,
+  including nulls, and preserve explicit casts. Filters see the new value after
+  an assignment changes an attribute's type.

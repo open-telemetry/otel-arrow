@@ -73,7 +73,7 @@ impl IsTypeFunc {
 /// If the given logical type maps onto a single `AnyValue` subtype discriminator, return it.
 /// Used by the `AnyValue`-struct fast path to translate the logical check into a discriminator
 /// equality.
-fn anyvalue_subtype_for(t: &ExprLogicalType) -> Option<AttributeValueType> {
+pub(crate) fn anyvalue_subtype_for(t: &ExprLogicalType) -> Option<AttributeValueType> {
     Some(match t {
         ExprLogicalType::String => AttributeValueType::Str,
         ExprLogicalType::Boolean => AttributeValueType::Bool,

@@ -27,7 +27,6 @@ use datafusion::logical_expr::{ColumnarValue, Expr};
 use datafusion::physical_expr::{PhysicalExprRef, create_physical_expr};
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
-use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::arrays::{
     ByteArrayAccessor, get_optional_array_from_struct_array_from_record_batch, get_required_array,
 };
@@ -38,6 +37,7 @@ use otel_arrow_dfe_pdata::otlp::attributes::cbor::{
 };
 use otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
 use otel_arrow_dfe_pdata::schema::consts;
+use otel_arrow_dfe_pdata::{OtapArrowRecords, OtapPayloadHelpers};
 
 use crate::error::{Error, Result};
 use crate::pipeline::expr::bitmap::combine_scope;
@@ -168,13 +168,52 @@ impl ScopedExpr {
     /// Used for nested attribute pipelines where the "root" is the attributes batch itself
     /// (e.g., `logs | apply attributes { set value = value + 2 }`).
     ///
-    /// Supports `Eval(DatafusionExpr)` nodes only
+    /// Metadata functions read from the execution context and return a scalar.
+    /// All children are aligned to the same attribute rows. Bitmap operations combine
+    /// row predicates directly, without resolving parent IDs or broadcasting scalars.
     pub(crate) fn evaluate_on_attrs_batch(
         &mut self,
         attrs_record_batch: &RecordBatch,
         eval_ctx: &EvalContext<'_>,
     ) -> Result<ColumnarValue> {
         match self {
+            Self::Eval {
+                eval: LeafEval::BatchEval(batch_eval),
+                ..
+            } => Ok(ColumnarValue::Scalar(
+                batch_eval
+                    .evaluate(None, eval_ctx)?
+                    .unwrap_or(ScalarValue::Null),
+            )),
+            Self::JoinAndEval {
+                children,
+                eval,
+                default_null_children,
+                ..
+            } => join_and_eval_on_attrs_batch(
+                children,
+                eval,
+                *default_null_children,
+                attrs_record_batch,
+                eval_ctx,
+            ),
+            Self::BitmapAnd(left, right) => combine_attrs_predicates(
+                left,
+                right,
+                ShortCircuitStrategy::And,
+                attrs_record_batch,
+                eval_ctx,
+            ),
+            Self::BitmapOr(left, right) => combine_attrs_predicates(
+                left,
+                right,
+                ShortCircuitStrategy::Or,
+                attrs_record_batch,
+                eval_ctx,
+            ),
+            Self::BitmapNot(child) => invert_boolean_value(attrs_predicate(
+                child.evaluate_on_attrs_batch(attrs_record_batch, eval_ctx)?,
+            )?),
             Self::Eval {
                 eval:
                     LeafEval::DatafusionExpr {
@@ -191,19 +230,143 @@ impl ScopedExpr {
                     Some(projected_rb) => {
                         evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)
                     }
-                    None => Ok(ColumnarValue::Scalar(if *missing_data_passes {
-                        ScalarValue::Boolean(Some(true))
-                    } else {
-                        ScalarValue::Null
-                    })),
+                    None => Ok(attrs_missing_data_value(*missing_data_passes)),
                 }
             }
-            _ => Err(Error::InvalidPipelineError {
-                cause: "only Eval(DatafusionExpr) can be evaluated on a provided batch".into(),
-                query_location: None,
-            }),
         }
     }
+}
+
+/// A missing comparison is a non-match for AND, OR and NOT. Value expressions
+/// such as coalesce must still see nulls, so normalize only at these operators.
+fn attrs_predicate(values: ColumnarValue) -> Result<ColumnarValue> {
+    match values {
+        ColumnarValue::Scalar(ScalarValue::Null) => {
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))))
+        }
+        _ if values.data_type() == DataType::Boolean => {
+            Ok(coerce_nulls_for_predicate(values, false))
+        }
+        _ => Err(Error::ExecutionError {
+            cause: format!(
+                "expected boolean attribute predicate, got {:?}",
+                values.data_type()
+            ),
+        }),
+    }
+}
+
+fn combine_attrs_predicates(
+    left: &mut ScopedExpr,
+    right: &mut ScopedExpr,
+    strategy: ShortCircuitStrategy,
+    attrs: &RecordBatch,
+    ctx: &EvalContext<'_>,
+) -> Result<ColumnarValue> {
+    let left = attrs_predicate(left.evaluate_on_attrs_batch(attrs, ctx)?)?;
+    let scope = DataScope::Record(RecordScope::Signal);
+    if strategy.should_short_circuit(&scope, &left) {
+        return Ok(strategy.value().values);
+    }
+    let right = attrs_predicate(right.evaluate_on_attrs_batch(attrs, ctx)?)?;
+
+    // An undecided scalar is the identity (true AND x or false OR x). Avoid
+    // counting bits in the last array when there is no more work to skip.
+    match (left, right) {
+        (ColumnarValue::Scalar(_), right) => Ok(right),
+        (left, right @ ColumnarValue::Scalar(_)) => {
+            if strategy.should_short_circuit(&scope, &right) {
+                Ok(right)
+            } else {
+                Ok(left)
+            }
+        }
+        (ColumnarValue::Array(left), ColumnarValue::Array(right)) => {
+            let result = if strategy == ShortCircuitStrategy::And {
+                arrow::compute::and(left.as_boolean(), right.as_boolean())?
+            } else {
+                arrow::compute::or(left.as_boolean(), right.as_boolean())?
+            };
+            Ok(ColumnarValue::Array(Arc::new(result)))
+        }
+    }
+}
+
+/// Evaluate a `JoinAndEval` node on an attributes batch (see
+/// [`ScopedExpr::evaluate_on_attrs_batch`]).
+///
+/// Only broadcast scalar arguments when another argument varies by row. An expression
+/// with all scalar inputs is evaluated on one row and stays scalar for its parent.
+fn join_and_eval_on_attrs_batch(
+    children: &mut [ScopedExpr],
+    eval: &mut LeafEval,
+    default_null_children: bool,
+    attrs_record_batch: &RecordBatch,
+    eval_ctx: &EvalContext<'_>,
+) -> Result<ColumnarValue> {
+    let LeafEval::DatafusionExpr {
+        logical_expr,
+        physical_expr,
+        projection,
+        projection_opts,
+        eval_anyval_as_struct,
+        attr_key_case_sensitive: _,
+        missing_data_passes,
+    } = eval
+    else {
+        return Err(Error::ExecutionError {
+            cause: "JoinAndEval requires a DatafusionExpr leaf evaluation".into(),
+        });
+    };
+
+    let mut args = Vec::with_capacity(children.len());
+    for child in children {
+        let values = child.evaluate_on_attrs_batch(attrs_record_batch, eval_ctx)?;
+        if !default_null_children && matches!(values, ColumnarValue::Scalar(ScalarValue::Null)) {
+            return Ok(attrs_missing_data_value(*missing_data_passes));
+        }
+        args.push(values);
+    }
+
+    let all_scalar = args
+        .iter()
+        .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
+    let columns = ColumnarValue::values_to_arrays(&args)?;
+    let joined_rb = RecordBatch::try_from_iter_with_nullable(
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(i, column)| (arg_column_name(i), column, true)),
+    )?;
+
+    let Some(projected_rb) = projection.project_with_options(&joined_rb, projection_opts)? else {
+        return Ok(attrs_missing_data_value(*missing_data_passes));
+    };
+
+    let mut result_vals = evaluate_projected_expr(
+        logical_expr,
+        physical_expr,
+        projection_opts,
+        *eval_anyval_as_struct,
+        eval_ctx,
+        &projected_rb,
+    )?;
+
+    if all_scalar && let ColumnarValue::Array(arr) = &result_vals {
+        result_vals = ColumnarValue::Scalar(ScalarValue::try_from_array(arr, 0)?);
+    }
+    Ok(result_vals)
+}
+
+/// The result of an expression evaluated on an attributes batch when the data it reads is
+/// absent: `true` if the expression was planned so that missing data passes (e.g. `is_null`),
+/// otherwise an untyped null, which `join_and_eval_on_attrs_batch` treats as an absent child.
+fn attrs_missing_data_value(missing_data_passes: bool) -> ColumnarValue {
+    ColumnarValue::Scalar(if missing_data_passes {
+        ScalarValue::Boolean(Some(true))
+    } else {
+        ScalarValue::Null
+    })
 }
 
 /// Execute an `Eval` node as a value.
@@ -332,7 +495,7 @@ pub(super) fn eval_datafusion_expr_value(
         }
 
         LeafEval::BatchEval(eval) => {
-            let result = eval.evaluate(otap_batch, eval_ctx)?;
+            let result = eval.evaluate(Some(otap_batch.signal_type()), eval_ctx)?;
             Ok(result.map(|result| ScopedValue {
                 values: ColumnarValue::Scalar(result),
                 scope: DataScope::StaticScalar,
@@ -480,19 +643,14 @@ pub(super) fn join_and_eval_value(
     };
 
     // handle AnyValue columns
-    let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
-    let mut result_vals = if any_value_indices.is_empty() || *eval_anyval_as_struct {
-        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, &projected_rb)?
-    } else {
-        evaluate_with_anyval_partitions(
-            logical_expr,
-            physical_expr,
-            projection_opts,
-            eval_ctx,
-            &projected_rb,
-            &any_value_indices,
-        )?
-    };
+    let mut result_vals = evaluate_projected_expr(
+        logical_expr,
+        physical_expr,
+        projection_opts,
+        *eval_anyval_as_struct,
+        eval_ctx,
+        &projected_rb,
+    )?;
 
     // if we evaluated the expression on a unit length record batch comprised of scalar result
     // values, convert the back into a scalar value
@@ -539,46 +697,29 @@ fn resolve_or_with_absent_child(
 
     // For NotOr, invert the result.
     if matches!(strategy, ShortCircuitStrategy::NotOr) {
-        sv = invert_boolean_scoped_value(sv)?;
+        sv.values = invert_boolean_value(sv.values)?;
     }
 
     Ok(Some(sv))
 }
 
-/// Invert a boolean `ScopedValue` (flip true/false, preserve scope and ids).
-fn invert_boolean_scoped_value(sv: ScopedValue) -> Result<ScopedValue> {
-    let inverted = match sv.values {
+/// Invert a Boolean scalar or array, preserving any nulls.
+fn invert_boolean_value(values: ColumnarValue) -> Result<ColumnarValue> {
+    match values {
         ColumnarValue::Scalar(ScalarValue::Boolean(Some(b))) => {
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(!b)))
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(!b))))
         }
-        ColumnarValue::Scalar(ScalarValue::Boolean(None) | ScalarValue::Null) => {
-            // null stays null (NOT null = null)
-            sv.values
-        }
-        ColumnarValue::Array(ref arr) => {
-            let bool_arr = arr.as_boolean_opt().ok_or_else(|| Error::ExecutionError {
-                cause: format!(
-                    "expected boolean array for NotOr inversion, got {:?}",
-                    arr.data_type()
-                ),
-            })?;
-            ColumnarValue::Array(Arc::new(arrow::compute::not(bool_arr)?))
-        }
-        _ => {
-            return Err(Error::ExecutionError {
-                cause: format!(
-                    "expected boolean value for NotOr inversion, got {:?}",
-                    sv.values.data_type()
-                ),
-            });
-        }
-    };
-    Ok(ScopedValue {
-        values: inverted,
-        scope: sv.scope,
-        ids: sv.ids,
-        parent_ids: sv.parent_ids,
-    })
+        ColumnarValue::Scalar(ScalarValue::Boolean(None) | ScalarValue::Null) => Ok(values),
+        ColumnarValue::Array(ref arr) if arr.data_type() == &DataType::Boolean => Ok(
+            ColumnarValue::Array(Arc::new(arrow::compute::not(arr.as_boolean())?)),
+        ),
+        _ => Err(Error::ExecutionError {
+            cause: format!(
+                "expected boolean value for inversion, got {:?}",
+                values.data_type()
+            ),
+        }),
+    }
 }
 
 fn coerce_nulls_for_predicate(
@@ -591,7 +732,7 @@ fn coerce_nulls_for_predicate(
                 && let Some(nulls) = boolean_arr.nulls()
             {
                 let combined = if missing_data_passes {
-                    boolean_arr.values().clone()
+                    boolean_arr.values() | &!nulls.inner()
                 } else {
                     boolean_arr.values() & nulls.inner()
                 };
@@ -734,6 +875,30 @@ fn evaluate_df_expr(
         .evaluate(record_batch)?;
 
     Ok(result)
+}
+
+/// Evaluate a projected expression, partitioning AnyValue columns when required.
+fn evaluate_projected_expr(
+    logical_expr: &Expr,
+    physical_expr: &mut Option<PhysicalExprRef>,
+    projection_opts: &ProjectionOptions,
+    eval_anyval_as_struct: bool,
+    eval_ctx: &EvalContext<'_>,
+    projected_rb: &RecordBatch,
+) -> Result<ColumnarValue> {
+    let any_value_indices = find_any_value_columns(projected_rb.schema_ref());
+    if any_value_indices.is_empty() || eval_anyval_as_struct {
+        evaluate_df_expr(logical_expr, physical_expr, eval_ctx, projected_rb)
+    } else {
+        evaluate_with_anyval_partitions(
+            logical_expr,
+            physical_expr,
+            projection_opts,
+            eval_ctx,
+            projected_rb,
+            &any_value_indices,
+        )
+    }
 }
 
 /// Evaluate a DataFusion expression on a RecordBatch that has AnyValue struct columns,
@@ -1472,4 +1637,73 @@ pub(crate) fn align_value_to_record(
         result_scope.as_ref().clone(),
         record_rb,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scenario: two null Boolean slots have different underlying value bits.
+    /// Guarantees: each null resolves to the predicate's missing-data default and valid
+    /// values are preserved.
+    #[test]
+    fn coerce_null_predicate_bits() {
+        let input = BooleanArray::new(
+            vec![false, true, false, true].into(),
+            Some(vec![true, true, false, false].into()),
+        );
+        let values = ColumnarValue::Array(Arc::new(input));
+        for default in [true, false] {
+            let ColumnarValue::Array(result) = coerce_nulls_for_predicate(values.clone(), default)
+            else {
+                panic!("expected an array");
+            };
+            assert_eq!(
+                result.as_boolean(),
+                &BooleanArray::from(vec![false, true, default, default])
+            );
+        }
+    }
+
+    /// Scenario: a negated attribute predicate produces null or boolean results.
+    /// Guarantees: null passes under negation and each non-null boolean is inverted.
+    #[test]
+    fn invert_nullable_attribute_predicates() {
+        for value in [ScalarValue::Null, ScalarValue::Boolean(None)] {
+            assert!(matches!(
+                attrs_predicate(ColumnarValue::Scalar(value))
+                    .and_then(invert_boolean_value)
+                    .unwrap(),
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+            ));
+        }
+        for (input, expected) in [
+            (vec![Some(true), None, Some(false)], vec![false, true, true]),
+            (vec![Some(false), Some(true)], vec![true, false]),
+        ] {
+            let values = ColumnarValue::Array(Arc::new(BooleanArray::from(input)));
+            let ColumnarValue::Array(result) = attrs_predicate(values)
+                .and_then(invert_boolean_value)
+                .unwrap()
+            else {
+                panic!("expected an array");
+            };
+            assert_eq!(result.as_boolean(), &BooleanArray::from(expected));
+        }
+    }
+
+    /// Scenario: a non-boolean scalar or array reaches an attribute predicate.
+    /// Guarantees: evaluation rejects the operand and reports its data type.
+    #[test]
+    fn reject_non_boolean_attribute_predicates() {
+        for value in [
+            ColumnarValue::Scalar(ScalarValue::UInt8(Some(1))),
+            ColumnarValue::Array(Arc::new(UInt8Array::from(vec![1]))),
+        ] {
+            assert!(matches!(
+                attrs_predicate(value),
+                Err(Error::ExecutionError { cause }) if cause.contains("UInt8")
+            ));
+        }
+    }
 }
