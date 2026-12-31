@@ -873,13 +873,12 @@ fn prune_empty_metrics(
         ArrowPayloadType::ExpHistogramDataPoints,
     ] {
         if let Some(rb) = records.get(pt)
-            && let Some(pids) = rb
-                .column_by_name(consts::PARENT_ID)
-                .and_then(|c| c.as_any().downcast_ref::<UInt16Array>())
+            && let Some(pid_col) = rb.column_by_name(consts::PARENT_ID)
+            && let Ok(pids) = MaybeDictArrayAccessor::<UInt16Array>::try_new(pid_col)
         {
             for i in 0..pids.len() {
-                if pids.is_valid(i) {
-                    live_metrics.insert(u32::from(pids.value(i)));
+                if let Some(pid) = pids.value_at(i) {
+                    live_metrics.insert(u32::from(pid));
                 }
             }
         }
@@ -907,6 +906,7 @@ fn prune_empty_metrics(
     }
     if !any_keep {
         let _ = records.remove(ArrowPayloadType::UnivariateMetrics);
+        let _ = records.remove(ArrowPayloadType::MetricAttrs);
         let _ = records.remove(ArrowPayloadType::ResourceAttrs);
         let _ = records.remove(ArrowPayloadType::ScopeAttrs);
         return Ok(());
@@ -915,7 +915,56 @@ fn prune_empty_metrics(
     let filtered = arrow::compute::filter_record_batch(m_rb, &filter).map_err(|e| e.to_string())?;
     records
         .set(ArrowPayloadType::UnivariateMetrics, filtered)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    for pt in [
+        ArrowPayloadType::MetricAttrs,
+        ArrowPayloadType::ScopeAttrs,
+        ArrowPayloadType::ResourceAttrs,
+    ] {
+        filter_child_by_parent_u16(records, pt, bitmap_pool)?;
+    }
+    Ok(())
+}
+
+fn filter_child_by_parent_u16(
+    records: &mut OtapArrowRecords,
+    pt: ArrowPayloadType,
+    bitmap_pool: &mut IdBitmapPool,
+) -> Result<(), String> {
+    let Some(m_rb) = records.get(ArrowPayloadType::UnivariateMetrics) else {
+        let _ = records.remove(pt);
+        return Ok(());
+    };
+    let Some(rb) = records.get(pt) else {
+        return Ok(());
+    };
+    if rb.num_rows() == 0 {
+        return Ok(());
+    }
+    let Some(parent_ids) =
+        UInt16Type::get_id_col_from_parent(m_rb, pt).map_err(|e| e.to_string())?
+    else {
+        let _ = records.remove(pt);
+        return Ok(());
+    };
+    let Some(pid_col) = rb.column_by_name(consts::PARENT_ID) else {
+        return Ok(());
+    };
+    let mut bitmap = bitmap_pool.acquire();
+    bitmap.populate(parent_ids.iter().flatten().map(u32::from));
+    let filter = UInt16Type::build_selection_vec(pid_col, &bitmap);
+    bitmap_pool.release(bitmap);
+    let filter = filter.map_err(|e| e.to_string())?;
+    let kept = filter.true_count();
+    if kept == rb.num_rows() {
+        return Ok(());
+    }
+    if kept == 0 {
+        let _ = records.remove(pt);
+        return Ok(());
+    }
+    let filtered = arrow::compute::filter_record_batch(rb, &filter).map_err(|e| e.to_string())?;
+    records.set(pt, filtered).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1250,5 +1299,134 @@ mod tests {
                 "unexpected error for mode={mode:?}: {err}"
             );
         }
+    }
+
+    /// Scenario: A batch with two resources/scopes and metric metadata drops all points of one
+    /// metric (leaving a sibling Histogram metric live) and separately drops all points of a
+    /// metric-only batch.
+    /// Guarantees: `prune_empty_metrics` keeps the live Histogram metric and cascades pruning to
+    /// orphaned `MetricAttrs`, `ScopeAttrs`, and `ResourceAttrs`.
+    #[test]
+    fn prune_empty_metrics_cascades_metric_scope_and_resource_attrs() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            Histogram, HistogramDataPoint,
+        };
+
+        let md = MetricsData::new(vec![
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("dropped"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("s_drop")
+                        .attributes(vec![KeyValue::new("sc", AnyValue::new_string("d"))])
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("drop_sum")
+                            .metadata(vec![KeyValue::new("mk", AnyValue::new_string("drop"))])
+                            .data_sum(Sum::new(
+                                AggregationTemporality::Cumulative,
+                                true,
+                                vec![
+                                    NumberDataPoint::build()
+                                        .time_unix_nano(1_000u64)
+                                        .value_int(5)
+                                        .finish(),
+                                ],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+            ResourceMetrics::new(
+                Resource::build()
+                    .attributes(vec![KeyValue::new("svc", AnyValue::new_string("kept"))])
+                    .finish(),
+                vec![ScopeMetrics::new(
+                    InstrumentationScope::build()
+                        .name("s_keep")
+                        .attributes(vec![KeyValue::new("sc", AnyValue::new_string("k"))])
+                        .finish(),
+                    vec![
+                        Metric::build()
+                            .name("keep_hist")
+                            .metadata(vec![KeyValue::new("mk", AnyValue::new_string("keep"))])
+                            .data_histogram(Histogram::new(
+                                AggregationTemporality::Cumulative,
+                                vec![
+                                    HistogramDataPoint::build()
+                                        .time_unix_nano(1_000u64)
+                                        .count(1u64)
+                                        .finish(),
+                                ],
+                            ))
+                            .finish(),
+                    ],
+                )],
+            ),
+        ]);
+        let batch = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut pool = IdBitmapPool::new();
+        let plan = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        let out = mutate_number_points(batch, &plan, &mut pool).expect("partial prune");
+        assert!(out.get(ArrowPayloadType::NumberDataPoints).is_none());
+        assert_eq!(
+            out.get(ArrowPayloadType::UnivariateMetrics)
+                .expect("hist metric kept")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::MetricAttrs)
+                .expect("kept MetricAttrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::ScopeAttrs)
+                .expect("kept ScopeAttrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            out.get(ArrowPayloadType::ResourceAttrs)
+                .expect("kept ResourceAttrs")
+                .num_rows(),
+            1
+        );
+
+        // Full drop with MetricAttrs removes MetricAttrs as well.
+        let md_all = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("only_sum")
+                        .metadata(vec![KeyValue::new("mk", AnyValue::new_string("only"))])
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(1)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let all_batch = otlp_to_otap(&OtlpProtoMessage::Metrics(md_all));
+        let out_all = mutate_number_points(all_batch, &plan, &mut pool).expect("full prune");
+        assert!(out_all.get(ArrowPayloadType::UnivariateMetrics).is_none());
+        assert!(out_all.get(ArrowPayloadType::MetricAttrs).is_none());
     }
 }
