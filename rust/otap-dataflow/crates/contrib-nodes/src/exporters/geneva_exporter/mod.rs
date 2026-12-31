@@ -1216,61 +1216,75 @@ struct GenevaUploadFailure {
 }
 
 fn format_upload_error(error: &UploadError, signal: SignalType) -> String {
+    use std::fmt::Write as _;
+
+    let extra_len = match error {
+        UploadError::Transport(msg) | UploadError::Other(msg) => msg.len(),
+        _ => 64,
+    };
+    let mut out = String::with_capacity(48 + extra_len);
+    let _ = write!(out, "Failed to upload {signal:?} batch: ");
     match error {
         UploadError::Transport(msg) => {
-            let sanitized = strip_error_urls(msg);
-            format!("Failed to upload {signal:?} batch: transport error: {sanitized}")
+            out.push_str("transport error: ");
+            write_sanitized_error_urls(msg, &mut out);
         }
         UploadError::Other(msg) => {
-            let sanitized = strip_error_urls(msg);
-            format!("Failed to upload {signal:?} batch: {sanitized}")
+            write_sanitized_error_urls(msg, &mut out);
         }
-        other => format!("Failed to upload {signal:?} batch: {other}"),
+        other => {
+            let _ = write!(out, "{other}");
+        }
     }
+    out
 }
 
-/// Removes request URLs from `UploadError::Transport` and `UploadError::Other`
-/// messages so identity/account query parameters are not logged and long URLs
-/// do not crowd out the error kind and root cause within bounded diagnostic logs.
-fn strip_error_urls(msg: &str) -> String {
-    // Strip ` for url (<url>)` segments (from `reqwest::Error` Display).
-    // URLs do not contain unencoded whitespace, so the closing `)` is the last
-    // `)` before the next whitespace or end of string, even if query params have `()`.
-    let mut without_reqwest_url = String::with_capacity(msg.len());
+/// Appends `msg` to `out` while removing request URLs from
+/// `UploadError::Transport` and `UploadError::Other` messages so
+/// identity/account query parameters are not logged and long URLs do not crowd
+/// out the error kind and root cause within bounded diagnostic logs.
+fn write_sanitized_error_urls(msg: &str, out: &mut String) {
+    const REQWEST_PREFIX: &str = " for url (";
+    const UPLOADER_PREFIX: &str = ", url: ";
+
     let mut rest = msg;
-    while let Some(start) = rest.find(" for url (") {
-        without_reqwest_url.push_str(&rest[..start]);
-        let after_prefix = &rest[start + " for url (".len()..];
-        let token_end = after_prefix
-            .find(char::is_whitespace)
-            .unwrap_or(after_prefix.len());
-        if let Some(close_rel) = after_prefix[..token_end].rfind(')') {
-            rest = &after_prefix[close_rel + 1..];
+    loop {
+        let next_reqwest = rest.find(REQWEST_PREFIX);
+        let next_uploader = rest.find(UPLOADER_PREFIX);
+        if let Some(r) = next_reqwest.filter(|&r| next_uploader.is_none_or(|u| r <= u)) {
+            // Strip ` for url (<url>)` (from `reqwest::Error` Display).
+            // URLs do not contain unencoded whitespace, so the closing `)` is
+            // the last `)` before the next whitespace or end of string, even
+            // if query params have `()`.
+            out.push_str(&rest[..r]);
+            let after_prefix = &rest[r + REQWEST_PREFIX.len()..];
+            let token_end = after_prefix
+                .find(char::is_whitespace)
+                .unwrap_or(after_prefix.len());
+            if let Some(close_rel) = after_prefix[..token_end].rfind(')') {
+                rest = &after_prefix[close_rel + 1..];
+            } else {
+                out.push_str(REQWEST_PREFIX);
+                rest = after_prefix;
+            }
+        } else if let Some(u) = next_uploader {
+            // Strip `, url: <url>` (appended by `geneva-uploader`).
+            out.push_str(&rest[..u]);
+            let after_prefix = &rest[u + UPLOADER_PREFIX.len()..];
+            let end_rel = after_prefix
+                .find(char::is_whitespace)
+                .unwrap_or(after_prefix.len());
+            let resume_at = if after_prefix[..end_rel].ends_with(',') {
+                end_rel - 1
+            } else {
+                end_rel
+            };
+            rest = &after_prefix[resume_at..];
         } else {
-            without_reqwest_url.push_str(" for url (");
-            rest = after_prefix;
+            out.push_str(rest);
+            break;
         }
     }
-    without_reqwest_url.push_str(rest);
-
-    // Strip `, url: <url>` segments (appended by `geneva-uploader`).
-    let mut out = String::with_capacity(without_reqwest_url.len());
-    let mut rest = without_reqwest_url.as_str();
-    while let Some(url_start) = rest.find(", url: ") {
-        out.push_str(&rest[..url_start]);
-        let after_prefix = &rest[url_start + ", url: ".len()..];
-        let end_rel = after_prefix
-            .find(char::is_whitespace)
-            .unwrap_or(after_prefix.len());
-        let resume_at = if after_prefix[..end_rel].ends_with(',') {
-            end_rel - 1
-        } else {
-            end_rel
-        };
-        rest = &after_prefix[resume_at..];
-    }
-    out.push_str(rest);
-    out
 }
 
 impl GenevaUploadFailure {
@@ -1394,7 +1408,7 @@ async fn upload_batch_attempt(
     (started_at, completed)
 }
 
-fn record_completed_upload_at(
+fn record_completed_upload(
     metrics: &mut GenevaExporterMetrics,
     signal: SignalType,
     started_at: std::time::Instant,
@@ -1423,25 +1437,6 @@ fn record_completed_upload_at(
             }
         }
     }
-}
-
-#[cfg(test)]
-fn record_completed_upload(
-    metrics: &mut GenevaExporterMetrics,
-    signal: SignalType,
-    completed: otel_arrow_dfe_otap::metrics::CompletedExporterAttempt<
-        u64,
-        (GenevaExporterErrorType, GenevaUploadFailure),
-    >,
-    first_error: &mut Option<GenevaUploadFailure>,
-) {
-    record_completed_upload_at(
-        metrics,
-        signal,
-        std::time::Instant::now(),
-        completed,
-        first_error,
-    );
 }
 
 impl GenevaExporter {
@@ -1489,6 +1484,30 @@ impl GenevaExporter {
         &self.config
     }
 
+    fn preparation_failed(
+        &mut self,
+        signal: SignalType,
+        error_type: GenevaExporterErrorType,
+        message: impl Into<String>,
+    ) -> GenevaExportError {
+        let message = message.into();
+        self.metrics
+            .record_preparation_failure(signal, error_type, &message);
+        GenevaExportError::failed(message)
+    }
+
+    fn preparation_refused(
+        &mut self,
+        signal: SignalType,
+        error_type: GenevaExporterErrorType,
+        message: impl Into<String>,
+    ) -> GenevaExportError {
+        let message = message.into();
+        self.metrics
+            .record_preparation_failure(signal, error_type, &message);
+        GenevaExportError::refused(message)
+    }
+
     fn encode_batches<E>(
         &mut self,
         signal: SignalType,
@@ -1507,13 +1526,11 @@ impl GenevaExporter {
             Err(error) => {
                 self.metrics
                     .record_encoding(signal, Outcome::Failure, started_at);
-                let message = format!("Failed to encode {signal:?}: {error}");
-                self.metrics.record_preparation_failure(
+                Err(self.preparation_failed(
                     signal,
                     GenevaExporterErrorType::Encoding,
-                    || &message,
-                );
-                Err(GenevaExportError::failed(message))
+                    format!("Failed to encode {signal:?}: {error}"),
+                ))
             }
         }
     }
@@ -1576,7 +1593,7 @@ impl GenevaExporter {
         let mut first_error = None;
 
         while let Some((started_at, completed)) = uploads.next().await {
-            record_completed_upload_at(
+            record_completed_upload(
                 &mut self.metrics,
                 signal_type,
                 started_at,
@@ -1639,13 +1656,11 @@ impl GenevaExporter {
                 .materialize_otap_payload(payload)
                 .await
                 .map_err(|error| {
-                    let message = error.to_string();
-                    self.metrics.record_preparation_failure(
+                    self.preparation_failed(
                         signal_type,
                         GenevaExporterErrorType::Conversion,
-                        || &message,
-                    );
-                    GenevaExportError::failed(message)
+                        error.to_string(),
+                    )
                 })?;
             match otap_records {
                 mut otap_records @ OtapArrowRecords::Logs(_) => {
@@ -1655,24 +1670,19 @@ impl GenevaExporter {
                     );
 
                     otap_records.decode_transport_optimized_ids().map_err(|e| {
-                        let message =
-                            format!("Failed to decode OTAP transport-optimized log IDs: {}", e);
-                        self.metrics.record_preparation_failure(
+                        self.preparation_failed(
                             SignalType::Logs,
                             GenevaExporterErrorType::TransportDecoding,
-                            || &message,
-                        );
-                        GenevaExportError::failed(message)
+                            format!("Failed to decode OTAP transport-optimized log IDs: {}", e),
+                        )
                     })?;
 
                     let logs_view = OtapLogsView::try_from(&otap_records).map_err(|e| {
-                        let message = format!("Failed to build OTAP logs view: {}", e);
-                        self.metrics.record_preparation_failure(
+                        self.preparation_failed(
                             SignalType::Logs,
                             GenevaExporterErrorType::Conversion,
-                            || &message,
-                        );
-                        GenevaExportError::failed(message)
+                            format!("Failed to build OTAP logs view: {}", e),
+                        )
                     })?;
 
                     let batches = self.encode_batches(SignalType::Logs, |client| {
@@ -1707,25 +1717,21 @@ impl GenevaExporter {
                         .encode_owned(&mut trace_payload, encoding_plan)
                         .await
                         .map_err(|e| {
-                            let message = format!("Failed to convert OTAP to OTLP: {e:?}");
-                            self.metrics.record_preparation_failure(
+                            self.preparation_failed(
                                 SignalType::Traces,
                                 GenevaExporterErrorType::Conversion,
-                                || &message,
-                            );
-                            GenevaExportError::failed(message)
+                                format!("Failed to convert OTAP to OTLP: {e:?}"),
+                            )
                         })?;
 
                     // Decode OTLP bytes to ResourceSpans
                     let traces_request =
                         ExportTraceServiceRequest::decode(&bytes[..]).map_err(|e| {
-                            let message = format!("Failed to decode traces request: {}", e);
-                            self.metrics.record_preparation_failure(
+                            self.preparation_failed(
                                 SignalType::Traces,
                                 GenevaExporterErrorType::ProtobufDecoding,
-                                || &message,
-                            );
-                            GenevaExportError::failed(message)
+                                format!("Failed to decode traces request: {}", e),
+                            )
                         })?;
 
                     // Encode and compress using Geneva client
@@ -1745,15 +1751,11 @@ impl GenevaExporter {
 
                     Ok(batches_uploaded)
                 }
-                OtapArrowRecords::Metrics(_) => {
-                    let message = "Geneva exporter does not support metrics signal".to_string();
-                    self.metrics.record_preparation_failure(
-                        SignalType::Metrics,
-                        GenevaExporterErrorType::UnsupportedSignal,
-                        || &message,
-                    );
-                    Err(GenevaExportError::refused(message))
-                }
+                OtapArrowRecords::Metrics(_) => Err(self.preparation_refused(
+                    SignalType::Metrics,
+                    GenevaExporterErrorType::UnsupportedSignal,
+                    "Geneva exporter does not support metrics signal",
+                )),
             }
         } else {
             let otlp_bytes = OtlpProtoBytes::new_from_bytes(
@@ -1770,13 +1772,11 @@ impl GenevaExporter {
                     );
 
                     let logs_view = RawLogsData::try_new(bytes.as_ref()).map_err(|e| {
-                        let message = format!("Failed to decode logs request: {}", e);
-                        self.metrics.record_preparation_failure(
+                        self.preparation_failed(
                             SignalType::Logs,
                             GenevaExporterErrorType::ProtobufDecoding,
-                            || &message,
-                        );
-                        GenevaExportError::failed(message)
+                            format!("Failed to decode logs request: {}", e),
+                        )
                     })?;
 
                     // Encode and compress using Geneva client
@@ -1806,13 +1806,11 @@ impl GenevaExporter {
                     // Decode OTLP bytes to ResourceSpans
                     let traces_request =
                         ExportTraceServiceRequest::decode(&bytes[..]).map_err(|e| {
-                            let message = format!("Failed to decode traces request: {}", e);
-                            self.metrics.record_preparation_failure(
+                            self.preparation_failed(
                                 SignalType::Traces,
                                 GenevaExporterErrorType::ProtobufDecoding,
-                                || &message,
-                            );
-                            GenevaExportError::failed(message)
+                                format!("Failed to decode traces request: {}", e),
+                            )
                         })?;
 
                     // Encode and compress using Geneva client
@@ -1832,15 +1830,11 @@ impl GenevaExporter {
 
                     Ok(batches_uploaded)
                 }
-                OtlpProtoBytes::ExportMetricsRequest(_) => {
-                    let message = "Geneva exporter does not support metrics signal".to_string();
-                    self.metrics.record_preparation_failure(
-                        SignalType::Metrics,
-                        GenevaExporterErrorType::UnsupportedSignal,
-                        || &message,
-                    );
-                    Err(GenevaExportError::refused(message))
-                }
+                OtlpProtoBytes::ExportMetricsRequest(_) => Err(self.preparation_refused(
+                    SignalType::Metrics,
+                    GenevaExporterErrorType::UnsupportedSignal,
+                    "Geneva exporter does not support metrics signal",
+                )),
             }
         }
     }
@@ -2633,6 +2627,7 @@ mod tests {
                     retry_after: None,
                     message: status.to_string(),
                 };
+                let started_at = Instant::now();
                 let completed = metrics
                     .boundary
                     .attempt(SignalType::Logs)
@@ -2646,6 +2641,7 @@ mod tests {
                 record_completed_upload(
                     &mut metrics,
                     SignalType::Logs,
+                    started_at,
                     completed,
                     &mut first_error,
                 );
@@ -2755,6 +2751,7 @@ mod tests {
     async fn completed_batch_attempts_record_mixed_outcomes() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
         let mut metrics = GenevaExporterMetrics::register(&pipeline_ctx);
+        let started_at = Instant::now();
         let completed = [
             metrics
                 .boundary
@@ -2797,7 +2794,13 @@ mod tests {
         let mut first_error = None;
 
         for completed in completed {
-            record_completed_upload(&mut metrics, SignalType::Logs, completed, &mut first_error);
+            record_completed_upload(
+                &mut metrics,
+                SignalType::Logs,
+                started_at,
+                completed,
+                &mut first_error,
+            );
         }
 
         let first_error = first_error.expect("upload failure");

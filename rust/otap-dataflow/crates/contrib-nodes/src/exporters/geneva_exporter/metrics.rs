@@ -16,7 +16,6 @@ use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramNormal};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
 use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
-use std::fmt::Display;
 use std::time::Instant;
 
 /// Bounded reason that Geneva exporter processing failed.
@@ -201,17 +200,17 @@ impl GenevaExporterMetrics {
     }
 
     /// Records a preparation failure metric and emits a bounded preparation diagnostic.
-    pub(super) fn record_preparation_failure<D: Display>(
+    pub(super) fn record_preparation_failure(
         &mut self,
         signal: SignalType,
         error_type: GenevaExporterErrorType,
-        detail: impl FnOnce() -> D,
+        message: &str,
     ) {
         self.record_failure(signal, error_type);
         let report = self
             .preparation
             .signal(signal)
-            .failure(Instant::now(), error_type, detail);
+            .failure(Instant::now(), error_type, || message);
         super::diagnostics::emit_preparation(report, signal);
     }
 
