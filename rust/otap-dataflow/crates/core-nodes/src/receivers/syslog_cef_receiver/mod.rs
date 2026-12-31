@@ -4303,7 +4303,14 @@ mod telemetry_tests {
                 custom,
             );
 
-        let _metrics = SyslogCefReceiverMetrics::register(&pipeline, "tcp");
+        // Shared receiver sets register only for enabled interests, which this
+        // hand-built context does not carry, so enable them explicitly.
+        let entity = register_syslog_entity(&pipeline, "tcp");
+        let _metrics = ReceiverMetrics::register_with_distribution(
+            &pipeline.metric_set_registrar_for_entity(entity),
+            Interests::NODE_OUTPUT_METRICS,
+            pipeline.node_duration_distribution(),
+        );
         let mut entities = Vec::new();
         registry.visit_current_metrics_with_item_attrs(
             |descriptor, entity, _, _| {

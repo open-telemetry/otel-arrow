@@ -18,6 +18,7 @@ use wasmtime_wasi::p3::bindings::clocks::{monotonic_clock, system_clock, types a
 
 use crate::bindings::otel::otap_dataflow_plugin::host_services::{self, LogLevel};
 use crate::bindings::otel::otap_dataflow_plugin::otel_kernels::{self, AttrScope};
+use crate::metrics::{HostServiceOperation, HostServiceReason};
 use crate::processor::WASM_PROCESSOR_URN;
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::{IdBitmapPool, filter_otap_batch};
@@ -246,24 +247,47 @@ impl HostServiceRateLimiter {
     }
 }
 
-/// One drained snapshot of guest `counter-add` activity, folded into the
-/// processor's telemetry counters after each guest call.
+/// Guest `host-services` activity accumulated since the last drain, folded
+/// into the processor's telemetry counters after each guest call.
 ///
-/// The two rejection reasons are kept apart because they call for different
-/// operator responses: a name-length rejection means the plugin is emitting a
-/// malformed name, while a cardinality rejection means the plugin is trying
-/// to track more than `MAX_GUEST_COUNTERS` distinct counters.
+/// Calls are kept per operation and reason because each reason calls for a
+/// different operator response: a name-length rejection means the plugin is
+/// emitting a malformed name, a cardinality rejection means it tracks more
+/// than `MAX_GUEST_COUNTERS` distinct counters, and a rate-limit rejection
+/// means it calls host services faster than the shared token bucket allows.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct GuestCounterActivity {
-    /// Calls accepted (name within both bounds).
-    pub accepted: u64,
-    /// Calls rejected because the name exceeded `MAX_GUEST_COUNTER_NAME_LEN`.
-    pub rejected_name_len: u64,
-    /// Calls rejected because accepting the name would exceed
-    /// `MAX_GUEST_COUNTERS` distinct names.
-    pub rejected_cardinality: u64,
-    /// Sum of the values carried by the accepted calls.
-    pub value: u64,
+pub struct HostServiceActivity {
+    calls: [[u64; HostServiceReason::ALL.len()]; HostServiceOperation::ALL.len()],
+    /// Sum of the values carried by accepted `counter-add` calls (saturating).
+    pub counter_add_value: u64,
+    /// `log` messages truncated to `MAX_GUEST_LOG_MESSAGE_LEN`.
+    pub log_messages_truncated: u64,
+}
+
+impl HostServiceActivity {
+    pub(crate) fn record(&mut self, operation: HostServiceOperation, reason: HostServiceReason) {
+        let count = &mut self.calls[operation as usize][reason as usize];
+        *count = count.saturating_add(1);
+    }
+
+    /// Number of calls recorded for `operation` with `reason`.
+    #[must_use]
+    pub fn calls(&self, operation: HostServiceOperation, reason: HostServiceReason) -> u64 {
+        self.calls[operation as usize][reason as usize]
+    }
+
+    /// Every `(operation, reason, count)` combination, including zero counts.
+    pub fn iter_calls(
+        &self,
+    ) -> impl Iterator<Item = (HostServiceOperation, HostServiceReason, u64)> + '_ {
+        HostServiceOperation::ALL
+            .into_iter()
+            .flat_map(move |operation| {
+                HostServiceReason::ALL
+                    .into_iter()
+                    .map(move |reason| (operation, reason, self.calls(operation, reason)))
+            })
+    }
 }
 
 /// Host-owned data behind a host-managed `pdata` resource handle.
@@ -325,34 +349,14 @@ pub struct HostState {
     /// deliberately *not* on every `counter-add` call, so a guest counting
     /// once per batch does not put a log record on the pdata hot path.
     guest_counters: Vec<(String, u64)>,
-    /// Accumulator for total `counter-add` calls accepted (name within the
-    /// bound) during a single guest call. Drained by the processor.
-    pub counter_add_calls: u64,
-    /// Accumulator for `counter-add` calls rejected because the counter name
-    /// exceeded `MAX_GUEST_COUNTER_NAME_LEN`. Tracked separately from
-    /// [`Self::counter_add_rejected_cardinality`] because the two need
-    /// different operator responses (fix the plugin's name vs. reduce the
-    /// plugin's counter count). Drained by the processor.
-    pub counter_add_rejected_name_len: u64,
-    /// Accumulator for `counter-add` calls rejected because they would
-    /// introduce a distinct counter name beyond `MAX_GUEST_COUNTERS`.
-    /// Drained by the processor.
-    pub counter_add_rejected_cardinality: u64,
-    /// Accumulator for values accepted through `counter-add` during a single
-    /// guest call. Drained by the processor.
-    pub counter_add_value: u64,
+    /// Accumulator for guest `host-services` calls, `counter-add` values,
+    /// and `log` truncations since the last drain. Drained by the processor.
+    pub host_service_activity: HostServiceActivity,
     /// Token-bucket rate limiter shared by `get-config`, `get-output-info`, `log`, and
     /// `counter-add`, scoped to this instance's whole lifetime (not reset
     /// per call). See [`HostServiceRateLimiter`].
     host_service_rate_limiter: HostServiceRateLimiter,
     guest_copy_budget: GuestCopyBudget,
-    /// Accumulator for host-service calls rejected
-    /// because the shared rate limiter's token bucket was empty. Drained by
-    /// the processor.
-    pub host_service_calls_rejected: u64,
-    /// Accumulator for `log` messages truncated to `MAX_GUEST_LOG_MESSAGE_LEN`
-    /// before being forwarded to telemetry. Drained by the processor.
-    pub log_message_truncated: u64,
     #[cfg(test)]
     test_limiter_now: Option<std::time::Instant>,
 }
@@ -394,14 +398,9 @@ impl HostState {
             output_info: None,
             node_name,
             guest_counters: Vec::new(),
-            counter_add_calls: 0,
-            counter_add_rejected_name_len: 0,
-            counter_add_rejected_cardinality: 0,
-            counter_add_value: 0,
+            host_service_activity: HostServiceActivity::default(),
             host_service_rate_limiter: HostServiceRateLimiter::new(),
             guest_copy_budget: GuestCopyBudget::new(),
-            host_service_calls_rejected: 0,
-            log_message_truncated: 0,
             #[cfg(test)]
             test_limiter_now: None,
         }
@@ -410,15 +409,17 @@ impl HostState {
     /// Consume one call token from the shared host-service rate
     /// limiter. Returns `true` if a token was available (and consumed, so
     /// the call should proceed), `false` if the bucket is currently empty
-    /// (the caller must report throttling or no-op without copying).
-    fn consume_host_service_call_budget(&mut self) -> bool {
+    /// (the call is recorded as rate-limited and the caller must report
+    /// throttling or no-op without copying).
+    fn consume_host_service_call_budget(&mut self, operation: HostServiceOperation) -> bool {
         if self
             .host_service_rate_limiter
             .try_consume(self.limiter_now())
         {
             true
         } else {
-            self.host_service_calls_rejected += 1;
+            self.host_service_activity
+                .record(operation, HostServiceReason::RateLimit);
             false
         }
     }
@@ -541,21 +542,18 @@ impl HostState {
         Ok(())
     }
 
-    /// Drain the `counter-add` accumulators, returning
-    /// `(accepted, rejected_name_len, rejected_cardinality, value)` and
-    /// resetting all to zero.
-    pub fn drain_counter_add_calls(&mut self) -> GuestCounterActivity {
-        let drained = GuestCounterActivity {
-            accepted: self.counter_add_calls,
-            rejected_name_len: self.counter_add_rejected_name_len,
-            rejected_cardinality: self.counter_add_rejected_cardinality,
-            value: self.counter_add_value,
-        };
-        self.counter_add_calls = 0;
-        self.counter_add_rejected_name_len = 0;
-        self.counter_add_rejected_cardinality = 0;
-        self.counter_add_value = 0;
-        drained
+    /// Drain the `host-services` accumulators, resetting them to zero.
+    pub fn drain_host_service_activity(&mut self) -> HostServiceActivity {
+        std::mem::take(&mut self.host_service_activity)
+    }
+
+    fn record_counter_add_accepted(&mut self, value: u64) {
+        let activity = &mut self.host_service_activity;
+        activity.record(
+            HostServiceOperation::CounterAdd,
+            HostServiceReason::Accepted,
+        );
+        activity.counter_add_value = activity.counter_add_value.saturating_add(value);
     }
 
     /// Emit the current per-name guest counter totals as structured host
@@ -576,16 +574,6 @@ impl HostState {
                 value = *value
             );
         }
-    }
-
-    /// Drain the host-service call-budget accumulators, returning
-    /// `(calls_rejected, log_messages_truncated)` and resetting both to zero.
-    pub fn drain_host_service_budget_calls(&mut self) -> (u64, u64) {
-        let rejected = self.host_service_calls_rejected;
-        let truncated = self.log_message_truncated;
-        self.host_service_calls_rejected = 0;
-        self.log_message_truncated = 0;
-        (rejected, truncated)
     }
 
     /// Test/introspection helper: the raw blob served to the guest by
@@ -828,20 +816,26 @@ impl HostState {
         // allocation rate. A throttled call returns an empty string rather
         // than trapping, consistent with `log`/`counter-add` no-op semantics;
         // guests are expected to call this once, from `initialize`.
-        if !self.consume_host_service_call_budget() {
+        if !self.consume_host_service_call_budget(HostServiceOperation::GetConfig) {
             return Ok(String::new());
         }
         self.consume_guest_copy_budget(self.config.len())?;
+        self.host_service_activity
+            .record(HostServiceOperation::GetConfig, HostServiceReason::Accepted);
         Ok(self.config.clone())
     }
 
     fn get_output_info(
         &mut self,
     ) -> wasmtime::Result<Result<host_services::OutputInfo, host_services::OutputInfoError>> {
-        if !self.consume_host_service_call_budget() {
+        if !self.consume_host_service_call_budget(HostServiceOperation::GetOutputInfo) {
             return Ok(Err(host_services::OutputInfoError::Throttled));
         }
         let Some(info) = self.output_info.as_ref() else {
+            self.host_service_activity.record(
+                HostServiceOperation::GetOutputInfo,
+                HostServiceReason::Unavailable,
+            );
             return Ok(Err(host_services::OutputInfoError::Unavailable));
         };
         // Charge container metadata as well as strings, so even empty names
@@ -856,6 +850,10 @@ impl HostState {
             },
         );
         self.consume_guest_copy_budget(bytes)?;
+        self.host_service_activity.record(
+            HostServiceOperation::GetOutputInfo,
+            HostServiceReason::Accepted,
+        );
         Ok(Ok(self
             .output_info
             .as_ref()
@@ -865,11 +863,13 @@ impl HostState {
 
     fn log(&mut self, level: LogLevel, mut message: String) -> wasmtime::Result<()> {
         self.consume_guest_copy_budget(message.len())?;
-        if !self.consume_host_service_call_budget() {
+        if !self.consume_host_service_call_budget(HostServiceOperation::Log) {
             return Ok(());
         }
+        self.host_service_activity
+            .record(HostServiceOperation::Log, HostServiceReason::Accepted);
         if truncate_guest_log_message(&mut message) {
-            self.log_message_truncated += 1;
+            self.host_service_activity.log_messages_truncated += 1;
         }
         // Route every guest log line through this host's own component-scoped
         // telemetry macros -- never a raw `println!`/stdout write -- and tag
@@ -903,12 +903,15 @@ impl HostState {
 
     fn counter_add(&mut self, name: String, value: u64) -> wasmtime::Result<()> {
         self.consume_guest_copy_budget(name.len())?;
-        if !self.consume_host_service_call_budget() {
+        if !self.consume_host_service_call_budget(HostServiceOperation::CounterAdd) {
             return Ok(());
         }
 
         if name.len() > MAX_GUEST_COUNTER_NAME_LEN {
-            self.counter_add_rejected_name_len += 1;
+            self.host_service_activity.record(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::NameTooLong,
+            );
             return Ok(());
         }
 
@@ -917,8 +920,7 @@ impl HostState {
             // an unchecked add lets a guest panic the host (overflow checks on
             // in debug/test) or silently wrap the metric (release).
             *existing = existing.saturating_add(value);
-            self.counter_add_calls += 1;
-            self.counter_add_value = self.counter_add_value.saturating_add(value);
+            self.record_counter_add_accepted(value);
             return Ok(());
         }
 
@@ -926,14 +928,16 @@ impl HostState {
             // Cardinality bound reached: silently no-op per the documented
             // policy in the SDK WIT package rather than trapping the guest. The
             // rejection is still visible to operators through the
-            // `guest_counter_add_rejected_cardinality` metric.
-            self.counter_add_rejected_cardinality += 1;
+            // `guest.host.service.calls` metric (`reason=cardinality_limit`).
+            self.host_service_activity.record(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::CardinalityLimit,
+            );
             return Ok(());
         }
 
         self.guest_counters.push((name, value));
-        self.counter_add_calls += 1;
-        self.counter_add_value = self.counter_add_value.saturating_add(value);
+        self.record_counter_add_accepted(value);
         Ok(())
     }
 }
@@ -1762,7 +1766,8 @@ mod tests {
     }
 
     /// Scenario: Discovery is called before wiring exists and after other services exhaust the limiter.
-    /// Guarantees: Unavailable and throttled are distinct errors, never a fabricated empty topology.
+    /// Guarantees: Unavailable and throttled are distinct errors, never a fabricated empty topology,
+    /// and each call is recorded once under its own operation and reason.
     #[test]
     fn output_info_unavailable_and_shared_throttling() {
         let mut host = HostState::new();
@@ -1790,7 +1795,22 @@ mod tests {
             host.get_output_info().unwrap(),
             Err(host_services::OutputInfoError::Throttled)
         ));
-        assert_eq!(host.drain_host_service_budget_calls().0, 1);
+        let activity = host.drain_host_service_activity();
+        for (reason, expected) in [
+            (HostServiceReason::Accepted, 1),
+            (HostServiceReason::Unavailable, 1),
+            (HostServiceReason::RateLimit, 1),
+        ] {
+            assert_eq!(
+                activity.calls(HostServiceOperation::GetOutputInfo, reason),
+                expected,
+                "{reason:?}"
+            );
+        }
+        assert_eq!(
+            activity.calls(HostServiceOperation::GetConfig, HostServiceReason::Accepted),
+            HOST_SERVICE_CALL_BURST as u64 - 2
+        );
     }
 
     /// Scenario: Discovery copies long names or many empty names after configuration uses the copy allowance.
@@ -1817,7 +1837,7 @@ mod tests {
     /// Guarantees: `get-config` draws on the same limiter as `log` and
     /// `counter-add`, so it cannot be used to drive an unbounded rate of
     /// host-side config clones; throttled calls return an empty string
-    /// rather than trapping, and are counted as rejections.
+    /// rather than trapping, and are counted as `get_config` rate-limit refusals.
     #[test]
     fn get_config_is_rate_limited() {
         let mut host = HostState::with_config("{\"level\":\"ERROR\"}".to_string());
@@ -1830,8 +1850,19 @@ mod tests {
             "",
             "a throttled get-config returns empty rather than trapping"
         );
-        let (rejected, _truncated) = host.drain_host_service_budget_calls();
-        assert_eq!(rejected, 1, "the throttled call is counted for operators");
+        let activity = host.drain_host_service_activity();
+        assert_eq!(
+            activity.calls(
+                HostServiceOperation::GetConfig,
+                HostServiceReason::RateLimit
+            ),
+            1,
+            "the throttled call is counted for operators"
+        );
+        assert_eq!(
+            activity.calls(HostServiceOperation::GetConfig, HostServiceReason::Accepted),
+            HOST_SERVICE_CALL_BURST as u64
+        );
     }
 
     /// Scenario: A guest asks the host which `host-services` ABI version it
@@ -1848,16 +1879,16 @@ mod tests {
                 HOST_SERVICES_ABI_VERSION
             );
         }
-        let (rejected, _truncated) = host.drain_host_service_budget_calls();
         assert_eq!(
-            rejected, 0,
+            host.drain_host_service_activity(),
+            HostServiceActivity::default(),
             "host-abi-version must not draw on the shared token bucket"
         );
     }
 
     /// Scenario: A guest calls `counter-add` twice for the same counter name.
-    /// Guarantees: Values accumulate under that name and `counter_add_calls`
-    /// tracks both accepted calls.
+    /// Guarantees: Values accumulate under that name and both calls are
+    /// recorded as accepted `counter_add` calls.
     #[test]
     fn counter_add_accumulates_same_name() {
         let mut host = HostState::new();
@@ -1865,14 +1896,30 @@ mod tests {
         counter_add(&mut host, "guest.calls", 4);
         assert_eq!(host.guest_counter("guest.calls"), Some(7));
         assert_eq!(host.guest_counter_count(), 1);
-        let drained = host.drain_counter_add_calls();
+        let drained = host.drain_host_service_activity();
         assert_eq!(
-            drained.accepted, 2,
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted
+            ),
+            2,
             "both calls for the same name are accepted"
         );
-        assert_eq!(drained.rejected_name_len, 0);
-        assert_eq!(drained.rejected_cardinality, 0);
-        assert_eq!(drained.value, 7);
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::NameTooLong
+            ),
+            0
+        );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::CardinalityLimit
+            ),
+            0
+        );
+        assert_eq!(drained.counter_add_value, 7);
     }
 
     /// Scenario: A malicious or buggy guest calls `counter-add` with values
@@ -1893,12 +1940,30 @@ mod tests {
         );
 
         counter_add(&mut host, "guest.other", u64::MAX);
-        let drained = host.drain_counter_add_calls();
-        assert_eq!(drained.accepted, 3);
-        assert_eq!(drained.rejected_name_len, 0);
-        assert_eq!(drained.rejected_cardinality, 0);
+        let drained = host.drain_host_service_activity();
         assert_eq!(
-            drained.value,
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted
+            ),
+            3
+        );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::NameTooLong
+            ),
+            0
+        );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::CardinalityLimit
+            ),
+            0
+        );
+        assert_eq!(
+            drained.counter_add_value,
             u64::MAX,
             "aggregate value saturates rather than wrapping"
         );
@@ -1928,14 +1993,30 @@ mod tests {
         for i in MAX_GUEST_COUNTERS..(MAX_GUEST_COUNTERS + 5) {
             assert_eq!(host.guest_counter(&format!("counter.{i}")), None);
         }
-        let drained = host.drain_counter_add_calls();
-        assert_eq!(drained.accepted as usize, MAX_GUEST_COUNTERS);
+        let drained = host.drain_host_service_activity();
         assert_eq!(
-            drained.rejected_cardinality, 5,
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted
+            ) as usize,
+            MAX_GUEST_COUNTERS
+        );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::CardinalityLimit
+            ),
+            5,
             "excess names are reported under the cardinality reason"
         );
-        assert_eq!(drained.rejected_name_len, 0);
-        assert_eq!(drained.value, MAX_GUEST_COUNTERS as u64);
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::NameTooLong
+            ),
+            0
+        );
+        assert_eq!(drained.counter_add_value, MAX_GUEST_COUNTERS as u64);
     }
 
     /// Scenario: A guest submits a counter name larger than the host retention limit.
@@ -1947,15 +2028,20 @@ mod tests {
         let mut host = HostState::new();
         counter_add(&mut host, &"x".repeat(MAX_GUEST_COUNTER_NAME_LEN + 1), 1);
         assert_eq!(host.guest_counter_count(), 0);
+        let drained = host.drain_host_service_activity();
         assert_eq!(
-            host.drain_counter_add_calls(),
-            GuestCounterActivity {
-                accepted: 0,
-                rejected_name_len: 1,
-                rejected_cardinality: 0,
-                value: 0,
-            }
+            drained.iter_calls().map(|(_, _, count)| count).sum::<u64>(),
+            1,
+            "exactly one call is recorded"
         );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::NameTooLong
+            ),
+            1
+        );
+        assert_eq!(drained.counter_add_value, 0);
     }
 
     /// Scenario: A guest submits a `log` message larger than the host
@@ -1976,7 +2062,16 @@ mod tests {
             LogLevel::Info,
             "x".repeat(MAX_GUEST_LOG_MESSAGE_LEN + 1),
         );
-        assert_eq!(host.drain_host_service_budget_calls(), (0, 1));
+        let drained = host.drain_host_service_activity();
+        assert_eq!(drained.log_messages_truncated, 1);
+        assert_eq!(
+            drained.calls(HostServiceOperation::Log, HostServiceReason::Accepted),
+            1
+        );
+        assert_eq!(
+            drained.calls(HostServiceOperation::Log, HostServiceReason::RateLimit),
+            0
+        );
     }
 
     /// Scenario: A guest submits a `log` message that ends exactly on a
@@ -2014,14 +2109,28 @@ mod tests {
         // Only calls within the burst allowance reached the cardinality/
         // name-length checks at all; everything past it short-circuited on
         // the rate limiter first.
-        let drained = host.drain_counter_add_calls();
-        assert_eq!(drained.accepted as usize, MAX_GUEST_COUNTERS);
+        let drained = host.drain_host_service_activity();
         assert_eq!(
-            drained.rejected_cardinality as usize,
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted
+            ) as usize,
+            MAX_GUEST_COUNTERS
+        );
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::CardinalityLimit
+            ) as usize,
             HOST_SERVICE_CALL_BURST as usize - MAX_GUEST_COUNTERS
         );
-        let (budget_rejected, _truncated) = host.drain_host_service_budget_calls();
-        assert_eq!(budget_rejected, 10);
+        assert_eq!(
+            drained.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::RateLimit
+            ),
+            10
+        );
     }
 
     /// Scenario: The call-rate bucket is empty, but a guest keeps sending
@@ -2043,7 +2152,15 @@ mod tests {
             }
         }
         assert_eq!(host.guest_copy_budget.remaining, 0);
-        assert_eq!(host.host_service_calls_rejected, calls as u64);
+        let activity = host.host_service_activity;
+        assert_eq!(
+            activity.calls(HostServiceOperation::Log, HostServiceReason::RateLimit)
+                + activity.calls(
+                    HostServiceOperation::CounterAdd,
+                    HostServiceReason::RateLimit
+                ),
+            calls as u64
+        );
         let error = host
             .counter_add("x".to_string(), 1)
             .expect_err("byte budget");
@@ -2052,7 +2169,13 @@ mod tests {
                 .to_string()
                 .contains("string-copy byte budget exceeded")
         );
-        assert_eq!(host.counter_add_calls, 0);
+        assert_eq!(
+            host.host_service_activity.calls(
+                HostServiceOperation::CounterAdd,
+                HostServiceReason::Accepted
+            ),
+            0
+        );
         assert_eq!(host.guest_counter_count(), 0);
     }
 

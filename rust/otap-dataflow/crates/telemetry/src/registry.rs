@@ -782,7 +782,7 @@ mod tests {
     impl MeasurementAttributeSet for MockMeasurementAttributes {
         const CARDINALITY: usize = 1;
         const DESCRIPTORS: &'static [MeasurementAttributeDescriptor] =
-            &[MeasurementAttributeDescriptor {
+            &[MeasurementAttributeDescriptor::Enum {
                 key: "outcome",
                 variants: &["success"],
             }];

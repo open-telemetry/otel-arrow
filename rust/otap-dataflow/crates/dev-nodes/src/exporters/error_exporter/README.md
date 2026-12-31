@@ -32,17 +32,31 @@ type: exporter:error
 config:
   # Error message used in every NACK (required).
   message: "forced exporter failure"
+  # Shared error.type recorded for every rejected attempt (optional).
+  # One of the shared error types, such as resource_exhausted, timeout, or _OTHER.
+  # When omitted, attempts record outcome=failure without error.type.
+  error_type: resource_exhausted
 ```
+
+`error_type` takes the wire values listed in
+[Error types](../../../../../docs/telemetry/metrics-guide.md#error-types).
+The configured category also selects the recorded outcome: for example,
+`resource_exhausted` records `refused` and `timeout` records `failure`.
 
 ## Telemetry
 
-This node does not emit node-specific telemetry.
+This node emits only the shared exporter attempt metrics. Every received
+message is one rejected attempt.
 
 ### Metric Sets
 
-| Metric | Unit | Description |
-| --- | --- | --- |
-| *None* | N/A | This node does not register a node-specific metric set. |
+| Metric | Unit | Attributes | Description |
+| --- | --- | --- | --- |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | Rejected messages. `error.type` is present only when `error_type` is configured. |
+
+Duration, payload-size, and item-count `exporter.attempted.*` metrics follow
+the pipeline telemetry policy; this exporter records no payload size or item
+count.
 
 ### Events
 

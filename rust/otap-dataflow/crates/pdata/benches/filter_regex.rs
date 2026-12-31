@@ -12,7 +12,7 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::logs::{LogFilter, LogMatchProperties};
-use otel_arrow_dfe_pdata::otap::filter::{AttrMatcher, Pattern, ValueMatcher};
+use otel_arrow_dfe_pdata::otap::filter::{AttrMatcher, IdBitmapPool, Pattern, ValueMatcher};
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::{AnyValue, KeyValue};
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogRecord;
 use otel_arrow_dfe_pdata::testing::round_trip::to_otap_logs;
@@ -65,12 +65,15 @@ fn bench_filter(c: &mut Criterion, group_name: &str, filter: &LogFilter, batch_s
     for &batch_size in batch_sizes {
         let _ = group.throughput(Throughput::Elements(batch_size as u64));
         let batch = generate_logs_batch(batch_size);
+        let mut pool = IdBitmapPool::new();
         let _ = group.bench_with_input(
             BenchmarkId::from_parameter(batch_size),
             &batch_size,
             |b, _| {
                 b.iter(|| {
-                    let result = filter.filter(batch.clone()).expect("filter succeeds");
+                    let result = filter
+                        .filter(batch.clone(), &mut pool)
+                        .expect("filter succeeds");
                     std::hint::black_box(result)
                 });
             },
