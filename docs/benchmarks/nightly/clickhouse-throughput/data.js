@@ -1,66 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798681601827,
+  "lastUpdate": 1798738549010,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Drew Relmas",
-            "username": "drewrelmas",
-            "email": "drewrelmas@gmail.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "31443bb2d97023b0693f20438c8db67bab53c114",
-          "message": "chore(release): Isolate pdata-views from release automation (#4023)\n\n# Chore Summary\n\nAddress release problem identified in\nhttps://github.com/open-telemetry/otel-arrow/pull/4022. This is caused\nby `contrib` `geneva_exporter` usage of a library that has its own\ndependency on the `pdata-views` crate.\n\n- Keep `otel-arrow-dfe-pdata-views` at its current independent version\nduring normal releases\n- Add a Prepare Release opt-in for coordinated `pdata-views` version\nbumps\n- Allow crates.io publication tooling to validate and skip independently\nversioned crates outside the requested release\n- List only crates matching the requested version in generated release\nnotes\n- Document the independent release policy and external-consumer\ncompatibility requirement\n\nMoving forward, we should think about declaring `1.0.0` stability on\nthis crate so consumers can depend on `1` (meaning `>= 1.0.0 and <\n2.0.0`).\n\n## Related issue\n\nN/A",
-          "timestamp": "2026-09-09T00:45:20Z",
-          "url": "https://github.com/open-telemetry/otel-arrow/commit/31443bb2d97023b0693f20438c8db67bab53c114"
-        },
-        "date": 1788934620643,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "log_rows_written_rate",
-            "value": 99143.88649348295,
-            "unit": "rows/sec",
-            "extra": "OTel Collector ClickHouse Logs/OTELCOL-OTLP-TRANSFORMED-100K - ClickHouse rows written"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 100660.79203459893,
-            "unit": "rows/sec",
-            "extra": "OTel Collector ClickHouse Logs/OTELCOL-OTLP-TRANSFORMED-100K - logs produced"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 100789.43154273462,
-            "unit": "rows/sec",
-            "extra": "ClickHouse OTAP Logs/OTLP-IN-BATCHED-100K - logs_produced"
-          },
-          {
-            "name": "log_rows_written_rate",
-            "value": 99938.70426138635,
-            "unit": "rows/sec",
-            "extra": "ClickHouse OTAP Logs/OTLP-IN-BATCHED-100K - ClickHouse rows written"
-          },
-          {
-            "name": "logs_produced_rate",
-            "value": 98706.24222625603,
-            "unit": "rows/sec",
-            "extra": "ClickHouse OTAP Logs/OTAP-IN-BATCHED-100K - logs_produced"
-          },
-          {
-            "name": "log_rows_written_rate",
-            "value": 100108.4055981797,
-            "unit": "rows/sec",
-            "extra": "ClickHouse OTAP Logs/OTAP-IN-BATCHED-100K - ClickHouse rows written"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -5800,6 +5742,64 @@ window.BENCHMARK_DATA = {
             "value": 100082.48878938706,
             "unit": "rows/sec",
             "extra": "ClickHouse OTAP Logs/OTLP-IN-BATCHED-100K - ClickHouse rows written"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Pritish Nahar",
+            "username": "pritishnahar95",
+            "email": "pritishnahar@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ce9639da376bb9fcdd98193c88d2c3cf0dad6ea0",
+          "message": "chore(docs): consolidate root TLS docs into the shared TLS doc (#5308)\n\n# Chore Summary\n\nConsolidate the TLS docs into `rust/otap-dataflow/docs/tls.md`, as\n[suggested in\n#5259](https://github.com/open-telemetry/otel-arrow/pull/5259). Remove\n`docs/tls-configuration-guide.md` and `docs/tls-architecture.md`, which\nhad become outdated. For example, they require the removed\n`experimental-tls` feature and say that no exporter can reload\ncertificates.\n\nThe still-useful content moves to `tls.md`: a short architecture\nsection, supported TLS versions, the handshake limit, and\ntroubleshooting steps. The old performance estimates and future ideas\nare not carried over. Documentation only.\n\n## Related issue\n\nFollow-up to #5259. Related to #5250.",
+          "timestamp": "2026-12-31T16:35:08Z",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/ce9639da376bb9fcdd98193c88d2c3cf0dad6ea0"
+        },
+        "date": 1798738548083,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "log_rows_written_rate",
+            "value": 99056.66829103103,
+            "unit": "rows/sec",
+            "extra": "OTel Collector ClickHouse Logs/OTELCOL-OTLP-TRANSFORMED-100K - ClickHouse rows written"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 99919.74919939725,
+            "unit": "rows/sec",
+            "extra": "OTel Collector ClickHouse Logs/OTELCOL-OTLP-TRANSFORMED-100K - logs produced"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 98701.5051213743,
+            "unit": "rows/sec",
+            "extra": "ClickHouse OTAP Logs/OTLP-IN-BATCHED-100K - logs_produced"
+          },
+          {
+            "name": "log_rows_written_rate",
+            "value": 100077.65431337897,
+            "unit": "rows/sec",
+            "extra": "ClickHouse OTAP Logs/OTLP-IN-BATCHED-100K - ClickHouse rows written"
+          },
+          {
+            "name": "logs_produced_rate",
+            "value": 99012.29939318605,
+            "unit": "rows/sec",
+            "extra": "ClickHouse OTAP Logs/OTAP-IN-BATCHED-100K - logs_produced"
+          },
+          {
+            "name": "log_rows_written_rate",
+            "value": 100082.65550378713,
+            "unit": "rows/sec",
+            "extra": "ClickHouse OTAP Logs/OTAP-IN-BATCHED-100K - ClickHouse rows written"
           }
         ]
       }
