@@ -61,6 +61,11 @@ Apply [ISSUE_TRIAGE.md](../../../ISSUE_TRIAGE.md) as the lifecycle authority.
   do not automatically route design choices to the time-limited SIG meeting.
 - Recommend Done only for completed work: it closes the issue. Duplicates need
   a target; superseded or declined work may warrant Not planned instead.
+- Pull requests from contributors without write access require an Accepted
+  issue assigned to the PR author. Flag linked PRs that don't meet this
+  requirement (blank or non-Accepted Triage, or an author who isn't assigned),
+  unless they are exempt. See
+  [Work Only on Accepted, Assigned Issues](../../../CONTRIBUTING.md#work-only-on-accepted-assigned-issues).
 - Accepted and Deferred do not prevent stale closure. Check stale activity
   and whether preserving the issue warrants recommending `do-not-stale`.
 

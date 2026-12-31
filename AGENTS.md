@@ -5,6 +5,17 @@ instructions in [rust/otap-dataflow/AGENTS.md](rust/otap-dataflow/AGENTS.md).
 
 You can find other available skills at [.github/skills/](.github/skills/).
 
+## Before starting work
+
+Unless the person you are working for has write access or the change is
+exempt, do not write code or open a pull request for an issue unless it has
+**Triage: Accepted** and is **assigned to that person**. Filing an issue does
+not reserve it. This protects contributors from wasted or duplicate work on
+unagreed scope. If either condition is not met, stop and tell the user to
+volunteer on the issue and wait for a triager to assign them. See
+[Work Only on Accepted, Assigned Issues](CONTRIBUTING.md#work-only-on-accepted-assigned-issues)
+for exemptions.
+
 ## Reviewing changes
 
 When reviewing a pull request, follow
