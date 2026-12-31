@@ -330,6 +330,23 @@ fn attempted_metric(terminal: &TerminalState, signal: &str, outcome: &str, name:
         .expect("missing exporter attempt metric")
 }
 
+fn assert_attempt_error_type(
+    terminal: &TerminalState,
+    signal: &str,
+    outcome: &str,
+    error_type: &str,
+) {
+    assert!(
+        terminal.metrics().iter().any(|snapshot| {
+            snapshot.descriptor().name == "exporter.attempted"
+                && snapshot.measurement_attribute_value("signal") == Some(signal)
+                && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                && snapshot.measurement_attribute_value("error.type") == Some(error_type)
+        }),
+        "missing {outcome} exporter attempt with error.type={error_type}"
+    );
+}
+
 /// Scenario: A publisher forwards syslog and OTLP logs, including with an encode-only OTLP binding and a traces-only alternative decoder.
 /// Guarantees: The subscriber receives the original buffers in all cases, independent of encoder and unrelated signal registrations.
 #[test]
@@ -407,7 +424,7 @@ fn topic_preserves_publisher_record_selection() {
 }
 
 /// Scenario: A publisher must materialize a malformed log request with an upstream NACK subscription.
-/// Guarantees: A permanent client refusal returns the original call data and bytes and records one refused attempt.
+/// Guarantees: A permanent client refusal returns the original call data and bytes and records one `failure` / `decoding` attempt.
 #[test]
 fn topic_materialization_failure_returns_original_delivery() {
     let services = test_pipeline_runtime_services();
@@ -429,9 +446,10 @@ fn topic_materialization_failure_returns_original_delivery() {
     assert!(nack.permanent);
     assert_eq!(nack.cause, NackCause::Refused);
     assert_eq!(
-        attempted_metric(&terminal, "logs", "refused", "messages"),
+        attempted_metric(&terminal, "logs", "failure", "messages"),
         1
     );
+    assert_attempt_error_type(&terminal, "logs", "failure", "decoding");
     assert_eq!(node, 42);
     assert_eq!(
         TestCallData::try_from(nack.unwind.route.calldata).unwrap(),
@@ -443,7 +461,7 @@ fn topic_materialization_failure_returns_original_delivery() {
 }
 
 /// Scenario: Best-effort topic publication encounters invalid UTF-8 in an OTLP trace's array attribute.
-/// Guarantees: The publisher returns the original bytes in a permanent client NACK and counts one refused attempt.
+/// Guarantees: The publisher returns the original bytes in a permanent client NACK and counts one `failure` / `decoding` attempt.
 #[test]
 fn topic_refuses_invalid_utf8_in_nested_otlp_attribute() {
     let marker = "nested-string-to-corrupt";
@@ -486,13 +504,14 @@ fn topic_refuses_invalid_utf8_in_nested_otlp_attribute() {
     assert_eq!(nack.cause, NackCause::Refused);
     assert_eq!(nack.refused.payload_ref().encoded_bytes(), Some(&bytes));
     assert_eq!(
-        attempted_metric(&terminal, "traces", "refused", "messages"),
+        attempted_metric(&terminal, "traces", "failure", "messages"),
         1
     );
+    assert_attempt_error_type(&terminal, "traces", "failure", "decoding");
 }
 
 /// Scenario: Best-effort topic preparation receives the maximum number of OTAP resource IDs, then one more.
-/// Guarantees: The boundary batch is accepted and the oversized batch returns its bytes in a permanent client refusal.
+/// Guarantees: The boundary batch is accepted and the oversized batch returns its bytes in a permanent client refusal and records one `failure` / `decoding` attempt.
 #[test]
 fn topic_refuses_otlp_resource_id_overflow() {
     let publish = |bytes: Bytes| {
@@ -523,9 +542,10 @@ fn topic_refuses_otlp_resource_id_overflow() {
     assert_eq!(nack.cause, NackCause::Refused);
     assert_eq!(nack.refused.payload_ref().encoded_bytes(), Some(&original));
     assert_eq!(
-        attempted_metric(&terminal, "traces", "refused", "messages"),
+        attempted_metric(&terminal, "traces", "failure", "messages"),
         1
     );
+    assert_attempt_error_type(&terminal, "traces", "failure", "decoding");
 }
 
 /// Scenario: A traces publisher requires native records but its decoder is busy or its binding lacks a decoder.
