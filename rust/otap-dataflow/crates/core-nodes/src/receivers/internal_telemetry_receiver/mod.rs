@@ -1683,6 +1683,8 @@ mod tests {
             assert_eq!(decode_metric_values(batch), [("engine".to_owned(), 5)]);
             assert!(registry.entity(stopped).is_none());
             receiver_task.abort();
+            let error = receiver_task.await.err().expect("the receiver was aborted");
+            assert!(error.is_cancelled(), "the receiver should not panic");
         });
     }
 
