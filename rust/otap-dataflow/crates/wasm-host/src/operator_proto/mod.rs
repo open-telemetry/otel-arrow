@@ -93,7 +93,47 @@ const DEFAULT_MAX_HOSTCALL_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_FUEL_PER_CALL: u64 = 200_000_000;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFILTER_PROGRAM_LIMIT: usize = 1024 * 1024;
+const MAX_GUEST_ERROR_LEN: usize = 256;
 const CUMULATIVE_TEMPORALITY: i32 = 2;
+
+fn truncate_guest_msg(msg: &str) -> String {
+    if msg.len() <= MAX_GUEST_ERROR_LEN {
+        return msg.to_owned();
+    }
+    let end = msg.floor_char_boundary(MAX_GUEST_ERROR_LEN);
+    format!("{}...[truncated]", &msg[..end])
+}
+
+fn format_number_point_error(
+    err: &number_bindings::otel::otap_dataflow_operator::types::OperatorError,
+) -> String {
+    use number_bindings::otel::otap_dataflow_operator::types::OperatorError;
+    match err {
+        OperatorError::InvalidConfig(msg) => {
+            format!("invalid-config: {}", truncate_guest_msg(msg))
+        }
+        OperatorError::InvalidInput(msg) => {
+            format!("invalid-input: {}", truncate_guest_msg(msg))
+        }
+        OperatorError::StateLimitExceeded => "state-limit-exceeded".into(),
+        OperatorError::Failed(msg) => format!("failed: {}", truncate_guest_msg(msg)),
+    }
+}
+
+fn string_edit_error_kind(
+    err: &string_bindings::otel::otap_dataflow_operator::types::OperatorError,
+) -> &'static str {
+    use string_bindings::otel::otap_dataflow_operator::types::OperatorError;
+    // Never propagate raw guest error strings from log-value operators so a
+    // buggy or untrusted guest cannot leak unredacted log payloads into host
+    // errors or Nacks.
+    match err {
+        OperatorError::InvalidConfig(_) => "invalid-config",
+        OperatorError::InvalidInput(_) => "invalid-input",
+        OperatorError::StateLimitExceeded => "state-limit-exceeded",
+        OperatorError::Failed(_) => "failed",
+    }
+}
 
 /// Execution guard used to bound synchronous operator calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -474,7 +514,10 @@ impl WasmNumberPointStage {
                 cause: format!("number-point operator initialize trapped: {e}"),
             })?
             .map_err(|e| QueryError::ExecutionError {
-                cause: format!("number-point operator initialize failed: {e:?}"),
+                cause: format!(
+                    "number-point operator initialize failed: {}",
+                    format_number_point_error(&e)
+                ),
             })?;
 
         Ok(Self {
@@ -589,7 +632,10 @@ impl WasmNumberPointStage {
                     // poisoning the instance.
                     self.poisoned = false;
                     QueryError::ExecutionError {
-                        cause: format!("number-point operator returned error: {e:?}"),
+                        cause: format!(
+                            "number-point operator returned error: {}",
+                            format_number_point_error(&e)
+                        ),
                     }
                 })?;
             self.poisoned = false;
@@ -951,7 +997,10 @@ impl WasmStringEditStage {
                 cause: format!("string-edit operator initialize trapped: {e}"),
             })?
             .map_err(|e| QueryError::ExecutionError {
-                cause: format!("string-edit operator initialize failed: {e:?}"),
+                cause: format!(
+                    "string-edit operator initialize failed: {}",
+                    string_edit_error_kind(&e)
+                ),
             })?;
 
         Ok(Self {
@@ -1005,7 +1054,7 @@ impl WasmStringEditStage {
             .map_err(|e| {
                 self.poisoned = false;
                 QueryError::ExecutionError {
-                    cause: format!("string-edit operator failed: {e:?}"),
+                    cause: format!("string-edit operator failed: {}", string_edit_error_kind(&e)),
                 }
             })?;
         self.poisoned = false;
