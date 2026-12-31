@@ -1252,6 +1252,27 @@ mod tests {
         runtime_ctrl_rx: otel_arrow_dfe_engine::control::RuntimeCtrlMsgReceiver<OtapPdata>,
     }
 
+    async fn read_http_request_headers(
+        socket: &mut tokio::net::TcpStream,
+        limit: usize,
+    ) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while buf.len() < limit {
+            let max_read = chunk.len().min(limit - buf.len());
+            match socket.read(&mut chunk[..max_read]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     fn build_test_harness(channel_capacity: usize) -> TestReceiverHarness {
         let (out_tx, out_rx) = otel_arrow_dfe_channel::mpsc::Channel::new(channel_capacity);
         let mut senders = HashMap::new();
@@ -2227,10 +2248,15 @@ mod tests {
 
     /// Scenario: `PrometheusReceiver` scrapes an HTTP target returning OpenMetrics 2.0 via
     /// `ScrapeManager` and `OtelTargetFetcher`.
-    /// Guarantees: the outgoing request carries `X-Prometheus-Scrape-Timeout-Seconds` and the
-    /// OpenMetrics 2.0 payload decodes end-to-end instead of falling back to text `0.0.4`.
+    /// Guarantees: the outgoing request carries `X-Prometheus-Scrape-Timeout-Seconds` and
+    /// `Accept-Encoding: identity`, and the OpenMetrics 2.0 counter (`st@1700000000`) decodes
+    /// end-to-end without falling back to text `0.0.4` or overwriting its explicit start time.
     #[test]
     fn scrapes_openmetrics_2_0_and_sends_timeout_header_over_http() {
+        use otel_arrow_dfe_pdata::proto::opentelemetry::metrics::v1::{
+            metric::Data, number_data_point::Value as NumberValue,
+        };
+
         let rt = setup_test_runtime();
         rt.block_on(async move {
             let payload = concat!(
@@ -2246,9 +2272,8 @@ mod tests {
 
             let server = tokio::task::spawn_local(async move {
                 if let Ok((mut socket, _)) = listener.accept().await {
-                    let mut buf = [0u8; 2048];
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    let _ = req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    let raw = read_http_request_headers(&mut socket, 4096).await;
+                    let _ = req_tx.send(raw);
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/openmetrics-text; version=2.0.0; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         payload.len(),
@@ -2283,11 +2308,14 @@ mod tests {
                 .await
                 .expect("request arrives")
                 .expect("request channel open");
+            let lower_req = raw_req.to_ascii_lowercase();
             assert!(
-                raw_req
-                    .to_ascii_lowercase()
-                    .contains("x-prometheus-scrape-timeout-seconds: 5.5\r\n"),
+                lower_req.contains("x-prometheus-scrape-timeout-seconds: 5.5\r\n"),
                 "missing scrape timeout header in request:\n{raw_req}"
+            );
+            assert!(
+                lower_req.contains("accept-encoding: identity\r\n"),
+                "missing identity Accept-Encoding header in request:\n{raw_req}"
             );
 
             let mut pdata = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
@@ -2295,6 +2323,34 @@ mod tests {
                 .expect("OpenMetrics 2.0 batch arrives")
                 .expect("downstream channel open");
             assert_eq!(pdata.num_items(), 1);
+            let otap = pdata
+                .payload_ref()
+                .otap_ref()
+                .expect("OTAP arrow records");
+            let OtlpProtoMessage::Metrics(metrics_data) = otap_to_otlp(otap) else {
+                panic!("expected OtlpProtoMessage::Metrics");
+            };
+            let metrics: Vec<_> = metrics_data
+                .resource_metrics
+                .iter()
+                .flat_map(|rm| &rm.scope_metrics)
+                .flat_map(|sm| &sm.metrics)
+                .collect();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].name, "om2_requests");
+            let Some(Data::Sum(sum)) = &metrics[0].data else {
+                panic!("expected Sum metric, got {:?}", metrics[0].data);
+            };
+            assert_eq!(sum.data_points.len(), 1);
+            assert_eq!(
+                sum.data_points[0].start_time_unix_nano,
+                1_700_000_000_000_000_000
+            );
+            match sum.data_points[0].value {
+                Some(NumberValue::AsDouble(v)) => assert!((v - 9.0).abs() < f64::EPSILON),
+                Some(NumberValue::AsInt(v)) => assert_eq!(v, 9),
+                other => panic!("unexpected counter value: {other:?}"),
+            }
 
             ctrl_tx
                 .send(NodeControlMsg::Shutdown {
@@ -2307,7 +2363,10 @@ mod tests {
                 .expect("receiver stops")
                 .expect("task joins")
                 .expect("clean exit");
-            let _ = server.await;
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server task joins");
         });
     }
 
