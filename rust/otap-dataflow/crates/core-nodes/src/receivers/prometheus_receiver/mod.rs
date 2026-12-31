@@ -559,7 +559,9 @@ fn map_reqwest_error(err: reqwest::Error, timeout: Duration) -> ScrapeError {
     if err.is_timeout() {
         ScrapeError::TimedOut { timeout }
     } else {
-        ScrapeError::from(err)
+        // Strip the full URL rather than only its password so usernames and query tokens never
+        // leak into `http_error` or `body_error` logs; `target` already logs `target_instance_id`.
+        ScrapeError::from(err.without_url())
     }
 }
 
@@ -2372,6 +2374,65 @@ mod tests {
                 RuntimeControlMsg::ReceiverDrained { .. }
             ));
             let _ = server.await;
+        });
+    }
+
+    /// Scenario: `OtelTargetFetcher` encounters an HTTP transport error on a target URL carrying
+    /// basic-auth credentials and query parameters.
+    /// Guarantees: the returned `ScrapeError` message does not leak the username, password, or
+    /// query token.
+    #[test]
+    fn fetcher_redacts_url_credentials_and_query_on_http_error() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+
+            let server = tokio::task::spawn_local(async move {
+                if let Ok((socket, _)) = listener.accept().await {
+                    drop(socket);
+                }
+            });
+
+            let config = Config {
+                scrape_interval: Duration::from_secs(60),
+                scrape_timeout: Duration::from_secs(5),
+                targets: vec![addr.to_string()],
+                ..Config::default()
+            };
+            let scrape_config = ScrapeConfig::new("test");
+            let state = Rc::new(RefCell::new(SharedReceiverState {
+                metrics: None,
+                attempts: HashMap::new(),
+                admitted_scrapes: 0,
+                drain_deadline: None,
+            }));
+            let node_id = NodeId {
+                index: 0,
+                name: "prometheus".into(),
+            };
+            let fetcher = OtelTargetFetcher::new(&config, &scrape_config, state, &node_id)
+                .expect("fetcher builds");
+            let pool = BodyBufferPool::new(std::num::NonZeroUsize::MIN, 1024);
+            let target = ScrapeTarget::parse(&format!(
+                "http://secret_user:secret_pass@{addr}/metrics?token=secret_tok"
+            ))
+            .expect("valid target");
+
+            let err = fetcher
+                .fetch(&target, &pool)
+                .await
+                .expect_err("prematurely closed socket must fail");
+            let msg = err.to_string();
+            assert!(!msg.contains("secret_user"), "leaked username: {msg}");
+            assert!(!msg.contains("secret_pass"), "leaked password: {msg}");
+            assert!(!msg.contains("secret_tok"), "leaked query token: {msg}");
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server joins");
         });
     }
 }
