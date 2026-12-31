@@ -235,11 +235,22 @@ impl PrometheusReceiver {
     }
 }
 
-#[derive(Default)]
 struct ScrapeAttemptState {
+    started: StdInstant,
     fetch_logged_error: bool,
     admitted: bool,
     send_failed: bool,
+}
+
+impl Default for ScrapeAttemptState {
+    fn default() -> Self {
+        Self {
+            started: StdInstant::now(),
+            fetch_logged_error: false,
+            admitted: false,
+            send_failed: false,
+        }
+    }
 }
 
 struct SharedReceiverState {
@@ -645,14 +656,11 @@ impl OtelTargetFetcher {
 
     fn record_fetch_error(&self, target_url: &Url) {
         let mut state = self.state.borrow_mut();
-        let _ = state.attempts.insert(
-            target_url.clone(),
-            ScrapeAttemptState {
-                fetch_logged_error: true,
-                admitted: false,
-                send_failed: false,
-            },
-        );
+        state
+            .attempts
+            .entry(target_url.clone())
+            .or_default()
+            .fetch_logged_error = true;
     }
 
     fn fail_http_error(&self, target_url: &Url, target_id: &str, err: ScrapeError) -> ScrapeError {
@@ -1093,6 +1101,16 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
             })
         };
 
+        enum LoopExit {
+            Drained {
+                deadline: StdInstant,
+                timed_out: bool,
+            },
+            Shutdown {
+                deadline: StdInstant,
+            },
+        }
+
         let exit_result = loop {
             let active_drain = state.borrow().drain_deadline;
             tokio::select! {
@@ -1105,7 +1123,10 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                         std::future::pending::<()>().await;
                     }
                 }, if active_drain.is_some() => {
-                    break Ok((active_drain.expect("active_drain checked Some"), true));
+                    break Ok(LoopExit::Drained {
+                        deadline: active_drain.expect("active_drain checked Some"),
+                        timed_out: true,
+                    });
                 }
 
                 msg = ctrl_msg_recv.recv() => {
@@ -1124,12 +1145,15 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                                 .map_or(deadline, |prev| prev.min(deadline));
                             st.drain_deadline = Some(effective);
                             if st.admitted_scrapes == 0 {
-                                break Ok((effective, true));
+                                break Ok(LoopExit::Drained {
+                                    deadline: effective,
+                                    timed_out: false,
+                                });
                             }
                         }
                         Ok(NodeControlMsg::Shutdown { deadline, .. }) => {
                             otel_info!("prometheus_receiver.shutdown");
-                            break Ok((deadline, false));
+                            break Ok(LoopExit::Shutdown { deadline });
                         }
                         Err(err) => break Err(Error::ChannelRecvError(err)),
                         Ok(_) => {}
@@ -1137,8 +1161,19 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
                 }
 
                 () = run_fut.as_mut() => {
-                    let drain = state.borrow().drain_deadline;
-                    break Ok((drain.unwrap_or_else(StdInstant::now), drain.is_some()));
+                    match state.borrow().drain_deadline {
+                        Some(deadline) => {
+                            break Ok(LoopExit::Drained {
+                                deadline,
+                                timed_out: false,
+                            });
+                        }
+                        None => {
+                            break Ok(LoopExit::Shutdown {
+                                deadline: StdInstant::now(),
+                            });
+                        }
+                    }
                 }
             }
         };
@@ -1147,10 +1182,34 @@ impl local::Receiver<OtapPdata> for PrometheusReceiver {
         drop(sink);
 
         match exit_result {
-            Ok((deadline, notify_drained)) => {
-                if notify_drained {
-                    effect_handler.notify_receiver_drained().await?;
+            Ok(LoopExit::Drained {
+                deadline,
+                timed_out,
+            }) => {
+                if timed_out {
+                    let mut st = state.borrow_mut();
+                    let SharedReceiverState {
+                        metrics,
+                        attempts,
+                        admitted_scrapes,
+                        ..
+                    } = &mut *st;
+                    *admitted_scrapes = 0;
+                    for (_, attempt) in attempts.drain() {
+                        if attempt.admitted
+                            && let Some(metrics) = metrics.as_mut()
+                        {
+                            metrics.scrapes_failed.add(1);
+                            metrics
+                                .scrape_duration_ns
+                                .record(attempt.started.elapsed().as_secs_f64() * 1e9);
+                        }
+                    }
                 }
+                effect_handler.notify_receiver_drained().await?;
+                Ok(terminal_state(deadline, &state.borrow().metrics))
+            }
+            Ok(LoopExit::Shutdown { deadline }) => {
                 Ok(terminal_state(deadline, &state.borrow().metrics))
             }
             Err(err) => Err(err),
