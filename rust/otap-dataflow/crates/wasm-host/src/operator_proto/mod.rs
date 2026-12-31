@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::{Array, BooleanArray, Int32Array, TimestampNanosecondArray, UInt8Array};
 use arrow::buffer::BooleanBuffer;
@@ -50,7 +50,6 @@ use otel_arrow_dfe_query_engine::pipeline::{ParentBehavior, PipelineStage};
 use regex::{RegexSet, RegexSetBuilder};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 mod attr_hash;
@@ -61,6 +60,7 @@ mod log_strings;
 mod metric_start_time_core_tests;
 #[allow(dead_code, clippy::all, clippy::pedantic)]
 mod number_points;
+mod wasi_sync;
 
 #[allow(unsafe_code, unused_qualifications, clippy::all, clippy::pedantic)]
 mod number_bindings {
@@ -129,31 +129,23 @@ impl Drop for EpochTickerGuard {
     }
 }
 
-/// Minimal sandboxed WASI P2 host state: empty WASI context (no preopened
-/// directories, network, args, or env) plus a linear-memory ceiling.
+/// Minimal sandboxed WASI P2 host state backed by pure-synchronous stubs
+/// (no preopened directories, network, args, env, or Tokio `block_on`) plus a
+/// linear-memory ceiling.
 struct OperatorHostState {
-    wasi: WasiCtx,
     table: ResourceTable,
     limits: StoreLimits,
+    monotonic_origin: Instant,
 }
 
 impl OperatorHostState {
     fn new(max_memory_bytes: usize) -> Self {
         Self {
-            wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new()
                 .memory_size(max_memory_bytes)
                 .build(),
-        }
-    }
-}
-
-impl WasiView for OperatorHostState {
-    fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.table,
+            monotonic_origin: Instant::now(),
         }
     }
 }
@@ -213,10 +205,8 @@ fn build_sync_engine_and_store(
             cause: format!("failed to load wasm component {wasm_path:?}: {e}"),
         })?;
     let mut linker = Linker::new(&engine);
-    // NOTE: Prototype links full sync WASI P2 against an empty `WasiCtx`; a
-    // production host would link only the narrow CLI/clocks/io subset needed.
-    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| QueryError::ExecutionError {
-        cause: format!("failed to link sync WASI P2: {e}"),
+    wasi_sync::add_sync_wasi_p2_stubs(&mut linker).map_err(|e| QueryError::ExecutionError {
+        cause: format!("failed to link sync WASI P2 stubs: {e}"),
     })?;
 
     let mut store = Store::new(&engine, OperatorHostState::new(max_memory_bytes));
