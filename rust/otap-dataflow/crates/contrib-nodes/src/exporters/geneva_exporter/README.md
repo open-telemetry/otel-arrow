@@ -363,6 +363,33 @@ silently disables OBO. If you wrote `obo.events.audit` instead of
 `obo.events.AuditLogs`, the post-routing lookup (`AuditLogs`) would miss and the
 `audit` records would upload without OBO -- no error, just silently omitted.
 
+## Events
+
+| Event | Severity | Description |
+| --- | --- | --- |
+| `geneva.exporter.export_error` | `warn` | First failed upload and further failure summaries at most once per 60 seconds. |
+| `geneva.exporter.export_recovered` | `info` | Confirmed recovery after 30 failure-free seconds and a fresh successful upload. |
+| `geneva.exporter.preparation_error` | `warn` | Independently bounded decoding, conversion, and encoding failures. |
+| `geneva.exporter.notification_error` | `warn` | Independently bounded Ack/Nack notification failures. |
+| `geneva.exporter.error` | `debug` | Per-payload export failure detail (superseded at `warn` by `geneva.exporter.export_error`). |
+
+### Bounded failure diagnostics
+
+The exporter applies the
+[shared repeated-operation policy](../../../../../docs/telemetry/events-guide.md#repeated-operation-failures)
+at three independent boundaries: Geneva upload delivery, payload preparation,
+and upstream Ack/Nack notification. State is local to an exporter instance/core
+and signal (`logs` or `traces`).
+
+`geneva.exporter.export_error` reports the first failed upload and further
+summaries at most once every 60 seconds while new failures are observed,
+retaining a representative `message` and boolean `permanent` flag (with request
+URLs stripped from transport errors). `geneva.exporter.export_recovered`
+confirms recovery after 30 seconds without an observed failure and a successful
+upload that started after the latest failure. Preparation and notification
+failures have independent bounded summaries and cannot establish delivery
+recovery.
+
 ## Test Configuration
 
 To test using the configuration file `otlp-geneva.yaml` provided

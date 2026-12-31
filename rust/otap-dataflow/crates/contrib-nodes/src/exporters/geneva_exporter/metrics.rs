@@ -3,12 +3,14 @@
 
 //! Bounded-cardinality internal telemetry for the Geneva exporter.
 
+use super::diagnostics::DeliveryDiagnostic;
 use geneva_uploader::client::UploadError;
 use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_telemetry::common_attributes::{Outcome, SignalOutcomeAttributes};
+use otel_arrow_dfe_telemetry::diagnostics::{DiagnosticErrorKind, SignalDiagnostics, SignalSet};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramNormal};
 use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
@@ -133,6 +135,9 @@ struct GenevaSkippedMetrics {
 pub(super) struct GenevaExporterMetrics {
     /// Shared per-batch external export attempt metrics.
     pub(super) boundary: ExporterMetrics,
+    pub(super) diagnostics: SignalSet<DeliveryDiagnostic>,
+    pub(super) preparation: SignalDiagnostics<GenevaExporterErrorType>,
+    pub(super) notifications: SignalDiagnostics<DiagnosticErrorKind>,
     encoding: MeasurementMetricSet<GenevaEncodingMetrics>,
     failures: MeasurementMetricSet<GenevaFailureMetrics>,
     skipped: MeasurementMetricSet<GenevaSkippedMetrics>,
@@ -145,6 +150,9 @@ impl GenevaExporterMetrics {
     pub(super) fn register(pipeline_ctx: &PipelineContext) -> Self {
         Self {
             boundary: ExporterMetrics::register(pipeline_ctx),
+            diagnostics: SignalSet::default(),
+            preparation: SignalDiagnostics::default(),
+            notifications: SignalDiagnostics::default(),
             encoding: GenevaEncodingMetrics::register(pipeline_ctx),
             failures: GenevaFailureMetrics::register(pipeline_ctx),
             skipped: GenevaSkippedMetrics::register(pipeline_ctx),
@@ -189,6 +197,21 @@ impl GenevaExporterMetrics {
             .with(GenevaFailureAttributes { signal, error_type })
             .messages
             .inc();
+    }
+
+    /// Records a preparation failure metric and emits a bounded preparation diagnostic.
+    pub(super) fn record_preparation_failure(
+        &mut self,
+        signal: SignalType,
+        error_type: GenevaExporterErrorType,
+        message: &str,
+    ) {
+        self.record_failure(signal, error_type);
+        let report = self
+            .preparation
+            .signal(signal)
+            .failure(Instant::now(), error_type, || message);
+        super::diagnostics::emit_preparation(report, signal);
     }
 
     /// Records one skipped Geneva input message.

@@ -1469,6 +1469,229 @@ events:
         - crates/contrib-nodes/src/receivers/etw_receiver/mod.rs
         availability:
         - all (feature = "etw" , target_os = "windows")
+- name: geneva.exporter.error
+  brief: The geneva.exporter.error internal telemetry event occurred.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: permanent
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - debug
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
+        availability:
+        - feature = "geneva"
+- name: geneva.exporter.export_error
+  brief: First failed Geneva upload or periodic summary of further upload failures.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: diagnostic_kind
+    requirement_level: required
+  - ref: episode_seconds
+    requirement_level: required
+  - ref: error_counts
+    requirement_level: required
+  - ref: error_sample_age_seconds
+    requirement_level: required
+  - ref: failed_attempts
+    requirement_level: required
+  - ref: interval_seconds
+    requirement_level: required
+  - ref: permanent
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  - ref: successful_attempts
+    requirement_level: required
+  - ref: suppressed_diagnostics
+    requirement_level: required
+  - ref: total_error_counts
+    requirement_level: required
+  - ref: total_failed_attempts
+    requirement_level: required
+  - ref: total_successful_attempts
+    requirement_level: required
+  - ref: total_suppressed_diagnostics
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/diagnostics.rs
+        availability:
+        - feature = "geneva"
+- name: geneva.exporter.export_recovered
+  brief: Fresh successful Geneva upload after the recovery confirmation interval.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: diagnostic_kind
+    requirement_level: required
+  - ref: episode_seconds
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: error_counts
+    requirement_level: required
+  - ref: error_sample_age_seconds
+    requirement_level: required
+  - ref: failed_attempts
+    requirement_level: required
+  - ref: interval_seconds
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  - ref: successful_attempts
+    requirement_level: required
+  - ref: suppressed_diagnostics
+    requirement_level: required
+  - ref: total_error_counts
+    requirement_level: required
+  - ref: total_failed_attempts
+    requirement_level: required
+  - ref: total_successful_attempts
+    requirement_level: required
+  - ref: total_suppressed_diagnostics
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/diagnostics.rs
+        availability:
+        - feature = "geneva"
+- name: geneva.exporter.notification_error
+  brief: First failed Geneva Ack or Nack notification or periodic summary of further notification failures.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: diagnostic_kind
+    requirement_level: required
+  - ref: episode_seconds
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: error_counts
+    requirement_level: required
+  - ref: error_sample_age_seconds
+    requirement_level: required
+  - ref: failed_attempts
+    requirement_level: required
+  - ref: interval_seconds
+    requirement_level: required
+  - ref: operation
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  - ref: successful_attempts
+    requirement_level: required
+  - ref: suppressed_diagnostics
+    requirement_level: required
+  - ref: total_error_counts
+    requirement_level: required
+  - ref: total_failed_attempts
+    requirement_level: required
+  - ref: total_successful_attempts
+    requirement_level: required
+  - ref: total_suppressed_diagnostics
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/diagnostics.rs
+        availability:
+        - feature = "geneva"
+- name: geneva.exporter.preparation_error
+  brief: First Geneva decoding, conversion, or encoding failure or periodic summary of further preparation failures.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: diagnostic_kind
+    requirement_level: required
+  - ref: episode_seconds
+    requirement_level: required
+  - ref: error
+    requirement_level: required
+  - ref: error_counts
+    requirement_level: required
+  - ref: error_sample_age_seconds
+    requirement_level: required
+  - ref: failed_attempts
+    requirement_level: required
+  - ref: interval_seconds
+    requirement_level: required
+  - ref: signal
+    requirement_level: required
+  - ref: successful_attempts
+    requirement_level: required
+  - ref: suppressed_diagnostics
+    requirement_level: required
+  - ref: total_error_counts
+    requirement_level: required
+  - ref: total_failed_attempts
+    requirement_level: required
+  - ref: total_successful_attempts
+    requirement_level: required
+  - ref: total_suppressed_diagnostics
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - microsoft.exporter.geneva
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/exporters/geneva_exporter/diagnostics.rs
+        availability:
+        - feature = "geneva"
 - name: geneva_exporter.agent_fed.credential_unavailable
   brief: Emitted by OTAP Dataflow as `geneva_exporter.agent_fed.credential_unavailable`.
   stability: development
@@ -1523,31 +1746,6 @@ events:
   brief: The geneva_exporter.convert internal telemetry event occurred.
   stability: development
   requirement_level: recommended
-  entity_associations:
-  - otap.engine
-  annotations:
-    otap_dataflow:
-      scope_entities:
-      - otap.node
-      - otap.node.custom
-      wire:
-        scope_names:
-        - microsoft.exporter.geneva
-        severity_levels:
-        - info
-        sources:
-        - crates/contrib-nodes/src/exporters/geneva_exporter/mod.rs
-        availability:
-        - feature = "geneva"
-- name: geneva_exporter.error
-  brief: The geneva_exporter.error internal telemetry event occurred.
-  stability: development
-  requirement_level: recommended
-  attributes:
-  - ref: error
-    requirement_level: required
-  - ref: permanent
-    requirement_level: required
   entity_associations:
   - otap.engine
   annotations:
