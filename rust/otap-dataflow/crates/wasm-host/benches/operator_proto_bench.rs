@@ -16,6 +16,7 @@
 //!   --manifest-path crates/wasm-host/plugins/metric-start-time-p2-udo/Cargo.toml
 //! rustup run stable cargo build --release --target wasm32-wasip2 \
 //!   --manifest-path crates/wasm-host/plugins/log-redact-p2-udo/Cargo.toml
+//! : > "${bench:-proto_bench}.txt"
 //! for i in $(seq 1 6); do
 //!   cargo bench -p otel-arrow-dfe-wasm-host --features wasm \
 //!     --bench operator_proto_bench -- --warm-up-time 1 --measurement-time 2 \
@@ -31,7 +32,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use otel_arrow_dfe_pdata::OtapArrowRecords;
 use otel_arrow_dfe_pdata::otap::filter::IdBitmapPool;
 use otel_arrow_dfe_pdata::proto::OtlpProtoMessage;
@@ -238,134 +239,195 @@ fn bench_operators(c: &mut Criterion) {
     log_meta("metric_start_time_p2", &metric_path);
     log_meta("log_redact_p2", &redact_path);
 
-    let t0 = Instant::now();
-    let mut cfg_wasm = WasmNumberPointConfig::new(metric_path.clone());
-    cfg_wasm.apply_mode = ValueApplyMode::Replace;
-    let mut stage_wasm = WasmNumberPointStage::try_new(cfg_wasm).expect("wasm_sub");
-    #[allow(clippy::print_stderr)]
-    {
-        eprintln!(
-            "[WASM_META] guest=metric_start_time_p2 guard=epoch startup_ms={:.2}",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-    }
-
-    let t_fuel = Instant::now();
-    let mut cfg_fuel = WasmNumberPointConfig::new(metric_path.clone());
-    cfg_fuel.guard = OperatorGuard::Fuel;
-    let _stage_fuel = WasmNumberPointStage::try_new(cfg_fuel).expect("fuel");
-    #[allow(clippy::print_stderr)]
-    {
-        eprintln!(
-            "[WASM_META] guest=metric_start_time_p2 guard=fuel startup_ms={:.2}",
-            t_fuel.elapsed().as_secs_f64() * 1000.0
-        );
-    }
-
-    let mut cfg_native = WasmNumberPointConfig::new(metric_path.clone());
-    cfg_native.apply_mode = ValueApplyMode::SubtractBaseline;
-    let mut stage_native = WasmNumberPointStage::try_new(cfg_native).expect("native_sub");
-
-    let mut cfg_arrow = WasmNumberPointConfig::new(metric_path.clone());
-    cfg_arrow.apply_mode = ValueApplyMode::SubtractBaselineArrow;
-    let mut stage_arrow = WasmNumberPointStage::try_new(cfg_arrow).expect("native_sub_arrow");
-
-    let mut cfg_chunk = WasmNumberPointConfig::new(metric_path.clone());
-    cfg_chunk.apply_mode = ValueApplyMode::SubtractBaseline;
-    cfg_chunk.max_hostcall_bytes = 16 * 1024;
-    cfg_chunk.max_chunk_rows = Some(200);
-    let mut stage_chunk = WasmNumberPointStage::try_new(cfg_chunk).expect("chunked");
-
     let seed = build_sum_batch(10, 100, 10_000_000_000, 1_000, 0);
     let steady = build_sum_batch(10, 100, 20_000_000_000, 2_000, 0);
     let preset = build_sum_batch(10, 100, 20_000_000_000, 2_000, 5_000_000_000);
 
-    for s in [
-        &mut stage_wasm,
-        &mut stage_native,
-        &mut stage_arrow,
-        &mut stage_chunk,
-    ] {
-        let _ = s
-            .apply_batch_with_masks(seed.clone(), None, None, None)
-            .unwrap();
-    }
-
     let mut group = c.benchmark_group("MetricStartTime");
     let _ = group.throughput(Throughput::Elements(1_000));
-    let _ = group.bench_function("case=steady_1000dp_wasm_sub", |b| {
-        b.iter(|| {
-            black_box(
-                stage_wasm
-                    .apply_batch_with_masks(steady.clone(), None, None, None)
-                    .unwrap(),
+
+    // Scope each stage to its own benchmark so its `EpochTickerGuard` thread is
+    // joined before the next measurement starts.
+    {
+        let t0 = Instant::now();
+        let mut cfg_wasm = WasmNumberPointConfig::new(metric_path.clone());
+        cfg_wasm.apply_mode = ValueApplyMode::Replace;
+        let mut stage_wasm = WasmNumberPointStage::try_new(cfg_wasm).expect("wasm_sub");
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!(
+                "[WASM_META] guest=metric_start_time_p2 guard=epoch startup_ms={:.2}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let _ = stage_wasm
+            .apply_batch_with_masks(seed.clone(), None, None, None)
+            .unwrap();
+        let _ = group.bench_function("case=steady_1000dp_wasm_sub", |b| {
+            b.iter_batched(
+                || steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_wasm
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
-    let _ = group.bench_function("case=steady_1000dp_native_sub", |b| {
-        b.iter(|| {
-            black_box(
-                stage_native
-                    .apply_batch_with_masks(steady.clone(), None, None, None)
-                    .unwrap(),
+        });
+        let _ = group.bench_function("case=passthrough_1000dp", |b| {
+            b.iter_batched(
+                || preset.clone(),
+                |batch| {
+                    black_box(
+                        stage_wasm
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
-    let _ = group.bench_function("case=steady_1000dp_native_sub_arrow", |b| {
-        b.iter(|| {
-            black_box(
-                stage_arrow
-                    .apply_batch_with_masks(steady.clone(), None, None, None)
-                    .unwrap(),
+        });
+    }
+
+    {
+        let t_fuel = Instant::now();
+        let mut cfg_fuel = WasmNumberPointConfig::new(metric_path.clone());
+        cfg_fuel.apply_mode = ValueApplyMode::Replace;
+        cfg_fuel.guard = OperatorGuard::Fuel;
+        let mut stage_fuel = WasmNumberPointStage::try_new(cfg_fuel).expect("fuel");
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!(
+                "[WASM_META] guest=metric_start_time_p2 guard=fuel startup_ms={:.2}",
+                t_fuel.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let _ = stage_fuel
+            .apply_batch_with_masks(seed.clone(), None, None, None)
+            .unwrap();
+        let _ = group.bench_function("case=steady_1000dp_wasm_sub_fuel", |b| {
+            b.iter_batched(
+                || steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_fuel
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
-    let _ = group.bench_function("case=steady_1000dp_native_sub_chunk200", |b| {
-        b.iter(|| {
-            black_box(
-                stage_chunk
-                    .apply_batch_with_masks(steady.clone(), None, None, None)
-                    .unwrap(),
+        });
+    }
+
+    {
+        let mut cfg_native = WasmNumberPointConfig::new(metric_path.clone());
+        cfg_native.apply_mode = ValueApplyMode::SubtractBaseline;
+        let mut stage_native = WasmNumberPointStage::try_new(cfg_native).expect("native_sub");
+        let _ = stage_native
+            .apply_batch_with_masks(seed.clone(), None, None, None)
+            .unwrap();
+        let _ = group.bench_function("case=steady_1000dp_native_sub", |b| {
+            b.iter_batched(
+                || steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_native
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
-    let _ = group.bench_function("case=passthrough_1000dp", |b| {
-        b.iter(|| {
-            black_box(
-                stage_wasm
-                    .apply_batch_with_masks(preset.clone(), None, None, None)
-                    .unwrap(),
+        });
+    }
+
+    {
+        let mut cfg_arrow = WasmNumberPointConfig::new(metric_path.clone());
+        cfg_arrow.apply_mode = ValueApplyMode::SubtractBaselineArrow;
+        let mut stage_arrow = WasmNumberPointStage::try_new(cfg_arrow).expect("native_sub_arrow");
+        let _ = stage_arrow
+            .apply_batch_with_masks(seed.clone(), None, None, None)
+            .unwrap();
+        let _ = group.bench_function("case=steady_1000dp_native_sub_arrow", |b| {
+            b.iter_batched(
+                || steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_arrow
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
+        });
+    }
+
+    {
+        let mut cfg_chunk = WasmNumberPointConfig::new(metric_path.clone());
+        cfg_chunk.apply_mode = ValueApplyMode::SubtractBaseline;
+        cfg_chunk.max_hostcall_bytes = 16 * 1024;
+        cfg_chunk.max_chunk_rows = Some(200);
+        let mut stage_chunk = WasmNumberPointStage::try_new(cfg_chunk).expect("chunked");
+        let _ = stage_chunk
+            .apply_batch_with_masks(seed, None, None, None)
+            .unwrap();
+        let _ = group.bench_function("case=steady_1000dp_native_sub_chunk200", |b| {
+            b.iter_batched(
+                || steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_chunk
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
 
     // Mixed 50/50 batch: 5 Gauge + 5 Sum metrics, 100 dp each = 1,000 dp.
-    let mixed_seed = build_mixed_batch(5, 100, 10_000_000_000, 1_000);
-    let mixed_steady = build_mixed_batch(5, 100, 20_000_000_000, 2_000);
-    let mut cfg_mix = WasmNumberPointConfig::new(metric_path);
-    cfg_mix.apply_mode = ValueApplyMode::SubtractBaseline;
-    let mut stage_mix = WasmNumberPointStage::try_new(cfg_mix).expect("mix");
-    let _ = stage_mix
-        .apply_batch_with_masks(mixed_seed, None, None, None)
-        .unwrap();
-    let mut pool = IdBitmapPool::new();
+    // Both paths exclude input cloning from timing via `iter_batched`.
+    {
+        let mixed_seed = build_mixed_batch(5, 100, 10_000_000_000, 1_000);
+        let mixed_steady = build_mixed_batch(5, 100, 20_000_000_000, 2_000);
+        let mut cfg_mix = WasmNumberPointConfig::new(metric_path);
+        cfg_mix.apply_mode = ValueApplyMode::SubtractBaseline;
+        let mut stage_mix = WasmNumberPointStage::try_new(cfg_mix).expect("mix");
+        let _ = stage_mix
+            .apply_batch_with_masks(mixed_seed, None, None, None)
+            .unwrap();
+        let mut pool = IdBitmapPool::new();
 
-    let _ = group.bench_function("case=mixed_1000dp_in_place_mask", |b| {
-        b.iter(|| {
-            black_box(
-                stage_mix
-                    .apply_batch_with_masks(mixed_steady.clone(), None, None, None)
-                    .unwrap(),
+        let _ = group.bench_function("case=mixed_1000dp_in_place_mask", |b| {
+            b.iter_batched(
+                || mixed_steady.clone(),
+                |batch| {
+                    black_box(
+                        stage_mix
+                            .apply_batch_with_masks(batch, None, None, None)
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
-    let _ = group.bench_function("case=mixed_1000dp_conditional_split", |b| {
-        b.iter(|| {
-            black_box(
-                split_and_apply_conditional(&mut stage_mix, &mixed_steady, &mut pool).unwrap(),
+        });
+        let _ = group.bench_function("case=mixed_1000dp_conditional_split", |b| {
+            b.iter_batched(
+                || &mixed_steady,
+                |batch| {
+                    black_box(
+                        split_and_apply_conditional(&mut stage_mix, batch, &mut pool).unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
             )
-        })
-    });
+        });
+    }
     group.finish();
 
     // Log redaction benchmark.
@@ -391,13 +453,25 @@ fn bench_operators(c: &mut Criterion) {
     let mut lgroup = c.benchmark_group("LogRedact");
     let _ = lgroup.throughput(Throughput::Elements(1_000));
     let _ = lgroup.bench_function("case=1000logs_passthrough_0pct", |b| {
-        b.iter(|| black_box(stage_red.apply_batch(logs_0.clone()).unwrap()))
+        b.iter_batched(
+            || logs_0.clone(),
+            |batch| black_box(stage_red.apply_batch(batch).unwrap()),
+            BatchSize::SmallInput,
+        )
     });
     let _ = lgroup.bench_function("case=1000logs_match_10pct", |b| {
-        b.iter(|| black_box(stage_red.apply_batch(logs_10.clone()).unwrap()))
+        b.iter_batched(
+            || logs_10.clone(),
+            |batch| black_box(stage_red.apply_batch(batch).unwrap()),
+            BatchSize::SmallInput,
+        )
     });
     let _ = lgroup.bench_function("case=1000logs_match_100pct", |b| {
-        b.iter(|| black_box(stage_red.apply_batch(logs_100.clone()).unwrap()))
+        b.iter_batched(
+            || logs_100.clone(),
+            |batch| black_box(stage_red.apply_batch(batch).unwrap()),
+            BatchSize::SmallInput,
+        )
     });
     lgroup.finish();
 }
