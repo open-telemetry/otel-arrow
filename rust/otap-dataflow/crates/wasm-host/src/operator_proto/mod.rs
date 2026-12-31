@@ -83,6 +83,12 @@ pub use string_bindings::exports::otel::otap_dataflow_operator::string_edit_oper
 
 const EPOCH_TICK_MS: u64 = 10;
 const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GUEST_MEMORIES: usize = 1;
+const MAX_GUEST_TABLES: usize = 2;
+const MAX_GUEST_CORE_TABLE_ELEMENTS: usize = 5_000;
+const MAX_GUEST_INSTANCES: usize = 16;
+const MAX_RESOURCE_TABLE_ENTRIES: usize = 128;
+const MAX_COMPONENT_HANDLES: usize = 128;
 const DEFAULT_MAX_HOSTCALL_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_FUEL_PER_CALL: u64 = 200_000_000;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -140,10 +146,16 @@ struct OperatorHostState {
 
 impl OperatorHostState {
     fn new(max_memory_bytes: usize) -> Self {
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(MAX_RESOURCE_TABLE_ENTRIES);
         Self {
-            table: ResourceTable::new(),
+            table,
             limits: StoreLimitsBuilder::new()
                 .memory_size(max_memory_bytes)
+                .table_elements(MAX_GUEST_CORE_TABLE_ELEMENTS)
+                .memories(MAX_GUEST_MEMORIES)
+                .tables(MAX_GUEST_TABLES)
+                .instances(MAX_GUEST_INSTANCES)
                 .build(),
             monotonic_origin: Instant::now(),
         }
@@ -167,6 +179,18 @@ impl ResourceLimiter for OperatorHostState {
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         self.limits.table_growing(current, desired, maximum)
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
     }
 }
 
@@ -211,6 +235,7 @@ fn build_sync_engine_and_store(
 
     let mut store = Store::new(&engine, OperatorHostState::new(max_memory_bytes));
     store.set_hostcall_fuel(max_hostcall_bytes);
+    store.set_max_component_handles(MAX_COMPONENT_HANDLES);
     store.limiter(|s| s as &mut dyn ResourceLimiter);
 
     let epoch_ticks = u64::try_from(call_timeout.as_millis())
