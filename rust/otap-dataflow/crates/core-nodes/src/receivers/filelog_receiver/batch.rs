@@ -79,7 +79,7 @@ pub(super) fn fragment_attribute_size() -> u64 {
 pub enum Frame {
     /// One physical line or fragment.
     Line(LineFrame),
-    /// One grouped record or fragment.
+    /// One grouped or format-reassembled record or fragment.
     Multiline(RecordFrame),
 }
 
@@ -417,14 +417,7 @@ impl BatchBuilder {
             max_records: inputs.settings().batch.max_records as usize,
             max_bytes: inputs.settings().batch.max_bytes,
             max_record_bytes: inputs.resources().record_bytes,
-            max_body_bytes: if inputs.grouping().is_some() {
-                inputs.line().max_record_bytes
-            } else {
-                inputs
-                    .line()
-                    .max_line_bytes
-                    .min(inputs.line().max_record_bytes)
-            },
+            max_body_bytes: inputs.max_body_bytes(),
             max_in_flight,
             flush_period: inputs.settings().batch.max_flush_period,
             logs: LogsRecordBatchBuilder::new(),

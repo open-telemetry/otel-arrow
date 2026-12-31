@@ -9,6 +9,25 @@ use crate::EncodeError;
 use crate::primitives::{FRAMING_PATTERN_MAX_BYTES, Writer};
 
 const DOMAIN: &[u8] = b"otel-arrow-filelog-framing-profile-v1\0";
+const REASSEMBLER_EXTENSION_DOMAIN: &[u8] = b"reassembler-v1\0";
+
+/// Maximum UTF-8 byte length of a format-reassembler profile identifier.
+pub const FRAMING_REASSEMBLER_ID_MAX_BYTES: usize = 255;
+/// Maximum canonical byte length of a format-reassembler configuration payload.
+pub const FRAMING_REASSEMBLER_CONFIG_MAX_BYTES: usize = 4096;
+
+/// Opaque identity and canonical configuration bytes for an optional format-level reassembler.
+///
+/// Checkpoint storage does not interpret format-specific semantics; binding these
+/// bytes into the framing-profile digest ensures changing or toggling a reassembler
+/// prevents unsafe checkpoint reuse across incompatible framing boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReassemblerProfile {
+    /// Nonempty stable reassembler identifier (for example, `"cri-v1"`).
+    pub id: String,
+    /// Canonical format-specific configuration bytes, if any.
+    pub config_bytes: Vec<u8>,
+}
 
 /// Configured source encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +157,14 @@ pub struct FramingProfileParams {
     pub max_multiline_lines: u32,
     /// Idle flush period in milliseconds; zero disables it.
     pub force_flush_period_millis: u64,
+    /// Optional format-level reassembler profile; `None` preserves v1 digests unchanged.
+    pub reassembler: Option<ReassemblerProfile>,
 }
 
 impl FramingProfileParams {
-    /// Produces the exact version 1 canonical byte sequence.
+    /// Produces the exact version 1 canonical byte sequence, including the
+    /// optional trailing `reassembler-v1\0` extension block when `reassembler`
+    /// is `Some`.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         if self.fingerprint_profile_version != 1 {
             return Err(EncodeError::InvalidFieldValue {
@@ -186,6 +209,26 @@ impl FramingProfileParams {
         out.u8(self.max_log_size_behavior.wire());
         out.u32(self.max_multiline_lines);
         out.u64(self.force_flush_period_millis);
+        // Append the domain-separated reassembler block only when configured so
+        // existing v1 non-reassembler framing profile digests stay byte-identical.
+        if let Some(reassembler) = &self.reassembler {
+            if reassembler.id.is_empty() {
+                return Err(EncodeError::RequiredFieldEmpty {
+                    field: "framing_profile.reassembler.id",
+                });
+            }
+            out.bytes(REASSEMBLER_EXTENSION_DOMAIN);
+            out.var_bytes(
+                "framing_profile.reassembler.id",
+                reassembler.id.as_bytes(),
+                FRAMING_REASSEMBLER_ID_MAX_BYTES,
+            )?;
+            out.var_bytes(
+                "framing_profile.reassembler.config",
+                &reassembler.config_bytes,
+                FRAMING_REASSEMBLER_CONFIG_MAX_BYTES,
+            )?;
+        }
         Ok(out.finish())
     }
 

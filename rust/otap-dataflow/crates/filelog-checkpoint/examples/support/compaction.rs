@@ -48,6 +48,7 @@ impl Fixture {
             max_log_size_behavior: cp::MaxLogSizeBehavior::Split,
             max_multiline_lines: 100,
             force_flush_period_millis: 0,
+            reassembler: None,
         };
         let bounds = cp::CheckpointBounds::for_population(
             count,

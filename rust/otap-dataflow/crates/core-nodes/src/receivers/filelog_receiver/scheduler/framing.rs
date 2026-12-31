@@ -9,23 +9,40 @@ use crate::receivers::filelog_receiver::{
     framer::{LineConfig, LineError, LineFramer, LineStart, PartialCompletion},
     multiline::{MultilineConfig, MultilineError, MultilineFramer, RecordStart},
     multiline_pattern::{BoundaryMatcher, BoundaryPattern},
+    reassembly::{ReassemblerConfig, ReassemblyError},
 };
 
 #[derive(Clone, Debug)]
 pub(crate) enum FramingConfig {
     Line(LineConfig),
     Multiline(MultilineConfig, BoundaryPattern),
+    Reassembler(ReassemblerConfig),
 }
 
 impl FramingConfig {
-    fn history_bytes(&self) -> Result<usize, Fault> {
-        partial_state::history_bytes(self.lookahead_bytes()).ok_or(Fault::Configuration)
+    #[cfg(test)]
+    pub(crate) fn reassembler(
+        factory: Arc<dyn super::super::reassembly::FormatReassemblerFactory>,
+    ) -> Result<Self, Fault> {
+        ReassemblerConfig::new(factory)
+            .map(Self::Reassembler)
+            .map_err(|_| Fault::Configuration)
     }
 
-    fn lookahead_bytes(&self) -> usize {
+    fn history_bytes(&self) -> Result<usize, Fault> {
+        partial_state::history_bytes(self.lookahead_bytes()?).ok_or(Fault::Configuration)
+    }
+
+    fn lookahead_bytes(&self) -> Result<usize, Fault> {
         match self {
-            Self::Line(_) => 0,
-            Self::Multiline(c, _) => c.line.max_line_bytes,
+            Self::Line(_) => Ok(0),
+            // UTF-16 source uses at most two raw bytes per decoded line byte.
+            Self::Multiline(c, _) => c
+                .line
+                .max_line_bytes
+                .checked_mul(2)
+                .ok_or(Fault::Configuration),
+            Self::Reassembler(c) => Ok(c.lookahead_bytes),
         }
     }
 
@@ -33,8 +50,9 @@ impl FramingConfig {
         let payload = match self {
             Self::Line(c) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
             Self::Multiline(c, _) => c.payload_peak_bytes().map_err(|_| Fault::Configuration)?,
+            Self::Reassembler(c) => c.payload_peak_bytes,
         };
-        partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes())
+        partial_state::slot_bytes(payload, read_bytes, self.lookahead_bytes()?)
             .ok_or(Fault::Configuration)
     }
 
@@ -69,27 +87,13 @@ impl FramingConfig {
                 .map_err(|_| Fault::Configuration)?,
             ),
             Self::Multiline(c, pattern) => Framing::Multiline(
-                MultilineFramer::new(
-                    *c,
-                    pattern.clone(),
-                    match resume {
-                        cp::FramingResume::Clean if initial => RecordStart::NewStream,
-                        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
-                        cp::FramingResume::Continuation {
-                            record_start_offset,
-                            record_end_offset,
-                            next_fragment_index,
-                        } => RecordStart::Continuation {
-                            offset,
-                            continuation: super::super::multiline::RecordContinuation {
-                                record_start_offset,
-                                record_end_offset,
-                                next_fragment_index,
-                            },
-                        },
-                    },
-                )
-                .map_err(|_| Fault::Configuration)?,
+                MultilineFramer::new(*c, pattern.clone(), record_start(offset, initial, resume))
+                    .map_err(|_| Fault::Configuration)?,
+            ),
+            Self::Reassembler(c) => Framing::Reassembler(
+                c.factory
+                    .create(record_start(offset, initial, resume))
+                    .map_err(|_| Fault::Configuration)?,
             ),
         };
         let history_limit = self.history_bytes()?;
@@ -108,17 +112,40 @@ impl FramingConfig {
 
     pub(crate) fn matcher(&self) -> Option<BoundaryMatcher> {
         match self {
-            Self::Line(_) => None,
+            Self::Line(_) | Self::Reassembler(_) => None,
             Self::Multiline(_, p) => Some(p.matcher()),
         }
     }
 
     pub(crate) fn fails_on_decode_error(&self) -> bool {
-        let line = match self {
-            Self::Line(c) => c,
-            Self::Multiline(c, _) => &c.line,
-        };
-        line.encoding != Encoding::Raw && line.on_decode_error == OnDecodeError::Fail
+        match self {
+            Self::Line(c) => {
+                c.encoding != Encoding::Raw && c.on_decode_error == OnDecodeError::Fail
+            }
+            Self::Multiline(c, _) => {
+                c.line.encoding != Encoding::Raw && c.line.on_decode_error == OnDecodeError::Fail
+            }
+            Self::Reassembler(c) => c.can_fail_on_idle_completion,
+        }
+    }
+}
+
+fn record_start(offset: u64, initial: bool, resume: cp::FramingResume) -> RecordStart {
+    match resume {
+        cp::FramingResume::Clean if initial => RecordStart::NewStream,
+        cp::FramingResume::Clean => RecordStart::ResumeAt(offset),
+        cp::FramingResume::Continuation {
+            record_start_offset,
+            record_end_offset,
+            next_fragment_index,
+        } => RecordStart::Continuation {
+            offset,
+            continuation: super::super::multiline::RecordContinuation {
+                record_start_offset,
+                record_end_offset,
+                next_fragment_index,
+            },
+        },
     }
 }
 
@@ -128,6 +155,7 @@ pub(crate) use super::super::batch::Frame;
 pub(crate) enum FramingFailure {
     Line(LineError),
     Multiline(MultilineError),
+    Reassembler(ReassemblyError),
 }
 
 pub(crate) struct Step {
@@ -144,7 +172,11 @@ pub(crate) struct Completion {
 }
 
 impl Partial {
-    pub(crate) fn next(&mut self, input: &[u8], matcher: &mut Option<BoundaryMatcher>) -> Step {
+    pub(crate) fn next(
+        &mut self,
+        input: &[u8],
+        matcher: &mut Option<BoundaryMatcher>,
+    ) -> Result<Step, Fault> {
         let step = match &mut self.framer {
             Framing::Line(f) => match f.scheduler_step(input) {
                 Ok(s) => Step {
@@ -176,7 +208,43 @@ impl Partial {
                     },
                 }
             }
+            Framing::Reassembler(f) => {
+                // Pass `self.history_end` so the reassembler validates source-offset
+                // continuity against the scheduler's own byte accounting.
+                match f.next(self.history_end, input) {
+                    Ok(s) => Step {
+                        consumed: s.consumed,
+                        advanced: s.advanced,
+                        frame: s.frame.map(Frame::Multiline),
+                        error: None,
+                    },
+                    Err(e) => Step {
+                        consumed: e.consumed,
+                        advanced: false,
+                        frame: None,
+                        error: Some(FramingFailure::Reassembler(e.error)),
+                    },
+                }
+            }
         };
+        // Reject out-of-bounds consumption or offset overflow before mutating
+        // partial state so pluggable reassemblers cannot panic slice indexing
+        // or desynchronize `history_end`.
+        if step.consumed > input.len() {
+            return Err(Fault::SourceContract);
+        }
+        // Returning `advanced == false` tells the scheduler to stop draining and
+        // read fresh bytes, overwriting any unconsumed buffer slice.
+        if step.error.is_none()
+            && !step.advanced
+            && (!input.is_empty() || step.consumed != 0 || step.frame.is_some())
+        {
+            return Err(Fault::SourceContract);
+        }
+        let next_history_end = self
+            .history_end
+            .checked_add(step.consumed as u64)
+            .ok_or(Fault::SourceContract)?;
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
         }
@@ -191,8 +259,8 @@ impl Partial {
             drop(self.history.drain(..excess));
             self.history.extend(tail);
         }
-        self.history_end += step.consumed as u64; // Decoder already checks this addition.
-        step
+        self.history_end = next_history_end;
+        Ok(step)
     }
 
     pub(crate) fn complete_partial(
@@ -227,6 +295,18 @@ impl Partial {
                     },
                 }
             }
+            Framing::Reassembler(f) => match f.complete_partial(reason) {
+                Ok(s) => Completion {
+                    frame: s.frame.map(Frame::Multiline),
+                    complete: s.complete,
+                    error: None,
+                },
+                Err(error) => Completion {
+                    frame: None,
+                    complete: true,
+                    error: Some(FramingFailure::Reassembler(error)),
+                },
+            },
         };
         if let Some(frame) = &step.frame {
             self.continuing = !frame.complete_record();
@@ -266,6 +346,7 @@ impl Partial {
             || match &self.framer {
                 Framing::Line(f) => f.pending_source_start().is_some(),
                 Framing::Multiline(f) => f.pending_source_start().is_some(),
+                Framing::Reassembler(f) => f.pending_source_start().is_some(),
             }
     }
 
@@ -280,6 +361,7 @@ impl Partial {
             + match &self.framer {
                 Framing::Line(f) => f.retained_capacity(),
                 Framing::Multiline(f) => f.retained_capacity(),
+                Framing::Reassembler(f) => f.retained_capacity(),
             }
     }
 }

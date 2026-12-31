@@ -265,16 +265,20 @@ impl<I: ReaderIo> Scheduler<I> {
         now: Instant,
     ) -> Result<Self, Fault> {
         let config = inputs.settings();
-        let framing = match inputs.grouping() {
-            Some(mode) => FramingConfig::Multiline(
-                super::multiline::MultilineConfig {
-                    line: inputs.line(),
-                    max_lines: config.framing.max_multiline_lines,
-                    mode,
-                },
-                inputs.boundary().ok_or(Fault::Configuration)?.clone(),
-            ),
-            None => FramingConfig::Line(inputs.line()),
+        let framing = if let Some(reassembler) = inputs.reassembler() {
+            FramingConfig::Reassembler(reassembler.clone())
+        } else {
+            match inputs.grouping() {
+                Some(mode) => FramingConfig::Multiline(
+                    super::multiline::MultilineConfig {
+                        line: inputs.line(),
+                        max_lines: config.framing.max_multiline_lines,
+                        mode,
+                    },
+                    inputs.boundary().ok_or(Fault::Configuration)?.clone(),
+                ),
+                None => FramingConfig::Line(inputs.line()),
+            }
         };
         let limits = Limits {
             readers: usize::try_from(config.limits.max_tracked_files)
@@ -1234,6 +1238,11 @@ impl<I: ReaderIo> Scheduler<I> {
             }
             if reader.idle_completing || !reader.needs_input {
                 let (frame, error, advanced, completed_idle) = if reader.idle_completing {
+                    if self.framing.fails_on_decode_error() && sink.flush() == Flow::Stop {
+                        // Resolve records buffered by a prior completion step or a peer
+                        // reader across a yield before the next step can fail.
+                        break Ok(Reason::Paused);
+                    }
                     turn.steps += 1;
                     let step = reader.partial.as_mut().expect("slot").complete_partial(
                         super::framer::PartialCompletion::Idle,
@@ -1255,7 +1264,7 @@ impl<I: ReaderIo> Scheduler<I> {
                         .partial
                         .as_mut()
                         .expect("slot")
-                        .next(input, &mut self.matcher);
+                        .next(input, &mut self.matcher)?;
                     turn.steps += step.consumed.div_ceil(BYTES_PER_STEP).max(1);
                     cursor += step.consumed;
                     (step.frame, step.error, step.advanced, false)
@@ -1351,6 +1360,10 @@ impl<I: ReaderIo> Scheduler<I> {
                 }
                 if advanced {
                     continue;
+                }
+                let buffered_len = if fresh { fresh_len } else { owned.len() };
+                if cursor < buffered_len {
+                    break Err(Fault::SourceContract);
                 }
                 reader.needs_input = true;
             }
@@ -1557,7 +1570,9 @@ pub fn allocation_test_reader() -> impl FnMut(&[u8]) -> super::framer::LineFrame
     move |input| {
         let mut rest = input;
         loop {
-            let step = partial.next(rest, &mut None);
+            let step = partial
+                .next(rest, &mut None)
+                .expect("valid standalone allocation-test step");
             assert!(step.advanced && step.error.is_none());
             rest = &rest[step.consumed..];
             if let Some(Frame::Line(frame)) = step.frame {

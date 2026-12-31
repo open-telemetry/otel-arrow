@@ -13,6 +13,9 @@ pub mod framer;
 pub mod metadata;
 pub mod multiline;
 pub mod multiline_pattern;
+// Internal format-level reassembly boundary; kept crate-private until Task 34 alignment lands.
+#[allow(dead_code)]
+pub(crate) mod reassembly;
 
 // Worker lifecycle and transport, independent of receiver registration.
 #[allow(dead_code)]
