@@ -19,7 +19,6 @@ use arrow::array::{
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema, UInt16Type, UInt32Type};
-use arrow::error::ArrowError;
 
 use crate::OtapArrowRecords;
 use crate::arrays::{
@@ -297,9 +296,11 @@ impl<'a> NumberPointSelection<'a> {
             let (lo, hi) = mix_series_hash(metric_hash, dp_hash);
             bytes[0..8].copy_from_slice(&lo.to_le_bytes());
             bytes[8..16].copy_from_slice(&hi.to_le_bytes());
-            builder
-                .append_value(bytes)
-                .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+            builder.append_value(bytes).map_err(|source| {
+                PdataError::UnexpectedRecordBatchState {
+                    reason: format!("failed to append 16-byte series hash: {source}"),
+                }
+            })?;
         }
 
         Ok(builder.finish())
@@ -492,23 +493,23 @@ fn validate_selection_masks(
         metric_mask,
     ) && m.len() != metrics_rb.num_rows()
     {
-        return Err(PdataError::ColumnLengthMismatch {
-            source: ArrowError::InvalidArgumentError(format!(
+        return Err(PdataError::Format {
+            error: format!(
                 "metric_mask length {} does not match UnivariateMetrics rows {}",
                 m.len(),
                 metrics_rb.num_rows()
-            )),
+            ),
         });
     }
     if let (Some(dp_rb), Some(m)) = (records.get(ArrowPayloadType::NumberDataPoints), dp_mask)
         && m.len() != dp_rb.num_rows()
     {
-        return Err(PdataError::ColumnLengthMismatch {
-            source: ArrowError::InvalidArgumentError(format!(
+        return Err(PdataError::Format {
+            error: format!(
                 "dp_mask length {} does not match NumberDataPoints rows {}",
                 m.len(),
                 dp_rb.num_rows()
-            )),
+            ),
         });
     }
     Ok(())
@@ -937,8 +938,11 @@ pub fn mutate_number_points(
     }
 
     let new_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
-    let new_dp_rb = RecordBatch::try_new(new_schema, cols)
-        .map_err(|source| PdataError::ColumnLengthMismatch { source })?;
+    let new_dp_rb = RecordBatch::try_new(new_schema, cols).map_err(|source| {
+        PdataError::UnexpectedRecordBatchState {
+            reason: format!("failed to construct mutated NumberDataPoints batch: {source}"),
+        }
+    })?;
     records.set(ArrowPayloadType::NumberDataPoints, new_dp_rb)?;
 
     if any_dropped {
