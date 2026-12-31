@@ -103,6 +103,12 @@ struct Inventory {
     events: BTreeMap<String, EventDefinition>,
     #[serde(skip)]
     attribute_enums: BTreeMap<String, BTreeMap<String, AttributeType>>,
+    /// `AttributeGroupEnum` type name -> rendered keys and their value enum type names.
+    #[serde(skip)]
+    attribute_groups: BTreeMap<String, Vec<(String, String)>>,
+    /// `AttributeGroupEnum` type name -> package that declares it.
+    #[serde(skip)]
+    attribute_group_packages: BTreeMap<String, String>,
     #[serde(skip)]
     constants: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip)]
@@ -418,7 +424,10 @@ impl Inventory {
 
     fn scan_type_item(&mut self, item: &Item, package: &str) -> Result<()> {
         match item {
-            Item::Enum(item_enum) => self.scan_attribute_enum(item_enum, package),
+            Item::Enum(item_enum) => {
+                self.scan_attribute_enum(item_enum, package)?;
+                self.scan_attribute_group_enum(item_enum, package)
+            }
             Item::Impl(item_impl) => self.scan_attribute_enum_impl(item_impl, package),
             _ => Ok(()),
         }
@@ -458,6 +467,33 @@ impl Inventory {
             });
         }
         self.insert_attribute_enum(package, item.ident.to_string(), members)
+    }
+
+    fn scan_attribute_group_enum(&mut self, item: &ItemEnum, package: &str) -> Result<()> {
+        if !derives_trait(&item.attrs, "AttributeGroupEnum")? {
+            return Ok(());
+        }
+        let attr = find_attr(&item.attrs, "attribute_group").ok_or_else(|| {
+            anyhow!(
+                "AttributeGroupEnum {} requires #[attribute_group(...)]",
+                item.ident
+            )
+        })?;
+        let keys = parse_attribute_group(attr)?
+            .into_iter()
+            .map(|(key, value_type)| Ok((key, type_name(&value_type)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let rust_type = item.ident.to_string();
+        if let Some(previous) = self.attribute_groups.get(&rust_type)
+            && *previous != keys
+        {
+            bail!("AttributeGroupEnum {rust_type} is declared with conflicting keys");
+        }
+        let _ = self
+            .attribute_group_packages
+            .insert(rust_type.clone(), package.to_owned());
+        let _ = self.attribute_groups.insert(rust_type, keys);
+        Ok(())
     }
 
     fn scan_attribute_enum_impl(&mut self, item: &ItemImpl, package: &str) -> Result<()> {
@@ -512,13 +548,18 @@ impl Inventory {
     }
 
     fn resolve_attribute_type(&self, package: &str, ty: &Type) -> AttributeType {
+        let ty = option_inner_type(ty).unwrap_or(ty);
         if let Some(primitive) = primitive_attribute_type(ty) {
             return AttributeType::Primitive(primitive.to_owned());
         }
         let Ok(rust_type) = type_name(ty) else {
             return AttributeType::any();
         };
-        let Some(definitions) = self.attribute_enums.get(&rust_type) else {
+        self.resolve_attribute_type_name(package, &rust_type)
+    }
+
+    fn resolve_attribute_type_name(&self, package: &str, rust_type: &str) -> AttributeType {
+        let Some(definitions) = self.attribute_enums.get(rust_type) else {
             return AttributeType::any();
         };
         if let Some(definition) = definitions.get(package) {
@@ -719,11 +760,30 @@ impl Inventory {
                 definition.composes.push(type_name(&field.ty)?);
                 continue;
             }
+            let field_guards = combined_guards(guards, &field.attrs)?;
+            if find_attr(&field.attrs, "flatten").is_some() {
+                let group_type = type_name(&field.ty)?;
+                let keys = self.attribute_groups.get(&group_type).ok_or_else(|| {
+                    anyhow!(
+                        "attribute_set {} flattens {group_type}, which does not derive AttributeGroupEnum",
+                        item.ident
+                    )
+                })?;
+                for (key, value_type) in keys {
+                    definition.fields.push(AttributeFieldDefinition {
+                        key: key.clone(),
+                        brief: doc_brief(&field.attrs),
+                        r#type: self.resolve_attribute_type_name(source, value_type),
+                        rust_field: ident.clone(),
+                        availability: guard_string(&field_guards),
+                    });
+                }
+                continue;
+            }
             let key = find_attr(&field.attrs, "attribute_key")
                 .map(parse_attribute_key)
                 .transpose()?
                 .unwrap_or_else(|| ident.replace('_', "."));
-            let field_guards = combined_guards(guards, &field.attrs)?;
             definition.fields.push(AttributeFieldDefinition {
                 key,
                 brief: doc_brief(&field.attrs),
@@ -1214,6 +1274,43 @@ fn parse_attribute_key(attr: &Attribute) -> Result<String> {
     parse_string_name_value_attr(attr, "attribute_key")
 }
 
+/// Returns `T` for `Option<T>`.
+fn option_inner_type(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Option" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    match args.args.first() {
+        Some(syn::GenericArgument::Type(inner)) if args.args.len() == 1 => Some(inner),
+        _ => None,
+    }
+}
+
+/// Parses an enum's `#[attribute_group(key = EnumType, ...)]` into wire keys and value types.
+fn parse_attribute_group(attr: &Attribute) -> Result<Vec<(String, Type)>> {
+    let mut entries = Vec::new();
+    attr.parse_nested_meta(|meta| {
+        let key = meta
+            .path
+            .get_ident()
+            .ok_or_else(|| meta.error("attribute_group keys must be identifiers"))?
+            .to_string()
+            .replace('_', ".");
+        entries.push((key, meta.value()?.parse()?));
+        Ok(())
+    })?;
+    if entries.is_empty() {
+        bail!("attribute_group requires at least one `key = Enum` entry");
+    }
+    Ok(entries)
+}
+
 fn parse_attribute_value(attr: &Attribute) -> Result<String> {
     parse_string_name_value_attr(attr, "attribute_value")
 }
@@ -1314,9 +1411,14 @@ fn string_array(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+// A leading underscore marks a reserved value such as semconv's `_OTHER`, and
+// keeps its id distinct from an ordinary `other` value on the same key.
 fn enum_member_id(value: &str) -> String {
     let mut id = String::with_capacity(value.len());
-    let mut previous_was_separator = false;
+    if value.starts_with('_') {
+        id.push('_');
+    }
+    let mut previous_was_separator = true;
     for character in value.chars() {
         if character.is_ascii_alphanumeric() {
             id.push(character.to_ascii_lowercase());
@@ -1326,10 +1428,10 @@ fn enum_member_id(value: &str) -> String {
             previous_was_separator = true;
         }
     }
-    while id.ends_with('_') {
+    while id.len() > 1 && id.ends_with('_') {
         id.pop();
     }
-    if id.is_empty() {
+    if id.is_empty() || id == "_" {
         "value".to_owned()
     } else {
         id
@@ -2179,8 +2281,30 @@ struct RegistryAttributeRef {
     r#ref: String,
     #[serde(default)]
     annotations: RegistryAnnotations,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requirement_level_name")]
     requirement_level: Option<String>,
+}
+
+// Weaver writes conditional levels as a one-entry map from the level name to
+// its condition text. Checks compare only the level name.
+fn requirement_level_name<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Level {
+        Name(String),
+        Conditional(BTreeMap<String, String>),
+    }
+    match Option::<Level>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Level::Name(name)) => Ok(Some(name)),
+        Some(Level::Conditional(levels)) if levels.len() == 1 => Ok(levels.into_keys().next()),
+        Some(Level::Conditional(_)) => Err(serde::de::Error::custom(
+            "requirement_level map must contain exactly one level",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3043,7 +3167,45 @@ fn expected_attributes(inventory: &Inventory) -> BTreeMap<String, AttributeType>
                 .or_insert(observation);
         }
     }
+    apply_attribute_group_briefs(inventory, &mut expected);
     expected
+}
+
+/// Uses the value-enum briefs of attribute groups for the keys they render.
+///
+/// An `AttributeGroupEnum` defines a shared contract (for example the
+/// cross-node `error.type` taxonomy). Node-specific enums may declare the
+/// same value on that key with narrower wording; without this step the
+/// merged registry member would keep whichever brief sorts first.
+fn apply_attribute_group_briefs(
+    inventory: &Inventory,
+    attributes: &mut BTreeMap<String, AttributeType>,
+) {
+    for (group, keys) in &inventory.attribute_groups {
+        let package = inventory
+            .attribute_group_packages
+            .get(group)
+            .map_or("", String::as_str);
+        for (key, value_type) in keys {
+            let AttributeType::Enum { members: shared } =
+                inventory.resolve_attribute_type_name(package, value_type)
+            else {
+                continue;
+            };
+            let Some(AttributeType::Enum { members }) = attributes.get_mut(key) else {
+                continue;
+            };
+            for member in members.iter_mut() {
+                if let Some(brief) = shared
+                    .iter()
+                    .find(|shared| shared.value == member.value)
+                    .and_then(|shared| shared.brief.as_ref())
+                {
+                    member.brief = Some(brief.clone());
+                }
+            }
+        }
+    }
 }
 
 fn merge_attribute_type(
@@ -3988,6 +4150,153 @@ mod tests {
                     brief: Some("Transport failed.".to_owned()),
                     stability: "development".to_owned(),
                 },
+            ]
+        );
+    }
+
+    /// Scenario: a measurement attribute set flattens a derived attribute group rendering `outcome` and an optional reserved `error.type`, next to an optional enum field.
+    /// Guarantees: the inventory expands the group into one attribute per key typed by its value enum, types `Option<Enum>` fields by their enum, and `_OTHER` keeps an id distinct from `other`.
+    #[test]
+    fn flattened_attribute_groups_expand_to_each_key() {
+        let mut inventory = Inventory::default();
+        for item in [
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum Outcome { Success }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum ErrorType {
+                    #[attribute_value = "_OTHER"]
+                    Fallback,
+                    Other,
+                }
+            },
+        ] {
+            inventory.scan_attribute_enum(&item, "pkg").unwrap();
+        }
+        let group: ItemEnum = syn::parse_quote! {
+            #[derive(AttributeGroupEnum)]
+            #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+            enum OutcomeStatus {
+                #[attributes(outcome = "success")]
+                Success,
+            }
+        };
+        inventory.scan_attribute_group_enum(&group, "pkg").unwrap();
+        let item: ItemStruct = syn::parse_quote! {
+            #[attribute_set(item, measurement)]
+            struct StatusAttributes {
+                #[flatten]
+                status: OutcomeStatus,
+                outcome_hint: Option<Outcome>,
+            }
+        };
+        inventory
+            .scan_attribute_set(&item, "pkg", "pkg", &[])
+            .unwrap();
+
+        let set = inventory.attribute_sets.values().next().unwrap();
+        let fields = set
+            .fields
+            .iter()
+            .map(|field| (field.key.as_str(), &field.r#type))
+            .collect::<Vec<_>>();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].0, "outcome");
+        assert_eq!(fields[1].0, "error.type");
+        assert_eq!(fields[2].0, "outcome.hint");
+        assert!(matches!(fields[2].1, AttributeType::Enum { .. }));
+        let AttributeType::Enum { members } = fields[1].1 else {
+            panic!("error.type must resolve to its value enum");
+        };
+        let ids = members
+            .iter()
+            .map(|member| (member.id.as_str(), member.value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [("_other", "_OTHER"), ("other", "other")]);
+    }
+
+    /// Scenario: a node-specific enum and the shared value enum of an attribute group both declare `timeout` on `error.type`, the node enum's brief sorts first, and another package declares an unrelated enum with the same name as the shared one.
+    /// Guarantees: the expected registry type uses the brief from the group's own package's value enum for shared values and keeps node-only values and their briefs.
+    #[test]
+    fn attribute_group_value_briefs_take_precedence() {
+        let mut inventory = Inventory::default();
+        for item in [
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum Outcome { Failure }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum ErrorType {
+                    /// The operation exceeded its deadline.
+                    Timeout,
+                }
+            },
+            syn::parse_quote! {
+                #[derive(AttributeEnum)]
+                enum NodeErrorType {
+                    /// A broker request deadline expired.
+                    Timeout,
+                    /// The broker queue was full.
+                    QueueFull,
+                }
+            },
+        ] {
+            inventory.scan_attribute_enum(&item, "pkg").unwrap();
+        }
+        let unrelated: ItemEnum = syn::parse_quote! {
+            #[derive(AttributeEnum)]
+            enum ErrorType {
+                /// An unrelated processor error.
+                Timeout,
+            }
+        };
+        inventory.scan_attribute_enum(&unrelated, "other").unwrap();
+        let group: ItemEnum = syn::parse_quote! {
+            #[derive(AttributeGroupEnum)]
+            #[attribute_group(outcome = Outcome, error_type = ErrorType)]
+            enum OutcomeStatus {
+                #[attributes(outcome = "failure", error_type = "timeout")]
+                Timeout,
+            }
+        };
+        inventory.scan_attribute_group_enum(&group, "pkg").unwrap();
+        for item in [
+            syn::parse_quote! {
+                #[attribute_set(item, measurement)]
+                struct SharedAttributes {
+                    #[flatten]
+                    status: OutcomeStatus,
+                }
+            },
+            syn::parse_quote! {
+                #[attribute_set(item, measurement)]
+                struct NodeAttributes {
+                    #[attribute_key = "error.type"]
+                    error_type: NodeErrorType,
+                }
+            },
+        ] {
+            let item: ItemStruct = item;
+            inventory
+                .scan_attribute_set(&item, "pkg", "pkg", &[])
+                .unwrap();
+        }
+
+        let AttributeType::Enum { members } = &expected_attributes(&inventory)["error.type"] else {
+            panic!("error.type must stay an enum");
+        };
+        let briefs = members
+            .iter()
+            .map(|member| (member.value.as_str(), member.brief.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            briefs,
+            [
+                ("queue_full", Some("The broker queue was full.")),
+                ("timeout", Some("The operation exceeded its deadline.")),
             ]
         );
     }

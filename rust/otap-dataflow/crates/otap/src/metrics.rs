@@ -18,12 +18,13 @@ use otel_arrow_dfe_config::policy::DistributionTier;
 use otel_arrow_dfe_engine::Interests;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_telemetry::common_attributes::{
-    Outcome, OutcomeAttributes, SignalAttributes, SignalOutcomeAttributes,
+    ErrorType, ErrorTypeAttributes, OptionalSignalStatusAttributes, OutcomeStatus,
+    SignalAttributes, SignalOutcomeAttributes, SignalStatusAttributes, StatusAttributes,
 };
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, HistogramDetailed, HistogramNormal, Mmsc};
 use otel_arrow_dfe_telemetry::metrics::MetricSetRegistrar;
-use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSet, MetricSetSnapshot};
+use otel_arrow_dfe_telemetry::metrics::{MeasurementMetricSet, MetricSetSnapshot};
 use otel_arrow_dfe_telemetry::reporter::{MetricsReporter, ReportOutcome};
 use otel_arrow_dfe_telemetry_macros::metric_set;
 use std::cell::{Cell, RefCell};
@@ -36,7 +37,7 @@ use tokio::time::Instant as TokioInstant;
 ///
 /// One scrape or bounded query page is one attempt, independent of result rows,
 /// signal classification, and emitted PData. Skipped opportunities are not attempts.
-#[metric_set(name = "receiver.pulled", measurement_attributes = OutcomeAttributes)]
+#[metric_set(name = "receiver.pulled", measurement_attributes = StatusAttributes)]
 #[derive(Debug, Default, Clone)]
 pub struct ReceiverPulledMetrics {
     /// Number of accepted collection attempts reaching a terminal local outcome.
@@ -164,17 +165,17 @@ struct PullAttemptState {
 }
 
 impl PullAttemptState {
-    fn finish(&self, outcome: Outcome) {
+    fn finish(&self, status: OutcomeStatus) {
         if self.finished.replace(true) {
             return;
         }
         let duration = self.started.map(|started| started.elapsed());
         let mut metrics = self.metrics.borrow_mut();
         if let Some(attempts) = &mut metrics.attempts {
-            attempts.with(OutcomeAttributes { outcome }).attempts.inc();
+            attempts.with(StatusAttributes { status }).attempts.inc();
         }
         if let (Some(elapsed), Some(duration)) = (duration, &mut metrics.duration) {
-            duration.record(elapsed);
+            duration.record(elapsed, status.error_type());
         }
     }
 }
@@ -188,28 +189,63 @@ impl PullAttemptState {
 pub struct ReceiverPullAttempt(Option<Rc<PullAttemptState>>);
 
 impl ReceiverPullAttempt {
-    /// Runs async collection, recording success on `Ok` and failure on `Err` or drop.
+    /// Runs async collection and finishes the attempt from its result.
+    ///
+    /// `Ok(value)` records success. Return errors through [`Self::error`] to
+    /// record their shared error type; a plain error converted with `?` or
+    /// `.into()` records failure without an error type, as does dropping the
+    /// pending future.
     ///
     /// The closure may obtain an attempt-specific cancellation handle to end
     /// accounting before cleanup. It still owns suppressing abandoned output.
-    /// Use [`Self::success`] directly for externally driven collection.
+    /// Use [`Self::success`] or [`Self::fail`] directly for externally driven
+    /// collection.
     pub async fn run<T, E>(
         self,
-        work: impl AsyncFnOnce(&ReceiverPullAttempt) -> Result<T, E>,
+        work: impl AsyncFnOnce(&ReceiverPullAttempt) -> Result<T, ErrorWithOutcome<E>>,
     ) -> Result<T, E> {
-        let result = work(&self).await;
-        if result.is_ok() {
-            self.success();
+        match work(&self).await {
+            Ok(value) => {
+                self.finish(OutcomeStatus::Success);
+                Ok(value)
+            }
+            Err(ErrorWithOutcome { status, error, .. }) => {
+                self.finish(status);
+                Err(error)
+            }
         }
-        result
+    }
+
+    /// Classifies an error from the [`Self::run`] closure with a shared error type.
+    ///
+    /// The outcome follows [`ErrorType::outcome`]. Pass the returned error
+    /// directly to `Err`.
+    pub fn error<E>(&self, error_type: ErrorType, error: E) -> ErrorWithOutcome<E> {
+        ErrorWithOutcome {
+            signal: None,
+            status: OutcomeStatus::from(error_type),
+            error,
+        }
     }
 
     /// Records successful collection, including valid empty or permitted partial results.
     ///
     /// Does nothing if this attempt already failed through its cancellation handle.
     pub fn success(self) {
+        self.finish(OutcomeStatus::Success);
+    }
+
+    /// Records failed or refused collection with a shared error type.
+    ///
+    /// The outcome follows the error type. Dropping an unfinished attempt
+    /// still records failure without an error type.
+    pub fn fail(self, error_type: ErrorType) {
+        self.finish(OutcomeStatus::from(error_type));
+    }
+
+    fn finish(&self, status: OutcomeStatus) {
         if let Some(state) = &self.0 {
-            state.finish(Outcome::Success);
+            state.finish(status);
         }
     }
 
@@ -223,7 +259,7 @@ impl ReceiverPullAttempt {
 impl Drop for ReceiverPullAttempt {
     fn drop(&mut self) {
         if let Some(state) = &self.0 {
-            state.finish(Outcome::Failure);
+            state.finish(OutcomeStatus::UnclassifiedFailure);
         }
     }
 }
@@ -243,35 +279,45 @@ impl ReceiverPullCancellation {
     /// Ends accounting before cleanup; repeated cancellation and late results are ignored.
     pub fn cancel(&self) {
         if let Some(state) = &self.0 {
-            state.finish(Outcome::Failure);
+            state.finish(OutcomeStatus::UnclassifiedFailure);
+        }
+    }
+
+    /// Ends accounting with a shared error type, such as
+    /// [`ErrorType::Timeout`].
+    ///
+    /// Repeated cancellation and late results are ignored.
+    pub fn cancel_with(&self, error_type: ErrorType) {
+        if let Some(state) = &self.0 {
+            state.finish(OutcomeStatus::from(error_type));
         }
     }
 }
 
-/// Receiver-local handling of classified messages received at the external boundary.
+/// Receiver-local handling of messages received at the external boundary.
 #[metric_set(
     name = "receiver.received",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = OptionalSignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ReceiverReceivedMetrics {
-    /// Number of classified external messages whose receiver-local handling terminated.
+    /// Number of external messages whose receiver-local handling terminated.
     #[metric(unit = "{message}")]
     messages: Counter<u64>,
 }
 
 impl ReceiverReceivedMetrics {
-    /// Records one classified external message when receiver-local handling terminates.
+    /// Records one external message when receiver-local handling terminates.
     #[inline]
     pub fn record(&mut self) {
         self.messages.inc();
     }
 }
 
-/// Optional payload-size accounting for classified receiver messages.
+/// Optional payload-size accounting for received messages.
 #[metric_set(
     name = "receiver.received",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = OptionalSignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ReceiverReceivedPayloadMetrics {
@@ -289,7 +335,10 @@ impl ReceiverReceivedPayloadMetrics {
 }
 
 /// Basic receiver-local processing duration, independent of signal and outcome.
-#[metric_set(name = "receiver.processing")]
+#[metric_set(
+    name = "receiver.processing",
+    measurement_attributes = ErrorTypeAttributes
+)]
 #[derive(Debug, Default, Clone)]
 pub struct ReceiverProcessingBasicMetrics {
     /// Node-defined receiver-local processing time.
@@ -298,7 +347,10 @@ pub struct ReceiverProcessingBasicMetrics {
 }
 
 /// Normal-resolution receiver-local processing duration.
-#[metric_set(name = "receiver.processing")]
+#[metric_set(
+    name = "receiver.processing",
+    measurement_attributes = ErrorTypeAttributes
+)]
 #[derive(Debug, Default, Clone)]
 pub struct ReceiverProcessingNormalMetrics {
     /// Node-defined receiver-local processing time.
@@ -311,7 +363,10 @@ pub struct ReceiverProcessingNormalMetrics {
 }
 
 /// Detailed-resolution receiver-local processing duration.
-#[metric_set(name = "receiver.processing")]
+#[metric_set(
+    name = "receiver.processing",
+    measurement_attributes = ErrorTypeAttributes
+)]
 #[derive(Debug, Default, Clone)]
 pub struct ReceiverProcessingDetailedMetrics {
     /// Node-defined receiver-local processing time.
@@ -323,28 +378,16 @@ pub struct ReceiverProcessingDetailedMetrics {
 ///
 /// Callers gate registration and clock reads with `NODE_LOCAL_DURATION` and
 /// document their operation boundary. One operation records one duration,
-/// regardless of its signal classification or terminal outcome.
+/// regardless of its signal classification or terminal outcome. Classified
+/// failures and refusals add `error.type`.
+#[derive(Debug)]
 pub enum ReceiverProcessingMetricSet {
     /// Basic min/max/sum/count aggregation.
-    Basic(MetricSet<ReceiverProcessingBasicMetrics>),
+    Basic(MeasurementMetricSet<ReceiverProcessingBasicMetrics>),
     /// Normal-resolution exponential histogram aggregation.
-    Normal(MetricSet<ReceiverProcessingNormalMetrics>),
+    Normal(MeasurementMetricSet<ReceiverProcessingNormalMetrics>),
     /// Detailed-resolution exponential histogram aggregation.
-    Detailed(MetricSet<ReceiverProcessingDetailedMetrics>),
-}
-
-impl std::fmt::Debug for ReceiverProcessingMetricSet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (tier, key) = match self {
-            Self::Basic(metrics) => ("basic", metrics.metrics_key()),
-            Self::Normal(metrics) => ("normal", metrics.metrics_key()),
-            Self::Detailed(metrics) => ("detailed", metrics.metrics_key()),
-        };
-        f.debug_struct("ReceiverProcessingMetricSet")
-            .field("tier", &tier)
-            .field("metrics_key", &key)
-            .finish()
-    }
+    Detailed(MeasurementMetricSet<ReceiverProcessingDetailedMetrics>),
 }
 
 impl ReceiverProcessingMetricSet {
@@ -365,12 +408,15 @@ impl ReceiverProcessingMetricSet {
     }
 
     /// Records one locally completed operation, including failure or cancellation.
-    pub fn record(&mut self, duration: Duration) {
+    ///
+    /// Pass the error type of a classified failure or refusal, or `None` otherwise.
+    pub fn record(&mut self, duration: Duration, error_type: Option<ErrorType>) {
         let value = duration.as_secs_f64();
+        let attributes = ErrorTypeAttributes { error_type };
         match self {
-            Self::Basic(metrics) => metrics.duration.record(value),
-            Self::Normal(metrics) => metrics.duration.record(value),
-            Self::Detailed(metrics) => metrics.duration.record(value),
+            Self::Basic(metrics) => metrics.with(attributes).duration.record(value),
+            Self::Normal(metrics) => metrics.with(attributes).duration.record(value),
+            Self::Detailed(metrics) => metrics.with(attributes).duration.record(value),
         }
     }
 
@@ -385,9 +431,9 @@ impl ReceiverProcessingMetricSet {
         reporter: &mut MetricsReporter,
     ) -> Result<ReportOutcome, TelemetryError> {
         match self {
-            Self::Basic(metrics) => reporter.report_with_outcome(metrics),
-            Self::Normal(metrics) => reporter.report_with_outcome(metrics),
-            Self::Detailed(metrics) => reporter.report_with_outcome(metrics),
+            Self::Basic(metrics) => reporter.report_measurement_with_outcome(metrics),
+            Self::Normal(metrics) => reporter.report_measurement_with_outcome(metrics),
+            Self::Detailed(metrics) => reporter.report_measurement_with_outcome(metrics),
         }
     }
 
@@ -395,10 +441,9 @@ impl ReceiverProcessingMetricSet {
     #[must_use]
     pub fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
         match self {
-            Self::Basic(metrics) if !metrics.is_empty() => metrics.terminal_snapshots(),
-            Self::Normal(metrics) if !metrics.is_empty() => metrics.terminal_snapshots(),
-            Self::Detailed(metrics) if !metrics.is_empty() => metrics.terminal_snapshots(),
-            _ => Vec::new(),
+            Self::Basic(metrics) => metrics.terminal_snapshots(),
+            Self::Normal(metrics) => metrics.terminal_snapshots(),
+            Self::Detailed(metrics) => metrics.terminal_snapshots(),
         }
     }
 }
@@ -415,11 +460,14 @@ pub struct ReceiverProcessing {
     accepts_payload_size: bool,
 }
 
-/// Operation error paired with the outcome and optional receiver signal it represents.
+/// Operation error paired with its terminal status and optional receiver signal.
+///
+/// The status carries the outcome and, for errors classified with a
+/// [`ErrorType`], the shared `error.type`.
 #[derive(Debug)]
 pub struct ErrorWithOutcome<E> {
     signal: Option<SignalType>,
-    outcome: Outcome,
+    status: OutcomeStatus,
     error: E,
 }
 
@@ -427,7 +475,7 @@ impl<E> From<E> for ErrorWithOutcome<E> {
     fn from(error: E) -> Self {
         Self {
             signal: None,
-            outcome: Outcome::Failure,
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
@@ -438,7 +486,7 @@ impl<E> From<E> for ErrorWithOutcome<E> {
 #[must_use = "completed receiver processing must be recorded"]
 pub struct CompletedReceiverProcessing<T, E> {
     signal: Option<SignalType>,
-    outcome: Outcome,
+    status: OutcomeStatus,
     duration: Option<Duration>,
     payload_size: Option<u64>,
     result: Result<T, E>,
@@ -447,31 +495,25 @@ pub struct CompletedReceiverProcessing<T, E> {
 /// Shared receiver metrics with node-interest-gated processing duration.
 #[derive(Debug)]
 pub struct ReceiverMetrics {
-    received: MeasurementMetricSet<ReceiverReceivedMetrics>,
-    payload: MeasurementMetricSet<ReceiverReceivedPayloadMetrics>,
+    received: Option<MeasurementMetricSet<ReceiverReceivedMetrics>>,
+    payload: Option<MeasurementMetricSet<ReceiverReceivedPayloadMetrics>>,
     processing: Option<ReceiverProcessingMetricSet>,
     interests: Interests,
 }
 
 impl ReceiverMetrics {
-    /// Registers the shared receiver metric sets.
+    /// Registers only the shared receiver metric sets enabled by node policy.
     #[must_use]
     pub fn register(pipeline_ctx: &PipelineContext) -> Self {
-        let interests = pipeline_ctx.node_interests();
-        Self {
-            received: ReceiverReceivedMetrics::register(pipeline_ctx),
-            payload: ReceiverReceivedPayloadMetrics::register(pipeline_ctx),
-            processing: interests.contains(Interests::NODE_LOCAL_DURATION).then(|| {
-                ReceiverProcessingMetricSet::register(
-                    pipeline_ctx,
-                    pipeline_ctx.node_duration_distribution(),
-                )
-            }),
-            interests,
-        }
+        Self::register_with_distribution(
+            pipeline_ctx,
+            pipeline_ctx.node_interests(),
+            pipeline_ctx.node_duration_distribution(),
+        )
     }
 
-    /// Registers the shared receiver metric sets with an entity-bound registrar and duration tier.
+    /// Registers only the shared receiver metric sets enabled by `interests`,
+    /// with an entity-bound registrar and duration tier.
     #[must_use]
     pub fn register_with_distribution(
         registrar: &impl MetricSetRegistrar,
@@ -479,8 +521,12 @@ impl ReceiverMetrics {
         duration_distribution: DistributionTier,
     ) -> Self {
         Self {
-            received: ReceiverReceivedMetrics::register(registrar),
-            payload: ReceiverReceivedPayloadMetrics::register(registrar),
+            received: interests
+                .contains(Interests::NODE_OUTPUT_METRICS)
+                .then(|| ReceiverReceivedMetrics::register(registrar)),
+            payload: interests
+                .contains(Interests::NODE_SIZE)
+                .then(|| ReceiverReceivedPayloadMetrics::register(registrar)),
             processing: interests
                 .contains(Interests::NODE_LOCAL_DURATION)
                 .then(|| ReceiverProcessingMetricSet::register(registrar, duration_distribution)),
@@ -508,28 +554,29 @@ impl ReceiverMetrics {
             self.processing
                 .as_mut()
                 .expect("duration collection requires a registered receiver duration metric")
-                .record(duration);
+                .record(duration, completed.status.error_type());
         }
-        let Some(signal) = completed.signal else {
-            return completed.result;
+        let attributes = OptionalSignalStatusAttributes {
+            signal: completed.signal,
+            status: completed.status,
         };
-        let attributes = SignalOutcomeAttributes {
-            signal,
-            outcome: completed.outcome,
-        };
-        if self.interests.contains(Interests::NODE_OUTPUT_METRICS) {
-            self.received.with(attributes).record();
+        if let Some(received) = &mut self.received {
+            received.with(attributes).record();
         }
-        if let Some(payload_size) = completed.payload_size {
-            self.payload.with(attributes).record(payload_size);
+        if let (Some(payload_size), Some(payload)) = (completed.payload_size, &mut self.payload) {
+            payload.with(attributes).record(payload_size);
         }
         completed.result
     }
 
     /// Reports every touched shared receiver metric bucket.
     pub fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
-        reporter.report_measurement(&mut self.received)?;
-        reporter.report_measurement(&mut self.payload)?;
+        if let Some(received) = &mut self.received {
+            reporter.report_measurement(received)?;
+        }
+        if let Some(payload) = &mut self.payload {
+            reporter.report_measurement(payload)?;
+        }
         if let Some(processing) = &mut self.processing {
             processing.report(reporter)?;
         }
@@ -539,8 +586,13 @@ impl ReceiverMetrics {
     /// Takes every touched shared receiver metric bucket for terminal handoff.
     #[must_use]
     pub fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
-        let mut snapshots = self.received.terminal_snapshots();
-        snapshots.extend(self.payload.terminal_snapshots());
+        let mut snapshots = Vec::new();
+        if let Some(received) = &mut self.received {
+            snapshots.extend(received.terminal_snapshots());
+        }
+        if let Some(payload) = &mut self.payload {
+            snapshots.extend(payload.terminal_snapshots());
+        }
         if let Some(processing) = &mut self.processing {
             snapshots.extend(processing.terminal_snapshots());
         }
@@ -550,21 +602,56 @@ impl ReceiverMetrics {
 
 impl ReceiverProcessing {
     /// Classifies and returns an error from the processing closure as failed.
+    ///
+    /// Records no `error.type`. Prefer [`Self::error`] when the failure maps
+    /// to a [`ErrorType`].
     pub fn failed<E>(&self, signal: SignalType, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: Some(signal),
-            outcome: Outcome::Failure,
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
 
     /// Classifies and returns an error from the processing closure as refused.
     ///
-    /// Pass the returned error directly to `Err`.
+    /// Records no `error.type`. Prefer [`Self::error`] when the refusal maps
+    /// to a [`ErrorType`]. Pass the returned error directly to `Err`.
     pub fn refused<E>(&self, signal: SignalType, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: Some(signal),
-            outcome: Outcome::Refused,
+            status: OutcomeStatus::UnclassifiedRefusal,
+            error,
+        }
+    }
+
+    /// Classifies an error from the processing closure with a shared error type.
+    ///
+    /// The outcome follows [`ErrorType::outcome`]. Pass the returned
+    /// error directly to `Err`.
+    pub fn error<E>(
+        &self,
+        signal: SignalType,
+        error_type: ErrorType,
+        error: E,
+    ) -> ErrorWithOutcome<E> {
+        ErrorWithOutcome {
+            signal: Some(signal),
+            status: OutcomeStatus::from(error_type),
+            error,
+        }
+    }
+
+    /// Classifies an error that occurred before signal classification.
+    ///
+    /// Records `receiver.received.*` without a `signal` attribute, plus enabled
+    /// processing duration. Use this, for example, when a request is refused
+    /// by admission or authentication, or cannot be decoded far enough to
+    /// identify its signal.
+    pub fn unclassified_error<E>(&self, error_type: ErrorType, error: E) -> ErrorWithOutcome<E> {
+        ErrorWithOutcome {
+            signal: None,
+            status: OutcomeStatus::from(error_type),
             error,
         }
     }
@@ -579,9 +666,9 @@ impl ReceiverProcessing {
     /// Runs receiver-local processing and captures its terminal result.
     ///
     /// `Ok((signal, value))` records success. Return errors through
-    /// [`Self::failed`] or [`Self::refused`] after signal classification.
-    /// An unclassified `Err(error)` still records enabled processing duration,
-    /// but emits no signal-attributed received counters.
+    /// [`Self::error`], [`Self::failed`], or [`Self::refused`] after signal
+    /// classification. Errors without a signal, from [`Self::unclassified_error`]
+    /// or a plain `Err(error)`, record `receiver.received.*` without `signal`.
     #[must_use = "the completed receiver processing observation must be recorded"]
     pub fn run<T, E>(
         mut self,
@@ -589,17 +676,17 @@ impl ReceiverProcessing {
     ) -> CompletedReceiverProcessing<T, E> {
         let started_at = self.measure_duration.then(Instant::now);
         let result = work(&mut self);
-        let (signal, outcome, result) = match result {
-            Ok((signal, value)) => (Some(signal), Outcome::Success, Ok(value)),
+        let (signal, status, result) = match result {
+            Ok((signal, value)) => (Some(signal), OutcomeStatus::Success, Ok(value)),
             Err(ErrorWithOutcome {
                 signal,
-                outcome,
+                status,
                 error,
-            }) => (signal, outcome, Err(error)),
+            }) => (signal, status, Err(error)),
         };
         CompletedReceiverProcessing {
             signal,
-            outcome,
+            status,
             duration: started_at.map(|started_at| started_at.elapsed()),
             payload_size: self.payload_size,
             result,
@@ -610,7 +697,7 @@ impl ReceiverProcessing {
 /// Individual node-local delivery attempts from an exporter.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedMetrics {
@@ -633,7 +720,7 @@ impl ExporterAttemptedMetrics {
 /// Optional duration accounting for individual exporter attempts.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedDurationBasicMetrics {
@@ -645,7 +732,7 @@ struct ExporterAttemptedDurationBasicMetrics {
 /// Normal-resolution duration accounting for individual exporter attempts.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedDurationNormalMetrics {
@@ -657,7 +744,7 @@ struct ExporterAttemptedDurationNormalMetrics {
 /// Detailed-resolution duration accounting for individual exporter attempts.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedDurationDetailedMetrics {
@@ -688,7 +775,7 @@ impl ExporterAttemptedDurationMetricSet {
         }
     }
 
-    fn record(&mut self, attributes: SignalOutcomeAttributes, duration: Duration) {
+    fn record(&mut self, attributes: SignalStatusAttributes, duration: Duration) {
         let value = duration.as_secs_f64();
         match self {
             Self::Basic(metrics) => metrics.with(attributes).duration.record(value),
@@ -717,7 +804,7 @@ impl ExporterAttemptedDurationMetricSet {
 /// Optional payload-size accounting for individual exporter attempts.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedPayloadMetrics {
@@ -737,7 +824,7 @@ impl ExporterAttemptedPayloadMetrics {
 /// Optional item accounting for individual exporter attempts.
 #[metric_set(
     name = "exporter.attempted",
-    measurement_attributes = SignalOutcomeAttributes
+    measurement_attributes = SignalStatusAttributes
 )]
 #[derive(Debug, Default, Clone)]
 struct ExporterAttemptedItemsMetrics {
@@ -775,7 +862,7 @@ pub struct ExporterAttempt {
 #[must_use = "completed exporter attempts must be recorded"]
 pub struct CompletedExporterAttempt<T, E> {
     signal: SignalType,
-    outcome: Outcome,
+    status: OutcomeStatus,
     duration: Option<Duration>,
     payload_size: Option<u64>,
     items: Option<u64>,
@@ -785,15 +872,15 @@ pub struct CompletedExporterAttempt<T, E> {
 /// Shared exporter attempt metrics with node-interest-gated optional measurements.
 #[derive(Debug)]
 pub struct ExporterMetrics {
-    attempted: MeasurementMetricSet<ExporterAttemptedMetrics>,
+    attempted: Option<MeasurementMetricSet<ExporterAttemptedMetrics>>,
     duration: Option<ExporterAttemptedDurationMetricSet>,
-    payload: MeasurementMetricSet<ExporterAttemptedPayloadMetrics>,
-    items: MeasurementMetricSet<ExporterAttemptedItemsMetrics>,
+    payload: Option<MeasurementMetricSet<ExporterAttemptedPayloadMetrics>>,
+    items: Option<MeasurementMetricSet<ExporterAttemptedItemsMetrics>>,
     interests: Interests,
 }
 
 impl ExporterMetrics {
-    /// Registers the shared exporter metric sets.
+    /// Registers only the shared exporter metric sets enabled by node policy.
     #[must_use]
     pub fn register(pipeline_ctx: &PipelineContext) -> Self {
         let interests = pipeline_ctx.node_interests();
@@ -804,7 +891,8 @@ impl ExporterMetrics {
         )
     }
 
-    /// Registers the shared exporter metric sets with an entity-bound registrar and duration tier.
+    /// Registers only the shared exporter metric sets enabled by `interests`,
+    /// with an entity-bound registrar and duration tier.
     #[must_use]
     pub fn register_with_distribution(
         registrar: &impl MetricSetRegistrar,
@@ -812,12 +900,18 @@ impl ExporterMetrics {
         duration_distribution: DistributionTier,
     ) -> Self {
         Self {
-            attempted: ExporterAttemptedMetrics::register(registrar),
+            attempted: interests
+                .contains(Interests::NODE_INPUT_METRICS)
+                .then(|| ExporterAttemptedMetrics::register(registrar)),
             duration: interests.contains(Interests::NODE_LOCAL_DURATION).then(|| {
                 ExporterAttemptedDurationMetricSet::register(registrar, duration_distribution)
             }),
-            payload: ExporterAttemptedPayloadMetrics::register(registrar),
-            items: ExporterAttemptedItemsMetrics::register(registrar),
+            payload: interests
+                .contains(Interests::NODE_SIZE)
+                .then(|| ExporterAttemptedPayloadMetrics::register(registrar)),
+            items: interests
+                .contains(Interests::NODE_ITEM_COUNTS)
+                .then(|| ExporterAttemptedItemsMetrics::register(registrar)),
             interests,
         }
     }
@@ -845,12 +939,12 @@ impl ExporterMetrics {
 
     /// Records one completed exporter attempt.
     pub fn record<T, E>(&mut self, completed: CompletedExporterAttempt<T, E>) -> Result<T, E> {
-        let attributes = SignalOutcomeAttributes {
+        let attributes = SignalStatusAttributes {
             signal: completed.signal,
-            outcome: completed.outcome,
+            status: completed.status,
         };
-        if self.interests.contains(Interests::NODE_INPUT_METRICS) {
-            self.attempted.with(attributes).record();
+        if let Some(attempted) = &mut self.attempted {
+            attempted.with(attributes).record();
         }
         if let Some(duration) = completed.duration {
             self.duration
@@ -858,56 +952,88 @@ impl ExporterMetrics {
                 .expect("duration collection requires a registered exporter duration metric")
                 .record(attributes, duration);
         }
-        if let Some(payload_size) = completed.payload_size {
-            self.payload.with(attributes).record(payload_size);
+        if let (Some(payload_size), Some(payload)) = (completed.payload_size, &mut self.payload) {
+            payload.with(attributes).record(payload_size);
         }
-        if let Some(items) = completed.items {
-            self.items.with(attributes).record(items);
+        if let (Some(item_count), Some(items)) = (completed.items, &mut self.items) {
+            items.with(attributes).record(item_count);
         }
         completed.result
     }
 
     /// Reports every touched shared exporter metric bucket.
     pub fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
-        reporter.report_measurement(&mut self.attempted)?;
+        if let Some(attempted) = &mut self.attempted {
+            reporter.report_measurement(attempted)?;
+        }
         if let Some(duration) = &mut self.duration {
             duration.report(reporter)?;
         }
-        reporter.report_measurement(&mut self.payload)?;
-        reporter.report_measurement(&mut self.items)
+        if let Some(payload) = &mut self.payload {
+            reporter.report_measurement(payload)?;
+        }
+        if let Some(items) = &mut self.items {
+            reporter.report_measurement(items)?;
+        }
+        Ok(())
     }
 
     /// Takes every touched shared exporter metric bucket for terminal handoff.
     #[must_use]
     pub fn terminal_snapshots(&mut self) -> Vec<MetricSetSnapshot> {
-        let mut snapshots = self.attempted.terminal_snapshots();
+        let mut snapshots = Vec::new();
+        if let Some(attempted) = &mut self.attempted {
+            snapshots.extend(attempted.terminal_snapshots());
+        }
         if let Some(duration) = &mut self.duration {
             snapshots.extend(duration.terminal_snapshots());
         }
-        snapshots.extend(self.payload.terminal_snapshots());
-        snapshots.extend(self.items.terminal_snapshots());
+        if let Some(payload) = &mut self.payload {
+            snapshots.extend(payload.terminal_snapshots());
+        }
+        if let Some(items) = &mut self.items {
+            snapshots.extend(items.terminal_snapshots());
+        }
         snapshots
     }
 }
 
 impl ExporterAttempt {
     /// Classifies and returns an error from the attempt closure as failed.
+    ///
+    /// Records no `error.type`. Prefer [`Self::error`] when the failure maps
+    /// to a [`ErrorType`].
     pub fn failed<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: None,
-            outcome: Outcome::Failure,
+            status: OutcomeStatus::UnclassifiedFailure,
             error,
         }
     }
 
     /// Classifies and returns an error from the attempt closure as refused.
     ///
-    /// Pass the returned error directly to `Err`. Other errors are classified
-    /// as failures, while successful results are classified as successes.
+    /// Records no `error.type`. Prefer [`Self::error`] when the refusal maps
+    /// to a [`ErrorType`]. Pass the returned error directly to `Err`.
+    /// Other errors are classified as failures, while successful results are
+    /// classified as successes.
     pub fn refused<E>(&self, error: E) -> ErrorWithOutcome<E> {
         ErrorWithOutcome {
             signal: None,
-            outcome: Outcome::Refused,
+            status: OutcomeStatus::UnclassifiedRefusal,
+            error,
+        }
+    }
+
+    /// Classifies an error from the attempt closure with a shared error type.
+    ///
+    /// The outcome follows [`ErrorType::outcome`]: refused only when
+    /// the destination, downstream pipeline, or a policy said no. Pass the
+    /// returned error directly to `Err`.
+    pub fn error<E>(&self, error_type: ErrorType, error: E) -> ErrorWithOutcome<E> {
+        ErrorWithOutcome {
+            signal: None,
+            status: OutcomeStatus::from(error_type),
             error,
         }
     }
@@ -928,8 +1054,8 @@ impl ExporterAttempt {
 
     /// Runs async work and completes the attempt from its terminal result.
     ///
-    /// `Ok(value)` records success. Return errors through [`Self::failed`] or
-    /// [`Self::refused`] to classify their terminal outcome.
+    /// `Ok(value)` records success. Return errors through [`Self::error`],
+    /// [`Self::failed`], or [`Self::refused`] to classify their terminal outcome.
     ///
     /// Use [`Self::complete`] instead when the operation is driven externally
     /// and its terminal result is already available.
@@ -952,13 +1078,13 @@ impl ExporterAttempt {
         self,
         result: Result<T, ErrorWithOutcome<E>>,
     ) -> CompletedExporterAttempt<T, E> {
-        let (outcome, result) = match result {
-            Ok(value) => (Outcome::Success, Ok(value)),
-            Err(ErrorWithOutcome { outcome, error, .. }) => (outcome, Err(error)),
+        let (status, result) = match result {
+            Ok(value) => (OutcomeStatus::Success, Ok(value)),
+            Err(ErrorWithOutcome { status, error, .. }) => (status, Err(error)),
         };
         CompletedExporterAttempt {
             signal: self.signal,
-            outcome,
+            status,
             duration: self.started_at.map(|started_at| started_at.elapsed()),
             payload_size: self.payload_size,
             items: self.items,
@@ -1023,6 +1149,7 @@ mod tests {
         test_pipeline_ctx_with_interests,
         test_pipeline_ctx_with_interests_and_duration_distribution,
     };
+    use otel_arrow_dfe_telemetry::common_attributes::Outcome;
     use otel_arrow_dfe_telemetry::descriptor::Instrument;
     use otel_arrow_dfe_telemetry::metrics::MetricValue;
     use otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle;
@@ -1098,7 +1225,7 @@ mod tests {
             .processing()
             .run(async |_| {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                Ok::<_, &str>("collected")
+                Ok::<_, ErrorWithOutcome<&str>>("collected")
             })
             .await;
         assert_eq!(result, Ok("collected"));
@@ -1106,7 +1233,7 @@ mod tests {
             .processing()
             .run(async |_| {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                Err::<(), _>("source failed")
+                Err::<(), _>("source failed".into())
             })
             .await;
         assert_eq!(result, Err("source failed"));
@@ -1116,14 +1243,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 attempt.cancellation_handle().cancel();
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                Err::<(), _>("cancelled")
+                Err::<(), _>("cancelled".into())
             })
             .await;
         assert_eq!(result, Err("cancelled"));
         let mut pending = Box::pin(
             metrics
                 .processing()
-                .run(async |_| std::future::pending::<Result<(), &str>>().await),
+                .run(async |_| std::future::pending::<Result<(), ErrorWithOutcome<&str>>>().await),
         );
         assert!(futures::poll!(&mut pending).is_pending());
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1222,7 +1349,7 @@ mod tests {
         let mut pending = Box::pin(
             metrics
                 .processing()
-                .run(async |_| std::future::pending::<Result<(), ()>>().await),
+                .run(async |_| std::future::pending::<Result<(), ErrorWithOutcome<()>>>().await),
         );
         assert!(futures::poll!(&mut pending).is_pending());
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -1310,11 +1437,11 @@ mod tests {
         let (pipeline_ctx, _registry) = test_pipeline_ctx_with_interests(Interests::empty());
         let mut metrics = ReceiverPulledMetrics::register(&pipeline_ctx);
         let outcomes = [
-            (Outcome::Success, "success", 2),
-            (Outcome::Failure, "failure", 3),
+            (OutcomeStatus::Success, "success", 2),
+            (OutcomeStatus::UnclassifiedFailure, "failure", 3),
         ];
-        for (outcome, _, count) in outcomes {
-            let attributes = OutcomeAttributes { outcome };
+        for (status, _, count) in outcomes {
+            let attributes = StatusAttributes { status };
             metrics.with(attributes).attempts.add(count);
             metrics.with(attributes).attempts.inc();
         }
@@ -1438,9 +1565,9 @@ mod tests {
     fn external_boundary_metric_descriptors_are_stable() {
         let mut received = new_received_metrics();
         received
-            .with(SignalOutcomeAttributes {
-                signal: SignalType::Metrics,
-                outcome: Outcome::Success,
+            .with(OptionalSignalStatusAttributes {
+                signal: Some(SignalType::Metrics),
+                status: OutcomeStatus::Success,
             })
             .record();
         let received_snapshot = received
@@ -1481,9 +1608,9 @@ mod tests {
 
         let mut received_payload = new_received_payload_metrics();
         received_payload
-            .with(SignalOutcomeAttributes {
-                signal: SignalType::Metrics,
-                outcome: Outcome::Success,
+            .with(OptionalSignalStatusAttributes {
+                signal: Some(SignalType::Metrics),
+                status: OutcomeStatus::Success,
             })
             .record(64);
         let received_payload_snapshot = received_payload
@@ -1504,7 +1631,7 @@ mod tests {
         );
 
         let mut processing = new_processing_metrics(DistributionTier::Normal);
-        processing.record(Duration::from_millis(10));
+        processing.record(Duration::from_millis(10), None);
         let processing_snapshot = processing
             .terminal_snapshots()
             .into_iter()
@@ -1529,9 +1656,9 @@ mod tests {
 
         let mut attempted = new_attempted_metrics();
         attempted
-            .with(SignalOutcomeAttributes {
+            .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Success,
+                status: OutcomeStatus::Success,
             })
             .record();
         let attempted_snapshot = attempted
@@ -1572,9 +1699,9 @@ mod tests {
 
         let mut attempted_duration = new_attempted_duration_metrics(DistributionTier::Normal);
         attempted_duration.record(
-            SignalOutcomeAttributes {
+            SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Success,
+                status: OutcomeStatus::Success,
             },
             Duration::from_millis(20),
         );
@@ -1597,9 +1724,9 @@ mod tests {
 
         let mut attempted_payload = new_attempted_payload_metrics();
         attempted_payload
-            .with(SignalOutcomeAttributes {
+            .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Success,
+                status: OutcomeStatus::Success,
             })
             .record(96);
         let attempted_payload_snapshot = attempted_payload
@@ -1621,9 +1748,9 @@ mod tests {
 
         let mut attempted_items = new_attempted_items_metrics();
         attempted_items
-            .with(SignalOutcomeAttributes {
+            .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Success,
+                status: OutcomeStatus::Success,
             })
             .record(2);
         let attempted_items_snapshot = attempted_items
@@ -1666,7 +1793,7 @@ mod tests {
                 .processing
                 .as_mut()
                 .expect("receiver duration metric")
-                .record(Duration::from_millis(1250));
+                .record(Duration::from_millis(1250), None);
             let processing_snapshot = receiver
                 .terminal_snapshots()
                 .into_iter()
@@ -1699,9 +1826,9 @@ mod tests {
                 .as_mut()
                 .expect("exporter duration metric")
                 .record(
-                    SignalOutcomeAttributes {
+                    SignalStatusAttributes {
                         signal: SignalType::Logs,
-                        outcome: Outcome::Success,
+                        status: OutcomeStatus::Success,
                     },
                     Duration::from_millis(2750),
                 );
@@ -1925,7 +2052,8 @@ mod tests {
     }
 
     /// Scenario: Receiver processing fails before the message signal can be classified.
-    /// Guarantees: The original error and an unattributed duration are preserved without inventing received counters.
+    /// Guarantees: The original error is preserved, receiver.received counts one
+    /// failure without signal or error.type, and duration stays unattributed.
     #[test]
     fn receiver_helper_allows_failure_before_signal_classification() {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
@@ -1936,12 +2064,27 @@ mod tests {
             .run(|_| Err::<(SignalType, ()), ErrorWithOutcome<_>>("invalid envelope".into()));
         assert_eq!(metrics.record(completed), Err("invalid envelope"));
         let snapshots = metrics.terminal_snapshots();
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.descriptor().name, "receiver.processing");
-        assert_eq!(snapshot.measurement_attribute_value("signal"), None);
-        assert_eq!(snapshot.measurement_attribute_value("outcome"), None);
-        let [MetricValue::Distribution(duration)] = snapshot.get_metrics() else {
+        assert_eq!(snapshots.len(), 2);
+
+        let received = snapshots
+            .iter()
+            .find(|snapshot| snapshot.descriptor().name == "receiver.received")
+            .expect("received snapshot");
+        assert_eq!(received.measurement_attribute_value("signal"), None);
+        assert_eq!(
+            received.measurement_attribute_value("outcome"),
+            Some("failure")
+        );
+        assert_eq!(received.measurement_attribute_value("error.type"), None);
+
+        let processing = snapshots
+            .iter()
+            .find(|snapshot| snapshot.descriptor().name == "receiver.processing")
+            .expect("processing snapshot");
+        assert_eq!(processing.measurement_attribute_value("signal"), None);
+        assert_eq!(processing.measurement_attribute_value("outcome"), None);
+        assert_eq!(processing.measurement_attribute_value("error.type"), None);
+        let [MetricValue::Distribution(duration)] = processing.get_metrics() else {
             panic!("expected unclassified processing duration");
         };
         assert_eq!(duration.summary().0, 1);
@@ -2048,6 +2191,7 @@ mod tests {
             snapshot.measurement_attribute_value("outcome"),
             Some("refused")
         );
+        assert_eq!(snapshot.measurement_attribute_value("error.type"), None);
         let messages = snapshot
             .descriptor()
             .metrics
@@ -2088,27 +2232,27 @@ mod tests {
     fn exporter_attempts_are_recorded_independently() {
         let mut metrics = new_attempted_metrics();
         metrics
-            .with(SignalOutcomeAttributes {
+            .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Failure,
+                status: OutcomeStatus::UnclassifiedFailure,
             })
             .record();
         metrics
-            .with(SignalOutcomeAttributes {
+            .with(SignalStatusAttributes {
                 signal: SignalType::Logs,
-                outcome: Outcome::Success,
+                status: OutcomeStatus::Success,
             })
             .record();
 
-        let failed = metrics.get(SignalOutcomeAttributes {
+        let failed = metrics.get(SignalStatusAttributes {
             signal: SignalType::Logs,
-            outcome: Outcome::Failure,
+            status: OutcomeStatus::UnclassifiedFailure,
         });
         assert_eq!(failed.messages.get(), 1);
 
-        let succeeded = metrics.get(SignalOutcomeAttributes {
+        let succeeded = metrics.get(SignalStatusAttributes {
             signal: SignalType::Logs,
-            outcome: Outcome::Success,
+            status: OutcomeStatus::Success,
         });
         assert_eq!(succeeded.messages.get(), 1);
     }
@@ -2223,5 +2367,185 @@ mod tests {
                 .get(),
             0
         );
+    }
+
+    /// Returns the rendered `(outcome, error.type)` of every snapshot with the given name.
+    fn outcome_error_types(
+        snapshots: &[MetricSetSnapshot],
+        name: &str,
+    ) -> Vec<(Option<&'static str>, Option<&'static str>)> {
+        let mut rendered: Vec<_> = snapshots
+            .iter()
+            .filter(|snapshot| snapshot.descriptor().name == name)
+            .map(|snapshot| {
+                (
+                    snapshot.measurement_attribute_value("outcome"),
+                    snapshot.measurement_attribute_value("error.type"),
+                )
+            })
+            .collect();
+        rendered.sort_unstable();
+        rendered
+    }
+
+    /// Scenario: An exporter records a success, a throttled refusal, and a timeout with every optional measurement enabled.
+    /// Guarantees: Every exporter.attempted instrument carries the category's fixed outcome and error.type, and success carries no error.type.
+    #[tokio::test]
+    async fn exporter_helper_records_error_type_on_every_instrument() {
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
+        let mut metrics = ExporterMetrics::register(&pipeline_ctx);
+        for error_type in [
+            None,
+            Some(ErrorType::ResourceExhausted),
+            Some(ErrorType::Timeout),
+        ] {
+            let completed = metrics
+                .attempt(SignalType::Logs)
+                .run(async |attempt| {
+                    attempt.set_item_count_with(|| 2);
+                    attempt.set_payload_size_with(|| 8);
+                    match error_type {
+                        Some(error_type) => Err(attempt.error(error_type, "export")),
+                        None => Ok(()),
+                    }
+                })
+                .await;
+            assert_eq!(metrics.record(completed).is_err(), error_type.is_some());
+        }
+
+        let snapshots = metrics.terminal_snapshots();
+        assert_eq!(snapshots.len(), 4 * 3);
+        let mut expected = Vec::new();
+        for rendered in [
+            (Some("failure"), Some("timeout")),
+            (Some("refused"), Some("resource_exhausted")),
+            (Some("success"), None),
+        ] {
+            expected.extend([rendered; 4]);
+        }
+        assert_eq!(
+            outcome_error_types(&snapshots, "exporter.attempted"),
+            expected
+        );
+    }
+
+    /// Scenario: A receiver classifies one message as refused with an error type and rejects another before signal classification.
+    /// Guarantees: Both record receiver.received and duration with error.type; only the classified one carries a signal.
+    #[test]
+    fn receiver_helper_records_classified_and_unclassified_error_types() {
+        let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::all());
+        let mut metrics = ReceiverMetrics::register(&pipeline_ctx);
+
+        let completed = metrics.processing().run(|processing| {
+            Err::<(SignalType, ()), _>(processing.error(
+                SignalType::Traces,
+                ErrorType::ResourceExhausted,
+                "too large",
+            ))
+        });
+        assert_eq!(metrics.record(completed), Err("too large"));
+        let completed = metrics.processing().run(|processing| {
+            Err::<(SignalType, ()), _>(
+                processing.unclassified_error(ErrorType::Decoding, "undecodable"),
+            )
+        });
+        assert_eq!(metrics.record(completed), Err("undecodable"));
+
+        let snapshots = metrics.terminal_snapshots();
+        let mut received: Vec<_> = snapshots
+            .iter()
+            .filter(|snapshot| snapshot.descriptor().name == "receiver.received")
+            .map(|snapshot| {
+                (
+                    snapshot.measurement_attribute_value("signal"),
+                    snapshot.measurement_attribute_value("outcome"),
+                    snapshot.measurement_attribute_value("error.type"),
+                )
+            })
+            .collect();
+        received.sort();
+        assert_eq!(
+            received,
+            [
+                (None, Some("failure"), Some("decoding")),
+                (Some("traces"), Some("refused"), Some("resource_exhausted")),
+            ]
+        );
+        assert_eq!(
+            outcome_error_types(&snapshots, "receiver.processing"),
+            [(None, Some("decoding")), (None, Some("resource_exhausted"))]
+        );
+    }
+
+    /// Scenario: Pull attempts finish through run() with error(), fail(), cancel_with(), and an unfinished drop.
+    /// Guarantees: Classified attempts record the category's outcome and error.type on attempts and duration, run() returns the original error, and drop records failure without error.type.
+    #[tokio::test(start_paused = true)]
+    async fn pull_records_error_types_for_failed_and_cancelled_attempts() {
+        let (pipeline, _registry) = test_pipeline_ctx_with_interests(
+            Interests::NODE_OUTPUT_METRICS | Interests::NODE_LOCAL_DURATION,
+        );
+        let mut metrics = ReceiverPullMetrics::register(&pipeline);
+        let result = metrics
+            .processing()
+            .run(async |attempt| Err::<(), _>(attempt.error(ErrorType::Authorization, "denied")))
+            .await;
+        assert_eq!(result, Err("denied"));
+        metrics.processing().fail(ErrorType::Unavailable);
+        let cancelled = metrics.processing();
+        cancelled
+            .cancellation_handle()
+            .cancel_with(ErrorType::Timeout);
+        drop(cancelled);
+        drop(metrics.processing());
+
+        let snapshots = metrics.terminal_snapshots();
+        assert_eq!(
+            outcome_error_types(&snapshots, "receiver.pulled"),
+            [
+                (Some("failure"), None),
+                (Some("failure"), Some("timeout")),
+                (Some("failure"), Some("unavailable")),
+                (Some("refused"), Some("authorization")),
+            ]
+        );
+        assert_eq!(
+            outcome_error_types(&snapshots, "receiver.processing"),
+            [
+                (None, None),
+                (None, Some("authorization")),
+                (None, Some("timeout")),
+                (None, Some("unavailable")),
+            ]
+        );
+    }
+
+    /// Scenario: Shared receiver and exporter metrics register under each single node interest and under none.
+    /// Guarantees: Only metric sets enabled by node policy are registered, so disabled sets preallocate no buckets in the node or the registry.
+    #[test]
+    fn shared_metrics_register_only_enabled_sets() {
+        for (interests, receiver_sets, exporter_sets) in [
+            (Interests::empty(), 0, 0),
+            (Interests::NODE_OUTPUT_METRICS, 1, 0),
+            (Interests::NODE_INPUT_METRICS, 0, 1),
+            (Interests::NODE_SIZE, 1, 1),
+            (Interests::NODE_ITEM_COUNTS, 0, 1),
+            (Interests::NODE_LOCAL_DURATION, 1, 1),
+        ] {
+            let (pipeline, registry) = test_pipeline_ctx_with_interests(interests);
+            let baseline = registry.metric_set_count();
+            let _receiver = ReceiverMetrics::register(&pipeline);
+            assert_eq!(
+                registry.metric_set_count() - baseline,
+                receiver_sets,
+                "receiver {interests:?}"
+            );
+            let baseline = registry.metric_set_count();
+            let _exporter = ExporterMetrics::register(&pipeline);
+            assert_eq!(
+                registry.metric_set_count() - baseline,
+                exporter_sets,
+                "exporter {interests:?}"
+            );
+        }
     }
 }
