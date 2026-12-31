@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798678683848,
+  "lastUpdate": 1798691490667,
   "repoUrl": "https://github.com/open-telemetry/otel-arrow",
   "entries": {
     "Benchmark": [
@@ -120794,6 +120794,150 @@ window.BENCHMARK_DATA = {
           {
             "name": "linux-amd64-binary-size",
             "value": 127.78,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-binary-size",
+            "value": 112.96,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "103065484+ayoubkdib@users.noreply.github.com",
+            "name": "ayoubkdib",
+            "username": "ayoubkdib"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "576fb60ce8ba2e8b69df5f29bb4f0c7c205db5b2",
+          "message": "feat(otap): apply strict TLS identity validation to proxy, OAuth2, and OpAMP (#5200)\n\n# Change summary\n\n**Depends on #5199.** Only the last commit is new in this PR.\n\nExtends `tls.strict_identity_validation` to the TLS clients that load\ntheir identity directly:\n\n- **HTTPS proxy TLS, OAuth2 token clients, and OpAMP:** with the option\non, an invalid local identity fails client creation. With it off (the\ndefault), the identity is accepted as before, and\n`tls.client_identity.validation_failed` is logged as a warning. The\ncheck runs once per distinct certificate/key pair per process, so the\nper-connection proxy builder does not repeat the work or the warning.\n- **Admin HTTP client:** rejects `strict_identity_validation: true` as\nunsupported, instead of silently ignoring it.\n\n## Related issue\n\n* Related to #4165.\n\n## Validation\n\n- `cargo fmt --check`; clippy `-D warnings` (default and\n`crypto-openssl`); `cargo xtask semconv-check`;\n`entity-signal-graph.svg` matches `cargo xtask semconv-graph`.\n`otel-arrow-dfe-otap` tests pass with each crypto provider (ring,\nOpenSSL, AWS-LC, SymCrypt): 471 each.\nadmin-api/contrib-extensions/controller (OpenSSL): 535. config: 448.\nFull `cargo xtask check`: 10,803 tests passed. `tools/sanitycheck.py`\nand `chloggen validate` pass.\n- New tests: the proxy, OAuth2, and OpAMP builders accept a server-only\nidentity by default and reject it in strict mode; default mode accepts a\nmismatched pair on repeated checks while strict mode rejects it; the\nadmin client rejects the option.\n\n## User-facing changes\n\n- `strict_identity_validation` now applies to HTTPS proxy TLS, OAuth2\ntoken clients, and OpAMP.\n- New warning event `tls.client_identity.validation_failed` in default\nmode.\n- Changelog: `.chloggen/tls-strict-identity-validation-clients.yaml`.\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Pritish Nahar <pritishnahar@gmail.com>\nCopilot-Session: 2630596a-c125-4697-ba20-b7e5805f590b",
+          "timestamp": "2026-12-31T03:43:56Z",
+          "tree_id": "11a1f099bbc72c10526bb711f2620ffc912fbd6a",
+          "url": "https://github.com/open-telemetry/otel-arrow/commit/576fb60ce8ba2e8b69df5f29bb4f0c7c205db5b2"
+        },
+        "date": 1798691455687,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "linux-amd64-text-size",
+            "value": 94.51,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-std",
+            "value": 7.66,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_core_nodes",
+            "value": 5.53,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_physical_plan",
+            "value": 4.07,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions_aggregate",
+            "value": 4.03,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_query_engine",
+            "value": 3.44,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-arrow_cast",
+            "value": 3.26,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_optimizer",
+            "value": 3.14,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_functions",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-datafusion_expr",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-crate-otel_arrow_dfe_pdata",
+            "value": 2.76,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-text-size",
+            "value": 80.84,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-std",
+            "value": 7.68,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_core_nodes",
+            "value": 4.64,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_physical_plan",
+            "value": 3.63,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions_aggregate",
+            "value": 3.33,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-arrow_cast",
+            "value": 2.72,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_query_engine",
+            "value": 2.71,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_optimizer",
+            "value": 2.59,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_expr",
+            "value": 2.45,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-otel_arrow_dfe_pdata",
+            "value": 2.3,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-arm64-crate-datafusion_functions",
+            "value": 2.28,
+            "unit": "MB"
+          },
+          {
+            "name": "linux-amd64-binary-size",
+            "value": 127.81,
             "unit": "MB"
           },
           {
