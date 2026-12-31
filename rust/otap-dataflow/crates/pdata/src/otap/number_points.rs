@@ -1390,18 +1390,18 @@ mod tests {
         assert_eq!(slice.value_bits, vec![10, 25]);
         assert!(slice.start_time_unix_nano.is_empty());
 
-        // Mismatched mask length returns an error instead of panicking.
+        // Mismatched mask length returns a Format error instead of panicking.
         let bad_mask = BooleanArray::from(vec![true]);
-        assert!(
+        assert!(matches!(
             project_number_points_with_masks(
                 &mut records,
                 None,
                 Some(&bad_mask),
                 fields,
                 &mut scratch,
-            )
-            .is_err()
-        );
+            ),
+            Err(PdataError::Format { .. })
+        ));
     }
 
     /// Scenario: Logical selection is created over an OTAP batch with a datapoint mask,
@@ -1419,9 +1419,11 @@ mod tests {
         records
             .encode_transport_optimized()
             .expect("transport encode");
-        if !all_number_point_ids_plain(&records) {
-            assert!(select_number_points_plain(&records, None, None, &mut scratch).is_err());
-        }
+        assert!(!all_number_point_ids_plain(&records));
+        assert!(matches!(
+            select_number_points_plain(&records, None, None, &mut scratch),
+            Err(PdataError::UnexpectedRecordBatchState { .. })
+        ));
 
         let dp_mask = BooleanArray::from(vec![false, true]);
         let selection =
@@ -1435,6 +1437,12 @@ mod tests {
         assert_eq!(selection.selection_mask().len(), 2);
         assert!(!selection.selection_mask().value(0));
         assert!(selection.selection_mask().value(1));
+        assert!(
+            selection
+                .records()
+                .get(ArrowPayloadType::UnivariateMetrics)
+                .is_some()
+        );
 
         // Borrowed Arrow column accessors point directly at the underlying batch buffers.
         let int_col = selection.int_value().expect("int").expect("int_value");
@@ -1444,7 +1452,14 @@ mod tests {
             .expect("time")
             .expect("time_unix_nano");
         assert_eq!(time_col.value(1), 2_000);
-        assert!(selection.parent_ids().expect("pids").is_some());
+        let start_col = selection
+            .start_time_unix_nano()
+            .expect("start")
+            .expect("start_time_unix_nano");
+        assert_eq!(start_col.value(1), 0);
+        let pid_col = selection.parent_ids().expect("pids").expect("parent_ids");
+        assert_eq!(pid_col.value(1), 0);
+        assert!(selection.double_value().expect("dbl").is_some());
         assert!(selection.dp_batch().is_some());
 
         // Aligned FixedSizeBinary(16) series hashes have null for unselected row 0 and
@@ -1466,6 +1481,13 @@ mod tests {
             )
             .expect("materialize");
         assert_eq!(slice.row_indices, vec![1]);
+        assert_eq!(slice.time_unix_nano, vec![2_000]);
+        assert_eq!(slice.time_unix_nano_valid, vec![true]);
+        assert_eq!(slice.start_time_unix_nano, vec![0]);
+        assert_eq!(slice.start_time_unix_nano_valid, vec![true]);
+        assert_eq!(slice.value_kind, vec![0]);
+        assert_eq!(slice.value_bits, vec![25]);
+        assert_eq!(slice.value_valid, vec![true]);
         let mut expected = [0u8; 16];
         expected[0..8].copy_from_slice(&slice.series_hash_lo[0].to_le_bytes());
         expected[8..16].copy_from_slice(&slice.series_hash_hi[0].to_le_bytes());
@@ -1529,11 +1551,22 @@ mod tests {
         assert_eq!(starts.value(0), 1_000);
         assert_eq!(ints.value(0), 15);
 
-        // Child attrs for dropped datapoint 0 were cascaded out (only 2 attrs for row 1 remain).
+        // Child attrs for dropped datapoint 0 were cascaded out; surviving attrs belong to row 1.
+        let kept_dp_id = UInt32Type::get_id_col_from_parent(dp_rb, ArrowPayloadType::NumberDpAttrs)
+            .expect("dp id col")
+            .expect("dp id")
+            .value_at(0)
+            .expect("row 0 id");
         let attrs_rb = records
             .get(ArrowPayloadType::NumberDpAttrs)
             .expect("remaining dp attrs");
         assert_eq!(attrs_rb.num_rows(), 2);
+        let attr_pids = crate::arrays::MaybeDictArrayAccessor::<UInt32Array>::try_new(
+            attrs_rb.column_by_name(consts::PARENT_ID).expect("pid"),
+        )
+        .expect("attr pids");
+        assert_eq!(attr_pids.value_at(0), Some(kept_dp_id));
+        assert_eq!(attr_pids.value_at(1), Some(kept_dp_id));
     }
 
     /// Scenario: A mutation drops every NumberDataPoint row in a batch.
@@ -1646,34 +1679,37 @@ mod tests {
                 .get(ArrowPayloadType::NumberDpExemplarAttrs)
                 .is_none()
         );
+        let surviving_metrics = records
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("kept metric");
+        assert_eq!(surviving_metrics.num_rows(), 1);
+        let m_names = crate::arrays::StringArrayAccessor::try_new(
+            surviving_metrics
+                .column_by_name(consts::NAME)
+                .expect("name"),
+        )
+        .expect("name accessor");
+        assert_eq!(m_names.str_at(0), Some("kept_hist"));
         assert_eq!(
             records
-                .get(ArrowPayloadType::UnivariateMetrics)
-                .expect("kept metric")
+                .get(ArrowPayloadType::HistogramDataPoints)
+                .expect("kept hist dps")
                 .num_rows(),
             1
         );
-        assert_eq!(
-            records
-                .get(ArrowPayloadType::ResourceAttrs)
-                .expect("kept res attrs")
-                .num_rows(),
-            1
-        );
-        assert_eq!(
-            records
-                .get(ArrowPayloadType::ScopeAttrs)
-                .expect("kept scope attrs")
-                .num_rows(),
-            1
-        );
-        assert_eq!(
-            records
-                .get(ArrowPayloadType::MetricAttrs)
-                .expect("kept metric attrs")
-                .num_rows(),
-            1
-        );
+        for (pt, expected_val) in [
+            (ArrowPayloadType::ResourceAttrs, "kept"),
+            (ArrowPayloadType::ScopeAttrs, "keep"),
+            (ArrowPayloadType::MetricAttrs, "keep"),
+        ] {
+            let rb = records.get(pt).expect("kept attr table");
+            assert_eq!(rb.num_rows(), 1);
+            let vals = crate::arrays::StringArrayAccessor::try_new(
+                rb.column_by_name(consts::ATTRIBUTE_STR).expect("str col"),
+            )
+            .expect("str accessor");
+            assert_eq!(vals.str_at(0), Some(expected_val));
+        }
     }
 
     /// Scenario: A mutation switches row 0 of an int-only NumberDataPoints batch to a double
@@ -2033,7 +2069,10 @@ mod tests {
         strip_encoding_metadata(&mut encoded);
 
         assert!(!all_number_point_ids_plain(&encoded));
-        assert!(select_number_points_plain(&encoded, None, None, &mut scratch).is_err());
+        assert!(matches!(
+            select_number_points_plain(&encoded, None, None, &mut scratch),
+            Err(PdataError::UnexpectedRecordBatchState { .. })
+        ));
 
         // `select_number_points` decodes the metadata-free batch and matches plain hashes.
         let mut for_select = encoded.clone();
@@ -2075,6 +2114,17 @@ mod tests {
         )
         .expect("str accessor");
         assert_eq!(vals.str_at(0), Some("v1"));
+        let surviving_metrics = encoded
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("surviving metric");
+        assert_eq!(surviving_metrics.num_rows(), 1);
+        let metric_names = crate::arrays::StringArrayAccessor::try_new(
+            surviving_metrics
+                .column_by_name(consts::NAME)
+                .expect("name col"),
+        )
+        .expect("name accessor");
+        assert_eq!(metric_names.str_at(0), Some("m1"));
     }
 
     /// Scenario: A three-row batch mixes valid zero values with null timestamps and a null
@@ -2812,5 +2862,432 @@ mod tests {
             .column_by_name(consts::FLAGS)
             .expect("flags");
         assert!(Arc::ptr_eq(&flags_after, flags_after2));
+    }
+
+    /// Scenario: A two-metric batch is filtered with `metric_mask` alone, combined with
+    /// `dp_mask`, nullable masks with `true` underlying bits, reused `NumberPointScratch`,
+    /// mismatched `metric_mask`, trivially-empty masks on a transport-encoded batch, and
+    /// missing `UnivariateMetrics`/`NumberDataPoints` batches.
+    /// Guarantees: `metric_mask` and `dp_mask` intersect accurately while treating nulls as
+    /// false, `NumberPointScratch::clear_slots` prevents stale metric IDs from leaking across
+    /// calls, aligned `compute_series_hashes` matches materialized hashes and nulls excluded
+    /// parents, trivially-empty masks skip decoding, and missing batches return empty
+    /// selections with `None` column accessors and `EMPTY` field projection.
+    #[test]
+    fn metric_mask_nullable_masks_scratch_reuse_and_missing_tables() {
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::default(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::default(),
+                vec![
+                    Metric::build()
+                        .name("m0")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(10)
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .time_unix_nano(2_000u64)
+                                    .value_int(20)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                    Metric::build()
+                        .name("m1")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(3_000u64)
+                                    .value_int(30)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut scratch = NumberPointScratch::default();
+
+        // Baseline unmasked hashes for all 3 datapoints.
+        let all_slice = project_number_points_with_masks(
+            &mut records,
+            None,
+            None,
+            NumberPointFields::SERIES_HASH,
+            &mut scratch,
+        )
+        .expect("project all");
+        assert_eq!(all_slice.row_indices, vec![0, 1, 2]);
+
+        // Select metric 0, then reuse the same scratch to select only metric 1 (proves clear_slots).
+        let only_m0 = BooleanArray::from(vec![true, false]);
+        let sel_m0 =
+            select_number_points_plain(&records, Some(&only_m0), None, &mut scratch).expect("m0");
+        assert_eq!(
+            sel_m0.selected_row_indices().collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        let only_m1 = BooleanArray::from(vec![false, true]);
+        let sel_m1 =
+            select_number_points_plain(&records, Some(&only_m1), None, &mut scratch).expect("m1");
+        assert_eq!(sel_m1.selected_row_indices().collect::<Vec<_>>(), vec![2]);
+        let m1_hashes = sel_m1
+            .compute_series_hashes(&mut scratch)
+            .expect("m1 hashes");
+        assert!(m1_hashes.is_null(0) && m1_hashes.is_null(1) && m1_hashes.is_valid(2));
+        let m1_slice = sel_m1
+            .materialize(NumberPointFields::SERIES_HASH, &mut scratch)
+            .expect("m1 mat");
+        assert_eq!(m1_slice.row_indices, vec![2]);
+        assert_eq!(m1_slice.series_hash_lo[0], all_slice.series_hash_lo[2]);
+        assert_eq!(m1_slice.series_hash_hi[0], all_slice.series_hash_hi[2]);
+        let mut expected = [0u8; 16];
+        expected[0..8].copy_from_slice(&all_slice.series_hash_lo[2].to_le_bytes());
+        expected[8..16].copy_from_slice(&all_slice.series_hash_hi[2].to_le_bytes());
+        assert_eq!(m1_hashes.value(2), &expected);
+
+        // Nullable masks with underlying true bits under null slots must treat nulls as false.
+        let nullable_metric_mask = BooleanArray::new(
+            BooleanBuffer::from(vec![true, true]),
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let nullable_dp_mask = BooleanArray::new(
+            BooleanBuffer::from(vec![true, true, true]),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let combined = select_number_points_plain(
+            &records,
+            Some(&nullable_metric_mask),
+            Some(&nullable_dp_mask),
+            &mut scratch,
+        )
+        .expect("combined nullable");
+        assert_eq!(combined.selected_row_indices().collect::<Vec<_>>(), vec![1]);
+        let empty_fields = combined
+            .materialize(NumberPointFields::EMPTY, &mut scratch)
+            .expect("empty fields");
+        assert_eq!(empty_fields.row_indices, vec![1]);
+        assert!(empty_fields.series_hash_lo.is_empty());
+        assert!(empty_fields.time_unix_nano.is_empty());
+        assert!(empty_fields.value_bits.is_empty());
+
+        // Mismatched metric_mask length returns Format error.
+        let bad_metric_mask = BooleanArray::from(vec![true]);
+        assert!(matches!(
+            select_number_points_plain(&records, Some(&bad_metric_mask), None, &mut scratch),
+            Err(PdataError::Format { .. })
+        ));
+
+        // Trivially-empty metric_mask on a transport-encoded batch skips decoding.
+        let mut encoded = records.clone();
+        encoded.encode_transport_optimized().expect("encode");
+        strip_encoding_metadata(&mut encoded);
+        let all_false_m = BooleanArray::from(vec![false, false]);
+        let trivial = select_number_points(&mut encoded, Some(&all_false_m), None, &mut scratch)
+            .expect("trivial");
+        assert!(trivial.is_empty());
+        assert!(!all_number_point_ids_plain(trivial.records()));
+
+        // Missing UnivariateMetrics and missing NumberDataPoints return empty selections.
+        let mut no_metrics = records.clone();
+        let _ = no_metrics.remove(ArrowPayloadType::UnivariateMetrics);
+        let sel_no_m =
+            select_number_points(&mut no_metrics, None, None, &mut scratch).expect("no metrics");
+        assert!(sel_no_m.is_empty());
+        assert!(sel_no_m.dp_batch().is_some());
+
+        let mut no_dps = records;
+        let _ = no_dps.remove(ArrowPayloadType::NumberDataPoints);
+        let sel_no_dp = select_number_points(&mut no_dps, None, None, &mut scratch).expect("no dp");
+        assert!(sel_no_dp.is_empty());
+        assert!(sel_no_dp.dp_batch().is_none());
+        assert!(sel_no_dp.parent_ids().expect("pids").is_none());
+        assert!(sel_no_dp.time_unix_nano().expect("t").is_none());
+        assert!(sel_no_dp.start_time_unix_nano().expect("s").is_none());
+        assert!(sel_no_dp.int_value().expect("i").is_none());
+        assert!(sel_no_dp.double_value().expect("d").is_none());
+        assert!(sel_no_dp.flags().expect("f").is_none());
+        assert_eq!(
+            sel_no_dp
+                .compute_series_hashes(&mut scratch)
+                .expect("hashes")
+                .len(),
+            0
+        );
+        assert_eq!(
+            sel_no_dp
+                .materialize(NumberPointFields::SERIES_HASH, &mut scratch)
+                .expect("mat"),
+            NumberPointSlice::default()
+        );
+    }
+
+    /// Scenario: A two-point metric with exemplars and exemplar attributes drops row 0 while
+    /// keeping row 1; a second batch drops the only exemplar-bearing point while a sibling point
+    /// survives; a third drops a metric that shares resource/scope attributes with a survivor.
+    /// Guarantees: `filter_number_children` retains only row 1's exemplar and `"ex-keep"`
+    /// attribute, removes `NumberDpExemplars`/`NumberDpExemplarAttrs` when surviving points have
+    /// no exemplars, and preserves shared `ResourceAttrs`/`ScopeAttrs` via the fast path.
+    #[test]
+    fn mutate_partial_exemplar_cascade_and_shared_parent_fast_path() {
+        let md = MetricsData::new(vec![ResourceMetrics::new(
+            Resource::build()
+                .attributes(vec![KeyValue::new("svc", AnyValue::new_string("shared"))])
+                .finish(),
+            vec![ScopeMetrics::new(
+                InstrumentationScope::build()
+                    .name("shared-scope")
+                    .attributes(vec![KeyValue::new("sk", AnyValue::new_string("shared-s"))])
+                    .finish(),
+                vec![
+                    Metric::build()
+                        .name("m_ex")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(1_000u64)
+                                    .value_int(1)
+                                    .exemplars(vec![
+                                        Exemplar::build()
+                                            .time_unix_nano(1_000u64)
+                                            .value_int(1)
+                                            .filtered_attributes(vec![KeyValue::new(
+                                                "ek",
+                                                AnyValue::new_string("ex-drop"),
+                                            )])
+                                            .finish(),
+                                    ])
+                                    .finish(),
+                                NumberDataPoint::build()
+                                    .time_unix_nano(2_000u64)
+                                    .value_int(2)
+                                    .exemplars(vec![
+                                        Exemplar::build()
+                                            .time_unix_nano(2_000u64)
+                                            .value_int(2)
+                                            .filtered_attributes(vec![KeyValue::new(
+                                                "ek",
+                                                AnyValue::new_string("ex-keep"),
+                                            )])
+                                            .finish(),
+                                    ])
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                    Metric::build()
+                        .name("m_keep")
+                        .data_sum(Sum::new(
+                            AggregationTemporality::Cumulative,
+                            true,
+                            vec![
+                                NumberDataPoint::build()
+                                    .time_unix_nano(3_000u64)
+                                    .value_int(3)
+                                    .finish(),
+                            ],
+                        ))
+                        .finish(),
+                ],
+            )],
+        )]);
+
+        let mut records = otlp_to_otap(&OtlpProtoMessage::Metrics(md));
+        let mut pool = IdBitmapPool::new();
+
+        // Step 1: drop row 0, keeping row 1 (with "ex-keep") and row 2 (m_keep).
+        let drop_row0 = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &drop_row0, &mut pool).expect("drop row 0");
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::NumberDpExemplars)
+                .expect("kept exemplar")
+                .num_rows(),
+            1
+        );
+        let ex_attrs = records
+            .get(ArrowPayloadType::NumberDpExemplarAttrs)
+            .expect("kept exemplar attrs");
+        assert_eq!(ex_attrs.num_rows(), 1);
+        let ex_vals = crate::arrays::StringArrayAccessor::try_new(
+            ex_attrs.column_by_name(consts::ATTRIBUTE_STR).expect("str"),
+        )
+        .expect("str acc");
+        assert_eq!(ex_vals.str_at(0), Some("ex-keep"));
+
+        // Step 2: drop the remaining point of m_ex (now row 0); m_keep survives with no exemplars
+        // and shares ResourceAttrs/ScopeAttrs (kept == rb.num_rows() fast path).
+        mutate_number_points(&mut records, &drop_row0, &mut pool).expect("drop m_ex last row");
+        assert!(records.get(ArrowPayloadType::NumberDpExemplars).is_none());
+        assert!(
+            records
+                .get(ArrowPayloadType::NumberDpExemplarAttrs)
+                .is_none()
+        );
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::UnivariateMetrics)
+                .expect("m_keep")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::ResourceAttrs)
+                .expect("shared res attrs")
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            records
+                .get(ArrowPayloadType::ScopeAttrs)
+                .expect("shared scope attrs")
+                .num_rows(),
+            1
+        );
+    }
+
+    /// Scenario: An all-plain batch containing `UnivariateMetrics` (`resource.id`, `scope.id`),
+    /// `NumberDataPoints`, `SummaryDataPoints`, and `ExpHistogramDataPoints` has `COLUMN_ENCODING`
+    /// stripped from one nested or sibling ID column at a time, and then drops its
+    /// `NumberDataPoints` row.
+    /// Guarantees: `all_number_point_ids_plain` returns `false` for each individually unplain
+    /// column (`resource.id`, `scope.id`, and sibling `parent_id`s), and `mutate_number_points`
+    /// preserves surviving `SummaryDataPoints`/`ExpHistogramDataPoints` metrics (and succeeds
+    /// when `UnivariateMetrics` is absent).
+    #[test]
+    fn plain_check_nested_and_sibling_columns_and_summary_exp_hist_retention() {
+        use crate::otap::OtapBatchStore;
+        use crate::record_batch;
+
+        let base: OtapArrowRecords = crate::otap::testing::metrics!(
+            (
+                UnivariateMetrics,
+                ("id", UInt16, vec![0u16, 1, 2]),
+                ("resource.id", UInt16, vec![0u16, 1, 2]),
+                ("scope.id", UInt16, vec![0u16, 1, 2]),
+            ),
+            (NumberDataPoints, ("parent_id", UInt16, vec![0u16])),
+            (SummaryDataPoints, ("parent_id", UInt16, vec![1u16])),
+            (ExpHistogramDataPoints, ("parent_id", UInt16, vec![2u16])),
+        )
+        .into();
+        assert!(all_number_point_ids_plain(&base));
+
+        // Strip PLAIN from one struct subfield or sibling parent_id at a time.
+        for (pt, target_col, nested_id) in [
+            (ArrowPayloadType::UnivariateMetrics, consts::RESOURCE, true),
+            (ArrowPayloadType::UnivariateMetrics, consts::SCOPE, true),
+            (ArrowPayloadType::NumberDataPoints, consts::PARENT_ID, false),
+            (
+                ArrowPayloadType::SummaryDataPoints,
+                consts::PARENT_ID,
+                false,
+            ),
+            (
+                ArrowPayloadType::ExpHistogramDataPoints,
+                consts::PARENT_ID,
+                false,
+            ),
+        ] {
+            let mut probe = base.clone();
+            let rb = probe.get(pt).expect("pt").clone();
+            let (fields, cols): (Vec<Field>, Vec<ArrayRef>) = rb
+                .schema()
+                .fields()
+                .iter()
+                .zip(rb.columns())
+                .map(|(f, c)| {
+                    if f.name() != target_col {
+                        return (f.as_ref().clone(), Arc::clone(c));
+                    }
+                    if nested_id {
+                        let sa = c
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .expect("struct col");
+                        let child_fields: Fields = sa
+                            .fields()
+                            .iter()
+                            .map(|cf| {
+                                let mut m = cf.metadata().clone();
+                                if cf.name() == consts::ID {
+                                    let _ = m.remove(consts::metadata::COLUMN_ENCODING);
+                                }
+                                cf.as_ref().clone().with_metadata(m)
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        let new_sa = Arc::new(
+                            StructArray::try_new(
+                                child_fields.clone(),
+                                sa.columns().to_vec(),
+                                sa.nulls().cloned(),
+                            )
+                            .expect("sa"),
+                        ) as ArrayRef;
+                        (
+                            Field::new(f.name(), DataType::Struct(child_fields), f.is_nullable())
+                                .with_metadata(f.metadata().clone()),
+                            new_sa,
+                        )
+                    } else {
+                        let mut m = f.metadata().clone();
+                        let _ = m.remove(consts::metadata::COLUMN_ENCODING);
+                        (f.as_ref().clone().with_metadata(m), Arc::clone(c))
+                    }
+                })
+                .unzip();
+            let stripped = RecordBatch::try_new(
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    rb.schema().metadata().clone(),
+                )),
+                cols,
+            )
+            .expect("stripped");
+            probe.set(pt, stripped).expect("set stripped");
+            assert!(
+                !all_number_point_ids_plain(&probe),
+                "expected non-plain for {pt:?}.{target_col}"
+            );
+        }
+
+        let mut records = base.clone();
+        let mut pool = IdBitmapPool::new();
+        let drop_all = NumberPointMutation {
+            row_indices: vec![0],
+            keep: Some(vec![false]),
+            ..Default::default()
+        };
+        mutate_number_points(&mut records, &drop_all, &mut pool).expect("drop number point");
+        assert!(records.get(ArrowPayloadType::NumberDataPoints).is_none());
+        let metrics_rb = records
+            .get(ArrowPayloadType::UnivariateMetrics)
+            .expect("summary and exp_hist survive");
+        assert_eq!(metrics_rb.num_rows(), 2);
+        let surviving_ids = get_u16_array(metrics_rb, consts::ID).expect("ids");
+        assert_eq!(surviving_ids.values().as_ref(), &[1u16, 2u16]);
+
+        // Dropping when UnivariateMetrics is absent still succeeds cleanly.
+        let mut orphan_dps = base;
+        let _ = orphan_dps.remove(ArrowPayloadType::UnivariateMetrics);
+        mutate_number_points(&mut orphan_dps, &drop_all, &mut pool).expect("drop without metrics");
+        assert!(orphan_dps.get(ArrowPayloadType::NumberDataPoints).is_none());
     }
 }
