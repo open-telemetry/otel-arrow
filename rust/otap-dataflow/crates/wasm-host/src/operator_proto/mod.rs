@@ -628,9 +628,11 @@ impl WasmNumberPointStage {
                     cause: format!("number-point operator trapped: {e}"),
                 })?
                 .map_err(|e| {
-                    // Recoverable error is fail-closed for this batch without
-                    // poisoning the instance.
-                    self.poisoned = false;
+                    // Only the first chunk has not committed partial guest state;
+                    // mid-batch errors leave the stateful instance poisoned.
+                    if start == 0 {
+                        self.poisoned = false;
+                    }
                     QueryError::ExecutionError {
                         cause: format!(
                             "number-point operator returned error: {}",
@@ -638,7 +640,6 @@ impl WasmNumberPointStage {
                         ),
                     }
                 })?;
-            self.poisoned = false;
 
             merger.merge_chunk(
                 start,
@@ -660,6 +661,7 @@ impl WasmNumberPointStage {
         .map_err(|e| QueryError::ExecutionError {
             cause: format!("failed to apply number-point mutation: {e}"),
         })?;
+        self.poisoned = false;
         if dropped > 0
             && let Some(state) = exec_state
         {
@@ -1057,15 +1059,19 @@ impl WasmStringEditStage {
                     cause: format!("string-edit operator failed: {}", string_edit_error_kind(&e)),
                 }
             })?;
-        self.poisoned = false;
 
         if edits.is_empty() {
+            self.poisoned = false;
             return Ok(otap_batch);
         }
+        // Keep the instance poisoned until guest output passes contract
+        // validation and atomic zero-overlap rewrite.
         log_strings::validate_edits(&sel, &edits)
             .map_err(|cause| QueryError::ExecutionError { cause })?;
-        log_strings::apply_log_edits(otap_batch, &sel, &edits)
-            .map_err(|cause| QueryError::ExecutionError { cause })
+        let out = log_strings::apply_log_edits(otap_batch, &sel, &edits)
+            .map_err(|cause| QueryError::ExecutionError { cause })?;
+        self.poisoned = false;
+        Ok(out)
     }
 }
 
