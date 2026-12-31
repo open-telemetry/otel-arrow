@@ -1273,6 +1273,37 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    fn attach_test_metrics(
+        receiver: &mut PrometheusReceiver,
+    ) -> otel_arrow_dfe_telemetry::registry::TelemetryRegistryHandle {
+        let (pipeline, registry) = otel_arrow_dfe_engine::testing::test_pipeline_ctx();
+        receiver.metrics = Some(PrometheusReceiverMetrics::register(&pipeline));
+        registry
+    }
+
+    fn find_metric<'a>(
+        snapshots: &'a [MetricSetSnapshot],
+        field: &str,
+    ) -> Option<&'a otel_arrow_dfe_telemetry::metrics::MetricValue> {
+        snapshots.iter().find_map(|snap| {
+            if snap.descriptor().name != "receiver.prometheus" {
+                return None;
+            }
+            let idx = snap
+                .descriptor()
+                .metrics
+                .iter()
+                .position(|m| m.name == field)?;
+            snap.get_metrics().get(idx)
+        })
+    }
+
+    fn counter_value(snapshots: &[MetricSetSnapshot], field: &str) -> u64 {
+        find_metric(snapshots, field)
+            .map(otel_arrow_dfe_telemetry::metrics::MetricValue::to_u64_lossy)
+            .unwrap_or(0)
+    }
+
     fn build_test_harness(channel_capacity: usize) -> TestReceiverHarness {
         let (out_tx, out_rx) = otel_arrow_dfe_channel::mpsc::Channel::new(channel_capacity);
         let mut senders = HashMap::new();
@@ -2437,12 +2468,14 @@ mod tests {
         });
     }
 
-    /// Scenario: `DrainIngress` arrives while blocked on a full downstream channel that never
-    /// drains, and a separate receiver uses `dns_sd_targets` with a non-zero `initial_delay`.
-    /// Guarantees: the blocked receiver exits when the drain deadline expires and notifies
-    /// `ReceiverDrained`, while the `dns_sd_targets` receiver scrapes after `initial_delay`.
+    /// Scenario: `DrainIngress` arrives while the receiver is blocked sending chunk 2 of an
+    /// admitted multi-chunk scrape onto a full downstream channel that never drains.
+    /// Guarantees: the receiver stays alive until the drain deadline (verified via
+    /// `CollectTelemetry` while blocked), honors a tightened subsequent `DrainIngress` deadline,
+    /// emits `ReceiverDrained`, and records `scrapes_failed` and `scrape_duration_ns` in terminal
+    /// telemetry for the interrupted scrape.
     #[test]
-    fn exits_on_drain_deadline_and_scrapes_dns_sd_targets_after_initial_delay() {
+    fn exits_at_drain_deadline_when_downstream_stays_full() {
         let rt = setup_test_runtime();
         rt.block_on(async move {
             let payload = concat!(
@@ -2456,8 +2489,7 @@ mod tests {
 
             let server = tokio::task::spawn_local(async move {
                 if let Ok((mut socket, _)) = listener.accept().await {
-                    let mut buf = [0u8; 1024];
-                    let _ = socket.read(&mut buf).await;
+                    let _ = read_http_request_headers(&mut socket, 4096).await;
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         payload.len(),
@@ -2467,15 +2499,16 @@ mod tests {
                 }
             });
 
-            let receiver = PrometheusReceiver::new(Config {
+            let mut receiver = PrometheusReceiver::new(Config {
                 scrape_interval: Duration::from_secs(60),
                 scrape_timeout: Duration::from_secs(5),
-                initial_delay: Duration::from_millis(20),
+                initial_delay: Duration::ZERO,
                 max_data_points_per_batch: 1,
-                dns_sd_targets: vec![addr.to_string()],
+                targets: vec![addr.to_string()],
                 ..Config::default()
             })
             .expect("valid receiver config");
+            let _registry = attach_test_metrics(&mut receiver);
 
             let TestReceiverHarness {
                 ctrl_chan,
@@ -2485,29 +2518,55 @@ mod tests {
                 mut runtime_ctrl_rx,
             } = build_test_harness(1);
 
-            let started = StdInstant::now();
             let handle = tokio::task::spawn_local(async move {
                 Box::new(receiver).start(ctrl_chan, effect_handler).await
             });
 
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server completes response")
+                .expect("server task joins");
             tokio::time::timeout(Duration::from_secs(2), async {
                 while out_rx.is_empty() {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                tokio::task::yield_now().await;
             })
             .await
             .expect("first chunk fills downstream channel");
-            assert!(started.elapsed() >= Duration::from_millis(15));
 
+            // Send a far drain deadline followed by `CollectTelemetry`; receiving the snapshot
+            // proves `DrainIngress` was processed in FIFO order while the receiver stayed blocked
+            // waiting to drain chunk 2 rather than exiting early.
             ctrl_tx
                 .send(NodeControlMsg::DrainIngress {
-                    deadline: StdInstant::now() + Duration::from_millis(50),
-                    reason: "deadline expiry".to_owned(),
+                    deadline: StdInstant::now() + Duration::from_secs(10),
+                    reason: "long drain deadline".to_owned(),
                 })
-                .expect("send drain ingress");
+                .expect("send initial drain ingress");
 
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+            let (reports_rx, metrics_reporter) = MetricsReporter::create_new_and_receiver(4);
+            ctrl_tx
+                .send(NodeControlMsg::CollectTelemetry { metrics_reporter })
+                .expect("send collect telemetry while blocked on drain");
+            let live_snap = tokio::time::timeout(Duration::from_secs(2), reports_rx.recv_async())
+                .await
+                .expect("telemetry report arrives while blocked on drain")
+                .expect("telemetry channel open");
+            let live = [live_snap];
+            assert_eq!(counter_value(&live, "scrapes.started"), 1);
+            assert_eq!(counter_value(&live, "batches.sent"), 1);
+            assert_eq!(counter_value(&live, "scrapes.completed"), 0);
+            assert_eq!(counter_value(&live, "scrapes.failed"), 0);
+
+            // Tighten the drain deadline to now so the receiver exits deterministically.
+            ctrl_tx
+                .send(NodeControlMsg::DrainIngress {
+                    deadline: StdInstant::now(),
+                    reason: "tighten drain deadline".to_owned(),
+                })
+                .expect("send tightened drain ingress");
+
+            let terminal = tokio::time::timeout(Duration::from_secs(2), handle)
                 .await
                 .expect("receiver exits at drain deadline")
                 .expect("task joins")
@@ -2521,7 +2580,200 @@ mod tests {
                 ctrl_event,
                 RuntimeControlMsg::ReceiverDrained { .. }
             ));
-            let _ = server.await;
+
+            assert_eq!(counter_value(terminal.metrics(), "scrapes.failed"), 1);
+            assert_eq!(counter_value(terminal.metrics(), "scrapes.completed"), 0);
+            assert!(
+                find_metric(terminal.metrics(), "scrape.duration.ns")
+                    .is_some_and(|v| !v.is_zero()),
+                "expected scrape.duration.ns recorded on drain deadline expiry"
+            );
+
+            assert!(out_rx.try_recv().is_ok(), "first chunk remains buffered");
+            assert!(out_rx.try_recv().is_err(), "second chunk was not delivered");
+        });
+    }
+
+    /// Scenario: `DrainIngress` arrives during a long `initial_delay` for both static `targets`
+    /// and `dns_sd_targets`.
+    /// Guarantees: the receiver exits immediately without connecting to the target and emits
+    /// `ReceiverDrained`.
+    #[test]
+    fn cancels_initial_delay_on_drain_ingress_without_scraping() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            for use_dns_sd in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind local test listener");
+                let addr = listener.local_addr().expect("listener address");
+                let accepted = Rc::new(std::cell::Cell::new(false));
+                let accepted_srv = Rc::clone(&accepted);
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+                let server = tokio::task::spawn_local(async move {
+                    tokio::select! {
+                        res = listener.accept() => {
+                            if res.is_ok() {
+                                accepted_srv.set(true);
+                            }
+                        }
+                        _ = stop_rx => {}
+                    }
+                });
+
+                let mut config = Config {
+                    scrape_interval: Duration::from_secs(60),
+                    scrape_timeout: Duration::from_secs(5),
+                    initial_delay: Duration::from_secs(30),
+                    ..Config::default()
+                };
+                if use_dns_sd {
+                    config.dns_sd_targets = vec![addr.to_string()];
+                } else {
+                    config.targets = vec![addr.to_string()];
+                }
+                let receiver = PrometheusReceiver::new(config).expect("valid receiver config");
+
+                let TestReceiverHarness {
+                    ctrl_chan,
+                    ctrl_tx,
+                    effect_handler,
+                    out_rx: _out_rx,
+                    mut runtime_ctrl_rx,
+                } = build_test_harness(2);
+
+                let handle = tokio::task::spawn_local(async move {
+                    Box::new(receiver).start(ctrl_chan, effect_handler).await
+                });
+
+                ctrl_tx
+                    .send(NodeControlMsg::DrainIngress {
+                        deadline: StdInstant::now() + Duration::from_secs(1),
+                        reason: "drain during initial_delay".to_owned(),
+                    })
+                    .expect("send drain ingress");
+
+                let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+                    .await
+                    .expect("receiver exits without waiting for 30s initial_delay")
+                    .expect("task joins")
+                    .expect("clean exit");
+
+                let ctrl_event =
+                    tokio::time::timeout(Duration::from_secs(1), runtime_ctrl_rx.recv())
+                        .await
+                        .expect("runtime control message arrives")
+                        .expect("runtime control channel open");
+                assert!(
+                    matches!(ctrl_event, RuntimeControlMsg::ReceiverDrained { .. }),
+                    "use_dns_sd={use_dns_sd}"
+                );
+                let _ = stop_tx.send(());
+                tokio::time::timeout(Duration::from_secs(2), server)
+                    .await
+                    .expect("server stops")
+                    .expect("server joins");
+                assert!(
+                    !accepted.get(),
+                    "target should not be scraped during initial_delay (use_dns_sd={use_dns_sd})"
+                );
+            }
+        });
+    }
+
+    /// Scenario: `PrometheusReceiver` runs across multiple ticks with `dns_sd_targets` against a
+    /// local loopback server returning HTTP 500 on tick 1 and HTTP 200 on subsequent ticks.
+    /// Guarantees: the per-tick DNS refresh loop re-scrapes the target, clears failed attempt
+    /// state between ticks, delivers tick 2's metrics downstream, and records accurate started,
+    /// failed, and completed counters.
+    #[test]
+    fn scrapes_and_refreshes_dns_sd_targets() {
+        let rt = setup_test_runtime();
+        rt.block_on(async move {
+            let payload = "# TYPE dns_tick counter\ndns_tick 7\n";
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local test listener");
+            let addr = listener.local_addr().expect("listener address");
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+            // Real loopback TCP I/O cannot run under paused Tokio time; use a generous 5s failure
+            // guard with no wall-clock lower-bound assertions.
+            let server = tokio::task::spawn_local(async move {
+                let mut count = 0usize;
+                loop {
+                    tokio::select! {
+                        res = listener.accept() => {
+                            let Ok((mut socket, _)) = res else { break };
+                            let _ = read_http_request_headers(&mut socket, 4096).await;
+                            count += 1;
+                            let response = if count == 1 {
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_owned()
+                            } else {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                )
+                            };
+                            let _ = socket.write_all(response.as_bytes()).await;
+                        }
+                        _ = &mut stop_rx => break,
+                    }
+                }
+            });
+
+            let mut receiver = PrometheusReceiver::new(Config {
+                scrape_interval: Duration::from_millis(100),
+                scrape_timeout: Duration::from_millis(100),
+                initial_delay: Duration::ZERO,
+                dns_sd_targets: vec![addr.to_string()],
+                ..Config::default()
+            })
+            .expect("valid receiver config");
+            let _registry = attach_test_metrics(&mut receiver);
+
+            let TestReceiverHarness {
+                ctrl_chan,
+                ctrl_tx,
+                effect_handler,
+                out_rx,
+                runtime_ctrl_rx: _runtime_ctrl_rx,
+            } = build_test_harness(4);
+
+            let handle = tokio::task::spawn_local(async move {
+                Box::new(receiver).start(ctrl_chan, effect_handler).await
+            });
+
+            let mut pdata = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("second tick delivers metrics after first tick HTTP 500")
+                .expect("downstream channel open");
+            assert_eq!(pdata.num_items(), 1);
+
+            ctrl_tx
+                .send(NodeControlMsg::Shutdown {
+                    deadline: StdInstant::now() + Duration::from_secs(1),
+                    reason: "done".to_owned(),
+                })
+                .expect("send shutdown");
+            let terminal = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("receiver stops")
+                .expect("task joins")
+                .expect("clean exit");
+            let _ = stop_tx.send(());
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("server stops")
+                .expect("server joins");
+
+            assert!(counter_value(terminal.metrics(), "scrapes.started") >= 2);
+            assert_eq!(counter_value(terminal.metrics(), "scrapes.failed"), 1);
+            assert!(counter_value(terminal.metrics(), "scrapes.completed") >= 1);
+            assert!(counter_value(terminal.metrics(), "batches.sent") >= 1);
         });
     }
 
