@@ -170,6 +170,21 @@ pub enum Error {
         to_empty: bool,
     },
 
+    /// Connections to the same destination cannot be merged into one inbound hyper-edge.
+    #[error(
+        "Node `{node_id}` is the destination of connections that cannot be combined: {}. Connections that share a destination must list the same `to` nodes (or use separate destination nodes), and different outputs of one source node must be listed in the `from` of a single connection\nContext: {context}",
+        connections.join(", ")
+    )]
+    #[diagnostic(code(data_plane::conflicting_inbound_connections), url(docsrs))]
+    ConflictingInboundConnections {
+        /// The context in which the error occurred.
+        context: Box<Context>,
+        /// The destination node id shared by the connections.
+        node_id: NodeId,
+        /// The connections that target the node, each rendered as `[sources] -> [destinations]`.
+        connections: Box<[String]>,
+    },
+
     /// A connection endpoint references a node kind not allowed at that endpoint.
     #[error(
         "Invalid connection `{endpoint}` endpoint node kind for `{node_id}`: expected one of {expected_kinds:?}, got {actual_kind:?}\nContext: {context}"

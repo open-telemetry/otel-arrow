@@ -13,7 +13,7 @@ use crate::{Description, ExtensionId, NodeId, NodeUrn, PipelineGroupId, Pipeline
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// A pipeline configuration describing the interconnections between nodes.
@@ -305,6 +305,13 @@ impl PipelineConnection {
             .dispatch
             .clone()
             .unwrap_or(DispatchPolicy::OneOf)
+    }
+
+    /// Renders this connection as `[sources] -> [destinations]` for error messages.
+    fn describe(&self) -> String {
+        let sources: Vec<String> = self.from_sources().into_iter().map(String::from).collect();
+        let targets: Vec<String> = self.to_nodes().iter().map(ToString::to_string).collect();
+        format!("[{}] -> [{}]", sources.join(", "), targets.join(", "))
     }
 
     #[must_use]
@@ -835,6 +842,7 @@ impl PipelineConfig {
     /// - Duplicate node IDs
     /// - Duplicate output ports (same source node + port name)
     /// - Invalid hyper-edges (missing source or target nodes)
+    /// - Connections that would give a node more than one inbound hyper-edge
     /// - Invalid node-level transport header policy overrides
     pub fn validate(
         &self,
@@ -992,6 +1000,58 @@ impl PipelineConfig {
                 errors.push(Error::CycleDetected {
                     context: Context::new(pipeline_group_id.clone(), pipeline_id.clone()),
                     nodes: cycle,
+                });
+            }
+            self.validate_inbound_hyper_edges(pipeline_group_id, pipeline_id, errors);
+        }
+    }
+
+    /// Validates that all connections to a node can share one inbound hyper-edge.
+    ///
+    /// The engine gives each node a single pdata input, and merges connections into one hyper-edge
+    /// only when they have the same dispatch policy and destination set, and do not use different
+    /// output ports of the same source node.
+    fn validate_inbound_hyper_edges(
+        &self,
+        pipeline_group_id: &PipelineGroupId,
+        pipeline_id: &PipelineId,
+        errors: &mut Vec<Error>,
+    ) {
+        fn can_merge(left: &PipelineConnection, right: &PipelineConnection) -> bool {
+            let left_targets: HashSet<_> = left.to_nodes().into_iter().collect();
+            let right_targets: HashSet<_> = right.to_nodes().into_iter().collect();
+            let right_sources = right.from_sources();
+            left.effective_dispatch_policy() == right.effective_dispatch_policy()
+                && left_targets == right_targets
+                && !left.from_sources().iter().any(|l| {
+                    right_sources.iter().any(|r| {
+                        l.node_id() == r.node_id()
+                            && l.resolved_output_port() != r.resolved_output_port()
+                    })
+                })
+        }
+
+        // The engine drops unconnected nodes before wiring, which can remove a conflict.
+        let mut wired = self.clone();
+        let _ = wired.remove_unconnected_nodes();
+
+        let mut inbound: BTreeMap<NodeId, Vec<&PipelineConnection>> = BTreeMap::new();
+        for connection in &wired.connections {
+            for target in connection.to_nodes().into_iter().collect::<HashSet<_>>() {
+                inbound.entry(target).or_default().push(connection);
+            }
+        }
+
+        for (node_id, connections) in inbound {
+            let conflict = connections
+                .iter()
+                .enumerate()
+                .any(|(i, left)| connections[..i].iter().any(|right| !can_merge(left, right)));
+            if conflict {
+                errors.push(Error::ConflictingInboundConnections {
+                    context: Box::new(Context::new(pipeline_group_id.clone(), pipeline_id.clone())),
+                    node_id,
+                    connections: connections.iter().map(|c| c.describe()).collect(),
                 });
             }
         }
@@ -2395,6 +2455,94 @@ sink:
             }
             other => panic!("expected InvalidConfiguration, got {other:?}"),
         }
+    }
+
+    /// Parses a pipeline whose nodes are fixed and whose `connections` vary.
+    fn pipeline_with_connections(connections: &str) -> Result<super::PipelineConfig, Error> {
+        let yaml = format!(
+            r#"
+nodes:
+  receiver_a: {{ type: "receiver:otlp", config: {{}} }}
+  receiver_b: {{ type: "receiver:otlp", config: {{}} }}
+  router:
+    type: "processor:type_router"
+    outputs: ["traces", "default"]
+    config: {{}}
+  exporter_x: {{ type: "exporter:noop", config: {{}} }}
+  exporter_y: {{ type: "exporter:noop", config: {{}} }}
+connections: {connections}
+"#
+        );
+        super::PipelineConfig::from_yaml("group".into(), "pipe".into(), &yaml)
+    }
+
+    /// Asserts that `connections` is rejected with one error that mentions every name in `expected`.
+    fn assert_inbound_conflict(connections: &str, expected: &[&str]) {
+        match pipeline_with_connections(connections) {
+            Err(Error::InvalidConfiguration { errors }) => {
+                assert_eq!(errors.len(), 1, "expected one error, got {errors:?}");
+                let message = errors[0].to_string();
+                for name in expected {
+                    assert!(message.contains(name), "`{name}` missing from: {message}");
+                }
+            }
+            Err(other) => panic!("expected InvalidConfiguration, got {other:?}"),
+            Ok(_) => panic!("config was accepted, but a node has two inbound hyper-edges"),
+        }
+    }
+
+    /// Scenario: Two output ports of one node reach the same exporter through separate connections.
+    /// Guarantees: The config is rejected and the error names the exporter and both sources.
+    #[test]
+    fn test_rejects_two_ports_of_one_node_to_same_destination() {
+        assert_inbound_conflict(
+            r#"[
+                { from: receiver_a, to: router },
+                { from: 'router["traces"]', to: exporter_x },
+                { from: router, to: exporter_x },
+            ]"#,
+            &["exporter_x", r#"[router["traces"]]"#, "[router]"],
+        );
+    }
+
+    /// Scenario: Two connections have different destination sets that share one exporter.
+    /// Guarantees: The config is rejected and the error names the shared exporter and both sources.
+    #[test]
+    fn test_rejects_overlapping_destination_sets() {
+        assert_inbound_conflict(
+            "[{ from: receiver_a, to: exporter_x }, { from: receiver_b, to: [exporter_x, exporter_y] }]",
+            &["exporter_x", "receiver_a", "receiver_b"],
+        );
+    }
+
+    /// Scenario: Connections share a destination in ways the engine merges into one hyper-edge.
+    /// Guarantees: These configs stay valid, whatever the order of the destinations.
+    #[test]
+    fn test_accepts_connections_that_merge_into_one_hyper_edge() {
+        for connections in [
+            // Separate sources, same destination.
+            "[{ from: receiver_a, to: exporter_x }, { from: receiver_b, to: exporter_x }]",
+            // Same destination set, listed in a different order.
+            "[{ from: receiver_a, to: [exporter_x, exporter_y] }, { from: receiver_b, to: [exporter_y, exporter_x] }]",
+            // Two ports of one node inside a single connection.
+            r#"[
+                { from: receiver_a, to: router },
+                { from: ['router["traces"]', 'router["default"]'], to: exporter_x },
+            ]"#,
+        ] {
+            let result = pipeline_with_connections(connections);
+            assert!(result.is_ok(), "rejected {connections}: {result:?}");
+        }
+    }
+
+    /// Scenario: Destination sets differ only by a processor with no output, which the engine drops.
+    /// Guarantees: The config stays valid, because the wired graph has no conflict.
+    #[test]
+    fn test_accepts_conflict_removed_by_pruning_unconnected_nodes() {
+        let result = pipeline_with_connections(
+            "[{ from: receiver_a, to: exporter_x }, { from: receiver_b, to: [exporter_x, router] }]",
+        );
+        assert!(result.is_ok(), "rejected: {result:?}");
     }
 
     #[test]
