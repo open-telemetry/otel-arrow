@@ -117,9 +117,16 @@ pub struct RawScopeSpans<'a> {
     byte_parser: ProtoBytesParser<'a, ScopeSpansFieldRanges>,
 }
 
+impl RawScopeSpans<'_> {
+    pub(crate) fn has_repeated_scope(&self) -> bool {
+        self.byte_parser.field_ranges().has_repeated_scope.get()
+    }
+}
+
 /// Known field offsets within byte buffer for fields in `ScopeSpans` message
 pub struct ScopeSpansFieldRanges {
     scope: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
+    has_repeated_scope: Cell<bool>,
     schema_url: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
     first_span: Cell<Option<(NonZeroUsize, NonZeroUsize)>>,
 }
@@ -128,6 +135,7 @@ impl FieldRanges for ScopeSpansFieldRanges {
     fn new() -> Self {
         Self {
             scope: Cell::new(None),
+            has_repeated_scope: Cell::new(false),
             schema_url: Cell::new(None),
             first_span: Cell::new(None),
         }
@@ -152,7 +160,11 @@ impl FieldRanges for ScopeSpansFieldRanges {
 
         if wire_type == wire_types::LEN {
             match field_num {
-                SCOPE_SPANS_SCOPE => self.scope.set(Some(range)),
+                SCOPE_SPANS_SCOPE => {
+                    if self.scope.replace(Some(range)).is_some() {
+                        self.has_repeated_scope.set(true);
+                    }
+                }
                 SCOPE_SPANS_SCHEMA_URL => self.schema_url.set(Some(range)),
                 SCOPE_SPANS_SPANS if self.first_span.get().is_none() => {
                     self.first_span.set(Some(range));
