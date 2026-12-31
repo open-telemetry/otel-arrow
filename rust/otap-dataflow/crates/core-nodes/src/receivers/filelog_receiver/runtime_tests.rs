@@ -5283,8 +5283,8 @@ fn reappearance_during_rotate_wait_cancels_rotation_finalization() {
 
     // Reintroduce the original inode under the include glob before rotate_wait expires.
     let recovered = fixture.temp.path().join("recovered.log");
-    std::fs::rename(&away, &recovered).unwrap();
     writer1.write_all(b"after-reappear\n").unwrap();
+    std::fs::rename(&away, &recovered).unwrap();
     pipeline.next("after-reappear").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 24);
 
@@ -6061,7 +6061,22 @@ fn finalization_cutoff_cancels_when_reappearance_arrives_before_cutoff() {
             DiscoveryEvent::PassFinished | DiscoveryEvent::DeliveryPaused => {}
         }
     }
+    while pipeline.discovery.try_recv().is_ok() {}
     release.send(()).unwrap();
+    // Discovery cannot begin its next pass until the read worker has processed Cutoff
+    // and cancelled finalization on the queued reappearance evidence.
+    loop {
+        if matches!(
+            pipeline
+                .discovery
+                .recv_timeout(LIMIT)
+                .expect("discovery pass after cutoff"),
+            DiscoveryEvent::Pass
+        ) {
+            break;
+        }
+    }
+    let _ = pipeline.files_snapshot();
 
     // Appending new data to the reappeared file must be delivered on the still-Active record.
     std::fs::OpenOptions::new()
@@ -6070,6 +6085,7 @@ fn finalization_cutoff_cancels_when_reappearance_arrives_before_cutoff() {
         .unwrap()
         .write_all(b"line-2\n")
         .unwrap();
+    clock.send_modify(|now| *now += Duration::from_millis(50));
     pipeline.next("line-2").reply.send(true).unwrap();
     assert_eq!(pipeline.applied.recv_timeout(LIMIT).unwrap(), 14);
     assert!(
