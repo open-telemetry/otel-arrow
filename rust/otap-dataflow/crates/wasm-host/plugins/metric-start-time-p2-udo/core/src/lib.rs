@@ -123,6 +123,11 @@ impl SumCache {
         kind: u8,
         bits: u64,
     ) -> Option<(i64, u64)> {
+        // Non-finite floats cannot establish a valid baseline or monotonic
+        // comparison; drop them without mutating existing series state.
+        if kind == 1 && !f64::from_bits(bits).is_finite() {
+            return None;
+        }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_seen_ns = entry.last_seen_ns.max(ts);
             let is_reset = entry.value_kind != kind
@@ -318,5 +323,50 @@ mod tests {
         assert_eq!(c0.start_times, vec![0]);
         assert_eq!(c0.value_bits, vec![40]);
         assert_eq!(c1.keep, Some(vec![false]));
+    }
+
+    /// Scenario: A double series receives `NaN` and `+/-Inf` points both before seeding and
+    /// after establishing a finite baseline, followed by steady increments and a counter reset.
+    /// Guarantees: Non-finite points are dropped without poisoning cached baselines or breaking
+    /// subsequent reset detection.
+    #[test]
+    fn non_finite_double_points_do_not_poison_series_state() {
+        let mut cache = SumCache::new(PluginConfig::default());
+        let key = (9, 9);
+
+        // Non-finite points before seeding must not create a poisoned entry.
+        assert_eq!(
+            cache.process_point_baseline(key, 10, 1, f64::NAN.to_bits()),
+            None
+        );
+        assert_eq!(
+            cache.process_point_baseline(key, 15, 1, f64::INFINITY.to_bits()),
+            None
+        );
+
+        // First finite point seeds cleanly.
+        let d10 = 10.0f64.to_bits();
+        let d50 = 50.0f64.to_bits();
+        assert_eq!(cache.process_point_baseline(key, 20, 1, d10), None);
+        assert_eq!(
+            cache.process_point_baseline(key, 30, 1, d50),
+            Some((20, d10))
+        );
+
+        // Mid-series NaN and -Inf drop without clobbering last_bits = 50.0.
+        assert_eq!(
+            cache.process_point_baseline(key, 35, 1, f64::NAN.to_bits()),
+            None
+        );
+        assert_eq!(
+            cache.process_point_baseline(key, 36, 1, f64::NEG_INFINITY.to_bits()),
+            None
+        );
+
+        // A true counter reset to 5.0 < 50.0 is still detected and reseeds cleanly.
+        let d5 = 5.0f64.to_bits();
+        let d8 = 8.0f64.to_bits();
+        assert_eq!(cache.process_point_baseline(key, 40, 1, d5), None);
+        assert_eq!(cache.process_point_baseline(key, 50, 1, d8), Some((40, d5)));
     }
 }
