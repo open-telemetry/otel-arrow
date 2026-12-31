@@ -23,6 +23,8 @@ mod pdata_conversions;
 
 pub mod metrics;
 
+pub mod error_type;
+
 mod bearer_authorization;
 
 /// testing utilities

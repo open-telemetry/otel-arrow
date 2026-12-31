@@ -8,6 +8,7 @@ use otel_arrow_dfe_otap::pdata::OtapPdata;
 use otel_arrow_dfe_pdata::views::otap::OtapMetricsView;
 use otel_arrow_dfe_pdata::views::otlp::bytes::metrics::RawMetricsData;
 use otel_arrow_dfe_pdata_codec::PdataEncoding;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Cap publications at 20 MB to leave headroom below the 20 MiB limit.
@@ -80,6 +81,27 @@ pub(crate) enum PrepareError {
     Mapping(#[from] otlp_to_geneva::MappingError),
     #[error(transparent)]
     Encoding(#[from] encoder::EncodeError),
+}
+
+impl PrepareError {
+    /// Classifies this preparation failure with the shared `error.type` taxonomy.
+    pub(crate) const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::UnsupportedPayload
+            | Self::Mapping(otlp_to_geneva::MappingError::InvalidConfig(_)) => {
+                ErrorType::Configuration
+            }
+            Self::SystemTime => ErrorType::Internal,
+            Self::Decode(_) | Self::Mapping(otlp_to_geneva::MappingError::InvalidUtf8(_)) => {
+                ErrorType::Decoding
+            }
+            Self::Mapping(otlp_to_geneva::MappingError::MemoryLimit { .. }) => {
+                ErrorType::ResourceExhausted
+            }
+            Self::Mapping(otlp_to_geneva::MappingError::ReceiveTimeOverflow)
+            | Self::Encoding(_) => ErrorType::Encoding,
+        }
+    }
 }
 
 /// Fixtures shared by the preparation and export loop tests.

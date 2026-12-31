@@ -34,7 +34,7 @@ use super::state::AzureMonitorExporterState;
 use super::transformer::Transformer;
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataDelivery, PdataEffectHandlerExtension};
 
-use otel_arrow_dfe_telemetry::common_attributes::{HttpResponse, Outcome};
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, HttpResponse, Outcome};
 
 use bytes::Bytes;
 use std::cell::RefCell;
@@ -233,8 +233,7 @@ impl AzureMonitorExporter {
     ) -> Result<(), EngineError> {
         // Export failed - Nack ALL messages in this batch, remove entirely
         let failed_messages = self.state.remove_batch_failure(batch_id);
-        // A 4xx client-error status is a backend refusal, not an exporter
-        // failure; classify the terminal batch outcome the same way the shared
+        // Classify the terminal batch outcome the same way the shared
         // per-attempt metrics do. `is_refusal` unwraps the retry-exhausted
         // `ExportFailed` wrapper so a non-retryable 4xx still reports `refused`.
         let outcome = if error.is_refusal() {
@@ -285,7 +284,9 @@ impl AzureMonitorExporter {
             let completed = attempt
                 .run(async |attempt| {
                     attempt.set_item_count_with(|| pending_batch.row_count);
-                    Err::<std::time::Duration, _>(attempt.failed(Error::NoBearerToken { reason }))
+                    Err::<std::time::Duration, _>(
+                        attempt.error(ErrorType::Unavailable, Error::NoBearerToken { reason }),
+                    )
                 })
                 .await;
             let _ = self.metrics.borrow_mut().boundary.record(completed);
@@ -1218,6 +1219,14 @@ mod tests {
             attempted_messages(&snapshots, Outcome::Success),
             0,
             "the no-token drop must not record a successful attempt"
+        );
+        assert!(
+            snapshots.iter().any(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("outcome") == Some("failure")
+                    && snapshot.measurement_attribute_value("error.type") == Some("unavailable")
+            }),
+            "the no-token drop is a local failure classified as `unavailable`"
         );
     }
 

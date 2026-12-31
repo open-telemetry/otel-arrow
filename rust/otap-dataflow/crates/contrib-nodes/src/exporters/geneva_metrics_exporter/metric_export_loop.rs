@@ -20,6 +20,7 @@ use otel_arrow_dfe_otap::http_client_auth::{
 };
 use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_otap::pdata::OtapPdata;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use std::future::poll_fn;
 use std::time::Instant;
 
@@ -67,8 +68,7 @@ impl InFlightPublication {
     ) -> CompletedPublication {
         let result = match result {
             Ok(()) => Ok(()),
-            Err(error) if error.is_refusal() => Err(self.attempt.refused(error)),
-            Err(error) => Err(self.attempt.failed(error)),
+            Err(error) => Err(self.attempt.error(error.error_type(), error)),
         };
         CompletedPublication {
             data: self.data,
@@ -153,13 +153,21 @@ impl GenevaMetricsExporter {
         Box::pin(async move { effect_handler.notify_nack(nack).await })
     }
 
-    fn refuse(
+    /// Records an attempt that ended before publication and Nacks its data.
+    ///
+    /// `None` records an unclassified refusal for cases without a shared
+    /// error type, such as shutdown.
+    fn reject_unpublished(
         &mut self,
         attempt: ExporterAttempt,
+        error_type: Option<ErrorType>,
         nack: NackMsg<OtapPdata>,
         effect_handler: &EffectHandler<OtapPdata>,
     ) -> CompletionFuture {
-        let result = Err::<(), _>(attempt.refused(()));
+        let result = Err::<(), _>(match error_type {
+            Some(error_type) => attempt.error(error_type, ()),
+            None => attempt.refused(()),
+        });
         _ = self.metrics.record(attempt.complete(result));
         Self::nack_completion(effect_handler, nack)
     }
@@ -178,14 +186,24 @@ impl GenevaMetricsExporter {
                 data,
                 NackCause::Refused,
             );
-            return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
+            return WorkState::Notifying(self.reject_unpublished(
+                attempt,
+                Some(ErrorType::Configuration),
+                nack,
+                effect_handler,
+            ));
         }
 
         // ExporterInbox force-drains pdata during shutdown even when normal
         // admission is closed, so re-check auth before doing publication work.
         if !self.publisher.is_ready(self.auth.is_ready()) {
             let nack = NackMsg::new(self.auth.not_ready_reason(), data);
-            return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
+            return WorkState::Notifying(self.reject_unpublished(
+                attempt,
+                Some(ErrorType::Authentication),
+                nack,
+                effect_handler,
+            ));
         }
 
         // TODO: Use the pattern from #4509 to prepare large inputs in small chunks,
@@ -248,11 +266,7 @@ impl GenevaMetricsExporter {
             | PrepareError::Encoding(_) => (true, NackCause::Refused),
         };
         let reason = error.to_string();
-        let result = if cause == NackCause::Refused {
-            Err::<(), _>(attempt.refused(error))
-        } else {
-            Err(attempt.failed(error))
-        };
+        let result = Err::<(), _>(attempt.error(error.error_type(), error));
         _ = self.metrics.record(attempt.complete(result));
         let nack = if permanent {
             NackMsg::new_permanent_with_cause(reason, data, cause)
@@ -276,12 +290,22 @@ impl GenevaMetricsExporter {
         attempt.set_item_count_with(|| packet.metrics.len() as u64);
         if tokio::time::Instant::now() >= deadline {
             let nack = NackMsg::new(PublishError::DeadlineExceeded.to_string(), data);
-            return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
+            return WorkState::Notifying(self.reject_unpublished(
+                attempt,
+                Some(ErrorType::Timeout),
+                nack,
+                effect_handler,
+            ));
         }
         let header = self.auth.header().filter(|_| self.auth.is_ready());
         if !self.publisher.is_ready(header.is_some()) {
             let nack = NackMsg::new(self.auth.not_ready_reason(), data);
-            return WorkState::Notifying(self.refuse(attempt, nack, effect_handler));
+            return WorkState::Notifying(self.reject_unpublished(
+                attempt,
+                Some(ErrorType::Authentication),
+                nack,
+                effect_handler,
+            ));
         }
         let auth_generation = header.as_ref().map(|(_, _, generation)| *generation);
         let source_auth = header.map(|(name, value, _)| (name, value));
@@ -420,6 +444,7 @@ impl GenevaMetricsExporter {
             let result = match result {
                 Some(Ok(result)) => result,
                 None | Some(Err(_)) => {
+                    // Shutdown has no shared error type yet, so this stays unclassified.
                     let result = Err::<(), _>(publication.attempt.failed(()));
                     _ = self.metrics.record(publication.attempt.complete(result));
                     otel_warn!(
@@ -550,8 +575,12 @@ impl Exporter<OtapPdata> for GenevaMetricsExporter {
                             let mut attempt = self.metrics.attempt(data.signal_type());
                             attempt.set_item_count_with(|| data.num_items() as u64);
                             let nack = NackMsg::new(SHUTDOWN_AT_CAPACITY_MESSAGE, data);
-                            work =
-                                WorkState::Notifying(self.refuse(attempt, nack, &effect_handler));
+                            work = WorkState::Notifying(self.reject_unpublished(
+                                attempt,
+                                None,
+                                nack,
+                                &effect_handler,
+                            ));
                             continue;
                         }
                     }
@@ -910,6 +939,31 @@ mod tests {
                     .map(|index| &snapshot.get_metrics()[index])
             })
             .expect("expected shared exporter metric")
+    }
+
+    /// Sums shared attempted messages for one `outcome` and optional `error.type`.
+    fn attempted_messages(
+        snapshots: &[MetricSetSnapshot],
+        outcome: &str,
+        error_type: Option<&str>,
+    ) -> u64 {
+        snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("signal") == Some("metrics")
+                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                    && snapshot.measurement_attribute_value("error.type") == error_type
+            })
+            .filter_map(|snapshot| {
+                snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|field| field.name == "messages")
+                    .map(|index| snapshot.get_metrics()[index].to_u64_lossy())
+            })
+            .sum()
     }
 
     fn assert_metric(snapshots: &[MetricSetSnapshot], outcome: &str, name: &str, expected: u64) {
@@ -1668,7 +1722,9 @@ mod tests {
     }
 
     /// Scenario: Preparation encounters malformed input, a local clock failure, or invalid local configuration.
-    /// Guarantees: Input errors are permanently refused, clock failures remain retryable, and local configuration errors are not blamed on the caller.
+    /// Guarantees: Input errors are permanently refused NACKs, clock failures remain retryable, and local configuration errors are not blamed on the caller.
+    /// Every preparation path records a shared `outcome=failure` attempt with its `error.type`
+    /// (`decoding`, `internal`, `encoding`, or `configuration`).
     #[tokio::test]
     async fn preparation_failures_distinguish_input_from_local_errors() {
         use bytes::Bytes;
@@ -1725,8 +1781,22 @@ mod tests {
             Err(otel_arrow_dfe_channel::error::RecvError::Empty),
         ));
         let snapshots = exporter.metrics.terminal_snapshots();
-        assert_metric(&snapshots, "refused", "messages", 1);
-        assert_metric(&snapshots, "failure", "messages", 4);
+        // Malformed input cannot be decoded, which is a failure under the
+        // shared taxonomy; no preparation path is a destination refusal.
+        for (error_type, expected) in [
+            ("decoding", 1),
+            ("internal", 1),
+            ("encoding", 2),
+            ("configuration", 1),
+        ] {
+            assert_eq!(
+                attempted_messages(&snapshots, "failure", Some(error_type)),
+                expected,
+                "failure {error_type}"
+            );
+        }
+        assert_eq!(attempted_messages(&snapshots, "failure", None), 0);
+        assert_eq!(attempted_messages(&snapshots, "refused", None), 0);
     }
 
     /// Scenario: Ordinary OTLP, split OTLP, and dictionary-encoded OTAP inputs exceed the configured normalization/mapping budget.

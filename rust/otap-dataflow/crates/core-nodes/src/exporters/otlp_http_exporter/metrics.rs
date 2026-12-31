@@ -8,6 +8,7 @@ use otel_arrow_dfe_config::SignalType;
 use otel_arrow_dfe_engine::context::PipelineContext;
 use otel_arrow_dfe_otap::http_client_auth::HttpClientAuthProvider;
 use otel_arrow_dfe_otap::metrics::ExporterMetrics;
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::diagnostics::{DiagnosticErrorKind, SignalDiagnostics, SignalSet};
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::instrument::{Counter, UpDownCounter};
@@ -66,18 +67,29 @@ impl OtlpHttpExporterErrorType {
             _ => Self::Other,
         }
     }
+}
 
-    /// Returns whether the destination refused the attempt without an exporter failure.
-    #[must_use]
-    pub(super) const fn is_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::Authentication
-                | Self::Authorization
-                | Self::Throttled
-                | Self::Rejected
-                | Self::PartialRejection
-        )
+impl From<OtlpHttpExporterErrorType> for ErrorType {
+    fn from(error_type: OtlpHttpExporterErrorType) -> Self {
+        match error_type {
+            OtlpHttpExporterErrorType::Encoding | OtlpHttpExporterErrorType::Compression => {
+                Self::Encoding
+            }
+            OtlpHttpExporterErrorType::Authentication => Self::Authentication,
+            OtlpHttpExporterErrorType::Authorization => Self::Authorization,
+            OtlpHttpExporterErrorType::Timeout => Self::Timeout,
+            OtlpHttpExporterErrorType::Throttled => Self::ResourceExhausted,
+            OtlpHttpExporterErrorType::Unavailable => Self::Unavailable,
+            OtlpHttpExporterErrorType::Rejected | OtlpHttpExporterErrorType::PartialRejection => {
+                Self::Rejected
+            }
+            OtlpHttpExporterErrorType::ServerError => Self::ServerError,
+            OtlpHttpExporterErrorType::Transport => Self::Transport,
+            // The response exceeded this exporter's own configured limit.
+            OtlpHttpExporterErrorType::ResponseTooLarge => Self::Internal,
+            OtlpHttpExporterErrorType::ResponseDecode => Self::Decoding,
+            OtlpHttpExporterErrorType::Other => Self::Other,
+        }
     }
 }
 
@@ -307,8 +319,87 @@ mod tests {
         }
     }
 
-    /// Scenario: One successful and one failed OTLP HTTP export are recorded.
-    /// Guarantees: The failure has one matching error bucket while success has none.
+    /// Scenario: Every OTLP HTTP exporter failure category is mapped to the shared taxonomy.
+    /// Guarantees: Destination refusals stay refused, while local limits and
+    /// response decoding are failures with a shared `error.type`.
+    #[test]
+    fn exporter_error_types_map_to_shared_error_types() {
+        let cases = [
+            (OtlpHttpExporterErrorType::Encoding, ErrorType::Encoding),
+            (OtlpHttpExporterErrorType::Compression, ErrorType::Encoding),
+            (
+                OtlpHttpExporterErrorType::Authentication,
+                ErrorType::Authentication,
+            ),
+            (
+                OtlpHttpExporterErrorType::Authorization,
+                ErrorType::Authorization,
+            ),
+            (OtlpHttpExporterErrorType::Timeout, ErrorType::Timeout),
+            (
+                OtlpHttpExporterErrorType::Throttled,
+                ErrorType::ResourceExhausted,
+            ),
+            (
+                OtlpHttpExporterErrorType::Unavailable,
+                ErrorType::Unavailable,
+            ),
+            (OtlpHttpExporterErrorType::Rejected, ErrorType::Rejected),
+            (
+                OtlpHttpExporterErrorType::PartialRejection,
+                ErrorType::Rejected,
+            ),
+            (
+                OtlpHttpExporterErrorType::ServerError,
+                ErrorType::ServerError,
+            ),
+            (OtlpHttpExporterErrorType::Transport, ErrorType::Transport),
+            (
+                OtlpHttpExporterErrorType::ResponseTooLarge,
+                ErrorType::Internal,
+            ),
+            (
+                OtlpHttpExporterErrorType::ResponseDecode,
+                ErrorType::Decoding,
+            ),
+            (OtlpHttpExporterErrorType::Other, ErrorType::Other),
+        ];
+
+        for (error_type, expected) in cases {
+            assert_eq!(ErrorType::from(error_type), expected);
+        }
+    }
+
+    fn attempted_messages(
+        snapshots: &[MetricSetSnapshot],
+        outcome: &str,
+        error_type: Option<&str>,
+    ) -> u64 {
+        snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.descriptor().name == "exporter.attempted"
+                    && snapshot.measurement_attribute_value("signal") == Some("metrics")
+                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
+                    && snapshot.measurement_attribute_value("error.type") == error_type
+            })
+            .filter_map(|snapshot| {
+                snapshot
+                    .descriptor()
+                    .metrics
+                    .iter()
+                    .position(|metric| metric.name == "messages")
+                    .map(|index| snapshot.get_metrics()[index].to_u64_lossy())
+            })
+            .sum()
+    }
+
+    /// Scenario: One OTLP HTTP export succeeds, one is throttled (HTTP 429),
+    /// and one hits the exporter's own response-size limit.
+    /// Guarantees: Success has no `error.type`; throttling is
+    /// `outcome=refused,error.type=resource_exhausted`; the local limit is
+    /// `outcome=failure,error.type=internal`; legacy failures still count the
+    /// node-specific category.
     #[test]
     fn failure_classification_is_paired_with_the_terminal_outcome() {
         let mut metrics = new_metrics();
@@ -319,27 +410,30 @@ mod tests {
                 .run(async |_| Ok::<_, ErrorWithOutcome<OtlpHttpExporterErrorType>>(())),
         );
         metrics.boundary.record(completed).unwrap();
-        let completed =
-            futures::executor::block_on(metrics.boundary.attempt(SignalType::Metrics).run(
-                async |attempt| Err::<(), _>(attempt.refused(OtlpHttpExporterErrorType::Throttled)),
-            ));
-        let error_type = metrics.boundary.record(completed).unwrap_err();
-        metrics.record_failure(SignalType::Metrics, error_type);
+        for error_type in [
+            OtlpHttpExporterErrorType::from_status(StatusCode::TOO_MANY_REQUESTS),
+            OtlpHttpExporterErrorType::ResponseTooLarge,
+        ] {
+            let completed =
+                futures::executor::block_on(metrics.boundary.attempt(SignalType::Metrics).run(
+                    async |attempt| Err::<(), _>(attempt.error(error_type.into(), error_type)),
+                ));
+            let error_type = metrics.boundary.record(completed).unwrap_err();
+            metrics.record_failure(SignalType::Metrics, error_type);
+        }
 
         let snapshots = metrics.boundary.terminal_snapshots();
-        for outcome in ["success", "refused"] {
-            assert!(snapshots.iter().any(|snapshot| {
-                snapshot.descriptor().name == "exporter.attempted"
-                    && snapshot.measurement_attribute_value("signal") == Some("metrics")
-                    && snapshot.measurement_attribute_value("outcome") == Some(outcome)
-                    && snapshot
-                        .descriptor()
-                        .metrics
-                        .iter()
-                        .position(|metric| metric.name == "messages")
-                        .is_some_and(|index| snapshot.get_metrics()[index].to_u64_lossy() == 1)
-            }));
-        }
+        assert_eq!(attempted_messages(&snapshots, "success", None), 1);
+        assert_eq!(
+            attempted_messages(&snapshots, "refused", Some("resource_exhausted")),
+            1
+        );
+        assert_eq!(
+            attempted_messages(&snapshots, "failure", Some("internal")),
+            1
+        );
+        assert_eq!(attempted_messages(&snapshots, "refused", None), 0);
+        assert_eq!(attempted_messages(&snapshots, "failure", None), 0);
         assert_eq!(
             metrics
                 .failures

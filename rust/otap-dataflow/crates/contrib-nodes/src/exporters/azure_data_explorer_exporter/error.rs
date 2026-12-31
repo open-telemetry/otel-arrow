@@ -1,6 +1,9 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use otel_arrow_dfe_otap::error_type::from_http_status;
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome};
+
 /// Network failure category used in ADX diagnostics.
 #[derive(Debug, Clone)]
 pub enum NetworkErrorKind {
@@ -222,23 +225,41 @@ impl Error {
         }
     }
 
-    /// Return whether the backend explicitly rejected this attempt.
+    /// Classify this error with the shared `error.type` taxonomy.
+    ///
+    /// Destination HTTP statuses use the shared HTTP status classifier, so
+    /// 408 and 5xx responses are failures while other 4xx responses are
+    /// refusals. Limits checked before sending are local encoding failures.
     #[must_use]
-    pub fn is_refusal(&self) -> bool {
+    pub fn error_type(&self) -> ErrorType {
         match self {
-            Self::RateLimited { .. }
-            | Self::RowTooLarge { .. }
+            Self::Config(_) | Self::InvalidTransformationLimit { .. } | Self::NotImplemented => {
+                ErrorType::Configuration
+            }
+            Self::Network {
+                kind: NetworkErrorKind::Timeout,
+                ..
+            }
+            | Self::OperationTimeout { .. } => ErrorType::Timeout,
+            Self::Network { .. } => ErrorType::Transport,
+            Self::RateLimited { .. } => ErrorType::ResourceExhausted,
+            Self::ServerError { status, .. }
+            | Self::UnexpectedStatus { status, .. }
+            | Self::ResponseBody { status, .. } => from_http_status(*status),
+            Self::ExportFailed { last_error, .. } => last_error.error_type(),
+            Self::RowTooLarge { .. }
             | Self::RequestTooLarge { .. }
             | Self::TooManyRows { .. }
             | Self::TransformationDepthLimitExceeded { .. }
-            | Self::TransformationWorkLimitExceeded { .. }
-            | Self::InvalidMetricData { .. } => true,
-            Self::UnexpectedStatus { status, .. } | Self::ResponseBody { status, .. } => {
-                status.is_client_error()
-            }
-            Self::ExportFailed { last_error, .. } => last_error.is_refusal(),
-            _ => false,
+            | Self::TransformationWorkLimitExceeded { .. } => ErrorType::Encoding,
+            Self::InvalidMetricData { .. } => ErrorType::Rejected,
         }
+    }
+
+    /// Return whether the shared outcome for this error is `refused`.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        self.error_type().outcome() == Outcome::Refused
     }
 
     /// Return whether retrying the same request without changes cannot succeed.

@@ -5,6 +5,8 @@ use super::token_exchange::TokenExchange;
 use futures::future::Either;
 #[cfg(test)]
 use futures::future::LocalBoxFuture;
+use otel_arrow_dfe_otap::error_type::from_http_status;
+use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome};
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use std::rc::Rc;
@@ -109,8 +111,34 @@ impl PublishError {
         }
     }
 
+    /// Classifies this error with the shared `error.type` taxonomy.
+    pub(crate) fn error_type(&self) -> ErrorType {
+        match self {
+            // Local token problems: no remote party refused the publication.
+            Self::SourceTokenUnavailable => ErrorType::Unavailable,
+            Self::InvalidPublicationToken => ErrorType::Internal,
+            Self::DeadlineExceeded => ErrorType::Timeout,
+            Self::Request(error) | Self::TokenExchangeRequest(error) => {
+                if error.is_timeout() {
+                    ErrorType::Timeout
+                } else {
+                    ErrorType::Transport
+                }
+            }
+            Self::Response { status }
+            | Self::TokenExchangeResponse { status }
+            | Self::ExchangedTokenPublicationResponse { status } => from_http_status(*status),
+            Self::InvalidExchangeResponse(_) | Self::MissingExchangeField { .. } => {
+                ErrorType::Decoding
+            }
+            // The response exceeded this exporter's own size limit.
+            Self::ExchangeResponseTooLarge { .. } => ErrorType::Internal,
+            Self::InvalidPublicationEndpoint(_) => ErrorType::Configuration,
+        }
+    }
+
     pub(crate) fn is_refusal(&self) -> bool {
-        matches!(self, Self::Response { status } | Self::TokenExchangeResponse { status } | Self::ExchangedTokenPublicationResponse { status } if status.is_client_error() && *status != StatusCode::REQUEST_TIMEOUT)
+        self.error_type().outcome() == Outcome::Refused
     }
 }
 
@@ -505,6 +533,32 @@ mod tests {
                     "{error}"
                 );
             }
+        }
+    }
+
+    /// Scenario: publication fails locally before any destination response
+    /// (no source token, an unusable token, an invalid endpoint, or an oversized
+    /// token-exchange response).
+    /// Guarantees: each local error is a shared `failure` with a non-refusal
+    /// `error.type`, so `is_refusal()` never marks a local problem as a
+    /// destination refusal or changes the permanent Nack cause.
+    #[test]
+    fn local_publish_errors_are_failures_not_refusals() {
+        for (error, expected) in [
+            (PublishError::SourceTokenUnavailable, ErrorType::Unavailable),
+            (PublishError::InvalidPublicationToken, ErrorType::Internal),
+            (
+                PublishError::InvalidPublicationEndpoint("bad".to_owned()),
+                ErrorType::Configuration,
+            ),
+            (
+                PublishError::ExchangeResponseTooLarge { limit: 1 },
+                ErrorType::Internal,
+            ),
+        ] {
+            assert_eq!(error.error_type(), expected, "{error}");
+            assert_eq!(error.error_type().outcome(), Outcome::Failure, "{error}");
+            assert!(!error.is_refusal(), "{error}");
         }
     }
 }

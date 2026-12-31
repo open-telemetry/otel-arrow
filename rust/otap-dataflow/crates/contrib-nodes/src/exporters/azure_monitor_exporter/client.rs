@@ -269,8 +269,7 @@ impl LogsIngestionClient {
                 attempt.set_payload_size_with(|| body.len());
                 match self.try_export_request(body, auth_header).await {
                     Ok(duration) => Ok(duration),
-                    Err(error) if error.is_refusal() => Err(attempt.refused(error)),
-                    Err(error) => Err(attempt.failed(error)),
+                    Err(error) => Err(attempt.error(error.error_type(), error)),
                 }
             })
             .await;
@@ -370,7 +369,7 @@ mod tests {
     use super::*;
     use otel_arrow_dfe_engine::Interests;
     use otel_arrow_dfe_engine::testing::test_pipeline_ctx_with_interests;
-    use otel_arrow_dfe_telemetry::common_attributes::Outcome;
+    use otel_arrow_dfe_telemetry::common_attributes::{ErrorType, Outcome};
     use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
     use reqwest::header::HeaderValue;
     use std::cell::RefCell;
@@ -485,7 +484,8 @@ mod tests {
     }
 
     /// Scenario: HTTP attempts terminate as accepted, backend-refused, and exporter/transport failures.
-    /// Guarantees: Every 4xx client-error status is a refusal; 5xx and transport errors remain failures.
+    /// Guarantees: Every 4xx client-error status except 408 is a refusal; 408, 5xx, and transport
+    /// errors remain failures, and each records the matching shared `error.type`.
     #[test]
     fn classifies_shared_export_attempt_outcomes() {
         assert!(Error::unauthorized(String::new()).is_refusal());
@@ -529,6 +529,46 @@ mod tests {
                 retry_after: None,
             }
             .is_refusal()
+        );
+        let request_timeout = Error::UnexpectedStatus {
+            status: reqwest::StatusCode::REQUEST_TIMEOUT,
+            body: String::new(),
+        };
+        assert!(!request_timeout.is_refusal());
+        assert_eq!(request_timeout.error_type(), ErrorType::Timeout);
+        assert_eq!(
+            Error::unauthorized(String::new()).error_type(),
+            ErrorType::Authentication
+        );
+        assert_eq!(
+            Error::forbidden(String::new()).error_type(),
+            ErrorType::Authorization
+        );
+        assert_eq!(Error::PayloadTooLarge.error_type(), ErrorType::Rejected);
+        assert_eq!(
+            Error::RateLimited {
+                body: String::new(),
+                retry_after: None,
+            }
+            .error_type(),
+            ErrorType::ResourceExhausted
+        );
+        assert_eq!(
+            Error::ServerError {
+                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                body: String::new(),
+                retry_after: None,
+            }
+            .error_type(),
+            ErrorType::Unavailable
+        );
+        assert_eq!(
+            Error::ExportFailed {
+                attempts: 3,
+                last_error: Box::new(Error::PayloadTooLarge),
+            }
+            .error_type(),
+            ErrorType::Rejected
         );
     }
 

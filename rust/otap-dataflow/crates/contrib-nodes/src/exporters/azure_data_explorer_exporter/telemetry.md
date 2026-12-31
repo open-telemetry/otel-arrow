@@ -15,8 +15,13 @@ recorded for each physical ADX submission, including every retry. A failure
 during compression or dispatch setup is recorded as a preparation-only
 attempt. Attempt duration excludes retry backoff.
 
-All shared metrics have bounded `signal` and `outcome` attributes. The
-`duration`, `payload.size`, and `items` measurements are enabled by the
+All shared metrics have bounded `signal` and `outcome` attributes.
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
+The `duration`, `payload.size`, and `items` measurements are enabled by the
 pipeline's telemetry-interest policy.
 
 | Metric name | Description | Type | Produced in file |

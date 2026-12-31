@@ -19,10 +19,10 @@ metrics that realize it are:
 
 | Metric name | Description | Produced in file |
 | --- | --- | --- |
-| `exporter.attempted.messages` | Number of node-local delivery attempts to the Logs Ingestion API, partitioned by `signal` and `outcome`. Internal retries produce additional attempts, and a batch dropped before submission because no usable bearer token is cached records one `failure` attempt. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs`, `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
-| `exporter.attempted.duration` | Duration in seconds of each Logs Ingestion API attempt when component duration is enabled, partitioned by `signal` and `outcome`. Retry backoff is excluded. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
-| `exporter.attempted.payload.size` | Gzip-compressed JSON request-body bytes submitted by each HTTP attempt when payload size is enabled, partitioned by `signal` and `outcome`. HTTP and TLS overhead are excluded. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
-| `exporter.attempted.items` | Number of Azure Monitor rows represented by each HTTP attempt when item counts are enabled, partitioned by `signal` and `outcome`. Internal retries produce additional observations. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
+| `exporter.attempted.messages` | Number of node-local delivery attempts to the Logs Ingestion API, partitioned by `signal`, `outcome`, and `error.type`. Internal retries produce additional attempts, and a batch dropped before submission because no usable bearer token is cached records one `failure` attempt. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs`, `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
+| `exporter.attempted.duration` | Duration in seconds of each Logs Ingestion API attempt when component duration is enabled, partitioned by `signal`, `outcome`, and `error.type`. Retry backoff is excluded. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
+| `exporter.attempted.payload.size` | Gzip-compressed JSON request-body bytes submitted by each HTTP attempt when payload size is enabled, partitioned by `signal`, `outcome`, and `error.type`. HTTP and TLS overhead are excluded. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
+| `exporter.attempted.items` | Number of Azure Monitor rows represented by each HTTP attempt when item counts are enabled, partitioned by `signal`, `outcome`, and `error.type`. Internal retries produce additional observations. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/client.rs` |
 | `exporter.azure_monitor.batches` | Number of compressed batches reaching a terminal result after internal retries, partitioned by `signal` and `outcome`. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
 | `exporter.azure_monitor.batch_size` | Compressed batch size in bytes (min/max/sum/count), recorded at terminal Ack/Nack and partitioned by `signal` and `outcome`. HTTP retries do not produce additional observations. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
 | `exporter.azure_monitor.batch_uncompressed_size` | Uncompressed batch size in bytes (min/max/sum/count), recorded at terminal Ack/Nack and partitioned by `signal` and `outcome`. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
@@ -34,12 +34,15 @@ metrics that realize it are:
 | `exporter.azure_monitor.log_entries_too_large` | Number of log entries rejected for exceeding batch size limit. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
 | `exporter.azure_monitor.heartbeats.sends` | Number of completed heartbeat send attempts. | `crates/contrib-nodes/src/exporters/azure_monitor_exporter/exporter.rs` |
 
-Shared attempt outcomes use `success` for HTTP 2xx responses, `refused` for
-explicit Azure rejections (including HTTP 429), and `failure` for transport or
-backend failures. The terminal batch metrics (`exporter.azure_monitor.batches`,
-`batch_size`, and `batch_uncompressed_size`) reuse the same classification: a
-batch whose final result is a 4xx refusal is recorded under `outcome=refused`,
-while transport and 5xx failures use `outcome=failure`. Enable optional component
+Shared attempt outcomes use `success` for HTTP 2xx responses.
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
+The terminal batch metrics (`exporter.azure_monitor.batches`, `batch_size`,
+and `batch_uncompressed_size`) reuse the same outcome classification without
+`error.type`. Enable optional component
 duration, item counts, and payload size with `runtime_metrics: detailed` or the
 corresponding per-node telemetry policy.
 

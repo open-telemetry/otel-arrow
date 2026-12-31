@@ -421,7 +421,7 @@ impl Exporter<OtapPdata> for ConsoleExporter {
                                 &output,
                             )
                             .await
-                            .map_err(|error| attempt.failed(error))
+                            .map_err(|error| attempt.error(error.into(), error))
                         })
                         .await;
                     let result = self.metrics.boundary.record(completed);

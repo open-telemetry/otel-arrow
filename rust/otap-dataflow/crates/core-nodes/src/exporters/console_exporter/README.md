@@ -302,18 +302,24 @@ runtime metric sets may also be attached by the pipeline telemetry policy.
 
 | Metric | Unit | Attributes | Description |
 | --- | --- | --- | --- |
-| `exporter.exports.messages` | `{message}` | `signal`, `outcome` | PData messages whose console export reached a terminal outcome. A successful outcome means formatting and the stdout write completed without an error. |
-| `exporter.exports.duration` | `s` | `signal`, `outcome` | Time from dequeuing PData through the terminal formatting and stdout write result, excluding Ack notification. |
+| `exporter.attempted.messages` | `{message}` | `signal`, `outcome`, `error.type` | PData messages whose console export reached a terminal outcome. A successful outcome means formatting and the stdout write completed without an error. |
+| `exporter.attempted.duration` | `s` | `signal`, `outcome`, `error.type` | Time from dequeuing PData through the terminal formatting and stdout write result, excluding Ack notification. |
 | `exporter.console.failures.messages` | `{message}` | `format`, `signal`, `error.type` | Failed console exports classified by selected output format and actionable error type. |
 
-`error.type` is one of `otlp_view_creation`, `otap_view_creation`,
-`unsupported_signal`, `formatting`, or `write`. The `format` attribute is fixed
-when the metric set is registered; `signal` and `error.type` are bounded
-per-measurement attributes.
+On `exporter.console.failures`, `error.type` is one of `otlp_view_creation`,
+`otap_view_creation`, `unsupported_signal`, `formatting`, or `write`. The
+`format` attribute is fixed when the metric set is registered; `signal` and
+`error.type` are bounded per-measurement attributes.
+
+Failed and refused attempts carry `error.type`: this exporter classifies its
+node-specific errors into the shared
+[error type taxonomy](../../../../../docs/telemetry/metrics-guide.md#error-types),
+which also determines the `outcome`. Successful attempts never carry
+`error.type`.
 
 Console output remains best effort. The exporter ACKs a message after the
 attempt even when `outcome="failure"`, so `node.input.messages`
-describes pipeline completion while `exporter.exports.messages` describes
+describes pipeline completion while `exporter.attempted.messages` describes
 the actual console export result.
 
 ### Events

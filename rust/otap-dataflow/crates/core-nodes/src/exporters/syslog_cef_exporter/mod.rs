@@ -30,6 +30,7 @@ use otel_arrow_dfe_otap::metrics::{ExporterAttempt, ExporterMetrics};
 use otel_arrow_dfe_otap::pdata::{OtapPdata, PdataEffectHandlerExtension};
 use otel_arrow_dfe_pdata_codec::builtins::syslog::{MAX_MESSAGE_SIZE, validated_messages};
 use otel_arrow_dfe_pdata_codec::{EncodePolicy, EncodingPlan, PdataEncoding};
+use otel_arrow_dfe_telemetry::common_attributes::ErrorType;
 use otel_arrow_dfe_telemetry::error::Error as TelemetryError;
 use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
@@ -242,7 +243,7 @@ impl SyslogCefExporter {
         if pdata.signal_type() != SignalType::Logs {
             let reason = "syslog_cef exporter only supports logs signal";
             let attempt = self.metrics.boundary.attempt(pdata.signal_type());
-            let refused = attempt.refused(reason);
+            let refused = attempt.error(ErrorType::Configuration, reason);
             _ = self
                 .metrics
                 .boundary
@@ -266,7 +267,7 @@ impl SyslogCefExporter {
             Err(error) => {
                 let reason = format!("syslog-batch encoding failed: {error}");
                 let attempt = self.metrics.boundary.attempt(SignalType::Logs);
-                let refused = attempt.refused(&reason);
+                let refused = attempt.error(ErrorType::Encoding, &reason);
                 _ = self
                     .metrics
                     .boundary
@@ -287,7 +288,7 @@ impl SyslogCefExporter {
             Err(error) => {
                 let reason = format!("invalid syslog-batch: {error}");
                 let attempt = self.metrics.boundary.attempt(SignalType::Logs);
-                let refused = attempt.refused(&reason);
+                let refused = attempt.error(ErrorType::Decoding, &reason);
                 _ = self
                     .metrics
                     .boundary
@@ -305,7 +306,9 @@ impl SyslogCefExporter {
 
         if let Err(reason) = self.validate_transport(&messages) {
             let attempt = self.metrics.boundary.attempt(SignalType::Logs);
-            let refused = attempt.refused(&reason);
+            // The message cannot be framed for the configured transport; no
+            // remote party refused it.
+            let refused = attempt.error(ErrorType::Encoding, &reason);
             _ = self
                 .metrics
                 .boundary
@@ -344,7 +347,7 @@ impl SyslogCefExporter {
                     io::Error::new(io::ErrorKind::TimedOut, "syslog batch send timed out")
                 };
                 self.transports.reset();
-                let failed = attempt.failed(&error);
+                let failed = attempt.error(ErrorType::Timeout, &error);
                 _ = self
                     .metrics
                     .boundary
@@ -488,7 +491,8 @@ impl SyslogCefExporter {
     ) -> NackMsg<OtapPdata> {
         if is_emsgsize(error) {
             let reason = format!("syslog message exceeds OS datagram size limit: {error}");
-            let refused = attempt.refused(&reason);
+            // The local OS datagram size limit, not the receiver, refused it.
+            let refused = attempt.error(ErrorType::Encoding, &reason);
             _ = self
                 .metrics
                 .boundary
@@ -496,7 +500,7 @@ impl SyslogCefExporter {
             NackMsg::new_permanent_with_cause(reason, pdata, NackCause::Refused)
         } else {
             self.transports.reset();
-            let failed = attempt.failed(error);
+            let failed = attempt.error(ErrorType::Transport, error);
             _ = self
                 .metrics
                 .boundary
@@ -513,6 +517,7 @@ impl SyslogCefExporter {
         let reason = "syslog exporter shutdown before batch send";
         let mut attempt = metrics.boundary.attempt(data.signal_type());
         attempt.set_item_count_with(|| data.num_items() as u64);
+        // Shutdown has no shared error type yet, so this stays unclassified.
         let refused = attempt.refused(reason);
         _ = metrics
             .boundary
@@ -2122,7 +2127,9 @@ mod tests {
     }
 
     /// Scenario: Send encounters EMSGSIZE versus a normal transport connection failure.
-    /// Guarantees: EMSGSIZE produces a permanent Refused NACK without resetting the cached socket, whereas other errors emit retryable NACK and reset transports.
+    /// Guarantees: EMSGSIZE produces a permanent Refused NACK without resetting the cached socket and records a local
+    /// `outcome=failure,error.type=encoding` attempt, whereas other errors emit retryable NACK, reset transports, and
+    /// record `error.type=transport`.
     #[tokio::test]
     async fn send_failure_emsgsize_emits_permanent_nack_without_reset() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2132,6 +2139,8 @@ mod tests {
             framing: TcpFraming::Newline,
         }));
         exporter.transports.tcp = Some(TcpStream::connect(endpoint).await.unwrap());
+        let (pipeline, _registry) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
+        exporter.metrics = SyslogCefExporterMetrics::register(&pipeline);
 
         let attempt_emsgsize = exporter.metrics.boundary.attempt(SignalType::Logs);
         let nack_perm = exporter.record_send_failure_nack(
@@ -2152,6 +2161,22 @@ mod tests {
         assert!(!nack_retry.permanent);
         assert_eq!(nack_retry.cause, NackCause::Unspecified);
         assert!(exporter.transports.tcp.is_none());
+
+        let snapshots = exporter.metrics.terminal_snapshots();
+        for error_type in ["encoding", "transport"] {
+            assert!(
+                snapshots.iter().any(|s| {
+                    s.descriptor().name == "exporter.attempted"
+                        && s.measurement_attribute_value("outcome") == Some("failure")
+                        && s.measurement_attribute_value("error.type") == Some(error_type)
+                }),
+                "missing failure {error_type}"
+            );
+        }
+        assert!(!snapshots.iter().any(|s| {
+            s.descriptor().name == "exporter.attempted"
+                && s.measurement_attribute_value("outcome") == Some("refused")
+        }));
     }
 
     /// Scenario: Batch contains a valid message followed by one exceeding the OS Unix datagram limit.
