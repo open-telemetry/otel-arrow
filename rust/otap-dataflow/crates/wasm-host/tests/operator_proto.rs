@@ -463,8 +463,9 @@ fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
         )]);
         otlp_to_otap(&OtlpProtoMessage::Metrics(md))
     };
-    let gc_seed = make_gc_batch(&[("A", 0, 100)]);
+    let gc_seed = make_gc_batch(&[("A", 0, 100), ("C", 0, 100)]);
     let gc_next = make_gc_batch(&[("A", 900_000_000, 140), ("B", 1_500_000_000, 50)]);
+    let gc_stale = make_gc_batch(&[("C", 1_600_000_000, 200)]);
 
     let mut gc_single_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
     gc_single_cfg.config_json = r#"{"gc_interval_secs": 1}"#.into();
@@ -475,6 +476,9 @@ fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
     let out_single = gc_single
         .apply_batch_with_masks(gc_next.clone(), None, None, None)
         .expect("gc single next");
+    let ev_single = gc_single
+        .apply_batch_with_masks(gc_stale.clone(), None, None, None)
+        .expect("gc single stale");
 
     let mut gc_chunk1_cfg = WasmNumberPointConfig::new(metric_wasm().clone());
     gc_chunk1_cfg.config_json = r#"{"gc_interval_secs": 1}"#.into();
@@ -486,9 +490,15 @@ fn metric_start_time_chunking_matches_single_call_under_16k_budget() {
     let out_chunk1 = gc_chunk1
         .apply_batch_with_masks(gc_next, None, None, None)
         .expect("gc chunk1 next");
+    let ev_chunk1 = gc_chunk1
+        .apply_batch_with_masks(gc_stale, None, None, None)
+        .expect("gc chunk1 stale");
 
     assert_eq!(read_int_and_start(&out_single), (vec![0], vec![40]));
     assert_eq!(read_int_and_start(&out_chunk1), (vec![0], vec![40]));
+    // Stale series C was evicted by GC at t=1.5s and must be dropped/reseeded at t=1.6s.
+    assert!(ev_single.get(ArrowPayloadType::NumberDataPoints).is_none());
+    assert!(ev_chunk1.get(ArrowPayloadType::NumberDataPoints).is_none());
 }
 
 fn build_logs_batch(entries: &[(&str, Option<(&str, &str)>)]) -> OtapArrowRecords {

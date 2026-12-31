@@ -80,7 +80,7 @@ struct InitialPoint {
 pub struct SumCache {
     gc_interval_ns: i64,
     max_series: usize,
-    last_gc_ns: i64,
+    last_gc_ns: Option<i64>,
     entries: FastSeriesMap<InitialPoint>,
 }
 
@@ -94,21 +94,28 @@ pub struct BatchEvaluation {
 impl SumCache {
     #[must_use]
     pub fn new(cfg: PluginConfig) -> Self {
+        let secs = i64::try_from(cfg.gc_interval_secs).unwrap_or(i64::MAX);
         Self {
-            gc_interval_ns: (cfg.gc_interval_secs as i64).saturating_mul(1_000_000_000),
+            gc_interval_ns: secs.saturating_mul(1_000_000_000),
             max_series: cfg.max_series,
-            last_gc_ns: 0,
+            last_gc_ns: None,
             entries: FastSeriesMap::default(),
         }
     }
 
     #[inline]
     pub fn maybe_gc(&mut self, now_ns: i64) {
-        if self.gc_interval_ns > 0 && now_ns.saturating_sub(self.last_gc_ns) >= self.gc_interval_ns
-        {
-            let cutoff = now_ns.saturating_sub(self.gc_interval_ns);
-            self.entries.retain(|_, v| v.last_seen_ns >= cutoff);
-            self.last_gc_ns = now_ns;
+        if self.gc_interval_ns <= 0 {
+            return;
+        }
+        match self.last_gc_ns {
+            None => self.last_gc_ns = Some(now_ns),
+            Some(last) if now_ns.saturating_sub(last) >= self.gc_interval_ns => {
+                let cutoff = now_ns.saturating_sub(self.gc_interval_ns);
+                self.entries.retain(|_, v| v.last_seen_ns >= cutoff);
+                self.last_gc_ns = Some(now_ns);
+            }
+            Some(_) => {}
         }
     }
 
@@ -289,9 +296,11 @@ mod tests {
         assert_eq!(cache.process_point_baseline(key, 60, 0, 80), Some((50, 50)));
     }
 
-    /// Scenario: With a 1-second GC interval and series A seeded at t=0, a follow-up batch
-    /// contains A at t=0.9s and B at t=1.5s, evaluated both in one call and in 1-row chunks.
-    /// Guarantees: Both evaluations keep A (refreshed before B advances GC) and drop/seed B.
+    /// Scenario: With a 1-second GC interval and series A and C seeded at t=0, a follow-up batch
+    /// contains A at t=0.9s and B at t=1.5s, followed by C at t=1.6s, evaluated both in one call
+    /// and in 1-row chunks.
+    /// Guarantees: Both evaluations keep refreshed series A, drop/seed B, and evict stale series C
+    /// so C must reseed at t=1.6s.
     #[test]
     fn gc_expiration_is_independent_of_chunk_boundaries() {
         let cfg = || PluginConfig {
@@ -301,9 +310,9 @@ mod tests {
         let mut single = SumCache::new(cfg());
         let mut chunked = SumCache::new(cfg());
 
-        // Seed series A at t=0 with value 100.
-        let _ = single.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
-        let _ = chunked.evaluate_batch(&[1], &[0], &[0], &[0], &[100]);
+        // Seed series A (1) and stale series C (3) at t=0 with value 100.
+        let _ = single.evaluate_batch(&[1, 3], &[0, 0], &[0, 0], &[0, 0], &[100, 100]);
+        let _ = chunked.evaluate_batch(&[1, 3], &[0, 0], &[0, 0], &[0, 0], &[100, 100]);
 
         // Next batch: A at t=0.9s (value 140), B at t=1.5s (value 50).
         let lo = [1u64, 2u64];
@@ -323,6 +332,40 @@ mod tests {
         assert_eq!(c0.start_times, vec![0]);
         assert_eq!(c0.value_bits, vec![40]);
         assert_eq!(c1.keep, Some(vec![false]));
+
+        // Stale series C was evicted by GC at t=1.5s (cutoff=0.5s), so arriving at t=1.6s reseeds.
+        let ev_single = single.evaluate_batch(&[3], &[0], &[1_600_000_000], &[0], &[200]);
+        let ev_chunked = chunked.evaluate_batch(&[3], &[0], &[1_600_000_000], &[0], &[200]);
+        assert_eq!(ev_single.keep, Some(vec![false]));
+        assert_eq!(ev_chunked.keep, Some(vec![false]));
+    }
+
+    /// Scenario: `SumCache` is configured with `u64::MAX` GC interval, or receives negative
+    /// timestamps and baseline-mode evaluation.
+    /// Guarantees: `gc_interval_secs` clamps to `i64::MAX` without sign wrap, negative timestamps
+    /// still trigger stale-series GC, and `evaluate_batch_baselines` returns raw initial values.
+    #[test]
+    fn gc_handles_max_interval_negative_timestamps_and_baselines() {
+        let clamped = SumCache::new(PluginConfig {
+            gc_interval_secs: u64::MAX,
+            max_series: 10,
+        });
+        assert_eq!(clamped.gc_interval_ns, i64::MAX);
+
+        let mut neg = SumCache::new(PluginConfig {
+            gc_interval_secs: 1,
+            max_series: 10,
+        });
+        let _ = neg.evaluate_batch_baselines(&[1], &[0], &[-5_000_000_000], &[0], &[100]);
+        // At -4.5s, series 1 is still alive; baseline mode returns raw baseline 100.
+        let kept = neg.evaluate_batch_baselines(&[1], &[0], &[-4_500_000_000], &[0], &[175]);
+        assert_eq!(kept.keep, None);
+        assert_eq!(kept.start_times, vec![-5_000_000_000]);
+        assert_eq!(kept.value_bits, vec![100]);
+        // At -3.0s, GC advances (cutoff=-4.0s) and evicts series 1 (last_seen=-4.5s).
+        let _ = neg.evaluate_batch_baselines(&[2], &[0], &[-3_000_000_000], &[0], &[50]);
+        let evicted = neg.evaluate_batch_baselines(&[1], &[0], &[-2_900_000_000], &[0], &[200]);
+        assert_eq!(evicted.keep, Some(vec![false]));
     }
 
     /// Scenario: A double series receives `NaN` and `+/-Inf` points both before seeding and
